@@ -139,6 +139,7 @@ const zhCN = {
   'command.add': '根据手机号添加好友，在后面加上你需要添加用户的手机号',
   'command.message': '是否接收该群组消息',
   'command.forward': '是否转发群组内其他人的消息',
+  'command.location': '回复旧位置卡片，恢复可转发的地点',
   'command.revoke': '撤回消息',
   'command.settings': '程序设置',
   'command.ai': 'AI 回复建议',

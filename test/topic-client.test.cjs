@@ -336,7 +336,7 @@ test('/location rebuilds an old card from its exact archived XML without changin
   f.messages.stored = {chatId,threadId:77,type:5,tgBotMsgId:10,source_type:'location',
     source_text:'wxid_original:\n<msg><location x="0" y="2.5" poiname="测试地点" label="测试地址" /></msg>'}
   const original = {chat:{id:chatId},from:{id:botId},message_id:10,message_thread_id:77,location:{latitude:0,longitude:2.5}}
-  const ctx = (reply = original, from = owner) => Object.assign(f.ctx(77,{reply_to_message:reply}),{from:{id:from},botInfo:{id:botId}})
+  const ctx = (reply = original, from = owner) => Object.assign(f.ctx(77,{reply_to_message:reply}),{chat:{id:chatId,type:'supergroup',is_forum:true},from:{id:from},botInfo:{id:botId}})
   const restore = f.commands.get('location')
   await restore(ctx(original,99))
   await restore(ctx({...original,message_thread_id:88}))
@@ -354,6 +354,23 @@ test('/location rebuilds an old card from its exact archived XML without changin
   await restore(ctx())
   assert.deepEqual(f.lookups,[[chatId,10,77],[chatId,10,77]])
   assert.equal(f.sent.at(-1).args[1],'location.unavailable')
+})
+
+test('/location handles a reply chain in a non-forum supergroup and reads the original legacy button', async () => {
+  const f = fixture(), botId = 123, owner = 55
+  f.client.configurationService.getConfig = async()=>({chatId:owner})
+  const location = {latitude:0,longitude:2.5}
+  const reply = {chat:{id:chatId},from:{id:botId},message_id:10,location,reply_markup:{inline_keyboard:[[{text:'旧地点',callback_data:'null'}]]}}
+  const ctx = Object.assign(f.ctx(10,{reply_to_message:reply}),{from:{id:owner},botInfo:{id:botId}})
+  await f.commands.get('location')(ctx)
+  assert.deepEqual(f.lookups,[[chatId,10,undefined]])
+  assert.deepEqual(f.sent[0].args.slice(0,5),[chatId,0,2.5,'旧地点','旧地点'])
+  assert.equal(f.sent[0].args[5].message_thread_id,undefined)
+  // A native venue has its own text; history cleanup should not prevent restoring it.
+  reply.venue = {title:'新地点',address:'新地址',location}
+  await f.commands.get('location')(ctx)
+  assert.equal(f.lookups.length,1)
+  assert.deepEqual(f.sent[1].args.slice(0,5),[chatId,0,2.5,'新地点','新地址'])
 })
 
 test('manual WeChat download retries normalize static stickers and preserve topic, reply and caption',async()=>{

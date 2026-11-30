@@ -139,6 +139,7 @@ const enUS = {
   'command.add': 'Add friend by phone number, add the phone number after the command',
   'command.message': 'Whether to receive messages from this group',
   'command.forward': 'Whether to forward messages from others in the group',
+  'command.location': 'Reply to a location card to restore a forwardable venue',
   'command.revoke': 'Revoke message',
   'command.settings': 'Program settings',
   'command.ai': 'AI reply suggestions',

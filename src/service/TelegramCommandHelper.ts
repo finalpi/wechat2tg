@@ -18,6 +18,7 @@ export default class TgCommandHelper {
             {command: 'add', description: i18n.t('command.add')},
             {command: 'message', description: i18n.t('command.message')},
             {command: 'forward', description: i18n.t('command.forward')},
+            {command: 'location', description: i18n.t('command.location')},
             {command: 'revoke', description: i18n.t('command.revoke')},
             {command: 'settings', description: i18n.t('command.settings')},
             {command: 'display', description: i18n.t('command.display')},

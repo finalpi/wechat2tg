@@ -1143,7 +1143,10 @@ export class TelegramBotClient extends AbstractClient {
         const {chatId: owner} = await this.configurationService.getConfig()
         if(!ctx.from?.id || ctx.from.id !== Number(owner))return
         const reply = ctx.message?.['reply_to_message']
-        const chatId = ctx.chat.id, threadId = this.currentThread(ctx)
+        // In a non-forum supergroup a reply may have a message_thread_id even
+        // though the original card (and its archived receipt) has no topic.
+        const isForum = 'is_forum' in ctx.chat && ctx.chat.is_forum
+        const chatId = ctx.chat.id, threadId = isForum ? this.currentThread(ctx) : undefined
         const answer = (key:string) => ctx.reply(this.i18n.t(key),{message_thread_id:threadId})
         if(!reply || reply.from?.id !== ctx.botInfo?.id || reply.chat?.id !== chatId || !('location' in reply || 'venue' in reply)){
             await answer('location.reply_required')
@@ -1151,14 +1154,26 @@ export class TelegramBotClient extends AbstractClient {
         }
         if(('has_protected_content' in reply && reply.has_protected_content)
             || ('has_protected_content' in ctx.message && ctx.message.has_protected_content)
-            || getTelegramThreadId(reply) !== threadId){
+            || (isForum && getTelegramThreadId(reply) !== threadId)){
             await answer('location.unavailable')
             return
         }
         try{
-            const stored = await this.messageService.getByBotMsgId(chatId,reply.message_id,threadId)
-            const isLocation = stored?.type === 5 || stored?.source_type === 'location' || stored?.source_type === '48'
-            const point = this.belongsToContext(stored,ctx) && isLocation ? readWechatLocation(stored.source_text) : undefined
+            const visible = reply.venue
+            let point: WechatLocation | undefined
+            if(visible?.title || visible?.address){
+                point = {...visible.location,title:visible.title,address:visible.address}
+            }else{
+                const stored = await this.messageService.getByBotMsgId(chatId,reply.message_id,threadId)
+                const isLocation = stored?.type === 5 || stored?.source_type === 'location' || stored?.source_type === '48'
+                if(isSameTelegramDestination(stored,chatId,threadId) && isLocation)point = readWechatLocation(stored.source_text)
+                // Before dev.25 this bot rendered the place text in a single inert button.
+                const rows = reply.reply_markup?.inline_keyboard
+                const button = rows?.length === 1 && rows[0].length === 1 ? rows[0][0] : undefined
+                if(!(point?.title || point?.address) && reply.location && button?.callback_data === 'null' && button.text?.trim()){
+                    point = {...reply.location,title:button.text.trim(),address:''}
+                }
+            }
             if(!point || !(point.title || point.address)){
                 await answer('location.unavailable')
                 return
