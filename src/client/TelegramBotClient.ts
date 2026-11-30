@@ -48,6 +48,7 @@ import {BindGroup} from '../entity/BindGroup'
 import {WxRoomRepository} from '../repository/WxRoomRepository'
 import {WeChatClient} from './WechatClient'
 import {SpeechService} from '../service/SpeechService'
+import {transcriptProvider,transcribeWechatVoice} from '../service/WechatVoiceTranscript'
 import {WxBot} from 'wx2tg-puppet'
 import {Message as WxMessage} from 'wx2tg-puppet'
 import {toolsApi} from 'wx2tg-puppet/dist/api/ToolsApi'
@@ -522,8 +523,9 @@ export class TelegramBotClient extends AbstractClient {
             const configuration = await this.configurationService.getConfig()
             // Transcription is network-bound: send the audio first and append the text
             // by editing the caption, so a slow ASR call cannot hold the chat lane.
-            const shouldTranscribe = message.file.sendType === 'voice'
-                && Boolean(config.TENCENT_SECRET_ID && config.TENCENT_SECRET_KEY && configuration.autoTranscript)
+            const provider = message.file.sendType === 'voice' && configuration.autoTranscript
+                ? transcriptProvider(config.VOICE_TRANSCRIPT_PROVIDER,Boolean(config.TENCENT_SECRET_ID && config.TENCENT_SECRET_KEY)) : undefined
+            const account = provider === 'wechat' ? this.currentVoiceAccount() : undefined
 
             const shouldUseTelegramApiForLargeFile = message.file.sendType === 'document' && message.file.file.length > TELEGRAM_BOT_API_UPLOAD_LIMIT
             const msgRes = shouldUseTelegramApiForLargeFile
@@ -541,9 +543,9 @@ export class TelegramBotClient extends AbstractClient {
 
             messageEntity.tgBotMsgId = parseInt(msgRes.message_id + '')
             await this.messageService.createOrUpdate(messageEntity)
-            if (shouldTranscribe) {
+            if (provider) {
                 // Detached edits are not part of the delivered audio's retry attempt.
-                const append = () => this.appendTranscript(message, messageEntity.tgBotMsgId)
+                const append = () => this.appendTranscript(message, messageEntity.tgBotMsgId,provider,account)
                 void (this.telegramSendAttempt ? this.telegramSendAttempt.exit(append) : append())
             }
             return {success: true}
@@ -556,15 +558,26 @@ export class TelegramBotClient extends AbstractClient {
         }
     }
 
+    private currentVoiceAccount():string {
+        const wx = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
+        return wx?.hasLogin ? wx.wxInfo?.wxid || '' : ''
+    }
+
     /** Runs after the audio is delivered; failure only leaves the caption unchanged. */
-    private async appendTranscript(message: BaseMessage, messageId: number): Promise<void> {
+    private async appendTranscript(message: BaseMessage, messageId: number,provider:'wechat'|'tencent',account?:string): Promise<void> {
         try {
-            const text = await SpeechService.getInstance().getTranscript(message.file.file)
+            const current = () => provider !== 'wechat' || Boolean(account && account === this.currentVoiceAccount())
+            const text = provider === 'wechat'
+                ? await transcribeWechatVoice(account,message.conversationWxId || message.wxId,message.id,current)
+                : await SpeechService.getInstance().getTranscript(message.file.file)
             if (!text) return
-            this.logger.info('语音转文字转换成功文本内容：', text)
-            await this.sendTelegramRequest(message.chatId, () => this.messageSender.editAudio(message.chatId, messageId, `${message.sender}\n${text}`))
-        } catch (error) {
-            this.logger.error('语音转文字失败:', error)
+            const caption = splitTelegramHtml(`${message.sender}\n${FormatUtils.escapeHtml(text)}`,1024)[0]
+            await this.sendTelegramRequest(message.chatId, async () => {
+                if(current())await this.messageSender.editAudio(message.chatId, messageId, caption)
+            })
+        } catch {
+            // Do not log audio, transcript text, or Axios errors containing private request bodies.
+            this.logger.warn(`语音转文字或字幕更新失败（${provider}），保留原语音`)
         }
     }
 

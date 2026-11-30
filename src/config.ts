@@ -15,6 +15,7 @@ export const config = {
     PASSWORD: process.env.PROXY_PASSWORD?.toString() || '', // 代理服务器密码
     API_ID: process.env.API_ID?.toString() || '',
     API_HASH: process.env.API_HASH?.toString() || '',
+    VOICE_TRANSCRIPT_PROVIDER: process.env.VOICE_TRANSCRIPT_PROVIDER?.trim().toLowerCase() || 'auto',
     TENCENT_SECRET_ID: process.env.TENCENT_SECRET_ID?.toString() || '',
     TENCENT_SECRET_KEY: process.env.TENCENT_SECRET_KEY?.toString() || '',
     ...resolveMessageTemplates(process.env),

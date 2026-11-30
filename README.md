@@ -124,7 +124,7 @@ Use `/chat` for chat and `/manage` for settings. Implemented features retain SSE
 
 Enter an OpenAI-compatible API URL and key, read the provider's model list, select a model, and test the connection before saving. The current model tools use the saved key; do not assume an unsaved replacement key is being tested. Save and review configuration when changing provider origin. Checks use a generic test prompt, never conversation history. `/ai` generates contextual reply suggestions; it does not automatically send them.
 
-Configure Tencent Cloud ASR credentials and enable automatic voice transcription through WebUI or `/settings`.
+Enable [automatic voice transcription](#voice-to-text) through WebUI or `/settings`, using the WeChat protocol service or Tencent Cloud ASR.
 
 ### MCP access and installation
 
@@ -395,9 +395,9 @@ Starting with v6.0.15, directories use native Telegram RichMessage: click names 
 
 ## Voice-to-Text
 
-1. Configure `TENCENT_SECRET_ID` and `TENCENT_SECRET_KEY`, which can be activated in the Tencent [Speech Recognition Console](https://console.cloud.tencent.com/asr). Free usage quota is available.
-
-2. Enable automatic voice-to-text transcription in `/settings`
+1. Point `BASE_API` at a logged-in WeChat protocol service with message storage enabled. Native transcription requires `wx2tg-server:v6.0.24` or later; `v6.0.25` or newer is recommended for the zero-buffer-ID fix.
+2. Set `VOICE_TRANSCRIPT_PROVIDER=wechat` in `.env` or WebUI and restart the bot. No Tencent credentials are needed. The default `auto` keeps Tencent Cloud when both credentials are configured and selects WeChat otherwise. `tencent` explicitly selects Tencent Cloud. A failure does not switch providers.
+3. Enable automatic voice transcription in `/settings` or WebUI. Voice messages are delivered first; the bot then edits the original caption. Native transcription submits only the account, conversation and message ID; the server needs access to the original SILK voice (up to 512 KiB).
 
 ## Obtaining `API_ID` and `API_HASH`
 

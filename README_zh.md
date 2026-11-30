@@ -125,7 +125,7 @@ WebUI 随应用启动，当前 React 界面主要为中文。Docker Compose **�
 
 填写 OpenAI 兼容服务的地址与密钥后，可以读取模型列表、选择模型并测试连接，再保存配置。当前模型工具使用已保存的密钥，不要假定尚未保存的新密钥已参与测试；更换来源时请先保存并核对配置。测试仅发送通用测试提示，不发送聊天记录。`/ai` 根据会话上下文生成回复建议，不会自动发送。
 
-配置腾讯云 ASR 凭证后，可以通过 WebUI 或 `/settings` 开启语音自动转文字。
+可以通过 WebUI 或 `/settings` 开启[语音自动转文字](#语音转文字)，使用微信协议服务或腾讯云 ASR。
 
 ### MCP 接入与安装
 
@@ -408,9 +408,9 @@ docker compose logs --tail=100 wechat2tg
 
 ### 语音转文字
 
-1. 配置 `TENCENT_SECRET_ID` 和 `TENCENT_SECRET_KEY` ，可在腾讯[语音识别控制台](https://console.cloud.tencent.com/asr)开通
-   。有免费的使用额度
-2. 在 `/settings` 中开启自动语音转文字功能
+1. 将 `BASE_API` 指向已登录且已开启消息存储的微信协议服务。原生转写接口从 `wx2tg-server:v6.0.24` 起可用，推荐 `v6.0.25` 或更新版本（修复 `bufid="0"`）。旧版服务需要单独升级。
+2. 在 `.env` 或 WebUI 的「AI 与语音」中选择 `VOICE_TRANSCRIPT_PROVIDER=wechat` 并重启 Bot，无需腾讯云密钥。默认 `auto` 在已有完整腾讯云凭证时沿用腾讯云，否则使用微信；也可以显式选 `tencent`。识别失败不会自动切换服务。
+3. 在 `/settings` 或 WebUI 开启「语音自动转文字」。新的微信语音先照常转发到 Telegram，再补上识别字幕。Bot 仅向微信接口提交账号、会话和原消息 ID，不上传音频；服务端需能读取原始 SILK 语音（最多 512 KiB）。
 
 ---
 

@@ -14,14 +14,14 @@ function deferred() {
 }
 
 /** Loads the compiled client with only the collaborators each test needs. */
-function loadClient({getTranscript = async () => '转写文本', calls = [], statuses, clock, prepareArticles = async()=>undefined, loadCover = async()=>Buffer.from('synthetic-cover')} = {}) {
+function loadClient({getTranscript = async () => '转写文本', provider = 'auto', tencentKey = 'key', wx, calls = [], statuses, clock, prepareArticles = async()=>undefined, loadCover = async()=>Buffer.from('synthetic-cover')} = {}) {
   const stubs = {
     'node:async_hooks': require('node:async_hooks'),
     '../webui/delivery': require('../dist/webui/delivery'),
     'entities':require('entities'),
     '../util/TelegramArticleMessage':{...require('../dist/util/TelegramArticleMessage'),prepareTelegramArticles:prepareArticles},
     '../util/RedPacketCover': {loadRedPacketCover:loadCover},
-    '../util/FormatUtils': {FormatUtils:{transformIdentityBodyStr:(_template,_sender,content)=>content}},
+    '../util/FormatUtils': {FormatUtils:{escapeHtml:require('../dist/util/FormatUtils').FormatUtils.escapeHtml,transformIdentityBodyStr:(_template,_sender,content)=>content}},
     '../util/WechatCustomEmoji': require('../dist/util/WechatCustomEmoji'),
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
     '../util/TelegramTextUtils': require('../dist/util/TelegramTextUtils'),
@@ -30,8 +30,11 @@ function loadClient({getTranscript = async () => '转写文本', calls = [], sta
       setTelegramStatus: async (id, status) => {statuses?.push({id, status})},
     })}},
     '../i18n': {getInstance: () => ({t: key => key})},
-    '../base/BaseClient': {AbstractClient: class {static getSpyClient() {return undefined}}},
-    '../config': {config: {TENCENT_SECRET_ID: 'id', TENCENT_SECRET_KEY: 'key', WECHAT_CUSTOM_EMOJI_ENABLED: false}},
+    '../base/BaseClient': {AbstractClient: class {static getSpyClient(name) {return name === 'wxClient' ? wx : undefined}}},
+    '../config': {config: {VOICE_TRANSCRIPT_PROVIDER:provider,TENCENT_SECRET_ID:'id',TENCENT_SECRET_KEY:tencentKey,WECHAT_CUSTOM_EMOJI_ENABLED:false}},
+    '../service/WechatVoiceTranscript': {...require('../dist/service/WechatVoiceTranscript'),transcribeWechatVoice:async(account,talker,id,current)=>{
+      calls.push({method:'wechatTranscript',account,talker,id,current:current()});return getTranscript()
+    }},
     '../util/TelegramTopicUtils': require('../dist/util/TelegramTopicUtils'),
     '../util/TelegramPollingHealth': require('../dist/util/TelegramPollingHealth'),
     '../util/SafeError': require('../dist/util/SafeError'),
@@ -486,6 +489,21 @@ test('voice audio is delivered first and the transcript caption is edited afterw
   assert.equal(calls[3].chatId, -1, 'the detached caption edit uses the shared request wrapper')
   assert.match(calls[4].args[2], /转写文本/)
   assert.equal(entity.tgBotMsgId, 11)
+})
+
+test('native transcription without cloud credentials uses the bound talker and exact voice ID after delivery', async () => {
+  const calls = [], job = deferred(), wx = {hasLogin:true,wxInfo:{wxid:'self'}}
+  const client = fileFixture(loadClient({calls,wx,tencentKey:'',getTranscript:()=>job.promise}),calls)
+  const id = '9223372036854775807', message = {id,chatId:-1,threadId:7,conversationWxId:'group@chatroom',senderId:'member',sender:'<b>member</b>',
+    type:1,file:{fileName:'voice.mp3',sendType:'voice',file:Buffer.from('synthetic')}}
+  assert.equal((await client.sendFileMessage(message,{})).success,true)
+  assert.deepEqual(calls.map(c=>c.method),['request','sendFile','wechatTranscript'])
+  assert.deepEqual(calls[2],{method:'wechatTranscript',account:'self',talker:'group@chatroom',id,current:true})
+  job.resolve('A < B & C');await settle()
+  assert.deepEqual(calls.at(-1).args,[-1,11,'<b>member</b>\nA &lt; B &amp; C'])
+  calls.length = 0;client.configurationService.getConfig = async()=>({autoTranscript:false})
+  await client.sendFileMessage(message,{});await settle()
+  assert.deepEqual(calls.map(c=>c.method),['request','sendFile'])
 })
 
 test('a failed transcription leaves the delivered audio untouched', async () => {
