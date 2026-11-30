@@ -37,6 +37,27 @@ test('invalid locators do not submit; rejected, malformed, and unconfirmed respo
   }
 })
 
+test('not-yet-stored voice and not-yet-final result are handled internally until done',async()=>{
+  const responses = [
+    {Code:-8,Success:false,Message:'未找到唯一的本地语音消息，请检查 Talker、NewMsgID 和消息存储'},
+    pending,
+    {Code:-8,Success:false,Message:'微信响应缺少最终语音结果'},
+    ok({Status:'done',Text:'12345。'}),
+  ]
+  const waits = [], bodies = []
+  const text = await transcribeWechatVoice('self','friend','9223372036854775807',()=>true,async body=>{bodies.push(body);return responses.shift()},async ms=>waits.push(ms))
+  assert.equal(text,'12345。');assert.deepEqual(waits,[2000,7000,4000]);assert.equal(bodies.length,4);assert.equal(new Set(bodies).size,1)
+})
+
+test('not-ready grace is bounded and permanent protocol failures are not retried',async()=>{
+  for(const [message,expected] of [['微信响应缺少最终语音结果',4],['此语音不是支持的 SILK 格式',1],['未找到可用微信会话',1]]){
+    let calls = 0;const waits = []
+    await assert.rejects(transcribeWechatVoice('self','friend','1',()=>true,async()=>{calls++;return {Success:false,Code:-8,Message:message}},async ms=>waits.push(ms)),
+      expected === 4 ? /voiceTranscriptionNotReady/ : /voiceTranscriptionRejected/)
+    assert.equal(calls,expected);assert.deepEqual(waits,expected === 4 ? [2000,4000,8000] : [])
+  }
+})
+
 test('polling has a finite budget and stops if the active account changes', async()=>{
   for(const switchAccount of [true,false]){
     let posts = 0,active = true

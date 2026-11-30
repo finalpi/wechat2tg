@@ -46,6 +46,7 @@ export function voiceClickHandler(deps:{
                 await reply(Array.from(text).slice(0,4096).join(''))
             } catch(error){
                 const reason = error?.response?.status === 404 ? '协议服务没有语音转文字接口，请检查服务端版本' :
+                    error?.message === 'voiceTranscriptionNotReady' ? '等候后原语音或识别结果仍未就绪，请稍后再试' :
                     error?.message === 'voiceTranscriptionRejected' ? '协议服务拒绝识别，请检查原语音是否已入库、格式和大小是否受支持' :
                     error?.message === 'voiceTranscriptionStopped' ? '等待识别结果超时或微信账号已切换' : '识别或发送结果失败，请检查连接后重试'
                 deps.warn(reason)
