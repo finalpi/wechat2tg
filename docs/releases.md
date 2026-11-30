@@ -1,5 +1,10 @@
 # v6：单分支、双发行通道
 
+## 开发预览：v6.0.42-dev.30（非稳定版）
+
+- 新转发的微信语音附带「微信语音转文字」按钮。仅机器人主人点击后才调用微信原生接口，识别结果回复到原语音；无需开启自动字幕、配置腾讯云凭证或选择转写服务。
+- 微信媒体下载开始和成功的日志从 INFO 降为 DEBUG，不再包含账号、群号、消息 ID 或文件名；下载失败仍记录错误。
+
 ## 开发预览：v6.0.42-dev.29（非稳定版）
 
 - 语音自动转文字支持微信协议接口 `/Tools/VoiceToText`。设置 `VOICE_TRANSCRIPT_PROVIDER=wechat` 并开启「语音自动转文字」后，语音先送达 Telegram，识别完成后再补字幕，不需要腾讯云密钥。
@@ -562,6 +567,8 @@ npm test
 只有推送 SDK 仓库的新发行标签才会触发它的 npm 发布；仅推送 Bot 标签不会重发 SDK。认证失败必须明确报告，不能把 artifact 上传当作已发布。若改用 registry 来源，重新生成 lockfile 并校验制品，不能移动已有 Git tag。
 
 ## 发布与部署检查
+
+Bot 开发版按完整功能发布：一个可独立使用的功能或修复完成、版本校验和测试通过后，直接推送 `v6` 分支与新的 `-dev.N` 标签，无需逐次确认。中间步骤不打标签；此约定不包括稳定版发布、其他组件发布或部署重启。
 
 1. 每个待发布仓库自身的 `VERSION`、包版本、锁文件和目标 tag 一致。跨组件只要求 `v6` 大版本一致；Bot 的精确 SDK 依赖、SDK 锁文件和制品须匹配，Compose 中 server 仍固定一个完整 `v6.X.Y`（或开发版）标签。
 2. bot / puppet 运行 `npm run check:version`、`npm test`；server 运行 `bash scripts/check-release-version.sh`、`go test ./buildinfo`。

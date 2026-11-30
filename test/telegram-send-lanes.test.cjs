@@ -32,9 +32,7 @@ function loadClient({getTranscript = async () => '转写文本', provider = 'aut
     '../i18n': {getInstance: () => ({t: key => key})},
     '../base/BaseClient': {AbstractClient: class {static getSpyClient(name) {return name === 'wxClient' ? wx : undefined}}},
     '../config': {config: {VOICE_TRANSCRIPT_PROVIDER:provider,TENCENT_SECRET_ID:'id',TENCENT_SECRET_KEY:tencentKey,WECHAT_CUSTOM_EMOJI_ENABLED:false}},
-    '../service/WechatVoiceTranscript': {...require('../dist/service/WechatVoiceTranscript'),transcribeWechatVoice:async(account,talker,id,current)=>{
-      calls.push({method:'wechatTranscript',account,talker,id,current:current()});return getTranscript()
-    }},
+    '../service/WechatVoiceButton': require('../dist/service/WechatVoiceButton'),
     '../util/TelegramTopicUtils': require('../dist/util/TelegramTopicUtils'),
     '../util/TelegramPollingHealth': require('../dist/util/TelegramPollingHealth'),
     '../util/SafeError': require('../dist/util/SafeError'),
@@ -491,19 +489,19 @@ test('voice audio is delivered first and the transcript caption is edited afterw
   assert.equal(entity.tgBotMsgId, 11)
 })
 
-test('native transcription without cloud credentials uses the bound talker and exact voice ID after delivery', async () => {
-  const calls = [], job = deferred(), wx = {hasLogin:true,wxInfo:{wxid:'self'}}
-  const client = fileFixture(loadClient({calls,wx,tencentKey:'',getTranscript:()=>job.promise}),calls)
+test('native button is present with no cloud credentials and never auto-submits, regardless of the legacy switch', async () => {
+  const calls = [], wx = {hasLogin:true,wxInfo:{wxid:'self'}}
+  const client = fileFixture(loadClient({calls,wx,tencentKey:''}),calls)
   const id = '9223372036854775807', message = {id,chatId:-1,threadId:7,conversationWxId:'group@chatroom',senderId:'member',sender:'<b>member</b>',
     type:1,file:{fileName:'voice.mp3',sendType:'voice',file:Buffer.from('synthetic')}}
   assert.equal((await client.sendFileMessage(message,{})).success,true)
-  assert.deepEqual(calls.map(c=>c.method),['request','sendFile','wechatTranscript'])
-  assert.deepEqual(calls[2],{method:'wechatTranscript',account:'self',talker:'group@chatroom',id,current:true})
-  job.resolve('A < B & C');await settle()
-  assert.deepEqual(calls.at(-1).args,[-1,11,'<b>member</b>\nA &lt; B &amp; C'])
+  assert.deepEqual(calls.map(c=>c.method),['request','sendFile'])
+  const button = calls[1].args[2].inline_keyboard[0]
+  assert.equal(button.text,'微信语音转文字');assert.match(button.callback_data,/^wvt:[a-f0-9]{32}$/)
   calls.length = 0;client.configurationService.getConfig = async()=>({autoTranscript:false})
   await client.sendFileMessage(message,{});await settle()
   assert.deepEqual(calls.map(c=>c.method),['request','sendFile'])
+  assert.equal(calls[1].args[2].inline_keyboard[0].callback_data,button.callback_data)
 })
 
 test('a failed transcription leaves the delivered audio untouched', async () => {

@@ -3,7 +3,8 @@ const {test} = require('node:test')
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const {axiosInstance} = require('wx2tg-puppet/dist/utils/axiosInstance')
-const {transcribeWechatVoice,transcriptProvider} = require('../dist/service/WechatVoiceTranscript')
+const {transcribeWechatVoice} = require('../dist/service/WechatVoiceTranscript')
+const {wechatVoiceButton,voiceClickHandler} = require('../dist/service/WechatVoiceButton')
 const ok = Data=>({Code:0,Success:true,Data})
 const pending = ok({Status:'pending',RetryAfterSeconds:7,Text:'not final'})
 
@@ -44,8 +45,26 @@ test('polling has a finite budget and stops if the active account changes', asyn
   }
 })
 
-test('auto preserves configured Tencent ASR while explicit wechat never selects it',()=>{
-  assert.equal(transcriptProvider('auto',true),'tencent');assert.equal(transcriptProvider('auto',false),'wechat')
-  assert.equal(transcriptProvider('wechat',true),'wechat');assert.equal(transcriptProvider('tencent',false),undefined)
-  assert.equal(transcriptProvider('unrecognized',true),undefined)
+test('native button rejects foreign callbacks, transcribes once during polling and replies to the clicked voice in its topic',async()=>{
+  const id = '9223372036854775807', talker = 'test@chatroom', account = 'self', owner = 11
+  const calls = [], replies = [], answers = []
+  const button = wechatVoiceButton(account,talker,id)
+  const row = {chatId:-100,threadId:33,tgBotMsgId:42,wxMsgId:id,source_type:'voice',conversationWxId:talker}
+  let complete, activeAccount = account
+  const handle = voiceClickHandler({owner:async()=>owner,account:()=>activeAccount,stored:async()=>row,binding:async()=>({wxId:talker}),
+    transcribe:async(...args)=>{calls.push(args);return new Promise(resolve=>{complete = resolve})},warn:()=>undefined})
+  const ctx = {chat:{id:-100,is_forum:true},from:{id:owner},callbackQuery:{data:button.callback_data,message:{message_id:42,message_thread_id:33}},
+    answerCbQuery:async text=>answers.push(text),telegram:{sendMessage:async(...args)=>replies.push(args)}}
+  await handle({...ctx,from:{id:55}})
+  await handle({...ctx,chat:{id:-101,is_forum:true}})
+  await handle({...ctx,callbackQuery:{...ctx.callbackQuery,message:{message_id:42,message_thread_id:34}}})
+  await handle({...ctx,callbackQuery:{...ctx.callbackQuery,data:wechatVoiceButton(account,talker,'2').callback_data}})
+  activeAccount = 'other';await handle(ctx);activeAccount = account
+  assert.equal(calls.length,0)
+  await handle(ctx);await handle(ctx)
+  assert.equal(calls.length,1);assert.deepEqual(calls[0].slice(0,3),[account,talker,id]);assert.match(answers.at(-1),/正在识别/)
+  complete('<原生转写>');await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(replies,[[-100,'<原生转写>',{message_thread_id:33,reply_parameters:{message_id:42}}]])
+  await handle(ctx);activeAccount = 'changed';complete('private');await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(replies.length,1)
 })

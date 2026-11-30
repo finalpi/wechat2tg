@@ -48,7 +48,7 @@ import {BindGroup} from '../entity/BindGroup'
 import {WxRoomRepository} from '../repository/WxRoomRepository'
 import {WeChatClient} from './WechatClient'
 import {SpeechService} from '../service/SpeechService'
-import {transcriptProvider,transcribeWechatVoice} from '../service/WechatVoiceTranscript'
+import {voiceClickHandler,wechatVoiceButton} from '../service/WechatVoiceButton'
 import {WxBot} from 'wx2tg-puppet'
 import {Message as WxMessage} from 'wx2tg-puppet'
 import {toolsApi} from 'wx2tg-puppet/dist/api/ToolsApi'
@@ -523,9 +523,11 @@ export class TelegramBotClient extends AbstractClient {
             const configuration = await this.configurationService.getConfig()
             // Transcription is network-bound: send the audio first and append the text
             // by editing the caption, so a slow ASR call cannot hold the chat lane.
-            const provider = message.file.sendType === 'voice' && configuration.autoTranscript
-                ? transcriptProvider(config.VOICE_TRANSCRIPT_PROVIDER,Boolean(config.TENCENT_SECRET_ID && config.TENCENT_SECRET_KEY)) : undefined
-            const account = provider === 'wechat' ? this.currentVoiceAccount() : undefined
+            const isVoice = message.file.sendType === 'voice'
+            const button = isVoice ? wechatVoiceButton(this.currentVoiceAccount(),message.conversationWxId || message.wxId,message.id) : undefined
+            // A dev.29 deployment explicitly set to WeChat must not silently start uploading audio to Tencent.
+            const autoTencent = isVoice && configuration.autoTranscript && ['auto','tencent'].includes(config.VOICE_TRANSCRIPT_PROVIDER)
+                && config.TENCENT_SECRET_ID && config.TENCENT_SECRET_KEY
 
             const shouldUseTelegramApiForLargeFile = message.file.sendType === 'document' && message.file.file.length > TELEGRAM_BOT_API_UPLOAD_LIMIT
             const msgRes = shouldUseTelegramApiForLargeFile
@@ -538,14 +540,15 @@ export class TelegramBotClient extends AbstractClient {
                 }, {
                     parse_mode: 'HTML',
                     message_thread_id: message.threadId,
-                    reply_id: message.param?.reply_id
+                    reply_id: message.param?.reply_id,
+                    ...(button ? {inline_keyboard:[button]} : {})
                 }))
 
             messageEntity.tgBotMsgId = parseInt(msgRes.message_id + '')
             await this.messageService.createOrUpdate(messageEntity)
-            if (provider) {
+            if (autoTencent) {
                 // Detached edits are not part of the delivered audio's retry attempt.
-                const append = () => this.appendTranscript(message, messageEntity.tgBotMsgId,provider,account)
+                const append = () => this.appendTranscript(message, messageEntity.tgBotMsgId,button)
                 void (this.telegramSendAttempt ? this.telegramSendAttempt.exit(append) : append())
             }
             return {success: true}
@@ -564,20 +567,15 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     /** Runs after the audio is delivered; failure only leaves the caption unchanged. */
-    private async appendTranscript(message: BaseMessage, messageId: number,provider:'wechat'|'tencent',account?:string): Promise<void> {
+    private async appendTranscript(message: BaseMessage, messageId: number,button?:ReturnType<typeof wechatVoiceButton>): Promise<void> {
         try {
-            const current = () => provider !== 'wechat' || Boolean(account && account === this.currentVoiceAccount())
-            const text = provider === 'wechat'
-                ? await transcribeWechatVoice(account,message.conversationWxId || message.wxId,message.id,current)
-                : await SpeechService.getInstance().getTranscript(message.file.file)
+            const text = await SpeechService.getInstance().getTranscript(message.file.file)
             if (!text) return
             const caption = splitTelegramHtml(`${message.sender}\n${FormatUtils.escapeHtml(text)}`,1024)[0]
-            await this.sendTelegramRequest(message.chatId, async () => {
-                if(current())await this.messageSender.editAudio(message.chatId, messageId, caption)
-            })
+            await this.sendTelegramRequest(message.chatId, () => this.messageSender.editAudio(message.chatId, messageId, caption,button ? {inline_keyboard:[button]} : undefined))
         } catch {
             // Do not log audio, transcript text, or Axios errors containing private request bodies.
-            this.logger.warn(`语音转文字或字幕更新失败（${provider}），保留原语音`)
+            this.logger.warn('腾讯云自动转写或字幕更新失败，保留原语音')
         }
     }
 
@@ -1346,6 +1344,13 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private onBotAction(bot: Telegraf) {
+        bot.action(/^wvt:[a-f0-9]{32}$/,voiceClickHandler({
+            owner:async()=>(await this.configurationService.getConfig()).chatId,
+            account:()=>this.currentVoiceAccount(),
+            stored:(chat,id,thread)=>this.messageService.getByBotMsgId(chat,id,thread),
+            binding:(chat,thread)=>this.bindGroupService.resolveTelegram(chat,thread),
+            warn:reason=>this.logger.warn(`微信语音转文字：${reason}`),
+        }))
         bot.action(/^dl:/, ctx => this.handleDirectoryCallback(ctx, ctx.match.input))
         bot.action(/^(?:us|of|ro):/, ctx => this.handleDirectoryCallback(ctx, ctx.match.input))
         bot.action(/^rp(?:o|s|c|x)?:/, async ctx => handleRedPacketCallback(ctx,ctx.match.input,(await this.configurationService.getConfig()).chatId,
@@ -4000,6 +4005,10 @@ ${this.i18n.t('help.instructions')}`))
             }
         }
 
+        if(options.fileType === 'voice'){
+            const button = wechatVoiceButton(this.currentVoiceAccount(),options.conversationWxId,options.retryWxMsgId)
+            if(button)sendOptions.reply_markup = {inline_keyboard:[[button]]}
+        }
         const prepared = await prepareTelegramMedia({buff:fileBuffer,filename:options.fileName,fileType:options.fileType})
         // This direct retry path also uploads multipart through pinned Telegraf.
         if(sendOptions.reply_parameters)sendOptions.reply_parameters = JSON.stringify(sendOptions.reply_parameters)
@@ -4014,7 +4023,7 @@ ${this.i18n.t('help.instructions')}`))
         }
         if(options.caption === undefined)return send()
         return sendTelegramHtml(chatId,options.caption,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,send,()=>true,'botApi',
-            (sent,caption)=>client.telegram.editMessageCaption(chatId,sent.message_id,undefined,caption,{parse_mode:'HTML'}))
+            (sent,caption)=>client.telegram.editMessageCaption(chatId,sent.message_id,undefined,caption,{parse_mode:'HTML',reply_markup:sendOptions.reply_markup}))
     }
 
     private async editWechatMediaRetryMessage(

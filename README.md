@@ -124,7 +124,7 @@ Use `/chat` for chat and `/manage` for settings. Implemented features retain SSE
 
 Enter an OpenAI-compatible API URL and key, read the provider's model list, select a model, and test the connection before saving. The current model tools use the saved key; do not assume an unsaved replacement key is being tested. Save and review configuration when changing provider origin. Checks use a generic test prompt, never conversation history. `/ai` generates contextual reply suggestions; it does not automatically send them.
 
-Enable [automatic voice transcription](#voice-to-text) through WebUI or `/settings`, using the WeChat protocol service or Tencent Cloud ASR.
+Use the native WeChat transcription button below forwarded voice messages; see [Voice-to-Text](#voice-to-text).
 
 ### MCP access and installation
 
@@ -396,8 +396,8 @@ Starting with v6.0.15, directories use native Telegram RichMessage: click names 
 ## Voice-to-Text
 
 1. Point `BASE_API` at a logged-in WeChat protocol service with message storage enabled. Native transcription requires `wx2tg-server:v6.0.24` or later; `v6.0.25` or newer is recommended for the zero-buffer-ID fix.
-2. Set `VOICE_TRANSCRIPT_PROVIDER=wechat` in `.env` or WebUI and restart the bot. No Tencent credentials are needed. The default `auto` keeps Tencent Cloud when both credentials are configured and selects WeChat otherwise. `tencent` explicitly selects Tencent Cloud. A failure does not switch providers.
-3. Enable automatic voice transcription in `/settings` or WebUI. Voice messages are delivered first; the bot then edits the original caption. Native transcription submits only the account, conversation and message ID; the server needs access to the original SILK voice (up to 512 KiB).
+2. As the bot owner, tap **微信语音转文字** below a newly forwarded voice message. Only a click requests native recognition. No provider setting, Tencent credentials, or automatic transcription switch is required. The result replies to that voice. The server must have access to the original SILK voice (up to 512 KiB).
+3. Legacy Tencent Cloud automatic captions remain independent and require both credentials and the automatic transcription switch. An existing `wechat` provider selection does not enable Tencent Cloud.
 
 ## Obtaining `API_ID` and `API_HASH`
 

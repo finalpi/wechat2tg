@@ -88,6 +88,7 @@ function fixture({contacts = [], rooms = [], members = [], loggedIn = true, topi
     '../util/TelegramTopicUtils': require('../dist/util/TelegramTopicUtils'),
     '../base/BaseClient': {AbstractClient: class {static getSpyClient() {return hooks.missingClient ? undefined : wxClient}}},
     '../service/TelegramCommandHelper': commandHelper,
+    '../service/WechatVoiceButton': require('../dist/service/WechatVoiceButton'),
     '../service/WechatAccountClassificationService': {WechatAccountClassificationService: {getInstance: () => classification}},
     '../util/DirectoryPager': pagerModule,
     '../util/DirectoryPageDelivery': deliveryModule,

@@ -808,11 +808,11 @@ export class WeChatClient extends AbstractClient {
             case WxMessage.Type.Emoji:
             case WxMessage.Type.Voice:
                 try {
-                    this.logger.info(`开始下载微信媒体文件: wxMsgId=${msg.newMsgId}, msgId=${msg._msgId}, type=${msg.type()}, from=${msg.fromId}, to=${msg.toId}`)
+                    this.logger.debug(`开始下载微信媒体文件: type=${msg.type()}`)
                     filebox = await msg.toFileBox()
                     if(!filebox)throw new Error('下载结果为空')
                     fileBuff = await filebox.toBuffer()
-                    this.logger.info(`微信媒体文件下载完成: wxMsgId=${msg.newMsgId}, msgId=${msg._msgId}, fileName=${filebox?.name || ''}`)
+                    this.logger.debug(`微信媒体文件下载完成: type=${msg.type()}`)
                 } catch (e) {
                     // Axios errors can carry the complete request, including CDN credentials.
                     this.logger.error(`微信媒体文件下载失败: wxMsgId=${msg.newMsgId}, msgId=${msg._msgId}, type=${msg.type()}`)

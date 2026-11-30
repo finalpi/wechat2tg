@@ -78,7 +78,7 @@ export class TelegramApiMessageSender extends MessageSender {
         })
     }
 
-    async editAudio(chatId: string | number, msgId: string | number, caption: string): Promise<SendResult> {
+    async editAudio(chatId: string | number, msgId: string | number, caption: string, option?: Option): Promise<SendResult> {
         this.sendAction(Number(chatId), 'typing')
         const inputPeerChannelFromMessage = await this.sender.getInputEntity(chatId) || chatId
         const sendParam: messageMethods.EditMessageParams = {
@@ -86,6 +86,8 @@ export class TelegramApiMessageSender extends MessageSender {
             text: caption,
             parseMode: 'html'
         }
+        const buttons = telegramCallbackButtons(option?.inline_keyboard).map(button=>new Api.KeyboardButtonCallback({text:button.text,data:Buffer.from(button.callback_data)}))
+        if(buttons.length)sendParam.buttons = [buttons]
         return new Promise((resolve, reject) => {
             sendTelegramHtml(chatId,caption,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,
                 text=>this.sender.editMessage(inputPeerChannelFromMessage,{...sendParam,text}),()=>true,'mtproto',

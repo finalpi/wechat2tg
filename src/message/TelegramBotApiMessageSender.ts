@@ -46,12 +46,14 @@ export class TelegramBotApiMessageSender extends MessageSender {
         })
     }
 
-    editAudio(chatId: string | number, msgId: string | number, caption: string): Promise<SendResult> {
+    editAudio(chatId: string | number, msgId: string | number, caption: string, option?: Option): Promise<SendResult> {
         this.sendAction(Number(chatId), 'typing')
+        const buttons = telegramCallbackButtons(option?.inline_keyboard)
+        const extra = buttons.length ? {reply_markup:{inline_keyboard:[buttons]}} : {}
         return new Promise<SendResult>((resolve, reject) => {
             sendTelegramHtml(chatId,caption,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,
-                html=>this.sender.telegram.editMessageCaption(chatId,parseInt(msgId + ''),undefined,html,{parse_mode:'HTML'}),()=>true,'botApi',
-                (_message,html)=>this.sender.telegram.editMessageCaption(chatId,parseInt(msgId + ''),undefined,html,{parse_mode:'HTML'}))
+                html=>this.sender.telegram.editMessageCaption(chatId,parseInt(msgId + ''),undefined,html,{parse_mode:'HTML',...extra}),()=>true,'botApi',
+                (_message,html)=>this.sender.telegram.editMessageCaption(chatId,parseInt(msgId + ''),undefined,html,{parse_mode:'HTML',...extra}))
                 .then(() => {
                 resolve({message_id: msgId})
             }).catch(e => reject(e))

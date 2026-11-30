@@ -85,6 +85,7 @@ function fixture(customEmojiEnabled = false) {
     '../util/TelegramTopicUtils': topics, '../util/TelegramTextUtils': textUtils,
     '../util/TelegramIngressEmojiHistory': require('../dist/util/TelegramIngressEmojiHistory'),
     '../util/WechatLocation': locationUtils,
+    '../service/WechatVoiceButton': require('../dist/service/WechatVoiceButton'),
     '../util/WechatFileDownload': require('../dist/util/WechatFileDownload'),
     '../util/WechatFileNotice': require('../dist/util/WechatFileNotice'),
     '../util/SafeError': require('../dist/util/SafeError'),

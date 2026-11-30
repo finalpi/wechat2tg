@@ -1,10 +1,5 @@
 import {axiosInstance} from 'wx2tg-puppet/dist/utils/axiosInstance'
 
-export function transcriptProvider(mode:string, hasTencentCredentials:boolean): 'wechat' | 'tencent' | undefined {
-    if(mode === 'auto')return hasTencentCredentials ? 'tencent' : 'wechat'
-    if(mode === 'wechat' || (mode === 'tencent' && hasTencentCredentials))return mode
-}
-
 const request = async (body:string, timeout:number) => (await axiosInstance.post('/Tools/VoiceToText',body,{
     timeout, headers:{'Content-Type':'application/json'}, transformRequest:[value=>value],
     maxRedirects:0, maxContentLength:256 * 1024,
