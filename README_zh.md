@@ -25,7 +25,7 @@
 
 **登录顺序：** 配好 Bot → 在机器人私聊发送 `/login` → 按提示完成 Telegram 个人账号登录（已有可用会话则跳过）→ 扫码或确认微信登录。Telegram 要求验证码不代表 Bot Token 或 API ID / Hash 配错了。大文件传输用的是 Bot 自己的 MTProto 会话，不依赖个人账号来传文件。
 
-当前正式版：**v6.0.41**。正式版、开发版变更与升级说明见 [发行说明](docs/releases.md)。交流：[Telegram 用户群](https://t.me/+AD02MEZa-og3ZGY1)。
+当前正式版：**v6.1.0**。正式版、开发版变更与升级说明见 [发行说明](docs/releases.md)。交流：[Telegram 用户群](https://t.me/+AD02MEZa-og3ZGY1)。
 
 ## 目前能做什么、不能做什么
 

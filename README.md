@@ -25,7 +25,7 @@ A self-hosted bridge for sending and receiving WeChat messages through Telegram.
 
 **Login order:** configure the bot → send `/login` in its private chat → complete Telegram user sign-in if prompted → scan or confirm the WeChat login. A Telegram code prompt does not mean that the Bot Token or API ID/hash is wrong. Large-file transfer uses the bot's own MTProto session, not the personal account.
 
-Current stable release: **v6.0.41**. See the [release notes and upgrade guidance](docs/releases.md) for stable and development builds. Community: [Telegram group](https://t.me/+AD02MEZa-og3ZGY1).
+Current stable release: **v6.1.0**. See the [release notes and upgrade guidance](docs/releases.md) for stable and development builds. Community: [Telegram group](https://t.me/+AD02MEZa-og3ZGY1).
 
 ## What works and what does not
 
