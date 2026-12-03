@@ -27,6 +27,7 @@ export class BotMTProtoClient extends AbstractClient {
     }
 
     private static instance: BotMTProtoClient
+    private handlersAttached = false
 
     protected readonly apiId: number | undefined
     protected readonly apiHash: string | undefined
@@ -67,26 +68,31 @@ export class BotMTProtoClient extends AbstractClient {
                 client: clientFactory.create('botMTPClient')
             })
         }
-        this.client.start({
-            botAuthToken: config.BOT_TOKEN,
-        }).then(async () => {//
+        try {
+            await this.client.start({
+                botAuthToken: config.BOT_TOKEN,
+            })
             this.hasLogin = true
-            this.client?.addEventHandler(async event => {
-                // let id = event.peer?.id
-                // this.logInfo(`Deleted message: ${event.inputChat}`)
-                for (const deletedId of event.deletedIds) {
-                    const msg = await MessageService.getInstance().getByBotMsgId(undefined, deletedId)
-                    if (!msg) {
-                        return
+            if (!this.handlersAttached) {
+                this.handlersAttached = true
+                this.client?.addEventHandler(async event => {
+                    // Telegram omits the peer for some delete events. IDs alone are not globally unique.
+                    const chatId = Number(event.chatId?.toString())
+                    if (!Number.isSafeInteger(chatId) || !chatId) return
+                    for (const deletedId of event.deletedIds) {
+                        const msg = await MessageService.getInstance().getByBotMsgId(chatId, deletedId)
+                        if (!msg || msg.chatId !== chatId) continue
+                        const wxClient: WeChatClient = BotMTProtoClient.getSpyClient('wxClient') as WeChatClient
+                        if (!wxClient?.wxInfo?.wxid || wxClient.wxInfo.wxid !== msg.wxSenderId) continue
+                        await wxClient.revokeMessage(msg)
                     }
-                    const wxClient: WeChatClient = BotMTProtoClient.getSpyClient('wxClient') as WeChatClient
-                    if (wxClient.wxInfo.wxid !== msg.wxSenderId) {
-                        return
-                    }
-                    await wxClient.revokeMessage(msg)
-                }
-            }, new DeletedMessage({}))
-        })
-        return true
+                }, new DeletedMessage({}))
+            }
+            return true
+        } catch (error) {
+            this.hasLogin = false
+            console.error('BotMTProtoClient login failed:', error)
+            return false
+        }
     }
 }

@@ -120,20 +120,39 @@ export const messagesApi = {
   upload: async (token: string, file: File, voice: boolean): Promise<MediaFile> => {
     if (!file.size) throw new Error('文件为空。')
     if (file.size > 50 * 1024 * 1024) throw new Error('文件不能超过 50 MB。')
-    const response = await fetch(`/api/media?${query({name: file.name, type: voice ? 'voice' : 'auto'})}`, {
-      method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream'}, body: file,
-    })
+    let response: Response
+    try {
+      response = await fetch(`/api/media?${query({name: file.name, type: voice ? 'voice' : 'auto'})}`, {
+        method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream'}, body: file,
+      })
+    } catch {
+      throw new ApiError('无法连接服务，请检查网络。', 'networkError', 0)
+    }
     if (!response.ok) {
       const body = await response.json().catch(() => ({}))
-      throw new ApiError(body.error || 'uploadFailed', body.error, response.status)
+      const fallback = response.status === 401 ? 'unauthorized' : response.status === 413 ? 'mediaTooLarge' : 'uploadFailed'
+      const code = typeof body?.error === 'string' && body.error ? body.error : fallback
+      throw new ApiError(code, code, response.status)
     }
-    return response.json()
+    try {
+      return await response.json()
+    } catch {
+      throw new ApiError('uploadFailed', 'uploadFailed', response.status)
+    }
   },
   blob: async (token: string, path: string, signal?: AbortSignal) => {
-    const response = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, signal})
+    let response: Response
+    try {
+      response = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, signal})
+    } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') throw e
+      throw new ApiError('无法连接服务，请检查网络。', 'networkError', 0)
+    }
     if (!response.ok) {
       const body = await response.json().catch(() => ({}))
-      throw new ApiError(body.error || 'mediaMissing', body.error, response.status)
+      const fallback = response.status === 401 ? 'unauthorized' : 'mediaMissing'
+      const code = typeof body?.error === 'string' && body.error ? body.error : fallback
+      throw new ApiError(code, code, response.status)
     }
     return response.blob()
   },

@@ -55,8 +55,9 @@ export function installTelegramPollingHealth(telegram: Pick<Telegram, 'callApi'>
     let lastWarningAt = -Infinity, staleWarning = false
     const requests = new Set<AbortController>()
     const notify = () => {try {options.onChange()} catch { /* Monitoring cannot break polling. */ }}
+    const progressAt = () => Math.max(lastSuccessAt ?? 0, startedAt)
     const snapshot = (): TelegramPollingSnapshot => {
-        const stale = clock.now() - (lastSuccessAt ?? startedAt) >= staleMs
+        const stale = clock.now() - progressAt() >= staleMs
         const state = !active ? 'stopped' : failures ? 'retrying' : stale ? 'stalled' : lastSuccessAt === null ? 'starting' : 'healthy'
         return {state, healthy: state === 'healthy', inFlight, lastAttemptAt, lastSuccessAt, lastFailureAt,
             lastError, consecutiveFailures: failures, lastDurationMs, requestTimeoutMs: timeoutMs}
@@ -71,7 +72,7 @@ export function installTelegramPollingHealth(telegram: Pick<Telegram, 'callApi'>
             staleWarning = true
             options.logger.warn('Telegram getUpdates 进度停滞：超过 ' + staleMs / 1000 + ' 秒没有成功拉取更新；请检查轮询或消息处理耗时')
             notify()
-        }, Math.max(0, (lastSuccessAt ?? startedAt) + staleMs - clock.now()))
+        }, Math.max(0, progressAt() + staleMs - clock.now()))
         staleTimer.unref?.()
     }
     const start = () => {
@@ -88,7 +89,7 @@ export function installTelegramPollingHealth(telegram: Pick<Telegram, 'callApi'>
         requests.add(controller)
         const cancel = () => controller.abort()
         upstream?.addEventListener('abort', cancel, {once: true})
-        const polling = Number((payload as {timeout?: number}).timeout) > 0
+        const polling = Number((payload as {timeout?: number} | undefined)?.timeout) > 0
         const began = clock.now()
         if (polling && active) {lastAttemptAt = began;inFlight = true;notify()}
         let expired = false

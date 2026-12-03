@@ -24,6 +24,7 @@ export interface ComposerDraft {
   inlineMentions?: InlineMention[]
   attempt?: {parts: SendMessage[]; next: number} | null
   inFlight?: boolean
+  error?: string
 }
 
 export function MessageComposer({token, contact, online, quote, draft, onClearQuote, onSent, onAuthError, offlineReason}: {
@@ -36,7 +37,7 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
   const [focusAfterSend, setFocusAfterSend] = useState(false)
-  const [error, setError] = useState('')
+  const [error, setError] = useState(draft.error || '')
   const [pending, setPending] = useState(Boolean(draft.attempt))
   const attempt = useRef<ComposerDraft['attempt']>(draft.attempt)
   const [showMembers, setShowMembers] = useState(false)
@@ -170,7 +171,7 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
 
   const submit = async () => {
     if (busyRef.current || draft.inFlight || !online || (!attempt.current && !body.trim() && !file)) return
-    busyRef.current = true; draft.inFlight = true; setBusy(true); setError('')
+    busyRef.current = true; draft.inFlight = true; draft.error = ''; setBusy(true); setError('')
     setFocusAfterSend(false)
     try {
       if (!attempt.current) {
@@ -193,13 +194,16 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
         onSent(row)
       }
       attempt.current = null
-      Object.assign(draft, {body: '', quote: null, file: null, voice: false, selected: [], all: false, inlineMentions: [], attempt: null})
+      Object.assign(draft, {body: '', quote: null, file: null, voice: false, selected: [], all: false, inlineMentions: [], attempt: null, error: ''})
       if (!mounted.current) return
       selection.current = {start: 0, end: 0}
       setFocusAfterSend(true)
       setPending(false); setBody(''); setFile(null); setVoice(false); setSelected([]); setAll(false); setInlineMentions([]); setShowMembers(false); setMentionTarget(null); setShowEmoji(false); onClearQuote()
     } catch (e) {
-      if (mounted.current) {setError(messageError(e)); setPending(Boolean(attempt.current)); onAuthError(e)}
+      const text = messageError(e)
+      draft.error = text
+      onAuthError(e)
+      if (mounted.current) {setError(text); setPending(Boolean(attempt.current))}
     } finally {busyRef.current = false; draft.inFlight = false; if (mounted.current) setBusy(false)}
   }
 
@@ -212,11 +216,12 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
       attempt.current = draft.attempt
       setPending(Boolean(draft.attempt)); setBody(draft.body || ''); setFile(draft.file || null)
       setSelected(draft.selected || []); setAll(draft.all || false); setVoice(draft.voice || false)
-      setInlineMentions(draft.inlineMentions || [])
+      setInlineMentions(draft.inlineMentions || []); setError(draft.error || '')
+      if (!draft.quote) onClearQuote()
       update(value => value + 1); window.clearInterval(timer)
     }, 200)
     return () => window.clearInterval(timer)
-  }, [draft])
+  }, [draft, onClearQuote])
   const locked = busy || pending || Boolean(draft.inFlight)
   useLayoutEffect(() => {
     if (locked || !focusAfterSend) return

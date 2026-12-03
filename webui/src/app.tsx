@@ -25,7 +25,7 @@ import {AvatarCacheProvider} from '@/features/message-content'
 import {useChatPreferences} from '@/lib/chat-preferences'
 import {usePwa} from '@/lib/use-pwa'
 import {useWorkspaceRoute,useWorkspaceViewport,editorsAllowReload} from '@/lib/workspace'
-import {telegramLaunch, loadTelegramSDK, connectTelegramAppearance} from '@/lib/telegram-mini-app'
+import {telegramLaunch, loadTelegramSDK, connectTelegramAppearance, clearLaunchCredentials} from '@/lib/telegram-mini-app'
 import type {ComposerDraft} from '@/features/message-composer'
 import {ArrowLeftRight, LogOut, MessageSquare, Moon, Sun} from 'lucide-react'
 
@@ -146,11 +146,18 @@ function Workspace({token, theme, onToggleTheme, onLogout, miniApp = false}: {
   const pwa = usePwa({enabled:!miniApp,canReload:()=>!busy && !Object.keys(draft).length && editorsAllowReload()})
   useEffect(() => {
     if (!miniApp || chatOnly) return
-    const back = window.Telegram?.WebApp?.BackButton
+    let disposed = false
+    let activeBack: {show(): void; hide(): void; onClick(handler: () => void): void; offClick(handler: () => void): void} | undefined
     const onBack = () => navigate(true)
-    back?.show();back?.onClick(onBack)
-    return () => {back?.offClick(onBack); back?.hide()}
-  }, [miniApp, chatOnly])
+    const bind = (back?: typeof activeBack) => {
+      if (disposed || !back) return
+      activeBack = back
+      back.show(); back.onClick(onBack)
+    }
+    if (window.Telegram?.WebApp?.BackButton) bind(window.Telegram.WebApp.BackButton)
+    else void loadTelegramSDK().then(app => bind(app.BackButton)).catch(() => undefined)
+    return () => {disposed = true; activeBack?.offClick(onBack); activeBack?.hide()}
+  }, [miniApp, chatOnly, navigate])
 
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
@@ -182,7 +189,7 @@ function Workspace({token, theme, onToggleTheme, onLogout, miniApp = false}: {
     if (busy) return
     const saved = snapshot?.values[field.key]
     const next = {...draft}
-    if (String(value) === String(saved) && field.type !== 'password') delete next[field.key]
+    if (String(value) === String(saved ?? '') && field.type !== 'password') delete next[field.key]
     else if (field.type === 'password' && value === '') delete next[field.key]
     else next[field.key] = value
     setDraft(next)
@@ -404,7 +411,9 @@ export default function App() {
     if (!launch.isMiniApp) return
     let disposed = false
     let cleanup: (() => void) | undefined
-    loadTelegramSDK().then(app => {if (!disposed) cleanup = connectTelegramAppearance(app, setTheme)}).catch(() => undefined)
+    loadTelegramSDK()
+      .then(app => {if (!disposed) cleanup = connectTelegramAppearance(app, setTheme)})
+      .catch(() => {clearLaunchCredentials()})
     return () => {disposed = true; cleanup?.()}
   }, [])
 

@@ -1,4 +1,4 @@
-import {Fragment, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode} from 'react'
+import {Fragment, createContext, memo, useCallback, useContext, useEffect, useMemo, useState, type ReactNode} from 'react'
 import {Users} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {messagesApi, type ChatMessage, type Transcript} from '@/lib/messages-api'
@@ -24,40 +24,44 @@ export function safeLink(url?: string) {
 }
 
 /** Telegram's small HTML subset, rendered as React nodes rather than injected markup. */
-export function MessageText({body, format}: {body: string; format?: string}) {
-  if (format !== 'telegram_html') return <span className="whitespace-pre-wrap break-words">{emojiText(body)}</span>
-  const document = new DOMParser().parseFromString(body, 'text/html')
-  const render = (node: Node, key: number): ReactNode => {
-    if (node.nodeType === Node.TEXT_NODE) return emojiText(node.textContent || '')
-    if (!(node instanceof Element)) return null
-    const children = Array.from(node.childNodes).map(render)
-    switch (node.tagName.toLowerCase()) {
-      case 'b': case 'strong': return <strong key={key}>{children}</strong>
-      case 'i': case 'em': return <em key={key}>{children}</em>
-      case 'u': return <u key={key}>{children}</u>
-      case 's': case 'del': return <s key={key}>{children}</s>
-      case 'code': return <code key={key}>{node.textContent}</code>
-      case 'pre': return <pre key={key} className="overflow-x-auto whitespace-pre-wrap">{node.textContent}</pre>
-      case 'blockquote': return <blockquote key={key} className="border-l-2 pl-3">{children}</blockquote>
-      case 'br': return <br key={key} />
-      case 'img': {
+export const MessageText = memo(function MessageText({body, format}: {body: string; format?: string}) {
+  const rendered = useMemo<ReactNode>(() => {
+    if (format !== 'telegram_html') return emojiText(body)
+    const document = new DOMParser().parseFromString(body, 'text/html')
+    const render = (node: Node, key: number): ReactNode => {
+      if (node.nodeType === Node.TEXT_NODE) return emojiText(node.textContent || '')
+      if (!(node instanceof Element)) return null
+      const tag = node.tagName.toLowerCase()
+      if (tag === 'script' || tag === 'style' || tag === 'iframe') return null
+      if (tag === 'code') return <code key={key}>{node.textContent}</code>
+      if (tag === 'pre') return <pre key={key} className="overflow-x-auto whitespace-pre-wrap">{node.textContent}</pre>
+      if (tag === 'br') return <br key={key} />
+      if (tag === 'img') {
         const src = node.getAttribute('src') || ''
         const alt = node.getAttribute('alt') || ''
         return /^\/assets\/wechat-emoji\/emoji-[a-f0-9]{16}\.(png|webp)$/.test(src)
           ? <img key={key} src={src} alt={alt} className="inline-block size-5 align-text-bottom" /> : alt
       }
-      case 'a': {
-        const href = safeLink(node.getAttribute('href') || '')
-        return href ? <a key={key} href={href} target="_blank" rel="noopener noreferrer" className="underline">{children}</a> : <Fragment key={key}>{children}</Fragment>
+      const children = Array.from(node.childNodes).map(render)
+      switch (tag) {
+        case 'b': case 'strong': return <strong key={key}>{children}</strong>
+        case 'i': case 'em': return <em key={key}>{children}</em>
+        case 'u': return <u key={key}>{children}</u>
+        case 's': case 'del': return <s key={key}>{children}</s>
+        case 'blockquote': return <blockquote key={key} className="border-l-2 pl-3">{children}</blockquote>
+        case 'a': {
+          const href = safeLink(node.getAttribute('href') || '')
+          return href ? <a key={key} href={href} target="_blank" rel="noopener noreferrer" className="underline">{children}</a> : <Fragment key={key}>{children}</Fragment>
+        }
+        default: return <Fragment key={key}>{children}</Fragment>
       }
-      case 'script': case 'style': case 'iframe': return null
-      default: return <Fragment key={key}>{children}</Fragment>
     }
-  }
-  return <span className="whitespace-pre-wrap break-words">{Array.from(document.body.childNodes).map(render)}</span>
-}
+    return Array.from(document.body.childNodes).map(render)
+  }, [body, format])
+  return <span className="whitespace-pre-wrap break-words">{rendered}</span>
+})
 
-type AvatarEntry = {controller:AbortController; promise:Promise<Blob|null>}
+type AvatarEntry = {controller:AbortController; promise:Promise<string>; url?:string; disposed?:boolean}
 const AvatarCache = createContext<Map<string,AvatarEntry>|null>(null)
 const AvatarRefresh = createContext<()=>void>(()=>undefined)
 export const useRefreshAvatars = ()=>useContext(AvatarRefresh)
@@ -65,11 +69,14 @@ export function AvatarCacheProvider({token,children}:{token:string;children:Reac
   const [revision,setRevision] = useState(0)
   const refresh = useCallback(()=>setRevision(value=>value+1),[])
   const cache = useMemo(()=>new Map<string,AvatarEntry>(),[token,revision])
-  useEffect(()=>()=>{cache.forEach(entry=>entry.controller.abort());cache.clear()},[cache])
+  useEffect(()=>()=>{
+    cache.forEach(entry=>{entry.disposed = true;entry.controller.abort();if(entry.url)URL.revokeObjectURL(entry.url)})
+    cache.clear()
+  },[cache])
   return <AvatarRefresh.Provider value={refresh}><AvatarCache.Provider value={cache}>{children}</AvatarCache.Provider></AvatarRefresh.Provider>
 }
 
-export function ContactAvatar({token, wxId, name, available, group = false, roomId}: {token: string; wxId: string; name: string; available?: boolean; group?: boolean;roomId?:string}) {
+export const ContactAvatar = memo(function ContactAvatar({token, wxId, name, available, group = false, roomId}: {token: string; wxId: string; name: string; available?: boolean; group?: boolean;roomId?:string}) {
   const cache = useContext(AvatarCache)
   const [url, setUrl] = useState('')
   useEffect(() => {
@@ -79,21 +86,47 @@ export function ContactAvatar({token, wxId, name, available, group = false, room
     let entry = cache?.get(path)
     if (!entry) {
       const controller = new AbortController()
-      entry = {controller,promise:messagesApi.blob(token,path,controller.signal).catch(()=>null)}
-      if (cache) {if(cache.size>=512)cache.delete(cache.keys().next().value!);cache.set(path,entry)}
+      const created: AvatarEntry = {
+        controller,
+        promise: messagesApi.blob(token, path, controller.signal).then(blob => {
+          if (created.disposed) return ''
+          const objectUrl = URL.createObjectURL(blob)
+          created.url = objectUrl
+          return objectUrl
+        }).catch(() => {
+          if (cache?.get(path) === created) cache.delete(path)
+          return ''
+        }),
+      }
+      entry = created
+      if (cache) {
+        if (cache.size >= 512) {
+          const oldestKey = cache.keys().next().value!
+          const oldest = cache.get(oldestKey)
+          if (oldest) {oldest.disposed = true; oldest.controller.abort(); if (oldest.url) URL.revokeObjectURL(oldest.url)}
+          cache.delete(oldestKey)
+        }
+        cache.set(path, entry)
+      }
     }
-    let objectUrl = '', disposed = false
-    entry.promise.then(blob => {
-      if (disposed || !blob) return
-      objectUrl = URL.createObjectURL(blob)
+    let disposed = false
+    entry.promise.then(objectUrl => {
+      if (disposed || !objectUrl) return
       setUrl(objectUrl)
     })
-    return () => {disposed=true;if(!cache)entry.controller.abort();if(objectUrl)URL.revokeObjectURL(objectUrl)}
+    return () => {
+      disposed = true
+      if (!cache) {
+        entry.disposed = true
+        entry.controller.abort()
+        if (entry.url) URL.revokeObjectURL(entry.url)
+      }
+    }
   }, [token, wxId, available, roomId, cache])
   return <span role="img" aria-label={`${name || '联系人'}的头像`} className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-secondary text-sm font-medium text-secondary-foreground">
     {url ? <img src={url} alt="" onError={()=>setUrl('')} className="size-full object-cover" /> : group ? <Users className="size-4" /> : Array.from(name || '?')[0]}
   </span>
-}
+})
 
 function TranscriptView({token, messageId, transcript}: {token: string; messageId: number; transcript: Transcript}) {
   const referencedFiles = new Set(transcript.entries?.map(entry => entry.attachmentId).filter(Boolean))
@@ -115,7 +148,7 @@ function TranscriptView({token, messageId, transcript}: {token: string; messageI
   </details>
 }
 
-export function MessageBody({token, message, onLocate}: {token: string; message: ChatMessage; onLocate: (target: {id?: number; remoteId?: string}) => void}) {
+export const MessageBody = memo(function MessageBody({token, message, onLocate}: {token: string; message: ChatMessage; onLocate: (target: {id?: number; remoteId?: string}) => void}) {
   const mediaLabels: Record<string, string> = {image: '图片', emoji: '表情', video: '视频', voice: '语音', audio: '音频', file: '文件'}
   const quote = message.details?.replyTo
   const articles = message.details?.articles?.length ? message.details.articles : (message.details?.url || message.type==='link' && message.details?.title ? [message.details!] : [])
@@ -133,4 +166,4 @@ export function MessageBody({token, message, onLocate}: {token: string; message:
     {message.details?.attachmentUnavailable && <span className="text-xs text-muted-foreground">附件暂不可用。</span>}
     {!message.transcript && message.transcriptAttachments?.map(file => <MediaAttachment key={`${file.path}-${file.id}`} token={token} messageId={message.id} kind={file.type} transcriptPath={file.path} attachmentId={String(file.id)} title={file.title || file.name} />)}
   </div>
-}
+})

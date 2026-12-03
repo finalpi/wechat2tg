@@ -48,6 +48,7 @@ function parseParams(raw:string):Record<string,unknown>|null {
 }
 function Parameters({raw,onChange}:{raw:string;onChange:(raw:string)=>void}) {
   const values=parseParams(raw)
+  const [draftNumbers,setDraftNumbers]=useState<Record<string,string>>({})
   const names:Record<string,string>={keyword:'函数关键词',entry:'报名内容',reply:'回复内容'}
   if(!values)return <FieldError>参数格式不正确，请在高级设置中修正 JSON 对象。</FieldError>
   const fields=Object.entries(values).filter(([,value])=>['string','number','boolean'].includes(typeof value))
@@ -55,7 +56,10 @@ function Parameters({raw,onChange}:{raw:string;onChange:(raw:string)=>void}) {
     {fields.map(([key,value],index)=><Field key={key} orientation={typeof value==='boolean'?'horizontal':'vertical'}>
       <FieldLabel htmlFor={`automation-param-${index}`}>{names[key] || key}</FieldLabel>
       {typeof value==='boolean'?<Switch id={`automation-param-${index}`} checked={value} onCheckedChange={next=>onChange(JSON.stringify({...values,[key]:next},null,2))} />:
-        <Input id={`automation-param-${index}`} type={typeof value==='number'?'number':'text'} value={String(value)} onChange={e=>{const next=typeof value==='number'?Number(e.target.value):e.target.value;if(typeof next==='number' && (!e.target.value || !Number.isFinite(next)))return;onChange(JSON.stringify({...values,[key]:next},null,2))}} />}
+        typeof value==='number'?<Input id={`automation-param-${index}`} type="number" value={Object.prototype.hasOwnProperty.call(draftNumbers,key)?draftNumbers[key]:String(value)}
+          onChange={e=>{const rawInput=e.target.value;setDraftNumbers(prev=>({...prev,[key]:rawInput}));if(!rawInput)return;const next=Number(rawInput);if(Number.isFinite(next))onChange(JSON.stringify({...values,[key]:next},null,2))}}
+          onBlur={()=>{setDraftNumbers(prev=>{const next={...prev};delete next[key];return next})}} />:
+        <Input id={`automation-param-${index}`} type="text" value={String(value)} onChange={e=>onChange(JSON.stringify({...values,[key]:e.target.value},null,2))} />}
     </Field>)}
     <FieldDescription>{fields.length?'普通参数直接填写；新增或复杂参数可在高级设置中编辑。':'没有普通参数。需要传参时，可在高级设置中添加 JSON 参数。'}</FieldDescription>
   </FieldGroup>
@@ -106,8 +110,21 @@ export function AutomationPanel({token}:{token:string}) {
     }
     finally {busyRef.current=false;setBusy(false)}
   }
+  const [loadNonce,setLoadNonce] = useState(0)
   const reload = ()=>perform(async()=>{const next=await request<Metadata>('/api/automation',token);setMeta(next);return next})
-  useEffect(()=>{void request<Metadata>('/api/automation',token).then(next=>{setMeta(next);if(next.scripts[0]){setScriptId(next.scripts[0].id);setName(next.scripts[0].name);setSource(next.scripts[0].draft)}else setSource(next.templates.solitaire);const fresh=newRule(next.scripts.find(s=>s.versions.length),next);ruleBaseline.current=JSON.stringify(fresh);setRule(fresh);setParams(JSON.stringify(fresh.params,null,2))}).catch(e=>setError(e.message))},[token])
+  useEffect(()=>{
+    const controller = new AbortController()
+    setError('')
+    void request<Metadata>('/api/automation',token,{signal:controller.signal}).then(next=>{
+      if(controller.signal.aborted)return
+      setMeta(next)
+      if(next.scripts[0]){setScriptId(next.scripts[0].id);setName(next.scripts[0].name);setSource(next.scripts[0].draft)}
+      else setSource(next.templates.solitaire)
+      const fresh=newRule(next.scripts.find(s=>s.versions.length),next)
+      ruleBaseline.current=JSON.stringify(fresh);setRule(fresh);setParams(JSON.stringify(fresh.params,null,2))
+    }).catch(e=>{if(!controller.signal.aborted)setError(e instanceof Error ? e.message : '加载失败')})
+    return ()=>controller.abort()
+  },[token,loadNonce])
   const ruleDirty = JSON.stringify({...rule,params:parseParams(params) || params})!==ruleBaseline.current
   useEffect(()=>{if(!dirty && !ruleDirty && !busy)return;const warn=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue=''};window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn)},[dirty,ruleDirty,busy])
   const mutate = async (body:Record<string,unknown>)=>{
@@ -116,11 +133,11 @@ export function AutomationPanel({token}:{token:string}) {
   }
   const chooseScript = (id:string)=>{
     if(dirty && !window.confirm('放弃未保存的函数草稿？'))return
-    const script=meta?.scripts.find(s=>s.id===id);setScriptId(id);setName(script?.name || '新函数');setSource(script?.draft || meta?.templates.solitaire || '')
+    const script=meta?.scripts.find(s=>s.id===id);setScriptId(script ? id : '');setName(script?.name || '新函数');setSource(script?.draft || meta?.templates.solitaire || '')
   }
   const chooseRule = (id:string)=>{
     const saved=meta?.rules.find(r=>r.id===id)
-    setRuleId(id);setError('');setScopeIssues([]);setNotice('');setResult('')
+    setRuleId(saved ? id : '');setError('');setScopeIssues([]);setNotice('');setResult('')
     if(saved){const {id:ignored,version,failures,lastRun,daily,...input}=saved;void ignored;void version;void failures;void lastRun;void daily;ruleBaseline.current=JSON.stringify(input);setRule(input);setParams(JSON.stringify(saved.params,null,2))}
     else if(meta){const fresh=newRule(meta.scripts.find(s=>s.id===scriptId && s.versions.length) || meta.scripts.find(s=>s.versions.length),meta);ruleBaseline.current=JSON.stringify(fresh);setRule(fresh);setParams(JSON.stringify(fresh.params,null,2))}
   }
@@ -158,7 +175,7 @@ export function AutomationPanel({token}:{token:string}) {
     const solitaire=scope.source==='wechat' && rule.trigger!=='message.received' && (rule.trigger==='solitaire.received' || meta?.scripts.find(s=>s.id===rule.scriptId)?.draft.includes('api.solitaire'))
     setEvent(JSON.stringify({...cleanScope(scope),id:'sample-message',type:solitaire?'solitaire.received':'message.received',text:String(parseParams(params)?.keyword || rule.keyword || (solitaire?'#接龙 午餐':'帮助')),sender:{id:'sample-user',name:'测试成员'},timestamp:Date.now(),self:false,...(solitaire?{solitaire:{id:'sample-round',title:String(parseParams(params)?.keyword || rule.keyword || '#接龙 午餐'),messageId:'9007199254740993123'}}:{})},null,2))
   }
-  if(!meta)return <div className="flex flex-col gap-3">{error?<Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>:<Spinner />}</div>
+  if(!meta)return <div className="flex flex-col gap-3">{error?<><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert><Button variant="outline" className="self-start" onClick={()=>setLoadNonce(v=>v+1)}>重试</Button></>:<Spinner />}</div>
   return <Card>
     <CardHeader><div className="flex flex-wrap items-center justify-between gap-2"><CardTitle>群消息自动化 <Badge variant="outline">开发版</Badge></CardTitle><Button variant="outline" disabled={busy} onClick={()=>void reload()}>刷新配置与记录</Button></div><CardDescription>选群 → 选择触发条件 → 执行函数。默认只预览，确认后再开启实际执行。</CardDescription></CardHeader>
     <CardContent className="flex min-w-0 flex-col gap-4">
@@ -173,7 +190,7 @@ export function AutomationPanel({token}:{token:string}) {
             <Field><FieldLabel htmlFor="automation-name">函数名称</FieldLabel><Input id="automation-name" value={name} onChange={e=>setName(e.target.value)} maxLength={100} /></Field>
             <div className="flex flex-wrap gap-2"><Button variant="outline" onClick={()=>setSource(meta.templates.solitaire)}>插入自动接龙模板</Button><Button variant="outline" onClick={()=>setSource(meta.templates.reply)}>插入关键词回复模板</Button>{current && current.versions.length>1 && <Button variant="outline" onClick={()=>{if(current)setSource(current.versions[current.versions.length-2].source)}}>上一版恢复为草稿</Button>}</div>
             <Field><FieldLabel htmlFor="automation-source">JavaScript 函数 {dirty && '· 未保存'}</FieldLabel><Textarea id="automation-source" spellCheck={false} className="min-h-72 font-mono" value={source} onChange={e=>setSource(e.target.value)} /><FieldDescription>ES Module：export default async function handler(event, api, params)。无文件、网络、Token、系统命令和 npm 包访问；只有经过授权的接口。</FieldDescription></Field>
-            <div className="flex flex-wrap gap-2"><Button onClick={()=>void perform(async()=>{const old=new Set(meta.scripts.map(s=>s.id));const next=await mutate({operation:'saveScript',script:{...(scriptId?{id:scriptId}:{}),name,source}});if(!scriptId)setScriptId(next.scripts.find(s=>!old.has(s.id))?.id || '')},'草稿已保存；线上版本未改变。')}>保存草稿</Button><Button variant="secondary" disabled={!scriptId || dirty} onClick={()=>{if(window.confirm('发布这个函数版本？引用它的规则会被暂停并切回预览，需要重新授权启用。'))void perform(()=>mutate({operation:'publishScript',id:scriptId}),'已发布新版本，关联规则已暂停。')}}>发布函数版本</Button><Button variant="outline" disabled={!scriptId} onClick={()=>{if(window.confirm('删除此函数？被规则引用的函数不能删除。'))void perform(async()=>{await mutate({operation:'deleteScript',id:scriptId});setScriptId('')})}}>删除函数</Button></div>
+            <div className="flex flex-wrap gap-2"><Button onClick={()=>void perform(async()=>{const old=new Set(meta.scripts.map(s=>s.id));const next=await mutate({operation:'saveScript',script:{...(scriptId?{id:scriptId}:{}),name,source}});if(!scriptId)setScriptId(next.scripts.find(s=>!old.has(s.id))?.id || '')},'草稿已保存；线上版本未改变。')}>保存草稿</Button><Button variant="secondary" disabled={!scriptId || dirty} onClick={()=>{if(window.confirm('发布这个函数版本？引用它的规则会被暂停并切回预览，需要重新授权启用。'))void perform(()=>mutate({operation:'publishScript',id:scriptId}),'已发布新版本，关联规则已暂停。')}}>发布函数版本</Button><Button variant="outline" disabled={!scriptId} onClick={()=>{if(window.confirm('删除此函数？被规则引用的函数不能删除。'))void perform(async()=>{const next=await mutate({operation:'deleteScript',id:scriptId});const first=next.scripts[0];setScriptId(first?.id || '');setName(first?.name || '新函数');setSource(first?.draft || '')})}}>删除函数</Button></div>
             <FieldSet><FieldLegend>AI 辅助编写</FieldLegend><FieldDescription>复制完整接口提示词给任意 AI；或使用「AI 配置」里保存的模型生成草稿。生成时只发送你的需求和接口文档，不附带聊天记录、账号令牌或已有脚本，也不会自动发布。</FieldDescription><Field><FieldLabel htmlFor="automation-requirement">我要实现的操作</FieldLabel><Textarea id="automation-requirement" value={requirement} maxLength={4000} placeholder="例如：收到标题含午餐的微信接龙时，按 params.entry 参加；没有稳定标识则停止。" onChange={e=>setRequirement(e.target.value)} /></Field><div className="flex flex-wrap gap-2"><Button variant="outline" onClick={()=>void perform(async()=>{setShowPrompt(true);if(navigator.clipboard)await navigator.clipboard.writeText(meta.prompt+requirement)},'提示词已展开，可复制给 AI。')}>复制 AI 提示词</Button><Button variant="outline" disabled={!requirement.trim()} onClick={()=>void perform(async()=>{const generated=await request<{source:string}>('/api/automation/generate',token,{method:'POST',body:JSON.stringify({requirement})});setSource(generated.source)},'AI 已生成未保存草稿，请检查并模拟测试；尚未发布或启用。')}>用配置的 AI 生成草稿</Button></div>{showPrompt && <Textarea aria-label="完整 AI 提示词" readOnly className="min-h-48 font-mono" value={meta.prompt+requirement} />}</FieldSet>
           </FieldGroup></FieldSet>
         </TabsContent>

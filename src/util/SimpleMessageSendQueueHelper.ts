@@ -10,6 +10,8 @@ export class SimpleMessageSendQueueHelper {
     private messageMaxRetries = config.SEND_TO_WX_MAX_RETRIES
     // 添加定时器引用管理
     private processInterval: NodeJS.Timeout | null = null
+    private retryTimers = new Set<NodeJS.Timeout>()
+    private destroyed = false
 
     constructor(sendFunction: (...args) => Promise<any>, interval: number) {
         this.sendFunction = sendFunction
@@ -17,20 +19,13 @@ export class SimpleMessageSendQueueHelper {
         this.startSend()
     }
 
-    public addMessageWithMsgId(msgId: number, ...message: any): void {
-        const sendMessage = {
-            success: false,
-            time: new Date(),
-            message: message,
-            sending: false,
-            msg_id: msgId,
-            retries_number: 0
-        }
+    private insertOrdered(sendMessage: SendMessageWarps): void {
+        const msgId = sendMessage.msg_id ?? 0
         let left = 0
         let right = this.messageQueue.length - 1
         while (left <= right) {
             const mid = left + Math.floor((right - left) / 2)
-            if (this.messageQueue[mid].msg_id < msgId) {
+            if ((this.messageQueue[mid].msg_id ?? 0) < msgId) {
                 left = mid + 1
             } else {
                 right = mid - 1
@@ -39,15 +34,30 @@ export class SimpleMessageSendQueueHelper {
         this.messageQueue.splice(left, 0, sendMessage)
     }
 
+    public addMessageWithMsgId(msgId: number, ...message: any): void {
+        if (this.destroyed) return
+        const sendMessage = {
+            success: false,
+            time: new Date(),
+            message: message,
+            sending: false,
+            msg_id: msgId,
+            retries_number: 0
+        }
+        this.insertOrdered(sendMessage)
+    }
+
     private startSend(): void {
         this.processInterval = setInterval(async () => {
             await this.processQueue()
         }, this.loopTime)
+        this.processInterval.unref?.()
     }
 
     private async processQueue(): Promise<void> {
-        if (this.messageQueue.length > 0 && !this.processFlag) {
-            this.processFlag = true
+        if (this.destroyed || this.messageQueue.length === 0 || this.processFlag) return
+        this.processFlag = true
+        try {
             const sendMessage = this.messageQueue.shift()
             if (sendMessage && sendMessage.success !== true && sendMessage.sending !== true) {
                 sendMessage.sending = true
@@ -63,32 +73,35 @@ export class SimpleMessageSendQueueHelper {
                     sendMessage.sending = false
 
                     // 检查是否是网络超时错误（这种情况消息可能已经发送成功）
-                    const isTimeoutError = e.code === 'ETIMEDOUT' ||
-                                          e.code === 'ECONNRESET' ||
-                                          e.code === 'ESOCKETTIMEDOUT' ||
-                                          (e.message && e.message.includes('timeout'))
+                    const err = e && typeof e === 'object' ? e as {code?: unknown; message?: unknown} : {}
+                    const isTimeoutError = err.code === 'ETIMEDOUT' ||
+                                          err.code === 'ECONNRESET' ||
+                                          err.code === 'ESOCKETTIMEDOUT' ||
+                                          (typeof err.message === 'string' && err.message.includes('timeout'))
 
                     // 只有非超时错误才重试，超时错误可能消息已发送成功
                     // messageMaxRetries === 0 表示无限重试
                     const shouldRetry = this.messageMaxRetries === 0 || sendMessage.retries_number < this.messageMaxRetries
-                    if (!isTimeoutError && shouldRetry) {
+                    if (!isTimeoutError && shouldRetry && !this.destroyed) {
                         sendMessage.retries_number++
                         // 延迟重试，避免立即重试，最大延迟 30 秒
                         const delay = Math.min(2000 * sendMessage.retries_number, 30000)
                         console.log(`[SimpleMessageSendQueueHelper] 消息发送失败，${delay}ms 后重试 (${sendMessage.retries_number}/${this.messageMaxRetries === 0 ? '∞' : this.messageMaxRetries}): msg_id=${sendMessage.msg_id}`)
-                        setTimeout(() => {
-                            this.messageQueue.push(sendMessage)
+                        const timer = setTimeout(() => {
+                            this.retryTimers.delete(timer)
+                            if (!this.destroyed) this.insertOrdered(sendMessage)
                         }, delay)
+                        timer.unref?.()
+                        this.retryTimers.add(timer)
                     } else if (isTimeoutError) {
                         console.warn(`[SimpleMessageSendQueueHelper] 消息可能已发送（超时），跳过重试: msg_id=${sendMessage.msg_id}`)
                     } else {
                         console.error(`[SimpleMessageSendQueueHelper] 消息重试次数已达上限，放弃发送: msg_id=${sendMessage.msg_id}`)
                     }
                 }
-            } else if (sendMessage && !sendMessage.success && sendMessage.time.getTime() + this.interval < new Date().getTime()) {
-                this.messageQueue.push(sendMessage)
             }
-            // 在异步操作完成后才重置标志
+        } finally {
+            // 在异步操作完成后始终重置标志，避免异常锁死队列
             this.processFlag = false
         }
     }
@@ -114,6 +127,8 @@ export class SimpleMessageSendQueueHelper {
     clearQueue(): void {
         const count = this.messageQueue.length
         this.messageQueue = []
+        for (const timer of this.retryTimers) clearTimeout(timer)
+        this.retryTimers.clear()
         console.log(`已清空发送队列，删除了 ${count} 条消息`)
     }
 
@@ -122,6 +137,7 @@ export class SimpleMessageSendQueueHelper {
      */
     destroy(): void {
         console.log('正在销毁SimpleMessageSendQueueHelper...')
+        this.destroyed = true
 
         // 清理定时器
         if (this.processInterval) {
@@ -129,7 +145,7 @@ export class SimpleMessageSendQueueHelper {
             this.processInterval = null
         }
 
-        // 清空队列
+        // 清空队列与重试定时器
         this.clearQueue()
 
         // 重置处理标志

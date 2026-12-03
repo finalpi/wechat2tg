@@ -25,22 +25,37 @@ export async function prepareRecordMessage(layout:RecordLayout,attachments:ChatH
     const render = (ids:Set<string>)=>wrap([para(layout.header),...layout.rows.map(r=>para(r.html) + (ids.has(r.imageId) ? `<img src="tg://photo?id=img_${r.imageId}"/>` : ''))].join('\n'))
     const inline = new Set<string>()
     if(render(inline).length > 30000)return
-    const files:Record<string,{source:Buffer;filename:string}> = {},media = []
-    let budget = 12 * MiB,count = 0
-    for(const a of attachments){
-        if(a.type !== 'image' || !/^\d+$/.test(a.id) || !layout.rows.some(r=>r.imageId === a.id))continue
+    const rowImageIds = new Set(layout.rows.map(r=>r.imageId).filter(Boolean))
+    const candidates = attachments.filter(a=>{
+        if(a.type !== 'image' || !/^\d+$/.test(a.id) || !rowImageIds.has(a.id))return false
         const size = Number(a.payload?.dataLen)
-        const reserve = size || 5 * MiB // Older records can omit the size; the HTTP response limit still applies.
-        if(!Number.isSafeInteger(reserve) || reserve < 1 || reserve > Math.min(5 * MiB,budget) || count >= 6)continue
-        count++;budget -= reserve
-        const image = await load(a).catch(()=>undefined)
-        if(!image?.length || image.length > 3 * MiB)continue
+        return !size || (Number.isSafeInteger(size) && size >= 1 && size <= 5 * MiB)
+    }).slice(0,12)
+    // Load previews with bounded concurrency so slow CDN replies do not stall the lane sequentially.
+    const loaded = new Map<string,Buffer>()
+    let cursor = 0
+    const worker = async()=>{
+        while(cursor < candidates.length && loaded.size < 6){
+            const candidate = candidates[cursor++]
+            const image = await load(candidate).catch(()=>undefined)
+            if(image?.length && image.length <= 3 * MiB)loaded.set(candidate.id,image)
+        }
+    }
+    await Promise.all(Array.from({length:Math.min(3,candidates.length)},worker))
+    const files:Record<string,{source:Buffer;filename:string}> = {},media = []
+    let budget = 12 * MiB
+    for(const a of candidates){
+        if(media.length >= 6)break
+        const image = loaded.get(a.id)
+        if(!image || image.length > budget)continue
+        budget -= image.length
         const id = `img_${a.id}`
         files[id] = {source:image,filename:`${id}.jpg`}
         media.push({id,media:{type:'photo',media:`attach://${id}`}})
         inline.add(a.id)
     }
     const html = render(inline)
+    if(html.length > 32000)return
     const payloadFor = (html:string)=>{
         const rich = {html,...(media.length ? {media} : {}),skip_entity_detection:true}
         return {...files,rich_message:media.length ? JSON.stringify(rich) : rich}

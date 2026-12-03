@@ -5,6 +5,8 @@ import {safeInteger} from './SafeInteger'
 @Index('idx_message_chat_history',['chatId','id'])
 @Index('idx_message_topic_history',['chatId','threadId','id'])
 @Index('idx_message_wechat_receipt',['wxMsgId','tgBotMsgId'])
+@Index('idx_message_bot_lookup',['chatId','tgBotMsgId'])
+@Index('idx_message_create_time',['createTime'])
 export class Message {
     @PrimaryGeneratedColumn()
     id: number

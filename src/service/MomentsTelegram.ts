@@ -37,9 +37,23 @@ const postStats = ({post,expected}:PostView,sent:number)=>`赞 ${post.likes}  ·
 const postNotes = (view:PostView)=>[...(view.post.otherMedia ? ['另有暂不支持预览的附件。'] : []),...(view.notes || [])]
 
 export function momentHtml(view:PostView,sent:number):string {
-    const content = view.post.text ? `\n\n<blockquote>${escape(view.post.text)}</blockquote>` : ''
+    const header = `<b>${escape(postTitle(view))}</b>\n<i>${postDate(view.post)}</i>`
     const notes = postNotes(view).map(note=>`\n<i>${escape(note)}</i>`).join('')
-    return `<b>${escape(postTitle(view))}</b>\n<i>${postDate(view.post)}</i>${content}\n\n${postStats(view,sent)}${notes}`
+    const footer = `\n\n${postStats(view,sent)}${notes}`
+    if(!view.post.text)return `${header}${footer}`
+    const wrapper = '\n\n<blockquote></blockquote>'
+    const budget = Math.max(0, 4096 - header.length - footer.length - wrapper.length)
+    let escaped = escape(view.post.text)
+    if(escaped.length > budget){
+        // Truncate safely without splitting an HTML entity or surrogate pair.
+        const max = Math.max(0, budget - 1)
+        let cut = escaped.slice(0, max)
+        const amp = cut.lastIndexOf('&')
+        if(amp >= 0 && !cut.slice(amp).includes(';'))cut = cut.slice(0, amp)
+        if(cut.length > 0 && cut.charCodeAt(cut.length - 1) >= 0xd800 && cut.charCodeAt(cut.length - 1) <= 0xdbff)cut = cut.slice(0, -1)
+        escaped = cut + '…'
+    }
+    return `${header}\n\n<blockquote>${escaped}</blockquote>${footer}`
 }
 
 export function momentRichPayload(view:PostView):Record<string,unknown> {

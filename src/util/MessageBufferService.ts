@@ -119,8 +119,14 @@ export class MessageBufferService {
             else result = await this.dispatch(await this.store.message(row.key),row.key)
         } catch {
             // A dispatcher can throw after a write: never assume it is safe to replay.
-            const current = await this.store.row(row.key)
-            result = {success:false,deliveryUncertain:current?.state === 'sending'}
+            let deliveryUncertain = true
+            try {
+                const current = await this.store.row(row.key)
+                deliveryUncertain = current?.state === 'sending'
+            } catch {
+                deliveryUncertain = true
+            }
+            result = {success:false,deliveryUncertain}
         }
         const attempts = row.attempts + (result.deferred ? 0 : 1)
         const uncertain = result.deliveryUncertain || result.skipRetry
@@ -142,7 +148,7 @@ export class MessageBufferService {
         if(this.stopped || (await this.store.row(row.key))?.state !== state)return
         await this.status?.(row.remoteId,state === 'sent' ? 'synced' : state === 'queued' ? 'pending' : state).catch(()=>undefined)
         if(state === 'unknown' || state === 'failed')this.logger.warn(`Telegram forwarding retained for review: ${state}`)
-        if(!result.success && attempts === (config.MQTT_NOTIFY_FAIL_COUNT || 5)){
+        if(!result.success && !result.deferred && attempts === (config.MQTT_NOTIFY_FAIL_COUNT || 5)){
             this.notify()
         }
     }

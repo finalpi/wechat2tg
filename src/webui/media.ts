@@ -80,9 +80,13 @@ export class WebMediaStore {
         try {return await operation} finally {this.thumbnails.delete(id)}
     }
     async prepare(media: MediaFile) {
-        const file = (await this.get(media.id)).path
+        const stored = await this.get(media.id)
+        const file = stored.path
+        const maxSourceBytes = ['voice', 'audio'].includes(media.kind) ? MAX_DOWNLOAD_BYTES : MAX_MEDIA_BYTES
+        if (stored.size > maxSourceBytes) throw error('mediaTooLarge', 413)
         let buffer:Buffer = await fs.promises.readFile(file),name = media.name,duration = 0,payload: any
         const temporary = path.resolve(this.directory,`${randomUUID()}.mp3`),thumbnail = path.resolve(this.directory,`${randomUUID()}.jpg`)
+        const probeDuration = (target:string) => new Promise<number>((resolve,reject)=>execFile('ffprobe',['-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',target],{timeout:15000},(e,out)=>e ? reject(error('mediaConversionFailed',400)) : resolve(Number(out.trim()) || 1)))
         try {
             if(media.kind === 'image') {
                 buffer = await sharp(buffer,{limitInputPixels:40000000}).png().toBuffer()
@@ -90,12 +94,12 @@ export class WebMediaStore {
             } else if(media.kind === 'emoji')payload = new Emoji({emojiBase64:buffer.toString('base64')})
             else if(media.kind === 'video') {
                 await ffmpeg(['-i',file,'-frames:v','1','-vf','scale=320:-2',thumbnail])
-                duration = await new Promise<number>((resolve,reject)=>execFile('ffprobe',['-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',file],{timeout:15000},(e,out)=>e ? reject(e) : resolve(Number(out.trim()) || 1)))
+                duration = await probeDuration(file)
                 payload = new WeVideo({videoBase64:buffer.toString('base64'),thumbBase64:(await fs.promises.readFile(thumbnail)).toString('base64'),videoDuration:Math.ceil(duration)})
             } else if(media.kind === 'voice' || media.kind === 'audio') {
                 await ffmpeg(['-i',file,'-vn','-ac','1','-ar','24000','-f','mp3',temporary])
                 buffer = await fs.promises.readFile(temporary);name = path.parse(name).name + '.mp3'
-                duration = await new Promise<number>((resolve,reject)=>execFile('ffprobe',['-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',temporary],{timeout:15000},(e,out)=>e ? reject(e) : resolve(Number(out.trim()) || 1)))
+                duration = await probeDuration(temporary)
                 payload = media.kind === 'voice' ? new Voice({voiceBase64:buffer.toString('base64'),voiceDuration:Math.ceil(duration * 1000),type:2}) : FileBox.fromBuffer(buffer,name)
             } else payload = FileBox.fromBuffer(buffer,name)
             if(buffer.length > MAX_MEDIA_BYTES)throw error('mediaTooLarge',413)

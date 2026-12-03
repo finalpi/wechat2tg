@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import {Emoji, Voice, WxBot} from 'wx2tg-puppet'
 import {Message as WxMessage} from 'wx2tg-puppet'
 import {ConfigurationService} from '../service/ConfigurationService'
@@ -35,6 +36,7 @@ import {decorateRedPacketMessage} from '../util/RedPacketMessage'
 import {decorateTransferMessage,observeTransferReceipt} from '../util/TransferMessage'
 import {TelegramOutbox,TelegramOutboxEntry} from '../webui/telegram-outbox'
 import {quoteXML,sendQuote} from '../webui/quotes'
+import {revokeWechat} from '../webui/revoke'
 import {withNativeWechatReceipt} from '../webui/wechat-receipt'
 import {sendWechatLocation} from '../util/WechatLocation'
 import {getWechatCallStatus, formatWechatCallStatus} from '../util/WechatCallStatus'
@@ -174,7 +176,12 @@ export class WeChatClient extends AbstractClient {
             if(journal)await this.recordTelegramJournal(()=>journal.complete(entry,result,{wireType,appType,source}),undefined)
             await this.saveTelegramWechatReceipt(context,message,result,reference ? 'quote' : 'text',source)
         }catch(error){
-            if(context?.journal)await this.recordTelegramJournal(()=>context.journal.fail(context.entry,this.markWechatRejection(error),{attempted}),undefined)
+            const rejection = this.markWechatRejection(error)
+            if(context?.journal)await this.recordTelegramJournal(()=>context.journal.fail(context.entry,rejection,{attempted}),undefined)
+            if(!attempted){
+                // Safe to retry before the message ever reached WeChat.
+                throw error
+            }
             this.reportWechatSendFailure(message,error)
         }finally{try{release()}catch{this.logger.warn('Telegram send echo tracking could not be released')}}
     }
@@ -325,16 +332,21 @@ export class WeChatClient extends AbstractClient {
                 FileUtils.saveFile(message.file.file, message.file.fileName)
                 this.logger.info(`开始处理视频文件: tgMsgId=${message.id}, fileName=${message.file.fileName}, size=${this.formatBytes(message.file.file.length)}`)
                 // 提取视频封面
-                const ffmpegUtil = await new ConverterHelper()
+                const ffmpegUtil = new ConverterHelper()
                 const videoPath = `save-files/_temp/${message.file.fileName}`
-                await ffmpegUtil.extractThumbnail(videoPath, `save-files/_temp/${message.file.fileName}.jpg`)
-                const fbv = FileBox.fromBuffer(message.file.file, message.file.fileName)
-                const fbt = FileBox.fromFile(`save-files/_temp/${message.file.fileName}.jpg`, message.file.fileName + '.jpg')
-                file = new WeVideo({
-                    thumbBase64: await fbt.toBase64(), // 视频封面
-                    videoBase64: await fbv.toBase64(), // 视频文件url
-                    videoDuration: message.file.duration || 9, // 视频时长单位秒 似乎随便传个值就行
-                })
+                const thumbPath = `save-files/_temp/${message.file.fileName}.jpg`
+                try {
+                    await ffmpegUtil.extractThumbnail(videoPath, thumbPath)
+                    const fbv = FileBox.fromBuffer(message.file.file, message.file.fileName)
+                    const fbt = FileBox.fromFile(thumbPath, message.file.fileName + '.jpg')
+                    file = new WeVideo({
+                        thumbBase64: await fbt.toBase64(), // 视频封面
+                        videoBase64: await fbv.toBase64(), // 视频文件url
+                        videoDuration: message.file.duration || 9, // 视频时长单位秒 似乎随便传个值就行
+                    })
+                } finally {
+                    await fs.promises.unlink(thumbPath).catch(() => undefined)
+                }
             } else if(message.file.fileName.startsWith('语音') && message.file.fileName.endsWith('mp3')){
                 const fbv = FileBox.fromBuffer(message.file.file, message.file.fileName)
                 file = new Voice({
@@ -419,19 +431,21 @@ export class WeChatClient extends AbstractClient {
 
         this.client.on('friendship', (friendship) => {
             this.friendshipList.push(friendship)
-            const tgBotClient: Telegraf = WeChatClient.getSpyClient('botClient').client
-            this.configurationService.getConfig().then(config => {
-                tgBotClient.telegram.sendMessage(config.chatId,
+            if (this.friendshipList.length > 500) this.friendshipList.splice(0, this.friendshipList.length - 500)
+            const tgBotClient: Telegraf = WeChatClient.getSpyClient('botClient')?.client
+            if (!tgBotClient?.telegram) return
+            void this.configurationService.getConfig().then(config => {
+                return tgBotClient.telegram.sendMessage(config.chatId,
                     i18n.t('wechat.friend_request', {
-                        name: `<b>${friendship.fromName}</b>`,
-                        hello: friendship.hello()
+                        name: `<b>${FormatUtils.escapeHtml(String(friendship.fromName || ''))}</b>`,
+                        hello: FormatUtils.escapeHtml(String(friendship.hello?.() || ''))
                     }), {
                     parse_mode: 'HTML',
                     reply_markup: {
                         inline_keyboard: [[Markup.button.callback(i18n.t('wechat.accept'), `fr:${friendship.formId}`)]]
                     }
                 })
-            })
+            }).catch(err => this.logger.error('发送好友申请通知失败:', err))
         })
 
         this.client.on('message', (msg) => {
@@ -503,20 +517,20 @@ export class WeChatClient extends AbstractClient {
             }
             contact = await msg.to()
         }
-        const alias = await contact.alias()
+        const alias = contact ? await contact.alias() : ''
         let topic
         if (room) {
             //
             wxId = room.chatroomId
             topic = room.name
         } else {
-            wxId = contact._wxid
+            wxId = contact?._wxid || (msg.self() ? msg.toId : msg.fromId)
         }
         if (wxId === 'filehelper') {
             if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(msg.newMsgId),'excluded')
             return
         }
-        const official = room ? false : await WechatAccountClassificationService.getInstance().isOfficialAccount(wxId || msg.fromId, contact.verifyFlag)
+        const official = room ? false : await WechatAccountClassificationService.getInstance().isOfficialAccount(wxId || msg.fromId, contact?.verifyFlag)
         if (official !== false && !configuration.receivePublicAccount) {
             if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(msg.newMsgId),'excluded')
             return
@@ -687,19 +701,21 @@ export class WeChatClient extends AbstractClient {
                 break
             }
             case WxMessage.Type.Text:
-                // 因为是html模式 原始的文本中的<>需要转义
-                messageParam.content = messageParam.content.replaceAll(/</g, '&lt;')
-                    .replaceAll(/>/g, '&gt;')
+                // 因为是html模式 原始的文本中的&<>需要转义
+                messageParam.content = FormatUtils.escapeHtml(String(messageParam.content ?? ''))
                 // emoji 转换
                 messageParam.content = emojiConverter.convert(messageParam.content, configuration, config.WECHAT_CUSTOM_EMOJI_ENABLED)
                 if (await msg.mentionSelf()) {
                     // 如果自己被 @ 了
                     const tgId = configuration.chatId
                     if (this._wxInfo) {
-                        messageParam.content = messageParam.content.replaceAll(`@${this._wxInfo.nickName}`,
-                            `<a href="tg://user?id=${tgId}">@${this._wxInfo.nickName}</a>`)
+                        const escapedNick = FormatUtils.escapeHtml(String(this._wxInfo.nickName || ''))
+                        if (escapedNick) {
+                            messageParam.content = messageParam.content.replaceAll(`@${escapedNick}`,
+                                () => `<a href="tg://user?id=${tgId}">@${escapedNick}</a>`)
+                        }
                         messageParam.content = messageParam.content.replaceAll('@所有人',
-                            `<a href="tg://user?id=${tgId}">@所有人</a>`)
+                            () => `<a href="tg://user?id=${tgId}">@所有人</a>`)
                     }
                 }
                 WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
@@ -709,7 +725,8 @@ export class WeChatClient extends AbstractClient {
                 messageParam.content = articleText(messageParam.articles) || '[链接]'
                 WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 break
-            case WxMessage.Type.Quote:
+            case WxMessage.Type.Quote: {
+                const rawQuoteBody = String(messageParam.content ?? '')
                 try {
                     // 安全获取引用消息 svrid
                     const referSvrid = msg.refer?.svrid
@@ -717,9 +734,8 @@ export class WeChatClient extends AbstractClient {
                         referMsg = await this.messageService.getByWxMsgId(referSvrid)
                     }
 
-                    // 因为是html模式 原始的文本中的<>需要转义
-                    messageParam.content = messageParam.content.replaceAll(/</g, '&lt;')
-                        .replaceAll(/>/g, '&gt;')
+                    // 因为是html模式 原始的文本中的&<>需要转义
+                    messageParam.content = FormatUtils.escapeHtml(rawQuoteBody)
                     // emoji 转换
                     messageParam.content = emojiConverter.convert(messageParam.content, configuration, config.WECHAT_CUSTOM_EMOJI_ENABLED)
 
@@ -774,16 +790,18 @@ export class WeChatClient extends AbstractClient {
                     WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 } catch (e) {
                     this.logger.error(`引用消息处理失败: msgId=${msg.newMsgId}, error=${e.message}`, e)
-                    // 降级处理：发送不带引用的普通消息
-                    messageParam.content = messageParam.content.replaceAll(/</g, '&lt;').replaceAll(/>/g, '&gt;')
+                    // 降级处理：从原始文本重新转义发送，避免重复转义
+                    messageParam.content = FormatUtils.escapeHtml(rawQuoteBody)
                     messageParam.content = emojiConverter.convert(messageParam.content, configuration, config.WECHAT_CUSTOM_EMOJI_ENABLED)
                     WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 }
                 break
+            }
             case WxMessage.Type.Contact:
                 // 名片消息处理
                 msgJson = WxMessage.getXmlToJson(msg._xml)
                 this.friendshipList.push(msgJson.msg)
+                if (this.friendshipList.length > 500) this.friendshipList.splice(0, this.friendshipList.length - 500)
                 messageParam.type = 4
                 if (msgJson.msg.bigheadimgurl) {
                     fileBuff = await FileUtils.getInstance().downloadUrl2Buffer(msgJson.msg.bigheadimgurl)
@@ -795,7 +813,7 @@ export class WeChatClient extends AbstractClient {
                     file: fileBuff,
                     sendType: 'photo'
                 }
-                messageParam.content = `${identity} \n推荐给你一位联系人 <b>${msgJson.msg.nickname}</b>`
+                messageParam.content = `${identity} \n推荐给你一位联系人 <b>${FormatUtils.escapeHtml(String(msgJson.msg.nickname || ''))}</b>`
                 messageParam.businessCardId = msgJson.msg.username
                 WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 break
@@ -955,8 +973,17 @@ export class WeChatClient extends AbstractClient {
         }
     }
 
-    // 撤回消息
+    // 撤回消息（保留 64 位 NewMsgId 精度）
     async revokeMessage(message: Message) {
+        const selfId = this._wxInfo?.wxid
+        const newId = String(message.wxMsgId ?? '').trim()
+        const msgId = String(message.msgId ?? '').trim()
+        const createTime = Math.floor(Number(message.createTime))
+        const validUint = (value: string) => /^\d{1,20}$/.test(value) && BigInt(value) >= 1n && BigInt(value) <= 18446744073709551615n
+        if (selfId && message.toWxid && validUint(msgId) && validUint(newId) && Number.isSafeInteger(createTime) && createTime > 0) {
+            const payload = `{"Wxid":${JSON.stringify(selfId)},"ToUserName":${JSON.stringify(message.toWxid)},"ClientMsgId":${msgId},"NewMsgId":${newId},"CreateTime":${createTime}}`
+            return await revokeWechat(payload)
+        }
         return await WxMessage.revoke({
             toWxid: message.toWxid,
             msgId: parseInt(message.msgId),

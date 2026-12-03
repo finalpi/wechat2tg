@@ -27,11 +27,11 @@ function noticeIds(value?: string): number[] {
 export class TelegramGroupOperateService {
     // Startup, manual updates and new service instances share one metadata lane per account client.
     private static readonly metadataStates = new WeakMap<GramClient, GroupMetadataState>()
+    // 跨实例按 wxId 去重并发建群请求
+    private static readonly creatingGroups = new Map<string, Promise<BindGroup | null>>()
     private bindGroupService: BindGroupService
     private client: GramClient
     private configService: ConfigurationService = ConfigurationService.getInstance()
-    // 创建群组队列，保证不重复
-    private createGroupQueue: BindGroup[] = []
 
     constructor(bindGroupService: BindGroupService, client: GramClient) {
         this.bindGroupService = bindGroupService
@@ -216,18 +216,30 @@ export class TelegramGroupOperateService {
 
     // 创建并绑定群组
     public async createGroup(contactOrRoom: BindGroup): Promise<BindGroup> {
-        // 使用 wxId 来去重，而不是 chatId（因为新建群组时 chatId 可能是 undefined）
-        const item = this.createGroupQueue.find(value => contactOrRoom.wxId && contactOrRoom.wxId === value.wxId)
-        if (item && item.chatId) {
-            return item
+        const key = contactOrRoom.wxId
+        if (key) {
+            const existingTask = TelegramGroupOperateService.creatingGroups.get(key)
+            if (existingTask) return existingTask
         }
-        this.createGroupQueue.push(contactOrRoom)
+        const task = this.createGroupInternal(contactOrRoom)
+        if (key) {
+            TelegramGroupOperateService.creatingGroups.set(key, task)
+            void task.finally(() => {
+                if (TelegramGroupOperateService.creatingGroups.get(key) === task) {
+                    TelegramGroupOperateService.creatingGroups.delete(key)
+                }
+            })
+        }
+        return task
+    }
+
+    private async createGroupInternal(contactOrRoom: BindGroup): Promise<BindGroup> {
         const oldGourp = await this.bindGroupService.getByWxId(contactOrRoom.wxId)
         if (oldGourp) {
             contactOrRoom.chatId = oldGourp.chatId
-            this.updateGroup(contactOrRoom)
+            void this.updateGroup(contactOrRoom).catch(() => undefined)
             return oldGourp
-        } else {
+        } else if (contactOrRoom.chatId || contactOrRoom.wxId) {
             // 删除之前绑定过的群组
             await this.bindGroupService.removeByChatIdOrWxId(contactOrRoom.chatId, contactOrRoom.wxId)
         }
@@ -235,7 +247,6 @@ export class TelegramGroupOperateService {
         // 检查 client 是否可用
         if (!this.client) {
             console.error('[TelegramGroupOperateService] 创建群组失败: Telegram User Client 未连接')
-            this.createGroupQueue = this.createGroupQueue.filter(i => i.wxId !== contactOrRoom.wxId)
             return null
         }
 
@@ -259,20 +270,23 @@ export class TelegramGroupOperateService {
             const id = result?.updates?.chats?.[0]?.id
             if (!id) {
                 console.error('[TelegramGroupOperateService] 创建群组失败: 无法获取群组ID')
-                this.createGroupQueue = this.createGroupQueue.filter(i => i.wxId !== contactOrRoom.wxId)
                 return null
             }
 
             contactOrRoom.chatId = 0 - id.valueOf()
 
             // 设置管理员
-            this.client.invoke(
-                new Api.messages.EditChatAdmin({
-                    chatId: id,
-                    userId: config.botId,
-                    isAdmin: true
-                })
-            )
+            try {
+                await this.client.invoke(
+                    new Api.messages.EditChatAdmin({
+                        chatId: id,
+                        userId: config.botId,
+                        isAdmin: true
+                    })
+                )
+            } catch (adminError) {
+                console.warn('[TelegramGroupOperateService] 设置 Bot 为群管理员失败:', adminError?.code || adminError?.message)
+            }
 
             let bindGroup = new BindGroup()
             bindGroup.chatId = contactOrRoom.chatId
@@ -286,12 +300,10 @@ export class TelegramGroupOperateService {
             await this.updateGroup(contactOrRoom)
             // Folder organization is optional: never delay or fail a persisted binding.
             void this.addToFolder(bindGroup.chatId)
-            this.createGroupQueue = this.createGroupQueue.filter(i => i.wxId !== contactOrRoom.wxId)
             // 添加绑定
             return bindGroup
         } catch (e) {
             console.error('[TelegramGroupOperateService] 创建群组失败:', e)
-            this.createGroupQueue = this.createGroupQueue.filter(i => i.wxId !== contactOrRoom.wxId)
             return null
         }
     }

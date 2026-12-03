@@ -50,32 +50,20 @@ export class WxContactRepository {
      * @param page 分页信息
      */
     async pageByName(name: string, page: Page<WxContact>): Promise<Page<WxContact>> {
-        return new Promise((resolve, reject) => {
-            WxContactRepository.instance.WxContactRepository.createQueryBuilder()
-                .where('alias like :name OR nickName like :name',
-                    {name: `%${name}%`})
-                .getCount()
-                .then(count => {
-                if (count > 0) {
-                    this.WxContactRepository.createQueryBuilder()
-                        .where('alias like :name OR nickName like :name',
-                            {name: `%${name}%`})
-                        .skip(page.pageSize * (page.pageNo - 1))
-                        .take(page.pageSize)
-                        .getMany()
-                        .then(data => {
-                            resolve({pageSize: page.pageSize, pageNo: page.pageNo, total: count, data})
-                        })
-                        .catch(err => {
-                            reject(err)
-                        })
-                } else {
-                    resolve({pageSize: 0, pageNo: 0, total: 0, data: []})
-                }
-            }).catch(err => {
-                reject(err)
-            })
+        const pattern = directoryContains(name)
+        const [data, count] = await this.WxContactRepository.findAndCount({
+            where: [
+                { alias: pattern },
+                { nickName: pattern },
+            ],
+            order: { userName: 'ASC' },
+            skip: page.pageSize * (page.pageNo - 1),
+            take: page.pageSize,
         })
+        if (count > 0) {
+            return {pageSize: page.pageSize, pageNo: page.pageNo, total: count, data}
+        }
+        return {pageSize: 0, pageNo: 0, total: 0, data: []}
     }
 
 

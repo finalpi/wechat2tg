@@ -13,10 +13,15 @@ import {settingsDatabase} from './webui/settings-db'
 import {telegramDisplay} from './util/TelegramPresentation'
 import {botPostgresDsn} from './DatabaseOptions'
 import {safeErrorDetails} from './util/SafeError'
+import {MessageBufferService} from './util/MessageBufferService'
+import {WebMessageStore} from './webui/message-store'
 
 // 校验配置是否配置了必填项
 const missingCredentials = ['API_HASH', 'API_ID', 'BOT_TOKEN'].filter(key => !config[key])
 let webUIStarted = false
+let webUIServer: import('node:http').Server | undefined
+let cleanupTimer: NodeJS.Timeout | undefined
+let shuttingDown = false
 
 // 定时清理旧消息的任务
 function scheduleOldMessageCleanup() {
@@ -43,11 +48,12 @@ function scheduleOldMessageCleanup() {
 
         const timeUntilCleanup = targetTime.getTime() - now.getTime()
 
-        setTimeout(() => {
+        cleanupTimer = setTimeout(() => {
             cleanupOldMessages()
             // 执行完后，重新安排下一次清理
             scheduleCleanup()
         }, timeUntilCleanup)
+        cleanupTimer.unref?.()
 
         LogUtils.config().getLogger('app').info(`下次消息清理时间: ${targetTime.toLocaleString('zh-CN')}`)
     }
@@ -72,7 +78,7 @@ AppDataSource.initialize()
             const messages = createMessageCenter()
             let automation
             try {automation = createLiveAutomation(messages,settingsDatabase.document('automations'))} catch {console.error('[Automation] Storage unavailable; automation disabled, ordinary forwarding remains enabled')}
-            startWebUI(config, {
+            webUIServer = startWebUI(config, {
                 // SAFETY: Configuration is an object snapshot; this existing adapter
                 // exposes its own enumerable fields without changing the runtime value.
                 read: () => ConfigurationService.getInstance().getConfig() as unknown as Promise<Record<string, unknown>>,
@@ -100,10 +106,39 @@ AppDataSource.initialize()
             return
         }
         // Connection setup remains available when the SQLite database cannot be opened.
-        if (!webUIStarted) startWebUI(config)
+        if (!webUIStarted) webUIServer = startWebUI(config)
     })
 
+async function shutdown(signal: string) {
+    if (shuttingDown) return
+    shuttingDown = true
+    LogUtils.config().getLogger('app').info(`收到 ${signal}，开始优雅关闭服务...`)
+    if (cleanupTimer) clearTimeout(cleanupTimer)
+    const closeHttp = webUIServer
+        ? new Promise<void>(resolve => {
+            webUIServer.closeAllConnections?.()
+            webUIServer.close(() => resolve())
+        })
+        : Promise.resolve()
+    await Promise.race([
+        Promise.allSettled([
+            closeHttp,
+            MessageBufferService.getInstance().destroy(),
+            process.env.WEBUI_ENABLED !== 'false' ? WebMessageStore.getInstance().close() : Promise.resolve(),
+            settingsDatabase?.close?.() ?? Promise.resolve(),
+            AppDataSource.isInitialized ? AppDataSource.destroy() : Promise.resolve(),
+        ]),
+        new Promise<void>(resolve => setTimeout(resolve, 10000).unref?.()),
+    ])
+    process.exit(0)
+}
+
+process.once('SIGTERM', () => { void shutdown('SIGTERM') })
+process.once('SIGINT', () => { void shutdown('SIGINT') })
 
 process.on('uncaughtException', (err) => {
     LogUtils.config().getLogger('error').error('wechat2Tg uncaughtException', err)
+})
+process.on('unhandledRejection', (reason) => {
+    LogUtils.config().getLogger('error').error('wechat2Tg unhandledRejection', safeErrorDetails(reason))
 })

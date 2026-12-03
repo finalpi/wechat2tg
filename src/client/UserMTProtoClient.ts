@@ -25,6 +25,31 @@ import {TelegramChatFolderService} from '../service/TelegramChatFolderService'
 import {telegramLocationFields} from '../util/WechatLocation'
 
 export class UserMTProtoClient extends AbstractClient {
+    private handlersAttached = false
+
+    private attachEventHandlers() {
+        if (this.handlersAttached) return
+        this.handlersAttached = true
+        this.client?.addEventHandler(async event => {
+            // Telegram omits the peer for some delete events. IDs alone are not globally unique.
+            const chatId = Number(event.chatId?.toString())
+            if (!Number.isSafeInteger(chatId) || !chatId) return
+            for (const deletedId of event.deletedIds) {
+                const msg = await MessageService.getInstance().getByBotMsgId(chatId, deletedId)
+                if (!msg || msg.chatId !== chatId) continue
+
+                const wxClient: WeChatClient = UserMTProtoClient.getSpyClient('wxClient') as WeChatClient
+                if (!wxClient?.wxInfo?.wxid || wxClient.wxInfo.wxid !== msg.wxSenderId) continue
+
+                await wxClient.revokeMessage(msg)
+            }
+        }, new DeletedMessage({}))
+
+        void Promise.resolve(this.listenMessage()).catch(err => {
+            console.error('UserMTProtoClient listenMessage failed:', err)
+        })
+    }
+
     async login(authParams: authMethods.UserAuthParams | authMethods.BotAuthParams): Promise<boolean> {
         if (!UserMTProtoClient.getSpyClient('userMTPClient')) {
             const clientFactory = new ClientFactory()
@@ -39,177 +64,160 @@ export class UserMTProtoClient extends AbstractClient {
                 await this.client?.start(authParams)
                 this.hasLogin = true
                 void this.createFolder()
-
-                // 添加事件处理器
-                this.client?.addEventHandler(async event => {
-                    // Telegram omits the peer for some delete events. IDs alone are not globally unique.
-                    const chatId = Number(event.chatId?.toString())
-                    if (!Number.isSafeInteger(chatId) || !chatId) return
-                    for (const deletedId of event.deletedIds) {
-                        const msg = await MessageService.getInstance().getByBotMsgId(chatId, deletedId)
-                        if (!msg || msg.chatId !== chatId) continue
-
-                        const wxClient: WeChatClient = UserMTProtoClient.getSpyClient('wxClient') as WeChatClient
-                        if (wxClient.wxInfo.wxid !== msg.wxSenderId) continue
-
-                        await wxClient.revokeMessage(msg)
-                    }
-                }, new DeletedMessage({}))
-
-                this.listenMessage()
+                this.attachEventHandlers()
                 return true
             } catch (e) {
                 console.error('Login failed:', e)
                 throw e
             }
         } else {
+            this.hasLogin = true
+            this.attachEventHandlers()
             return true
         }
     }
 
     public async listenMessage() {
-        const config = await ConfigurationService.getInstance().getConfig()
-        this.client?.getMe().then(me => {
-            const mineId = me.id
-            this.client.addEventHandler(async event => {
-                const msg = event.message
-                if (msg.fromId instanceof Api.PeerUser && msg.fromId.userId.eq(mineId)) {
-                    // 我发送的消息
+        const me = await this.client?.getMe()
+        if (!me) return
+        const mineId = me.id
+        this.client.addEventHandler(async event => {
+            const msg = event.message
+            if (msg.fromId instanceof Api.PeerUser && msg.fromId.userId.eq(mineId)) {
+                // 我发送的消息
+                return
+            }
+            const currentConfig = await ConfigurationService.getInstance().getConfig()
+            const botId = returnBigInt(currentConfig.botId)
+            const msgChatId = msg.chatId?.toJSNumber()
+            const threadId = getTelegramThreadId(msg)
+            const exist = await BindGroupService.getInstance().resolveTelegram(msgChatId, threadId)
+            if (!exist) {
+                // 未绑定消息直接返回
+                return
+            }
+            if (msg.fromId instanceof Api.PeerUser && !msg.fromId.userId.eq(mineId)
+                && !msg.fromId.userId.eq(botId) && exist.isForwardOthers) {
+                const media = msg.media
+                if(media instanceof Api.MessageMediaGeo || media instanceof Api.MessageMediaGeoLive || media instanceof Api.MessageMediaVenue){
+                    if(!(media.geo instanceof Api.GeoPoint))return
+                    const venue = media instanceof Api.MessageMediaVenue ? media : undefined
+                    const fields = telegramLocationFields(media.geo.lat,media.geo.long,venue?.title,venue?.address)
+                    if(fields)await UserMTProtoClient.getSpyClient('wxClient').sendMessage({
+                        id: String(msg.id), chatId: msgChatId, threadId, conversationWxId: exist.wxId,
+                        senderId: '', wxId: '', sender: '{me}', ...fields,
+                    })
                     return
                 }
-                const botId = returnBigInt(config.botId)
-                const msgChatId = msg.chatId?.toJSNumber()
-                const threadId = getTelegramThreadId(msg)
-                const exist = await BindGroupService.getInstance().resolveTelegram(msgChatId, threadId)
-                if (!exist) {
-                    // 未绑定消息直接返回
-                    return
-                }
-                if (msg.fromId instanceof Api.PeerUser && !msg.fromId.userId.eq(mineId)
-                    && !msg.fromId.userId.eq(botId) && exist.isForwardOthers) {
-                    const media = msg.media
-                    if(media instanceof Api.MessageMediaGeo || media instanceof Api.MessageMediaGeoLive || media instanceof Api.MessageMediaVenue){
-                        if(!(media.geo instanceof Api.GeoPoint))return
-                        const venue = media instanceof Api.MessageMediaVenue ? media : undefined
-                        const fields = telegramLocationFields(media.geo.lat,media.geo.long,venue?.title,venue?.address)
-                        if(fields)await UserMTProtoClient.getSpyClient('wxClient').sendMessage({
-                            id: String(msg.id), chatId: msgChatId, threadId, conversationWxId: exist.wxId,
-                            senderId: '', wxId: '', sender: '{me}', ...fields,
-                        })
-                        return
+                const doSend = () => {
+                    if (msg.message) {
+                        if (msg.message.startsWith('/')) {
+                            return
+                        }
+                        const emoji = inspectTelegramTextForWechat(msg.message,msg.entities)
+                        if(emoji.custom || hasWechatPackFallback(msg.message)){
+                            this.logger?.debug(`Telegram → 微信表情: transport=userMtproto, custom=${emoji.custom}, known=${emoji.known}, restored=${emoji.restored}`)
+                        }
+                        const textMessage: BaseMessage = {
+                            id: msg.id + '',
+                            senderId: '',
+                            wxId: '',
+                            sender: '{me}',
+                            chatId: msgChatId,
+                            threadId,
+                            conversationWxId: exist.wxId,
+                            content: emoji.text,
+                            type: 0
+                        }
+                        UserMTProtoClient.getSpyClient('wxClient').sendMessage(textMessage)
                     }
-                    const doSend = () => {
-                        if (msg.message) {
-                            if (msg.message.startsWith('/')) {
+                    if (msg.media) {
+                        const fileName = UserMTProtoClient.getFileName(msg)
+                        if (!fileName) return
+                        const baseMessage: BaseMessage = {
+                            id: msg.id + '',
+                            senderId: '',
+                            wxId: '',
+                            sender: '{me}',
+                            chatId: msgChatId,
+                            threadId,
+                            conversationWxId: exist.wxId,
+                            content: '',
+                            type: 1
+                        }
+                        msg.downloadMedia().then(async (rawBuff) => {
+                            if (!rawBuff) return
+                            const buff = Buffer.isBuffer(rawBuff) ? rawBuff : Buffer.from(rawBuff)
+                            if (Buffer.byteLength(buff) < 100 * 1024 && (fileName.endsWith('jpg') || fileName.endsWith('jpeg') || fileName.endsWith('png'))) {
+                                // 构造包含无用信息的 EXIF 元数据
+                                const exifData = {
+                                    IFD0: {
+                                        // 添加一个长字符串作为无用信息
+                                        ImageDescription: '0'.repeat(110_000 - Buffer.byteLength(buff))
+                                    }
+                                }
+                                // 保存带有新元数据的图片
+                                const buffer = await sharp(buff)
+                                    .toFormat('png')
+                                    .withExif(exifData)
+                                    .toBuffer()
+                                baseMessage.file = {
+                                    fileName: fileName,
+                                    file: buffer,
+                                }
+                                UserMTProtoClient.getSpyClient('wxClient').sendMessage(baseMessage)
                                 return
                             }
-                            const emoji = inspectTelegramTextForWechat(msg.message,msg.entities)
-                            if(emoji.custom || hasWechatPackFallback(msg.message)){
-                                this.logger?.debug(`Telegram → 微信表情: transport=userMtproto, custom=${emoji.custom}, known=${emoji.known}, restored=${emoji.restored}`)
-                            }
-                            const textMessage: BaseMessage = {
-                                id: msg.id + '',
-                                senderId: '',
-                                wxId: '',
-                                sender: '{me}',
-                                chatId: msgChatId,
-                                threadId,
-                                conversationWxId: exist.wxId,
-                                content: emoji.text,
-                                type: 0
-                            }
-                            UserMTProtoClient.getSpyClient('wxClient').sendMessage(textMessage)
-                        }
-                        if (msg.media) {
-                            const baseMessage: BaseMessage = {
-                                id: msg.id + '',
-                                senderId: '',
-                                wxId: '',
-                                sender: '{me}',
-                                chatId: msgChatId,
-                                threadId,
-                                conversationWxId: exist.wxId,
-                                content: '',
-                                type: 1
-                            }
-                            const fileName = UserMTProtoClient.getFileName(msg)
-                            msg.downloadMedia().then((buff) => {
-                                if (Buffer.byteLength(buff) < 100 * 1024 && (fileName?.endsWith('jpg') || fileName?.endsWith('jpeg') || fileName?.endsWith('png'))) {
-                                    // 构造包含无用信息的 EXIF 元数据
-                                    const exifData = {
-                                        IFD0: {
-                                            // 添加一个长字符串作为无用信息
-                                            ImageDescription: '0'.repeat(110_000 - Buffer.byteLength(buff))
-                                        }
-                                    }
-                                    // 保存带有新元数据的图片
-                                    sharp(buff)
-                                        .toFormat('png')
-                                        .withExif(exifData)
-                                        .toBuffer()
-                                        .then(buffer => {
-                                            baseMessage.file = {
-                                                fileName: fileName,
-                                                file: buffer,
-                                            }
-                                            UserMTProtoClient.getSpyClient('wxClient').sendMessage(baseMessage)
-                                        })
-                                    return
+                            if (fileName.endsWith('.tgs') || fileName.endsWith('.webm') || fileName.endsWith('.webp')) {
+                                const hash = crypto.createHash('md5')
+                                hash.update(buff)
+                                const md5 = hash.digest('hex')
+                                const saveFile = `save-files/${md5}${fileName.slice(fileName.lastIndexOf('.'))}`
+                                const gifFile = `save-files/${md5}.gif`
+                                const lottie_config = {
+                                    width: 128,
+                                    height: 128
                                 }
-                                if (fileName.endsWith('.tgs') || fileName.endsWith('.webm') || fileName.endsWith('.webp')) {
-                                    const hash = crypto.createHash('md5')
-                                    hash.update(buff)
-                                    const md5 = hash.digest('hex')
-                                    const saveFile = `save-files/${md5}${fileName.slice(fileName.lastIndexOf('.'))}`
-                                    const gifFile = `save-files/${md5}.gif`
-                                    const lottie_config = {
-                                        width: 128,
-                                        height: 128
-                                    }
-                                    // 微信不能发超过1Mb的gif文件
-                                    if (saveFile.endsWith('.tgs')) {
-                                        lottie_config.width = 512
-                                        lottie_config.height = 512
-                                    }
-                                    fs.writeFile(saveFile, buff, async (err) => {
-                                        if (!err) {
-                                            if (!fs.existsSync(gifFile)) {
-                                                if (fileName.endsWith('.tgs')) {
-                                                    await new ConverterHelper().tgsToGif(saveFile, gifFile, lottie_config)
-                                                } else if (fileName.endsWith('.webm')) {
-                                                    await new ConverterHelper().webmToGif(saveFile, gifFile)
-                                                } else if (fileName.endsWith('.webp')) {
-                                                    await new ConverterHelper().webpToGif(saveFile, gifFile)
-                                                }
-                                            }
-                                        }
-
-                                        const buffer = fs.readFileSync(gifFile)
-
-                                        // 提取文件名
-                                        const newFileName = path.basename(gifFile)
-                                        baseMessage.content = newFileName
-                                        baseMessage.file = {
-                                            fileName: newFileName,
-                                            file: Buffer.from(buffer),
-                                        }
-                                        UserMTProtoClient.getSpyClient('wxClient').sendMessage(baseMessage)
-                                    })
-                                } else {
-                                    baseMessage.file = {
-                                        fileName: fileName,
-                                        file: buff,
-                                    }
-                                    UserMTProtoClient.getSpyClient('wxClient').sendMessage(baseMessage)
+                                // 微信不能发超过1Mb的gif文件
+                                if (saveFile.endsWith('.tgs')) {
+                                    lottie_config.width = 512
+                                    lottie_config.height = 512
                                 }
-                            })
-                        }
+                                await fs.promises.mkdir('save-files', {recursive: true})
+                                if (!fs.existsSync(gifFile)) {
+                                    await fs.promises.writeFile(saveFile, buff)
+                                    if (fileName.endsWith('.tgs')) {
+                                        await new ConverterHelper().tgsToGif(saveFile, gifFile, lottie_config)
+                                    } else if (fileName.endsWith('.webm')) {
+                                        await new ConverterHelper().webmToGif(saveFile, gifFile)
+                                    } else if (fileName.endsWith('.webp')) {
+                                        await new ConverterHelper().webpToGif(saveFile, gifFile)
+                                    }
+                                }
+                                const buffer = await fs.promises.readFile(gifFile)
+                                // 提取文件名
+                                const newFileName = path.basename(gifFile)
+                                baseMessage.content = newFileName
+                                baseMessage.file = {
+                                    fileName: newFileName,
+                                    file: buffer,
+                                }
+                                UserMTProtoClient.getSpyClient('wxClient').sendMessage(baseMessage)
+                            } else {
+                                baseMessage.file = {
+                                    fileName: fileName,
+                                    file: buff,
+                                }
+                                UserMTProtoClient.getSpyClient('wxClient').sendMessage(baseMessage)
+                            }
+                        }).catch(err => {
+                            console.error('UserMTProtoClient media forward failed:', err)
+                        })
                     }
-                    doSend()
                 }
-                // }, new NewMessage())
-            }, new NewMessage({func: (event) => event.isGroup}))
-        })
+                doSend()
+            }
+        }, new NewMessage({func: (event) => event.isGroup}))
     }
 
     logout(): Promise<boolean> {

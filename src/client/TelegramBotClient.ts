@@ -152,7 +152,14 @@ export class TelegramBotClient extends AbstractClient {
         }
         this.startTime = new Date()
         const configuration = await this.configurationService.getConfig()
+        this.chatId = configuration.chatId
         const bot: Telegraf = this.client
+        bot.catch((err, ctx) => {
+            this.logger.error('Telegram Bot 处理更新时发生错误:', safeErrorDetails(err), {
+                updateType: ctx?.updateType,
+                chatId: ctx?.chat?.id,
+            })
+        })
         telegramDisplay.configure(configuration.botId,configuration.chatId)
         bot.use(session())
         installStickerCollection(bot,{
@@ -173,7 +180,9 @@ export class TelegramBotClient extends AbstractClient {
         bot.use((ctx,next) => {emitTelegramAutomation?.(ctx);return next()})
         // 此方法需要放在所有监听方法之前,先拦截命令做处理鉴权
         bot.use(async (ctx, next) => {
-            const chatId = configuration.chatId
+            const currentConfig = await this.configurationService.getConfig()
+            const chatId = currentConfig.chatId
+            this.chatId = chatId
             if (ctx.message) {
                 const messageDate = new Date(ctx.message?.date * 1000)
                 if (messageDate.getTime() < this.startTime.getTime()) {
@@ -487,6 +496,9 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private async waitForTelegramSendSlot(chatId: number): Promise<void> {
+        this.telegramNextSendAtByChat ??= new Map()
+        this.telegramQueueBlockedUntil ??= 0
+        this.telegramNextGlobalSendAt ??= 0
         const chatKey = String(chatId)
         const chatInterval = chatId < 0
             ? TELEGRAM_GROUP_CHAT_SEND_INTERVAL_MS
@@ -543,7 +555,7 @@ export class TelegramBotClient extends AbstractClient {
             const autoTencent = isVoice && configuration.autoTranscript && ['auto','tencent'].includes(config.VOICE_TRANSCRIPT_PROVIDER)
                 && config.TENCENT_SECRET_ID && config.TENCENT_SECRET_KEY
 
-            const shouldUseTelegramApiForLargeFile = message.file.sendType === 'document' && message.file.file.length > TELEGRAM_BOT_API_UPLOAD_LIMIT
+            const shouldUseTelegramApiForLargeFile = ['document', 'video', 'audio'].includes(message.file.sendType) && message.file.file.length > TELEGRAM_BOT_API_UPLOAD_LIMIT
             const msgRes = shouldUseTelegramApiForLargeFile
                 ? await this.sendLargeDocumentViaTelegramApi(message)
                 : await this.sendTelegramRequest(message.chatId, () => this.messageSender.sendFile(message.chatId, {
@@ -999,7 +1011,6 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private static instance = undefined
-    private sendQueueHelper: SimpleMessageSendQueueHelper
     private configurationService = ConfigurationService.getInstance()
     private bindGroupService: BindGroupService
     private messageService: MessageService
@@ -1040,12 +1051,7 @@ export class TelegramBotClient extends AbstractClient {
     private i18n = I18n.getInstance()
     // Telegram Bot 连接状态管理
     private isConnected = false
-    private isReconnecting = false
-    private reconnectAttempts = 0
-    private readonly MAX_RECONNECT_ATTEMPTS = 10
     private readonly RECONNECT_BASE_DELAY = 5000 // 5秒基础延迟
-    private healthCheckInterval: NodeJS.Timeout | null = null
-    private readonly HEALTH_CHECK_INTERVAL = 60000 // 60秒检查一次
 
     static getInstance(): TelegramBotClient {
         if (!TelegramBotClient.instance) {
@@ -1103,7 +1109,6 @@ export class TelegramBotClient extends AbstractClient {
         if (!fs.existsSync('save-files')) {
             fs.mkdirSync('save-files')
         }
-        this.sendQueueHelper = new SimpleMessageSendQueueHelper(this.sendTextMsg.bind(this), 617)
         this.messageSender = SenderFactory.createSender(this.client)
         this.messageBufferService.configure(()=>{
             const wechat = TelegramBotClient.getSpyClient('wxClient')
@@ -1127,9 +1132,9 @@ export class TelegramBotClient extends AbstractClient {
         // 检查是否是Telegram API响应错误
         if (e.response && e.response.error_code) {
             if (e.response.error_code === 403 && !message.threadId && !await this.bindGroupService.isManagedForum(message.chatId)) {
-                this.bindGroupService.removeByChatIdOrWxId(message.chatId, message.senderId)
+                await this.bindGroupService.removeByChatIdOrWxId(message.chatId, message.conversationWxId || message.wxId || undefined)
                 const config = await this.configurationService.getConfig()
-                message.chatId = config.botId
+                if (config.chatId > 0) message.chatId = config.chatId
             }
             // Telegram Too Many Requests
             else if (e.response.error_code === 429) {
@@ -1857,20 +1862,20 @@ export class TelegramBotClient extends AbstractClient {
                 const cachePath = this.getTelegramLargeFileCachePath(ctx.chat.id, ctx.message.message_id, fileName)
                 this.logger.info(`收到 Telegram 大文件，开始下载: messageId=${ctx.message.message_id}, chatId=${ctx.chat.id}, fileName=${fileName}, fileSize=${this.formatBytes(fileSize)}, cachePath=${cachePath}`)
                 const progressEditor = this.createLargeFileProgressEditor(ctx, fileName, fileSize)
-                const cachedBuffer = this.readTelegramLargeFileCache(cachePath, fileSize)
-                const downloadPromise = cachedBuffer
-                    ? Promise.resolve(cachedBuffer)
-                    : FileUtils.getInstance().downloadLargeFile(ctx.message.message_id, ctx.chat.id).then(buff => {
-                            if (buff) {
-                                const buffer = Buffer.from(buff)
-                                this.writeTelegramLargeFileCache(cachePath, buffer)
-                                return buffer
-                            }
-                            return buff
-                        })
+                const downloadPromise = this.readTelegramLargeFileCache(cachePath, fileSize).then(cachedBuffer => {
+                    if (cachedBuffer) return cachedBuffer
+                    return FileUtils.getInstance().downloadLargeFile(ctx.message.message_id, ctx.chat.id).then(async buff => {
+                        if (buff) {
+                            const buffer = Buffer.isBuffer(buff) ? buff : Buffer.from(buff)
+                            await this.writeTelegramLargeFileCache(cachePath, buffer)
+                            return buffer
+                        }
+                        return buff
+                    })
+                })
                 downloadPromise.then(buff => {
                     if (buff) {
-                        const buffer = Buffer.from(buff)
+                        const buffer = Buffer.isBuffer(buff) ? buff : Buffer.from(buff)
                         this.logger.info(`Telegram 大文件下载完成，准备发送到微信: messageId=${ctx.message.message_id}, fileName=${fileName}, bufferSize=${this.formatBytes(buffer.length)}`)
                         baseMessage.content = fileName
                         baseMessage.file = {
@@ -1883,7 +1888,7 @@ export class TelegramBotClient extends AbstractClient {
                                 if (success === false) {
                                     progressEditor.update(`发送到微信失败，已保留缓存，可重新发送避免重复下载\n${fileName}`)
                                 } else {
-                                    this.deleteTelegramLargeFileCache(cachePath)
+                                    void this.deleteTelegramLargeFileCache(cachePath)
                                     progressEditor.update(`已提交微信发送\n${fileName}`)
                                 }
                             })
@@ -2382,6 +2387,9 @@ ${this.i18n.t('help.instructions')}`))
             if (wxClient && wxClient.hasLogin) {
                 return ctx.reply(this.i18n.t('login.already_logged_in'))
             }
+            if (!wxClient?.client) {
+                return ctx.reply(this.i18n.t('login.failed'))
+            }
             const status = await wxClient.client.loginTwice()
             if (status) {
                 await wxClient.loginSuccess()
@@ -2395,6 +2403,9 @@ ${this.i18n.t('help.instructions')}`))
                 return ctx.reply(this.i18n.t('login.group_not_allowed'))
             }
             const wxClient = TelegramBotClient.getSpyClient('wxClient')
+            if (!wxClient?.client) {
+                return ctx.reply(this.i18n.t('login.please_login_wx'))
+            }
             const wxBot = wxClient.client as WxBot
             await wxBot.clearCache()
             wxClient.hasLogin = false
@@ -2663,6 +2674,9 @@ ${this.i18n.t('help.instructions')}`))
                 return ctx.reply(this.i18n.t('revoke.failed'))
             }
             const wxClient: WeChatClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
+            if (!wxClient?.hasLogin || !wxClient.wxInfo?.wxid) {
+                return ctx.reply(this.i18n.t('login.please_login_wx'))
+            }
             if (wxClient.wxInfo.wxid !== msg.wxSenderId) {
                 return ctx.reply(this.i18n.t('revoke.cannot_revoke_others'))
             }
@@ -2671,7 +2685,7 @@ ${this.i18n.t('help.instructions')}`))
         })
 
         bot.command('getqr', async ctx => {
-            if (!TelegramBotClient.getSpyClient('wxClient').hasLogin) {
+            if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) {
                 ctx.reply(this.i18n.t('login.please_login_wx'))
                 return
             }
@@ -2987,6 +3001,7 @@ ${this.i18n.t('help.instructions')}`))
                 promptUnavailable = true
                 throw error
             })
+        const loginPromptTimeoutMs = 5 * 60 * 1000
         const authParams: UserAuthParams = {
             onError: async (err: Error): Promise<boolean> => {
                 // If the Bot cannot deliver a prompt, do not spin in GramJS's flow.
@@ -2998,6 +3013,7 @@ ${this.i18n.t('help.instructions')}`))
                 new Promise((resolve, reject) => {
                     sendPrompt(this.chatId, this.i18n.t('auth.phone_number')).then(res => {
                         this.waitInputCommand = 'phoneNumber'
+                        const started = Date.now()
                         const intervalId = setInterval(() => {
                             if (this.phoneNumber) {
                                 const phoneNumber = this.phoneNumber
@@ -3005,14 +3021,21 @@ ${this.i18n.t('help.instructions')}`))
                                 clearInterval(intervalId)
                                 void this.client.telegram.deleteMessage(this.chatId, res.message_id).catch(() => undefined)
                                 resolve(phoneNumber)
+                            } else if (Date.now() - started > loginPromptTimeoutMs) {
+                                clearInterval(intervalId)
+                                if (this.waitInputCommand === 'phoneNumber') this.waitInputCommand = undefined
+                                void this.client.telegram.deleteMessage(this.chatId, res.message_id).catch(() => undefined)
+                                reject(new Error('Phone number input timed out'))
                             }
                         }, 1000)
+                        intervalId.unref?.()
                     }, reject)
                 }),
             password: async () =>
                 new Promise((resolve, reject) => {
                     sendPrompt(this.chatId, this.i18n.t('auth.password')).then(res => {
                         this.waitInputCommand = 'password'
+                        const started = Date.now()
                         const intervalId = setInterval(() => {
                             if (this.password) {
                                 const password = this.password
@@ -3020,8 +3043,14 @@ ${this.i18n.t('help.instructions')}`))
                                 clearInterval(intervalId)
                                 void this.client.telegram.deleteMessage(this.chatId, res.message_id).catch(() => undefined)
                                 resolve(password)
+                            } else if (Date.now() - started > loginPromptTimeoutMs) {
+                                clearInterval(intervalId)
+                                if (this.waitInputCommand === 'password') this.waitInputCommand = undefined
+                                void this.client.telegram.deleteMessage(this.chatId, res.message_id).catch(() => undefined)
+                                reject(new Error('Password input timed out'))
                             }
                         }, 1000)
+                        intervalId.unref?.()
                     }, reject)
                 }),
             phoneCode: async () =>
@@ -3052,6 +3081,7 @@ ${this.i18n.t('help.instructions')}`))
                             ]
                         }
                     }).then(res => {
+                        const started = Date.now()
                         const intervalId = setInterval(() => {
                             if (this.phoneCode && this.phoneCode.endsWith('#')) {
                                 const phoneCode = this.phoneCode
@@ -3059,8 +3089,14 @@ ${this.i18n.t('help.instructions')}`))
                                 clearInterval(intervalId)
                                 void this.client.telegram.deleteMessage(this.chatId, res.message_id).catch(() => undefined)
                                 resolve(phoneCode.substring(0, phoneCode.length - 1))
+                            } else if (Date.now() - started > loginPromptTimeoutMs) {
+                                clearInterval(intervalId)
+                                this.phoneCode = ''
+                                void this.client.telegram.deleteMessage(this.chatId, res.message_id).catch(() => undefined)
+                                reject(new Error('Verification code input timed out'))
                             }
                         }, 1000)
+                        intervalId.unref?.()
                     }, reject)
                 }),
         }
@@ -3098,11 +3134,11 @@ ${this.i18n.t('help.instructions')}`))
                     })
 
                     // 保存 botID
-                    this.configurationService.getConfig().then(config => {
+                    void this.configurationService.getConfig().then(async config => {
                         if (!config.botId || config.botId == 0) {
                             const botId = this.client.botInfo.id
                             config.botId = botId
-                            this.configurationService.saveConfig(config)
+                            await this.configurationService.saveConfig(config)
                         }
                         telegramDisplay.configure(this.client.botInfo.id,config.chatId)
                         this.hasLogin = true
@@ -3112,7 +3148,7 @@ ${this.i18n.t('help.instructions')}`))
                             // 登录 botMTP 客户端
                             this.loginMTPClient()
                         }
-                    })
+                    }).catch(err => this.logger.error('保存 botId 或初始化客户端失败:', safeErrorDetails(err)))
                 })
                 this.logger.warn('Telegram Bot polling 已停止，准备重新启动')
             } catch (error) {
@@ -3134,169 +3170,6 @@ ${this.i18n.t('help.instructions')}`))
         }
     }
 
-    /**
-     * 设置错误处理器，监听各种错误事件
-     */
-    private setupErrorHandlers(bot: Telegraf) {
-        // 监听轮询错误
-        bot.catch((err, ctx) => {
-            this.logger.error('Telegram Bot 处理更新时发生错误:', err)
-            if (ctx) {
-                this.logger.error('错误上下文:', {
-                    updateType: ctx.updateType,
-                    chatId: ctx.chat?.id,
-                    messageId: ctx.message?.['message_id']
-                })
-            }
-        })
-
-        // 监听未捕获的错误
-        const errorHandler = (error: Error) => {
-            // 检查是否是网络相关错误
-            const isNetworkError =
-                error.message?.includes('ENOTFOUND') ||
-                error.message?.includes('ECONNREFUSED') ||
-                error.message?.includes('ETIMEDOUT') ||
-                error.message?.includes('ECONNRESET') ||
-                error.message?.includes('socket hang up') ||
-                error.message?.includes('Network error') ||
-                error.message?.includes('Client network socket disconnected')
-
-            if (isNetworkError) {
-                this.logger.error('检测到 Telegram Bot 网络错误:', error.message)
-                this.handleConnectionLost()
-            } else {
-                this.logger.error('Telegram Bot 发生未知错误:', error)
-            }
-        }
-
-        // 为 bot 的 telegram 客户端添加错误监听
-        if (bot.telegram) {
-            const originalCallApi = bot.telegram.callApi.bind(bot.telegram)
-            bot.telegram.callApi = async function(...args) {
-                const payload = args[1] as {chat_id?:number|string;parse_mode?:string;text?:string;caption?:string}
-                const html = payload?.parse_mode === 'HTML' ? payload.text ?? payload.caption : undefined
-                const generation = telegramDisplay.emoji.generation
-                try {
-                    const result = await originalCallApi(...args)
-                    if(html && payload.chat_id !== undefined && generation === telegramDisplay.emoji.generation && !args[2]?.signal?.aborted)
-                        telegramDisplay.emoji.observe(payload.chat_id,html,result)
-                    return result
-                } catch (error) {
-                    if(html?.includes('<tg-emoji') && payload.chat_id !== undefined && generation === telegramDisplay.emoji.generation && !args[2]?.signal?.aborted)
-                        telegramDisplay.emoji.record(payload.chat_id,customEmojiRejected(error) ? 'unsupported' : 'unknown',customEmojiRejected(error) ? 'rejected' : 'requestFailed')
-                    errorHandler(error)
-                    throw error
-                }
-            }
-        }
-    }
-
-    /**
-     * 启动健康检查
-     */
-    private startHealthCheck() {
-        // 清除旧的检查
-        if (this.healthCheckInterval) {
-            clearInterval(this.healthCheckInterval)
-        }
-
-        this.healthCheckInterval = setInterval(async () => {
-            try {
-                // 调用 getMe 检查连接
-                await this.client.telegram.getMe()
-
-                // 如果之前断开过连接，现在恢复了
-                if (!this.isConnected) {
-                    this.logger.info('✅ Telegram Bot 连接已恢复，可以正常收发消息')
-                    this.isConnected = true
-                    this.reconnectAttempts = 0
-                }
-            } catch (error) {
-                this.logger.warn('健康检查失败:', error.message)
-
-                if (this.isConnected) {
-                    this.logger.error('检测到 Telegram Bot 连接断开')
-                    this.handleConnectionLost()
-                }
-            }
-        }, this.HEALTH_CHECK_INTERVAL)
-
-        this.logger.info(`已启动健康检查，每 ${this.HEALTH_CHECK_INTERVAL / 1000} 秒检查一次`)
-    }
-
-    /**
-     * 处理连接丢失
-     */
-    private handleConnectionLost() {
-        if (this.isReconnecting) {
-            return // 已在重连中
-        }
-
-        this.isConnected = false
-        this.isReconnecting = true
-
-        this.logger.warn('Telegram Bot 连接丢失，准备重连...')
-
-        // 尝试重连
-        this.reconnect()
-    }
-
-    /**
-     * 重连逻辑
-     */
-    private async reconnect() {
-        if (this.reconnectAttempts >= this.MAX_RECONNECT_ATTEMPTS) {
-            this.logger.error(`❌ Telegram Bot 重连失败，已达最大重试次数 (${this.MAX_RECONNECT_ATTEMPTS})，请检查网络或重启服务`)
-            this.isReconnecting = false
-            return
-        }
-
-        this.reconnectAttempts++
-
-        // 指数退避延迟
-        const delay = Math.min(
-            this.RECONNECT_BASE_DELAY * Math.pow(2, this.reconnectAttempts - 1),
-            300000 // 最大 5 分钟
-        )
-
-        this.logger.info(`第 ${this.reconnectAttempts}/${this.MAX_RECONNECT_ATTEMPTS} 次重连尝试，${delay}ms 后执行...`)
-
-        await new Promise(resolve => setTimeout(resolve, delay))
-
-        try {
-            // 尝试调用 API 检查连接
-            await this.client.telegram.getMe()
-
-            // 连接成功
-            this.logger.info('✅ Telegram Bot 重连成功')
-            this.isConnected = true
-            this.isReconnecting = false
-            this.reconnectAttempts = 0
-        } catch (error) {
-            this.logger.error(`重连失败 (${this.reconnectAttempts}/${this.MAX_RECONNECT_ATTEMPTS}):`, error.message)
-
-            // 继续尝试重连
-            await this.reconnect()
-        }
-    }
-
-    /**
-     * 清理资源
-     */
-    private cleanup() {
-        this.logger.info('正在清理 TelegramBotClient 资源...')
-
-        // 停止健康检查
-        if (this.healthCheckInterval) {
-            clearInterval(this.healthCheckInterval)
-            this.healthCheckInterval = null
-        }
-
-        this.isConnected = false
-        this.isReconnecting = false
-    }
-
     private async dealWithCommand(ctx: Context, text: string) {
         // A pending custom-solitaire entry consumes the next plain text from the owner.
         const ownerId = ctx.from?.id
@@ -3307,19 +3180,19 @@ ${this.i18n.t('help.instructions')}`))
                 return true
             }
         }
-        if (this.waitInputCommand === 'phoneNumber') {
+        if (this.waitInputCommand === 'phoneNumber' && ctx.chat?.id === this.chatId) {
             this.waitInputCommand = undefined
             // 等待输入手机号
             this.phoneNumber = text
-            await ctx.deleteMessage()
+            await ctx.deleteMessage().catch(() => undefined)
             return true
         }
 
-        if (this.waitInputCommand === 'password') {
+        if (this.waitInputCommand === 'password' && ctx.chat?.id === this.chatId) {
             this.waitInputCommand = undefined
             // 等待输入密码
             this.password = text
-            await ctx.deleteMessage()
+            await ctx.deleteMessage().catch(() => undefined)
             return true
         }
         return false
@@ -3443,7 +3316,13 @@ ${this.i18n.t('help.instructions')}`))
                         if (i === 0) newMsg = {message_id: verified.messageId}
                         if (progress) {
                             progress.ids.push(verified.messageId)
-                            await this.messageBufferService.checkpoint(attempt.outboxId, progress).catch(() => undefined)
+                            try {
+                                await this.messageBufferService.checkpoint(attempt.outboxId, progress)
+                            } catch {
+                                this.currentDeliveryUncertain = true
+                                success = false
+                                break
+                            }
                         }
                         continue
                     }
@@ -4018,7 +3897,7 @@ ${this.i18n.t('help.instructions')}`))
         useDedicatedUploadNotice?: boolean
         retryWxMsgId?: string
     }) {
-        if (options.fileType === 'document' && fileBuffer.length > TELEGRAM_BOT_API_UPLOAD_LIMIT) {
+        if (['document', 'video', 'audio'].includes(options.fileType) && fileBuffer.length > TELEGRAM_BOT_API_UPLOAD_LIMIT) {
             const noticeId = !options.useDedicatedUploadNotice
                 ? (options.noticeMessageId ?? options.replyToMessageId)
                 : undefined
@@ -4035,7 +3914,7 @@ ${this.i18n.t('help.instructions')}`))
                 file: {
                     fileName: options.fileName,
                     file: fileBuffer,
-                    sendType: 'document'
+                    sendType: options.fileType
                 },
                 param: {
                     reply_id: options.replyToMessageId,
@@ -4060,20 +3939,25 @@ ${this.i18n.t('help.instructions')}`))
             if(button)sendOptions.reply_markup = {inline_keyboard:[[button]]}
         }
         const prepared = await prepareTelegramMedia({buff:fileBuffer,filename:options.fileName,fileType:options.fileType})
+        if (prepared.fileType === 'photo' && prepared.buff.length > 5 * 1024 * 1024) {
+            prepared.fileType = 'document'
+        }
         // This direct retry path also uploads multipart through pinned Telegraf.
         if(sendOptions.reply_parameters)sendOptions.reply_parameters = JSON.stringify(sendOptions.reply_parameters)
         const send = async (caption?:string):Promise<{message_id:number}> => {
             const extra = {...sendOptions,caption}
             const file = {source:prepared.buff,filename:prepared.filename}
-            if(prepared.fileType === 'photo')return client.telegram.sendPhoto(chatId,file,extra)
-            if(prepared.fileType === 'video')return client.telegram.sendVideo(chatId,file,extra)
-            if(prepared.fileType === 'voice')return client.telegram.sendVoice(chatId,file,extra)
-            if(prepared.fileType === 'animation')return client.telegram.sendAnimation(chatId,file,extra)
-            return client.telegram.sendDocument(chatId,file,extra)
+            return this.sendTelegramRequest<{message_id: number}>(chatId, (): Promise<{message_id: number}> => {
+                if(prepared.fileType === 'photo')return client.telegram.sendPhoto(chatId,file,extra)
+                if(prepared.fileType === 'video')return client.telegram.sendVideo(chatId,file,extra)
+                if(prepared.fileType === 'voice')return client.telegram.sendVoice(chatId,file,extra)
+                if(prepared.fileType === 'animation')return client.telegram.sendAnimation(chatId,file,extra)
+                return client.telegram.sendDocument(chatId,file,extra)
+            })
         }
         if(options.caption === undefined)return send()
         return sendTelegramHtml(chatId,options.caption,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,send,()=>true,'botApi',
-            (sent,caption)=>client.telegram.editMessageCaption(chatId,sent.message_id,undefined,caption,{parse_mode:'HTML',reply_markup:sendOptions.reply_markup}))
+            (sent,caption)=>this.sendTelegramRequest(chatId, () => client.telegram.editMessageCaption(chatId,sent.message_id,undefined,caption,{parse_mode:'HTML',reply_markup:sendOptions.reply_markup})))
     }
 
     private async editWechatMediaRetryMessage(
@@ -4221,34 +4105,54 @@ ${this.i18n.t('help.instructions')}`))
         return path.join(cacheDir, `${chatId}_${messageId}_${safeFileName}`)
     }
 
-    private readTelegramLargeFileCache(cachePath: string, expectedSize?: number): Buffer | undefined {
-        if (!fs.existsSync(cachePath)) {
+    private async readTelegramLargeFileCache(cachePath: string, expectedSize?: number): Promise<Buffer | undefined> {
+        try {
+            const stat = await fs.promises.stat(cachePath)
+            if (expectedSize && stat.size !== expectedSize) {
+                this.logger.warn(`Telegram 大文件缓存大小不匹配，删除旧缓存: cachePath=${cachePath}, cacheSize=${stat.size}, expectedSize=${expectedSize}`)
+                await fs.promises.unlink(cachePath).catch(() => undefined)
+                return undefined
+            }
+            this.logger.info(`命中 Telegram 大文件缓存: cachePath=${cachePath}, size=${this.formatBytes(stat.size)}`)
+            return await fs.promises.readFile(cachePath)
+        } catch {
             return undefined
         }
-
-        const stat = fs.statSync(cachePath)
-        if (expectedSize && stat.size !== expectedSize) {
-            this.logger.warn(`Telegram 大文件缓存大小不匹配，删除旧缓存: cachePath=${cachePath}, cacheSize=${stat.size}, expectedSize=${expectedSize}`)
-            fs.unlinkSync(cachePath)
-            return undefined
-        }
-
-        this.logger.info(`命中 Telegram 大文件缓存: cachePath=${cachePath}, size=${this.formatBytes(stat.size)}`)
-        return fs.readFileSync(cachePath)
     }
 
-    private writeTelegramLargeFileCache(cachePath: string, buffer: Buffer) {
-        fs.writeFileSync(cachePath, buffer)
-        this.logger.info(`Telegram 大文件已写入缓存: cachePath=${cachePath}, size=${this.formatBytes(buffer.length)}`)
+    private async writeTelegramLargeFileCache(cachePath: string, buffer: Buffer): Promise<void> {
+        const tempPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`
+        try {
+            await fs.promises.writeFile(tempPath, buffer)
+            await fs.promises.rename(tempPath, cachePath)
+            this.logger.info(`Telegram 大文件已写入缓存: cachePath=${cachePath}, size=${this.formatBytes(buffer.length)}`)
+            await this.pruneTelegramLargeFileCache(path.dirname(cachePath), path.basename(cachePath))
+        } finally {
+            await fs.promises.unlink(tempPath).catch(() => undefined)
+        }
     }
 
-    private deleteTelegramLargeFileCache(cachePath: string) {
-        if (!fs.existsSync(cachePath)) {
-            return
-        }
+    private async pruneTelegramLargeFileCache(cacheDir: string, keepFile: string): Promise<void> {
+        try {
+            const names = await fs.promises.readdir(cacheDir)
+            const now = Date.now()
+            const entries = await Promise.all(names.map(async name => {
+                const full = path.join(cacheDir, name)
+                const stat = await fs.promises.stat(full).catch(() => null)
+                return stat?.isFile() ? {name, full, mtimeMs: stat.mtimeMs} : null
+            }))
+            const valid = entries.filter((e): e is {name: string; full: string; mtimeMs: number} => Boolean(e))
+            valid.sort((a, b) => b.mtimeMs - a.mtimeMs)
+            const toDelete = valid.filter((item, index) => item.name !== keepFile && (index >= 20 || now - item.mtimeMs > 24 * 60 * 60 * 1000))
+            await Promise.all(toDelete.map(item => fs.promises.unlink(item.full).catch(() => undefined)))
+        } catch { /* Best-effort cache pruning. */ }
+    }
 
-        fs.unlinkSync(cachePath)
-        this.logger.info(`Telegram 大文件缓存已删除: cachePath=${cachePath}`)
+    private async deleteTelegramLargeFileCache(cachePath: string): Promise<void> {
+        try {
+            await fs.promises.unlink(cachePath)
+            this.logger.info(`Telegram 大文件缓存已删除: cachePath=${cachePath}`)
+        } catch { /* Already deleted or absent. */ }
     }
 
     private formatBytes(bytes: number): string {

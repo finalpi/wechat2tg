@@ -16,8 +16,7 @@ export function getGeWeChatDataSource(): DataSource {
                 type: 'sqlite',
                 database: 'storage/db/puppet.db',
                 entities: [WxContact,WxRoom],
-                logger: 'debug',
-                logging: 'all',
+                logging: typeof process !== 'undefined' && process.env?.DEBUG_MODE === 'true' ? ['error', 'warn'] : false,
                 // The SDK owns puppet.db schema; this mirror must not remove SDK columns.
                 synchronize: false,
             })

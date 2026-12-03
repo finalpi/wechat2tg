@@ -16,7 +16,7 @@ export class MomentsArchive {
     constructor(file?:string) {
         this.pg = BotStorePostgres.configured('moments',file)
         if(this.pg){
-            this.ready = this.pg.initialize('moments','')
+            this.ready = this.pg.initialize('moments','ALTER TABLE moments_posts ADD COLUMN IF NOT EXISTS bytes BIGINT NOT NULL DEFAULT 0; UPDATE moments_posts SET bytes=octet_length(post)+octet_length(images) WHERE bytes=0;')
             void this.ready.catch(()=>undefined)
             return
         }
@@ -33,11 +33,18 @@ export class MomentsArchive {
                       PRIMARY KEY(scope,target));
                     CREATE TABLE IF NOT EXISTS moments_posts (
                       scope TEXT NOT NULL, target TEXT NOT NULL, id TEXT NOT NULL, published INTEGER NOT NULL,
-                      post TEXT NOT NULL, images TEXT NOT NULL, PRIMARY KEY(scope,target,id));
+                      post TEXT NOT NULL, images TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,target,id));
                     CREATE TABLE IF NOT EXISTS moments_daily (
                       scope TEXT NOT NULL, target TEXT NOT NULL, last_attempt INTEGER NOT NULL,
                       PRIMARY KEY(scope,target));
-                    CREATE INDEX IF NOT EXISTS moments_posts_order ON moments_posts(scope,target,published DESC);`,err=>err ? reject(err) : resolve())
+                    CREATE INDEX IF NOT EXISTS moments_posts_order ON moments_posts(scope,target,published DESC);`,err=>{
+                        if(err)return reject(err)
+                        this.db.all('PRAGMA table_info(moments_posts)',(infoErr,cols:any[])=>{
+                            if(infoErr)return reject(infoErr)
+                            const alter = cols.some(c=>c.name === 'bytes') ? '' : 'ALTER TABLE moments_posts ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0;'
+                            this.db.exec(alter + 'UPDATE moments_posts SET bytes=length(CAST(post AS BLOB))+length(CAST(images AS BLOB)) WHERE bytes=0;',e=>e ? reject(e) : resolve())
+                        })
+                    })
             })
         })
         void this.ready.catch(()=>undefined)
@@ -90,12 +97,13 @@ export class MomentsArchive {
         if(images.length > 9 || images.reduce((sum,image)=>sum + image.length,0) > 8 * 1024 * 1024)throw new Error('朋友圈图片超过单条归档上限。')
         const snapshot = JSON.stringify({post:{...post,photos:[]},expectedPhotos:post.photos.length})
         const encoded = JSON.stringify(images.map(image=>image.toString('base64')))
-        const inserted = await this.run(`INSERT INTO moments_posts(scope,target,id,published,post,images)
-            SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM moments_contacts WHERE scope=? AND target=? AND (enabled=1 OR ?=1))
+        const rowBytes = Buffer.byteLength(snapshot) + encoded.length
+        const inserted = await this.run(`INSERT INTO moments_posts(scope,target,id,published,post,images,bytes)
+            SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM moments_contacts WHERE scope=? AND target=? AND (enabled=1 OR ?=1))
             AND (SELECT COUNT(*) FROM moments_posts) < 2000
-            AND (SELECT COALESCE(SUM(length(post)+length(images)),0) FROM moments_posts) + ? <= ?
+            AND (SELECT COALESCE(SUM(bytes),0) FROM moments_posts) + ? <= ?
             ON CONFLICT DO NOTHING`,
-        [scope,post.target,post.id,post.time,snapshot,encoded,scope,post.target,explicit ? 1 : 0,Buffer.byteLength(snapshot) + encoded.length,128 * 1024 * 1024])
+        [scope,post.target,post.id,post.time,snapshot,encoded,rowBytes,scope,post.target,explicit ? 1 : 0,rowBytes,128 * 1024 * 1024])
         if(inserted)return true
         if((explicit || await this.enabled(scope,post.target)) && !await this.has(scope,post.target,post.id))
             throw new Error('朋友圈归档已达上限，仍可查看线上内容。')

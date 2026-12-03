@@ -31,16 +31,17 @@ export function loadTelegramSDK() {
   if (window.Telegram?.WebApp) return Promise.resolve(window.Telegram.WebApp)
   if (!sdk) sdk = new Promise<TelegramWebApp>((resolve, reject) => {
     const script = document.createElement('script')
-    const timeout = window.setTimeout(() => {script.remove(); reject(new Error('Telegram SDK unavailable'))}, 10000)
+    const fail = () => {sdk = undefined; script.remove(); reject(new Error('Telegram SDK unavailable'))}
+    const timeout = window.setTimeout(fail, 10000)
     script.src = 'https://telegram.org/js/telegram-web-app.js'
     script.async = true
     script.onload = () => {
       window.clearTimeout(timeout)
       const app = window.Telegram?.WebApp
       if (app) resolve(app)
-      else reject(new Error('Telegram SDK unavailable'))
+      else fail()
     }
-    script.onerror = () => {window.clearTimeout(timeout); script.remove(); reject(new Error('Telegram SDK unavailable'))}
+    script.onerror = () => {window.clearTimeout(timeout); fail()}
     document.head.append(script)
   })
   return sdk
@@ -48,9 +49,10 @@ export function loadTelegramSDK() {
 
 export function clearLaunchCredentials() {
   const fragment = new URLSearchParams(window.location.hash.slice(1))
+  if (!fragment.has('tgWebAppData')) return
   fragment.delete('tgWebAppData')
   const hash = fragment.toString()
-  window.history.replaceState(null, '', window.location.pathname + window.location.search + (hash ? `#${hash}` : ''))
+  window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search + (hash ? `#${hash}` : ''))
 }
 
 export function connectTelegramAppearance(app: TelegramWebApp, theme: (value: 'light' | 'dark') => void) {

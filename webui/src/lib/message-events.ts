@@ -151,13 +151,18 @@ export function startMessageEvents(token: string, options: {
       }
     }
   }
-  const visible = () => {if (!stopped && !document.hidden) options.onEvent({event: 'ready'})}
-  document.addEventListener('visibilitychange', visible)
+  const reconnectNow = () => {
+    if (stopped || timer === undefined) return
+    clearTimeout(timer); timer = undefined; attempt = 0
+    options.onState('connecting')
+    void connect()
+  }
+  if (typeof window !== 'undefined') window.addEventListener('online', reconnectNow)
   options.onState('connecting')
   // Deferral lets React StrictMode's setup/cleanup probe cancel before opening a second stream.
-  timer = setTimeout(() => {void connect()}, 0)
+  timer = setTimeout(() => {timer = undefined; void connect()}, 0)
   return () => {
     stopped = true; clearTimeout(timer); controller?.abort(); cancelReader?.()
-    document.removeEventListener('visibilitychange', visible)
+    if (typeof window !== 'undefined') window.removeEventListener('online', reconnectNow)
   }
 }

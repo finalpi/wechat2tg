@@ -22,7 +22,7 @@ export function createAIConnector(current:()=>{url:string;key:string;model:strin
         for (const key of ['url','key','model']) if (input[key] !== undefined && (typeof input[key] !== 'string' || input[key].length > 4096)) throw fail('invalidRequest')
         if (action === 'script' && (typeof input.requirement !== 'string' || !input.requirement.trim() || input.requirement.length > 4000 || ['url','key','model'].some(key=>input[key] !== undefined))) throw fail('invalidRequest')
         const saved = current(),endpoints = aiEndpoints(input.url || saved.url),key = input.key || saved.key
-        if (!input.key && saved.key && saved.url && endpoints.origin !== aiEndpoints(saved.url).origin) throw fail('aiKeyForNewProvider')
+        if (!input.key && saved.key && (!saved.url || endpoints.origin !== aiEndpoints(saved.url).origin)) throw fail('aiKeyForNewProvider')
         const options = {headers:{...(key ? {Authorization:`Bearer ${key}`} : {})},timeout:action === 'script' ? 45000 : 30000,maxRedirects:0,maxContentLength:2 * 1024 * 1024}
         working = true
         const started = Date.now()

@@ -25,6 +25,7 @@ import {MessageComposer, type ComposerDraft} from './message-composer'
 import {ContactDirectory,LetterContacts} from './contact-directory'
 import {OfficialAccountMenu} from './official-account-menu'
 import {isContactVisible, type ChatPreferences} from '@/lib/chat-preferences'
+import {loadTelegramSDK} from '@/lib/telegram-mini-app'
 
 const sendLabels: Record<string, string> = {received: '已接收', sending: '发送中', submitted: '已提交微信', unknown: '结果未知', failed: '发送失败'}
 const syncLabels: Record<string, string> = {pending: '待同步', syncing: '同步中', synced: '已同步', failed: '同步失败', unknown: '同步未知', unverified: '待核实', excluded: '不参与同步'}
@@ -146,7 +147,20 @@ function Conversation({token, contact, online, draft, events, connection, onBack
   const messageViewport = useRef<HTMLDivElement|null>(null)
   const captureReadingPosition = useRef<()=>void>(()=>{})
   useEffect(() => {mounted.current = true; return () => {mounted.current = false}}, [])
-  useEffect(() => {const id = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(id)}, [])
+  useEffect(() => {
+    if (!visible) return
+    const currentNow = Date.now()
+    let nextExpiry = Infinity
+    for (const row of rows) {
+      if (row.canRevoke && row.revokeDeadline) {
+        const remaining = row.revokeDeadline * 1000 - (currentNow + clockOffset.current)
+        if (remaining > 0 && remaining < nextExpiry) nextExpiry = remaining
+      }
+    }
+    if (!Number.isFinite(nextExpiry)) return
+    const id = window.setTimeout(() => setNow(Date.now()), Math.min(nextExpiry + 100, 2_147_483_647))
+    return () => window.clearTimeout(id)
+  }, [rows, visible, now])
 
   const updateRows = useCallback((update: (current: ChatMessage[]) => ChatMessage[]) => {
     liveRows.current = update(liveRows.current)
@@ -302,10 +316,10 @@ function Conversation({token, contact, online, draft, events, connection, onBack
   }
 
   const sent = (row: ChatMessage) => {
+    events.emit({event: 'change', data: {type: 'messages', wxId: contact.wxId, ids: [row.id]}})
     if (!mounted.current) return
     if (query || locating.current) {setQuery(''); setReload(value => value + 1)}
     else updateRows(current => mergeMessages(current, [row]))
-    events.emit({event: 'change', data: {type: 'messages', wxId: contact.wxId, ids: [row.id]}})
   }
   const clearQuote = useCallback(() => setQuote(null), [])
   const publication = contact.category==='official' || contact.category==='service'
@@ -417,10 +431,17 @@ export function MessagesPanel({token, drafts, onLogout, visible = true, miniApp 
   },[navigationId])
   useEffect(()=>{
     if(!miniApp || !visible)return
-    const button=window.Telegram?.WebApp?.BackButton
-    if(active)button?.show();else button?.hide()
-    button?.onClick(back)
-    return()=>{button?.offClick(back);button?.hide()}
+    let disposed = false
+    let activeButton: {show(): void; hide(): void; onClick(handler: () => void): void; offClick(handler: () => void): void} | undefined
+    const bind = (button?: typeof activeButton) => {
+      if(disposed || !button)return
+      activeButton = button
+      if(active)button.show();else button.hide()
+      button.onClick(back)
+    }
+    if(window.Telegram?.WebApp?.BackButton)bind(window.Telegram.WebApp.BackButton)
+    else void loadTelegramSDK().then(app=>bind(app.BackButton)).catch(()=>undefined)
+    return()=>{disposed = true;activeButton?.offClick(back);activeButton?.hide()}
   },[miniApp,visible,Boolean(active),back])
   const toggleFocus=()=>setFocused(current=>{localStorage.setItem('webui-chat-focus',String(!current));return !current})
   const resizeList=(width:number)=>{const bounded=Math.min(440,Math.max(260,width));setListWidth(bounded);localStorage.setItem('webui-chat-list-width',String(bounded))}
@@ -438,6 +459,8 @@ export function MessagesPanel({token, drafts, onLogout, visible = true, miniApp 
   const order = view==='directory'?'letter':undefined
   const [loading, setLoading] = useState(false)
   const [moreBusy, setMoreBusy] = useState(false)
+  const moreBusyRef = useRef(false)
+  const contactsRevision = useRef(0)
   const [offset, setOffset] = useState(0)
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState('')
@@ -558,6 +581,7 @@ export function MessagesPanel({token, drafts, onLogout, visible = true, miniApp 
         }
         const contacts = [...new Map(refreshed.map(contact=>[contact.wxId,contact])).values()]
         initial=false
+        contactsRevision.current++
         setContacts(contacts);setCounts(first.countsScope==='cached'?first.counts:undefined)
         setOffset(page.offset);contactOffset.current=page.offset;setHasMore(page.hasMore);setLoading(false)
         if (directory && revision === directoryRevision.current) directoryCache.current.set(kind, {contacts, offset:page.offset, hasMore:page.hasMore})
@@ -599,14 +623,17 @@ export function MessagesPanel({token, drafts, onLogout, visible = true, miniApp 
   }, [token, query, kind, order, reload, status?.available, onAuthError, events, refreshAvatars])
 
   const more = async () => {
-    if (moreBusy || refreshInProgress.current) return
+    if (moreBusyRef.current || refreshInProgress.current) return
     const generation = contactGeneration.current
     const signal = contactRequests.current?.signal
     const revision = directoryRevision.current
+    const listRevision = contactsRevision.current
+    moreBusyRef.current = true
     setMoreBusy(true)
     try {
       const page = await messagesApi.contacts(token, query, kind, offset, signal, order)
       if (signal?.aborted || generation !== contactGeneration.current) return
+      if (listRevision !== contactsRevision.current) return
       if (order === 'letter' && revision !== directoryRevision.current) return
       const previous = directoryCache.current.get(kind)?.contacts || contacts
       const merged = [...new Map([...previous, ...page.contacts].map(contact => [contact.wxId, contact])).values()]
@@ -614,7 +641,7 @@ export function MessagesPanel({token, drafts, onLogout, visible = true, miniApp 
       if (order === 'letter' && revision === directoryRevision.current) directoryCache.current.set(kind, {contacts:merged, offset:page.offset, hasMore:page.hasMore})
       setCounts(page.countsScope==='cached'?page.counts:undefined)
     } catch (e) {if (!signal?.aborted && generation === contactGeneration.current) {setError(messageError(e)); onAuthError(e)}}
-    finally {if (generation === contactGeneration.current) setMoreBusy(false)}
+    finally {moreBusyRef.current = false; if (generation === contactGeneration.current) setMoreBusy(false)}
   }
 
   const renderContact = (contact:Contact)=><Button key={contact.wxId} variant={active?.wxId===contact.wxId?'secondary':'ghost'} aria-pressed={active?.wxId===contact.wxId} aria-label={contact.name || contact.wxId} className="h-auto w-full justify-start gap-3 whitespace-normal px-3 py-2 text-left md:py-3" onClick={()=>selectContact(contact)}>

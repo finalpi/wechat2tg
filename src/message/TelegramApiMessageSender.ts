@@ -3,7 +3,6 @@ import {TelegramClient as GramClient} from 'telegram/client/TelegramClient'
 import * as messageMethods from 'telegram/client/messages'
 import * as uploadMethods from 'telegram/client/uploads'
 import {CustomFile} from 'telegram/client/uploads'
-import fs from 'node:fs'
 import {Api} from 'telegram'
 import {config} from '../config'
 import {sendTelegramHtml} from '../util/TelegramPresentation'
@@ -45,36 +44,29 @@ export class TelegramApiMessageSender extends MessageSender {
                 // @ts-ignore
                 sendParam.forceDocument = true
             }
-            let tempFilePath = undefined
             if (file.buff) {
-                tempFilePath = `save-files/${file.filename}`
-                fs.writeFileSync(tempFilePath,file.buff)
-                sendParam.file = new CustomFile(file.filename, file.buff.length, tempFilePath)
+                const safeName = String(file.filename || 'file').replace(/^.*[\\/]/, '') || 'file'
+                sendParam.file = new CustomFile(safeName, file.buff.length, '', file.buff)
             }
             if (file.caption) {
                 sendParam.text = file.caption
             }
-            if (sendParam.message) {
-                const pending = file.caption !== undefined && option?.parse_mode === 'HTML'
-                    ? sendTelegramHtml(chatId,file.caption,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,
-                        text=>this.sender.editMessage(inputPeerChannelFromMessage,{...sendParam,text}),()=>true,'mtproto',
-                        (_message,text)=>this.sender.editMessage(inputPeerChannelFromMessage,{...sendParam,text}))
-                    : this.sender.editMessage(inputPeerChannelFromMessage,sendParam)
-                pending.then(res => {
-                    if (tempFilePath) {
-                        fs.rm(tempFilePath,err=>{
-                            if (err){
-                                console.log(`rm ${tempFilePath} error`)
-                            }
-                        })
-                    }
-                    resolve({
-                        message_id: res.id
-                    })
-                }).catch(e => {
-                    reject(e)
-                })
+            if (!sendParam.message || !Number.isSafeInteger(sendParam.message)) {
+                reject(new Error('Invalid message id'))
+                return
             }
+            const pending = file.caption !== undefined && option?.parse_mode === 'HTML'
+                ? sendTelegramHtml(chatId,file.caption,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,
+                    text=>this.sender.editMessage(inputPeerChannelFromMessage,{...sendParam,text}),()=>true,'mtproto',
+                    (_message,text)=>this.sender.editMessage(inputPeerChannelFromMessage,{...sendParam,text}))
+                : this.sender.editMessage(inputPeerChannelFromMessage,sendParam)
+            pending.then(res => {
+                resolve({
+                    message_id: res.id
+                })
+            }).catch(e => {
+                reject(e)
+            })
         })
     }
 
@@ -158,8 +150,8 @@ export class TelegramApiMessageSender extends MessageSender {
                 workers: 3,
                 file: new CustomFile(file.filename, file.buff.length, '', file.buff),
             }
-            if (file.buff.length > 5 * 1024 * 1024) {
-                // 大于5mb采用document方式发送
+            if (file.fileType === 'photo' && file.buff.length > 5 * 1024 * 1024) {
+                // 大于5mb的图片采用document方式发送
                 sendParam.forceDocument = true
             }
             if (option) {

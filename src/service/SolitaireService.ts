@@ -26,6 +26,7 @@ export function solitaireJoinBody(input: SolitaireJoinInput): string {
     const toWxid = String(input.toWxid ?? '').trim()
     const content = String(input.content ?? '').replace(/\r\n?/g, '\n').trim()
     if (!wxid) throw new Error('Invalid solitaire account')
+    if (!toWxid) throw new Error('Invalid solitaire target')
     // Group and one-to-one conversations are both valid targets.
     if (!content) throw new Error('Invalid solitaire content')
     const fields = [`"Wxid":${JSON.stringify(wxid)}`, `"ToWxid":${JSON.stringify(toWxid)}`, `"Content":${JSON.stringify(content)}`]
@@ -46,7 +47,7 @@ function decodeXmlText(value: string): string {
         if (NAMED_ENTITIES[entity]) return NAMED_ENTITIES[entity]
         const code = entity.startsWith('#x') ? parseInt(entity.slice(2), 16)
             : entity.startsWith('#') ? Number(entity.slice(1)) : NaN
-        return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : match
+        return Number.isInteger(code) && code > 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : match
     })
 }
 
@@ -163,20 +164,37 @@ export class SolitaireJoinRegistry {
 
     /** Latest solitaire per owner+conversation, so /join works without a token. */
     remember(target: SolitaireJoinTarget): void {
-        this.latestByConversation.set(`${target.ownerId}:${target.toWxid}`, target)
+        this.prune()
+        const key = `${target.ownerId}:${target.toWxid}`
+        this.latestByConversation.delete(key)
+        while (this.latestByConversation.size >= this.capacity) {
+            const oldest = this.latestByConversation.keys().next().value
+            if (oldest === undefined) break
+            this.latestByConversation.delete(oldest)
+        }
+        this.latestByConversation.set(key, target)
     }
 
     latest(ownerId: number, toWxid: string): SolitaireJoinTarget | undefined {
-        const target = this.latestByConversation.get(`${ownerId}:${toWxid}`)
-        return target && target.expiresAt > this.now() ? target : undefined
+        const key = `${ownerId}:${toWxid}`
+        const target = this.latestByConversation.get(key)
+        if (!target) return undefined
+        if (target.expiresAt <= this.now()) {
+            this.latestByConversation.delete(key)
+            return undefined
+        }
+        return target
     }
 
     /** One pending custom-content request per chat/topic, consumed on the next text. */
     setPending(ownerId: number, chatId: number, threadId: number | undefined, target: SolitaireJoinTarget): void {
+        this.prune()
         const key = `${ownerId}:${chatId}:${threadId ?? 0}`
-        if (this.pending.size >= this.capacity) {
+        this.pending.delete(key)
+        while (this.pending.size >= this.capacity) {
             const oldest = this.pending.keys().next().value
-            if (oldest !== undefined) this.pending.delete(oldest)
+            if (oldest === undefined) break
+            this.pending.delete(oldest)
         }
         this.pending.set(key, {...target, expiresAt: this.now() + this.ttlMs})
     }
@@ -205,6 +223,8 @@ export class SolitaireJoinRegistry {
     private prune(): void {
         const now = this.now()
         for (const [token, target] of this.targets) if (now >= target.expiresAt) this.targets.delete(token)
+        for (const [key, target] of this.latestByConversation) if (now >= target.expiresAt) this.latestByConversation.delete(key)
+        for (const [key, target] of this.pending) if (now >= target.expiresAt) this.pending.delete(key)
     }
 }
 

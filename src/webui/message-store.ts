@@ -76,6 +76,7 @@ export class WebMessageStore {
                         UNIQUE(wxId, remoteId));
                     CREATE INDEX IF NOT EXISTS inbox_conversation ON inbox(wxId, id);
                     CREATE INDEX IF NOT EXISTS inbox_chronology ON inbox(wxId, timestamp, id);
+                    CREATE INDEX IF NOT EXISTS inbox_remote ON inbox(remoteId);
                     CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,name TEXT,kind TEXT,mime TEXT,size INTEGER,digest TEXT);
                     CREATE TABLE IF NOT EXISTS transcript_media(cacheKey TEXT PRIMARY KEY,attachmentId TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS telegram_recalls(key TEXT PRIMARY KEY,status TEXT NOT NULL);
@@ -233,7 +234,11 @@ export class WebMessageStore {
         }
     }
     async history(wxId: string, before = 0, query = '') {
-        const rows = await this.all('SELECT * FROM inbox WHERE hidden=0 AND wxId = ? AND (CAST(? AS BIGINT) = 0 OR timestamp < (SELECT timestamp FROM inbox WHERE id = ?) OR (timestamp = (SELECT timestamp FROM inbox WHERE id = ?) AND id < ?)) AND body LIKE ? ORDER BY timestamp DESC, id DESC LIMIT 51', [wxId, before, before, before, before, `%${query}%`])
+        const hasQuery = Boolean(query)
+        const escaped = hasQuery ? `%${query.replace(/[\\%_]/g, char => '\\' + char)}%` : ''
+        const sql = `SELECT * FROM inbox WHERE hidden=0 AND wxId = ? AND (CAST(? AS BIGINT) = 0 OR timestamp < (SELECT timestamp FROM inbox WHERE id = ?) OR (timestamp = (SELECT timestamp FROM inbox WHERE id = ?) AND id < ?))${hasQuery ? " AND body LIKE ? ESCAPE '\\'" : ''} ORDER BY timestamp DESC, id DESC LIMIT 51`
+        const params = hasQuery ? [wxId, before, before, before, before, escaped] : [wxId, before, before, before, before]
+        const rows = await this.all(sql, params)
         const hasMore = rows.length > 50
         const messages = rows.slice(0, 50).reverse().map(publicHistoryRow)
         return {messages, hasMore, before: messages[0]?.id || 0}
@@ -361,7 +366,7 @@ export class WebMessageStore {
     }
     async setTelegramStatus(remoteId:string,status:string) {await this.run('UPDATE inbox SET telegramStatus=?,telegramTracked=1 WHERE remoteId=?',[status,remoteId])}
     async recents() {
-        return this.all('SELECT i.wxId,i.timestamp,i.body,i.type,i.id AS sequence FROM inbox i WHERE i.hidden=0 AND i.id=(SELECT j.id FROM inbox j WHERE j.hidden=0 AND j.wxId=i.wxId ORDER BY j.timestamp DESC,j.id DESC LIMIT 1)')
+        return this.all('SELECT wxId,timestamp,body,type,id AS sequence FROM (SELECT wxId,timestamp,body,type,id,ROW_NUMBER() OVER (PARTITION BY wxId ORDER BY timestamp DESC,id DESC) AS rn FROM inbox WHERE hidden=0) ranked WHERE rn=1')
     }
     beginSend(wxId:string,origin = 'webui') {
         let release:()=>void

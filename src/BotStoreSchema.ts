@@ -13,6 +13,7 @@ export const botStores = {
             UNIQUE(wxId,remoteId));
         CREATE INDEX IF NOT EXISTS inbox_conversation ON inbox(wxId,id);
         CREATE INDEX IF NOT EXISTS inbox_chronology ON inbox(wxId,timestamp,id);
+        CREATE INDEX IF NOT EXISTS inbox_remote ON inbox(remoteId);
         CREATE UNIQUE INDEX IF NOT EXISTS inbox_revoke_request ON inbox(revokeRequestId);
         CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,name TEXT,kind TEXT,mime TEXT,size BIGINT,digest TEXT);
         CREATE TABLE IF NOT EXISTS transcript_media(cacheKey TEXT PRIMARY KEY,attachmentId TEXT NOT NULL);
@@ -39,7 +40,7 @@ export const botStores = {
     moments: {file:'moments.db',tables:['moments_contacts','moments_posts','moments_daily'],ddl:`
         CREATE TABLE IF NOT EXISTS moments_contacts(scope TEXT NOT NULL,target TEXT NOT NULL,name TEXT NOT NULL,enabled INTEGER NOT NULL,PRIMARY KEY(scope,target));
         CREATE TABLE IF NOT EXISTS moments_posts(scope TEXT NOT NULL,target TEXT NOT NULL,id TEXT NOT NULL,published BIGINT NOT NULL,
-            post TEXT NOT NULL,images TEXT NOT NULL,PRIMARY KEY(scope,target,id));
+            post TEXT NOT NULL,images TEXT NOT NULL,bytes BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(scope,target,id));
         CREATE TABLE IF NOT EXISTS moments_daily(scope TEXT NOT NULL,target TEXT NOT NULL,last_attempt BIGINT NOT NULL,PRIMARY KEY(scope,target));
         CREATE INDEX IF NOT EXISTS moments_posts_order ON moments_posts(scope,target,published DESC);`},
 }

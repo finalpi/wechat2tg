@@ -35,15 +35,19 @@ export function createMessageStreamHandler({heartbeatMs = 15000, flushMs = 150, 
             if (closed) return
             if (res.destroyed || res.writableEnded) {cleanup(); return}
             if (res.writableLength > 65536) {cleanup(); res.destroy(); return}
-            res.write(frame)
+            try {
+                res.write(frame)
+            } catch {
+                cleanup()
+                res.destroy()
+            }
         }
         const verify = async () => {
             try {return await authorized()} catch {return false}
         }
         const expire = () => {
-            write('event: auth-expired\ndata: {}\n\n')
-            cleanup()
-            res.end()
+            try {write('event: auth-expired\ndata: {}\n\n')} finally {cleanup()}
+            if (!res.destroyed && !res.writableEnded) res.end()
         }
         const flush = async () => {
             timer = undefined

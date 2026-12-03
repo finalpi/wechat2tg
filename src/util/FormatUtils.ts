@@ -16,15 +16,15 @@ export class FormatUtils{
         const member_name = memberName || name
         inputString = inputString.replace(this.NAME_REGEXP, (match, p1) => {
             if (p1.includes('member_name')) {
-                return member_name ? p1.replaceAll('member_name', member_name) : ''
+                return member_name ? p1.replaceAll('member_name', () => member_name) : ''
             } else if (p1.includes('alias_first')) {
-                return alias_first ? p1.replaceAll('alias_first', alias_first) : ''
+                return alias_first ? p1.replaceAll('alias_first', () => alias_first) : ''
             } else if (p1.includes('alias')) {
-                return alias ? p1.replaceAll('alias', alias) : ''
+                return alias ? p1.replaceAll('alias', () => alias) : ''
             } else if (p1.includes('name')) {
-                return name ? p1.replaceAll('name', name) : ''
+                return name ? p1.replaceAll('name', () => name) : ''
             } else if (p1.includes('topic')) {
-                return topic ? p1.replaceAll('topic', topic) : ''
+                return topic ? p1.replaceAll('topic', () => topic) : ''
             } else {
                 return match
             }
@@ -36,13 +36,13 @@ export class FormatUtils{
     static transformIdentityBodyStr(inputString: string, identity: string, body: string, memberName = ''): string {
         inputString = inputString.replace(this.NAME_REGEXP, (match, p1) => {
             if (p1.includes('member_name')) {
-                return memberName ? p1.replaceAll('member_name', this.escapeHtml(memberName)) : ''
+                return memberName ? p1.replaceAll('member_name', () => this.escapeHtml(memberName)) : ''
             } else if (p1.includes('identity')) {
-                return identity ? p1.replaceAll('identity', identity) : ''
+                return identity ? p1.replaceAll('identity', () => identity) : ''
             } else if (p1.includes('body')) {
-                return body ? p1.replaceAll('body', body) : ''
+                return body ? p1.replaceAll('body', () => body) : ''
             } else if (p1.includes('br')) {
-                return p1.replaceAll('br', '\n')
+                return p1.replaceAll('br', () => '\n')
             } else {
                 return match
             }

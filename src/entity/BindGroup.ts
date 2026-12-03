@@ -1,7 +1,9 @@
-import {Entity, Column, PrimaryGeneratedColumn} from 'typeorm'
+import {Entity, Column, PrimaryGeneratedColumn, Index} from 'typeorm'
 import {safeInteger} from './SafeInteger'
 
 @Entity()
+@Index('idx_bind_group_chat_id', ['chatId'])
+@Index('idx_bind_group_wx_id', ['wxId'])
 export class BindGroup {
     // Runtime-only destination context; forum mappings live in their own table.
     threadId?: number

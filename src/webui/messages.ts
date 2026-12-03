@@ -77,6 +77,11 @@ function parsePrivateMessageJSON(value:string) {
     catch {throw new MessageCenterError('messageDataUnavailable',409)}
 }
 
+function parseSafeWechatXml(raw:unknown) {
+    if(typeof raw !== 'string' || !raw || raw.length > 2 * 1024 * 1024 || /<!\s*(?:DOCTYPE|ENTITY)\b/i.test(raw))throw new MessageCenterError('messageDataUnavailable',409)
+    return WxMessage.getXmlToJson(raw)
+}
+
 export function createMessageCenter(store = WebMessageStore.getInstance(),media = new WebMediaStore(store)): MessageCenterAdapter {
     const mentionService = createGroupMentionService(()=>client()?.hasLogin ? (client() as any)?.wxInfo?.wxid || '' : '')
     let groupMemberName: ReturnType<typeof createGroupMemberNameResolver>
@@ -108,7 +113,11 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                     await annotateTelegramRecall(store,bot.client.telegram,row.wxId,row.remoteId,original.chatId,original,'',notice,undefined,confirm)
                 }
                 await store.run('UPDATE inbox SET revokeTelegramStatus=\'synced\' WHERE id=?',[id])
-            }catch{await store.run('UPDATE inbox SET revokeTelegramStatus=\'failed\' WHERE id=?',[id])}
+            }catch(error){
+                const uncertain = error?.code === 'revokeNotificationPending'
+                    || (await store.all('SELECT status FROM telegram_recalls WHERE status=\'unknown\' AND key LIKE ? LIMIT 1',[`%:${(await store.byId(id))?.remoteId || ''}`]).catch(()=>[])).length > 0
+                await store.run('UPDATE inbox SET revokeTelegramStatus=? WHERE id=?',[uncertain ? 'unknown' : 'failed',id])
+            }
         })()
         revokeSync.set(id,operation);void operation.finally(()=>revokeSync.delete(id)).catch(() => undefined)
     }
@@ -118,29 +127,35 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
     let pending = 0
     let accepting = Promise.resolve()
     const client = () => AbstractClient.getSpyClient('wxClient')
-    let ownershipRepair:Promise<void>
+    let ownershipRepair:Promise<void>|undefined
+    let ownershipRepairedFor = ''
     const repairOwnership = async()=>{
         const selfId = (client() as any)?.wxInfo?.wxid
         if(!selfId)return
-        if(!ownershipRepair)ownershipRepair = (async()=>{
-            const wrong = await store.all('SELECT * FROM inbox WHERE wxId=? AND hidden=0 AND requestId IS NULL',[selfId])
-            for(const row of wrong){
-                const legacy = /^legacy:(\d+)$/.exec(row.remoteId || '')
-                const m = await AppDataSource.getRepository(Message).createQueryBuilder('m')
-                    .leftJoin(BindGroup, 'b', 'b.chatId = m.chatId AND m.threadId IS NULL')
-                    .select(['COALESCE(m.conversationWxId, b.wxId) AS wxId', 'm.wxSenderId AS wxSenderId', 'm.toWxid AS toWxid'])
-                    .where(legacy ? 'm.id = :lookup' : 'm.wxMsgId = :lookup', {lookup: legacy ? Number(legacy[1]) : row.remoteId})
-                    .orderBy('m.tgBotMsgId', 'DESC').limit(1).getRawOne()
-                let peer = m?.wxId || (m?.wxSenderId === selfId ? m.toWxid : m?.wxSenderId)
-                if(!peer && row.source){try { const s = JSON.parse(row.source);peer = [s.FromUserName,s.ToUserName].find(id=>id && id !== selfId) } catch { /* Malformed optional metadata leaves the existing fallback in place. */ }}
-                if(!peer || peer === selfId)continue
-                const existing = (await store.all('SELECT id FROM inbox WHERE wxId=? AND remoteId=?',[peer,row.remoteId]))[0]
-                if(existing){
-                    await store.run('UPDATE inbox SET attachmentId=COALESCE(attachmentId,?),source=COALESCE(source,?) WHERE id=?',[row.attachmentId,row.source,existing.id])
-                    await store.run('UPDATE inbox SET hidden=1 WHERE id=?',[row.id])
-                }else await store.run('UPDATE inbox SET wxId=? WHERE id=?',[peer,row.id])
-            }
-        })()
+        if(ownershipRepairedFor !== selfId){ownershipRepairedFor = selfId;ownershipRepair = undefined}
+        if(!ownershipRepair){
+            const task = (async()=>{
+                const wrong = await store.all('SELECT * FROM inbox WHERE wxId=? AND hidden=0 AND requestId IS NULL',[selfId])
+                for(const row of wrong){
+                    const legacy = /^legacy:(\d+)$/.exec(row.remoteId || '')
+                    const m = await AppDataSource.getRepository(Message).createQueryBuilder('m')
+                        .leftJoin(BindGroup, 'b', 'b.chatId = m.chatId AND m.threadId IS NULL')
+                        .select(['COALESCE(m.conversationWxId, b.wxId) AS wxId', 'm.wxSenderId AS wxSenderId', 'm.toWxid AS toWxid'])
+                        .where(legacy ? 'm.id = :lookup' : 'm.wxMsgId = :lookup', {lookup: legacy ? Number(legacy[1]) : row.remoteId})
+                        .orderBy('m.tgBotMsgId', 'DESC').limit(1).getRawOne()
+                    let peer = m?.wxId || (m?.wxSenderId === selfId ? m.toWxid : m?.wxSenderId)
+                    if(!peer && row.source){try { const s = JSON.parse(row.source);peer = [s.FromUserName,s.ToUserName].find(id=>id && id !== selfId) } catch { /* Malformed optional metadata leaves the existing fallback in place. */ }}
+                    if(!peer || peer === selfId)continue
+                    const existing = (await store.all('SELECT id FROM inbox WHERE wxId=? AND remoteId=?',[peer,row.remoteId]))[0]
+                    if(existing){
+                        await store.run('UPDATE inbox SET attachmentId=COALESCE(attachmentId,?),source=COALESCE(source,?) WHERE id=?',[row.attachmentId,row.source,existing.id])
+                        await store.run('UPDATE inbox SET hidden=1 WHERE id=?',[row.id])
+                    }else await store.run('UPDATE inbox SET wxId=? WHERE id=?',[peer,row.id])
+                }
+            })()
+            ownershipRepair = task
+            void task.catch(()=>{if(ownershipRepair === task)ownershipRepair = undefined})
+        }
         await ownershipRepair
     }
     const synchronization = new Map<number,Promise<void>>()
@@ -308,8 +323,8 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                 else if(source && row.type === 'contact'){message.type = 4;message.source_text = source.Content;message.businessCardId = (await detailsFor(row)).wxId}
                 else if(source && row.type === 'chat_histroy'){
                     const xml = source.xml || source.Content
-                    const record = WxMessage.getXmlToJson(WxMessage.getXmlToJson(xml).msg.appmsg.recorditem)
-                    const history = await getChatHistory(record,{type:()=>WxMessage.Type.ChatHistroy,text:()=>row.body},WxMessage.Type,WxMessage.getXmlToJson,'',{kind,topic})
+                    const record = parseSafeWechatXml(parseSafeWechatXml(xml).msg?.appmsg?.recorditem)
+                    const history = await getChatHistory(record,{type:()=>WxMessage.Type.ChatHistroy,text:()=>row.body},WxMessage.Type,parseSafeWechatXml,'',{kind,topic})
                     message.source_type = WxMessage.Type.ChatHistroy;message.source_text = xml
                     message.content = history.content
                     message.param = {...message.param,recordLayout:history.layout,nestedChatHistories:history.nestedRecords,chatHistoryAttachments:history.attachments}
@@ -364,20 +379,20 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
         }
         if(!row.source)return {}
         try{
-            const source = JSON.parse(row.source),xml = WxMessage.getXmlToJson(source.xml || source.Content)
+            const source = JSON.parse(row.source),xml = parseSafeWechatXml(source.xml || source.Content)
             const app = xml.msg?.appmsg,location = xml.msg?.location
             const details:any = row.type === 'link' ? {title:app?.title || '',description:app?.des || '',url:/^https?:\/\//i.test(app?.url || '') ? app.url : ''} : row.type === 'location' ? {title:location?.['@_label'] || location?.['@_poiname'] || '',latitude:Number(location?.['@_x']),longitude:Number(location?.['@_y'])} : row.type === 'contact' ? {title:xml.msg?.['@_nickname'] || '',wxId:xml.msg?.['@_username'] || ''} : {title:app?.title || ''}
             if(row.type === 'quote' && app?.refermsg){
                 const ref = app.refermsg,refType = Number(ref.type) || 1
                 let preview = refType === 1 ? String(ref.content || '') : `[${refType === 3 ? '图片' : refType === 34 ? '语音' : refType === 43 ? '视频' : refType === 49 ? '文件或链接' : '消息'}]`
-                if(refType === 49){try { const quoted = WxMessage.getXmlToJson(String(ref.content || ''));preview = quoted.msg?.appmsg?.title || quoted.appmsg?.title || preview } catch { /* Malformed optional metadata leaves the existing fallback in place. */ }}
+                if(refType === 49){try { const quoted = parseSafeWechatXml(String(ref.content || ''));preview = quoted.msg?.appmsg?.title || quoted.appmsg?.title || preview } catch { /* Malformed optional metadata leaves the existing fallback in place. */ }}
                 details.replyTo = {remoteId:referenceId || (typeof ref.svrid === 'string' ? ref.svrid : Number.isSafeInteger(ref.svrid) ? String(ref.svrid) : ''),senderId:String(ref.chatusr || ''),name:String(ref.displayname || ref.chatusr || ''),preview:preview.slice(0,500),type:refType}
             }
             await store.run('UPDATE inbox SET details=? WHERE id=?',[JSON.stringify(details),row.id])
             return details
         }catch{return {}}
     }
-    const list = async (query: string, kind: string, offset: number, order?: 'letter') => {
+    const buildContactList = async (query: string, kind: string, order?: 'letter') => {
         await repairOwnership()
         const available = getGeWeChatDataSource().isInitialized
         const contacts: CachedContact[] = []
@@ -402,6 +417,10 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
         const unconfirmed = new Map<string,Set<string>>()
         for(const row of await store.all('SELECT wxId,remoteId,id FROM inbox WHERE hidden=0 AND revokeStatus<>\'revoked\' AND telegramTracked=1 AND telegramStatus IN (\'pending\',\'syncing\',\'failed\') AND (direction=\'incoming\' OR status=\'submitted\')')){if(!unconfirmed.has(row.wxId))unconfirmed.set(row.wxId,new Set());unconfirmed.get(row.wxId).add(row.remoteId || `journal:${row.id}`)}
         const unique = directory.contacts.filter(c=>matchesContactKind(c,kind)).map(c=>({...c,lastActivity:Number((recent.get(c.wxId) as any)?.timestamp) || 0,lastSequence:Number((recent.get(c.wxId) as any)?.sequence) || 0,lastBody:String((recent.get(c.wxId) as any)?.body || '').slice(0,100),lastType:(recent.get(c.wxId) as any)?.type || 'text',unsyncedCount:unconfirmed.get(c.wxId)?.size || 0})).sort((a,b)=>(kind === 'all' && order !== 'letter' ? b.lastActivity - a.lastActivity || b.lastSequence - a.lastSequence : 0) || (order === 'letter' || !['all','contact','group'].includes(kind) ? compareCategoryContacts(a,b) : a.name.localeCompare(b.name)) || a.wxId.localeCompare(b.wxId))
+        return {unique, available, directory}
+    }
+    const list = async (query: string, kind: string, offset: number, order?: 'letter') => {
+        const {unique, available, directory} = await buildContactList(query, kind, order)
         return {contacts: unique.slice(offset, offset + 60), hasMore: unique.length > offset + 60, offset: offset + 60, directoryAvailable: available, counts: directory.counts, total: directory.total, countsScope: directory.countsScope}
     }
     const recipient = async (wxId: string) => {
@@ -460,6 +479,7 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
         const sources = new Map((ids.length ? await store.all(`SELECT * FROM inbox WHERE id IN (${ids.map(()=>'?').join(',')})`,ids) : []).map(row=>[row.id,row]))
         for(const item of result.messages){
             const row = sources.get(item.id)
+            if(!row)continue
             item.body = cleanMediaBody(item.type,item.body,row.source)
             if (item.type === 'quote' && !item.body) {
                 const reply = quoteReplyText(row.source)
@@ -552,7 +572,9 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
             if(!wxId || wxId.length > 256 || !Array.isArray(ids) || !ids.length || ids.length > 100 || ids.some(id=>!Number.isSafeInteger(id) || id < 1))throw new MessageCenterError('invalidRequest')
             if(typeof query !== 'string' || query.length > 100)throw new MessageCenterError('invalidRequest')
             await recipient(wxId)
-            const rows = await store.all(`SELECT * FROM inbox WHERE hidden=0 AND wxId=? AND id IN (${ids.map(()=>'?').join(',')}) AND body LIKE ? ORDER BY timestamp,id`,[wxId,...ids,`%${query}%`])
+            const hasQuery = Boolean(query)
+            const escaped = hasQuery ? `%${query.replace(/[\\%_]/g, char => '\\' + char)}%` : ''
+            const rows = await store.all(`SELECT * FROM inbox WHERE hidden=0 AND wxId=? AND id IN (${ids.map(()=>'?').join(',')})${hasQuery ? " AND body LIKE ? ESCAPE '\\'" : ''} ORDER BY timestamp,id`,hasQuery ? [wxId,...ids,escaped] : [wxId,...ids])
             const messages = rows.map(({source,details,...message})=>{
                 void source // Private protocol source must never cross the HTTP boundary.
                 let parsed = null
@@ -640,13 +662,8 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
             return {wxId,members:filtered.slice(offset,offset + 100).map(({avatarUrl,...member})=>{void avatarUrl;return member}),total:filtered.length,hasMore:filtered.length > offset + 100,offset:offset + 100}
         },
         conversations:async offset=>{
-            await repairOwnership()
-            const contacts:any[] = []
-            for(let page = 0;page <= 10000;page += 60){
-                const result = await list('', 'all',page)
-                contacts.push(...result.contacts.filter(c=>c.lastActivity > 0))
-                if(!result.hasMore)break
-            }
+            const {unique} = await buildContactList('', 'all')
+            const contacts = unique.filter(c=>c.lastActivity > 0)
             return {conversations:contacts.slice(offset,offset + 60),hasMore:contacts.length > offset + 60,offset:offset + 60}
         },
         newMessages:async(cursor,wxId,limit)=>{
@@ -749,23 +766,28 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                         if(file?.kind === 'file' && /\.(jpg|jpeg|png|gif|bmp|webp)$/i.test(prepared.name))wireType = 3
                         await store.run('UPDATE inbox SET source=? WHERE requestId=?',[JSON.stringify({...source,MsgType:source.MsgType || wireType,...(wireType === 49 ? {AppType:quote ? 57 : 6} : {}),ClientMsgId:String(result.msgId || ''),MsgId:String(result.msgId || ''),CreateTime:Number(result.createTime) || current.timestamp}),requestId])
                     }
-                    if (remoteId) await store.run('DELETE FROM inbox WHERE wxId = ? AND remoteId = ? AND requestId IS NULL', [wxId, String(remoteId)])
+                    if (remoteId) {
+                        store.rememberManagedReceipt(wxId, String(remoteId))
+                        await store.run('DELETE FROM inbox WHERE wxId = ? AND remoteId = ? AND requestId IS NULL', [wxId, String(remoteId)])
+                    }
                     await store.run('UPDATE inbox SET status=?,remoteId=?,telegramStatus=?,senderId=?,telegramTracked=? WHERE requestId=?',[remoteId ? 'submitted' : 'unknown',remoteId,remoteId ? 'pending' : 'none',(client() as any)?.wxInfo?.wxid || '',remoteId ? 1 : 0,requestId])
                     release()
                     if(remoteId){
-                        const mirror = async()=>{try{await sync(message.id);if(file && synchronization.has(message.id))await synchronization.get(message.id)}catch{await store.run('UPDATE inbox SET telegramStatus=\'failed\' WHERE id=?',[message.id])}}
-                        if(file)await mirror();else void mirror()
+                        const mirror = async()=>{try{await sync(message.id);if(file && synchronization.has(message.id))await synchronization.get(message.id)}catch(error){if(error?.code === 'messageExcluded')await store.run('UPDATE inbox SET telegramStatus=\'excluded\' WHERE id=?',[message.id]).catch(()=>undefined);else if(error?.code !== 'telegramOffline' && error?.code !== 'telegramQueued')await store.run('UPDATE inbox SET telegramStatus=\'failed\' WHERE id=?',[message.id]).catch(()=>undefined)}}
+                        void mirror()
                     }
                 } catch(error) {
                     // Timeout and network errors can occur after delivery. Never retry automatically.
-                    await store.run('UPDATE inbox SET status=? WHERE requestId=?',[error?.code === 'wechatSendRejected' ? 'failed' : attempted ? 'unknown' : 'failed',requestId])
+                    await store.run('UPDATE inbox SET status=? WHERE requestId=?',[error?.code === 'wechatSendRejected' ? 'failed' : attempted ? 'unknown' : 'failed',requestId]).catch(()=>undefined)
                     if(error?.code === 'wechatSendRejected'){
-                        const row = await store.byRequest(requestId),details = row.details ? JSON.parse(row.details) : {}
-                        await store.run('UPDATE inbox SET details=? WHERE requestId=?',[JSON.stringify({...details,error:'wechatSendRejected'}),requestId])
+                        try{
+                            const row = await store.byRequest(requestId),details = row?.details ? JSON.parse(row.details) : {}
+                            await store.run('UPDATE inbox SET details=? WHERE requestId=?',[JSON.stringify({...details,error:'wechatSendRejected'}),requestId])
+                        }catch{ /* Preserve failure status even if optional detail metadata fails. */ }
                     }
-                } finally {release();pending--}
+                } finally {release();pending = Math.max(0, pending - 1)}
                 await new Promise(resolve => setTimeout(resolve, 700))
-            }).catch(() => {pending = Math.max(0, pending - 1)})
+            }).catch(() => undefined)
             return message
             })
             accepting = operation.then(() => undefined, () => undefined)

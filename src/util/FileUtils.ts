@@ -4,8 +4,14 @@ import {SocksProxyAgent} from 'socks-proxy-agent'
 import {HttpsProxyAgent} from 'https-proxy-agent'
 import {BotMTProtoClient} from '../client/BotMTProtoClient'
 import fs from 'node:fs'
-import {join} from 'path'
+import {pipeline} from 'node:stream/promises'
+import path, {join} from 'path'
 import {LogUtils} from './LogUtil'
+
+function httpProxyUrl(): string {
+    const auth = config.USERNAME ? `${encodeURIComponent(config.USERNAME)}:${encodeURIComponent(config.PASSWORD || '')}@` : ''
+    return `${config.PROTOCOL}://${auth}${config.HOST}:${config.PORT}`
+}
 
 export interface LargeFileDownloadProgress {
     downloaded: number
@@ -27,7 +33,11 @@ export class FileUtils {
         return FileUtils.instance
     }
     async downloadUrl2Buffer(url): Promise<Buffer> {
-        const response = await axios.get(url, { responseType: 'arraybuffer' })
+        const response = await axios.get(url, {
+            responseType: 'arraybuffer',
+            timeout: 30000,
+            maxContentLength: 50 * 1024 * 1024,
+        })
         const buff = Buffer.from(response.data)
         return buff
     }
@@ -37,11 +47,13 @@ export class FileUtils {
         const axiosConfig: AxiosRequestConfig = {
             method: 'GET',
             url: fileUrl,
-            responseType: 'stream'
+            responseType: 'stream',
+            timeout: 60000,
+            maxContentLength: 256 * 1024 * 1024,
         }
         if (useProxy) {
             if (config.PROTOCOL === 'http' || config.PROTOCOL === 'https') {
-                const agent = new HttpsProxyAgent(`${config.PROTOCOL}://${config.HOST}:${config.PORT}`)
+                const agent = new HttpsProxyAgent(httpProxyUrl())
                 axiosConfig.httpAgent = agent
                 axiosConfig.httpsAgent = agent
             } else if (config.PROTOCOL === 'socks5') {
@@ -61,13 +73,11 @@ export class FileUtils {
 
         try {
             const response = await axios(axiosConfig)
+            await fs.promises.mkdir(path.dirname(savePath), {recursive: true})
             const writer = fs.createWriteStream(savePath)
-            response.data.pipe(writer)
-            return new Promise<void>((resolve, reject) => {
-                writer.on('finish', resolve)
-                writer.on('error', reject)
-            })
+            await pipeline(response.data, writer)
         } catch (error) {
+            await fs.promises.unlink(savePath).catch(() => undefined)
             console.error('下载文件失败:', error)
             throw error
         }
@@ -83,7 +93,7 @@ export class FileUtils {
         logger.info(`开始下载 Telegram 大文件: messageId=${messageId}, chatId=${chatId}`)
         const chat = await BotMTProtoClient.getSpyClient('botMTPClient').client.getInputEntity(chatId)
         const messages = await BotMTProtoClient.getSpyClient('botMTPClient').client?.getMessages(chat, {ids: messageId})
-        if (messages) {
+        if (messages?.[0]) {
             const downloadPromise = messages[0].downloadMedia({
                 progressCallback: (downloaded: any, fullSize: any) => {
                     const downloadedBytes = Number(downloaded?.toJSNumber?.() ?? downloaded ?? 0)
@@ -92,11 +102,11 @@ export class FileUtils {
                     lastProgressTime = Date.now()
 
                     const percent = totalBytes > 0 ? Math.floor(downloadedBytes / totalBytes * 100) : 0
-                    void progressCallback?.({
+                    void Promise.resolve(progressCallback?.({
                         downloaded: downloadedBytes,
                         total: totalBytes,
                         percent
-                    })
+                    })).catch(() => undefined)
                     const shouldLog = Date.now() - lastLogTime >= this.LARGE_FILE_PROGRESS_LOG_INTERVAL ||
                         percent >= lastLoggedPercent + 5 ||
                         downloadedBytes >= totalBytes
@@ -114,6 +124,7 @@ export class FileUtils {
                         reject(new Error(`Telegram large file download no progress for ${this.LARGE_FILE_NO_PROGRESS_TIMEOUT}ms, downloaded=${this.formatBytes(lastDownloaded)}`))
                     }
                 }, 5000)
+                interval.unref?.()
                 downloadPromise.finally(() => clearInterval(interval)).catch(() => undefined)
             })
             const buffer = await Promise.race([downloadPromise, timeoutPromise])
@@ -138,11 +149,13 @@ export class FileUtils {
         const axiosConfig: AxiosRequestConfig = {
             method: 'GET',
             url: fileUrl,
-            responseType: 'stream'
+            responseType: 'arraybuffer',
+            timeout: 60000,
+            maxContentLength: 50 * 1024 * 1024,
         }
         if (useProxy) {
             if (config.PROTOCOL === 'http' || config.PROTOCOL === 'https') {
-                const agent = new HttpsProxyAgent(`${config.PROTOCOL}://${config.HOST}:${config.PORT}`)
+                const agent = new HttpsProxyAgent(httpProxyUrl())
                 axiosConfig.httpAgent = agent
                 axiosConfig.httpsAgent = agent
             } else if (config.PROTOCOL === 'socks5') {
@@ -161,12 +174,8 @@ export class FileUtils {
         }
 
         try {
-            const response = await axios({
-                ...axiosConfig,
-                responseType: 'arraybuffer'
-            })
-            const buffer = Buffer.from(response.data)
-            return new Promise<Buffer>(resolve => resolve(buffer))
+            const response = await axios(axiosConfig)
+            return Buffer.from(response.data)
         } catch (error) {
             console.error('下载文件失败:', error)
             throw error
@@ -180,31 +189,32 @@ export class FileUtils {
         return validParts.join('/')
     }
 
-    static saveFile(buff: Buffer,fileName: string) {
+    static saveFile(buff: Buffer, fileName: string) {
         const staticUrl = 'save-files'
         const tempname = '_temp'
         const proxyUrl = config.CALLBACK_API
         const tempDir = join(staticUrl, tempname)
-        // 检查 temp 目录是否存在，如果不存在则创建
+        // 检查 temp 目录是否存在，如果不存在则递归创建
         if (!fs.existsSync(tempDir)) {
-            fs.mkdirSync(tempDir)
+            fs.mkdirSync(tempDir, {recursive: true})
         }
-        // 构建目标文件的路径
-        const destPath = join(tempDir, fileName)
+        // 清洗文件名防止路径穿越
+        const safeName = path.basename(String(fileName || 'file').replace(/\\/g, '/')) || 'file'
+        const destPath = join(tempDir, safeName)
         // 复制文件到 temp 目录
         fs.writeFileSync(destPath, buff)
-        const url = FileUtils.joinURL(proxyUrl, tempname, fileName)
+        const url = FileUtils.joinURL(proxyUrl, tempname, safeName)
         const t = setTimeout(() => {
             // 删除文件
             fs.unlink(destPath, (err) => {
-                if (err) {
+                if (err && err.code !== 'ENOENT') {
                     console.error('删除文件时出错:', err)
-                } else {
+                } else if (!err) {
                     console.log(`文件 ${destPath} 已删除`)
                 }
             })
-            clearTimeout(t)
         }, 1000 * 60 * 5)
+        t.unref?.()
         return url
     }
 }

@@ -8,13 +8,14 @@ import type {Message} from 'wx2tg-puppet'
 
 const LARGE_FILE = 80 * 1024 * 1024
 const LEGACY_FRAME_BYTES = 256 * 1024 * 1024
+const MAX_WECHAT_FILE_BYTES = 2 * 1024 * 1024 * 1024
 const xmlParser = new XMLParser({parseTagValue:false})
 interface FileMeta {size:number;md5?:string}
 
 /** Decode only Data.Image / Data.FileData, not diagnostics, thumbnails or keys.
  * Stream the JSON string rather than materializing hundreds of MB of base64. */
 export async function decodeFileResponse(source:Readable,{size,md5}:FileMeta):Promise<Buffer> {
-    if(!Number.isSafeInteger(size) || size < 1)throw new Error('微信文件大小无效')
+    if(!Number.isSafeInteger(size) || size < 1 || size > MAX_WECHAT_FILE_BYTES)throw new Error('微信文件大小无效')
     let wire = 0,depth = 0,key = '',inData = false,reading = false,success = false,code = '',offset = 0,carry = '',padded = false
     let output:Buffer|undefined
     const invalid = ()=>new Error('微信文件响应不完整或格式不正确')
@@ -86,7 +87,7 @@ export function storedFileTalker(account:string,conversation:string,sender:strin
 // One pre-sized buffer for the existing upload/outbox interface. Never accept
 // unknown-length, truncated, oversized or corrupt bytes as a complete file.
 export async function readBinaryFile(source:Readable,size:number,md5:string):Promise<Buffer> {
-    if(!Number.isSafeInteger(size) || size < 1 || !/^[a-f0-9]{32}$/i.test(md5)){
+    if(!Number.isSafeInteger(size) || size < 1 || size > MAX_WECHAT_FILE_BYTES || !/^[a-f0-9]{32}$/i.test(md5)){
         source.destroy();throw new Error('微信文件大小或 MD5 无效')
     }
     const output = Buffer.allocUnsafe(size),digest = createHash('md5')
@@ -105,7 +106,7 @@ export async function downloadWechatMedia(msg:Message,account:string,talker:stri
     const xml = wechatFileXml(msg),app = xmlParser.parse(xml)?.msg?.appmsg
     const size = Number(app?.appattach?.totallen)
     if(!(size > LARGE_FILE))return msg.toFileBox()
-    if(!Number.isSafeInteger(size))throw new Error('微信文件大小无效')
+    if(!Number.isSafeInteger(size) || size > MAX_WECHAT_FILE_BYTES)throw new Error('微信文件大小无效')
     const binary = size > LEGACY_FRAME_BYTES - 64 * 1024
     const body = fileMessageRequest(account,talker,msg.newMsgId,xml,msg._msgId)
     if(!baseURL)throw new Error('微信服务端未配置')

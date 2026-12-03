@@ -39,15 +39,20 @@ export function McpPanel({token}: {token: string}) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [toast, setToast] = useState('')
+  const [loadNonce, setLoadNonce] = useState(0)
 
   useEffect(() => {
+    let disposed = false
+    setError('')
     api.mcpSettings(token).then(data => {
+      if (disposed) return
       setMeta(data)
       setEnabled(data.enabled)
       setEndpoint(data.endpoint)
       setScriptPath(data.scriptPath)
-    }).catch(e => setError(e.message))
-  }, [token])
+    }).catch(e => {if (!disposed) setError(e instanceof Error ? e.message : '加载失败。')})
+    return () => {disposed = true}
+  }, [token, loadNonce])
 
   const dirty = meta && (enabled !== meta.enabled || endpoint !== meta.endpoint || scriptPath !== meta.scriptPath)
   useEffect(() => {
@@ -92,7 +97,7 @@ export function McpPanel({token}: {token: string}) {
   }
 
   if (!meta) {
-    return <div className="flex justify-center p-8">{error ? <Alert variant="destructive" className="max-w-sm"><AlertDescription>{error}</AlertDescription></Alert> : <Spinner />}</div>
+    return <div className="flex flex-col items-center gap-3 p-8">{error ? <><Alert variant="destructive" className="max-w-sm"><AlertDescription>{error}</AlertDescription></Alert><Button variant="outline" onClick={() => setLoadNonce(v => v + 1)}>重试</Button></> : <Spinner />}</div>
   }
 
   return (

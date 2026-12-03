@@ -45,6 +45,8 @@ export interface ChatHistoryResult {
   entries?: ChatHistoryEntry[]
 }
 
+const MAX_NESTED_HISTORY_DEPTH = 10
+
 // 处理聊天记录
 export async function getChatHistory(
   recordJson: any,
@@ -52,7 +54,8 @@ export async function getChatHistory(
   typeName: { [key: string]: string },
   xmlToJson?: (xml: string) => any,
   idPrefix = '',
-  context: {kind?: MessageIdentityKind; topic?: string} = {}
+  context: {kind?: MessageIdentityKind; topic?: string} = {},
+  depth = 0
 ): Promise<ChatHistoryResult> {
     try {
       // 获取标题
@@ -102,18 +105,20 @@ export async function getChatHistory(
           const url = String(item.link || '')
           chatContent = /^https?:\/\//i.test(url) ? `<a href="${FormatUtils.escapeHtml(url)}">${title}</a>` : title
         } else if (isNestedChatHistory(item)) {
-          const nestedRecordJson = normalizeRecordJson(item.recordxml, xmlToJson)
           const nestedTitle = item.datatitle || `[${MessageTypeUtils.getTypeName(msg.type() + '')}]`
-          const nestedId = buildNestedId(idPrefix, index + 1)
-          const nestedChatHistory = await getChatHistory(nestedRecordJson, msg, typeName, xmlToJson, nestedId, context)
-          nestedRecords.push({
-            id: nestedId,
-            title: nestedTitle,
-            content: nestedChatHistory.content,
-            layout: nestedChatHistory.layout,
-            nestedRecords: nestedChatHistory.nestedRecords,
-            attachments: nestedChatHistory.attachments
-          })
+          if (depth < MAX_NESTED_HISTORY_DEPTH) {
+            const nestedRecordJson = normalizeRecordJson(item.recordxml, xmlToJson)
+            const nestedId = buildNestedId(idPrefix, index + 1)
+            const nestedChatHistory = await getChatHistory(nestedRecordJson, msg, typeName, xmlToJson, nestedId, context, depth + 1)
+            nestedRecords.push({
+              id: nestedId,
+              title: nestedTitle,
+              content: nestedChatHistory.content,
+              layout: nestedChatHistory.layout,
+              nestedRecords: nestedChatHistory.nestedRecords,
+              attachments: nestedChatHistory.attachments
+            })
+          }
           chatContent = `[${MessageTypeUtils.getTypeName(msg.type() + '')}]\n${FormatUtils.escapeHtml(String(nestedTitle))}`
         } else if (dataType === 2) {
           const attachment = buildImageAttachment(item, index)
@@ -332,7 +337,7 @@ export async function getMiniprogram(
 ): Promise<string> {
     try {
       // 获取标题
-      const miniprogramTitle = msgJson.msg.appmsg.title
+      const miniprogramTitle = FormatUtils.escapeHtml(String(msgJson.msg.appmsg.title ?? ''))
 
       // 适配Telegram的HTML模式
       const htmlText = `[${MessageTypeUtils.getTypeName(msg.type() + '')}]\n${miniprogramTitle}`

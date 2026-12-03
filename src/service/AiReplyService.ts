@@ -56,18 +56,25 @@ export class AiReplyService {
                 Authorization: `Bearer ${config.AI_API_KEY}`,
                 'Content-Type': 'application/json'
             },
-            timeout: 60000
+            timeout: 60000,
+            maxContentLength: 1024 * 1024,
+            maxRedirects: 0
         })
 
-        const content = response.data?.choices?.[0]?.message?.content
-        if (!content) {
+        const rawContent = response.data?.choices?.[0]?.message?.content
+        const content = typeof rawContent === 'string'
+            ? rawContent
+            : Array.isArray(rawContent)
+                ? rawContent.map((part: any) => typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '').join('\n')
+                : ''
+        if (!content.trim()) {
             throw new Error('AI response is empty')
         }
         return content.trim()
     }
 
     formatSuggestionsForTelegram(suggestion: string): string {
-        return suggestion
+        const formatted = suggestion
             .split('\n')
             .map(line => line.trim())
             .filter(Boolean)
@@ -75,6 +82,7 @@ export class AiReplyService {
             .filter(Boolean)
             .map(line => `\`${this.escapeMarkdownCode(line)}\``)
             .join('\n')
+        return formatted || (suggestion.trim() ? `\`${this.escapeMarkdownCode(suggestion.trim())}\`` : '')
     }
 
     private formatContext(messages: Message[], contextLimit: number, selfWxId: string): string {

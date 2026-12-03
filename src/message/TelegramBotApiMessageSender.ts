@@ -61,7 +61,7 @@ export class TelegramBotApiMessageSender extends MessageSender {
     }
 
     deleteMessage(chatId: undefined | number, msgId: number) {
-        this.sender.telegram.deleteMessage(chatId, msgId)
+        return this.sender.telegram.deleteMessage(chatId, msgId)
     }
 
     sendText(chatId: string | number, text: string, option?: Option): Promise<SendResult> {
@@ -94,6 +94,7 @@ export class TelegramBotApiMessageSender extends MessageSender {
                 timedOut = true
                 reject(new Error(`Request timeout after ${timeoutMs}ms`))
             }, timeoutMs)
+            timeoutId.unref?.()
             const send = (html:string)=>this.sender.telegram.sendMessage(chatId,html,sendParam).then(message=>{clearTimeout(timeoutId);return message})
             const pending = option?.parse_mode === 'HTML'
                 ? sendTelegramHtml(chatId,text,config.WECHAT_CUSTOM_EMOJI_ENABLED,4096,send,()=>!timedOut,'botApi',
@@ -146,17 +147,20 @@ export class TelegramBotApiMessageSender extends MessageSender {
         }
 
         return new Promise<SendResult>((resolve, reject) => {
-            const abortController = new AbortController()
+            const AbortControllerCtor: typeof AbortController = typeof globalThis.AbortController === 'function'
+                ? globalThis.AbortController
+                : ((AbortController as any)?.default || AbortController)
+            const abortController = new AbortControllerCtor()
             let timeoutId: NodeJS.Timeout | undefined
             let settled = false
 
-            if (originalFileType === 'photo') {
-                timeoutId = setTimeout(() => {
-                    settled = true
-                    abortController.abort()
-                    reject(new Error('Photo upload timeout after 30000ms'))
-                }, 30000)
-            }
+            const uploadTimeoutMs = originalFileType === 'photo' ? 30000 : 120000
+            timeoutId = setTimeout(() => {
+                settled = true
+                abortController.abort()
+                reject(new Error(`${originalFileType === 'photo' ? 'Photo' : 'Media'} upload timeout after ${uploadTimeoutMs}ms`))
+            }, uploadTimeoutMs)
+            timeoutId.unref?.()
 
             const mediaParamName = this.getTelegramMediaParamName(file.fileType)
             const send = (caption:string|undefined)=>this.sender.telegram.callApi(`send${file.fileType.charAt(0).toUpperCase()}${file.fileType.slice(1)}` as any, {

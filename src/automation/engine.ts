@@ -68,8 +68,13 @@ export class AutomationEngine {
             const fd = fs.openSync(temp,'wx',0o600)
             try {fs.writeFileSync(fd,raw);fs.fsyncSync(fd)} finally {fs.closeSync(fd)}
             fs.renameSync(temp,this.file)
-            const directory = fs.openSync(path.dirname(this.file),'r')
-            try {fs.fsyncSync(directory)} finally {fs.closeSync(directory)}
+            try {
+                const directory = fs.openSync(path.dirname(this.file),'r')
+                try {fs.fsyncSync(directory)} finally {fs.closeSync(directory)}
+            } catch (error) {
+                // Windows does not support fsync on directory handles (EPERM/EINVAL/EISDIR).
+                if (!['EPERM','EINVAL','EISDIR','EBADF'].includes(error?.code)) throw error
+            }
         } finally {if (fs.existsSync(temp)) fs.unlinkSync(temp)}
     }
     private serial<T>(fn:()=>Promise<T>):Promise<T> {
@@ -169,6 +174,9 @@ export class AutomationEngine {
         // required discriminants at runtime, unlike its inferred optional TS shape.
         const plan = resultSchema.parse(raw) as SandboxResult
         if (Buffer.byteLength(JSON.stringify(plan.state)) > 16000) throw new AutomationError('stateTooLarge')
+        for (const key of Object.keys(plan.state)) {
+            if (key.length > 100 || ['__proto__','constructor','prototype'].includes(key)) throw new AutomationError('invalidStateKey')
+        }
         const previous = this.data.values[rule.id] || {}
         if (!rule.permissions.includes('state')) {
             if (Object.keys(plan.state).length) throw new AutomationError('permissionDenied:state')
@@ -195,6 +203,14 @@ export class AutomationEngine {
             return {matched:true,...plan,mode:'preview'}
         })
     }
+    private pruneClaims(time:number) {
+        const cutoff = time - 24 * 60 * 60 * 1000
+        for (const [key,claim] of Object.entries(this.data.claims)) {
+            if (key.startsWith('event:') && claim.status !== 'pending' && claim.time < cutoff) {
+                delete this.data.claims[key]
+            }
+        }
+    }
     receive(input:AutomationEvent):Promise<void> {
         return this.serial(async()=>{
             const event = eventSchema.parse(input),time = this.now()
@@ -202,8 +218,8 @@ export class AutomationEngine {
             if (!this.data.samples.some(e=>e.id === event.id && scopeKey(e) === scopeKey(event))) {
                 this.data.samples.push(clone(event));this.data.samples = this.data.samples.slice(-20)
             }
-            for (const rule of this.data.rules.filter(r=>r.enabled && this.matches(r,event))) await this.run(rule,event)
-            await this.save()
+            const matched = this.data.rules.filter(r=>r.enabled && this.matches(r,event))
+            for (const rule of matched) await this.run(rule,event)
         })
     }
     private async run(rule:AutomationRule,event:AutomationEvent) {
@@ -219,6 +235,7 @@ export class AutomationEngine {
             const day = new Date(time).toISOString().slice(0,10)
             if (rule.daily?.day !== day) rule.daily = {day,count:0}
             if (rule.daily.count + plan.actions.length > rule.maxActionsPerDay) throw new AutomationError('dailyActionLimit')
+            if (Object.keys(this.data.claims).length >= 18000) this.pruneClaims(time)
             if (Object.keys(this.data.claims).length >= 20000) throw new AutomationError('claimStoreFull')
             this.data.claims['event:' + eventKey] = {status:'pending',time}
             // A no-op observation must not hide the next meaningful update
@@ -252,7 +269,9 @@ export class AutomationEngine {
             if (record.status !== 'unknown') record.status = 'failed'
             record.error = redact(error instanceof AutomationError ? error.code : 'scriptOrValidationFailed')
             if (++rule.failures >= 3 || record.status === 'unknown') {rule.enabled = false;record.logs.push('规则已自动暂停，请检查后手动启用。')}
-            this.data.claims['event:' + eventKey] = {status:record.status,time}
+            if (!(error instanceof AutomationError && error.code === 'claimStoreFull')) {
+                this.data.claims['event:' + eventKey] = {status:record.status,time}
+            }
         }
         // Bound retained message content; no source XML, keys or process env here.
         record.event.text = record.event.text.slice(0,1000)

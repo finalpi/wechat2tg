@@ -17,16 +17,11 @@ export class BindGroupRepository {
     }
 
     async fixGroup() {
-        const wrongList = await this.bindGroupRepository.find({
-            where: {
-                wxId: Like('%@chatroom'),
-                type: 0
-            }
-        })
-        wrongList.forEach((item) => {
-            item.type = 1
-            this.createOrUpdate(item)
-        })
+        await this.bindGroupRepository.createQueryBuilder()
+            .update(BindGroup)
+            .set({type: 1})
+            .where('wxId LIKE :suffix AND type = :type', {suffix: '%@chatroom', type: 0})
+            .execute()
     }
 
     async removeByChatIdOrWxId(chatId: number,wxId: string) {

@@ -98,6 +98,34 @@ export function createWebUIServer(options: Options) {
         res.writeHead(status, {'Content-Type': 'application/json; charset=utf-8'})
         res.end(JSON.stringify(data))
     }
+    const readJsonBody = async (req: IncomingMessage, maxBytes: number, allowEmpty = false): Promise<any> => {
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of req) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+            size += buf.length
+            if (size > maxBytes) {
+                req.resume()
+                throw Object.assign(new Error('tooLarge'), {code: 'tooLarge', status: 413})
+            }
+            chunks.push(buf)
+        }
+        const raw = Buffer.concat(chunks).toString('utf8')
+        if (allowEmpty && !raw) return {}
+        try { return JSON.parse(raw) } catch { throw Object.assign(new Error('invalidJson'), {code: 'invalidJson', status: 400}) }
+    }
+    const recordAuthFailure = (ip: string, now: number) => {
+        const entry = attempts.get(ip) || {count: 0, until: now + 60000}
+        entry.count++
+        attempts.delete(ip)
+        if (attempts.size >= 1024) attempts.delete(attempts.keys().next().value)
+        attempts.set(ip, entry)
+    }
+    const parsePositiveId = (raw: string): number | undefined => {
+        if (!/^[1-9]\d*$/.test(raw)) return undefined
+        const id = Number(raw)
+        return Number.isSafeInteger(id) && id > 0 ? id : undefined
+    }
     return http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
         res.setHeader('Cache-Control', 'no-store')
         res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -137,39 +165,31 @@ export function createWebUIServer(options: Options) {
         const ip = req.socket.remoteAddress || 'unknown'
         const now = Date.now()
         for (const [address, entry] of attempts) if (entry.until < now) attempts.delete(address)
-        if ((attempts.get(ip)?.count || 0) >= 20) return respond(res, 429, {error: 'rateLimited'})
         if (route === '/api/auth/telegram') {
+            if ((attempts.get(ip)?.count || 0) >= 20) return respond(res, 429, {error: 'rateLimited'})
             if (req.method !== 'POST') return respond(res, 405, {error: 'invalidRequest'})
             if (!miniAppUrl) return respond(res, 503, {error: 'miniAppUnavailable'})
             if (!req.headers['content-type']?.startsWith('application/json')) return respond(res, 415, {error: 'jsonRequired'})
             try {
-                let raw = '', bytes = 0
-                for await (const chunk of req) {
-                    bytes += chunk.length
-                    if (bytes > 20000) return respond(res, 413, {error: 'tooLarge'})
-                    raw += chunk.toString()
-                }
-                const body = JSON.parse(raw)
+                const body = await readJsonBody(req, 20000)
                 const session = await miniAppAuth.exchange(body?.initData)
-                attempts.delete(ip)
                 return respond(res, 200, session)
             } catch (error) {
-                const entry = attempts.get(ip) || {count: 0, until: now + 60000}
-                entry.count++; attempts.set(ip, entry)
+                if (error?.status === 413 || error?.code === 'invalidJson') return respond(res, error.status, {error: error.code})
+                recordAuthFailure(ip, now)
                 const status = [401, 403, 503].includes(error?.status) ? error.status : 401
                 return respond(res, status, {error: status === 503 ? 'miniAppUnavailable' : status === 403 ? 'miniAppForbidden' : 'miniAppUnauthorized'})
             }
         }
-        const supplied = req.headers.authorization?.replace(/^Bearer /, '') || ''
-        const authorized = async () => timingSafeEqual(digest(supplied), digest(token))
-            || Boolean(miniAppUrl && await miniAppAuth.authorize(supplied))
+        const authMatch = /^Bearer (\S+)$/.exec(req.headers.authorization || '')
+        const supplied = authMatch?.[1] || ''
+        const authorized = async () => Boolean(supplied) && (timingSafeEqual(digest(supplied), digest(token))
+            || Boolean(miniAppUrl && await miniAppAuth.authorize(supplied)))
         if (!await authorized()) {
-            const entry = attempts.get(ip) || {count: 0, until: now + 60000}
-            entry.count++
-            attempts.set(ip, entry)
+            if ((attempts.get(ip)?.count || 0) >= 20) return respond(res, 429, {error: 'rateLimited'})
+            recordAuthFailure(ip, now)
             return respond(res, 401, {error: 'unauthorized'})
         }
-        attempts.delete(ip)
         // A dev preview may simulate chat mutations, never configuration writes,
         // automation, AI requests, MCP access or calls to real external services.
         if (options.demo && (route.startsWith('/api/telegram/') || route.startsWith('/api/ai/') || route.startsWith('/api/automation')
@@ -183,10 +203,7 @@ export function createWebUIServer(options: Options) {
                     return respond(res,200,await options.messages.telegramDisplayStatus())
                 }
                 if(req.method !== 'POST')return respond(res,405,{error:'methodNotAllowed'})
-                let size = 0,raw = ''
-                for await(const chunk of req){size += chunk.length;if(size > 256)return respond(res,413,{error:'tooLarge'});raw += chunk.toString()}
-                let body
-                try{body = JSON.parse(raw)}catch{return respond(res,400,{error:'invalidJson'})}
+                const body = await readJsonBody(req,256)
                 if(!body || body.confirm !== true || Object.keys(body).some(key=>key !== 'confirm'))return respond(res,400,{error:'invalidRequest'})
                 if(!options.messages?.probeTelegramCustomEmoji)return respond(res,503,{error:'telegramOffline'})
                 return respond(res,200,await options.messages.probeTelegramCustomEmoji())
@@ -197,10 +214,7 @@ export function createWebUIServer(options: Options) {
                 if (req.method !== 'PATCH') return respond(res,405,{error:'methodNotAllowed'})
                 if (!display?.overrideSnapshot().available)return respond(res,503,{error:'telegramOffline'})
                 if (!req.headers['content-type']?.startsWith('application/json'))return respond(res,415,{error:'jsonRequired'})
-                let raw = '',size = 0
-                for await(const chunk of req){size += chunk.length;if(size > 16384)return respond(res,413,{error:'tooLarge'});raw += chunk.toString()}
-                let body
-                try {body = JSON.parse(raw)} catch {return respond(res,400,{error:'invalidJson'})}
+                const body = await readJsonBody(req,16384)
                 if(!body || typeof body.revision !== 'string' || (body.mode !== 'inherit' && !isDisplayMode(body.mode))
                     || (body.chatId !== undefined && (!Number.isSafeInteger(body.chatId) || !body.chatId)))return respond(res,400,{error:'invalidRequest'})
                 await display.setMode(body.mode,body.chatId,body.revision)
@@ -210,10 +224,7 @@ export function createWebUIServer(options: Options) {
                 if (route === '/api/automation' && req.method === 'GET') return respond(res,200,await automationService().snapshot())
                 if (req.method !== 'POST') return respond(res,405,{error:'invalidRequest'})
                 if (!req.headers['content-type']?.startsWith('application/json')) return respond(res,415,{error:'jsonRequired'})
-                let raw = '',size = 0
-                for await (const chunk of req) {size += chunk.length;if (size > 96000) return respond(res,413,{error:'tooLarge'});raw += chunk.toString()}
-                let body
-                try {body = JSON.parse(raw)} catch {return respond(res,400,{error:'invalidJson'})}
+                const body = await readJsonBody(req,96000)
                 if (!body || typeof body !== 'object' || Array.isArray(body)) return respond(res,400,{error:'invalidRequest'})
                 if (route === '/api/automation/generate') {
                     if (typeof body.requirement !== 'string' || !body.requirement.trim() || body.requirement.length > 4000) return respond(res,400,{error:'invalidRequest'})
@@ -247,16 +258,12 @@ export function createWebUIServer(options: Options) {
                 if(route === '/api/mcp/settings' && req.method === 'GET')return respond(res,200,{...mcpSettings.metadata(),available:Boolean(options.messages)})
                 if(req.method !== (route === '/api/mcp/settings' ? 'PATCH' : 'POST'))return respond(res,405,{error:'invalidRequest'})
                 if(!req.headers['content-type']?.startsWith('application/json'))return respond(res,415,{error:'jsonRequired'})
-                let size = 0,raw = '';for await(const chunk of req){size += chunk.length;if(size > 8192)return respond(res,413,{error:'tooLarge'});raw += chunk.toString()}
-                let body;try{body = JSON.parse(raw)}catch{return respond(res,400,{error:'invalidJson'})}
+                const body = await readJsonBody(req,8192)
                 return respond(res,200,route === '/api/mcp/settings' ? await mcpSettings.update(body) : await mcpSettings.token(body))
             }
             if(route === '/api/ai/models' || route === '/api/ai/test'){
                 if(req.method !== 'POST')return respond(res,405,{error:'invalidRequest'})
-                let bytes = 0,raw = ''
-                for await(const chunk of req){bytes += chunk.length;if(bytes > 20000)return respond(res,413,{error:'tooLarge'});raw += chunk.toString()}
-                let body
-                try{body = JSON.parse(raw)}catch{return respond(res,400,{error:'invalidJson'})}
+                const body = await readJsonBody(req,20000)
                 return respond(res,200,await ai(route.endsWith('/models') ? 'models' : 'test',body))
             }
             if (req.method === 'GET' && route === '/api/config') return respond(res, 200, {...await snapshot(), fields, groups})
@@ -287,10 +294,7 @@ export function createWebUIServer(options: Options) {
                 }
                 if(req.method !== 'POST')return respond(res,405,{error:'methodNotAllowed'})
                 if(!req.headers['content-type']?.startsWith('application/json'))return respond(res,415,{error:'jsonRequired'})
-                let size = 0,raw = ''
-                for await(const chunk of req){size += chunk.length;if(size > 256)return respond(res,413,{error:'tooLarge'});raw += chunk.toString()}
-                let body
-                try{body = JSON.parse(raw)}catch{return respond(res,400,{error:'invalidJson'})}
+                const body = await readJsonBody(req,256)
                 if(!body || body.confirm !== true || typeof body.confirmation !== 'string' || !/^[a-f0-9]{32}$/.test(body.confirmation)
                     || Object.keys(body).some(key=>!['confirm','confirmation'].includes(key)))return respond(res,400,{error:'invalidRequest'})
                 if(!options.messages?.openRedPacket)return respond(res,503,{error:'redPacketUnavailable'})
@@ -314,16 +318,19 @@ export function createWebUIServer(options: Options) {
             const attachmentRoute = route?.match(/^\/api\/media\/message\/(\d+)$/)
             if(attachmentRoute) {
                 if(req.method !== 'GET' || !options.messages?.attachment)return respond(res,405,{error:'messagesUnavailable'})
-                const {path,...file} = await options.messages.attachment(Number(attachmentRoute[1]))
+                const id = parsePositiveId(attachmentRoute[1])
+                if(!id)return respond(res,400,{error:'invalidRequest'})
+                const {path,...file} = await options.messages.attachment(id)
                 void path // Filesystem paths are private; return metadata only.
                 return respond(res,200,file)
             }
             const transcriptRoute = route?.match(/^\/api\/media\/transcript\/(\d+)$/)
             if(transcriptRoute){
                 if(req.method !== 'GET' || !options.messages?.transcriptAttachment)return respond(res,404,{error:'mediaMissing'})
+                const messageId = parsePositiveId(transcriptRoute[1])
                 const query = new URL(req.url,'http://localhost').searchParams,path = query.get('path') || 'root',id = query.get('id') || ''
-                if(!/^(root|[a-zA-Z0-9_.-]{1,80})$/.test(path) || !/^\d{1,10}$/.test(id))return respond(res,400,{error:'invalidRequest'})
-                const {path:ignored,...file} = await options.messages.transcriptAttachment(Number(transcriptRoute[1]),path,id)
+                if(!messageId || !/^(root|[a-zA-Z0-9_.-]{1,80})$/.test(path) || !/^\d{1,10}$/.test(id))return respond(res,400,{error:'invalidRequest'})
+                const {path:ignored,...file} = await options.messages.transcriptAttachment(messageId,path,id)
                 void ignored // Filesystem paths are private; return metadata only.
                 return respond(res,200,file)
             }
@@ -344,6 +351,10 @@ export function createWebUIServer(options: Options) {
                 res.setHeader('Content-Type',safeMime)
                 res.setHeader('Content-Disposition',`${safeMime === 'application/octet-stream' ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(file.name)}`)
                 res.setHeader('Accept-Ranges','bytes')
+                if(file.size <= 0){
+                    if(req.headers.range){res.setHeader('Content-Range','bytes */0');res.writeHead(416);res.end();return}
+                    res.writeHead(200,{'Content-Length':0});res.end();return
+                }
                 let start = 0,end = file.size - 1,status = 200
                 if(req.headers.range) {
                     const match = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range)
@@ -360,19 +371,19 @@ export function createWebUIServer(options: Options) {
             const revokeRoute = route?.match(/^\/api\/messages\/(\d+)\/revoke$/)
             if(revokeRoute){
                 if(req.method !== 'POST' || !options.messages)return respond(res,405,{error:'messagesUnavailable'})
-                let raw = '',size = 0;for await(const chunk of req){size += chunk.length;if(size > 2048)return respond(res,413,{error:'tooLarge'});raw += chunk.toString()}
-                let body;try{body = JSON.parse(raw)}catch{return respond(res,400,{error:'invalidJson'})}
+                const id = parsePositiveId(revokeRoute[1])
+                if(!id)return respond(res,400,{error:'invalidRequest'})
+                const body = await readJsonBody(req,2048)
                 if(!body || typeof body !== 'object' || body.confirm !== true || typeof body.requestId !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(body.requestId) || (body.confirmUncertain !== undefined && typeof body.confirmUncertain !== 'boolean'))return respond(res,400,{error:'invalidRequest'})
-                return respond(res,200,await options.messages.revoke(Number(revokeRoute[1]),body.requestId,body.confirmUncertain === true))
+                return respond(res,200,await options.messages.revoke(id,body.requestId,body.confirmUncertain === true))
             }
             if(syncRoute) {
                 if(req.method !== 'POST' || !options.messages?.sync)return respond(res,405,{error:'messagesUnavailable'})
-                let bytes = 0,raw = ''
-                for await(const chunk of req){bytes += chunk.length;if(bytes > 512)return respond(res,413,{error:'tooLarge'});raw += chunk.toString()}
-                let body
-                try{body = JSON.parse(raw || '{}')}catch{return respond(res,400,{error:'invalidJson'})}
+                const id = parsePositiveId(syncRoute[1])
+                if(!id)return respond(res,400,{error:'invalidRequest'})
+                const body = await readJsonBody(req,512,true)
                 if(!body || typeof body !== 'object' || (body.confirm !== undefined && typeof body.confirm !== 'boolean'))return respond(res,400,{error:'invalidRequest'})
-                return respond(res,202,await options.messages.sync(Number(syncRoute[1]),body.confirm === true))
+                return respond(res,202,await options.messages.sync(id,body.confirm === true))
             }
             if (route === '/api/messages/status') {
                 return respond(res, 200, options.messages ? await options.messages.status() : {available: false, wechatOnline: false, directoryAvailable: false})
@@ -469,10 +480,11 @@ export function createWebUIServer(options: Options) {
             queue = operation.then(() => undefined, () => undefined)
             await operation
         } catch (error) {
-            if (error?.status && typeof error?.code === 'string') return respond(res, error.status, {error: error.code})
+            if (!res.headersSent && error?.status && typeof error?.code === 'string') return respond(res, error.status, {error: error.code})
             // Log source locations and error categories, never credentials, SQL or request bodies.
             console.error('[WebUI] %s %s failed', req.method, route, safeErrorDetails(error))
             if (!res.headersSent) respond(res, 500, {error: 'serverError'})
+            else res.destroy()
         }
     })
 }
