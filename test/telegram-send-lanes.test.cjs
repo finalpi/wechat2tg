@@ -405,6 +405,23 @@ test('record delivery embeds available pictures in order, keeps remaining button
   }
 })
 
+test('a rejected CSS attribute retries the rich card without color, preserving photos and routing',async()=>{
+  const q = queueFixture(loadClient());delete q.client.sendBufferedMessage
+  q.client.bindGroupService = {isManagedForum:async()=>true};q.client.waitForTelegramSendSlot = async()=>undefined
+  q.client.messageService = {createOrUpdate:async row=>row};const payloads = []
+  q.client.client = {telegram:{callApi:async(method,p)=>{assert.equal(method,'sendRichMessage');payloads.push(p)
+    if(payloads.length === 1)throw {response:{error_code:400,description:'Bad Request: unsupported attribute style'}}
+    return {message_id:120}}}}
+  const result = await q.client.mirrorWebUI({id:'900',type:0,chatId:-100,threadId:77,param:{reply_id:5,
+    recordLayout:{header:'记录',rows:[{html:'<strong style="color:#3675bc">甲</strong> 你好',imageId:'2'}]},
+    chatHistoryAttachments:[{type:'image',id:'2',payload:{dataLen:90}}]}})
+  assert.equal(result.success,true);assert.equal(payloads.length,2)
+  assert.match(JSON.parse(payloads[0].rich_message).html,/style="color:#3675bc"/)
+  assert.match(JSON.parse(payloads[1].rich_message).html,/<strong>甲<\/strong> 你好/)
+  assert.deepEqual(JSON.parse(payloads[1].rich_message).media,JSON.parse(payloads[0].rich_message).media)
+  assert.equal(payloads[1].img_2.source,payloads[0].img_2.source);assert.equal(payloads[1].message_thread_id,77)
+})
+
 test('an existing text checkpoint prevents switching a partially sent article to a fresh rich card',async()=>{
   let preparations = 0,texts = 0
   const q = queueFixture(loadClient({prepareArticles:async()=>{preparations++;return {rich_message:'{}'}}}))

@@ -1,11 +1,11 @@
 import { MessageTypeUtils } from './MessageTypeUtils'
 import {config} from '../config'
 import {recordTime} from './RecordTime'
+import {FormatUtils} from './FormatUtils'
+import {formatMessageText, MessageIdentityKind,resolveMessageTemplates} from './MessageTemplates'
 
 export interface RecordLayout {header:string; rows:{html:string; imageId?:string}[]}
-const speakerColors = ['🔵','🟠','🟢','🟣','🔴','🟡','🟤','⚪']
-import {FormatUtils} from './FormatUtils'
-import {formatMessageText, MessageIdentityKind} from './MessageTemplates'
+const speakerColors = ['#3675bc','#b65924','#27805f','#9153ac','#ba4058','#827127']
 
 export interface NestedChatHistory {
   layout?: RecordLayout
@@ -75,7 +75,8 @@ export async function getChatHistory(
       const header = [title,titleDate,`件数: ${itemCount || dataItems.length}`].filter(Boolean).join('\n')
       const layout:RecordLayout = {header,rows:[]}
       const speakers = [...new Set(dataItems.map(item=>String(item.sourcename || '')).filter(Boolean))]
-      const badges = new Map(speakers.map((s,i)=>[s,speakerColors[i % speakerColors.length]]))
+      const colors = new Map(speakers.map((s,i)=>[s,speakerColors[i % speakerColors.length]]))
+      const display = resolveMessageTemplates(config).MESSAGE_DISPLAY
       let chatHistory = `${header}\n`
       const nestedRecords: NestedChatHistory[] = []
       const attachments: ChatHistoryAttachment[] = []
@@ -142,11 +143,16 @@ export async function getChatHistory(
         // saved display name, not the current recipient's remark/group membership.
         const name = String(item.sourcename || '')
         const kind = String(item.dataitemsource?.realchatname || '').endsWith('@chatroom') ? 'room' : context.kind || 'room'
-        const displayName = speakers.length > 1 && name ? `${badges.get(name)} ${name}` : name
-        const text = formatMessageText(config, {kind,name:displayName,memberName:displayName,topic:context.topic}, chatContent)
-        const line = (chatTime ? `<i>${chatTime}</i>\n` : '') + text
+        const identity = {kind,name,memberName:name,topic:context.topic}
+        const timePrefix = chatTime ? `<i>${chatTime}</i>\n` : ''
+        const line = timePrefix + formatMessageText(config,identity,chatContent)
         chatHistory += `${line}\n`
-        layout.rows.push({html:line,...(dataType === 2 ? {imageId:String(index + 1)} : {})})
+        // Only rich HTML gets the experimental color hint. The actual sender and the
+        // compatibility text remain untouched, even when the body repeats the name.
+        const color = speakers.length > 1 && colors.get(name)
+        const richLine = color ? timePrefix + formatMessageText({...config,MESSAGE_DISPLAY:display.replace(/#\[(?:identity|member_name)\]/g,
+          slot=>`<strong style="color:${color}">${slot}</strong>`)},identity,chatContent) : line
+        layout.rows.push({html:richLine,...(dataType === 2 ? {imageId:String(index + 1)} : {})})
       }
       // Telegram forbids nested blockquotes, including ones in user templates.
       const htmlText = `<blockquote expandable>${chatHistory.replace(/<\/?blockquote\b[^>]*>/gi, '')}</blockquote>`

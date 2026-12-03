@@ -40,6 +40,12 @@ export async function prepareRecordMessage(layout:RecordLayout,attachments:ChatH
         media.push({id,media:{type:'photo',media:`attach://${id}`}})
         inline.add(a.id)
     }
-    const rich = {html:render(inline),...(media.length ? {media} : {}),skip_entity_detection:true}
-    return {payload:{...files,rich_message:media.length ? JSON.stringify(rich) : rich},remaining:attachments.filter(a=>!inline.has(a.id)),multipart:media.length > 0}
+    const html = render(inline)
+    const payloadFor = (html:string)=>{
+        const rich = {html,...(media.length ? {media} : {}),skip_entity_detection:true}
+        return {...files,rich_message:media.length ? JSON.stringify(rich) : rich}
+    }
+    const plain = html.replace(/<strong style="color:#[0-9a-f]{6}">/g,'<strong>')
+    return {payload:payloadFor(html),unstyled:plain !== html ? payloadFor(plain) : undefined,
+        remaining:attachments.filter(a=>!inline.has(a.id)),multipart:media.length > 0}
 }

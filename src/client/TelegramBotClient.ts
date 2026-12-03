@@ -3538,12 +3538,19 @@ ${this.i18n.t('help.instructions')}`))
         if(!prepared)return
         const buttons = [...this.buildNestedChatHistoryKeyboardByWxMsgId(stored.wxMsgId,children),...this.buildChatHistoryAttachmentKeyboardByWxMsgId(stored.wxMsgId,path,prepared.remaining)]
         const reply = {message_id:replyId}
+        const send = (payload:typeof prepared.payload)=>this.sendTelegramRequest<{message_id:number}>(stored.chatId,()=>this.client.telegram.callApi('sendRichMessage',{
+            ...payload,chat_id:stored.chatId,message_thread_id:stored.threadId,
+            ...(replyId ? {reply_parameters:prepared.multipart ? JSON.stringify(reply) : reply} : {}),
+            ...(buttons.length ? {reply_markup:{inline_keyboard:buttons.map(b=>[b])}} : {}),
+        }))
         try {
-            const sent = await this.sendTelegramRequest<{message_id:number}>(stored.chatId,()=>this.client.telegram.callApi('sendRichMessage',{
-                ...prepared.payload,chat_id:stored.chatId,message_thread_id:stored.threadId,
-                ...(replyId ? {reply_parameters:prepared.multipart ? JSON.stringify(reply) : reply} : {}),
-                ...(buttons.length ? {reply_markup:{inline_keyboard:buttons.map(b=>[b])}} : {}),
-            }))
+            let sent:{message_id:number}
+            try {sent = await send(prepared.payload)} catch(error){
+                const response = error?.response
+                if(!prepared.unstyled || this.currentDeliveryUncertain || response?.error_code !== 400 ||
+                    !/unsupported (?:start tag|attribute)|can't parse entities|invalid .*html|(?:style|css|attribute).*(?:unsupported|invalid|not allowed)/i.test(response.description || ''))throw error
+                sent = await send(prepared.unstyled)
+            }
             if(!Number.isSafeInteger(sent?.message_id) || sent.message_id <= 0){this.currentDeliveryUncertain = true;throw new Error('Missing rich record receipt')}
             return sent
         }catch(error){

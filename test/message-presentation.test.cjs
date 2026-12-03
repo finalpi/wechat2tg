@@ -43,7 +43,8 @@ test('forwarded quote blocks use shared templates for every nested sender and pr
   const render = historyRenderer({ROOM_MESSAGE_GROUP:'<u>#[member_name]</u>',MESSAGE_DISPLAY:'#[body] — #[identity]'})
   const child = {recordinfo:{datalist:{count:1,dataitem:item({sourcename:'内层作者',datadesc:'内层正文 [微笑]'})}}}
   const result = await render([item({sourcename:'<原作者> & 明'}),item({datatype:17,datatitle:'内层 <&>',recordxml:child})],{kind:'room'})
-  assert.match(result.content,/正文 😀 \[微笑\] — <u>🔵 &lt;原作者&gt; &amp; 明<\/u>/)
+  assert.match(result.content,/正文 😀 \[微笑\] — <u>&lt;原作者&gt; &amp; 明<\/u>/)
+  assert.match(result.layout.rows[0].html,/正文 😀 \[微笑\] — <strong style="color:#\w{6}"><u>&lt;原作者&gt; &amp; 明<\/u><\/strong>/)
   assert.match(result.content,/<i>09:10<\/i>/)
   assert.match(result.content,/内层 &lt;&amp;&gt;/)
   assert(!result.content.includes('👤'))
@@ -55,8 +56,9 @@ test('forwarded quote blocks use shared templates for every nested sender and pr
 test('record source group identity wins over the recipient and default/blank templates never reintroduce decorations', async () => {
   const render = historyRenderer({CONTACT_MESSAGE_GROUP:'contact #[name]',ROOM_MESSAGE_GROUP:' \n '})
   const result = await render([item({sourcename:'来源群昵称',dataitemsource:{realchatname:'source@chatroom'}}),item({sourcename:'私聊作者'})],{kind:'contact'})
-  assert.match(result.content,/<b>🔵 来源群昵称: <\/b>\n正文/)
-  assert.match(result.content,/contact 🟠 私聊作者\n正文/)
+  assert.match(result.content,/<b>来源群昵称: <\/b>\n正文/)
+  assert.match(result.content,/contact 私聊作者\n正文/)
+  assert.doesNotMatch(result.content,/style=|🔵|🟠/)
   assert(!result.content.includes('👤'))
 })
 
@@ -67,7 +69,9 @@ test('record times tolerate escaped separators, Unix seconds/millis and absent t
   assert.match(result.layout.rows[0].html,/09:10/)
   assert.equal(result.layout.rows[1].html.match(/<i>(.*?)<\/i>/)[1],result.layout.rows[2].html.match(/<i>(.*?)<\/i>/)[1])
   assert.equal(result.layout.rows.length,4);assert.doesNotMatch(result.layout.rows[3].html,/undefined|NaN|<i>/)
-  assert.match(result.layout.rows[3].html,/🔵 原作者[\s\S]*still present/)
+  assert.match(result.layout.rows[3].html,/原作者[\s\S]*still present/)
+  const colors = Array.from(result.layout.rows,r=>r.html.match(/style="color:(#[0-9a-f]{6})"/)[1])
+  assert.equal(colors[0],colors[3]);assert.notEqual(colors[0],colors[1])
 })
 
 test('history HTML is escaped without changing attachment payloads, IDs or links', async () => {
