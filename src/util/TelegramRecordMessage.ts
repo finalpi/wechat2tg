@@ -19,10 +19,99 @@ export async function loadRecordPreview(a:ChatHistoryAttachment,account:string):
     return sharp(bytes,{limitInputPixels:16000000}).timeout({seconds:3}).rotate().resize({width:1280,height:1280,fit:'inside',withoutEnlargement:true}).flatten({background:'white'}).jpeg({quality:82}).toBuffer()
 }
 
+const COLLAPSE_ROW_THRESHOLD = 12
+const COLLAPSE_CHAR_THRESHOLD = 1500
+
+function renderLegacyRecord(layout: RecordLayout, ids: Set<string>): string {
+    const para = (s: string) => `<p>${s.replace(/\n/g, '<br>')}</p>`
+    return [para(layout.header), ...layout.rows.map(r => para(r.html) + (r.imageId && ids.has(r.imageId) ? `<img src="tg://photo?id=img_${r.imageId}"/>` : ''))].join('\n')
+}
+
+function renderStructuredRecord(layout: RecordLayout, ids: Set<string>): string {
+    const blocks: string[] = []
+    const title = layout.title || layout.header
+    if (title) blocks.push(`<h4>${title.replace(/\n/g, '<br>')}</h4>`)
+    if (layout.meta) blocks.push(`<footer>${layout.meta}</footer>`)
+    blocks.push('<hr/>')
+
+    const bodyBlocks: string[] = []
+    let currentDay = ''
+    let pendingLines: string[] = []
+    let pendingPhotos: string[] = []
+
+    const flushLines = () => {
+        if (pendingLines.length) {
+            bodyBlocks.push(`<p>${pendingLines.join('<br>')}</p>`)
+            pendingLines = []
+        }
+    }
+    const flushPhotos = () => {
+        if (pendingPhotos.length === 1) {
+            bodyBlocks.push(`<img src="tg://photo?id=img_${pendingPhotos[0]}"/>`)
+        } else if (pendingPhotos.length > 1) {
+            bodyBlocks.push(`<tg-collage>${pendingPhotos.map(id => `<img src="tg://photo?id=img_${id}"/>`).join('')}</tg-collage>`)
+        }
+        pendingPhotos = []
+    }
+
+    for (const row of layout.rows) {
+        const embeddedImage = Boolean(row.imageId && ids.has(row.imageId))
+        if (layout.multiDays && row.day && row.day !== currentDay) {
+            flushLines()
+            flushPhotos()
+            currentDay = row.day
+            bodyBlocks.push(`<footer>${row.day}</footer>`)
+        } else if (row.turnBreak) {
+            flushLines()
+            flushPhotos()
+        }
+
+        if (row.turnBreak && row.speakerHtml) {
+            pendingLines.push(row.time ? `${row.speakerHtml} · <i>${row.time}</i>` : row.speakerHtml)
+        }
+
+        if (embeddedImage && row.isImageOnly && !row.customFormatted) {
+            if (!row.speakerHtml && row.showTime && row.time && pendingLines.length === 0 && pendingPhotos.length === 0) {
+                pendingLines.push(`<i>${row.time}</i>`)
+            }
+            flushLines()
+            pendingPhotos.push(row.imageId!)
+            continue
+        }
+
+        flushPhotos()
+        const rawBody = (row.bodyHtml ?? row.html).replace(/<\/?blockquote\b[^>]*>/gi, '').replace(/\n/g, '<br>')
+        if (row.customFormatted) {
+            pendingLines.push(row.time ? `${rawBody} · <i>${row.time}</i>` : rawBody)
+        } else if (row.turnBreak && !row.speakerHtml && row.time) {
+            pendingLines.push(`<i>${row.time}</i> ${rawBody}`)
+        } else if (!row.turnBreak && row.showTime && row.time) {
+            pendingLines.push(`<i>${row.time}</i> ${rawBody}`)
+        } else {
+            pendingLines.push(rawBody)
+        }
+
+        if (embeddedImage) {
+            flushLines()
+            pendingPhotos.push(row.imageId!)
+        }
+    }
+    flushLines()
+    flushPhotos()
+
+    const totalChars = layout.rows.reduce((sum, r) => sum + (r.bodyHtml ?? r.html).length, 0)
+    if (layout.rows.length > COLLAPSE_ROW_THRESHOLD || totalChars > COLLAPSE_CHAR_THRESHOLD) {
+        blocks.push(`<details><summary>展开全部 ${layout.rows.length} 条消息</summary>\n${bodyBlocks.join('\n')}\n</details>`)
+    } else {
+        blocks.push(...bodyBlocks)
+    }
+    return blocks.join('\n')
+}
+
 export async function prepareRecordMessage(layout:RecordLayout,attachments:ChatHistoryAttachment[],load:(a:ChatHistoryAttachment)=>Promise<Buffer|undefined>,wrap:(html:string)=>string){
     if(!layout?.rows.length || layout.rows.length > 150)return
-    const para = (s:string)=>`<p>${s.replace(/\n/g,'<br>')}</p>`
-    const render = (ids:Set<string>)=>wrap([para(layout.header),...layout.rows.map(r=>para(r.html) + (ids.has(r.imageId) ? `<img src="tg://photo?id=img_${r.imageId}"/>` : ''))].join('\n'))
+    const structured = layout.rows.some(r => r.bodyHtml !== undefined)
+    const render = (ids:Set<string>)=>wrap(structured ? renderStructuredRecord(layout, ids) : renderLegacyRecord(layout, ids))
     const inline = new Set<string>()
     if(render(inline).length > 30000)return
     const rowImageIds = new Set(layout.rows.map(r=>r.imageId).filter(Boolean))

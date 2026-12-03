@@ -44,7 +44,8 @@ test('forwarded quote blocks use shared templates for every nested sender and pr
   const child = {recordinfo:{datalist:{count:1,dataitem:item({sourcename:'内层作者',datadesc:'内层正文 [微笑]'})}}}
   const result = await render([item({sourcename:'<原作者> & 明'}),item({datatype:17,datatitle:'内层 <&>',recordxml:child})],{kind:'room'})
   assert.match(result.content,/正文 😀 \[微笑\] — <u>&lt;原作者&gt; &amp; 明<\/u>/)
-  assert.match(result.layout.rows[0].html,/正文 😀 \[微笑\] — <u><tg-button type="disabled" style="primary">&lt;原作者&gt; &amp; 明<\/tg-button><\/u>/)
+  assert.match(result.layout.rows[0].html,/正文 😀 \[微笑\] — <u>&lt;原作者&gt; &amp; 明<\/u> · <i>09:10<\/i>/)
+  assert.doesNotMatch(result.layout.rows[0].html,/<tg-button/)
   assert.match(result.content,/<i>09:10<\/i>/)
   assert.match(result.content,/内层 &lt;&amp;&gt;/)
   assert(!result.content.includes('👤'))
@@ -56,9 +57,9 @@ test('forwarded quote blocks use shared templates for every nested sender and pr
 test('record source group identity wins over the recipient and default/blank templates never reintroduce decorations', async () => {
   const render = historyRenderer({CONTACT_MESSAGE_GROUP:'contact #[name]',ROOM_MESSAGE_GROUP:' \n '})
   const result = await render([item({sourcename:'来源群昵称',dataitemsource:{realchatname:'source@chatroom'}}),item({sourcename:'私聊作者'})],{kind:'contact'})
-  assert.match(result.content,/<b>来源群昵称: <\/b>\n正文/)
-  assert.match(result.content,/contact 私聊作者\n正文/)
-  assert.doesNotMatch(result.content,/style=|🔵|🟠/)
+  assert.match(result.content,/<b>来源群昵称<\/b> · <i>09:10<\/i>\n正文/)
+  assert.match(result.content,/contact 私聊作者 · <i>09:10<\/i>\n正文/)
+  assert.doesNotMatch(result.content,/style=|🔵|🟠|tg-button/)
   assert(!result.content.includes('👤'))
 })
 
@@ -69,20 +70,32 @@ test('record times tolerate escaped separators, Unix seconds/millis and absent t
   assert.match(result.layout.rows[0].html,/09:10/)
   assert.equal(result.layout.rows[1].html.match(/<i>(.*?)<\/i>/)[1],result.layout.rows[2].html.match(/<i>(.*?)<\/i>/)[1])
   assert.equal(result.layout.rows.length,4);assert.doesNotMatch(result.layout.rows[3].html,/undefined|NaN|<i>/)
-  assert.match(result.layout.rows[0].html,/^<tg-button type="disabled" style="primary">原作者<\/tg-button>/)
-  assert.match(result.layout.rows[1].html,/^<b>B<\/b>/)
-  assert.match(result.layout.rows[2].html,/^<tg-button type="disabled" style="primary">原作者<\/tg-button>/)
+  assert.match(result.layout.rows[0].html,/^<b>原作者<\/b> · <i>09:10<\/i>/)
+  assert.match(result.layout.rows[1].html,/^<b>B<\/b> · <i>/)
+  assert.match(result.layout.rows[2].html,/^<b>原作者<\/b> · <i>/)
   // A missing date is a grouping boundary: do not silently merge records across an unknown day.
-  assert.match(result.layout.rows[3].html,/原作者[\s\S]*still present/)
+  assert.match(result.layout.rows[3].html,/^<b>原作者<\/b>\nstill present$/)
 })
 
-test('speaker runs keep times, pictures and body text; no clickable actions or third color', async()=>{
-  const rows = [item({sourcename:'A'}),item({sourcename:'A',datatype:2}),item({sourcename:'B'}),item({sourcename:'C'}),item({sourcename:'B',datadesc:'B'})]
+test('speaker runs group same-speaker turns cleanly without tg-button or repeated identical times', async()=>{
+  const rows = [
+    item({sourcename:'A',sourcetime:'2026-11-13 09:10:00',datadesc:'第一句'}),
+    item({sourcename:'A',sourcetime:'2026-11-13 09:10:20',datatype:2}),
+    item({sourcename:'A',sourcetime:'2026-11-13 09:12:00',datadesc:'隔两分钟'}),
+    item({sourcename:'B',sourcetime:'2026-11-13 09:13:00',datadesc:'回复'}),
+    item({sourcename:'C',sourcetime:'2026-11-13 09:14:00',datadesc:'插话'}),
+    item({sourcename:'B',sourcetime:'2026-11-13 09:15:00',datadesc:'B'}),
+  ]
   const result = await historyRenderer()(rows),html = Array.from(result.layout.rows,r=>r.html)
-  assert.equal(result.layout.rows[1].imageId,'2');assert.match(html[1],/^<i>09:10<\/i>\n\[图片\]$/)
-  assert.match(html[3],/^<tg-button type="disabled" style="primary">C<\/tg-button>/)
-  assert.match(html[4],/^<b>B<\/b>[\s\S]*\nB$/)
-  assert.doesNotMatch(html.join(''),/callback_data|href=|style="color:|🔵|🟠/)
+  assert.equal(result.layout.rows[0].turnBreak,true)
+  assert.equal(result.layout.rows[1].turnBreak,false)
+  assert.equal(result.layout.rows[1].imageId,'2')
+  assert.equal(html[1],'[图片]')
+  assert.equal(result.layout.rows[2].turnBreak,false)
+  assert.equal(html[2],'<i>09:12</i> 隔两分钟')
+  assert.match(html[4],/^<b>C<\/b> · <i>09:14<\/i>\n插话$/)
+  assert.match(html[5],/^<b>B<\/b> · <i>09:15<\/i>\nB$/)
+  assert.doesNotMatch(html.join(''),/tg-button|callback_data|href=|style="color:|🔵|🟠/)
   const hidden = await historyRenderer({MESSAGE_DISPLAY:'#[body]'})(rows)
   assert.doesNotMatch(hidden.layout.rows[0].html,/tg-button|<b>A<\/b>/)
 })
@@ -100,7 +113,8 @@ test('history HTML is escaped without changing attachment payloads, IDs or links
   assert.match(result.content,/<a href="https:\/\/example.com\/\?a=1&amp;b=&quot;2&quot;">Link &lt;&amp;&gt;<\/a>/)
   assert(!result.content.includes('javascript:'))
   assert.equal((result.content.match(/<blockquote\b/g) || []).length,1)
-  assert.match(result.content,/<i>2026\/11\/14 10:20<\/i>/)
+  assert.match(result.content,/<i>── 2026\/11\/14 ──<\/i>/)
+  assert.match(result.content,/<i>10:20<\/i>/)
   assert.deepEqual(Array.from(result.attachments,a=>[a.id,a.type]),[['4','image'],['5','file'],['6','video']])
   assert.equal(result.attachments[0].payload.fileNo,'synthetic-cdn')
   assert.equal(result.attachments[1].fileName,'file <&>.txt')

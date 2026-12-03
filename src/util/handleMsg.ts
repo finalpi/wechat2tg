@@ -2,13 +2,38 @@ import { MessageTypeUtils } from './MessageTypeUtils'
 import {config} from '../config'
 import {recordTime} from './RecordTime'
 import {FormatUtils} from './FormatUtils'
-import {formatMessageText, MessageIdentityKind,messageIdentityTemplate,resolveMessageTemplates} from './MessageTemplates'
+import {formatMessageIdentity, formatMessageText, MessageIdentityKind, messageIdentityTemplate, resolveMessageTemplates} from './MessageTemplates'
 
-export interface RecordLayout {header:string; rows:{html:string; imageId?:string}[]}
-// Only the escaped name goes inside the native label, never the message text or an action.
-function styleNameSlots(template:string,accent:boolean):string {
-  const tag = accent ? '<tg-button type="disabled" style="primary">' : '<b>'
-  return template.replace(/<[^>]+>|#\[(?:member_name|name|alias_first)\]/g,slot=>slot.startsWith('<') ? slot : tag + slot + (accent ? '</tg-button>' : '</b>'))
+export interface RecordLayoutRow {
+  html: string
+  imageId?: string
+  day?: string
+  time?: string
+  speakerHtml?: string
+  bodyHtml?: string
+  isImageOnly?: boolean
+  turnBreak?: boolean
+  showTime?: boolean
+  customFormatted?: boolean
+}
+
+export interface RecordLayout {
+  header: string
+  title?: string
+  meta?: string
+  multiDays?: boolean
+  rows: RecordLayoutRow[]
+}
+
+const DEFAULT_BOLD_COLON_TEMPLATE = /^<b>#\[(?:member_name|name|alias_first)\]: <\/b>$/
+
+function formatRecordSpeaker(values: Record<string, unknown>, identity: {kind: MessageIdentityKind; name: string; memberName: string; topic?: string}): string {
+  const template = messageIdentityTemplate(values, identity.kind)
+  const formatted = formatMessageIdentity(values, identity)
+  if (DEFAULT_BOLD_COLON_TEMPLATE.test(template)) {
+    return formatted.replace(/^<b>([\s\S]*): <\/b>$/, '<b>$1</b>')
+  }
+  return formatted
 }
 
 export interface NestedChatHistory {
@@ -62,15 +87,23 @@ export async function getChatHistory(
   depth = 0
 ): Promise<ChatHistoryResult> {
     try {
-      // 获取标题
-      // const title = recordJson.msg.appmsg.title;
-      const title = FormatUtils.escapeHtml(`[${MessageTypeUtils.getTypeName(msg.type() + '')}]`)
+      const typeText = MessageTypeUtils.getTypeName(msg.type() + '')
+      const typeLabel = `[${typeText}]`
+      const escapedTypeLabel = FormatUtils.escapeHtml(typeLabel)
+      const rawTitle = String(recordJson.recordinfo?.title || '').trim()
+      const escapedRawTitle = rawTitle ? FormatUtils.escapeHtml(rawTitle) : ''
+      const richTitle = escapedRawTitle
+        ? (rawTitle.includes(typeText) ? escapedRawTitle : `${escapedTypeLabel} ${escapedRawTitle}`)
+        : escapedTypeLabel
+      const compatTitle = escapedRawTitle && rawTitle !== typeLabel
+        ? `${escapedTypeLabel} ${escapedRawTitle}`
+        : escapedTypeLabel
       // 获取条数
       const itemCount = FormatUtils.escapeHtml(String(recordJson.recordinfo.datalist.count ?? ''))
       const dataItems = normalizeDataItems(recordJson.recordinfo.datalist.dataitem)
       if (dataItems.length === 0) {
         return {
-          content: `<blockquote expandable>${title}\n件数: ${itemCount}\n</blockquote>`,
+          content: `<blockquote expandable><b>${compatTitle}</b>\n<i>共 ${itemCount || '0'} 条</i></blockquote>`,
           nestedRecords: [],
           attachments: []
         }
@@ -78,13 +111,19 @@ export async function getChatHistory(
       const times = dataItems.map(item=>recordTime(item.sourcetime,item.srcMsgCreateTime,item.srcmsgcreatetime,item.dataitemsource?.time))
       const days = [...new Set(times.map(t=>t.day).filter(Boolean))].sort()
       const multiDays = days.length > 1
-      const titleDate = multiDays ? `${days[0]}～${days[days.length - 1]}` : days[0]
-      const header = [title,titleDate,`件数: ${itemCount || dataItems.length}`].filter(Boolean).join('\n')
-      const layout:RecordLayout = {header,rows:[]}
+      const titleDate = multiDays ? `${days[0]} ～ ${days[days.length - 1]}` : days[0]
+      const countText = itemCount || String(dataItems.length)
+      const meta = [titleDate, countText ? `共 ${countText} 条` : ''].filter(Boolean).join(' · ')
+      const header = [richTitle, meta].filter(Boolean).join('\n')
+      const layout:RecordLayout = {header, title: richTitle, meta, multiDays, rows: []}
       const speakerKeys = dataItems.map(item=>item.sourcename ? String(item.dataitemsource?.hashusername || item.sourcename) : '')
-      const speakers = new Map([...new Set(speakerKeys.filter(Boolean))].map((key,i)=>[key,i]))
       const display = resolveMessageTemplates(config).MESSAGE_DISPLAY
-      let chatHistory = `${header}\n`
+      const standard = display === '#[identity]#[br]#[body]'
+      const bodyOnly = display === '#[body]'
+      const compatLines: string[] = [`<b>${compatTitle}</b>`, ...(meta ? [`<i>${meta}</i>`] : []), '']
+      let lastShownDay = ''
+      let prevTime = ''
+      let justInsertedDay = false
       const nestedRecords: NestedChatHistory[] = []
       const attachments: ChatHistoryAttachment[] = []
 
@@ -105,11 +144,11 @@ export async function getChatHistory(
         if (dataType === 1) {
           chatContent = FormatUtils.escapeHtml(String(item.datadesc || ''))
         } else if (dataType === 5) {
-          const title = FormatUtils.escapeHtml(String(item.datatitle || ''))
+          const linkTitle = FormatUtils.escapeHtml(String(item.datatitle || ''))
           const url = String(item.link || '')
-          chatContent = /^https?:\/\//i.test(url) ? `<a href="${FormatUtils.escapeHtml(url)}">${title}</a>` : title
+          chatContent = /^https?:\/\//i.test(url) ? `<a href="${FormatUtils.escapeHtml(url)}">${linkTitle}</a>` : linkTitle
         } else if (isNestedChatHistory(item)) {
-          const nestedTitle = item.datatitle || `[${MessageTypeUtils.getTypeName(msg.type() + '')}]`
+          const nestedTitle = item.datatitle || typeLabel
           if (depth < MAX_NESTED_HISTORY_DEPTH) {
             const nestedRecordJson = normalizeRecordJson(item.recordxml, xmlToJson)
             const nestedId = buildNestedId(idPrefix, index + 1)
@@ -123,7 +162,7 @@ export async function getChatHistory(
               attachments: nestedChatHistory.attachments
             })
           }
-          chatContent = `[${MessageTypeUtils.getTypeName(msg.type() + '')}]\n${FormatUtils.escapeHtml(String(nestedTitle))}`
+          chatContent = `${escapedTypeLabel} ${FormatUtils.escapeHtml(String(nestedTitle))}`
         } else if (dataType === 2) {
           const attachment = buildImageAttachment(item, index)
           if (attachment) {
@@ -133,47 +172,69 @@ export async function getChatHistory(
         } else if (dataType === 4) {
           const attachment = buildVideoAttachment(item, index)
           if (attachment) attachments.push(attachment)
-          chatContent = `[${dataTypeName}]${item.datatitle ? `\n${FormatUtils.escapeHtml(String(item.datatitle))}` : ''}`
+          chatContent = `[${dataTypeName}]${item.datatitle ? ` ${FormatUtils.escapeHtml(String(item.datatitle))}` : ''}`
         } else if (dataType === 8) {
           const attachment = buildFileAttachment(item, index)
           if (attachment) {
             attachments.push(attachment)
           }
-          chatContent = `[文件]\n${FormatUtils.escapeHtml(String(item.datatitle || ''))}`.trim()
+          chatContent = `[文件]${item.datatitle ? ` ${FormatUtils.escapeHtml(String(item.datatitle))}` : ''}`
         } else if (dataType === 19) {
-          chatContent = `[${dataTypeName}]\n${FormatUtils.escapeHtml(String(item.datatitle || ''))}`
+          chatContent = `[${dataTypeName}]${item.datatitle ? ` ${FormatUtils.escapeHtml(String(item.datatitle))}` : ''}`
         } else {
           chatContent = `[${dataTypeName || '不明'}]`
         }
-        const {day,time} = times[index]
-        const chatTime = multiDays ? [day,time].filter(Boolean).join(' ') : time
-
+        const {day, time} = times[index]
+        const name = String(item.sourcename || '')
         // A forwarded record's sender belongs to the original conversation. Use its
         // saved display name, not the current recipient's remark/group membership.
-        const name = String(item.sourcename || '')
         const kind = String(item.dataitemsource?.realchatname || '').endsWith('@chatroom') ? 'room' : context.kind || 'room'
-        const identity = {kind,name,memberName:name,topic:context.topic}
-        const timePrefix = chatTime ? `<i>${chatTime}</i>\n` : ''
-        const line = timePrefix + formatMessageText(config,identity,chatContent)
-        chatHistory += `${line}\n`
-        let richLine = line
+        const identity = {kind, name, memberName: name, topic: context.topic}
         const key = speakerKeys[index]
-        const standard = display === '#[identity]#[br]#[body]'
-        if(key && standard && index > 0 && key === speakerKeys[index - 1] && name === dataItems[index - 1].sourcename && day === times[index - 1].day){
-          richLine = timePrefix + chatContent
-        }else if(speakers.size > 1 && key){
-            const accent = speakers.get(key) % 2 === 0
-            const template = messageIdentityTemplate(config,kind)
-            // Default prefixes are already bold. Drop that wrapper so the label is not nested in bold.
-            const prefix = template.replace(/^<b>(#\[(?:member_name|name|alias_first)\]: )<\/b>$/,'$1')
-            const values = {...config,[`${kind.toUpperCase()}_MESSAGE_GROUP`]:styleNameSlots(prefix,accent),MESSAGE_DISPLAY:styleNameSlots(display,accent)}
-            richLine = standard ? formatMessageText(values,identity,timePrefix + chatContent)
-              : timePrefix + formatMessageText(values,identity,chatContent)
+        // A missing date is a grouping boundary: never silently merge records across an unknown day.
+        const sameDay = Boolean(day) && index > 0 && day === times[index - 1].day
+        const sameTurn = standard && Boolean(key) && sameDay && key === speakerKeys[index - 1] && name === dataItems[index - 1].sourcename
+        const turnBreak = !sameTurn
+        const timeChanged = Boolean(time) && (turnBreak || time !== prevTime)
+
+        if (multiDays && day && day !== lastShownDay) {
+          if (index > 0) compatLines.push('')
+          compatLines.push(`<i>── ${day} ──</i>`)
+          lastShownDay = day
+          justInsertedDay = true
         }
-        layout.rows.push({html:richLine,...(dataType === 2 ? {imageId:String(index + 1)} : {})})
+
+        const imageFields = dataType === 2 ? {imageId: String(index + 1), isImageOnly: true} : {}
+        if (standard) {
+          const speakerHtml = name ? formatRecordSpeaker(config, identity) : ''
+          if (turnBreak) {
+            if (index > 0 && !justInsertedDay) compatLines.push('')
+            const speakerLine = speakerHtml ? (time ? `${speakerHtml} · <i>${time}</i>` : speakerHtml) : (time ? `<i>${time}</i>` : '')
+            const entry = [speakerLine, chatContent].filter(Boolean).join('\n')
+            compatLines.push(entry)
+            layout.rows.push({html: entry, ...imageFields, day, time, speakerHtml, bodyHtml: chatContent, turnBreak: true, showTime: Boolean(time)})
+          } else {
+            const entry = timeChanged ? `<i>${time}</i> ${chatContent}` : chatContent
+            compatLines.push(entry)
+            layout.rows.push({html: entry, ...imageFields, day, time, speakerHtml, bodyHtml: chatContent, turnBreak: false, showTime: timeChanged})
+          }
+        } else if (bodyOnly) {
+          const showT = Boolean(time) && (!sameDay || time !== prevTime || index === 0)
+          const entry = showT ? `<i>${time}</i> ${chatContent}` : chatContent
+          compatLines.push(entry)
+          layout.rows.push({html: entry, ...imageFields, day, time, bodyHtml: chatContent, turnBreak: !sameDay || index === 0, showTime: showT})
+        } else {
+          if (index > 0 && !justInsertedDay) compatLines.push('')
+          const formatted = formatMessageText(config, identity, chatContent)
+          const entry = time ? `${formatted} · <i>${time}</i>` : formatted
+          compatLines.push(entry)
+          layout.rows.push({html: entry, ...imageFields, day, time, bodyHtml: formatted, turnBreak: true, showTime: Boolean(time), customFormatted: true})
+        }
+        justInsertedDay = false
+        prevTime = time
       }
       // Telegram forbids nested blockquotes, including ones in user templates.
-      const htmlText = `<blockquote expandable>${chatHistory.replace(/<\/?blockquote\b[^>]*>/gi, '')}</blockquote>`
+      const htmlText = `<blockquote expandable>${compatLines.join('\n').replace(/<\/?blockquote\b[^>]*>/gi, '')}</blockquote>`
 
       return {
         content: htmlText,

@@ -24,3 +24,38 @@ test('Telegraf uploads record text and photo together; only unavailable attachme
   assert.doesNotMatch(body,/private-cdn-id|private-key|attach:\/\/img_3/)
   assert.match(body,/name="reply_parameters"\r\n\r\n\{"message_id":78\}/)
 })
+
+test('structured record layout uses official Telegram Rich HTML headings, dividers, grouped turns, collages and details', async () => {
+  const image = await sharp({create:{width:2,height:2,channels:3,background:'white'}}).jpeg().toBuffer()
+  const layout = {
+    header: '群聊的聊天记录\n2026/12/01 ～ 2026/12/02 · 共 6 条',
+    title: '群聊的聊天记录',
+    meta: '2026/12/01 ～ 2026/12/02 · 共 6 条',
+    multiDays: true,
+    rows: [
+      {html:'<b>张三</b> · <i>09:10</i>\n早安', day:'2026/12/01', time:'09:10', speakerHtml:'<b>张三</b>', bodyHtml:'早安', turnBreak:true, showTime:true},
+      {html:'今天开会吗', day:'2026/12/01', time:'09:10', speakerHtml:'<b>张三</b>', bodyHtml:'今天开会吗', turnBreak:false, showTime:false},
+      {html:'[图片]', imageId:'3', isImageOnly:true, day:'2026/12/01', time:'09:10', speakerHtml:'<b>张三</b>', bodyHtml:'[图片]', turnBreak:false, showTime:false},
+      {html:'[图片]', imageId:'4', isImageOnly:true, day:'2026/12/01', time:'09:10', speakerHtml:'<b>张三</b>', bodyHtml:'[图片]', turnBreak:false, showTime:false},
+      {html:'<b>李四</b> · <i>09:11</i>\n[图片]', imageId:'5', isImageOnly:true, day:'2026/12/02', time:'09:11', speakerHtml:'<b>李四</b>', bodyHtml:'[图片]', turnBreak:true, showTime:true},
+      {html:'收到', day:'2026/12/02', time:'09:12', speakerHtml:'<b>李四</b>', bodyHtml:'收到', turnBreak:false, showTime:true},
+    ],
+  }
+  const attachments = ['3','4','5'].map(id => ({id, type:'image', payload:{dataLen:100}}))
+  const out = await prepareRecordMessage(layout, attachments, async a => a.id === '5' ? undefined : image, html => html)
+  const html = JSON.parse(out.payload.rich_message).html
+  assert.match(html, /^<h4>群聊的聊天记录<\/h4>\n<footer>2026\/12\/01 ～ 2026\/12\/02 · 共 6 条<\/footer>\n<hr\/>/)
+  assert.match(html, /<footer>2026\/12\/01<\/footer>\n<p><b>张三<\/b> · <i>09:10<\/i><br>早安<br>今天开会吗<\/p>/)
+  assert.match(html, /<tg-collage><img src="tg:\/\/photo\?id=img_3"\/><img src="tg:\/\/photo\?id=img_4"\/><\/tg-collage>/)
+  assert.match(html, /<footer>2026\/12\/02<\/footer>\n<p><b>李四<\/b> · <i>09:11<\/i><br>\[图片\]<br><i>09:12<\/i> 收到<\/p>/)
+  assert.doesNotMatch(html, /<details|<tg-button/)
+  assert.deepEqual(out.remaining.map(a => a.id), ['5'])
+
+  const longRows = Array.from({length: 14}, (_, i) => ({
+    html: `<b>甲</b> · <i>09:${String(i).padStart(2,'0')}</i>\n第 ${i + 1} 条`,
+    day: '2026/12/03', time: `09:${String(i).padStart(2,'0')}`,
+    speakerHtml: '<b>甲</b>', bodyHtml: `第 ${i + 1} 条`, turnBreak: i === 0, showTime: true,
+  }))
+  const longOut = await prepareRecordMessage({header:'长记录', title:'长记录', meta:'2026/12/03 · 共 14 条', rows:longRows}, [], async()=>undefined, html=>html)
+  assert.match(longOut.payload.rich_message.html, /<details><summary>展开全部 14 条消息<\/summary>[\s\S]*<\/details>/)
+})
