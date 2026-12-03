@@ -71,8 +71,8 @@ test('native button rejects foreign callbacks, transcribes once during polling a
   const calls = [], replies = [], answers = []
   const button = wechatVoiceButton(account,talker,id)
   const row = {chatId:-100,threadId:33,tgBotMsgId:42,wxMsgId:id,source_type:'voice',conversationWxId:talker}
-  let complete, activeAccount = account
-  const handle = voiceClickHandler({owner:async()=>owner,account:()=>activeAccount,stored:async()=>row,binding:async()=>({wxId:talker}),
+  let complete, activeAccount = account,clock = 0
+  const handle = voiceClickHandler({owner:async()=>owner,account:()=>activeAccount,now:()=>clock,stored:async()=>row,binding:async()=>({wxId:talker}),
     transcribe:async(...args)=>{calls.push(args);return new Promise(resolve=>{complete = resolve})},warn:()=>undefined})
   const ctx = {chat:{id:-100,is_forum:true},from:{id:owner},callbackQuery:{data:button.callback_data,message:{message_id:42,message_thread_id:33}},
     answerCbQuery:async text=>answers.push(text),telegram:{sendMessage:async(...args)=>replies.push(args)}}
@@ -86,6 +86,25 @@ test('native button rejects foreign callbacks, transcribes once during polling a
   assert.equal(calls.length,1);assert.deepEqual(calls[0].slice(0,3),[account,talker,id]);assert.match(answers.at(-1),/正在识别/)
   complete('<原生转写>');await new Promise(resolve=>setImmediate(resolve))
   assert.deepEqual(replies,[[-100,'<原生转写>',{message_thread_id:33,reply_parameters:{message_id:42}}]])
+  await handle(ctx);assert.match(answers.at(-1),/已发/);assert.equal(calls.length,1)
+  clock += 600001
   await handle(ctx);activeAccount = 'changed';complete('private');await new Promise(resolve=>setImmediate(resolve))
   assert.equal(replies.length,1)
+})
+
+test('quick rejection then double tap does not post errors; deliberate retry delivers one transcript',async()=>{
+  let clock = 0,calls = 0,account = 'self'
+  const replies = [],edits = [],answers = [],wxMsgId = '191',talker = 'friend'
+  const button = wechatVoiceButton(account,talker,wxMsgId), other = {text:'Docs',url:'https://example.com'}
+  const handle = voiceClickHandler({owner:async()=>1,account:()=>account,now:()=>clock,
+    stored:async()=>({chatId:-10,tgBotMsgId:5,wxMsgId,source_type:'34',conversationWxId:talker}),binding:async()=>({wxId:talker}),
+    transcribe:async()=>{if(++calls === 1)throw Error('voiceTranscriptionRejected');return 'done'},warn:()=>undefined})
+  const ctx = {chat:{id:-10},from:{id:1},callbackQuery:{data:button.callback_data,message:{message_id:5,reply_markup:{inline_keyboard:[[button,other]]}}},
+    answerCbQuery:async text=>answers.push(text),telegram:{sendMessage:async(_chat,text)=>replies.push(text),editMessageReplyMarkup:async(_chat,_id,_inline,markup)=>edits.push(markup.inline_keyboard)}}
+  const settle = ()=>new Promise(resolve=>setImmediate(resolve))
+  await handle(ctx);await settle();await handle(ctx);await settle()
+  assert.equal(calls,1);assert.deepEqual(replies,[]);assert.equal(edits.length,1);assert.match(edits[0][0][0].text,/重试/);assert.deepEqual(edits[0][0][1],other)
+  clock += 5001
+  await handle(ctx);await settle();await handle(ctx);await settle()
+  assert.equal(calls,2);assert.deepEqual(replies,['done']);assert.deepEqual(edits.at(-1),[[other]]);assert.match(answers.at(-1),/已发/)
 })
