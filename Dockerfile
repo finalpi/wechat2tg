@@ -53,7 +53,7 @@ RUN curl -fsSL https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz | tar -xJ --strip
     --enable-avfilter \
     --enable-protocol=file,pipe \
     --enable-indev=lavfi \
-    --enable-demuxer=mov,matroska,ogg,mp3,wav,pcm_s16le,gif,webp_pipe,image2,png_pipe,jpeg_pipe,aac,flac,amr \
+    --enable-demuxer=mov,matroska,ogg,mp3,wav,pcm_s16le,gif,image_webp_pipe,image2,image_png_pipe,image_jpeg_pipe,aac,flac,amr \
     --enable-muxer=mp3,ogg,opus,wav,pcm_s16le,gif,webm,matroska,mp4,image2,mjpeg,null \
     --enable-decoder=h264,hevc,mpeg4,vp8,vp9,libvpx_vp8,libvpx_vp9,gif,webp,png,mjpeg,bmp,rawvideo,mp3,mp3float,aac,opus,libopus,vorbis,flac,pcm_s16le,pcm_s16be,pcm_u8,pcm_f32le,amrnb,amrwb \
     --enable-encoder=libvpx_vp9,gif,png,mjpeg,rawvideo,libmp3lame,aac,libopus,opus,pcm_s16le \
@@ -94,7 +94,7 @@ RUN npm run build \
       -name '*.d.ts' -o -name '*.d.ts.map' -o -name '*.js.map' \
       -o -name '*.md' -o -name '*.markdown' \
     \) -delete \
- && find node_modules/.bin -xtype l -delete
+ && for f in node_modules/.bin/*; do [ -L "$f" ] && [ ! -e "$f" ] && rm -f "$f"; done; true
 
 FROM alpine:3.21 AS runtime
 # Only copy the standalone node binary from builder-app so npm/yarn/corepack layers never ship.

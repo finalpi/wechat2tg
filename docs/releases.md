@@ -1,5 +1,9 @@
 # v6：单分支、双发行通道
 
+## 开发预览：v6.1.1-dev.9
+
+- 修复 Alpine `builder-app` 阶段 BusyBox `find` 不支持 GNU `-xtype` 的问题，并补齐精简 FFmpeg 的 `image_webp_pipe` / `image_png_pipe` / `image_jpeg_pipe` 解复用器。
+
 ## 开发预览：v6.1.1-dev.8
 
 - Telegram 富文本合并聊天记录使用两种昵称样式：不可点击的主题色标签和默认色粗体。默认模板下，连续发言只在段首显示昵称，每条消息仍保留时间、正文和图片。兼容模式沿用文字模板。
