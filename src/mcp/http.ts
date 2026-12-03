@@ -1,13 +1,28 @@
 import fs from 'node:fs'
 import {createHash,timingSafeEqual,webcrypto} from 'node:crypto'
-import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import type {IncomingMessage,ServerResponse} from 'node:http'
 import type {MessageCenterAdapter} from '../webui/messages'
-import {createWechatMcp} from './tools'
 import {McpSettings} from './settings'
 
 // Node 18 exposes Web Crypto through node:crypto but not always globally.
 if(!globalThis.crypto)Object.defineProperty(globalThis,'crypto',{value:webcrypto,configurable:true})
+
+type McpRuntime = {
+    StreamableHTTPServerTransport: typeof import('@modelcontextprotocol/sdk/server/streamableHttp.js').StreamableHTTPServerTransport
+    createWechatMcp: typeof import('./tools').createWechatMcp
+}
+let mcpRuntime: McpRuntime | undefined
+function loadMcpRuntime(): McpRuntime {
+    if (!mcpRuntime) {
+        // Defer loading @modelcontextprotocol/sdk, hono, and zod until MCP is actively called.
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const {StreamableHTTPServerTransport} = require('@modelcontextprotocol/sdk/server/streamableHttp.js')
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const {createWechatMcp} = require('./tools')
+        mcpRuntime = {StreamableHTTPServerTransport, createWechatMcp}
+    }
+    return mcpRuntime
+}
 
 function allowedMcpHost(hostHeader:string|undefined,configuredEndpoint?:string):boolean {
     if(!hostHeader)return false
@@ -82,6 +97,7 @@ export function createMcpHandler(messages:MessageCenterAdapter,tokens?:{write:st
                 chunks.push(buf)
             }
             let body;try{body = JSON.parse(Buffer.concat(chunks).toString('utf8'))}catch{return reply(400,'invalidJson')}
+            const {createWechatMcp, StreamableHTTPServerTransport} = loadMcpRuntime()
             const server = createWechatMcp(messages,readonly)
             const transport = new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true})
             res.on('close',()=>{void server.close().catch(()=>{})})

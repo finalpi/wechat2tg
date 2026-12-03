@@ -1,4 +1,5 @@
 import 'reflect-metadata'
+import sharp from 'sharp'
 import {AppDataSource} from './data-sourse'
 import {ClientFactory} from './client/factory/ClientFactory'
 import {ConfigurationService} from './service/ConfigurationService'
@@ -15,6 +16,10 @@ import {botPostgresDsn} from './DatabaseOptions'
 import {safeErrorDetails} from './util/SafeError'
 import {MessageBufferService} from './util/MessageBufferService'
 import {WebMessageStore} from './webui/message-store'
+
+// Cap libvips memory cache and worker concurrency to reduce glibc arena retention.
+sharp.cache({memory: 16, files: 10, items: 50})
+sharp.concurrency(2)
 
 // 校验配置是否配置了必填项
 const missingCredentials = ['API_HASH', 'API_ID', 'BOT_TOKEN'].filter(key => !config[key])

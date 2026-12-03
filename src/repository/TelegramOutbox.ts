@@ -29,7 +29,7 @@ export class TelegramOutbox {
         this.ready = new Promise((resolve,reject)=>{
             this.db = new sqlite3.Database(file,error=>{
                 if(error)return reject(error)
-                this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+                this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-1000; PRAGMA mmap_size=0;
                     CREATE TABLE IF NOT EXISTS outbox (
                         seq INTEGER PRIMARY KEY AUTOINCREMENT,key TEXT NOT NULL UNIQUE,account TEXT NOT NULL,
                         remoteId TEXT NOT NULL,conversation TEXT NOT NULL,chatId INTEGER NOT NULL,kind TEXT NOT NULL,

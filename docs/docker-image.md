@@ -1,13 +1,13 @@
 # Docker 运行镜像瘦身
 
-自 `v6.0.41-dev.3` 起，开发依赖与编译工具不再进入最终运行镜像。保留 WebUI、MCP、自动化及媒体转换功能；不改变数据目录、端口、`npm start` 启动方式或发布通道。
+自 `v6.0.41-dev.3` 起，开发依赖与编译工具不再进入最终运行镜像；进一步瘦身后，最终镜像基于 `node:22-slim` 与静态 `ffmpeg`/`ffprobe`，直接以 `node dist/app.js` 启动，保留 WebUI、MCP、自动化及全部媒体转换功能，不改变数据目录、端口或发布通道。
 
 ## 构建与运行分离
 
-- `builder-gifski` / `builder-lottie-to-png`：编译原有贴纸转换工具。
-- `runtime-base`：Node 18 / Debian 运行基础，包含 FFmpeg、ffprobe、中文字体与原有媒体动态库。
-- `builder-app`：在同一基础上安装编译器，按 lockfile 执行完整 `npm ci`，编译微信 SILK 编解码器、TypeScript 与 Vite 前端，然后裁剪开发依赖。
-- `runtime`：从干净的 `runtime-base` 开始，只复制生产依赖、`dist`、版本元数据、MCP stdio 入口和媒体工具。不会复制构建阶段的 npm 缓存、编译器、源码、测试或 vendor 制品目录。
+- `builder-gifski` / `builder-lottie-to-png` / `static-ffmpeg`：提供静态贴纸转换工具及跨架构静态 `ffmpeg` / `ffprobe`。
+- `runtime-base`：Node 22 / Debian 精简运行基础，仅保留 `ca-certificates`（其余媒体工具均为静态链接或自带动态库）。
+- `builder-app`：在同一基础上安装编译器，按 lockfile 执行完整 `npm ci`，编译微信 SILK 编解码器、TypeScript 与 Vite 前端，裁剪开发依赖与 musl 冗余二进制、类型定义和 source map。
+- `runtime`：从干净的 `runtime-base` 开始，移除运行期无需使用的 `npm`/`yarn`/`corepack`，设置 `MALLOC_ARENA_MAX=2` 与 `NODE_OPTIONS=--max-old-space-size=256`，以 `CMD ["node", "dist/app.js"]` 直接运行。
 
 不能仅在原有最终镜像末尾增加 `npm prune`：更早镜像层中的文件仍会占用镜像空间。因此裁剪发生在构建阶段，最终镜像只复制裁剪后的结果。
 

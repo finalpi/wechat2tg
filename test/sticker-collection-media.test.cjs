@@ -26,7 +26,7 @@ test('GIF becomes a silent VP9 WebM under 256 KB, max 3 seconds and 512px', asyn
   const directory = fs.mkdtempSync(path.join(os.tmpdir(),'sticker-media-test-'))
   t.after(()=>fs.rmSync(directory,{recursive:true,force:true}))
   const input = path.join(directory,'source.gif'),output = path.join(directory,'sticker.webm')
-  execFileSync(fs.existsSync(require('ffmpeg-static')) ? require('ffmpeg-static') : 'ffmpeg',['-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc=size=64x64:rate=10','-t','4',input],{timeout:15000})
+  execFileSync(process.env.FFMPEG_PATH || 'ffmpeg',['-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc=size=64x64:rate=10','-t','4',input],{timeout:15000})
   const result = await convertCollectedSticker(fs.readFileSync(input),'video')
   assert.equal(result.format,'video')
   assert.equal(result.trimmed,true)
@@ -47,7 +47,7 @@ test('Telegram MP4 animation converts to a VP9 video sticker',async t=>{
   const directory = fs.mkdtempSync(path.join(os.tmpdir(),'sticker-mp4-test-'))
   t.after(()=>fs.rmSync(directory,{recursive:true,force:true}))
   const input = path.join(directory,'animation.mp4')
-  execFileSync(fs.existsSync(require('ffmpeg-static')) ? require('ffmpeg-static') : 'ffmpeg',[
+  execFileSync(process.env.FFMPEG_PATH || 'ffmpeg',[
     '-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=size=96x64:rate=12',
     '-t','1','-c:v','libx264','-pix_fmt','yuv420p','-threads','1',input,
   ],{timeout:15000})

@@ -1,16 +1,16 @@
-import ffmpegStatic from 'ffmpeg-static'
 import * as fs from 'node:fs'
 import TgsUtils from './TgsUtils'
 import WxLimitConstants from '../constant/WxLimitConstant'
 import sharp from 'sharp'
 import {FileBox} from 'file-box'
+import {ffmpegBinary, ffprobeBinary} from './FfmpegBinary'
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const ffmpeg = require('fluent-ffmpeg')
 
 export class ConverterHelper {
     constructor() {
-        // 设置 ffmpeg-static 的路径
-        ffmpeg.setFfmpegPath(ffmpegStatic)
+        ffmpeg.setFfmpegPath(ffmpegBinary())
+        ffmpeg.setFfprobePath(ffprobeBinary())
     }
 
     private async safeUnlink(filePath: string | Buffer): Promise<void> {

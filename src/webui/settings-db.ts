@@ -80,6 +80,8 @@ export class SettingsDatabase {
         const run = (sql:string,params:string[] = []):Promise<void> => new Promise((resolve,reject)=>db.run(sql,params,error=>error ? reject(error) : resolve()))
         const store = new SettingsDatabase(new Map(),(name,value)=>run(UPSERT,[name,value]),()=>new Promise((resolve,reject)=>db.close(error=>error ? reject(error) : resolve())))
         try {
+            await run('PRAGMA cache_size=-1000')
+            await run('PRAGMA mmap_size=0')
             await run(SETTINGS_TABLE_SQL)
             await run('BEGIN IMMEDIATE')
             try {

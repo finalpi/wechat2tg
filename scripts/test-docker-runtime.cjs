@@ -11,9 +11,11 @@ const run = (command,args)=>{
   return result.stdout
 }
 async function main(){
-  for(const name of ['typescript','vite','react','react-dom','lucide-react','tailwindcss','playwright-core','eslint']){
-    assert(!fs.existsSync(`/app/node_modules/${name}`),`development dependency shipped: ${name}`)
+  for(const name of ['typescript','vite','react','react-dom','lucide-react','tailwindcss','playwright-core','eslint','ffmpeg-static','tencentcloud-sdk-nodejs','node-gyp']){
+    assert(!fs.existsSync(`/app/node_modules/${name}`),`unnecessary/development dependency shipped: ${name}`)
   }
+  const imgEntries = fs.existsSync('/app/node_modules/@img') ? fs.readdirSync('/app/node_modules/@img') : []
+  assert(!imgEntries.some(name=>name.includes('musl')),`unused musl sharp binary shipped: ${imgEntries.join(', ')}`)
   for(const name of ['src','webui','test','vendor','.env'])assert(!fs.existsSync(`/app/${name}`),`unnecessary/private input shipped: ${name}`)
   assert(!fs.existsSync('/root/.npm/_cacache'),'npm download cache shipped')
   for(const command of ['gcc','g++','make','python3'])assert.notEqual(spawnSync('which',[command]).status,0,`compiler/build tool shipped: ${command}`)
@@ -62,7 +64,8 @@ async function main(){
     const {sandbox} = app('./dist/automation/sandbox')
     const plan = await sandbox('export default function(e,api){api.log("runtime-ok")}',{}, {},[])
     assert.deepEqual(plan.logs,['runtime-ok'])
-    run(app('ffmpeg-static'),['-version'])
+    const {SpeechService} = app('./dist/service/SpeechService')
+    assert.equal(typeof SpeechService.getInstance, 'function')
     run('ffmpeg',['-version']);run('ffprobe',['-version'])
     const wav = path.join(directory,'tone.wav'),silk = path.join(directory,'tone.silk'),mp3 = path.join(directory,'tone.mp3')
     run('ffmpeg',['-v','error','-f','lavfi','-i','sine=frequency=440:duration=0.2','-ar','24000','-ac','1',wav])

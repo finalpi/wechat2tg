@@ -2,7 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {randomUUID, createHash} from 'node:crypto'
 import {execFile} from 'node:child_process'
-import ffmpegPath from 'ffmpeg-static'
 import sharp from 'sharp'
 import {FileBox} from 'file-box'
 import {Emoji, Voice, WeVideo} from 'wx2tg-puppet'
@@ -24,7 +23,7 @@ const classify = (name: string, head: Buffer): {kind: MediaKind; mime: string} =
     if (/\.(mp3|wav|ogg|m4a|aac|flac)$/i.test(name)) return {kind:'audio',mime:/\.ogg$/i.test(name) ? 'audio/ogg' : /\.wav$/i.test(name) ? 'audio/wav' : 'audio/mpeg'}
     return {kind:'file',mime:'application/octet-stream'}
 }
-const ffmpeg = (args: string[]) => new Promise<void>((resolve,reject)=>execFile(ffmpegPath || 'ffmpeg', ['-hide_banner','-loglevel','error','-y',...args], {timeout:90000,maxBuffer:1024 * 1024}, error=>error ? reject(Object.assign(new Error('mediaConversionFailed'),{code:'mediaConversionFailed',status:400})) : resolve()))
+const ffmpeg = (args: string[]) => new Promise<void>((resolve,reject)=>execFile((typeof process !== 'undefined' && process.env?.FFMPEG_PATH) || 'ffmpeg', ['-hide_banner','-loglevel','error','-y',...args], {timeout:90000,maxBuffer:1024 * 1024}, error=>error ? reject(Object.assign(new Error('mediaConversionFailed'),{code:'mediaConversionFailed',status:400})) : resolve()))
 
 export class WebMediaStore {
     private thumbnails = new Map<string,Promise<string>>()

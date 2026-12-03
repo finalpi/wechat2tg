@@ -1,5 +1,10 @@
 # v6：单分支、双发行通道
 
+## 开发预览：v6.1.1-dev.5
+
+- 大幅瘦身 Docker 镜像：基于 `node:22-slim`，移除历史残留的 10 个 `apt` 图形/字体库及重复的 `ffmpeg-static`，改用跨架构静态 `ffmpeg` / `ffprobe`；移除 51 MB 腾讯云全量 SDK（改为原生 TC3-HMAC-SHA256 签名请求）及无用的 musl/类型/映射/包管理器文件。
+- 优化容器常驻内存：直接以 `node dist/app.js` 启动（去除 `npm start` 壳进程）、配置 `MALLOC_ARENA_MAX=2` 与 `NODE_OPTIONS=--max-old-space-size=256`、限制 `sharp` 缓存与并发、按需懒加载 MCP SDK 并收紧 SQLite 页缓存。
+
 ## 开发预览：v6.1.1-dev.4
 
 - 修复消息管线、MTProto 删除/转发、64 位撤回 ID 精度、大文件重试路由、发送队列与轮询健康检查等稳定性问题，并补充 HTML 转义与进程优雅停机。

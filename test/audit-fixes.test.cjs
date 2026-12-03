@@ -21,6 +21,7 @@ const {createAIConnector} = require('../dist/webui/ai-connector')
 const {createMcpHandler} = require('../dist/mcp/http')
 const {createWebUIServer} = require('../dist/webui/server')
 const {WebMessageStore} = require('../dist/webui/message-store')
+const {signTencentTc3} = require('../dist/service/SpeechService')
 
 test('FormatUtils preserves literal $ replacement patterns in body and names', () => {
   const body = 'Price $$100, regex $&, tail $\' and head $`'
@@ -249,4 +250,34 @@ test('WebMessageStore escapes LIKE wildcards and computes recents via window fun
   const recents = await store.recents()
   const byPeer = Object.fromEntries(recents.map(r => [r.wxId, r.body]))
   assert.deepEqual(byPeer, {u1: 'discount 50% off', u2: 'hello_world'})
+})
+
+test('SpeechService signTencentTc3 produces deterministic TC3-HMAC-SHA256 Authorization header', () => {
+  const secretId = 'synthetic-secret-id'
+  const signed = signTencentTc3({
+    secretId,
+    secretKey: 'synthetic-secret-key',
+    payload: '{"EngSerViceType":"16k_zh","SourceType":1}',
+    timestamp: 1551113065,
+    host: 'asr.tencentcloudapi.com',
+    service: 'asr',
+    action: 'SentenceRecognition',
+  })
+  assert.equal(signed.date, '2019-02-25')
+  assert.match(signed.signature, /^[0-9a-f]{64}$/)
+  assert.equal(
+    signed.authorization,
+    `TC3-HMAC-SHA256 Credential=${secretId}/2019-02-25/asr/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature=${signed.signature}`
+  )
+  // Calling with identical inputs must be deterministic
+  const again = signTencentTc3({
+    secretId,
+    secretKey: 'synthetic-secret-key',
+    payload: '{"EngSerViceType":"16k_zh","SourceType":1}',
+    timestamp: 1551113065,
+    host: 'asr.tencentcloudapi.com',
+    service: 'asr',
+    action: 'SentenceRecognition',
+  })
+  assert.equal(again.signature, signed.signature)
 })
