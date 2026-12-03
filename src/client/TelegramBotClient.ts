@@ -3445,7 +3445,7 @@ ${this.i18n.t('help.instructions')}`))
             try {sent = await send(prepared.payload)} catch(error){
                 const response = error?.response
                 if(!prepared.unstyled || this.currentDeliveryUncertain || response?.error_code !== 400 ||
-                    !/unsupported (?:start tag|attribute)|can't parse entities|invalid .*html|(?:style|css|attribute).*(?:unsupported|invalid|not allowed)/i.test(response.description || ''))throw error
+                    !/unsupported (?:start tag|attribute)|can't parse entities|invalid .*html|(?:tg-button|button[_ ](?:type|style)|style|css|attribute).*(?:unsupported|invalid|not allowed)/i.test(response.description || ''))throw error
                 sent = await send(prepared.unstyled)
             }
             if(!Number.isSafeInteger(sent?.message_id) || sent.message_id <= 0){this.currentDeliveryUncertain = true;throw new Error('Missing rich record receipt')}

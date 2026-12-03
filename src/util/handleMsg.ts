@@ -2,10 +2,14 @@ import { MessageTypeUtils } from './MessageTypeUtils'
 import {config} from '../config'
 import {recordTime} from './RecordTime'
 import {FormatUtils} from './FormatUtils'
-import {formatMessageText, MessageIdentityKind,resolveMessageTemplates} from './MessageTemplates'
+import {formatMessageText, MessageIdentityKind,messageIdentityTemplate,resolveMessageTemplates} from './MessageTemplates'
 
 export interface RecordLayout {header:string; rows:{html:string; imageId?:string}[]}
-const speakerColors = ['#3675bc','#b65924','#27805f','#9153ac','#ba4058','#827127']
+// Only the escaped name goes inside the native label, never the message text or an action.
+function styleNameSlots(template:string,accent:boolean):string {
+  const tag = accent ? '<tg-button type="disabled" style="primary">' : '<b>'
+  return template.replace(/<[^>]+>|#\[(?:member_name|name|alias_first)\]/g,slot=>slot.startsWith('<') ? slot : tag + slot + (accent ? '</tg-button>' : '</b>'))
+}
 
 export interface NestedChatHistory {
   layout?: RecordLayout
@@ -77,8 +81,8 @@ export async function getChatHistory(
       const titleDate = multiDays ? `${days[0]}～${days[days.length - 1]}` : days[0]
       const header = [title,titleDate,`件数: ${itemCount || dataItems.length}`].filter(Boolean).join('\n')
       const layout:RecordLayout = {header,rows:[]}
-      const speakers = [...new Set(dataItems.map(item=>String(item.sourcename || '')).filter(Boolean))]
-      const colors = new Map(speakers.map((s,i)=>[s,speakerColors[i % speakerColors.length]]))
+      const speakerKeys = dataItems.map(item=>item.sourcename ? String(item.dataitemsource?.hashusername || item.sourcename) : '')
+      const speakers = new Map([...new Set(speakerKeys.filter(Boolean))].map((key,i)=>[key,i]))
       const display = resolveMessageTemplates(config).MESSAGE_DISPLAY
       let chatHistory = `${header}\n`
       const nestedRecords: NestedChatHistory[] = []
@@ -152,11 +156,20 @@ export async function getChatHistory(
         const timePrefix = chatTime ? `<i>${chatTime}</i>\n` : ''
         const line = timePrefix + formatMessageText(config,identity,chatContent)
         chatHistory += `${line}\n`
-        // Only rich HTML gets the experimental color hint. The actual sender and the
-        // compatibility text remain untouched, even when the body repeats the name.
-        const color = speakers.length > 1 && colors.get(name)
-        const richLine = color ? timePrefix + formatMessageText({...config,MESSAGE_DISPLAY:display.replace(/#\[(?:identity|member_name)\]/g,
-          slot=>`<strong style="color:${color}">${slot}</strong>`)},identity,chatContent) : line
+        let richLine = line
+        const key = speakerKeys[index]
+        const standard = display === '#[identity]#[br]#[body]'
+        if(key && standard && index > 0 && key === speakerKeys[index - 1] && name === dataItems[index - 1].sourcename && day === times[index - 1].day){
+          richLine = timePrefix + chatContent
+        }else if(speakers.size > 1 && key){
+            const accent = speakers.get(key) % 2 === 0
+            const template = messageIdentityTemplate(config,kind)
+            // Default prefixes are already bold. Drop that wrapper so the label is not nested in bold.
+            const prefix = template.replace(/^<b>(#\[(?:member_name|name|alias_first)\]: )<\/b>$/,'$1')
+            const values = {...config,[`${kind.toUpperCase()}_MESSAGE_GROUP`]:styleNameSlots(prefix,accent),MESSAGE_DISPLAY:styleNameSlots(display,accent)}
+            richLine = standard ? formatMessageText(values,identity,timePrefix + chatContent)
+              : timePrefix + formatMessageText(values,identity,chatContent)
+        }
         layout.rows.push({html:richLine,...(dataType === 2 ? {imageId:String(index + 1)} : {})})
       }
       // Telegram forbids nested blockquotes, including ones in user templates.

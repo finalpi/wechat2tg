@@ -60,7 +60,8 @@ export async function prepareRecordMessage(layout:RecordLayout,attachments:ChatH
         const rich = {html,...(media.length ? {media} : {}),skip_entity_detection:true}
         return {...files,rich_message:media.length ? JSON.stringify(rich) : rich}
     }
-    const plain = html.replace(/<strong style="color:#[0-9a-f]{6}">/g,'<strong>')
+    const plain = html.replace(/<tg-button type="disabled" style="primary">([^<>]*)<\/tg-button>/g,'<strong>$1</strong>')
+        .replace(/<strong style="color:#[0-9a-f]{6}">/g,'<strong>') // Already queued dev.3–6 records.
     return {payload:payloadFor(html),unstyled:plain !== html ? payloadFor(plain) : undefined,
         remaining:attachments.filter(a=>!inline.has(a.id)),multipart:media.length > 0}
 }
