@@ -72,8 +72,8 @@ COPY package*.json tsconfig.json ./
 # The SDK is installed from the verified, lockfile-pinned local artifact.
 COPY vendor/ ./vendor/
 RUN npm ci --no-audit --no-fund
-# Compile the lockfile-installed SDK voice codec, not a second unpinned global copy.
-RUN make -C node_modules/wx-voice/silk \
+# Compile the lockfile-installed SDK voice codec with UB-safe flags for GCC 14 on arm64/musl.
+RUN make -C node_modules/wx-voice/silk ADDED_CFLAGS="-O1 -fno-strict-aliasing -fwrapv -fsigned-char" \
  && test -x node_modules/wx-voice/silk/encoder \
  && test -x node_modules/wx-voice/silk/decoder
 COPY src/ ./src/

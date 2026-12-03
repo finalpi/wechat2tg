@@ -91,6 +91,9 @@ async function main(){
       })
     })
     await convert('encode',wav,silk,{format:'silk'})
+    const silkHead = fs.existsSync(silk) ? fs.readFileSync(silk).subarray(0,16) : Buffer.alloc(0)
+    assert(silkHead.length >= 10 && silkHead.subarray(0,10).toString('latin1') === '\x02#!SILK_V3',
+      `invalid silk output (${fs.existsSync(silk) ? fs.statSync(silk).size : -1} bytes, hex=${silkHead.toString('hex')})`)
     await convert('decode',silk,mp3,{format:'mp3'})
     assert(fs.statSync(mp3).size > 0)
     const tgs = path.join(directory,'sticker.tgs'),gif = path.join(directory,'sticker.gif')

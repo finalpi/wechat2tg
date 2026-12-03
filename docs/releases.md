@@ -1,5 +1,9 @@
 # v6：单分支、双发行通道
 
+## 开发预览：v6.1.1-dev.10
+
+- 修复 Alpine `arm64` 下 GCC 14 `-O3` 编译 `wx-voice` SILK 编码器导致输出异常的问题（改为 `-O1 -fno-strict-aliasing -fwrapv -fsigned-char`），并在离线冒烟脚本中直接校验 SILK 魔数头。
+
 ## 开发预览：v6.1.1-dev.9
 
 - 修复 Alpine `builder-app` 阶段 BusyBox `find` 不支持 GNU `-xtype` 的问题，并补齐精简 FFmpeg 的 `image_webp_pipe` / `image_png_pipe` / `image_jpeg_pipe` 解复用器。
