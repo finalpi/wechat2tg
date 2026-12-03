@@ -551,7 +551,7 @@ export class WeChatClient extends AbstractClient {
             // Preserve legacy service-notice aggregation only outside official topic mode.
             wxId = 'app'
         }
-        let bindGroup = await this.bindGroupService.resolveWechat(wxId, alias || contact.name() || wxId)
+        let bindGroup = await this.bindGroupService.resolveWechat(wxId, alias || contact?.name() || wxId)
         if (!bindGroup && !config.AUTO_CREATE_GROUPS) {
             this.logger.debug(`跳过未绑定微信会话，自动建群已关闭: wxId=${wxId}`)
             return
@@ -586,15 +586,18 @@ export class WeChatClient extends AbstractClient {
                             }
                         } else {
                             newBindGroup.type = 0
-                            newBindGroup.name = contact.name()
+                            newBindGroup.name = contact?.name() || wxId
                             if (alias !== newBindGroup.name) {
-                                newBindGroup.alias = contact._alias
+                                newBindGroup.alias = contact?._alias || ''
                             }
-                            newBindGroup.avatarLink = await contact.avatar()
+                            newBindGroup.avatarLink = contact ? await contact.avatar() : ''
                             if (wxId.includes('@openim')) {
                                 // 企业微信
-                                if (newBindGroup.name === 'no name') {
-                                    newBindGroup.name = msg._pushContent.split(':')[0].slice(0, -1)
+                                if (!newBindGroup.name || newBindGroup.name === 'no name' || newBindGroup.name === wxId) {
+                                    const push = typeof msg._pushContent === 'string' ? msg._pushContent : ''
+                                    const colonIdx = push.indexOf(':')
+                                    const pushName = colonIdx > 0 ? push.slice(0, colonIdx).trim() : ''
+                                    if (pushName) newBindGroup.name = pushName
                                 }
                                 newBindGroup.avatarLink = 'https://raw.githubusercontent.com/finalpi/wechat2tg/wx2tg-pad/qywx.jpg'
                             }
@@ -638,7 +641,7 @@ export class WeChatClient extends AbstractClient {
             name:wxId === 'app' ? '服务通知' : senderName, topic, memberName})
         const messageParam: BaseMessage = {
             id: msg.newMsgId,
-            senderId: contact._wxid,
+            senderId: contact?._wxid || msg.fromId,
             wxId: wxId,
             sender: identity,
             memberName,

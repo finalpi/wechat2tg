@@ -88,3 +88,37 @@ test('the installed puppet artifact handles body callbacks without fetching Sync
   assert.deepEqual(ids, ['9223372036854775806'])
   assert.equal(syncs, 0)
 })
+
+test('the installed puppet artifact delivers group @openim messages without PushContent', async t => {
+  const bot = new WxBot({baseUrl: 'http://127.0.0.1:1', databasePath: ':memory:', deviceType: 'ipad', callbackPort: 0})
+  const received = []
+  bot.on('message', msg => received.push({id: msg.newMsgId, fromId: msg.fromId, toId: msg.toId, text: msg.text()}))
+  await bot.startCallbackServer('wxid_test')
+  t.after(() => bot.clearAllIntervals())
+  const body = JSON.stringify({
+    Code: 0, Success: true, Message: '成功',
+    Data: {AddMsgs: [{
+      MsgId: 2, NewMsgId: '2322497200000000348',
+      FromUserName: {string: '12345678901@chatroom'},
+      ToUserName: {string: 'wxid_test'},
+      MsgType: 1, CreateTime: 1,
+      Content: {string: '259849858500000302@openim:\n群内企业微信消息'},
+    }]},
+  })
+  const status = await new Promise((resolve, reject) => {
+    const req = http.request({host: '127.0.0.1', port: bot.httpServer.address().port,
+      method: 'POST', path: '/message/callback/wxid_test'}, res => {
+      res.resume()
+      res.on('end', () => resolve(res.statusCode))
+    })
+    req.on('error', reject)
+    req.end(body)
+  })
+  assert.equal(status, 200)
+  assert.deepEqual(received, [{
+    id: '2322497200000000348',
+    fromId: '259849858500000302@openim',
+    toId: '12345678901@chatroom',
+    text: '群内企业微信消息',
+  }])
+})

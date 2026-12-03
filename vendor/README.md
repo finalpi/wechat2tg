@@ -28,3 +28,7 @@ Bot `v6.0.40-dev.4` 使用以下**开发包**，包含登录 / 后台联系人�
 Bot `v6.0.40-dev.9` 固定使用 `wx2tg-puppet 6.0.18-dev.2`，来源提交 `8391f09c6b581cedd6d6129869e66d676f61875e`，由 SDK 的 GitHub Actions 完成测试、打包及 npm 发布。`wx2tg-puppet-6.0.18-dev.2.tgz` 从 npm 官方源下载，完整性已核对，lockfile 固定到该文件；历史制品不覆盖。
 
 本包补充有效会话复用、二维码过期处理、并发恢复保护及脱敏诊断事件。部署时分别选择主程序版本和服务端内核；home 服务端仍使用既有 875 内核的补丁，不因主程序升级而切换服务端分支。
+
+## 群内企业微信消息修复正式包（6.0.18）
+
+Bot `v6.1.1-dev.14` 固定使用 `wx2tg-puppet 6.0.18`（npm `latest` 正式版），来源提交 `1c4877b`，由 SDK 的 GitHub Actions 完成测试、打包及 npm 发布。`wx2tg-puppet-6.0.18.tgz` 从 npm 官方源下载（SHA-256 `88107c6978a3bcb89c68638a34fbc4bcc3427464335e3c522c9e3c69d5dfdeea`），完整性已核对，lockfile 固定到该文件；历史制品不覆盖。
