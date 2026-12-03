@@ -10,6 +10,7 @@ export interface RecordLayoutRow {
   day?: string
   time?: string
   speakerHtml?: string
+  speakerDot?: string
   bodyHtml?: string
   isImageOnly?: boolean
   turnBreak?: boolean
@@ -26,6 +27,7 @@ export interface RecordLayout {
 }
 
 const DEFAULT_BOLD_COLON_TEMPLATE = /^<b>#\[(?:member_name|name|alias_first)\]: <\/b>$/
+const SPEAKER_DOTS = ['🔵', '🟢', '🟠', '🟣', '🔴', '🟡']
 
 function formatRecordSpeaker(values: Record<string, unknown>, identity: {kind: MessageIdentityKind; name: string; memberName: string; topic?: string}): string {
   const template = messageIdentityTemplate(values, identity.kind)
@@ -113,13 +115,23 @@ export async function getChatHistory(
       const multiDays = days.length > 1
       const titleDate = multiDays ? `${days[0]} ～ ${days[days.length - 1]}` : days[0]
       const countText = itemCount || String(dataItems.length)
-      const meta = [titleDate, countText ? `共 ${countText} 条` : ''].filter(Boolean).join(' · ')
-      const header = [richTitle, meta].filter(Boolean).join('\n')
-      const layout:RecordLayout = {header, title: richTitle, meta, multiDays, rows: []}
       const speakerKeys = dataItems.map(item=>item.sourcename ? String(item.dataitemsource?.hashusername || item.sourcename) : '')
+      const speakerMap = new Map<string, {index: number; name: string}>()
+      for (const [i, key] of speakerKeys.entries()) {
+        if (key && !speakerMap.has(key)) {
+          speakerMap.set(key, {index: speakerMap.size, name: String(dataItems[i].sourcename || '')})
+        }
+      }
       const display = resolveMessageTemplates(config).MESSAGE_DISPLAY
       const standard = display === '#[identity]#[br]#[body]'
       const bodyOnly = display === '#[body]'
+      const speakerNames = bodyOnly ? [] : [...speakerMap.values()].map(s => FormatUtils.escapeHtml(s.name)).filter(Boolean)
+      const participantsText = speakerNames.length > 1
+        ? (speakerNames.length <= 4 ? speakerNames.join('、') : `${speakerNames.slice(0, 3).join('、')} 等 ${speakerNames.length} 人`)
+        : ''
+      const meta = [titleDate, countText ? `共 ${countText} 条` : '', participantsText].filter(Boolean).join(' · ')
+      const header = [richTitle, meta].filter(Boolean).join('\n')
+      const layout:RecordLayout = {header, title: richTitle, meta, multiDays, rows: []}
       const compatLines: string[] = [`<b>${compatTitle}</b>`, ...(meta ? [`<i>${meta}</i>`] : []), '']
       let lastShownDay = ''
       let prevTime = ''
@@ -207,26 +219,27 @@ export async function getChatHistory(
         const imageFields = dataType === 2 ? {imageId: String(index + 1), isImageOnly: true} : {}
         if (standard) {
           const speakerHtml = name ? formatRecordSpeaker(config, identity) : ''
+          const speakerDot = speakerMap.size > 1 && key ? SPEAKER_DOTS[speakerMap.get(key)!.index % SPEAKER_DOTS.length] : undefined
           if (turnBreak) {
             if (index > 0 && !justInsertedDay) compatLines.push('')
-            const speakerLine = speakerHtml ? (time ? `${speakerHtml} · <i>${time}</i>` : speakerHtml) : (time ? `<i>${time}</i>` : '')
+            const speakerLine = speakerHtml ? (time ? `${speakerHtml}  <code>${time}</code>` : speakerHtml) : (time ? `<code>${time}</code>` : '')
             const entry = [speakerLine, chatContent].filter(Boolean).join('\n')
             compatLines.push(entry)
-            layout.rows.push({html: entry, ...imageFields, day, time, speakerHtml, bodyHtml: chatContent, turnBreak: true, showTime: Boolean(time)})
+            layout.rows.push({html: entry, ...imageFields, day, time, speakerHtml, ...(speakerDot ? {speakerDot} : {}), bodyHtml: chatContent, turnBreak: true, showTime: Boolean(time)})
           } else {
-            const entry = timeChanged ? `<i>${time}</i> ${chatContent}` : chatContent
+            const entry = timeChanged ? `<code>${time}</code>\n${chatContent}` : chatContent
             compatLines.push(entry)
-            layout.rows.push({html: entry, ...imageFields, day, time, speakerHtml, bodyHtml: chatContent, turnBreak: false, showTime: timeChanged})
+            layout.rows.push({html: entry, ...imageFields, day, time, speakerHtml, ...(speakerDot ? {speakerDot} : {}), bodyHtml: chatContent, turnBreak: false, showTime: timeChanged})
           }
         } else if (bodyOnly) {
           const showT = Boolean(time) && (!sameDay || time !== prevTime || index === 0)
-          const entry = showT ? `<i>${time}</i> ${chatContent}` : chatContent
+          const entry = showT ? `<code>${time}</code>\n${chatContent}` : chatContent
           compatLines.push(entry)
           layout.rows.push({html: entry, ...imageFields, day, time, bodyHtml: chatContent, turnBreak: !sameDay || index === 0, showTime: showT})
         } else {
           if (index > 0 && !justInsertedDay) compatLines.push('')
           const formatted = formatMessageText(config, identity, chatContent)
-          const entry = time ? `${formatted} · <i>${time}</i>` : formatted
+          const entry = time ? `${formatted}  <code>${time}</code>` : formatted
           compatLines.push(entry)
           layout.rows.push({html: entry, ...imageFields, day, time, bodyHtml: formatted, turnBreak: true, showTime: Boolean(time), customFormatted: true})
         }

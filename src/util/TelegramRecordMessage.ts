@@ -21,6 +21,7 @@ export async function loadRecordPreview(a:ChatHistoryAttachment,account:string):
 
 const COLLAPSE_ROW_THRESHOLD = 12
 const COLLAPSE_CHAR_THRESHOLD = 1500
+const MAX_HR_BLOCKS = 420
 
 function renderLegacyRecord(layout: RecordLayout, ids: Set<string>): string {
     const para = (s: string) => `<p>${s.replace(/\n/g, '<br>')}</p>`
@@ -36,6 +37,7 @@ function renderStructuredRecord(layout: RecordLayout, ids: Set<string>): string 
 
     const bodyBlocks: string[] = []
     let currentDay = ''
+    let justInsertedDay = false
     let pendingLines: string[] = []
     let pendingPhotos: string[] = []
 
@@ -53,27 +55,43 @@ function renderStructuredRecord(layout: RecordLayout, ids: Set<string>): string 
         }
         pendingPhotos = []
     }
+    const pushDivider = () => {
+        if (bodyBlocks.length > 0 && bodyBlocks.length < MAX_HR_BLOCKS && bodyBlocks[bodyBlocks.length - 1] !== '<hr/>') {
+            bodyBlocks.push('<hr/>')
+        }
+    }
 
     for (const row of layout.rows) {
         const embeddedImage = Boolean(row.imageId && ids.has(row.imageId))
         if (layout.multiDays && row.day && row.day !== currentDay) {
             flushLines()
             flushPhotos()
+            pushDivider()
             currentDay = row.day
             bodyBlocks.push(`<footer>${row.day}</footer>`)
+            justInsertedDay = true
         } else if (row.turnBreak) {
+            flushLines()
+            flushPhotos()
+            if (!justInsertedDay) pushDivider()
+        } else if (row.showTime && row.time) {
+            // Same speaker, minute advanced: start a clean sub-paragraph without <hr/>.
             flushLines()
             flushPhotos()
         }
 
         if (row.turnBreak && row.speakerHtml) {
-            pendingLines.push(row.time ? `${row.speakerHtml} · <i>${row.time}</i>` : row.speakerHtml)
+            const dotPrefix = row.speakerDot ? `${row.speakerDot} ` : ''
+            pendingLines.push(row.time ? `${dotPrefix}${row.speakerHtml}  <code>${row.time}</code>` : `${dotPrefix}${row.speakerHtml}`)
+        } else if (!row.turnBreak && row.showTime && row.time && !row.customFormatted) {
+            pendingLines.push(`<code>${row.time}</code>`)
+        } else if (row.turnBreak && !row.speakerHtml && row.time && !row.customFormatted) {
+            pendingLines.push(`<code>${row.time}</code>`)
         }
 
+        justInsertedDay = false
+
         if (embeddedImage && row.isImageOnly && !row.customFormatted) {
-            if (!row.speakerHtml && row.showTime && row.time && pendingLines.length === 0 && pendingPhotos.length === 0) {
-                pendingLines.push(`<i>${row.time}</i>`)
-            }
             flushLines()
             pendingPhotos.push(row.imageId!)
             continue
@@ -82,11 +100,7 @@ function renderStructuredRecord(layout: RecordLayout, ids: Set<string>): string 
         flushPhotos()
         const rawBody = (row.bodyHtml ?? row.html).replace(/<\/?blockquote\b[^>]*>/gi, '').replace(/\n/g, '<br>')
         if (row.customFormatted) {
-            pendingLines.push(row.time ? `${rawBody} · <i>${row.time}</i>` : rawBody)
-        } else if (row.turnBreak && !row.speakerHtml && row.time) {
-            pendingLines.push(`<i>${row.time}</i> ${rawBody}`)
-        } else if (!row.turnBreak && row.showTime && row.time) {
-            pendingLines.push(`<i>${row.time}</i> ${rawBody}`)
+            pendingLines.push(row.time ? `${rawBody}  <code>${row.time}</code>` : rawBody)
         } else {
             pendingLines.push(rawBody)
         }
