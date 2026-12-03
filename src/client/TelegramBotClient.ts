@@ -1735,21 +1735,39 @@ export class TelegramBotClient extends AbstractClient {
                     lottie_config.height = 512
                 }
 
-                // gif 文件存在
+                // gif 缓存存在且大小合法（>0 且 <= 1MB），否则清理损坏/超限缓存重新转换
+                const maxCachedGifBytes = 1024 * 1024
+                let hasValidGifCache = false
                 if (fs.existsSync(gifFile)) {
+                    try {
+                        const stat = fs.statSync(gifFile)
+                        if (stat.size > 0 && stat.size <= maxCachedGifBytes) {
+                            hasValidGifCache = true
+                        } else {
+                            fs.unlinkSync(gifFile)
+                        }
+                    } catch {
+                        hasValidGifCache = false
+                    }
+                }
+                if (hasValidGifCache) {
                     this.sendGif(saveFile, gifFile, ctx, lottie_config)
                 } else if (!fs.existsSync(saveFile)) {
                     FileUtils.downloadWithProxy(fileLink.toString(), saveFile).then(() => {
                         this.sendGif(saveFile, gifFile, ctx, lottie_config)
-                    }).catch(() => ctx.reply(this.i18n.t('send.failed'), {
-                        reply_parameters: {
-                            message_id: ctx.message.message_id
-                        }
-                    }))
+                    }).catch(err => {
+                        this.logger.error('下载 Telegram 贴纸失败:', safeErrorDetails(err))
+                        return ctx.reply(this.i18n.t('send.failed'), {
+                            reply_parameters: {
+                                message_id: ctx.message.message_id
+                            }
+                        })
+                    })
                 } else {
                     this.sendGif(saveFile, gifFile, ctx, lottie_config)
                 }
-            }).catch(() => {
+            }).catch(err => {
+                this.logger.error('获取 Telegram 贴纸链接失败:', safeErrorDetails(err))
                 ctx.reply(this.i18n.t('send.failed'), {
                     reply_parameters: {
                         message_id: ctx.message.message_id
@@ -1809,7 +1827,7 @@ export class TelegramBotClient extends AbstractClient {
             }
             TelegramBotClient.getSpyClient('wxClient').sendMessage(baseMessage)
         } catch (e) {
-            this.logError(this.i18n.t('send.failed'))
+            this.logger.error('贴纸转换或发送失败:', safeErrorDetails(e))
             await ctx.reply(this.i18n.t('send.failed'), {
                 reply_parameters: {
                     message_id: ctx.message.message_id
