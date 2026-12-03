@@ -43,7 +43,7 @@ test('forwarded quote blocks use shared templates for every nested sender and pr
   const render = historyRenderer({ROOM_MESSAGE_GROUP:'<u>#[member_name]</u>',MESSAGE_DISPLAY:'#[body] — #[identity]'})
   const child = {recordinfo:{datalist:{count:1,dataitem:item({sourcename:'内层作者',datadesc:'内层正文 [微笑]'})}}}
   const result = await render([item({sourcename:'<原作者> & 明'}),item({datatype:17,datatitle:'内层 <&>',recordxml:child})],{kind:'room'})
-  assert.match(result.content,/正文 😀 \[微笑\] — <u>&lt;原作者&gt; &amp; 明<\/u>/)
+  assert.match(result.content,/正文 😀 \[微笑\] — <u>🔵 &lt;原作者&gt; &amp; 明<\/u>/)
   assert.match(result.content,/<i>09:10<\/i>/)
   assert.match(result.content,/内层 &lt;&amp;&gt;/)
   assert(!result.content.includes('👤'))
@@ -55,9 +55,19 @@ test('forwarded quote blocks use shared templates for every nested sender and pr
 test('record source group identity wins over the recipient and default/blank templates never reintroduce decorations', async () => {
   const render = historyRenderer({CONTACT_MESSAGE_GROUP:'contact #[name]',ROOM_MESSAGE_GROUP:' \n '})
   const result = await render([item({sourcename:'来源群昵称',dataitemsource:{realchatname:'source@chatroom'}}),item({sourcename:'私聊作者'})],{kind:'contact'})
-  assert.match(result.content,/<b>来源群昵称: <\/b>\n正文/)
-  assert.match(result.content,/contact 私聊作者\n正文/)
+  assert.match(result.content,/<b>🔵 来源群昵称: <\/b>\n正文/)
+  assert.match(result.content,/contact 🟠 私聊作者\n正文/)
   assert(!result.content.includes('👤'))
+})
+
+test('record times tolerate escaped separators, Unix seconds/millis and absent timestamps without dropping rows',async()=>{
+  const render = historyRenderer(),seconds = 1794532211
+  const result = await render([item({sourcetime:'2026-11-13&#x20;9:10:11'}),item({sourcetime:seconds,sourcename:'B'}),
+    item({sourcetime:'',srcMsgCreateTime:seconds * 1000}),item({sourcetime:undefined,datadesc:'still present'})])
+  assert.match(result.layout.rows[0].html,/09:10/)
+  assert.equal(result.layout.rows[1].html.match(/<i>(.*?)<\/i>/)[1],result.layout.rows[2].html.match(/<i>(.*?)<\/i>/)[1])
+  assert.equal(result.layout.rows.length,4);assert.doesNotMatch(result.layout.rows[3].html,/undefined|NaN|<i>/)
+  assert.match(result.layout.rows[3].html,/🔵 原作者[\s\S]*still present/)
 })
 
 test('history HTML is escaped without changing attachment payloads, IDs or links', async () => {
@@ -73,7 +83,7 @@ test('history HTML is escaped without changing attachment payloads, IDs or links
   assert.match(result.content,/<a href="https:\/\/example.com\/\?a=1&amp;b=&quot;2&quot;">Link &lt;&amp;&gt;<\/a>/)
   assert(!result.content.includes('javascript:'))
   assert.equal((result.content.match(/<blockquote\b/g) || []).length,1)
-  assert.match(result.content,/<i>11\/14 10:20<\/i>/)
+  assert.match(result.content,/<i>2026\/11\/14 10:20<\/i>/)
   assert.deepEqual(Array.from(result.attachments,a=>[a.id,a.type]),[['4','image'],['5','file'],['6','video']])
   assert.equal(result.attachments[0].payload.fileNo,'synthetic-cdn')
   assert.equal(result.attachments[1].fileName,'file <&>.txt')

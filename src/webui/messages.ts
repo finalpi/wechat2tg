@@ -312,7 +312,7 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                     const history = await getChatHistory(record,{type:()=>WxMessage.Type.ChatHistroy,text:()=>row.body},WxMessage.Type,WxMessage.getXmlToJson,'',{kind,topic})
                     message.source_type = WxMessage.Type.ChatHistroy;message.source_text = xml
                     message.content = history.content
-                    message.param = {...message.param,nestedChatHistories:history.nestedRecords,chatHistoryAttachments:history.attachments}
+                    message.param = {...message.param,recordLayout:history.layout,nestedChatHistories:history.nestedRecords,chatHistoryAttachments:history.attachments}
                 }
                 else if(!['text','quote','solitaire','red_packet'].includes(row.type)){
                     const details = await detailsFor(row)

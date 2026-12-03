@@ -863,9 +863,10 @@ export class WeChatClient extends AbstractClient {
                 const recordJson = WxMessage.getXmlToJson(msgJson.msg.appmsg.recorditem)
                 const chatHistory = await getChatHistory(recordJson, msg, WxMessage.Type, WxMessage.getXmlToJson, '', {kind:identityKind,topic})
                 messageParam.content = chatHistory.content
-                if (chatHistory.nestedRecords.length > 0 || chatHistory.attachments.length > 0) {
+                if (chatHistory.layout || chatHistory.nestedRecords.length > 0 || chatHistory.attachments.length > 0) {
                     messageParam.param = {
                         ...messageParam.param,
+                        recordLayout:chatHistory.layout,
                         nestedChatHistories: chatHistory.nestedRecords,
                         chatHistoryAttachments: chatHistory.attachments
                     }

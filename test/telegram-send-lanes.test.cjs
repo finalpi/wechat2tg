@@ -21,6 +21,7 @@ function loadClient({getTranscript = async () => '转写文本', provider = 'aut
     'entities':require('entities'),
     '../util/TelegramArticleMessage':{...require('../dist/util/TelegramArticleMessage'),prepareTelegramArticles:prepareArticles},
     '../util/RedPacketCover': {loadRedPacketCover:loadCover},
+    '../util/TelegramRecordMessage': {...require('../dist/util/TelegramRecordMessage'),loadRecordPreview:async a=>a.id === '2' ? Buffer.from('preview') : undefined},
     '../util/FormatUtils': {FormatUtils:{escapeHtml:require('../dist/util/FormatUtils').FormatUtils.escapeHtml,transformIdentityBodyStr:(_template,_sender,content)=>content}},
     '../util/WechatCustomEmoji': require('../dist/util/WechatCustomEmoji'),
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
@@ -381,6 +382,26 @@ test('article forwarding retains topic/reply receipts, falls back only on explic
     if(!error)assert.equal(stored.at(-1).tgBotMsgId,123)
     if(error?.code === 'ECONNRESET'){assert.equal(result.success,false);assert.equal(result.deliveryUncertain,true)}
     if(error?.response?.error_code === 429){assert.equal(result.retryable,true);assert.equal(result.deliveryUncertain,false)}
+  }
+})
+
+test('record delivery embeds available pictures in order, keeps remaining buttons and never replays an ambiguous rich send',async()=>{
+  for(const error of [null,{response:{error_code:400,description:'Bad Request: rich_message unsupported'}},Object.assign(Error('timeout'),{code:'ETIMEDOUT'})]){
+    const q = queueFixture(loadClient());delete q.client.sendBufferedMessage
+    q.client.bindGroupService = {isManagedForum:async()=>true};q.client.waitForTelegramSendSlot = async()=>undefined
+    let payload,texts = 0;const saved = []
+    q.client.messageService = {createOrUpdate:async row=>saved.push({...row})}
+    q.client.sendTextMsgSynchronously = async()=>{texts++;return true}
+    q.client.client = {telegram:{callApi:async(method,p)=>{assert.equal(method,'sendRichMessage');payload = p;if(error)throw error;return {message_id:120}}}}
+    const result = await q.client.mirrorWebUI({id:'900',type:0,chatId:-100,threadId:77,sender:'Source',content:'fallback',param:{reply_id:5,
+      recordLayout:{header:'记录',rows:[{html:'第一句'},{html:'配图',imageId:'2'},{html:'最后一句'}]},nestedChatHistories:[],
+      chatHistoryAttachments:[{type:'image',id:'2',payload:{dataLen:90}},{type:'file',id:'3',payload:{}}]}})
+    assert.equal(payload.message_thread_id,77);assert.equal(JSON.parse(payload.reply_parameters).message_id,5)
+    const rich = JSON.parse(payload.rich_message);assert.match(rich.html,/第一句[\s\S]*配图[\s\S]*tg:\/\/photo\?id=img_2[\s\S]*最后一句/)
+    assert.equal(rich.media[0].media.media,'attach://img_2');assert(Buffer.isBuffer(payload.img_2.source))
+    assert.deepEqual(Array.from(payload.reply_markup.inline_keyboard,r=>r[0].callback_data),['chrfw:900:root:3'])
+    assert.equal(texts,error?.response ? 1 : 0);if(!error)assert.equal(saved.at(-1).tgBotMsgId,120)
+    if(error?.code)assert.equal(result.deliveryUncertain,true)
   }
 })
 

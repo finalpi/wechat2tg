@@ -1,9 +1,14 @@
 import { MessageTypeUtils } from './MessageTypeUtils'
 import {config} from '../config'
+import {recordTime} from './RecordTime'
+
+export interface RecordLayout {header:string; rows:{html:string; imageId?:string}[]}
+const speakerColors = ['🔵','🟠','🟢','🟣','🔴','🟡','🟤','⚪']
 import {FormatUtils} from './FormatUtils'
 import {formatMessageText, MessageIdentityKind} from './MessageTemplates'
 
 export interface NestedChatHistory {
+  layout?: RecordLayout
   id: string
   title: string
   content: string
@@ -33,6 +38,7 @@ export interface ChatHistoryAttachment {
 }
 
 export interface ChatHistoryResult {
+  layout?: RecordLayout
   content: string
   nestedRecords: NestedChatHistory[]
   attachments: ChatHistoryAttachment[]
@@ -62,20 +68,15 @@ export async function getChatHistory(
           attachments: []
         }
       }
-      // 获取第一项的日期
-      const firstItemDate = dataItems[0].sourcetime.split(' ')[0].replace(/-/g, '/')
-      // 获取最后一项的日期
-      const datalistLength = dataItems.length
-      const lastIndex = datalistLength - 1
-      const lastItemDate = dataItems[lastIndex].sourcetime.split(' ')[0].replace(/-/g, '/')
-      let titleDate = firstItemDate
-      let multiDays = false
-      if (firstItemDate !== lastItemDate) {
-        multiDays = true
-        titleDate = `${firstItemDate}～${lastItemDate}`
-      }
-      // 构建聊天记录
-      let chatHistory = `${title}\n${FormatUtils.escapeHtml(titleDate)}\n件数: ${itemCount}\n`
+      const times = dataItems.map(item=>recordTime(item.sourcetime,item.srcMsgCreateTime,item.srcmsgcreatetime,item.dataitemsource?.time))
+      const days = [...new Set(times.map(t=>t.day).filter(Boolean))].sort()
+      const multiDays = days.length > 1
+      const titleDate = multiDays ? `${days[0]}～${days[days.length - 1]}` : days[0]
+      const header = [title,titleDate,`件数: ${itemCount || dataItems.length}`].filter(Boolean).join('\n')
+      const layout:RecordLayout = {header,rows:[]}
+      const speakers = [...new Set(dataItems.map(item=>String(item.sourcename || '')).filter(Boolean))]
+      const badges = new Map(speakers.map((s,i)=>[s,speakerColors[i % speakerColors.length]]))
+      let chatHistory = `${header}\n`
       const nestedRecords: NestedChatHistory[] = []
       const attachments: ChatHistoryAttachment[] = []
 
@@ -108,6 +109,7 @@ export async function getChatHistory(
             id: nestedId,
             title: nestedTitle,
             content: nestedChatHistory.content,
+            layout: nestedChatHistory.layout,
             nestedRecords: nestedChatHistory.nestedRecords,
             attachments: nestedChatHistory.attachments
           })
@@ -133,27 +135,25 @@ export async function getChatHistory(
         } else {
           chatContent = `[${dataTypeName || '不明'}]`
         }
-        // 正确解析时间
-        const timestamp = item.sourcetime
-        const { date, time } = await formatTime(timestamp)
-
-        let chatTime = time
-        if (multiDays === true) {
-          chatTime = `${date} ${time}`
-        }
+        const {day,time} = times[index]
+        const chatTime = multiDays ? [day,time].filter(Boolean).join(' ') : time
 
         // A forwarded record's sender belongs to the original conversation. Use its
         // saved display name, not the current recipient's remark/group membership.
         const name = String(item.sourcename || '')
         const kind = String(item.dataitemsource?.realchatname || '').endsWith('@chatroom') ? 'room' : context.kind || 'room'
-        const text = formatMessageText(config, {kind, name, memberName:name, topic:context.topic}, chatContent)
-        chatHistory += `<i>${FormatUtils.escapeHtml(chatTime)}</i>\n${text}\n`
+        const displayName = speakers.length > 1 && name ? `${badges.get(name)} ${name}` : name
+        const text = formatMessageText(config, {kind,name:displayName,memberName:displayName,topic:context.topic}, chatContent)
+        const line = (chatTime ? `<i>${chatTime}</i>\n` : '') + text
+        chatHistory += `${line}\n`
+        layout.rows.push({html:line,...(dataType === 2 ? {imageId:String(index + 1)} : {})})
       }
       // Telegram forbids nested blockquotes, including ones in user templates.
       const htmlText = `<blockquote expandable>${chatHistory.replace(/<\/?blockquote\b[^>]*>/gi, '')}</blockquote>`
 
       return {
         content: htmlText,
+        layout,
         nestedRecords,
         attachments
       }
@@ -215,6 +215,7 @@ function buildImageAttachment(item: any, index: number): ChatHistoryAttachment |
     payload: {
       fileAesKey,
       rawFileAesKey,
+      dataId:String(item.dataid || index + 1),
       fileNo,
       attachId: buildCdnAttachId(fileNo, fileAesKey),
       dataLen,
@@ -335,26 +336,5 @@ export async function getMiniprogram(
     } catch (error) {
       console.error('小程序信息处理出错:', error)
       return `[${MessageTypeUtils.getTypeName(msg.type() + '')}]`
-    }
-  }
-
-  // 时间格式处理函数
-  async function formatTime(timestamp: string) {
-    // 拆分日期和时间部分
-    const [datePart, timePart] = timestamp.split(' ')
-
-    // 从日期部分获取月/日
-    const [year, month, day] = datePart ? datePart.split('-') : ['', '', '']
-    const date = `${month}/${day}`
-
-    // 从时间部分获取小时:分钟
-    const [hour, minute] = timePart ? timePart.split(':') : ['', '']
-    const time = `${hour}:${minute}`
-
-    // 返回包含值的对象
-    return {
-      year,
-      date,
-      time
     }
   }

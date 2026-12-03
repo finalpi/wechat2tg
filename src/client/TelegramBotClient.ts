@@ -59,7 +59,8 @@ import {FileBox} from 'file-box'
 import I18n from '../i18n'
 import http from 'http'
 import {LogUtils} from '../util/LogUtil'
-import {ChatHistoryAttachment, getChatHistory, NestedChatHistory} from '../util/handleMsg'
+import {ChatHistoryAttachment, getChatHistory, NestedChatHistory, RecordLayout} from '../util/handleMsg'
+import {prepareRecordMessage,loadRecordPreview} from '../util/TelegramRecordMessage'
 import {MessageTypeUtils} from '../util/MessageTypeUtils'
 import {downloadWechatMedia,storedFileTalker} from '../util/WechatFileDownload'
 import {parseWechatFileMeta} from '../util/WechatFileNotice'
@@ -312,6 +313,19 @@ export class TelegramBotClient extends AbstractClient {
         if (message.type !== 6 && message.chatId && (!message.threadId || message.threadId === 1)
             && await this.bindGroupService.isManagedForum(message.chatId)) return {success: false}
         if (message.type === 0) {
+            if(message.param?.recordLayout && message.chatId){
+                const outboxId = this.telegramSendAttempt?.getStore()?.outboxId
+                if(!outboxId || !await this.messageBufferService.hasTextCheckpoint(outboxId)){
+                    const stored = this.createMessageEntity(message)
+                    const sent = await this.sendRichRecord(stored,'root',message.param.recordLayout,message.param.chatHistoryAttachments || [],message.param.nestedChatHistories || [],message.param.reply_id,
+                        html=>FormatUtils.transformIdentityBodyStr(config.MESSAGE_DISPLAY,message.sender,html,message.memberName))
+                    if(sent){
+                        stored.tgBotMsgId = sent.message_id
+                        await this.messageService.createOrUpdate(stored)
+                        return {success:true}
+                    }
+                }
+            }
             if(message.redPacket?.coverUrl){
                 const result = await this.sendRedPacketMessage(message)
                 if(result !== undefined)return {success:result}
@@ -3517,6 +3531,30 @@ ${this.i18n.t('help.instructions')}`))
         return attachment.type === 'image' ? '下载图片' : attachment.type === 'video' ? '下载视频' : '下载文件'
     }
 
+    private async sendRichRecord(stored:Message,path:string,layout:RecordLayout,attachments:ChatHistoryAttachment[],children:NestedChatHistory[],replyId?:number,wrap = (html:string)=>html):Promise<{message_id:number}|undefined> {
+        if(!layout || !telegramDisplay.canAttempt('richMessage',stored.chatId))return
+        const account = this.currentVoiceAccount()
+        const prepared = await prepareRecordMessage(layout,attachments,a=>loadRecordPreview(a,account),wrap)
+        if(!prepared)return
+        const buttons = [...this.buildNestedChatHistoryKeyboardByWxMsgId(stored.wxMsgId,children),...this.buildChatHistoryAttachmentKeyboardByWxMsgId(stored.wxMsgId,path,prepared.remaining)]
+        const reply = {message_id:replyId}
+        try {
+            const sent = await this.sendTelegramRequest<{message_id:number}>(stored.chatId,()=>this.client.telegram.callApi('sendRichMessage',{
+                ...prepared.payload,chat_id:stored.chatId,message_thread_id:stored.threadId,
+                ...(replyId ? {reply_parameters:prepared.multipart ? JSON.stringify(reply) : reply} : {}),
+                ...(buttons.length ? {reply_markup:{inline_keyboard:buttons.map(b=>[b])}} : {}),
+            }))
+            if(!Number.isSafeInteger(sent?.message_id) || sent.message_id <= 0){this.currentDeliveryUncertain = true;throw new Error('Missing rich record receipt')}
+            return sent
+        }catch(error){
+            if(articleMessageRejected(error) && !this.currentDeliveryUncertain){
+                if(error?.response?.error_code === 404 || /not supported|unsupported/i.test(error?.response?.description || ''))telegramDisplay.reject('richMessage',stored.chatId)
+                return undefined
+            }
+            throw error
+        }
+    }
+
     private async loadStoredChatHistory(storedMessage: Message) {
         const msgJson = WxMessage.getXmlToJson(storedMessage.source_text)
         const recordJson = WxMessage.getXmlToJson(msgJson.msg.appmsg.recorditem)
@@ -3541,6 +3579,11 @@ ${this.i18n.t('help.instructions')}`))
             return
         }
 
+        const acknowledged = nestedRecord.layout && telegramDisplay.canAttempt('richMessage',storedMessage.chatId)
+        if(acknowledged){
+            await ctx.answerCbQuery('正在展开').catch(()=>undefined)
+            if(await this.sendRichRecord(storedMessage,nestedId,nestedRecord.layout,nestedRecord.attachments,nestedRecord.nestedRecords,replyToMessageId || storedMessage.tgBotMsgId))return
+        }
         const replyOptions: any = {
             message_thread_id: storedMessage.threadId,
             parse_mode: 'HTML',
@@ -3563,7 +3606,7 @@ ${this.i18n.t('help.instructions')}`))
             await sendTelegramHtml(ctx.chat.id,chunk,config.WECHAT_CUSTOM_EMOJI_ENABLED,4096,text=>ctx.reply(text,replyOptions),()=>true,'botApi',
                 (sent,text)=>ctx.telegram.editMessageText(ctx.chat.id,sent.message_id,undefined,text,replyOptions))
         }
-        await ctx.answerCbQuery('已展开')
+        if(!acknowledged)await ctx.answerCbQuery('已展开')
     }
 
     private async findChatHistoryAttachment(storedMessage: Message, nestedId: string, attachmentId: string): Promise<ChatHistoryAttachment | undefined> {
