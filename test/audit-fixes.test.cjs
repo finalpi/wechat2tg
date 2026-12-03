@@ -22,6 +22,7 @@ const {createMcpHandler} = require('../dist/mcp/http')
 const {createWebUIServer} = require('../dist/webui/server')
 const {WebMessageStore} = require('../dist/webui/message-store')
 const {signTencentTc3} = require('../dist/service/SpeechService')
+const {parseFfmpegDuration} = require('../dist/util/FfmpegBinary')
 
 test('FormatUtils preserves literal $ replacement patterns in body and names', () => {
   const body = 'Price $$100, regex $&, tail $\' and head $`'
@@ -280,4 +281,10 @@ test('SpeechService signTencentTc3 produces deterministic TC3-HMAC-SHA256 Author
     action: 'SentenceRecognition',
   })
   assert.equal(again.signature, signed.signature)
+})
+
+test('parseFfmpegDuration parses HH:MM:SS.xx timestamps without ffprobe', () => {
+  assert.equal(parseFfmpegDuration('  Duration: 00:01:23.45, start: 0.000000'), 83.45)
+  assert.equal(parseFfmpegDuration('  Duration: 01:02:03.50, bitrate: 128 kb/s'), 3723.5)
+  assert.equal(parseFfmpegDuration('Duration: N/A, bitrate: N/A'), undefined)
 })

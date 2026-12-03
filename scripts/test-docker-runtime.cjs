@@ -15,7 +15,9 @@ async function main(){
     assert(!fs.existsSync(`/app/node_modules/${name}`),`unnecessary/development dependency shipped: ${name}`)
   }
   const imgEntries = fs.existsSync('/app/node_modules/@img') ? fs.readdirSync('/app/node_modules/@img') : []
-  assert(!imgEntries.some(name=>name.includes('musl')),`unused musl sharp binary shipped: ${imgEntries.join(', ')}`)
+  assert(!imgEntries.some(name=>/^sharp(?:-libvips)?-linux-(?:x64|arm64)$/.test(name)),`unused glibc sharp binary shipped: ${imgEntries.join(', ')}`)
+  assert(imgEntries.some(name=>name.includes('linuxmusl')),`missing Alpine musl sharp binary: ${imgEntries.join(', ')}`)
+  for(const command of ['npm','yarn','ffprobe'])assert.notEqual(spawnSync('which',[command]).status,0,`unnecessary tool shipped: ${command}`)
   for(const name of ['src','webui','test','vendor','.env'])assert(!fs.existsSync(`/app/${name}`),`unnecessary/private input shipped: ${name}`)
   assert(!fs.existsSync('/root/.npm/_cacache'),'npm download cache shipped')
   for(const command of ['gcc','g++','make','python3'])assert.notEqual(spawnSync('which',[command]).status,0,`compiler/build tool shipped: ${command}`)
@@ -66,9 +68,17 @@ async function main(){
     assert.deepEqual(plan.logs,['runtime-ok'])
     const {SpeechService} = app('./dist/service/SpeechService')
     assert.equal(typeof SpeechService.getInstance, 'function')
-    run('ffmpeg',['-version']);run('ffprobe',['-version'])
+    const {probeMediaDuration} = app('./dist/util/FfmpegBinary')
+    run('ffmpeg',['-version'])
     const wav = path.join(directory,'tone.wav'),silk = path.join(directory,'tone.silk'),mp3 = path.join(directory,'tone.mp3')
     run('ffmpeg',['-v','error','-f','lavfi','-i','sine=frequency=440:duration=0.2','-ar','24000','-ac','1',wav])
+    const probed = await probeMediaDuration(wav)
+    assert(probed > 0.1 && probed < 1, `unexpected ffmpeg probed duration: ${probed}`)
+    const {convertCollectedSticker} = app('./dist/service/StickerCollectionMedia')
+    const gifSample = await sharp(png).gif().toBuffer()
+    const stickerOut = await convertCollectedSticker(gifSample, 'video')
+    assert.equal(stickerOut.format, 'video')
+    assert(stickerOut.source.length > 0, 'custom ffmpeg VP9 sticker conversion failed')
     const WxVoice = app('wx-voice'),voice = new WxVoice(directory)
     const convert = (method,input,output,options)=>new Promise((resolve,reject)=>{
       const fail = error=>{clearTimeout(timer);voice.removeListener('error',fail);reject(error)}

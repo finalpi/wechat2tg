@@ -1,13 +1,12 @@
 # Docker 运行镜像瘦身
 
-自 `v6.0.41-dev.3` 起，开发依赖与编译工具不再进入最终运行镜像；进一步瘦身后，最终镜像基于 `node:22-slim` 与静态 `ffmpeg`/`ffprobe`，直接以 `node dist/app.js` 启动，保留 WebUI、MCP、自动化及全部媒体转换功能，不改变数据目录、端口或发布通道。
+自 `v6.0.41-dev.3` 起，开发依赖与编译工具不再进入最终运行镜像；进一步瘦身后，最终镜像基于 `alpine:3.21` 仅复制独立的 Node 22 二进制与按需精简编译的 `ffmpeg`（无需 `ffprobe`、`npm`、`yarn` 或 `corepack`），直接以 `node dist/app.js` 启动，保留 WebUI、MCP、自动化及全部媒体转换功能，不改变数据目录、端口或发布通道。
 
 ## 构建与运行分离
 
-- `builder-gifski` / `builder-lottie-to-png` / `static-ffmpeg`：提供静态贴纸转换工具及跨架构静态 `ffmpeg` / `ffprobe`。
-- `runtime-base`：Node 22 / Debian 精简运行基础，仅保留 `ca-certificates`（其余媒体工具均为静态链接或自带动态库）。
-- `builder-app`：在同一基础上安装编译器，按 lockfile 执行完整 `npm ci`，编译微信 SILK 编解码器、TypeScript 与 Vite 前端，裁剪开发依赖与 musl 冗余二进制、类型定义和 source map。
-- `runtime`：从干净的 `runtime-base` 开始，移除运行期无需使用的 `npm`/`yarn`/`corepack`，设置 `MALLOC_ARENA_MAX=2` 与 `NODE_OPTIONS=--max-old-space-size=256`，以 `CMD ["node", "dist/app.js"]` 直接运行。
+- `builder-gifski` / `builder-lottie-to-png` / `builder-ffmpeg`：分别在 Alpine 与独立构建阶段编译 `gifski`、静态 `lottie_to_png` 与仅启用项目所需编解码器的精简 `ffmpeg`（走 BuildKit 缓存）。
+- `builder-app`：基于 `node:22-alpine3.21` 安装构建工具，按 lockfile 执行完整 `npm ci`，编译 musl 架构下的 `sqlite3`、微信 SILK 编解码器、TypeScript 与 Vite 前端，并裁剪开发依赖、未用的 glibc sharp 二进制、类型定义和 source map。
+- `runtime`：从干净的 `alpine:3.21` 开始，只安装 `ca-certificates`、`bash`、`tzdata` 及运行期动态库，复制单个 `/usr/local/bin/node`、精简 `ffmpeg`、`gifski`、`lottie_to_png`、`node_modules` 与 `dist`，设置 `MALLOC_ARENA_MAX=2` 与 `NODE_OPTIONS=--max-old-space-size=256`，以 `CMD ["node", "dist/app.js"]` 直接运行。
 
 不能仅在原有最终镜像末尾增加 `npm prune`：更早镜像层中的文件仍会占用镜像空间。因此裁剪发生在构建阶段，最终镜像只复制裁剪后的结果。
 

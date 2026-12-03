@@ -2,32 +2,36 @@
 const {test} = require('node:test'),assert = require('node:assert/strict')
 const fs = require('node:fs'),path = require('node:path')
 const dockerfile = fs.readFileSync(path.join(__dirname,'../Dockerfile'),'utf8').replace(/\r\n/g,'\n')
-const runtime = dockerfile.split('FROM runtime-base AS runtime\n')[1]
+const runtime = dockerfile.split('FROM alpine:3.21 AS runtime\n')[1]
 
-test('runtime starts from the shared ABI base, not from the application build stage',()=>{
-  assert.match(dockerfile,/FROM node:22-slim AS runtime-base/)
-  assert.match(dockerfile,/FROM runtime-base AS builder-app/)
-  assert(runtime,'separate runtime stage required')
+test('runtime starts from minimal Alpine without compilers or package managers',()=>{
+  assert.match(dockerfile,/FROM rust:1\.85-alpine AS builder-gifski/)
+  assert.match(dockerfile,/FROM alpine:3\.21 AS builder-ffmpeg/)
+  assert.match(dockerfile,/FROM node:22-alpine3\.21 AS builder-app/)
+  assert(runtime,'separate Alpine runtime stage required')
   assert.match(runtime,/NODE_ENV=production/)
   assert.match(runtime,/MALLOC_ARENA_MAX=2/)
   assert(!/npm (ci|install|prune)|COPY \. \./.test(runtime),'do not retain dependency downloads or a full checkout in final layers')
-  assert(!/\b(gcc|g\+\+|make|python3)\b/.test(dockerfile.split('FROM runtime-base AS builder-app')[0].split('FROM node:22-slim AS runtime-base')[1]))
+  assert(!/\b(gcc|g\+\+|make|python3|build-base)\b/.test(runtime),'compilers must not enter runtime stage')
   assert.match(runtime,/CMD \[ "node", "dist\/app\.js" \]/,'run node directly without an idle npm wrapper process')
 })
-test('production artifacts retain compiled native voice, media tools and the MCP entry point',()=>{
+test('production artifacts retain compiled native voice, minimal ffmpeg, media tools and MCP entry point',()=>{
   for(const pattern of [
-    /FROM mwader\/static-ffmpeg:7\.1\.1 AS static-ffmpeg/,
+    /--disable-ffprobe/,
+    /--enable-libmp3lame/,
+    /--enable-libvpx/,
+    /--enable-libopus/,
     /make -C node_modules\/wx-voice\/silk/,
     /test -x node_modules\/wx-voice\/silk\/encoder/,
     /test -x node_modules\/wx-voice\/silk\/decoder/,
     /npm prune --omit=dev --ignore-scripts/,
     /rm -rf node_modules\/typescript node_modules\/ts-node/,
-    /node_modules\/@img\/\*musl\*/,
+    /node_modules\/@img\/sharp-libvips-linux-\*/,
   ])assert.match(dockerfile,pattern)
   assert(!dockerfile.includes('--omit=optional'),'sharp platform binaries are runtime dependencies')
   for(const pattern of [
-    /COPY --from=static-ffmpeg \/ffmpeg \/usr\/local\/bin\/ffmpeg/,
-    /COPY --from=static-ffmpeg \/ffprobe \/usr\/local\/bin\/ffprobe/,
+    /COPY --from=builder-app \/usr\/local\/bin\/node \/usr\/local\/bin\/node/,
+    /COPY --from=builder-ffmpeg \/usr\/local\/bin\/ffmpeg \/usr\/local\/bin\/ffmpeg/,
     /COPY --from=builder-app \/app\/node_modules \.\/node_modules/,
     /COPY --from=builder-app \/app\/dist \.\/dist/,
     /COPY package.json package-lock.json VERSION/,

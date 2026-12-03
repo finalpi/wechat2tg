@@ -1,16 +1,16 @@
 import * as fs from 'node:fs'
+import {execFile} from 'node:child_process'
 import TgsUtils from './TgsUtils'
 import WxLimitConstants from '../constant/WxLimitConstant'
 import sharp from 'sharp'
 import {FileBox} from 'file-box'
-import {ffmpegBinary, ffprobeBinary} from './FfmpegBinary'
+import {ffmpegBinary, probeMediaDuration} from './FfmpegBinary'
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const ffmpeg = require('fluent-ffmpeg')
 
 export class ConverterHelper {
     constructor() {
         ffmpeg.setFfmpegPath(ffmpegBinary())
-        ffmpeg.setFfprobePath(ffprobeBinary())
     }
 
     private async safeUnlink(filePath: string | Buffer): Promise<void> {
@@ -151,38 +151,19 @@ export class ConverterHelper {
         }
     }
 
-    extractThumbnail(videoPath, outputImage, time = '00:00:01') {
+    extractThumbnail(videoPath: string, outputImage: string, time = '00:00:01'): Promise<string> {
         return new Promise((resolve, reject) => {
-            let settled = false
-            const command = ffmpeg(videoPath)
-            const timer = setTimeout(() => {
-                if (settled) return
-                settled = true
-                try { command.kill('SIGKILL') } catch { /* ignore */ }
-                reject(new Error('Thumbnail extraction timeout'))
-            }, 30000)
-            timer.unref?.()
-            command
-                .screenshots({
-                    timestamps: [time], // 指定时间点（默认1秒处）
-                    filename: outputImage,
-                    folder: './',
-                    size: '320x?' // 限制宽度，高度自适应
-                })
-                .on('end', () => { clearTimeout(timer); if (!settled) { settled = true; resolve(outputImage) } })
-                .on('error', (err) => { clearTimeout(timer); if (!settled) { settled = true; reject(err) } })
+            execFile(
+                ffmpegBinary(),
+                ['-hide_banner', '-loglevel', 'error', '-y', '-ss', time, '-i', videoPath, '-frames:v', '1', '-vf', 'scale=320:-2', outputImage],
+                {timeout: 30000, maxBuffer: 1024 * 1024},
+                err => err ? reject(err) : resolve(outputImage)
+            )
         })
     }
 
-    getVideoDuration(videoPath): Promise<number> {
-        return new Promise((resolve, reject) => {
-            ffmpeg.ffprobe(videoPath, (err, metadata) => {
-                if (err) {
-                    reject(err)
-                } else {
-                    resolve(Math.floor(metadata?.format?.duration || 0)) // 获取时长（单位：秒）
-                }
-            })
-        })
+    async getVideoDuration(videoPath: string): Promise<number> {
+        const duration = await probeMediaDuration(videoPath)
+        return Math.floor(duration || 0)
     }
 }

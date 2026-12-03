@@ -85,7 +85,13 @@ export class WebMediaStore {
         if (stored.size > maxSourceBytes) throw error('mediaTooLarge', 413)
         let buffer:Buffer = await fs.promises.readFile(file),name = media.name,duration = 0,payload: any
         const temporary = path.resolve(this.directory,`${randomUUID()}.mp3`),thumbnail = path.resolve(this.directory,`${randomUUID()}.jpg`)
-        const probeDuration = (target:string) => new Promise<number>((resolve,reject)=>execFile('ffprobe',['-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',target],{timeout:15000},(e,out)=>e ? reject(error('mediaConversionFailed',400)) : resolve(Number(out.trim()) || 1)))
+        const ffmpegBin = (typeof process !== 'undefined' && process.env?.FFMPEG_PATH) || 'ffmpeg'
+        const probeDuration = (target:string) => new Promise<number>((resolve,reject)=>execFile(ffmpegBin,['-hide_banner','-i',target],{timeout:15000,maxBuffer:1024 * 1024},(e,_out,errOut)=>{
+            const match = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(String(errOut || ''))
+            if(!match)return reject(error('mediaConversionFailed',400))
+            const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
+            resolve(Number.isFinite(seconds) && seconds > 0 ? seconds : 1)
+        }))
         try {
             if(media.kind === 'image') {
                 buffer = await sharp(buffer,{limitInputPixels:40000000}).png().toBuffer()
