@@ -7,6 +7,80 @@ import fs from 'node:fs'
 import {pipeline} from 'node:stream/promises'
 import path, {join} from 'path'
 import {LogUtils} from './LogUtil'
+import {safeErrorDetails} from './SafeError'
+
+const TRANSIENT_NET_CODES = new Set([
+    'ECONNRESET',
+    'ETIMEDOUT',
+    'ECONNABORTED',
+    'EPIPE',
+    'EAI_AGAIN',
+    'ENOTFOUND',
+    'ERR_SOCKET_CLOSED',
+    'UND_ERR_SOCKET',
+])
+const DOWNLOAD_RETRY_DELAYS_MS = [500, 1500]
+
+function isTransientDownloadError(error: any): boolean {
+    const code = String(error?.code || error?.cause?.code || '')
+    if (TRANSIENT_NET_CODES.has(code)) return true
+    const status = Number(error?.response?.status)
+    if (status === 429 || status === 502 || status === 503 || status === 504) return true
+    const msg = String(error?.message || error?.cause?.message || '')
+    return /socket hang up|TLS connection|ECONNRESET|ETIMEDOUT/i.test(msg)
+}
+
+function buildProxyDownloadConfig(fileUrl: string, responseType: 'stream' | 'arraybuffer', maxContentLength: number): AxiosRequestConfig {
+    const axiosConfig: AxiosRequestConfig = {
+        method: 'GET',
+        url: fileUrl,
+        responseType,
+        timeout: 60000,
+        maxContentLength,
+    }
+    if (useProxy) {
+        if (config.PROTOCOL === 'http' || config.PROTOCOL === 'https') {
+            const agent = new HttpsProxyAgent(httpProxyUrl())
+            axiosConfig.httpAgent = agent
+            axiosConfig.httpsAgent = agent
+        } else if (config.PROTOCOL === 'socks5') {
+            const info = {
+                hostname: config.HOST,
+                port: config.PORT,
+                username: config.USERNAME,
+                password: config.PASSWORD
+            }
+            const agent = new SocksProxyAgent(info)
+            axiosConfig.httpAgent = agent
+            axiosConfig.httpsAgent = agent
+        } else {
+            throw new Error('Unsupported proxy protocol')
+        }
+    }
+    return axiosConfig
+}
+
+async function runWithDownloadRetry<T>(operation: () => Promise<T>): Promise<T> {
+    let lastError: unknown
+    for (let attempt = 0; attempt <= DOWNLOAD_RETRY_DELAYS_MS.length; attempt++) {
+        try {
+            return await operation()
+        } catch (error) {
+            lastError = error
+            if (attempt < DOWNLOAD_RETRY_DELAYS_MS.length && isTransientDownloadError(error)) {
+                const delayMs = DOWNLOAD_RETRY_DELAYS_MS[attempt]
+                LogUtils.config().getLogger('FileUtils').warn(`下载文件遇到网络波动，${delayMs}ms 后重试 (${attempt + 1}/${DOWNLOAD_RETRY_DELAYS_MS.length}):`, safeErrorDetails(error))
+                await new Promise(resolve => {
+                    const t = setTimeout(resolve, delayMs)
+                    t.unref?.()
+                })
+                continue
+            }
+            throw error
+        }
+    }
+    throw lastError
+}
 
 function httpProxyUrl(): string {
     const auth = config.USERNAME ? `${encodeURIComponent(config.USERNAME)}:${encodeURIComponent(config.PASSWORD || '')}@` : ''
@@ -43,42 +117,21 @@ export class FileUtils {
     }
 
     static async downloadWithProxy(fileUrl: string, savePath: string): Promise<void> {
-
-        const axiosConfig: AxiosRequestConfig = {
-            method: 'GET',
-            url: fileUrl,
-            responseType: 'stream',
-            timeout: 60000,
-            maxContentLength: 256 * 1024 * 1024,
-        }
-        if (useProxy) {
-            if (config.PROTOCOL === 'http' || config.PROTOCOL === 'https') {
-                const agent = new HttpsProxyAgent(httpProxyUrl())
-                axiosConfig.httpAgent = agent
-                axiosConfig.httpsAgent = agent
-            } else if (config.PROTOCOL === 'socks5') {
-                const info = {
-                    hostname: config.HOST,
-                    port: config.PORT,
-                    username: config.USERNAME,
-                    password: config.PASSWORD
-                }
-                const agent = new SocksProxyAgent(info)
-                axiosConfig.httpAgent = agent
-                axiosConfig.httpsAgent = agent
-            } else {
-                throw new Error('Unsupported proxy protocol')
-            }
-        }
-
         try {
-            const response = await axios(axiosConfig)
-            await fs.promises.mkdir(path.dirname(savePath), {recursive: true})
-            const writer = fs.createWriteStream(savePath)
-            await pipeline(response.data, writer)
+            await runWithDownloadRetry(async () => {
+                const axiosConfig = buildProxyDownloadConfig(fileUrl, 'stream', 256 * 1024 * 1024)
+                try {
+                    const response = await axios(axiosConfig)
+                    await fs.promises.mkdir(path.dirname(savePath), {recursive: true})
+                    const writer = fs.createWriteStream(savePath)
+                    await pipeline(response.data, writer)
+                } catch (error) {
+                    await fs.promises.unlink(savePath).catch(() => undefined)
+                    throw error
+                }
+            })
         } catch (error) {
-            await fs.promises.unlink(savePath).catch(() => undefined)
-            console.error('下载文件失败:', error)
+            LogUtils.config().getLogger('FileUtils').error('下载文件失败:', safeErrorDetails(error))
             throw error
         }
     }
@@ -146,38 +199,14 @@ export class FileUtils {
     }
 
     static async downloadBufferWithProxy(fileUrl: string): Promise<Buffer> {
-        const axiosConfig: AxiosRequestConfig = {
-            method: 'GET',
-            url: fileUrl,
-            responseType: 'arraybuffer',
-            timeout: 60000,
-            maxContentLength: 50 * 1024 * 1024,
-        }
-        if (useProxy) {
-            if (config.PROTOCOL === 'http' || config.PROTOCOL === 'https') {
-                const agent = new HttpsProxyAgent(httpProxyUrl())
-                axiosConfig.httpAgent = agent
-                axiosConfig.httpsAgent = agent
-            } else if (config.PROTOCOL === 'socks5') {
-                const info = {
-                    hostname: config.HOST,
-                    port: config.PORT,
-                    username: config.USERNAME,
-                    password: config.PASSWORD
-                }
-                const agent = new SocksProxyAgent(info)
-                axiosConfig.httpAgent = agent
-                axiosConfig.httpsAgent = agent
-            } else {
-                throw new Error('Unsupported proxy protocol')
-            }
-        }
-
         try {
-            const response = await axios(axiosConfig)
-            return Buffer.from(response.data)
+            return await runWithDownloadRetry(async () => {
+                const axiosConfig = buildProxyDownloadConfig(fileUrl, 'arraybuffer', 50 * 1024 * 1024)
+                const response = await axios(axiosConfig)
+                return Buffer.from(response.data)
+            })
         } catch (error) {
-            console.error('下载文件失败:', error)
+            LogUtils.config().getLogger('FileUtils').error('下载文件失败:', safeErrorDetails(error))
             throw error
         }
     }

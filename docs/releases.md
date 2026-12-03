@@ -1,5 +1,9 @@
 # v6：单分支、双发行通道
 
+## 开发预览：v6.1.1-dev.11
+
+- 为 Telegram 语音/图片/贴纸下载（`FileUtils.downloadWithProxy` 与 `downloadBufferWithProxy`）增加瞬断自动重试（`ECONNRESET`、`ETIMEDOUT` 等网络波动最多重试 2 次），并改用脱敏错误日志避免输出带 Bot Token 的请求 URL。
+
 ## 开发预览：v6.1.1-dev.10
 
 - 修复 Alpine `arm64` 下 GCC 14 `-O3` 编译 `wx-voice` SILK 编码器导致输出异常的问题（改为 `-O1 -fno-strict-aliasing -fwrapv -fsigned-char`），并在离线冒烟脚本中直接校验 SILK 魔数头。

@@ -23,6 +23,7 @@ const {createWebUIServer} = require('../dist/webui/server')
 const {WebMessageStore} = require('../dist/webui/message-store')
 const {signTencentTc3} = require('../dist/service/SpeechService')
 const {parseFfmpegDuration} = require('../dist/util/FfmpegBinary')
+const {FileUtils} = require('../dist/util/FileUtils')
 
 test('FormatUtils preserves literal $ replacement patterns in body and names', () => {
   const body = 'Price $$100, regex $&, tail $\' and head $`'
@@ -287,4 +288,23 @@ test('parseFfmpegDuration parses HH:MM:SS.xx timestamps without ffprobe', () => 
   assert.equal(parseFfmpegDuration('  Duration: 00:01:23.45, start: 0.000000'), 83.45)
   assert.equal(parseFfmpegDuration('  Duration: 01:02:03.50, bitrate: 128 kb/s'), 3723.5)
   assert.equal(parseFfmpegDuration('Duration: N/A, bitrate: N/A'), undefined)
+})
+
+test('FileUtils.downloadBufferWithProxy retries transient socket resets and succeeds', async t => {
+  let hits = 0
+  const server = http.createServer((req, res) => {
+    hits++
+    if (hits === 1) {
+      req.socket.destroy()
+      return
+    }
+    res.writeHead(200, {'Content-Type': 'application/octet-stream'})
+    res.end(Buffer.from('voice-ok'))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(async () => { server.closeAllConnections(); await new Promise(r => server.close(r)) })
+  const buf = await FileUtils.downloadBufferWithProxy(`http://127.0.0.1:${server.address().port}/voice.oga`)
+  assert.equal(hits, 2)
+  assert.equal(buf.toString('utf8'), 'voice-ok')
 })
