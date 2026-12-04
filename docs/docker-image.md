@@ -21,7 +21,7 @@ TypeORM 的可选 `ts-node` peer 会让 npm 在 `--omit=dev` 后仍留下 TypeSc
 - 前端开发依赖、TS 工具、编译器、npm 下载缓存与源码目录不在运行镜像中。
 - SDK、Telegraf、TypeORM、MCP 可加载；SQLite 实际查询及 sharp 图片编码可用。
 - QuickJS 独立 worker 能运行合成自动化脚本。
-- 系统 FFmpeg / ffprobe 和应用的 ffmpeg-static 均可执行。
+- 精简 FFmpeg 可执行；不打包独立 ffprobe 或 ffmpeg-static。媒体依赖的覆盖率报告和测试图片不进入最终镜像。
 - 合成音频能完成 SILK 编码 → MP3 解码；合成 TGS 能转换成 GIF。
 - WebUI `/chat`、`/manage`、Vite JS / CSS、表情资源、Service Worker、manifest 及鉴权配置接口可用。
 

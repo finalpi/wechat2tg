@@ -88,6 +88,8 @@ RUN npm run build \
  && rm -rf node_modules/typescript node_modules/ts-node \
            node_modules/node-gyp node_modules/@types \
            node_modules/typeorm/browser \
+           node_modules/fluent-ffmpeg/coverage \
+           node_modules/gifwrap/test \
            node_modules/@img/sharp-linux-* \
            node_modules/@img/sharp-libvips-linux-* \
  && find node_modules -type f \( \

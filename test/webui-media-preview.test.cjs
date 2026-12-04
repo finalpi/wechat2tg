@@ -61,6 +61,7 @@ test('video thumbnails are generated once, cached and retried after a conversion
       calls++
       setImmediate(()=>{fs.writeFileSync(args.at(-1),'synthetic jpeg');callback(fail ? Error('synthetic conversion failure') : null)})
     }},
+    '../util/Mp4Duration':require('../dist/util/Mp4Duration'),
     'ffmpeg-static':'synthetic-ffmpeg','sharp':{},'file-box':{},'wx2tg-puppet':{},'./message-store':{},
   }
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../dist/webui/media.js'),'utf8'),{

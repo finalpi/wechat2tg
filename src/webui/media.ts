@@ -6,6 +6,7 @@ import sharp from 'sharp'
 import {FileBox} from 'file-box'
 import {Emoji, Voice, WeVideo} from 'wx2tg-puppet'
 import {WebMessageStore} from './message-store'
+import {mp4Duration} from '../util/Mp4Duration'
 
 export const MAX_MEDIA_BYTES = 50 * 1024 * 1024
 export const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
@@ -99,7 +100,7 @@ export class WebMediaStore {
             } else if(media.kind === 'emoji')payload = new Emoji({emojiBase64:buffer.toString('base64')})
             else if(media.kind === 'video') {
                 await ffmpeg(['-i',file,'-frames:v','1','-vf','scale=320:-2',thumbnail])
-                duration = await probeDuration(file)
+                duration = mp4Duration(buffer) ?? await probeDuration(file)
                 payload = new WeVideo({videoBase64:buffer.toString('base64'),thumbBase64:(await fs.promises.readFile(thumbnail)).toString('base64'),videoDuration:Math.ceil(duration)})
             } else if(media.kind === 'voice' || media.kind === 'audio') {
                 await ffmpeg(['-i',file,'-vn','-ac','1','-ar','24000','-f','mp3',temporary])
