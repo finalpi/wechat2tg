@@ -27,17 +27,21 @@ export interface RecordLayout {
 }
 
 const DEFAULT_BOLD_COLON_TEMPLATE = /^<b>#\[(?:member_name|name|alias_first)\]: <\/b>$/
-const DEFAULT_SENDER_LINK_TEMPLATE = /^<b><a href="https:\/\/wx\.invalid">#\[(?:member_name|name|alias_first)\]<\/a><\/b>(?:#\[ · <code>member_tag<\/code>\])?$/
+const DEFAULT_SENDER_LINK_TEMPLATE = /^(?:<b>)?<a href="https:\/\/wx\.invalid">#\[(?:wechat_name|member_name|name|alias_first)\](?:#\[[^\]]*member_tag[^\]]*\])?<\/a>(?:<\/b>)?(?:#\[ · <code>member_tag<\/code>\])?$/
 const SPEAKER_DOTS = ['🔵', '🟢', '🟠', '🟣', '🔴', '🟡']
 
 function formatRecordSpeaker(values: Record<string, unknown>, identity: {kind: MessageIdentityKind; name: string; memberName: string; topic?: string}): string {
   const template = messageIdentityTemplate(values, identity.kind)
   const formatted = formatMessageIdentity(values, identity)
+  if (!formatted) {
+    const fallback = FormatUtils.escapeHtml(identity.memberName || identity.name || '')
+    return fallback ? `<b>${fallback}</b>` : ''
+  }
   if (DEFAULT_BOLD_COLON_TEMPLATE.test(template)) {
     return formatted.replace(/^<b>([\s\S]*): <\/b>$/, '<b>$1</b>')
   }
   if (DEFAULT_SENDER_LINK_TEMPLATE.test(template)) {
-    return formatted.replace(/^<b><a href="https:\/\/wx\.invalid">([\s\S]*?)<\/a><\/b>/, '<b>$1</b>')
+    return `<b>${formatted.replace(/<\/?(?:b|a|code)\b[^>]*>/gi, '')}</b>`
   }
   return formatted
 }

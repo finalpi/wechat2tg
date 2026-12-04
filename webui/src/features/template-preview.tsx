@@ -11,14 +11,16 @@ function title(template: string, alias: string, name: string, topic: string, mem
   return String(template || '').replace(/#\[(.*?)\]/g, (match, part: string) => {
     const alias_first = alias || name || topic
     const member_name = memberName || name
+    const wechat_name = alias || memberName || name || topic
     const member_tag = member_name && member_name !== alias_first ? member_name : ''
     const values: Record<string, string> = {
+      wechat_name,
       member_tag,
       member_name,
       alias_first,
       alias, name, topic,
     }
-    for (const key of ['member_tag', 'member_name', 'alias_first', 'alias', 'name', 'topic']) {
+    for (const key of ['wechat_name', 'member_tag', 'member_name', 'alias_first', 'alias', 'name', 'topic']) {
       if (part.includes(key)) return values[key] ? part.replaceAll(key, () => values[key]) : ''
     }
     return match
@@ -26,7 +28,9 @@ function title(template: string, alias: string, name: string, topic: string, mem
 }
 
 function message(template: string, identity: string, body: string, memberName: string): string {
-  return String(template || '').replace(/#\[(.*?)\]/g, (match, part: string) => {
+  let input = String(template || '')
+  if (!identity) input = input.replace(/#\[[^\]]*identity[^\]]*\]#\[br\]/g, '')
+  return input.replace(/#\[(.*?)\]/g, (match, part: string) => {
     if (part.includes('member_name')) return memberName ? part.replaceAll('member_name', escapeHtml(memberName)) : ''
     if (part.includes('identity')) return identity ? part.replaceAll('identity', identity) : ''
     if (part.includes('body')) return body ? part.replaceAll('body', body) : ''

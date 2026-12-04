@@ -74,8 +74,8 @@ export function createWebUIServer(options: Options) {
     const digest = (value: string) => createHash('sha256').update(value).digest()
     const snapshot = async () => {
         const overrides = readSaved()
-        const environment = Object.fromEntries(fields.filter(f => f.source === 'environment').map(f => [f.key, overrides[f.key] ?? (envOverrides[f.key] === undefined ? options.environment[aliases[f.key] || f.key] : undefined) ?? f.defaultValue ?? '']))
-        // Blank or missing message templates always behave like their defaults.
+        const environment = Object.fromEntries(fields.filter(f => f.source === 'environment').map(f => [f.key, overrides[f.key] ?? (envOverrides[f.key] === undefined ? options.environment[aliases[f.key] || f.key] : undefined) ?? f.defaultValue ?? (Object.prototype.hasOwnProperty.call(MESSAGE_TEMPLATE_DEFAULTS, f.key) ? undefined : '')]))
+        // Unset templates use defaults; explicit empty prefix strings disable the prefix.
         Object.assign(environment, resolveMessageTemplates(environment))
         const runtime = options.runtime ? await options.runtime.read() : {}
         // Only editable preferences belong to the WebUI revision. Login/account

@@ -51,23 +51,24 @@ test('all seven defaults and blank-field preview match runtime, without decorati
     const memberName = group ? sample.memberName : name
     const identity = FormatUtils.transformTitleStr(defaults[key], official ? '' : sample.alias, name, group ? sample.topic : '', memberName)
     const expected = FormatUtils.transformIdentityBodyStr(defaults.MESSAGE_DISPLAY, identity, sample.body, memberName)
-    for (const value of [undefined, '', ' \n\t ']) {
-      assert.equal(preview.example(key, {[key]: value, MESSAGE_DISPLAY: value}, sample, 'group', defaults).text, expected)
+    assert.equal(preview.example(key, {[key]: undefined, MESSAGE_DISPLAY: undefined}, sample, 'group', defaults).text, expected)
+    for (const value of ['', ' \n\t ']) {
+      assert.equal(preview.example(key, {[key]: value, MESSAGE_DISPLAY: value}, sample, 'group', defaults).text, sample.body)
     }
     assert(!/[👤🌐📣]/u.test(expected))
     if (group) {
-      assert.equal(expected, `<b><a href="${SENDER_LINK_URL}">通讯录备注</a></b> · <code>自己的群昵称</code>\n正文 😀 [微笑]`)
+      assert.equal(expected, `<a href="${SENDER_LINK_URL}">通讯录备注</a>\n正文 😀 [微笑]`)
       assert(!expected.includes(sample.topic))
     } else if (official) {
-      assert.equal(expected, `<b><a href="${SENDER_LINK_URL}">公众号</a></b>\n正文 😀 [微笑]`)
+      assert.equal(expected, `<a href="${SENDER_LINK_URL}">公众号</a>\n正文 😀 [微笑]`)
     } else {
-      assert.equal(expected, `<b><a href="${SENDER_LINK_URL}">通讯录备注</a></b> · <code>微信昵称</code>\n正文 😀 [微笑]`)
+      assert.equal(expected, '正文 😀 [微笑]')
     }
   }
   assert.equal(preview.example('MESSAGE_DISPLAY', {}, {...sample, alias: '', memberName: ''}, 'group', defaults).text,
-    `<b><a href="${SENDER_LINK_URL}">微信昵称</a></b>\n正文 😀 [微笑]`)
+    `<a href="${SENDER_LINK_URL}">微信昵称</a>\n正文 😀 [微笑]`)
   assert.equal(preview.example('MESSAGE_DISPLAY', {}, {...sample, alias: ''}, 'group', defaults).text,
-    `<b><a href="${SENDER_LINK_URL}">微信昵称</a></b> · <code>自己的群昵称</code>\n正文 😀 [微笑]`)
+    `<a href="${SENDER_LINK_URL}">自己的群昵称</a>\n正文 😀 [微笑]`)
   assert.equal(preview.example('CREATE_ROOM_NAME', {CREATE_ROOM_NAME: ''}, sample, 'group', defaults).text, '')
   assert.equal(preview.message('#[member_name]#[br]#[body]', '', sample.body, '<昵称>'),
     FormatUtils.transformIdentityBodyStr('#[member_name]#[br]#[body]', '', sample.body, '<昵称>'))
@@ -198,7 +199,7 @@ for (const selfMessage of [false, true]) {
     f.message.self = () => selfMessage
     await f.client.onMessage(f.message)
     assert.equal(f.sent.length, 1)
-    assert.equal(f.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">通讯录备注</a></b> · <code>&lt;群内名字&gt; &amp; &quot;明&quot;</code>`)
+    assert.equal(f.sent[0].sender, `<a href="${SENDER_LINK_URL}">通讯录备注</a>`)
     assert.equal(f.sent[0].memberName, '<群内名字> & "明"')
     assert.equal(f.sent[0].content, '正文 😀 [微笑]')
     assert(!f.sent[0].sender.includes('错误收件人'))
@@ -210,7 +211,7 @@ test('member lookup failure does not drop an incoming group message', async t =>
   const f = forwardingFixture()
   f.sender._alias = ''
   await f.client.onMessage(f.message)
-  assert.equal(f.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">微信昵称</a></b>`)
+  assert.equal(f.sent[0].sender, `<a href="${SENDER_LINK_URL}">微信昵称</a>`)
 })
 
 test('group forwarding avoids raw wxid when contact nickname is absent but group member name resolves', async t => {
@@ -219,7 +220,7 @@ test('group forwarding avoids raw wxid when contact nickname is absent but group
   f.sender._alias = ''
   f.sender.name = () => ''
   await f.client.onMessage(f.message)
-  assert.equal(f.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">群内真名</a></b>`)
+  assert.equal(f.sent[0].sender, `<a href="${SENDER_LINK_URL}">群内真名</a>`)
 })
 
 test('resolveSenderLinkPreview disables preview for synthetic sender link and preserves real body URLs', () => {

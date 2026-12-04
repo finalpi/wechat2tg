@@ -2,22 +2,21 @@ import {FormatUtils} from './FormatUtils'
 
 export const SENDER_LINK_URL = 'https://wx.invalid'
 
-const STYLE_H_CONTACT_TEMPLATE = `<b><a href="${SENDER_LINK_URL}">#[alias_first]</a></b>#[ · <code>member_tag</code>]`
-const STYLE_H_OFFICIAL_TEMPLATE = `<b><a href="${SENDER_LINK_URL}">#[name]</a></b>`
-const STYLE_H_ROOM_TEMPLATE = `<b><a href="${SENDER_LINK_URL}">#[alias_first]</a></b>#[ · <code>member_tag</code>]`
+const STYLE_OFFICIAL_TEMPLATE = `<a href="${SENDER_LINK_URL}">#[name]</a>`
+const STYLE_ROOM_TEMPLATE = `<a href="${SENDER_LINK_URL}">#[wechat_name]</a>`
 
 export const MESSAGE_TEMPLATE_DEFAULTS = Object.freeze({
-    CONTACT_MESSAGE: STYLE_H_CONTACT_TEMPLATE,
-    CONTACT_MESSAGE_GROUP: STYLE_H_CONTACT_TEMPLATE,
-    OFFICIAL_MESSAGE: STYLE_H_OFFICIAL_TEMPLATE,
-    OFFICIAL_MESSAGE_GROUP: STYLE_H_OFFICIAL_TEMPLATE,
-    ROOM_MESSAGE: STYLE_H_ROOM_TEMPLATE,
-    ROOM_MESSAGE_GROUP: STYLE_H_ROOM_TEMPLATE,
+    CONTACT_MESSAGE: '',
+    CONTACT_MESSAGE_GROUP: '',
+    OFFICIAL_MESSAGE: STYLE_OFFICIAL_TEMPLATE,
+    OFFICIAL_MESSAGE_GROUP: STYLE_OFFICIAL_TEMPLATE,
+    ROOM_MESSAGE: STYLE_ROOM_TEMPLATE,
+    ROOM_MESSAGE_GROUP: STYLE_ROOM_TEMPLATE,
     MESSAGE_DISPLAY: '#[identity]#[br]#[body]',
 })
 
 export function templateUsesMemberName(template?: string): boolean {
-    return Boolean(template && (template.includes('member_name') || template.includes('member_tag')))
+    return Boolean(template && (template.includes('member_name') || template.includes('member_tag') || template.includes('wechat_name')))
 }
 
 export type MessageTemplateKey = keyof typeof MESSAGE_TEMPLATE_DEFAULTS
@@ -65,7 +64,14 @@ export function resolveMessageTemplates(values: Record<string, unknown>): Record
     const result = {} as Record<MessageTemplateKey, string>
     for (const key of Object.keys(MESSAGE_TEMPLATE_DEFAULTS) as MessageTemplateKey[]) {
         const value = values[key]
-        result[key] = typeof value === 'string' && value.trim() ? value : MESSAGE_TEMPLATE_DEFAULTS[key]
+        if (key === 'MESSAGE_DISPLAY') {
+            result[key] = typeof value === 'string' && value.trim() ? value : MESSAGE_TEMPLATE_DEFAULTS[key]
+        } else if (typeof value === 'string') {
+            // Prefix templates allow explicit empty configuration to disable prefixes.
+            result[key] = value.trim() ? value : ''
+        } else {
+            result[key] = MESSAGE_TEMPLATE_DEFAULTS[key]
+        }
     }
     return result
 }

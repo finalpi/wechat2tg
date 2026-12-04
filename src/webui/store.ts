@@ -61,20 +61,43 @@ function readMessageTemplateMigration(file: string): MessageTemplateMigration {
 }
 
 const LEGACY_ROOM_TEMPLATE = '<b>#[member_name]: </b>'
+const LEGACY_DEFAULT_TEMPLATES = new Set<string>([
+    '<b>#[alias_first]: </b>',
+    '<b>#[name]: </b>',
+    '<b>#[member_name]: </b>',
+    '<b><a href="https://wx.invalid">#[member_name]</a></b>',
+    '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
+    '<b><a href="https://wx.invalid">#[name]</a></b>',
+])
 
 function upgradeRoomLinkTemplates(overrides: Record<string, string>, file: string): Record<string, string> {
     const markerFile = `${file}.message-templates-v2.json`
-    if (fs.existsSync(markerFile)) return overrides
+    let current = overrides
+    if (!fs.existsSync(markerFile)) {
+        let changed = false
+        const updated = {...current}
+        for (const key of ['ROOM_MESSAGE', 'ROOM_MESSAGE_GROUP'] as const) {
+            if (updated[key] === LEGACY_ROOM_TEMPLATE) {
+                updated[key] = MESSAGE_TEMPLATE_DEFAULTS[key]
+                changed = true
+            }
+        }
+        if (changed) writeOverrides(updated, file)
+        writeAtomicJson({version: 2, completed: true}, markerFile)
+        current = updated
+    }
+    const v3Marker = `${file}.message-templates-v3.json`
+    if (fs.existsSync(v3Marker)) return current
     let changed = false
-    const updated = {...overrides}
-    for (const key of ['ROOM_MESSAGE', 'ROOM_MESSAGE_GROUP'] as const) {
-        if (updated[key] === LEGACY_ROOM_TEMPLATE) {
+    const updated = {...current}
+    for (const key of ['CONTACT_MESSAGE', 'CONTACT_MESSAGE_GROUP', 'OFFICIAL_MESSAGE', 'OFFICIAL_MESSAGE_GROUP', 'ROOM_MESSAGE', 'ROOM_MESSAGE_GROUP'] as const) {
+        if (typeof updated[key] === 'string' && LEGACY_DEFAULT_TEMPLATES.has(updated[key])) {
             updated[key] = MESSAGE_TEMPLATE_DEFAULTS[key]
             changed = true
         }
     }
     if (changed) writeOverrides(updated, file)
-    writeAtomicJson({version: 2, completed: true}, markerFile)
+    writeAtomicJson({version: 3, completed: true}, v3Marker)
     return updated
 }
 
@@ -102,6 +125,8 @@ export function migrateMessageTemplates(
     writeAtomicJson({...marker, completed: true}, markerFile)
     const v2Marker = `${file}.message-templates-v2.json`
     if (!fs.existsSync(v2Marker)) writeAtomicJson({version: 2, completed: true}, v2Marker)
+    const v3Marker = `${file}.message-templates-v3.json`
+    if (!fs.existsSync(v3Marker)) writeAtomicJson({version: 3, completed: true}, v3Marker)
     return migrated
 }
 

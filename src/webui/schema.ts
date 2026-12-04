@@ -54,7 +54,12 @@ export const fields: Field[] = [
     runtime('forward', 'deleteAvatarNotices', '自动删除联系人头像更换通知', '微信群绑定的头像通知自动清理。此开关控制联系人头像通知，默认关闭，保存后生效。'),
     runtime('forward', 'deleteTitleNotices', '自动删除名称更改通知', '删除程序更改 Telegram 群名称产生的系统消息。默认关闭，保存后生效。'),
     field('forward', 'language', '机器人语言', '机器人语言。', 'select', {source: 'runtime', options: ['zh-CN', 'en-US']}),
-    ...['CONTACT_MESSAGE', 'OFFICIAL_MESSAGE', 'ROOM_MESSAGE', 'CONTACT_MESSAGE_GROUP', 'OFFICIAL_MESSAGE_GROUP', 'ROOM_MESSAGE_GROUP', 'CREATE_ROOM_NAME', 'CREATE_CONTACT_NAME', 'MESSAGE_DISPLAY'].map((key, i) => field('templates', key, ['联系人消息前缀', '公众号消息前缀', '群聊消息前缀', '联系人绑定群前缀', '公众号绑定群前缀', '群聊绑定群前缀', '自动创建微信群名称', '自动创建联系人群名称', '消息正文格式'][i], key.startsWith('CREATE_') ? '支持 #[…] 占位符。' : '支持 HTML 与 #[…] 占位符；留空用默认格式。', 'textarea')),
+    field('templates', 'CONTACT_MESSAGE_GROUP', '私聊消息前缀', '微信好友发到对应 TG 群/话题时的前缀，支持 HTML 与 #[…] 占位符；留空则不显示前缀。', 'textarea'),
+    field('templates', 'ROOM_MESSAGE_GROUP', '群聊消息前缀', '微信群成员发到对应 TG 群/话题时的前缀，支持 HTML 与 #[…] 占位符；默认按微信规则（备注 > 群昵称 > 微信昵称），留空则不显示前缀。', 'textarea'),
+    field('templates', 'OFFICIAL_MESSAGE_GROUP', '公众号消息前缀', '公众号/服务号发到对应 TG 群/话题时的前缀，支持 HTML 与 #[…] 占位符；留空则不显示前缀。', 'textarea'),
+    field('templates', 'MESSAGE_DISPLAY', '消息正文格式', '决定前缀与正文的拼接方式，支持 HTML 与 #[…] 占位符；留空用默认格式。', 'textarea'),
+    field('templates', 'CREATE_ROOM_NAME', '自动创建微信群名称', '自动新建 TG 群绑定微信群时的群名模板，支持 #[…] 占位符。', 'textarea'),
+    field('templates', 'CREATE_CONTACT_NAME', '自动创建联系人群名称', '自动新建 TG 群绑定微信好友时的群名模板，支持 #[…] 占位符。', 'textarea'),
     field('proxy', 'PROXY_PROTOCOL', 'Telegram 代理协议', '不使用代理时选直连。', 'select', {options: ['', 'socks5', 'http', 'https']}),
     field('proxy', 'PROXY_HOST', '代理主机', 'IP 或域名。'),
     numeric('proxy', 'PROXY_PORT', '代理端口', '代理服务器监听端口。', 1, 65535),
@@ -86,9 +91,12 @@ export const fields: Field[] = [
 fields.find(f => f.key === 'API_ID').required = true
 fields.find(f => f.key === 'aiContextLimit').source = 'runtime'
 
-// Previous WebUI releases could save MQTT settings. Keep loading those values,
-// but exclude them from the public schema and reject new API edits.
+// Previous WebUI releases could save MQTT settings and legacy unbound template keys.
+// Keep loading those values, but exclude them from the public schema and reject new API edits.
 export const persistedFields: Field[] = [...fields,
+    field('templates', 'CONTACT_MESSAGE', '联系人消息前缀', '', 'textarea'),
+    field('templates', 'OFFICIAL_MESSAGE', '公众号消息前缀', '', 'textarea'),
+    field('templates', 'ROOM_MESSAGE', '群聊消息前缀', '', 'textarea'),
     field('mqtt', 'MQTT_ENABLED', '启用 MQTT 通知', '', 'boolean'),
     field('mqtt', 'MQTT_BROKER_URL', 'Broker 地址', ''),
     field('mqtt', 'MQTT_USERNAME', '用户名', ''),

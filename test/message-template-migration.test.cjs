@@ -10,12 +10,12 @@ const {MESSAGE_TEMPLATE_DEFAULTS, resolveMessageTemplates} = require('../dist/ut
 const {readOverrides, writeOverrides, migrateMessageTemplates} = require('../dist/webui/store')
 
 const expectedDefaults = {
-  CONTACT_MESSAGE: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
-  CONTACT_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
-  OFFICIAL_MESSAGE: '<b><a href="https://wx.invalid">#[name]</a></b>',
-  OFFICIAL_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[name]</a></b>',
-  ROOM_MESSAGE: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
-  ROOM_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
+  CONTACT_MESSAGE: '',
+  CONTACT_MESSAGE_GROUP: '',
+  OFFICIAL_MESSAGE: '<a href="https://wx.invalid">#[name]</a>',
+  OFFICIAL_MESSAGE_GROUP: '<a href="https://wx.invalid">#[name]</a>',
+  ROOM_MESSAGE: '<a href="https://wx.invalid">#[wechat_name]</a>',
+  ROOM_MESSAGE_GROUP: '<a href="https://wx.invalid">#[wechat_name]</a>',
   MESSAGE_DISPLAY: '#[identity]#[br]#[body]',
 }
 const keys = Object.keys(expectedDefaults)
@@ -48,9 +48,20 @@ test('message defaults are frozen, undecorated, and use the member directly in g
   assert.deepEqual(resolveMessageTemplates({}), expectedDefaults)
 })
 
-test('missing, empty, whitespace, and non-string message templates fall back to defaults', () => {
-  for (const value of [undefined, null, '', ' \t\r\n ', 0, false, {}, []]) {
+test('missing and non-string templates fall back to defaults, while explicit empty prefixes stay empty', () => {
+  for (const value of [undefined, null, 0, false, {}, []]) {
     assert.deepEqual(resolveMessageTemplates(Object.fromEntries(keys.map(key => [key, value]))), expectedDefaults)
+  }
+  for (const value of ['', ' \t\r\n ']) {
+    assert.deepEqual(resolveMessageTemplates(Object.fromEntries(keys.map(key => [key, value]))), {
+      CONTACT_MESSAGE: '',
+      CONTACT_MESSAGE_GROUP: '',
+      OFFICIAL_MESSAGE: '',
+      OFFICIAL_MESSAGE_GROUP: '',
+      ROOM_MESSAGE: '',
+      ROOM_MESSAGE_GROUP: '',
+      MESSAGE_DISPLAY: expectedDefaults.MESSAGE_DISPLAY,
+    })
   }
   assert.deepEqual(resolveMessageTemplates({UNRELATED: 'ignored'}), expectedDefaults)
 })

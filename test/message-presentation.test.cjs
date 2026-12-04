@@ -26,16 +26,20 @@ test('shared identity rendering honors all six configured prefixes, wrappers, de
     assert.equal(formatMessageIdentity(values,identity),prefix)
     assert.equal(formatMessageText(values,identity,'正文 😀 [微笑]'),`正文 😀 [微笑] | ${prefix} | 群昵称`)
     const blank = {...values,[key]:' \n '}
-    assert.equal(formatMessageIdentity(blank,identity),kind === 'official'
-      ? '<b><a href="https://wx.invalid">昵称 &lt;&amp;&gt;</a></b>'
-      : '<b><a href="https://wx.invalid">备注</a></b> · <code>群昵称</code>')
+    assert.equal(formatMessageIdentity(blank,identity),'')
+    const missing = {...values,[key]:undefined}
+    assert.equal(formatMessageIdentity(missing,identity),kind === 'contact'
+      ? ''
+      : kind === 'official'
+        ? '<a href="https://wx.invalid">昵称 &lt;&amp;&gt;</a>'
+        : '<a href="https://wx.invalid">备注</a>')
   }
 })
 
 test('quote rendering escapes names once, honors body-only rules and retains user-chosen emoji', () => {
   const identity = {kind:'room',name:'<b>恶意</b> & "名"',memberName:'<群昵称>'}
   assert.equal(formatMessageQuote(defaults,identity,'安全 &lt;内容&gt; 😀 [微笑]'),
-    '<blockquote><b><a href="https://wx.invalid">&lt;b&gt;恶意&lt;/b&gt; &amp; &quot;名&quot;</a></b> · <code>&lt;群昵称&gt;</code>\n安全 &lt;内容&gt; 😀 [微笑]</blockquote>')
+    '<blockquote><a href="https://wx.invalid">&lt;群昵称&gt;</a>\n安全 &lt;内容&gt; 😀 [微笑]</blockquote>')
   assert.equal(formatMessageQuote({...defaults,MESSAGE_DISPLAY:'#[body]'},identity,'正文'),'<blockquote>正文</blockquote>')
   assert.equal(formatMessageQuote({...defaults,ROOM_MESSAGE_GROUP:'⭐ #[name]',MESSAGE_DISPLAY:'<blockquote>#[identity]#[br]#[body]</blockquote>'},identity,'正文'),
     '<blockquote>⭐ &lt;b&gt;恶意&lt;/b&gt; &amp; &quot;名&quot;\n正文</blockquote>')

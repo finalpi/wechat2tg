@@ -8,22 +8,32 @@
     const title = (template, alias, name, topic, memberName) => String(template || '').replace(/#\[(.*?)\]/g, (match, part) => {
         const alias_first = alias || name || topic
         const member_name = memberName || name
+        const wechat_name = alias || memberName || name || topic
         const member_tag = member_name && member_name !== alias_first ? member_name : ''
-        const values = {member_tag, member_name, alias_first, alias, name, topic}
-        for (const key of ['member_tag', 'member_name', 'alias_first', 'alias', 'name', 'topic']) {
+        const values = {wechat_name, member_tag, member_name, alias_first, alias, name, topic}
+        for (const key of ['wechat_name', 'member_tag', 'member_name', 'alias_first', 'alias', 'name', 'topic']) {
             if (part.includes(key)) return values[key] ? part.replaceAll(key, () => values[key]) : ''
         }
         return match
     })
-    const message = (template, identity, body, memberName = '') => String(template || '').replace(/#\[(.*?)\]/g, (match, part) => {
-        if (part.includes('member_name')) return memberName ? part.replaceAll('member_name', escapeHtml(memberName)) : ''
-        if (part.includes('identity')) return identity ? part.replaceAll('identity', identity) : ''
-        if (part.includes('body')) return body ? part.replaceAll('body', body) : ''
-        if (part.includes('br')) return part.replaceAll('br', '\n')
-        return match
-    })
+    const message = (template, identity, body, memberName = '') => {
+        let input = String(template || '')
+        if (!identity) input = input.replace(/#\[[^\]]*identity[^\]]*\]#\[br\]/g, '')
+        return input.replace(/#\[(.*?)\]/g, (match, part) => {
+            if (part.includes('member_name')) return memberName ? part.replaceAll('member_name', escapeHtml(memberName)) : ''
+            if (part.includes('identity')) return identity ? part.replaceAll('identity', identity) : ''
+            if (part.includes('body')) return body ? part.replaceAll('body', body) : ''
+            if (part.includes('br')) return part.replaceAll('br', '\n')
+            return match
+        })
+    }
     const example = (key, values, sample, scenario = 'contact', defaults = {}) => {
-        const template = name => typeof values[name] === 'string' && values[name].trim() ? values[name] : defaults[name] || ''
+        const template = name => {
+            const value = values[name]
+            if (name === 'MESSAGE_DISPLAY') return typeof value === 'string' && value.trim() ? value : defaults[name] || ''
+            if (typeof value === 'string') return value.trim() ? value : ''
+            return defaults[name] ?? ''
+        }
         if (key === 'CREATE_CONTACT_NAME') return {text: title(values[key], sample.alias, sample.name, ''), plain: true}
         if (key === 'CREATE_ROOM_NAME') return {text: title(values[key], sample.groupAlias, '', sample.topic), plain: true}
         const prefixKey = key === 'MESSAGE_DISPLAY' ? {contact: 'CONTACT_MESSAGE_GROUP', group: 'ROOM_MESSAGE_GROUP', official: 'OFFICIAL_MESSAGE_GROUP'}[scenario] : key

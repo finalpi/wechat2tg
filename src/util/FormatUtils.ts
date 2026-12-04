@@ -14,9 +14,12 @@ export class FormatUtils{
     static transformTitleStr(inputString: string, alias: string, name: string, topic: string, memberName?: string): string {
         const alias_first = alias || name || topic
         const member_name = memberName || name
+        const wechat_name = alias || memberName || name || topic
         const member_tag = member_name && member_name !== alias_first ? member_name : ''
         inputString = inputString.replace(this.NAME_REGEXP, (match, p1) => {
-            if (p1.includes('member_tag')) {
+            if (p1.includes('wechat_name')) {
+                return wechat_name ? p1.replaceAll('wechat_name', () => wechat_name) : ''
+            } else if (p1.includes('member_tag')) {
                 return member_tag ? p1.replaceAll('member_tag', () => member_tag) : ''
             } else if (p1.includes('member_name')) {
                 return member_name ? p1.replaceAll('member_name', () => member_name) : ''
@@ -37,6 +40,9 @@ export class FormatUtils{
     }
 
     static transformIdentityBodyStr(inputString: string, identity: string, body: string, memberName = ''): string {
+        if (!identity) {
+            inputString = inputString.replace(/#\[[^\]]*identity[^\]]*\]#\[br\]/g, '')
+        }
         inputString = inputString.replace(this.NAME_REGEXP, (match, p1) => {
             if (p1.includes('member_name')) {
                 return memberName ? p1.replaceAll('member_name', () => this.escapeHtml(memberName)) : ''
