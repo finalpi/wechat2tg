@@ -36,6 +36,17 @@ docker run --rm --network=none --entrypoint node \
   wechat2tg-local:slim-verify /tmp/check.cjs
 ```
 
+## v6.1.1-dev.16：与 dev.15 对照
+
+同一台 amd64 主机、相同应用代码与 lockfile，用优化前后的 Dockerfile 分别构建完整镜像，导出 OCI 后统计单平台 manifest 的所有层；不计多架构索引、缓存和证明文件。
+
+| 镜像层合计 | dev.15 | 优化后 | 减少 |
+| --- | ---: | ---: | ---: |
+| gzip 压缩（首次拉取） | 89.68 MiB | 73.82 MiB | 17.7% |
+| 未压缩 | 240.41 MiB | 208.29 MiB | 13.4% |
+
+`scripts/slim-runtime.sh` 在构建阶段剥离 Node、SQLite 和 SILK 不需要的符号，并按包移除测试样本、浏览器专用文件和编译归档。保留动态链接与所有媒体编解码器，不需要容器启动时解包。发布工作流对新层使用 gzip 9，不强制重压共享基础层。已有缓存时实际拉取量可能更小；以上不是 arm64 的测量值。
+
 ## 体积测量口径
 
 在同一台 amd64 主机、同一份应用代码与 lockfile 下分别使用旧 Dockerfile 和多阶段 Dockerfile 构建，比较未压缩镜像层合计。合入 dev.2、更新版本为 dev.3 后的本地复测：

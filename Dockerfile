@@ -92,11 +92,12 @@ RUN npm run build \
            node_modules/gifwrap/test \
            node_modules/@img/sharp-linux-* \
            node_modules/@img/sharp-libvips-linux-* \
+ && sh scripts/slim-runtime.sh /usr/local/bin/node node_modules \
  && find node_modules -type f \( \
       -name '*.d.ts' -o -name '*.d.ts.map' -o -name '*.js.map' \
       -o -name '*.md' -o -name '*.markdown' \
     \) -delete \
- && for f in node_modules/.bin/*; do [ -L "$f" ] && [ ! -e "$f" ] && rm -f "$f"; done; true
+ && for f in node_modules/.bin/*; do if [ -L "$f" ] && [ ! -e "$f" ]; then rm "$f" || exit 1; fi; done
 
 FROM alpine:3.21 AS runtime
 # Only copy the standalone node binary from builder-app so npm/yarn/corepack layers never ship.

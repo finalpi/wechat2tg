@@ -1,5 +1,10 @@
 # v6：单分支、双发行通道
 
+## 开发预览：v6.1.1-dev.16
+
+- 镜像瘦身：剥离 Node、SQLite、SILK 调试符号，移除未使用的浏览器包、测试文件与编译产物。发布时对新镜像层使用 gzip 9，保留现有功能和 gzip 客户端兼容性。
+- Smaller Docker image: strip native binaries, omit build/test assets, and compress new layers with gzip level 9. No media features removed.
+
 ## 开发预览：v6.1.1-dev.15
 
 - 精简媒体依赖：构建镜像时剔除 `fluent-ffmpeg` 的覆盖率报告和 `gifwrap` 的测试图片，保留现有语音、视频和贴纸编解码能力。

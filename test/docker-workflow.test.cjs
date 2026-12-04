@@ -111,7 +111,7 @@ test('architectures build independently on native runners with isolated caches',
   assert.equal(build.name, 'Build ${{ matrix.arch }}')
   assert(!build.steps.some(s => s.uses?.includes('setup-qemu')))
   const push = step('build', 'push').with
-  assert.equal(push.push, true)
+  assert.equal(push.outputs, 'type=registry,compression=gzip,compression-level=9')
   assert.equal(push.platforms, '${{ matrix.platform }}')
   assert.equal(push.tags, '${{ steps.meta.outputs.tags }}')
   assert.match(push['cache-from'], /type=registry,ref=\$\{\{ steps\.meta\.outputs\.cache_ref \}\}/)

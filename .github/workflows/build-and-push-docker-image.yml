@@ -162,7 +162,8 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          push: true
+          # Keep gzip compatible with older Docker/NAS clients.
+          outputs: type=registry,compression=gzip,compression-level=9
           platforms: ${{ matrix.platform }}
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: |
