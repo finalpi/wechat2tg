@@ -1,6 +1,6 @@
 {
   "name": "wechat2tg",
-  "version": "6.1.1-dev.17",
+  "version": "6.1.1",
   "description": "simple kit send wechat message to telegram",
   "main": "app.ts",
   "esModuleInterop": true,
@@ -46,7 +46,7 @@
     "telegraf": "^4.16.3",
     "telegram": "2.21.2",
     "typeorm": "^0.3.24",
-    "wx2tg-puppet": "6.0.18",
+    "wx2tg-puppet": "6.0.20",
     "zod": "^3.25.76"
   },
   "devDependencies": {

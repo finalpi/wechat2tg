@@ -505,7 +505,7 @@ export class WeChatClient extends AbstractClient {
         let wxId
         const room = await msg.room()
         const fromContact = await msg.from()
-        let contact = await msg.from()
+        let contact = fromContact
         const configuration = await this.configurationService.getConfig()
         if (msg.self()) {
             // A solitaire changed by our own account is state, not chatter: without it

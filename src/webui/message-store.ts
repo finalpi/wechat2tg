@@ -272,8 +272,8 @@ export class WebMessageStore {
         if(isNoiseMessage(type,String(msg.text() || ''),String(msg._xml || msg.text() || '')))return
         const outgoing = msg.self()
         const room = await msg.room()
-        const contact = outgoing ? await msg.to() : await msg.from()
         const sender = await msg.from()
+        const contact = outgoing ? await msg.to() : sender
         const rawRoom = [msg.fromId,msg.toId].find(id=>typeof id === 'string' && id.endsWith('@chatroom'))
         const wxId = room?.chatroomId || rawRoom || contact?._wxid || (outgoing ? msg.toId : msg.fromId)
         if (!wxId || !msg.newMsgId || ['undefined','null','0'].includes(String(msg.newMsgId))) return

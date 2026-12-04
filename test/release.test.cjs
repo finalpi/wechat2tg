@@ -2,7 +2,6 @@
 const {test} = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
-const crypto = require('node:crypto')
 const path = require('node:path')
 const {execFileSync} = require('node:child_process')
 const http = require('node:http')
@@ -53,11 +52,12 @@ test('README Compose examples use latest and otherwise match the actual stack', 
   assert(config.includes('syncmessagebusinessuri = "http://wechat2tg:8056/message/callback/{0}"'))
 })
 
-test('vendored artifact matches the lockfile SHA-512', () => {
+test('pinned wx2tg-puppet resolves to the matching official npm registry tarball with SHA-512 integrity', () => {
   const dependency = lock.packages['node_modules/wx2tg-puppet']
-  assert.equal(dependency.resolved, `file:vendor/wx2tg-puppet-${pkg.dependencies['wx2tg-puppet']}.tgz`)
-  const bytes = fs.readFileSync(path.join(root, dependency.resolved.slice(5)))
-  assert.equal('sha512-' + crypto.createHash('sha512').update(bytes).digest('base64'), dependency.integrity)
+  const puppetVersion = pkg.dependencies['wx2tg-puppet']
+  assert.equal(dependency.version, puppetVersion)
+  assert.equal(dependency.resolved, `https://registry.npmjs.org/wx2tg-puppet/-/wx2tg-puppet-${puppetVersion}.tgz`)
+  assert.match(dependency.integrity, /^sha512-[A-Za-z0-9+/]+={0,2}$/)
 })
 
 test('release checks reject a mismatched tag', () => {

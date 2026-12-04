@@ -1,5 +1,11 @@
 # v6：单分支、双发行通道
 
+## 正式版：v6.1.1
+
+- 依赖升级：切换为 npm 官方源正式版 `wx2tg-puppet@6.0.20`（修复企业微信 `@openim` 表情 `tpurl` + `authkey` 下载与 AES-128-CBC 解密；增加群成员详情内存缓存、并发请求合并与 `PushContent` 昵称兜底，修复高并发下企业微信群成员昵称偶发退化为 `@openim` ID 的问题）。
+- 配套协议端：默认 `docker-compose.yml` 升级至 `finalpi/wx2tg-server:v6.0.30`（支持多记录 MMTLS `0x17` 160 KiB 媒体分片加速与毫秒+原子自增 `ClientMsgId`/`ClientImgId` 防同秒碰撞）。
+- 合并 `v6.1.1-dev.1` 至 `v6.1.1-dev.17` 全部改进，并去除单条消息上重复的 `msg.from()` 查询。
+
 ## 开发预览：v6.1.1-dev.17
 
 - 新增 / Added：`/info`（别名 `/member`）只读查看当前绑定的个人资料或微信群及成员。Show the bound contact or group and its members in the current Telegram chat or topic.
