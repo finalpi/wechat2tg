@@ -27,14 +27,18 @@ import {usePwa} from '@/lib/use-pwa'
 import {useWorkspaceRoute,useWorkspaceViewport,editorsAllowReload} from '@/lib/workspace'
 import {telegramLaunch, loadTelegramSDK, connectTelegramAppearance, clearLaunchCredentials} from '@/lib/telegram-mini-app'
 import type {ComposerDraft} from '@/features/message-composer'
-import {ArrowLeftRight, LogOut, MessageSquare, Moon, Sun} from 'lucide-react'
+import {ArrowLeftRight, LogOut, MessageSquare, Moon, RotateCcw, Sun} from 'lucide-react'
 
 type FieldValue = string | number | boolean
 
 const TOKEN_KEY = 'webui-access-token'
 const THEME_KEY = 'webui-theme'
 const launch = telegramLaunch()
-const TEMPLATE_KEYS = ['CONTACT_MESSAGE', 'OFFICIAL_MESSAGE', 'ROOM_MESSAGE', 'CONTACT_MESSAGE_GROUP', 'OFFICIAL_MESSAGE_GROUP', 'ROOM_MESSAGE_GROUP', 'CREATE_ROOM_NAME', 'CREATE_CONTACT_NAME', 'MESSAGE_DISPLAY']
+const CREATE_TEMPLATE_DEFAULTS: Record<string, string> = {
+  CREATE_ROOM_NAME: '#[alias_first]',
+  CREATE_CONTACT_NAME: '#[alias]#[[name]]',
+}
+const TEMPLATE_KEYS = ['CONTACT_MESSAGE_GROUP', 'OFFICIAL_MESSAGE_GROUP', 'ROOM_MESSAGE_GROUP', 'CREATE_ROOM_NAME', 'CREATE_CONTACT_NAME', 'MESSAGE_DISPLAY']
 
 function Auth({onAuthed}: {onAuthed: (token: string) => void}) {
   const [token, setToken] = useState('')
@@ -258,10 +262,40 @@ function Workspace({token, theme, onToggleTheme, onLogout, miniApp = false}: {
   const aiModelField = snapshot?.fields.find(field => field.key === 'AI_MODEL')
   const aiUrl = aiUrlField ? String(currentValue(aiUrlField) ?? '') : ''
   const aiModel = aiModelField ? String(currentValue(aiModelField) ?? '') : ''
+  const templateDefaults: Record<string, string> = {
+    ...CREATE_TEMPLATE_DEFAULTS,
+    ...(snapshot?.templateDefaults || {}),
+  }
   const templateValues: Record<string, string> = {}
   for (const key of TEMPLATE_KEYS) {
     const raw = Object.prototype.hasOwnProperty.call(draft, key) ? draft[key] : snapshot?.values[key]
-    templateValues[key] = typeof raw === 'string' && raw.trim() ? raw : snapshot?.templateDefaults?.[key] || ''
+    if (key === 'MESSAGE_DISPLAY') {
+      templateValues[key] = typeof raw === 'string' && raw.trim() ? raw : templateDefaults[key] || ''
+    } else if (typeof raw === 'string') {
+      templateValues[key] = raw.trim() ? raw : ''
+    } else {
+      templateValues[key] = templateDefaults[key] ?? ''
+    }
+  }
+  const canResetTemplates = active === 'templates' && Boolean(snapshot && !snapshot.demo) && fields.some(f => {
+    if (snapshot?.envOverridden?.includes(f.key)) return false
+    const expected = templateDefaults[f.key] ?? ''
+    return String(currentValue(f) ?? '') !== expected
+  })
+  const resetTemplateDefaults = () => {
+    if (!snapshot || busy || snapshot.demo) return
+    setToast('已还原为默认配置，点击「保存」生效。')
+    setDraft(prev => {
+      const next = {...prev}
+      for (const f of fields) {
+        if (snapshot.envOverridden?.includes(f.key)) continue
+        const expected = templateDefaults[f.key] ?? ''
+        const saved = snapshot.values[f.key] ?? ''
+        if (expected === saved) delete next[f.key]
+        else next[f.key] = expected
+      }
+      return next
+    })
   }
 
   return (
@@ -300,8 +334,13 @@ function Workspace({token, theme, onToggleTheme, onLogout, miniApp = false}: {
             <McpPanel token={token} />
           ) : (
             <Card>
-              <CardHeader>
+              <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
                 <CardTitle>{activeGroup?.label}</CardTitle>
+                {active === 'templates' && !snapshot.demo && (
+                  <Button variant="outline" size="sm" disabled={busy || !canResetTemplates} onClick={resetTemplateDefaults}>
+                    <RotateCcw className="size-3.5" /> 还原默认
+                  </Button>
+                )}
               </CardHeader>
               <CardContent className="flex flex-col gap-6">
                 {active === 'forward' && !snapshot.demo && <TelegramEmojiStatus token={token} />}
