@@ -31,6 +31,7 @@ import {handleTelegramDisplayCommand} from '../util/TelegramDisplayCommand'
 import {Message} from '../entity/Message'
 import {MessageService} from '../service/MessageService'
 import {FileUtils} from '../util/FileUtils'
+import {WECHAT_LARGE_FILE_MAX_BYTES} from '../util/WechatLargeFile'
 import sharp from 'sharp'
 import {ConverterHelper} from '../util/FfmpegUtils'
 import * as path from 'node:path'
@@ -61,6 +62,7 @@ import {ChatHistoryAttachment, getChatHistory, NestedChatHistory, RecordLayout} 
 import {prepareRecordMessage,loadRecordPreview} from '../util/TelegramRecordMessage'
 import {MessageTypeUtils} from '../util/MessageTypeUtils'
 import {downloadWechatMedia,storedFileTalker} from '../util/WechatFileDownload'
+import {buildTransferProgressText, TransferProgressTracker} from '../util/TransferProgress'
 import {parseWechatFileMeta} from '../util/WechatFileNotice'
 import {hasWechatPackFallback,inspectTelegramTextForWechat,TelegramTextEntity} from '../util/TelegramTextUtils'
 import {TelegramIngressEmojiHistory} from '../util/TelegramIngressEmojiHistory'
@@ -93,7 +95,11 @@ const TELEGRAM_BOT_API_UPLOAD_LIMIT = 50 * 1024 * 1024
 const TELEGRAM_BOT_API_DOWNLOAD_LIMIT = 20 * 1024 * 1024
 const TELEGRAM_MT_UPLOAD_NO_PROGRESS_TIMEOUT_MS = 120_000
 const TELEGRAM_MT_UPLOAD_MAX_TIMEOUT_MS = 30 * 60_000
-const TELEGRAM_MT_UPLOAD_WORKERS = 4
+const TELEGRAM_MT_UPLOAD_WORKERS = (() => {
+    const parsed = Number.parseInt(String(process.env.TG_LARGE_FILE_UPLOAD_WORKERS || ''), 10)
+    if (!Number.isFinite(parsed) || parsed < 1) return 6
+    return Math.min(12, parsed)
+})()
 const TELEGRAM_MT_UPLOAD_PART_SIZE = 512 * 1024
 const TELEGRAM_MT_UPLOAD_FOREGROUND_YIELD_MAX_MS = 10_000
 const TELEGRAM_GLOBAL_SEND_INTERVAL_MS = 100
@@ -641,7 +647,8 @@ export class TelegramBotClient extends AbstractClient {
                         file,caption,replyTo:message.param?.reply_id ?? message.threadId,topMsgId:message.threadId,
                         parseMode:'html',forceDocument:true,workers:TELEGRAM_MT_UPLOAD_WORKERS,progressCallback,
                     })
-                }
+                },
+                message.file?.onUploadProgress
             ),()=>true,'mtproto',(message,caption)=>botMTPClient.client.editMessage(inputPeer,{message:message.id,text:caption,parseMode:'html'})), {background: true})
             if(!Number.isSafeInteger(result?.id) || result.id <= 0)throw new Error('Missing Telegram document receipt')
             return {message_id: result.id}
@@ -772,7 +779,8 @@ export class TelegramBotClient extends AbstractClient {
     private async runTelegramUploadWithTimeout<T>(
         fileName: string,
         totalSize: number,
-        uploadFn: (progressCallback: ((progress: number) => void) & { isCanceled?: boolean }) => Promise<T>
+        uploadFn: (progressCallback: ((progress: number) => void) & { isCanceled?: boolean }) => Promise<T>,
+        onUploadProgress?: (uploaded: number, total: number) => void
     ): Promise<T> {
         let timeoutId: NodeJS.Timeout | undefined
         const startedAt = Date.now()
@@ -782,7 +790,9 @@ export class TelegramBotClient extends AbstractClient {
         const progressCallback: ((progress: number) => void) & { isCanceled?: boolean } = (progress: number) => {
             const now = Date.now()
             lastProgressAt = now
-            const percent = Math.max(0, Math.min(100, Math.round(Number(progress || 0) * 100)))
+            const ratio = Math.max(0, Math.min(1, Number(progress || 0)))
+            const percent = Math.round(ratio * 100)
+            onUploadProgress?.(Math.round(ratio * totalSize), totalSize)
             if (percent >= lastPercent + 25 || (percent > lastPercent && now - lastLogAt >= 30_000)) {
                 lastPercent = percent
                 lastLogAt = now
@@ -1867,13 +1877,58 @@ export class TelegramBotClient extends AbstractClient {
                 fileSize = ctx.message[fileType][ctx.message[fileType].length - 1].file_size
             }
             if (fileSize && fileSize > TELEGRAM_BOT_API_DOWNLOAD_LIMIT) {
+                const bot = TelegramBotClient.getSpyClient('botClient').client as Telegraf
+                const threadId = this.currentThread(ctx)
+                if (fileSize > WECHAT_LARGE_FILE_MAX_BYTES) {
+                    this.logger.warn(`Telegram 文件超过微信发送上限 (512MB)，跳过下载: messageId=${ctx.message.message_id}, fileName=${fileName}, fileSize=${this.formatBytes(fileSize)}`)
+                    await this.sendTelegramRequest(ctx.chat.id, () => bot.telegram.sendMessage(
+                        ctx.chat.id,
+                        `文件超过微信 512MB 发送上限，无法发送到微信\n${fileName}`,
+                        {
+                            message_thread_id: threadId,
+                            reply_parameters: {message_id: ctx.message.message_id}
+                        }
+                    )).catch(() => undefined)
+                    return
+                }
                 // 配置了大文件发送则发送大文件
                 const cachePath = this.getTelegramLargeFileCachePath(ctx.chat.id, ctx.message.message_id, fileName)
                 this.logger.info(`收到 Telegram 大文件，开始下载: messageId=${ctx.message.message_id}, chatId=${ctx.chat.id}, fileName=${fileName}, fileSize=${this.formatBytes(fileSize)}, cachePath=${cachePath}`)
-                const progressEditor = this.createLargeFileProgressEditor(ctx, fileName, fileSize)
+                const progress = new TransferProgressTracker({
+                    chatId: ctx.chat.id,
+                    sendMessage: async text => {
+                        const sent = await this.sendTelegramRequest(ctx.chat.id, () => bot.telegram.sendMessage(ctx.chat.id, text, {
+                            message_thread_id: threadId,
+                            reply_parameters: {message_id: ctx.message.message_id}
+                        }))
+                        return sent?.message_id
+                    },
+                    editMessage: async (msgId, text) => {
+                        await this.sendTelegramRequest(ctx.chat.id, () => bot.telegram.editMessageText(ctx.chat.id, msgId, undefined, text))
+                    },
+                    deleteMessage: async msgId => {
+                        await this.sendTelegramRequest(ctx.chat.id, () => bot.telegram.deleteMessage(ctx.chat.id, msgId))
+                    },
+                    onError: (stage, error) => {
+                        this.logger.warn(`大文件进度消息 ${stage} 失败: messageId=${ctx.message.message_id}, fileName=${fileName}, error=${(error as any)?.message || error}`)
+                    }
+                })
                 const downloadPromise = this.readTelegramLargeFileCache(cachePath, fileSize).then(cachedBuffer => {
                     if (cachedBuffer) return cachedBuffer
-                    return FileUtils.getInstance().downloadLargeFile(ctx.message.message_id, ctx.chat.id).then(async buff => {
+                    return FileUtils.getInstance().downloadLargeFile(
+                        ctx.message.message_id,
+                        ctx.chat.id,
+                        p => {
+                            progress.update('tg-download', p.percent, buildTransferProgressText({
+                                stageLabel: '正在从 Telegram 下载…',
+                                percent: p.percent,
+                                transferredBytes: p.downloaded,
+                                totalBytes: p.total || fileSize,
+                                fileName,
+                            }))
+                        },
+                        {beforePart: () => this.waitForForegroundTelegramIdle()}
+                    ).then(async buff => {
                         if (buff) {
                             const buffer = Buffer.isBuffer(buff) ? buff : Buffer.from(buff)
                             await this.writeTelegramLargeFileCache(cachePath, buffer)
@@ -1886,33 +1941,51 @@ export class TelegramBotClient extends AbstractClient {
                     if (buff) {
                         const buffer = Buffer.isBuffer(buff) ? buff : Buffer.from(buff)
                         this.logger.info(`Telegram 大文件下载完成，准备发送到微信: messageId=${ctx.message.message_id}, fileName=${fileName}, bufferSize=${this.formatBytes(buffer.length)}`)
+                        progress.update('wx-upload', 0, buildTransferProgressText({
+                            stageLabel: '正在发送到微信…',
+                            percent: 0,
+                            transferredBytes: 0,
+                            totalBytes: buffer.length,
+                            fileName,
+                        }))
                         baseMessage.content = fileName
                         baseMessage.file = {
                             fileName: fileName,
                             file: buffer,
+                            onUploadProgress: (uploaded, total) => {
+                                const effectiveTotal = total || buffer.length
+                                const pct = effectiveTotal > 0 ? Math.min(95, Math.round((uploaded / effectiveTotal) * 85)) : 0
+                                progress.update('wx-upload', pct, buildTransferProgressText({
+                                    stageLabel: uploaded >= effectiveTotal ? '正在提交微信服务器…' : '正在发送到微信…',
+                                    percent: pct,
+                                    transferredBytes: uploaded,
+                                    totalBytes: effectiveTotal,
+                                    fileName,
+                                }))
+                            },
                         }
                         TelegramBotClient.getSpyClient('wxClient').sendMessage(baseMessage)
-                            .then(success => {
+                            .then(async success => {
                                 this.logger.info(`Telegram 大文件已提交微信发送: messageId=${ctx.message.message_id}, fileName=${fileName}`)
                                 if (success === false) {
-                                    progressEditor.update(`发送到微信失败，已保留缓存，可重新发送避免重复下载\n${fileName}`)
+                                    await progress.finishFailure(`发送到微信失败，已保留缓存，可重新发送避免重复下载\n${fileName}`)
                                 } else {
                                     void this.deleteTelegramLargeFileCache(cachePath)
-                                    progressEditor.update(`已提交微信发送\n${fileName}`)
+                                    await progress.finishSuccess()
                                 }
                             })
-                            .catch(err => {
+                            .catch(async err => {
                                 this.logger.error(`Telegram 大文件提交微信发送失败: messageId=${ctx.message.message_id}, fileName=${fileName}`, err)
-                                progressEditor.update(`发送到微信失败，已保留缓存，可重新发送避免重复下载\n${fileName}\n${err?.message || err}`)
+                                await progress.finishFailure(`发送到微信失败，已保留缓存，可重新发送避免重复下载\n${fileName}\n${err?.message || err}`)
                             })
                     } else {
                         this.logger.warn(`Telegram 大文件下载返回空内容: messageId=${ctx.message.message_id}, fileName=${fileName}`)
-                        void progressEditor.update(`下载失败\n${fileName}`)
+                        void progress.finishFailure(`下载失败\n${fileName}`)
                     }
                 }).catch(err => {
                     this.logger.error(`Telegram 大文件下载失败: messageId=${ctx.message.message_id}, fileName=${fileName}`, err)
                     this.logError('use telegram api download file error: ' + err)
-                    void progressEditor.update(`下载失败\n${fileName}`)
+                    void progress.finishFailure(`下载失败\n${fileName}`)
                 })
                 return
             }
@@ -3926,19 +3999,51 @@ export class TelegramBotClient extends AbstractClient {
             ? String(callbackMessage?.['text'] || fallbackBase).split(/\n(?:⏳ |下载失败:|✅ )/)[0] || fallbackBase
             : fallbackBase
         const retryMarkup = {inline_keyboard:[[{text:'重试下载',callback_data:`${fileCard ? 'wfd' : 'wmr'}:${wxMsgId}`}]]}
-        await this.editWechatMediaRetryMessage(ctx, `${baseText}\n⏳ 正在从微信下载文件…`, false).catch(() => undefined)
+        const progress = new TransferProgressTracker({
+            chatId: storedMessage.chatId,
+            existingMessageId: replyToMessageId,
+            editMessage: async (_msgId, text) => {
+                await this.editWechatMediaRetryMessage(ctx, text, false)
+            },
+            deleteMessage: async msgId => {
+                await ctx.telegram.deleteMessage(storedMessage.chatId, msgId)
+            },
+            onError: (stage, error) => {
+                this.logger.warn(`微信文件下载进度消息 ${stage} 失败: wxMsgId=${wxMsgId}, error=${(error as any)?.message || error}`)
+            }
+        })
+        progress.update('wx-download', 0, buildTransferProgressText({
+            prefix: baseText,
+            stageLabel: '正在从微信下载…',
+            percent: 0,
+        }), true)
         try {
             const wxMessage = this.buildWechatRetryMessage(storedMessage)
             const wx = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
             const account = wx?.wxInfo?.wxid
             const talker = storedFileTalker(account,storedMessage.conversationWxId,storedMessage.wxSenderId,storedMessage.toWxid)
-            const filebox = await downloadWechatMedia(wxMessage,account,talker,config.BASE_API)
+            const filebox = await downloadWechatMedia(wxMessage,account,talker,config.BASE_API,(downloaded,total)=>{
+                const pct = total > 0 ? Math.round((downloaded / total) * 100) : 0
+                progress.update('wx-download', pct, buildTransferProgressText({
+                    prefix: baseText,
+                    stageLabel: '正在从微信下载…',
+                    percent: pct,
+                    transferredBytes: downloaded,
+                    totalBytes: total,
+                }))
+            })
             if (!filebox) {
                 throw new Error('下载结果为空')
             }
 
             const fileBuffer = await filebox.toBuffer()
-            await this.editWechatMediaRetryMessage(ctx, `${baseText}\n⏳ 正在上传到 Telegram…`, false).catch(() => undefined)
+            progress.update('tg-upload', 0, buildTransferProgressText({
+                prefix: baseText,
+                stageLabel: '正在上传到 Telegram…',
+                percent: 0,
+                transferredBytes: 0,
+                totalBytes: fileBuffer.length,
+            }))
             const sent = await this.sendWechatRetryFile(storedMessage.chatId, fileBuffer, {
                 retryWxMsgId:wxMsgId,
                 noticeMessageId:replyToMessageId,
@@ -3947,20 +4052,32 @@ export class TelegramBotClient extends AbstractClient {
                 fileName: filebox.name,
                 fileType: this.wxTypeToTgFileType(wxMessage.type()),
                 caption: storedMessage.sender,
-                replyToMessageId: fileCard ? undefined : replyToMessageId
+                replyToMessageId: fileCard ? undefined : replyToMessageId,
+                onUploadProgress: (uploaded, total) => {
+                    const effectiveTotal = total || fileBuffer.length
+                    const pct = effectiveTotal > 0 ? Math.round((uploaded / effectiveTotal) * 100) : 0
+                    progress.update('tg-upload', pct, buildTransferProgressText({
+                        prefix: baseText,
+                        stageLabel: '正在上传到 Telegram…',
+                        percent: pct,
+                        transferredBytes: uploaded,
+                        totalBytes: effectiveTotal,
+                    }))
+                }
             })
             // Once Telegram has acknowledged delivery, a bookkeeping/edit error
             // must never turn it back into a retryable file send.
             await this.messageService.createOrUpdate(Object.assign(storedMessage,{type:1,tgBotMsgId:Number(sent.message_id)}))
                 .catch(()=>this.logger.warn(`重试文件已送达，但回执保存失败: wxMsgId=${wxMsgId}`))
-            if (replyToMessageId) {
-                await ctx.telegram.deleteMessage(storedMessage.chatId, replyToMessageId).catch(() =>
-                    this.editWechatMediaRetryMessage(ctx, `${baseText}\n✅ 文件已发送`, false).catch(() => undefined)
-                )
+            const deleted = await progress.finishSuccess()
+            if (!deleted && replyToMessageId) {
+                await this.editWechatMediaRetryMessage(ctx, `${baseText}\n✅ 文件已发送`, false).catch(() => undefined)
             }
         } catch (e) {
             if(e instanceof TelegramUploadResultUnknownError)throw e
-            await this.editWechatMediaRetryMessage(ctx, `${baseText}\n下载失败: ${e?.message || e}`, true, retryMarkup).catch(() => undefined)
+            await progress.finishFailure('', async () => {
+                await this.editWechatMediaRetryMessage(ctx, `${baseText}\n下载失败: ${e?.message || e}`, true, retryMarkup).catch(() => undefined)
+            })
             throw e
         }
     }
@@ -4002,6 +4119,7 @@ export class TelegramBotClient extends AbstractClient {
         noticeMessageId?: number
         useDedicatedUploadNotice?: boolean
         retryWxMsgId?: string
+        onUploadProgress?: (uploaded: number, total: number) => void
     }) {
         if (['document', 'video', 'audio'].includes(options.fileType) && fileBuffer.length > TELEGRAM_BOT_API_UPLOAD_LIMIT) {
             const noticeId = !options.useDedicatedUploadNotice
@@ -4020,7 +4138,8 @@ export class TelegramBotClient extends AbstractClient {
                 file: {
                     fileName: options.fileName,
                     file: fileBuffer,
-                    sendType: options.fileType
+                    sendType: options.fileType,
+                    onUploadProgress: options.onUploadProgress,
                 },
                 param: {
                     reply_id: options.replyToMessageId,

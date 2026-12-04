@@ -26,6 +26,7 @@ export default interface BaseMessage {
         // 发送的类型
         sendType?: 'animation' | 'document' | 'audio' | 'photo' | 'video' | 'voice',
         duration?: number,
+        onUploadProgress?: (uploaded: number, total: number) => void,
     },
     // 名片微信id
     businessCardId?: string,

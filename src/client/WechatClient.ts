@@ -39,6 +39,8 @@ import {quoteXML,sendQuote} from '../webui/quotes'
 import {revokeWechat} from '../webui/revoke'
 import {withNativeWechatReceipt} from '../webui/wechat-receipt'
 import {sendWechatLocation} from '../util/WechatLocation'
+import {sendWechatLargeFile, shouldUseWechatLargeFileUpload} from '../util/WechatLargeFile'
+import {tryDownloadWechatTpMedia, type TpMediaKind} from '../util/WechatTpMedia'
 import {getWechatCallStatus, formatWechatCallStatus} from '../util/WechatCallStatus'
 import {isSameTelegramDestination} from '../util/TelegramTopicUtils'
 import {WechatAccountClassificationService} from '../service/WechatAccountClassificationService'
@@ -361,6 +363,17 @@ export class WeChatClient extends AbstractClient {
                 })
             } else {
                 file = FileBox.fromBuffer(message.file.file, message.file.fileName)
+            }
+            if (shouldUseWechatLargeFileUpload(wireType, message.file.file.length)) {
+                const selfId = this._wxInfo?.wxid
+                if (!selfId) throw new Error('wechatOffline')
+                this.logger.info(`通过微信大文件 CDN 通道发送: tgMsgId=${message.id}, toWxid=${binding.wxId}, fileName=${message.file.fileName}, size=${this.formatBytes(message.file.file.length)}`)
+                if (journal) release = await this.recordTelegramJournal(() => journal.attempt(entry, {wireType, appType}), () => undefined)
+                attempted = true
+                const result = await sendWechatLargeFile(binding.wxId, selfId, message.file.fileName, message.file.file, config.SEND_TO_WX_TIMEOUT, undefined, message.file.onUploadProgress)
+                if (journal) await this.recordTelegramJournal(() => journal.complete(entry, result, {wireType, appType}), undefined)
+                await this.saveTelegramWechatReceipt(context, message, result, 'file')
+                return true
             }
             const destination = binding.type === 0 ? await this.client.Contact.find({id:binding.wxId}) : await this.client.Room.find({id:binding.wxId})
             if(!destination)throw new Error('recipientMissing')
@@ -833,7 +846,11 @@ export class WeChatClient extends AbstractClient {
             case WxMessage.Type.Voice:
                 try {
                     this.logger.debug(`开始下载微信媒体文件: type=${msg.type()}`)
-                    filebox = await msg.toFileBox()
+                    const tpKind: TpMediaKind | undefined = msg.type() === WxMessage.Type.Image ? 'image'
+                        : msg.type() === WxMessage.Type.Video ? 'video'
+                        : msg.type() === WxMessage.Type.Emoji ? 'emoji'
+                        : undefined
+                    filebox = (tpKind ? await tryDownloadWechatTpMedia(msg._xml || msg.text() || '', tpKind) : undefined) || await msg.toFileBox()
                     if(!filebox)throw new Error('下载结果为空')
                     fileBuff = await filebox.toBuffer()
                     this.logger.debug(`微信媒体文件下载完成: type=${msg.type()}`)

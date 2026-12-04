@@ -21,6 +21,29 @@ test('binary file reader refuses truncation, excess bytes and checksum mismatche
   for(const [length,hash] of [[data.length - 1,md5],[data.length + 1,md5],[data.length,'0'.repeat(32)]])await assert.rejects(readBinaryFile(Readable.from([data]),length,hash))
   assert.deepEqual(await readBinaryFile(Readable.from([data.subarray(0,3),data.subarray(3)]),data.length,md5),data)
 })
+test('files > 5 MiB with CDN metadata use binary application/octet-stream and emit progress',async()=>{
+  const payload = Buffer.alloc(6 * 1024 * 1024, 0x5a)
+  const md5 = createHash('md5').update(payload).digest('hex')
+  const msg = {
+    type:()=>'file',
+    newMsgId:'9012345678901234568',
+    _xml:`<msg><appmsg><type>6</type><title>fast6m.bin</title><md5>${md5}</md5><appattach><totallen>${payload.length}</totallen><cdnattachurl>3057020100044b</cdnattachurl><aeskey>00112233445566778899aabbccddeeff</aeskey></appattach></appmsg></msg>`
+  }
+  const accepts = []
+  const progress = []
+  await withServer((req,res)=>{
+    accepts.push(req.headers.accept)
+    res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':payload.length})
+    res.end(payload)
+  },async url=>{
+    const box = await downloadWechatMedia(msg,'account','peer',url,(done,total)=>progress.push([done,total]))
+    const out = await box.toBuffer()
+    assert.equal(out.length,payload.length)
+    assert.equal(createHash('md5').update(out).digest('hex'),md5)
+  })
+  assert.deepEqual(accepts,['application/octet-stream'])
+  assert(progress.length > 0 && progress.at(-1)[0] === payload.length)
+})
 for(const legacy of [false,true])test(`${legacy ? 'legacy JSON' : 'binary'} HTTP attachment at 276 MiB matches length and MD5`,{skip:process.env.TEST_LARGE_WECHAT_FILE !== '1'},async()=>{
   const piece = Buffer.alloc(3 * 128 * 1024,0x42),digest = createHash('md5')
   function* chunks(){for(let i = 0;i < size;i += piece.length)yield piece.subarray(0,Math.min(piece.length,size - i))}

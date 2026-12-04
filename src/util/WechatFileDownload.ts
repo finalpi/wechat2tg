@@ -5,16 +5,18 @@ import {pipeline} from 'node:stream/promises'
 import {parser} from 'stream-json'
 import {XMLParser} from 'fast-xml-parser'
 import type {Message} from 'wx2tg-puppet'
+import {tryDownloadWechatTpMedia, type TpMediaKind} from './WechatTpMedia'
 
+const FAST_CDN_FILE_THRESHOLD = 5 * 1024 * 1024
 const LARGE_FILE = 80 * 1024 * 1024
 const LEGACY_FRAME_BYTES = 256 * 1024 * 1024
 const MAX_WECHAT_FILE_BYTES = 2 * 1024 * 1024 * 1024
 const xmlParser = new XMLParser({parseTagValue:false})
-interface FileMeta {size:number;md5?:string}
+interface FileMeta {size:number;md5?:string;onProgress?:(downloaded:number,total:number)=>void}
 
 /** Decode only Data.Image / Data.FileData, not diagnostics, thumbnails or keys.
  * Stream the JSON string rather than materializing hundreds of MB of base64. */
-export async function decodeFileResponse(source:Readable,{size,md5}:FileMeta):Promise<Buffer> {
+export async function decodeFileResponse(source:Readable,{size,md5,onProgress}:FileMeta):Promise<Buffer> {
     if(!Number.isSafeInteger(size) || size < 1 || size > MAX_WECHAT_FILE_BYTES)throw new Error('微信文件大小无效')
     let wire = 0,depth = 0,key = '',inData = false,reading = false,success = false,code = '',offset = 0,carry = '',padded = false
     let output:Buffer|undefined
@@ -47,6 +49,7 @@ export async function decodeFileResponse(source:Readable,{size,md5}:FileMeta):Pr
                             const bytes = Buffer.from(part,'base64')
                             if(offset + bytes.length > size)throw invalid()
                             bytes.copy(output,offset);offset += bytes.length
+                            onProgress?.(offset,size)
                         }
                         carry = data.slice(n)
                     }
@@ -86,7 +89,7 @@ export function storedFileTalker(account:string,conversation:string,sender:strin
 
 // One pre-sized buffer for the existing upload/outbox interface. Never accept
 // unknown-length, truncated, oversized or corrupt bytes as a complete file.
-export async function readBinaryFile(source:Readable,size:number,md5:string):Promise<Buffer> {
+export async function readBinaryFile(source:Readable,size:number,md5:string,onProgress?:(downloaded:number,total:number)=>void):Promise<Buffer> {
     if(!Number.isSafeInteger(size) || size < 1 || size > MAX_WECHAT_FILE_BYTES || !/^[a-f0-9]{32}$/i.test(md5)){
         source.destroy();throw new Error('微信文件大小或 MD5 无效')
     }
@@ -95,19 +98,37 @@ export async function readBinaryFile(source:Readable,size:number,md5:string):Pro
     for await(const chunk of source){
         if(!Buffer.isBuffer(chunk) || offset + chunk.length > size)throw new Error('微信文件长度不符')
         chunk.copy(output,offset);digest.update(chunk);offset += chunk.length
+        onProgress?.(offset,size)
     }
     if(offset !== size)throw new Error('微信文件长度不符')
     if(digest.digest('hex') !== md5.toLowerCase())throw new Error('微信文件 MD5 校验失败')
     return output
 }
 
-export async function downloadWechatMedia(msg:Message,account:string,talker:string,baseURL:string) {
+export async function downloadWechatMedia(
+    msg:Message,
+    account:string,
+    talker:string,
+    baseURL:string,
+    onProgress?:(downloaded:number,total:number)=>void
+) {
+    const xml = wechatFileXml(msg)
+    const msgType = String(msg.type() || '').toLowerCase()
+    const tpKind: TpMediaKind | undefined = msgType === 'file' ? 'file' : msgType === 'image' ? 'image' : msgType === 'video' ? 'video' : msgType === 'emoji' ? 'emoji' : undefined
+    if(tpKind){
+        const tpMedia = await tryDownloadWechatTpMedia(xml,tpKind,undefined,onProgress)
+        if(tpMedia)return tpMedia
+    }
     if(msg.type() !== 'file')return msg.toFileBox()
-    const xml = wechatFileXml(msg),app = xmlParser.parse(xml)?.msg?.appmsg
+    const app = xmlParser.parse(xml)?.msg?.appmsg
     const size = Number(app?.appattach?.totallen)
-    if(!(size > LARGE_FILE))return msg.toFileBox()
+    const rawHash = String(app?.md5 || app?.appattach?.filemd5 || '').trim()
+    const hasValidMd5 = /^[0-9a-f]{32}$/i.test(rawHash)
+    const hasDirectCdnMeta = Boolean(String(app?.appattach?.cdnattachurl || '').trim() && String(app?.appattach?.aeskey || '').trim() && hasValidMd5)
+    const useDirectDownload = size > LARGE_FILE || (size > FAST_CDN_FILE_THRESHOLD && hasDirectCdnMeta)
+    if(!useDirectDownload)return msg.toFileBox()
     if(!Number.isSafeInteger(size) || size > MAX_WECHAT_FILE_BYTES)throw new Error('微信文件大小无效')
-    const binary = size > LEGACY_FRAME_BYTES - 64 * 1024
+    const binary = hasValidMd5 && (size > LEGACY_FRAME_BYTES - 64 * 1024 || hasDirectCdnMeta)
     const body = fileMessageRequest(account,talker,msg.newMsgId,xml,msg._msgId)
     if(!baseURL)throw new Error('微信服务端未配置')
     let buffer:Buffer
@@ -115,15 +136,14 @@ export async function downloadWechatMedia(msg:Message,account:string,talker:stri
         const response = await axios.post<Readable>(baseURL.replace(/\/+$/,'') + '/Tools/DownloadFileMessage',body,{
             headers:{'Content-Type':'application/json',Accept:binary ? 'application/octet-stream' : 'application/json'},timeout:180000,signal:AbortSignal.timeout(600000),maxRedirects:0,responseType:'stream',
         })
-        const hash = app.md5 || app.appattach.filemd5
         if(binary && response.headers['content-type']?.split(';')[0] === 'application/octet-stream'){
             if(response.status !== 200 || Number(response.headers['content-length']) !== size){
                 response.data.destroy();throw new Error('微信文件长度不符')
             }
-            buffer = await readBinaryFile(response.data,size,hash)
+            buffer = await readBinaryFile(response.data,size,rawHash,onProgress)
         }else{
             // Some servers ignore Accept and return valid JSON/base64 even for large files.
-            buffer = await decodeFileResponse(response.data,{size,md5:/^[0-9a-f]{32}$/i.test(hash) ? hash : undefined})
+            buffer = await decodeFileResponse(response.data,{size,md5:hasValidMd5 ? rawHash : undefined,onProgress})
         }
     } catch(error){
         // Axios errors may contain the entire XML and CDN credentials.
