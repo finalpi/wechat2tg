@@ -69,10 +69,11 @@ test('validation only checks release metadata and skips slow CI test setup', () 
   assert.match(meta.run, /node scripts\/check-version\.cjs/)
 })
 
-test('local pre-push hook gates v6.* tag pushes with version check and npm test', () => {
+test('local pre-push hook checks version for v6.* tags and runs tests only for stable (non-dev) tags', () => {
   const hookPath = path.join(root, '.githooks/pre-push')
   const hook = fs.readFileSync(hookPath, 'utf8')
   assert.match(hook, /refs\/tags\/v6\.\*/)
+  assert.match(hook, /\*-dev\.\*/)
   assert.match(hook, /npm run check:version/)
   assert.match(hook, /npm test/)
 })
