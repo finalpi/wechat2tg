@@ -60,6 +60,24 @@ function readMessageTemplateMigration(file: string): MessageTemplateMigration {
     return marker
 }
 
+const LEGACY_ROOM_TEMPLATE = '<b>#[member_name]: </b>'
+
+function upgradeRoomLinkTemplates(overrides: Record<string, string>, file: string): Record<string, string> {
+    const markerFile = `${file}.message-templates-v2.json`
+    if (fs.existsSync(markerFile)) return overrides
+    let changed = false
+    const updated = {...overrides}
+    for (const key of ['ROOM_MESSAGE', 'ROOM_MESSAGE_GROUP'] as const) {
+        if (updated[key] === LEGACY_ROOM_TEMPLATE) {
+            updated[key] = MESSAGE_TEMPLATE_DEFAULTS[key]
+            changed = true
+        }
+    }
+    if (changed) writeOverrides(updated, file)
+    writeAtomicJson({version: 2, completed: true}, markerFile)
+    return updated
+}
+
 export function migrateMessageTemplates(
     overrides: Record<string, string>,
     file = settingsPath(),
@@ -69,7 +87,7 @@ export function migrateMessageTemplates(
     let marker: MessageTemplateMigration
     if (fs.existsSync(markerFile)) {
         marker = readMessageTemplateMigration(markerFile)
-        if (marker.completed) return overrides
+        if (marker.completed) return upgradeRoomLinkTemplates(overrides, file)
     } else {
         const backup = {} as MessageTemplateMigration['backup']
         for (const key of Object.keys(MESSAGE_TEMPLATE_DEFAULTS) as MessageTemplateKey[]) {
@@ -82,6 +100,8 @@ export function migrateMessageTemplates(
     const migrated = {...overrides, ...MESSAGE_TEMPLATE_DEFAULTS}
     writeOverrides(migrated, file)
     writeAtomicJson({...marker, completed: true}, markerFile)
+    const v2Marker = `${file}.message-templates-v2.json`
+    if (!fs.existsSync(v2Marker)) writeAtomicJson({version: 2, completed: true}, v2Marker)
     return migrated
 }
 

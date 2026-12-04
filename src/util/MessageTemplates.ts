@@ -1,12 +1,14 @@
 import {FormatUtils} from './FormatUtils'
 
+export const SENDER_LINK_URL = 'https://wx.invalid'
+
 export const MESSAGE_TEMPLATE_DEFAULTS = Object.freeze({
     CONTACT_MESSAGE: '<b>#[alias_first]: </b>',
     CONTACT_MESSAGE_GROUP: '<b>#[alias_first]: </b>',
     OFFICIAL_MESSAGE: '<b>#[name]: </b>',
     OFFICIAL_MESSAGE_GROUP: '<b>#[name]: </b>',
-    ROOM_MESSAGE: '<b>#[member_name]: </b>',
-    ROOM_MESSAGE_GROUP: '<b>#[member_name]: </b>',
+    ROOM_MESSAGE: `<b><a href="${SENDER_LINK_URL}">#[member_name]</a></b>`,
+    ROOM_MESSAGE_GROUP: `<b><a href="${SENDER_LINK_URL}">#[member_name]</a></b>`,
     MESSAGE_DISPLAY: '#[identity]#[br]#[body]',
 })
 
@@ -58,4 +60,17 @@ export function resolveMessageTemplates(values: Record<string, unknown>): Record
         result[key] = typeof value === 'string' && value.trim() ? value : MESSAGE_TEMPLATE_DEFAULTS[key]
     }
     return result
+}
+
+/**
+ * When a message contains the synthetic group-sender link (used for Telegram
+ * hyperlink coloring), disable preview unless the body contains another real
+ * HTTP(S) URL, in which case point the preview at that real URL instead.
+ */
+export function resolveSenderLinkPreview(html: string): {is_disabled: true} | {url: string} | undefined {
+    if (!html.includes(SENDER_LINK_URL)) return undefined
+    const withoutSenderLinks = html.replace(/<a\s+href=(["'])https:\/\/wx\.invalid\1[^>]*>[\s\S]*?<\/a>/gi, '')
+    const match = /https?:\/\/[^\s"'<>]+/i.exec(withoutSenderLinks)
+    if (match) return {url: match[0].replaceAll('&amp;', '&')}
+    return {is_disabled: true}
 }

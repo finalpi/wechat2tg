@@ -701,9 +701,9 @@ test('rich result/back and URL links stay inline in native paragraphs, not an ex
   assert.equal(await replyDirectoryText(ctx, '<result & text>', markup), true)
   assert.equal(ctx.calls.length, 1)
   const {method, payload} = ctx.calls[0]
-  assert.equal(method, 'sendRichMessage')
+  assert.equal(method, 'editMessageText')
   assert.equal(payload.chat_id, scope.chatId)
-  assert.equal(payload.message_thread_id, 999, 'Results follow the source callback topic')
+  assert.equal(payload.message_id, 71, 'Results edit the source callback message in-place')
   assert.equal(Object.hasOwn(payload, 'reply_markup'), false)
   assert.equal(Object.hasOwn(payload, 'text'), false)
   assert.equal(Object.hasOwn(payload, 'parse_mode'), false)
@@ -726,8 +726,8 @@ test('unsupported native result falls back to plain with original markup exactly
     const ctx = nativeContext([error])
     assert.equal(await replyDirectoryText(ctx, '<result>', markup), true)
     assert.equal(ctx.calls.length, 2)
-    assert.deepEqual(plain(ctx.calls[1]), {method: 'sendMessage', payload: plain({
-      chat_id: scope.chatId, text: '<result>', reply_markup: markup, message_thread_id: 999,
+    assert.deepEqual(plain(ctx.calls[1]), {method: 'editMessageText', payload: plain({
+      chat_id: scope.chatId, message_id: 71, text: '<result>', reply_markup: markup,
     })})
   }
   for (const error of [new Error('ETIMEDOUT'), apiError('rich_message invalid', 500), apiError('Forbidden', 403), apiError('Too Many Requests', 429)]) {

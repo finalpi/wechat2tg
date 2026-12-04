@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const {FormatUtils} = require('../dist/util/FormatUtils')
-const {MESSAGE_TEMPLATE_DEFAULTS: defaults} = require('../dist/util/MessageTemplates')
+const {MESSAGE_TEMPLATE_DEFAULTS: defaults, SENDER_LINK_URL, resolveSenderLinkPreview} = require('../dist/util/MessageTemplates')
 const preview = require('../src/webui/public/template-preview')
 const {groupApi} = require('wx2tg-puppet/dist/api/GroupApi')
 const {createGroupMemberNameResolver} = require('../dist/service/GroupMemberNameService')
@@ -52,13 +52,13 @@ test('all seven defaults and blank-field preview match runtime, without decorati
     }
     assert(!/[👤🌐📣]/u.test(expected))
     if (group) {
-      assert.equal(expected, '<b>自己的群昵称: </b>\n正文 😀 [微笑]')
+      assert.equal(expected, `<b><a href="${SENDER_LINK_URL}">自己的群昵称</a></b>\n正文 😀 [微笑]`)
       assert(!expected.includes(sample.alias))
       assert(!expected.includes(sample.topic))
     }
   }
   assert.equal(preview.example('MESSAGE_DISPLAY', {}, {...sample, memberName: ''}, 'group', defaults).text,
-    '<b>微信昵称: </b>\n正文 😀 [微笑]')
+    `<b><a href="${SENDER_LINK_URL}">微信昵称</a></b>\n正文 😀 [微笑]`)
   assert.equal(preview.example('CREATE_ROOM_NAME', {CREATE_ROOM_NAME: ''}, sample, 'group', defaults).text, '')
   assert.equal(preview.message('#[member_name]#[br]#[body]', '', sample.body, '<昵称>'),
     FormatUtils.transformIdentityBodyStr('#[member_name]#[br]#[body]', '', sample.body, '<昵称>'))
@@ -189,7 +189,7 @@ for (const selfMessage of [false, true]) {
     f.message.self = () => selfMessage
     await f.client.onMessage(f.message)
     assert.equal(f.sent.length, 1)
-    assert.equal(f.sent[0].sender, '<b>&lt;群内名字&gt; &amp; &quot;明&quot;: </b>')
+    assert.equal(f.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">&lt;群内名字&gt; &amp; &quot;明&quot;</a></b>`)
     assert.equal(f.sent[0].memberName, '<群内名字> & "明"')
     assert.equal(f.sent[0].content, '正文 😀 [微笑]')
     assert(!f.sent[0].sender.includes('备注'))
@@ -201,7 +201,16 @@ test('member lookup failure does not drop an incoming group message', async t =>
   t.mock.method(groupApi, 'GetChatRoomMemberDetail', async () => {throw new Error('unavailable')})
   const f = forwardingFixture()
   await f.client.onMessage(f.message)
-  assert.equal(f.sent[0].sender, '<b>微信昵称: </b>')
+  assert.equal(f.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">微信昵称</a></b>`)
+})
+
+test('resolveSenderLinkPreview disables preview for synthetic sender link and preserves real body URLs', () => {
+  assert.equal(resolveSenderLinkPreview('<b>张三: </b>\n你好'), undefined)
+  assert.deepEqual(resolveSenderLinkPreview(`<b><a href="${SENDER_LINK_URL}">张三</a></b>\n你好`), {is_disabled: true})
+  assert.deepEqual(
+    resolveSenderLinkPreview(`<b><a href="${SENDER_LINK_URL}">张三</a></b>\n看看 https://example.com/a?x=1&amp;y=2`),
+    {url: 'https://example.com/a?x=1&y=2'},
+  )
 })
 
 test('custom group templates that do not use member_name need no enrichment RPC', async t => {

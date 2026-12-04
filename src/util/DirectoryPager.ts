@@ -137,14 +137,16 @@ export class DirectoryPager {
                 }))),
         })
         const title = truncate(translate(`pagination.title_${input.kind}`), 80)
-        const metadata = [
+        const metadataLine = [
             translate('pagination.page', {page, pages: pageCount}),
             translate('pagination.total', {count: total}),
-        ].map(text => truncate(text, 100))
-        const plain = [title, ...metadata]
-        const html = [`<b>${escapeHtml(title)}</b>`, ...metadata.map(escapeHtml)]
-        const blocks: DirectoryRichParagraph[] = [title, ...metadata]
-            .map(text => ({type: 'paragraph', text: {type: 'bold', text}}))
+        ].map(text => truncate(text, 100)).join(' · ')
+        const plain = [title, metadataLine]
+        const html = [`<b>${escapeHtml(title)}</b>`, escapeHtml(metadataLine)]
+        const blocks: DirectoryRichParagraph[] = [
+            {type: 'paragraph', text: {type: 'bold', text: title}},
+            {type: 'paragraph', text: metadataLine},
+        ]
         if (input.query) {
             const query = truncate(input.query, 200)
             const label = truncate(translate('pagination.search'), 40)

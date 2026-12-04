@@ -1,6 +1,7 @@
 import {Telegraf} from 'telegraf'
 import {LogUtils} from '../util/LogUtil'
 import {initBot} from '../util/PageHelper'
+import {FormatUtils} from '../util/FormatUtils'
 import I18n from '../i18n'
 
 // The Telegram menu and /help use the same order and localized descriptions.
@@ -18,6 +19,14 @@ export default class TgCommandHelper {
         const i18n = I18n.getInstance()
         return Object.entries(sections).map(([section, names]) => [
             i18n.t('commands.' + section), ...names.map(name => `/${name} — ${i18n.t('command.' + name)}`),
+        ].join('\n')).join('\n\n')
+    }
+
+    public static helpHtml() {
+        const i18n = I18n.getInstance()
+        return Object.entries(sections).map(([section, names]) => [
+            `<b>${FormatUtils.escapeHtml(i18n.t('commands.' + section))}</b>`,
+            ...names.map(name => `/${name} — ${FormatUtils.escapeHtml(i18n.t('command.' + name))}`),
         ].join('\n')).join('\n\n')
     }
 

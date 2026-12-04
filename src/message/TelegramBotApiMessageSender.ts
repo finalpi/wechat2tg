@@ -2,6 +2,7 @@ import {MessageSender, Option, SendResult} from './MessageSender'
 import {Telegraf, TelegramError} from 'telegraf'
 import {config} from '../config'
 import {sendTelegramHtml} from '../util/TelegramPresentation'
+import {resolveSenderLinkPreview} from '../util/MessageTemplates'
 import {telegramCallbackButtons} from '../util/TelegramKeyboard'
 import {prepareTelegramMedia} from '../util/TelegramMedia'
 import AbortController from 'abort-controller'
@@ -95,11 +96,16 @@ export class TelegramBotApiMessageSender extends MessageSender {
                 reject(new Error(`Request timeout after ${timeoutMs}ms`))
             }, timeoutMs)
             timeoutId.unref?.()
-            const send = (html:string)=>this.sender.telegram.sendMessage(chatId,html,sendParam).then(message=>{clearTimeout(timeoutId);return message})
+            const send = (html:string)=>{
+                const preview = option?.parse_mode === 'HTML' ? resolveSenderLinkPreview(html) : undefined
+                const params = preview ? {...sendParam, link_preview_options: preview} : sendParam
+                return this.sender.telegram.sendMessage(chatId,html,params).then(message=>{clearTimeout(timeoutId);return message})
+            }
             const pending = option?.parse_mode === 'HTML'
                 ? sendTelegramHtml(chatId,text,config.WECHAT_CUSTOM_EMOJI_ENABLED,4096,send,()=>!timedOut,'botApi',
                     (message,html)=>{
-                        const extra:tt.ExtraEditMessageText = {parse_mode:'HTML'}
+                        const preview = resolveSenderLinkPreview(html)
+                        const extra:tt.ExtraEditMessageText = {parse_mode:'HTML', ...(preview ? {link_preview_options: preview} : {})}
                         if(sendParam.reply_markup && 'inline_keyboard' in sendParam.reply_markup)extra.reply_markup = sendParam.reply_markup
                         return this.sender.telegram.editMessageText(chatId,message.message_id,undefined,html,extra)
                     }) : send(text)

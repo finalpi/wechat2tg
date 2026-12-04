@@ -23,9 +23,9 @@ import {Configuration} from '../entity/Configuration'
 import {MessageSender, Option} from '../message/MessageSender'
 import {SenderFactory} from '../message/SenderFactory'
 import {FormatUtils} from '../util/FormatUtils'
-import {messageIdentityKind} from '../util/MessageTemplates'
+import {messageIdentityKind, resolveSenderLinkPreview} from '../util/MessageTemplates'
 import {splitTelegramHtml} from '../util/WechatCustomEmoji'
-import {renderTelegramHtml as renderWechatCustomEmojiHtml,sendTelegramHtml,telegramDisplay,replyDirectoryText,useRichDirectory} from '../util/TelegramPresentation'
+import {renderTelegramHtml as renderWechatCustomEmojiHtml,sendTelegramHtml,telegramDisplay,replyDirectoryText,replyDirectoryDetail} from '../util/TelegramPresentation'
 import {TelegramEmojiProbe} from '../util/TelegramEmojiProbe'
 import {handleTelegramDisplayCommand} from '../util/TelegramDisplayCommand'
 import {Message} from '../entity/Message'
@@ -41,7 +41,7 @@ import {DirectoryKind, DirectoryPager, DirectoryScope, DirectoryState} from '../
 import {createGroupMentionService} from '../webui/mentions'
 import {createDirectoryAvatar} from '../util/DirectoryAvatar'
 import {allowedAvatarURL} from '../util/AvatarURL'
-import {answerDirectoryCallback, deliverDirectoryPage, isRichDirectoryMessage} from '../util/DirectoryPageDelivery'
+import {answerDirectoryCallback, deleteDirectoryMessage, deliverDirectoryPage, isRichDirectoryMessage} from '../util/DirectoryPageDelivery'
 import {BindGroup} from '../entity/BindGroup'
 import {WxRoomRepository} from '../repository/WxRoomRepository'
 import {WeChatClient} from './WechatClient'
@@ -1440,12 +1440,8 @@ export class TelegramBotClient extends AbstractClient {
             if (bindGroup) {
                 bindGroup.isReceive = !bindGroup.isReceive
                 await this.bindGroupService.createOrUpdate(bindGroup)
-                ctx.editMessageReplyMarkup({
-                    inline_keyboard: [[{
-                        text: `状态：${bindGroup.isReceive ? '接收消息' : '屏蔽消息'}`,
-                        callback_data: 'message'
-                    }]]
-                })
+                const card = this.renderReceiveStatusCard(bindGroup.isReceive)
+                await ctx.editMessageText(card.html, {parse_mode: 'HTML', reply_markup: card.reply_markup}).catch(() => undefined)
             }
             ctx.answerCbQuery()
         })
@@ -1455,12 +1451,8 @@ export class TelegramBotClient extends AbstractClient {
             if (bindGroup) {
                 bindGroup.isForwardOthers = !bindGroup.isForwardOthers
                 await this.bindGroupService.createOrUpdate(bindGroup)
-                ctx.editMessageReplyMarkup({
-                    inline_keyboard: [[{
-                        text: `状态：${bindGroup.isForwardOthers ? '转发' : '不转发'}`,
-                        callback_data: 'forward'
-                    }]]
-                })
+                const card = this.renderForwardStatusCard(bindGroup.isForwardOthers)
+                await ctx.editMessageText(card.html, {parse_mode: 'HTML', reply_markup: card.reply_markup}).catch(() => undefined)
             }
             ctx.answerCbQuery()
         })
@@ -1470,7 +1462,7 @@ export class TelegramBotClient extends AbstractClient {
             const config = await this.configurationService.getConfig()
             config[booleanKey] = !config[booleanKey]
             await this.configurationService.saveConfig(config)
-            ctx.editMessageReplyMarkup(await this.getSettingButton())
+            await ctx.editMessageReplyMarkup(await this.getSettingButton()).catch(() => undefined)
             ctx.answerCbQuery()
         })
 
@@ -1483,8 +1475,9 @@ export class TelegramBotClient extends AbstractClient {
             await this.configurationService.saveConfig(config)
             // 设置i18n当前语言
             this.i18n.setLanguage(config.language)
-            // 更新按钮
-            ctx.editMessageReplyMarkup(await this.getSettingButton())
+            // 同时更新标题与按钮
+            const title = `<b>${FormatUtils.escapeHtml(this.i18n.t('settings.title').replace(/[：:]\s*$/, ''))}</b>`
+            await ctx.editMessageText(title, {parse_mode: 'HTML', reply_markup: await this.getSettingButton()}).catch(() => undefined)
             // 更新设置
             TgCommandHelper.setCommand(bot)
             // 发送语言已切换的提示
@@ -2016,6 +2009,7 @@ export class TelegramBotClient extends AbstractClient {
 
     private directoryPager?: DirectoryPager
     private directoryCallbacks?: Map<string, Promise<void>>
+    private directoryDetailCompat?: Map<string, boolean>
     private directoryPendingCallbacks?: Map<string, Promise<void>>
     private directoryMembers?: ReturnType<typeof createGroupMentionService>
     private groupMemberNames?: ReturnType<typeof createGroupMemberNameResolver>
@@ -2095,8 +2089,17 @@ export class TelegramBotClient extends AbstractClient {
                     let page = state.page
                     if (resolved.type === 'page') page = resolved.page
                     else if (resolved.type !== 'back' && resolved.type !== 'compat') page = 1
-                    const compatibility = resolved.type === 'compat' || !isRichDirectoryMessage(ctx)
-                    await this.showDirectoryPage(ctx, state.kind, resolved.type === 'all' ? '' : state.query, page, true, compatibility, state)
+                    const fromPhoto = Boolean((ctx.callbackQuery?.message as {photo?: unknown} | undefined)?.photo)
+                    const chatId = ctx.callbackQuery?.message?.chat?.id ?? ctx.chat?.id
+                    const detailCompat = resolved.type === 'back' ? this.directoryDetailCompat?.get(state.token) : undefined
+                    const compatibility = resolved.type === 'compat'
+                        || (resolved.type === 'back' && (state.kind === 'ct' || state.kind === 'gm')
+                            ? (detailCompat ?? !telegramDisplay.allows('richMessage', chatId))
+                            : !isRichDirectoryMessage(ctx))
+                    const delivered = await this.showDirectoryPage(ctx, state.kind, resolved.type === 'all' ? '' : state.query, page, !fromPhoto, compatibility, state)
+                    if (fromPhoto && delivered === 'sent') {
+                        await deleteDirectoryMessage(ctx, chatId, ctx.callbackQuery?.message?.message_id)
+                    }
                 }
                 return
             }
@@ -2197,15 +2200,21 @@ export class TelegramBotClient extends AbstractClient {
                 notice: notice || (unknown ? this.i18n.t('contact.classification_pending', {count: String(unknown)}) : undefined),
                 emptyText: unknown ? '' : this.i18n.t(labels.empty)
             }, (key, params) => this.translateDirectory(key, params))
-            await deliverDirectoryPage(ctx, view, edit, compatibility || !telegramDisplay.allows('richMessage',view.state.scope.chatId),
+            return await deliverDirectoryPage(ctx, view, edit, compatibility || !telegramDisplay.allows('richMessage',view.state.scope.chatId),
                 ()=>telegramDisplay.reject('richMessage',view.state.scope.chatId))
         } catch (error) {
             this.logger?.warn('Directory unavailable', error?.code || error?.name)
             await replyDirectoryText(ctx, this.i18n.t('pagination.unavailable'))
+            return 'failed' as const
         }
     }
 
     private async showContactDetails(ctx: Context, state: DirectoryState | null, wxId: string, selectedName: string) {
+        if (state && ctx.callbackQuery) {
+            const compatMap = this.directoryDetailCompat ??= new Map()
+            if (compatMap.size >= 512) compatMap.delete(compatMap.keys().next().value)
+            compatMap.set(state.token, !isRichDirectoryMessage(ctx))
+        }
         const initialScope = JSON.stringify(this.directoryScope(ctx))
         const stillInScope = () => state ? this.getDirectoryPager().resolve(this.directoryScope(ctx), 'dl:' + state.token + ':b')
             : initialScope === JSON.stringify(this.directoryScope(ctx))
@@ -2225,31 +2234,63 @@ export class TelegramBotClient extends AbstractClient {
             await reply(this.i18n.t('pagination.selection_unavailable'))
             return
         }
-        const lines = [this.i18n.t('directory.detail_title')]
-        const field = (key: string, value: unknown) => {
-            if (typeof value !== 'string' || !value.trim()) return
+        const cleanField = (value: unknown, limit = 200): string => {
+            if (typeof value !== 'string') return ''
             const clean = Array.from(value, char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127 ? ' ' : char).join('').trim()
             const points = Array.from(clean)
-            lines.push(this.i18n.t('directory.' + key) + '：' + (points.length > 200 ? points.slice(0, 199).join('') + '…' : clean))
+            return points.length > limit ? points.slice(0, limit - 1).join('') + '…' : clean
         }
-        field('wxid', wxId)
-        if (state?.kind === 'gm') field('group_nickname', selectedName)
-        if (!state && selectedName && selectedName !== wxId && selectedName !== contact?.nickName && selectedName !== contact?.remark) field('bound_name', selectedName)
-        field('nickname', contact?.nickName)
-        field('remark', contact?.remark)
-        field('alias', contact?.alias)
+        const remark = cleanField(contact?.remark)
+        const nickname = cleanField(contact?.nickName)
+        const selected = cleanField(selectedName)
+        const groupName = state?.kind === 'gm' ? selected : ''
+        const title = remark || groupName || nickname || selected || cleanField(wxId)
+        const isWecom = wxId.endsWith('@openim')
+        const headerHtml = isWecom
+            ? `<b>${FormatUtils.escapeHtml(title)}</b> · <i>${FormatUtils.escapeHtml(this.i18n.t('directory.wecom'))}</i>`
+            : `<b>${FormatUtils.escapeHtml(title)}</b>`
+        const headerPlain = isWecom ? `${title} · ${this.i18n.t('directory.wecom')}` : title
+        const htmlFields: string[] = []
+        const plainFields: string[] = []
+        const addField = (key: string, raw: unknown, options: {code?: boolean; quote?: boolean} = {}) => {
+            const value = cleanField(raw)
+            if (!value) return
+            const label = this.i18n.t('directory.' + key)
+            plainFields.push(`${label}：${value}`)
+            const escaped = FormatUtils.escapeHtml(value)
+            if (options.code) {
+                htmlFields.push(`${FormatUtils.escapeHtml(label)}：<code>${escaped}</code>`)
+            } else if (options.quote) {
+                htmlFields.push(`${FormatUtils.escapeHtml(label)}：${escaped}`)
+            } else {
+                htmlFields.push(`${FormatUtils.escapeHtml(label)}：${escaped}`)
+            }
+        }
+        if (groupName && groupName !== title) addField('group_nickname', groupName)
+        if (!state && selected && selected !== title && selected !== wxId && selected !== nickname && selected !== remark) {
+            addField('bound_name', selected)
+        }
+        if (nickname && nickname !== title && nickname !== groupName) addField('nickname', nickname)
+        if (remark && remark !== title) addField('remark', remark)
+        addField('alias', contact?.alias, {code: true})
         if (contact?.sex === 1 || contact?.sex === 2) {
-            field('sex', this.i18n.t(contact.sex === 1 ? 'directory.male' : 'directory.female'))
+            addField('sex', this.i18n.t(contact.sex === 1 ? 'directory.male' : 'directory.female'))
         }
-        field('region', [contact?.country, contact?.province, contact?.city].filter(Boolean).join(' / '))
-        field('signature', contact?.signature)
-        field('description', contact?.description)
+        addField('region', [contact?.country, contact?.province, contact?.city].filter(Boolean).join(' / '))
+        addField('signature', contact?.signature, {quote: true})
+        addField('description', contact?.description, {quote: true})
+        const wxidLabel = this.i18n.t('directory.wxid')
+        const cleanWxId = cleanField(wxId)
+        const wxidHtml = `${FormatUtils.escapeHtml(wxidLabel)}：<code>${FormatUtils.escapeHtml(cleanWxId)}</code>`
+        const wxidPlain = `${wxidLabel}：${cleanWxId}`
+        const htmlSections = [headerHtml, ...(htmlFields.length ? [htmlFields.join('\n')] : []), wxidHtml]
+        const plainSections = [headerPlain, ...(plainFields.length ? [plainFields.join('\n')] : []), wxidPlain]
         const member = state?.kind === 'gm' ? state.items.find(item => item.action === wxId) : undefined
         const avatarUrl = [member?.avatarUrl, contact?.smallHeadImgUrl, contact?.bigHeadImgUrl]
             .find(url => typeof url === 'string' && allowedAvatarURL(url))
-        let avatar: {image: Buffer; label: string} | undefined
-        if (avatarUrl && useRichDirectory(ctx)) {
-            try {avatar = {image: await createDirectoryAvatar(avatarUrl), label: this.i18n.t('directory.avatar')}}
+        let avatar: Buffer | undefined
+        if (avatarUrl) {
+            try {avatar = await createDirectoryAvatar(avatarUrl)}
             catch { /* Missing photos must not hide the person's name and profile. */ }
         }
         // Avatar generation may involve a network read. Recheck account/scope
@@ -2259,7 +2300,7 @@ export class TelegramBotClient extends AbstractClient {
             await reply(this.i18n.t('pagination.expired'))
             return
         }
-        await replyDirectoryText(ctx, lines.join('\n'), markup, avatar)
+        await replyDirectoryDetail(ctx, {html: htmlSections.join('\n\n'), plain: plainSections.join('\n\n')}, markup, avatar)
     }
 
     private async selectDirectoryItem(ctx: Context, kind: 'us' | 'of' | 'ro', wxId: string, returnToken?: string) {
@@ -2369,7 +2410,7 @@ export class TelegramBotClient extends AbstractClient {
             if (ctx.chat?.type === 'private' && ctx.from?.id === settings.chatId) await this.configureMiniAppMenu(settings.chatId)
         })
 
-        bot.help(ctx => replyDirectoryText(ctx, TgCommandHelper.helpText()))
+        bot.help(ctx => replyDirectoryDetail(ctx, {html: TgCommandHelper.helpHtml(), plain: TgCommandHelper.helpText()}))
 
         bot.command('login', async ctx => {
             if (ctx.chat && ctx.chat.type.includes('group')) {
@@ -2460,7 +2501,9 @@ export class TelegramBotClient extends AbstractClient {
         })
 
         bot.command('settings', async ctx => {
-            ctx.sendMessage(this.i18n.t('settings.title'), {
+            const title = `<b>${FormatUtils.escapeHtml(this.i18n.t('settings.title').replace(/[：:]\s*$/, ''))}</b>`
+            ctx.sendMessage(title, {
+                parse_mode: 'HTML',
                 reply_markup: await this.getSettingButton()
             })
         })
@@ -2495,15 +2538,10 @@ export class TelegramBotClient extends AbstractClient {
                     ctx.reply(this.i18n.t('message.not_bound'))
                     return
                 }
-                ctx.reply(this.i18n.t('message.status_prompt'), {
-                    reply_markup: {
-                        inline_keyboard: [[
-                            {
-                                text: `${this.i18n.t('message.status_receiving')}：${bindGroup.isReceive ? this.i18n.t('message.status_receiving') : this.i18n.t('message.status_blocking')}`,
-                                callback_data: 'message'
-                            }
-                        ]]
-                    }
+                const card = this.renderReceiveStatusCard(bindGroup.isReceive)
+                ctx.reply(card.html, {
+                    parse_mode: 'HTML',
+                    reply_markup: card.reply_markup
                 })
             } else {
                 return ctx.reply(this.i18n.t('message.group_only'))
@@ -2517,15 +2555,10 @@ export class TelegramBotClient extends AbstractClient {
                     ctx.reply(this.i18n.t('forward.not_bound'))
                     return
                 }
-                ctx.reply(this.i18n.t('forward.status_prompt'), {
-                    reply_markup: {
-                        inline_keyboard: [[
-                            {
-                                text: `${this.i18n.t('forward.status_on')}：${bindGroup.isForwardOthers ? this.i18n.t('forward.status_on') : this.i18n.t('forward.status_off')}`,
-                                callback_data: 'forward'
-                            }
-                        ]]
-                    }
+                const card = this.renderForwardStatusCard(bindGroup.isForwardOthers)
+                ctx.reply(card.html, {
+                    parse_mode: 'HTML',
+                    reply_markup: card.reply_markup
                 })
             } else {
                 return ctx.reply(this.i18n.t('forward.group_only'))
@@ -2763,19 +2796,55 @@ export class TelegramBotClient extends AbstractClient {
         }
     }
 
+    private renderReceiveStatusCard(isReceive: boolean) {
+        const status = isReceive ? this.i18n.t('message.status_receiving') : this.i18n.t('message.status_blocking')
+        const nextStatus = isReceive ? this.i18n.t('message.status_blocking') : this.i18n.t('message.status_receiving')
+        const en = this.i18n.getLanguage() === 'en-US'
+        return {
+            html: [
+                `<b>${FormatUtils.escapeHtml(this.i18n.t('message.status_prompt'))}</b>`,
+                `${en ? 'Current' : '当前状态'}：<code>${FormatUtils.escapeHtml(status)}</code>`,
+            ].join('\n'),
+            reply_markup: {
+                inline_keyboard: [[{
+                    text: en ? `Switch to ${nextStatus}` : `切换为${nextStatus}`,
+                    callback_data: 'message'
+                }]]
+            }
+        }
+    }
+
+    private renderForwardStatusCard(isForwardOthers: boolean) {
+        const status = isForwardOthers ? this.i18n.t('forward.status_on') : this.i18n.t('forward.status_off')
+        const nextStatus = isForwardOthers ? this.i18n.t('forward.status_off') : this.i18n.t('forward.status_on')
+        const en = this.i18n.getLanguage() === 'en-US'
+        return {
+            html: [
+                `<b>${FormatUtils.escapeHtml(this.i18n.t('forward.status_prompt'))}</b>`,
+                `${en ? 'Current' : '当前状态'}：<code>${FormatUtils.escapeHtml(status)}</code>`,
+            ].join('\n'),
+            reply_markup: {
+                inline_keyboard: [[{
+                    text: en ? `Switch to ${nextStatus}` : `切换为${nextStatus}`,
+                    callback_data: 'forward'
+                }]]
+            }
+        }
+    }
+
     private async getSettingButton() {
         const settings = await this.configurationService.getSetting()
         const inline_keyboard = []
         const keys = settings.keys()
         for (const key of keys) {
-            inline_keyboard.push([Markup.button.callback(`${settings.get(key).description}(${settings.get(key).options.get(settings.get(key).value)})`, `st:${key}`)])
+            inline_keyboard.push([Markup.button.callback(`${settings.get(key).description} · ${settings.get(key).options.get(settings.get(key).value)}`, `st:${key}`)])
         }
 
         // 添加语言切换按钮
         const config = await this.configurationService.getConfig()
         const currentLang = config.language || 'zh-CN'
         inline_keyboard.push([
-            Markup.button.callback(`${this.i18n.t('settings.language')}(${currentLang === 'zh-CN' ? '中文' : 'English'})`, 'lang:switch')
+            Markup.button.callback(`${this.i18n.t('settings.language')} · ${currentLang === 'zh-CN' ? '中文' : 'English'}`, 'lang:switch')
         ])
 
         return {
@@ -2796,24 +2865,26 @@ export class TelegramBotClient extends AbstractClient {
 
         if (!args || action === 'help') {
             await ctx.reply([
-                '/ai status',
-                this.i18n.t('ai.help.generate'),
-                this.i18n.t('ai.help.context'),
-                this.i18n.t('ai.help.context_config'),
+                `<b>AI</b>`,
+                `<code>/ai status</code>`,
+                FormatUtils.escapeHtml(this.i18n.t('ai.help.generate')),
+                FormatUtils.escapeHtml(this.i18n.t('ai.help.context')),
+                FormatUtils.escapeHtml(this.i18n.t('ai.help.context_config')),
                 '',
-                this.i18n.t('ai.help.config')
-            ].join('\n'))
+                `<i>${FormatUtils.escapeHtml(this.i18n.t('ai.help.config'))}</i>`
+            ].join('\n'), {parse_mode: 'HTML'})
             return
         }
 
         if (action === 'status') {
             const appConfig = await this.configurationService.getConfig()
             await ctx.reply([
-                `AI Key: ${config.AI_API_KEY ? this.i18n.t('ai.status.configured') : this.i18n.t('ai.status.not_configured')}`,
-                `AI URL: ${config.AI_API_URL || this.i18n.t('ai.status.not_configured')}`,
-                `AI Model: ${config.AI_MODEL || 'gpt-4o-mini'}`,
-                `AI Context: ${appConfig.aiContextLimit || config.AI_CONTEXT_LIMIT || 20}`
-            ].join('\n'))
+                `<b>AI Status</b>`,
+                `API Key：<code>${FormatUtils.escapeHtml(config.AI_API_KEY ? this.i18n.t('ai.status.configured') : this.i18n.t('ai.status.not_configured'))}</code>`,
+                `API URL：<code>${FormatUtils.escapeHtml(config.AI_API_URL || this.i18n.t('ai.status.not_configured'))}</code>`,
+                `Model：<code>${FormatUtils.escapeHtml(config.AI_MODEL || 'gpt-4o-mini')}</code>`,
+                `Context：<code>${FormatUtils.escapeHtml(String(appConfig.aiContextLimit || config.AI_CONTEXT_LIMIT || 20))}</code>`
+            ].join('\n'), {parse_mode: 'HTML'})
             return
         }
 
@@ -3320,8 +3391,9 @@ export class TelegramBotClient extends AbstractClient {
                 const sent = await this.sendTelegramRequest(targetChatId, async () => {
                     if(noticeId){
                         try {
+                            const preview = resolveSenderLinkPreview(chunks[i])
                             await this.client.telegram.editMessageText(targetChatId,noticeId,undefined,chunks[i],{
-                                parse_mode:'HTML',reply_markup:{inline_keyboard:[option.inline_keyboard || []]},
+                                parse_mode:'HTML',...(preview ? {link_preview_options: preview} : {}),reply_markup:{inline_keyboard:[option.inline_keyboard || []]},
                             })
                             return {message_id:noticeId}
                         } catch(error){

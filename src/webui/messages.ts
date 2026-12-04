@@ -574,7 +574,7 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
             await recipient(wxId)
             const hasQuery = Boolean(query)
             const escaped = hasQuery ? `%${query.replace(/[\\%_]/g, char => '\\' + char)}%` : ''
-            const rows = await store.all(`SELECT * FROM inbox WHERE hidden=0 AND wxId=? AND id IN (${ids.map(()=>'?').join(',')})${hasQuery ? " AND body LIKE ? ESCAPE '\\'" : ''} ORDER BY timestamp,id`,hasQuery ? [wxId,...ids,escaped] : [wxId,...ids])
+            const rows = await store.all(`SELECT * FROM inbox WHERE hidden=0 AND wxId=? AND id IN (${ids.map(()=>'?').join(',')})${hasQuery ? ' AND body LIKE ? ESCAPE \'\\\'' : ''} ORDER BY timestamp,id`,hasQuery ? [wxId,...ids,escaped] : [wxId,...ids])
             const messages = rows.map(({source,details,...message})=>{
                 void source // Private protocol source must never cross the HTTP boundary.
                 let parsed = null

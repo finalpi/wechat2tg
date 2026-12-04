@@ -107,6 +107,7 @@ const zhCN = {
   'directory.description': '描述',
   'directory.group_nickname': '群内名称',
   'directory.avatar': '头像',
+  'directory.wecom': '企业微信',
   'solitaire.join_button': '参与接龙',
   'solitaire.rejected': '微信没有接受：{{reason}}',
   'solitaire.unknown': '没收到微信确认，请到微信看一眼。',
