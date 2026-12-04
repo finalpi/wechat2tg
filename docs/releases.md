@@ -1,8 +1,8 @@
 # v6：单分支、双发行通道
 
-## 开发预览：v6.1.1-dev.24
+## 开发预览：v6.1.1-dev.25
 
-- 还原消息模板默认配置为原版默认值并移除自动强制迁移，避免升级时改动现有用户的默认配置；保留可选 `#[member_tag]` 占位符（群昵称或微信昵称与主名不同时才显示）与原始 `wxid_` 兜底优化，用户可在 WebUI / 配置中手动选用「样式 H」（如 `<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]`）。
+- 默认消息模板采用「样式 H」（主题色加粗主名 + 去重轻标签 `<code>`）：新增 `#[member_tag]` 占位符，群聊与联系人默认模板为 `<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]`，公众号默认模板为 `<b><a href="https://wx.invalid">#[name]</a></b>`；已保存自有配置的用户不会被强制覆写，需要切换回默认样式时可在 WebUI/配置中手动清空或修改对应模板。
 
 ## 开发预览：v6.1.1-dev.20
 

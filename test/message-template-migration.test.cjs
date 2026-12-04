@@ -10,12 +10,12 @@ const {MESSAGE_TEMPLATE_DEFAULTS, resolveMessageTemplates} = require('../dist/ut
 const {readOverrides, writeOverrides, migrateMessageTemplates} = require('../dist/webui/store')
 
 const expectedDefaults = {
-  CONTACT_MESSAGE: '<b>#[alias_first]: </b>',
-  CONTACT_MESSAGE_GROUP: '<b>#[alias_first]: </b>',
-  OFFICIAL_MESSAGE: '<b>#[name]: </b>',
-  OFFICIAL_MESSAGE_GROUP: '<b>#[name]: </b>',
-  ROOM_MESSAGE: '<b><a href="https://wx.invalid">#[member_name]</a></b>',
-  ROOM_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[member_name]</a></b>',
+  CONTACT_MESSAGE: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
+  CONTACT_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
+  OFFICIAL_MESSAGE: '<b><a href="https://wx.invalid">#[name]</a></b>',
+  OFFICIAL_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[name]</a></b>',
+  ROOM_MESSAGE: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
+  ROOM_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
   MESSAGE_DISPLAY: '#[identity]#[br]#[body]',
 }
 const keys = Object.keys(expectedDefaults)
