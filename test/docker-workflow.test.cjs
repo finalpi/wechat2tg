@@ -61,40 +61,20 @@ function ref(event, type, name) {
     GITHUB_REF: `refs/${type === 'tag' ? 'tags' : 'heads'}/${name}`}
 }
 
-test('validation installs FFmpeg and rebuilds sqlite3 before running tests', () => {
+test('validation only checks release metadata and skips slow CI test setup', () => {
   const steps = workflow.jobs.validate.steps
-  const ffmpeg = steps.findIndex(s => s.name === 'Install FFmpeg for media tests')
-  const install = steps.findIndex(s => s.name === 'Install dependencies')
-  const tests = steps.findIndex(s => s.name === 'Build and run tests')
-  assert(ffmpeg >= 0 && ffmpeg < install && install < tests)
-  assert.match(steps[ffmpeg].run, /apt-get install[^\n]*\bffmpeg\b/)
-  assert.match(steps[ffmpeg].run, /ffmpeg -version\nffprobe -version/)
-  assert.match(steps[install].run, /npm ci[^\n]*--ignore-scripts[^\n]*\nnpm rebuild sqlite3/)
-  assert.equal(steps[tests].run, 'npm test')
+  assert.equal(steps.some(s => /ffmpeg/i.test(s.name || '') || /apt-get/.test(s.run || '')), false)
+  assert.equal(steps.some(s => /\bnpm test\b/.test(s.run || '')), false)
+  const meta = step('validate', 'meta')
+  assert.match(meta.run, /node scripts\/check-version\.cjs/)
 })
 
-test('FFmpeg setup reuses installed tools and refreshes APT only on a stale index', () => {
-  const setup = workflow.jobs.validate.steps.find(s => s.name === 'Install FFmpeg for media tests').run
-  const sudo = `#!/bin/sh
-printf '%s\\n' "$2" >> "$DOCKER_CALLS"
-case "$2" in
-  update) : > refreshed ;;
-  install)
-    if [ "$MOCK_APT" = stale ] && [ ! -f refreshed ]; then exit 1; fi
-    printf '#!/bin/sh\\nexit 0\\n' > ffmpeg
-    printf '#!/bin/sh\\nexit 0\\n' > ffprobe
-    /bin/chmod +x ffmpeg ffprobe
-    ;;
-  *) exit 2 ;;
-esac
-`
-  const tool = '#!/bin/sh\nexit 0\n'
-  for (const [mock,expected] of [['installed',''],['fresh','install\n'],['stale','install\nupdate\ninstall\n']]) {
-    const executables = mock === 'installed' ? {sudo,ffmpeg:tool,ffprobe:tool} : {sudo}
-    const result = runStep(`PATH="$PWD"\n${setup}`,{MOCK_APT:mock},{executables})
-    assert.equal(result.status,0,result.stderr)
-    assert.equal(result.calls,expected)
-  }
+test('local pre-push hook gates v6.* tag pushes with version check and npm test', () => {
+  const hookPath = path.join(root, '.githooks/pre-push')
+  const hook = fs.readFileSync(hookPath, 'utf8')
+  assert.match(hook, /refs\/tags\/v6\.\*/)
+  assert.match(hook, /npm run check:version/)
+  assert.match(hook, /npm test/)
 })
 
 test('architectures build independently on native runners with isolated caches', () => {

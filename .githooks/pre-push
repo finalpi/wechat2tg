@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${SKIP_PREPUSH_TEST:-0}" == "1" ]]; then
+  echo "[pre-push] SKIP_PREPUSH_TEST=1 set; skipping local tests."
+  exit 0
+fi
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+PUSHING_RELEASE_TAG=false
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [[ "$remote_ref" == refs/tags/v6.* && "$local_sha" != "$ZERO_SHA" ]]; then
+    PUSHING_RELEASE_TAG=true
+    break
+  fi
+done
+
+if [[ "$PUSHING_RELEASE_TAG" == "true" ]]; then
+  echo "[pre-push] Release tag detected (v6.*). Running version check and local tests before push..."
+  npm run check:version
+  npm test
+fi

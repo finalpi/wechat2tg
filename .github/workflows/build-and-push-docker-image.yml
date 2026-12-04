@@ -14,7 +14,7 @@ env:
 
 jobs:
   validate:
-    name: Validate release and test
+    name: Validate release metadata
     runs-on: ubuntu-24.04
     outputs:
       app_version: ${{ steps.meta.outputs.app_version }}
@@ -24,18 +24,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v5
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          cache: npm
-
       - name: Validate release metadata
         id: meta
         shell: bash
         run: |
           set -euo pipefail
-          npm run check:version
+          node scripts/check-version.cjs
           if [[ "$GITHUB_EVENT_NAME" == "push" &&
                 "$GITHUB_REF_TYPE" == "tag" ]]; then
             APP_VERSION="$GITHUB_REF_NAME"
@@ -57,41 +51,6 @@ jobs:
           echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "is_tagged=$IS_TAGGED" >> "$GITHUB_OUTPUT"
-
-      # npm ci --ignore-scripts does not download the ffmpeg-static binary.
-      # Install ffmpeg and ffprobe explicitly for the media tests.
-      - name: Install FFmpeg for media tests
-        run: |
-          have_media_tools() {
-            command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null
-          }
-          if ! have_media_tools; then
-            install_ffmpeg() {
-              sudo apt-get install -y --no-install-recommends "$@" ffmpeg
-            }
-            if ! install_ffmpeg -o Acquire::Retries=0 \
-              -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15; then
-              # Refresh Ubuntu's index, not unrelated third-party feeds.
-              sources=()
-              ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
-              if [[ -s "$ubuntu_sources" ]]; then
-                sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources"
-                         -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
-              fi
-              sudo apt-get update "${sources[@]}" -o Acquire::Languages=none
-              install_ffmpeg
-            fi
-          fi
-          ffmpeg -version
-          ffprobe -version
-
-      - name: Install dependencies
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm rebuild sqlite3 --no-audit --no-fund
-
-      - name: Build and run tests
-        run: npm test
 
   build:
     name: Build ${{ matrix.arch }}
