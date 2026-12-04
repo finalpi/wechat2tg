@@ -223,6 +223,50 @@ test('group forwarding avoids raw wxid when contact nickname is absent but group
   assert.equal(f.sent[0].sender, `<a href="${SENDER_LINK_URL}">群内真名</a>`)
 })
 
+test('literal undefined/null nicknames survive and raw wxid never leaks into member_tag when alias exists', async t => {
+  t.mock.method(groupApi, 'GetChatRoomMemberDetail', async () => result([]))
+  // Group default template (#[wechat_name]): literal "undefined"/"null" nickname without alias must not fall back to raw wxid.
+  for (const nickname of ['undefined', 'null']) {
+    const groupNoAlias = forwardingFixture()
+    groupNoAlias.sender._wxid = 'wxid_synthetic_user'
+    groupNoAlias.sender._alias = ''
+    groupNoAlias.sender.name = () => nickname
+    groupNoAlias.message.fromId = 'wxid_synthetic_user'
+    await groupNoAlias.client.onMessage(groupNoAlias.message)
+    assert.equal(groupNoAlias.sent[0].sender, `<a href="${SENDER_LINK_URL}">${nickname}</a>`)
+  }
+  // Custom Style H template with member_tag: literal "undefined" renders cleanly, and missing nickname never leaks raw wxid alongside alias.
+  const styleH = `<b><a href="${SENDER_LINK_URL}">#[alias_first]</a></b>#[ · <code>member_tag</code>]`
+  const groupLiteral = forwardingFixture()
+  groupLiteral.configuration.ROOM_MESSAGE_GROUP = styleH
+  groupLiteral.sender._wxid = 'wxid_synthetic_user'
+  groupLiteral.sender._alias = '好友备注'
+  groupLiteral.sender.name = () => 'undefined'
+  groupLiteral.message.fromId = 'wxid_synthetic_user'
+  await groupLiteral.client.onMessage(groupLiteral.message)
+  assert.equal(groupLiteral.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">好友备注</a></b> · <code>undefined</code>`)
+
+  const groupMissing = forwardingFixture()
+  groupMissing.configuration.ROOM_MESSAGE_GROUP = styleH
+  groupMissing.sender._wxid = 'wxid_synthetic_user'
+  groupMissing.sender._alias = '好友备注'
+  groupMissing.sender.name = () => ''
+  groupMissing.message.fromId = 'wxid_synthetic_user'
+  await groupMissing.client.onMessage(groupMissing.message)
+  assert.equal(groupMissing.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">好友备注</a></b>`)
+
+  const customContact = forwardingFixture()
+  customContact.configuration.CONTACT_MESSAGE_GROUP = styleH
+  customContact.sender._wxid = 'wxid_synthetic_user'
+  customContact.sender._alias = '好友备注'
+  customContact.sender.name = () => ''
+  customContact.message.fromId = 'wxid_synthetic_user'
+  customContact.message.room = async () => null
+  customContact.client.bindGroupService.resolveWechat = async wxId => ({chatId: -123, wxId, type: 0, isReceive: true})
+  await customContact.client.onMessage(customContact.message)
+  assert.equal(customContact.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">好友备注</a></b>`)
+})
+
 test('resolveSenderLinkPreview disables preview for synthetic sender link and preserves real body URLs', () => {
   assert.equal(resolveSenderLinkPreview('<b>张三: </b>\n你好'), undefined)
   assert.deepEqual(resolveSenderLinkPreview(`<b><a href="${SENDER_LINK_URL}">张三</a></b>\n你好`), {is_disabled: true})

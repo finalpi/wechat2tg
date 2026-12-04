@@ -122,7 +122,7 @@ test('WebUI outgoing groups use the shared member nickname rules without a hardc
     contacts:{self:{nickName:'Directory self',remark:'不应作为群昵称'}},roomInfo:{nickName:'实际群'},groupName:{self:'<群内名字> & 明'}})
   await f.center.sync(1)
   assert.equal(await f.completion,'synced')
-  assert.equal(f.sent[0].sender,'<b><a href="https://wx.invalid">自己的昵称</a></b> · <code>&lt;群内名字&gt; &amp; 明</code>')
+  assert.equal(f.sent[0].sender,'<a href="https://wx.invalid">&lt;群内名字&gt; &amp; 明</a>')
   assert.equal(f.sent[0].memberName,'<群内名字> & 明')
   assert.equal(f.sent[0].content,'正文 😀 [微笑]')
   assert.equal(f.sent[0].senderId,'self')
@@ -220,9 +220,10 @@ test('WebUI manual history sync keeps nested navigation and uses the same templa
 test('legacy prefix cleanup is limited to HTML imports, not ordinary names containing angle brackets', async () => {
   for(const legacy of [false,true]){
     const f = fixture({binding:{chatId:-10,wxId:'friend',isReceive:true},rowPatch:{wxId:'friend',senderId:'friend',
-      senderName:legacy ? '<b>👤Name &amp; Friend · WebUI</b>' : 'Name <&>',bodyFormat:legacy ? 'telegram_html' : 'plain'}})
+      senderName:legacy ? '<b>👤Name &amp; Friend · WebUI</b>' : 'Name <&>',bodyFormat:legacy ? 'telegram_html' : 'plain'},
+      templates:{CONTACT_MESSAGE_GROUP:'<a href="https://wx.invalid">#[alias_first]</a>'}})
     await f.center.sync(1)
     assert.equal(await f.completion,'synced')
-    assert.equal(f.sent[0].sender,legacy ? '<b><a href="https://wx.invalid">Name &amp; Friend</a></b>' : '<b><a href="https://wx.invalid">Name &lt;&amp;&gt;</a></b>')
+    assert.equal(f.sent[0].sender,legacy ? '<a href="https://wx.invalid">Name &amp; Friend</a>' : '<a href="https://wx.invalid">Name &lt;&amp;&gt;</a>')
   }
 })

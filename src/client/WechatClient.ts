@@ -651,18 +651,19 @@ export class WeChatClient extends AbstractClient {
         // 身份
         const identityKind = messageIdentityKind(wxId, official === true, bindGroup.threadId)
         const identityType = messageIdentityTemplate(config, identityKind)
-        const usable = (value:string)=>value && !['undefined','null'].includes(value.trim()) ? value : ''
+        const usable = (value: unknown) => typeof value === 'string' && value.trim() ? value : ''
         const rawSenderName = usable(fromContact?.name()) || (msg.self() ? usable(this._wxInfo?.nickName) || '我' : '')
         const fallbackSenderId = fromContact?._wxid || msg.fromId
-        const senderName = rawSenderName || fallbackSenderId
-        let memberName = senderName
+        let resolvedMemberName = rawSenderName
         if (room && (templateUsesMemberName(identityType) || templateUsesMemberName(config.MESSAGE_DISPLAY))) {
             this.groupMemberName ??= createGroupMemberNameResolver(() => this._wxInfo?.wxid || '')
-            memberName = await this.groupMemberName(room.chatroomId, fallbackSenderId, memberName)
+            resolvedMemberName = await this.groupMemberName(room.chatroomId, fallbackSenderId, rawSenderName)
         }
-        const resolvedName = rawSenderName || memberName || fallbackSenderId
+        const senderAlias = wxId !== 'app' ? usable(fromContact?._alias) : ''
+        const resolvedName = rawSenderName || resolvedMemberName || senderAlias || fallbackSenderId
+        const memberName = resolvedMemberName || rawSenderName || senderAlias || fallbackSenderId
         const identity = formatMessageIdentity(config, {kind:identityKind,
-            alias:wxId !== 'app' && fromContact?._alias !== resolvedName ? usable(fromContact?._alias) : '',
+            alias:senderAlias && senderAlias !== resolvedName ? senderAlias : '',
             name:wxId === 'app' ? '服务通知' : resolvedName, topic, memberName})
         const messageParam: BaseMessage = {
             id: msg.newMsgId,
