@@ -47,6 +47,7 @@ for(const missingEmojiEntities of [false,true]){
       '../config':{config:{WECHAT_CUSTOM_EMOJI_ENABLED:missingEmojiEntities}},
       '../util/TelegramKeyboard':require('../dist/util/TelegramKeyboard'),
       '../util/TelegramMedia':require('../dist/util/TelegramMedia'),
+      '../util/MessageTemplates':require('../dist/util/MessageTemplates'),
       '../util/TelegramPresentation':require('./helpers/telegram-presentation')({policy}),
       'abort-controller':require('abort-controller'),
     })

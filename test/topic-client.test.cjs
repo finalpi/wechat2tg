@@ -78,7 +78,10 @@ function fixture(customEmojiEnabled = false) {
   }}
   const spy = name => name === 'wxClient' ? wxClient : name === 'botClient' ? {client: {telegram}} : name === 'botMTPClient' ? mt : {hasLogin: false}
   const history = {nestedRecords: [], attachments: []}
-  const formatting = {transformIdentityBodyStr: (_mode, _sender, content) => content}
+  const formatting = {
+    transformIdentityBodyStr: (_mode, _sender, content) => content,
+    escapeHtml: require('../dist/util/FormatUtils').FormatUtils.escapeHtml,
+  }
   const deps = {
     telegraf: {Markup}, 'telegraf/filters': {message: name => name},
     '../base/BaseClient': {AbstractClient: class {static getSpyClient(name) {return spy(name)}}},
@@ -129,7 +132,7 @@ function fixture(customEmojiEnabled = false) {
     return {chat: {id, type: 'supergroup'}, message, update: {message}, text: message.text,
       telegram: Object.assign(Object.create(telegram), {getFileLink: async () => new URL('https://invalid.example/file')}),
       reply: async (text, options) => {sent.push({method: 'reply', args: [id, text, options]}); return {message_id: 900}},
-      answerCbQuery: noop, editMessageReplyMarkup: noop,
+      answerCbQuery: async () => undefined, editMessageReplyMarkup: async () => undefined, editMessageText: async () => undefined,
     }
   }
   const action = async (data, context, {wait = true} = {}) => {
@@ -491,6 +494,7 @@ test('formatted custom-emoji HTML splits at 4096 in order with first ID and raw 
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
     '../util/TelegramKeyboard': require('../dist/util/TelegramKeyboard'),
     '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
+    '../util/MessageTemplates': require('../dist/util/MessageTemplates'),
     'abort-controller': AbortController,
   })
   f.client.messageSender = new TelegramBotApiMessageSender({telegram: {sendMessage: async (id, html, options) => {

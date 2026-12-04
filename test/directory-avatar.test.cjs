@@ -51,9 +51,10 @@ test('actual Telegraf sends contact detail card via sendPhoto with HTML caption 
   const ctx = {telegram,chat:{id:-100},callbackQuery:{message:{message_id:1,chat:{id:-100},message_thread_id:77,rich_message:{blocks:[]}}},reply:async()=>{throw Error('unexpected fallback')}}
   const markup = {inline_keyboard:[[{text:'返回列表',callback_data:'back'}]]}
   assert.equal(await replyDirectoryDetail(ctx,{html:'<b>小王</b>\n\n微信 ID：<code>wx_1</code>',plain:'小王\n\n微信 ID：wx_1'},markup,image),true)
-  assert.equal(requests.length,1)
+  assert.equal(requests.length,2)
   const request = requests[0],body = request.body.toString('utf8')
   assert(request.url.endsWith('/sendPhoto'))
+  assert(requests[1].url.endsWith('/deleteMessage'))
   assert.match(request.headers['content-type'],/^multipart\/form-data; boundary=/)
   assert.match(body,/name="parse_mode"\r\n\r\nHTML\r\n/)
   assert.match(body,/name="caption"\r\n\r\n<b>小王<\/b>\n\n微信 ID：<code>wx_1<\/code>\r\n/)
