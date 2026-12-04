@@ -44,6 +44,33 @@ test('files > 5 MiB with CDN metadata use binary application/octet-stream and em
   assert.deepEqual(accepts,['application/octet-stream'])
   assert(progress.length > 0 && progress.at(-1)[0] === payload.length)
 })
+test('downloadWechatMedia streams large binary files to disk when streamToDir is set and cleans up',async()=>{
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path')
+  const payload = Buffer.alloc(6 * 1024 * 1024, 0x7c)
+  const md5 = createHash('md5').update(payload).digest('hex')
+  const msg = {
+    type:()=>'file',
+    newMsgId:'9012345678901234569',
+    _xml:`<msg><appmsg><type>6</type><title>disk6m.bin</title><md5>${md5}</md5><appattach><totallen>${payload.length}</totallen><cdnattachurl>3057020100044b</cdnattachurl><aeskey>00112233445566778899aabbccddeeff</aeskey></appattach></appmsg></msg>`
+  }
+  const tmpDir = path.join(os.tmpdir(), `wx2tg-dl-stream-${process.pid}-${Date.now()}`)
+  try {
+    await withServer((_req,res)=>{
+      res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':payload.length})
+      res.end(payload)
+    },async url=>{
+      const box = await downloadWechatMedia(msg,'account','peer',url,undefined,{streamToDir:tmpDir,streamThresholdBytes:1024 * 1024})
+      assert(box.filePath && fs.existsSync(box.filePath))
+      assert.equal(box.size,payload.length)
+      const diskBytes = await fs.promises.readFile(box.filePath)
+      assert.equal(createHash('md5').update(diskBytes).digest('hex'),md5)
+      await box.cleanup()
+      assert.equal(fs.existsSync(box.filePath),false)
+    })
+  } finally {
+    await fs.promises.rm(tmpDir,{recursive:true,force:true}).catch(()=>undefined)
+  }
+})
 for(const legacy of [false,true])test(`${legacy ? 'legacy JSON' : 'binary'} HTTP attachment at 276 MiB matches length and MD5`,{skip:process.env.TEST_LARGE_WECHAT_FILE !== '1'},async()=>{
   const piece = Buffer.alloc(3 * 128 * 1024,0x42),digest = createHash('md5')
   function* chunks(){for(let i = 0;i < size;i += piece.length)yield piece.subarray(0,Math.min(piece.length,size - i))}

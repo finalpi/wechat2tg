@@ -1,5 +1,7 @@
-import {createDecipheriv, createHash} from 'node:crypto'
+import {createDecipheriv, createHash, randomBytes} from 'node:crypto'
+import fs from 'node:fs'
 import https from 'node:https'
+import path from 'node:path'
 import {XMLParser} from 'fast-xml-parser'
 
 const APPROVED_TP_MEDIA_HOSTS = new Set(['wwfile.work.weixin.qq.com'])
@@ -23,7 +25,8 @@ const tpHttpsAgent = new https.Agent({
 
 const MAX_TP_IMAGE_BYTES = 50 * 1024 * 1024
 const MAX_TP_VIDEO_BYTES = 200 * 1024 * 1024
-const MAX_TP_FILE_BYTES = 512 * 1024 * 1024
+const MAX_TP_FILE_BYTES = 1024 * 1024 * 1024
+const DEFAULT_TP_STREAM_THRESHOLD_BYTES = 20 * 1024 * 1024
 
 const xmlParser = new XMLParser({ignoreAttributes: false, parseTagValue: false})
 
@@ -51,7 +54,15 @@ export type TpHttpFetch = (url: string, headers: Record<string, string>, timeout
 export interface TpDownloadedMedia {
     name: string
     buffer: Buffer
+    filePath?: string
+    size?: number
     md5: string
+    cleanup?: () => Promise<void>
+}
+
+export interface TpDownloadOptions {
+    streamToDir?: string
+    streamThresholdBytes?: number
 }
 
 function cleanText(value: unknown): string {
@@ -305,7 +316,8 @@ function decryptAes128EcbChunk(cipherBytes: Buffer, aesKey: Buffer, isFinal: boo
 export async function fetchWechatTpMedia(
     candidate: TpMediaCandidate,
     httpFetch: TpHttpFetch = defaultTpHttpFetch,
-    onProgress?: (downloaded: number, total: number) => void
+    onProgress?: (downloaded: number, total: number) => void,
+    options?: TpDownloadOptions
 ): Promise<TpDownloadedMedia> {
     const url = validateTpMediaUrl(candidate.url).toString()
     const authKey = validateTpAuthKey(candidate.authKey)
@@ -408,71 +420,133 @@ export async function fetchWechatTpMedia(
     }
     if (firstRes.body.length === 0) throw new Error('企业微信媒体返回空分片')
 
-    let buffer: Buffer
+    let buffer: Buffer = Buffer.alloc(0)
+    let filePath: string | undefined
+    let plainSize = 0
+    let headSample: Buffer = Buffer.alloc(0)
     let actualMd5: string
 
-    // Fast path: chunk 0 returned a full 512 KiB aligned slice and more chunks remain -> parallel 4-worker range fetch.
+    // Fast path: chunk 0 returned a full 512 KiB aligned slice and more chunks remain -> parallel range fetch.
     if (!wholeBody && firstRes.body.length === TP_CHUNK_BYTES && firstRes.body.length < total) {
         const numChunks = Math.ceil(total / TP_CHUNK_BYTES)
         if (numChunks > maxChunks) {
             throw new Error('企业微信媒体分片数量超出限制')
         }
-        const plainBuf = Buffer.allocUnsafe(total)
+        const streamThreshold = options?.streamThresholdBytes ?? DEFAULT_TP_STREAM_THRESHOLD_BYTES
+        const useDiskStream = Boolean(options?.streamToDir && total > streamThreshold)
         const plain0 = decryptAes128EcbChunk(firstRes.body, aesKey, false)
-        plain0.copy(plainBuf, 0)
-        let downloadedCipher = firstRes.body.length
-        let finalPlainLen = 0
-        onProgress?.(downloadedCipher, total)
+        headSample = Buffer.from(plain0.subarray(0, 32))
 
-        let nextChunkIdx = 1
-        let fatalError: unknown
-        const workerCount = Math.min(TP_PARALLEL_WORKERS, numChunks - 1)
+        let plainBuf: Buffer | undefined
+        let fh: fs.promises.FileHandle | undefined
+        let tempPath: string | undefined
+        let finalPath: string | undefined
 
-        const worker = async () => {
-            // eslint-disable-next-line no-constant-condition
-            while (true) {
-                if (fatalError) return
-                const idx = nextChunkIdx++
-                if (idx >= numChunks) return
-                const start = idx * TP_CHUNK_BYTES
-                const end = Math.min(total - 1, start + TP_CHUNK_BYTES - 1)
-                const expectedLen = end - start + 1
-                try {
-                    const res = await fetchRange(start, end, TP_CHUNK_BYTES)
-                    if (res.status !== 206) {
-                        throw new Error('企业微信媒体续传返回非 206 响应')
+        if (useDiskStream && options?.streamToDir) {
+            await fs.promises.mkdir(options.streamToDir, {recursive: true})
+            const tag = `tp-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`
+            tempPath = path.join(options.streamToDir, `${tag}.tmp`)
+            finalPath = path.join(options.streamToDir, `${tag}.bin`)
+            fh = await fs.promises.open(tempPath, 'w+')
+        } else {
+            plainBuf = Buffer.allocUnsafe(total)
+        }
+
+        const writeAt = async (data: Buffer, offset: number) => {
+            if (fh) {
+                let written = 0
+                while (written < data.length) {
+                    const res = await fh.write(data, written, data.length - written, offset + written)
+                    if (!res.bytesWritten) throw new Error('企业微信媒体磁盘写入中断')
+                    written += res.bytesWritten
+                }
+                return
+            }
+            data.copy(plainBuf!, offset)
+        }
+
+        try {
+            await writeAt(plain0, 0)
+            let downloadedCipher = firstRes.body.length
+            let finalPlainLen = 0
+            onProgress?.(downloadedCipher, total)
+
+            let nextChunkIdx = 1
+            let fatalError: unknown
+            const workerCount = Math.min(TP_PARALLEL_WORKERS, numChunks - 1)
+
+            const worker = async () => {
+                // eslint-disable-next-line no-constant-condition
+                while (true) {
+                    if (fatalError) return
+                    const idx = nextChunkIdx++
+                    if (idx >= numChunks) return
+                    const start = idx * TP_CHUNK_BYTES
+                    const end = Math.min(total - 1, start + TP_CHUNK_BYTES - 1)
+                    const expectedLen = end - start + 1
+                    try {
+                        const res = await fetchRange(start, end, TP_CHUNK_BYTES)
+                        if (res.status !== 206) {
+                            throw new Error('企业微信媒体续传返回非 206 响应')
+                        }
+                        const rawRange = headerValue(res.headers, 'content-range')
+                        if (!rawRange) throw new Error('企业微信媒体 206 响应缺少 Content-Range')
+                        const range = parseContentRange(rawRange)
+                        if (range.start !== start || range.end !== end || range.size !== total) {
+                            throw new Error('企业微信媒体分片偏移不一致')
+                        }
+                        if (res.body.length !== expectedLen) {
+                            throw new Error('企业微信媒体分片字节数不完整')
+                        }
+                        const isFinal = end === total - 1
+                        const plainChunk = decryptAes128EcbChunk(res.body, aesKey, isFinal)
+                        await writeAt(plainChunk, start)
+                        if (isFinal) {
+                            finalPlainLen = start + plainChunk.length
+                        }
+                        downloadedCipher += res.body.length
+                        onProgress?.(downloadedCipher, total)
+                    } catch (err) {
+                        if (!fatalError) fatalError = err
+                        return
                     }
-                    const rawRange = headerValue(res.headers, 'content-range')
-                    if (!rawRange) throw new Error('企业微信媒体 206 响应缺少 Content-Range')
-                    const range = parseContentRange(rawRange)
-                    if (range.start !== start || range.end !== end || range.size !== total) {
-                        throw new Error('企业微信媒体分片偏移不一致')
-                    }
-                    if (res.body.length !== expectedLen) {
-                        throw new Error('企业微信媒体分片字节数不完整')
-                    }
-                    const isFinal = end === total - 1
-                    const plainChunk = decryptAes128EcbChunk(res.body, aesKey, isFinal)
-                    plainChunk.copy(plainBuf, start)
-                    if (isFinal) {
-                        finalPlainLen = start + plainChunk.length
-                    }
-                    downloadedCipher += res.body.length
-                    onProgress?.(downloadedCipher, total)
-                } catch (err) {
-                    if (!fatalError) fatalError = err
-                    return
                 }
             }
-        }
 
-        await Promise.all(Array.from({length: workerCount}, () => worker()))
-        if (fatalError) throw fatalError
-        if (finalPlainLen <= 0 || finalPlainLen > maxPlainBytes) {
-            throw new Error('企业微信媒体解密后超出大小上限')
+            await Promise.all(Array.from({length: workerCount}, () => worker()))
+            if (fatalError) throw fatalError
+            if (finalPlainLen <= 0 || finalPlainLen > maxPlainBytes) {
+                throw new Error('企业微信媒体解密后超出大小上限')
+            }
+            plainSize = finalPlainLen
+            if (fh && tempPath && finalPath) {
+                await fh.truncate(finalPlainLen)
+                await fh.close()
+                fh = undefined
+                const digest = createHash('md5')
+                for await (const chunk of fs.createReadStream(tempPath, {highWaterMark: 256 * 1024})) {
+                    digest.update(chunk)
+                }
+                actualMd5 = digest.digest('hex')
+                if (candidate.strictSize && candidate.expectedBytes && plainSize !== candidate.expectedBytes) {
+                    throw new Error('企业微信媒体长度校验不符')
+                }
+                if (candidate.expectedMd5 && actualMd5 !== candidate.expectedMd5.toLowerCase()) {
+                    throw new Error('企业微信媒体 MD5 校验失败')
+                }
+                await fs.promises.rename(tempPath, finalPath)
+                tempPath = undefined
+                filePath = finalPath
+            } else {
+                buffer = plainBuf!.subarray(0, finalPlainLen)
+                actualMd5 = createHash('md5').update(buffer).digest('hex')
+            }
+        } catch (err) {
+            if (fh) await fh.close().catch(() => undefined)
+            if (tempPath) await fs.promises.unlink(tempPath).catch(() => undefined)
+            if (finalPath) await fs.promises.unlink(finalPath).catch(() => undefined)
+            throw err
         }
-        buffer = plainBuf.subarray(0, finalPlainLen)
-        actualMd5 = createHash('md5').update(buffer).digest('hex')
     } else {
         // Single-chunk or server-capped range size -> sequential streaming decipher.
         const decipher = createDecipheriv('aes-128-ecb', aesKey, null)
@@ -530,37 +604,52 @@ export async function fetchWechatTpMedia(
             plainChunks.push(finalChunk)
         }
         buffer = Buffer.concat(plainChunks, plainBytes)
+        plainSize = buffer.length
+        headSample = buffer.subarray(0, 32)
         actualMd5 = md5Hash.digest('hex')
     }
 
-    if (buffer.length === 0) throw new Error('企业微信媒体解密结果为空')
-    if (candidate.strictSize && candidate.expectedBytes && buffer.length !== candidate.expectedBytes) {
+    if (plainSize === 0) throw new Error('企业微信媒体解密结果为空')
+    if (candidate.strictSize && candidate.expectedBytes && plainSize !== candidate.expectedBytes) {
+        if (filePath) await fs.promises.unlink(filePath).catch(() => undefined)
         throw new Error('企业微信媒体长度校验不符')
     }
     if (candidate.expectedMd5 && actualMd5 !== candidate.expectedMd5.toLowerCase()) {
+        if (filePath) await fs.promises.unlink(filePath).catch(() => undefined)
         throw new Error('企业微信媒体 MD5 校验失败')
     }
 
-    const name = candidate.fileName || `wecom-${candidate.kind}.${sniffExtension(buffer, candidate.kind)}`
-    return {name, buffer, md5: actualMd5}
+    const name = candidate.fileName || `wecom-${candidate.kind}.${sniffExtension(headSample, candidate.kind)}`
+    return {
+        name,
+        buffer,
+        filePath,
+        size: plainSize,
+        md5: actualMd5,
+        ...(filePath ? {cleanup: async () => { await fs.promises.unlink(filePath!).catch(() => undefined) }} : {}),
+    }
 }
 
 export async function tryDownloadWechatTpMedia(
     sourceXml: string,
     preferredKind?: TpMediaKind,
     httpFetch: TpHttpFetch = defaultTpHttpFetch,
-    onProgress?: (downloaded: number, total: number) => void
-): Promise<{name: string; toBuffer: () => Promise<Buffer>} | undefined> {
+    onProgress?: (downloaded: number, total: number) => void,
+    options?: TpDownloadOptions
+): Promise<{name: string; filePath?: string; size?: number; toBuffer: () => Promise<Buffer>; cleanup?: () => Promise<void>} | undefined> {
     const candidates = parseWechatTpMediaCandidates(sourceXml, preferredKind)
     if (candidates.length === 0) return undefined
 
     let lastError: unknown
     for (const candidate of candidates) {
         try {
-            const downloaded = await fetchWechatTpMedia(candidate, httpFetch, onProgress)
+            const downloaded = await fetchWechatTpMedia(candidate, httpFetch, onProgress, options)
             return {
                 name: downloaded.name,
-                toBuffer: async () => downloaded.buffer,
+                filePath: downloaded.filePath,
+                size: downloaded.size ?? downloaded.buffer.length,
+                toBuffer: async () => downloaded.filePath ? fs.promises.readFile(downloaded.filePath) : downloaded.buffer,
+                cleanup: downloaded.cleanup,
             }
         } catch (error) {
             lastError = error

@@ -17,8 +17,8 @@ import {safeErrorDetails} from './util/SafeError'
 import {MessageBufferService} from './util/MessageBufferService'
 import {WebMessageStore} from './webui/message-store'
 
-// Cap libvips memory cache and worker concurrency to reduce glibc arena retention.
-sharp.cache({memory: 16, files: 10, items: 50})
+// Disable libvips operation cache and cap concurrency to prevent C++ heap RSS creep.
+sharp.cache(false)
 sharp.concurrency(2)
 
 // 校验配置是否配置了必填项

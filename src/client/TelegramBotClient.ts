@@ -616,7 +616,7 @@ export class TelegramBotClient extends AbstractClient {
         }
 
         const fileName = message.file.fileName || 'wechat-large-file'
-        const totalSize = message.file.file.length
+        const totalSize = message.file.fileSize ?? message.file.file.length
         const noticeId: number | undefined = message.param?.telegramUploadNoticeMessageId
         const editMessageId: number | undefined = message.param?.editMessageId
         const beforeFinalCommit: (() => Promise<void>) | undefined = message.param?.beforeFinalCommit
@@ -630,10 +630,13 @@ export class TelegramBotClient extends AbstractClient {
                 totalSize,
                 async progressCallback => {
                     if (typeof botMTPClient.client.getSender === 'function' && botMTPClient.client.session?.dcId) {
+                        const uploadSource = message.file.filePath
+                            ? {filePath: message.file.filePath, size: totalSize}
+                            : message.file.file
                         const uploadedFile = await this.uploadLargeFileWithPriority(
                             botMTPClient.client,
                             fileName,
-                            message.file.file,
+                            uploadSource,
                             progressCallback
                         )
                         if (editMessageId) {
@@ -661,7 +664,9 @@ export class TelegramBotClient extends AbstractClient {
                             forceDocument: true,
                         })
                     }
-                    const file = new CustomFile(fileName,totalSize,'',message.file.file)
+                    const file = message.file.filePath
+                        ? new CustomFile(fileName,totalSize,message.file.filePath)
+                        : new CustomFile(fileName,totalSize,'',message.file.file)
                     return botMTPClient.client.sendFile(inputPeer,{
                         file,caption,replyTo:message.param?.reply_id ?? message.threadId,topMsgId:message.threadId,
                         parseMode:'html',forceDocument:true,workers:TELEGRAM_MT_UPLOAD_WORKERS,progressCallback,
@@ -706,10 +711,11 @@ export class TelegramBotClient extends AbstractClient {
     private async uploadLargeFileWithPriority(
         client: any,
         fileName: string,
-        buffer: Buffer,
+        source: Buffer | { filePath: string; size: number },
         progressCallback: ((progress: number) => void) & { isCanceled?: boolean }
     ) {
-        const size = buffer.length
+        const isBuffer = Buffer.isBuffer(source)
+        const size = isBuffer ? source.length : source.size
         const partSize = TELEGRAM_MT_UPLOAD_PART_SIZE
         const partCount = Math.max(1, Math.ceil(size / partSize))
         const fileId = readBigIntFromBuffer(generateRandomBytes(8), true, true)
@@ -717,6 +723,21 @@ export class TelegramBotClient extends AbstractClient {
 
         await client.getSender(client.session.dcId)
         progressCallback(0)
+
+        const fh = isBuffer ? undefined : await fs.promises.open(source.filePath, 'r')
+        const readPart = async (part: number): Promise<Buffer> => {
+            const offset = part * partSize
+            const len = Math.min(partSize, size - offset)
+            if (isBuffer) return source.subarray(offset, offset + len)
+            const buf = Buffer.allocUnsafe(len)
+            let totalRead = 0
+            while (totalRead < len) {
+                const res = await fh!.read(buf, totalRead, len - totalRead, offset + totalRead)
+                if (!res.bytesRead) throw new Error(`Unexpected EOF reading Telegram upload part ${part}`)
+                totalRead += res.bytesRead
+            }
+            return buf
+        }
 
         const concurrency = Math.max(1, Math.min(TELEGRAM_MT_UPLOAD_WORKERS, partCount))
         let nextPart = 0
@@ -742,7 +763,13 @@ export class TelegramBotClient extends AbstractClient {
                 const part = nextPart++
                 if (part >= partCount) return
 
-                const bytes = buffer.subarray(part * partSize, Math.min(size, (part + 1) * partSize))
+                let bytes: Buffer
+                try {
+                    bytes = await readPart(part)
+                } catch (err) {
+                    fatalError = err
+                    return
+                }
                 // eslint-disable-next-line no-constant-condition
                 while (true) {
                     if (fatalError) return
@@ -785,7 +812,11 @@ export class TelegramBotClient extends AbstractClient {
             }
         }
 
-        await Promise.all(Array.from({length: concurrency}, () => worker()))
+        try {
+            await Promise.all(Array.from({length: concurrency}, () => worker()))
+        } finally {
+            if (fh) await fh.close().catch(() => undefined)
+        }
         if (fatalError) {
             throw fatalError
         }
@@ -4037,12 +4068,13 @@ export class TelegramBotClient extends AbstractClient {
             stageLabel: '正在从微信下载…',
             percent: 0,
         }), true)
+        let filebox: any
         try {
             const wxMessage = this.buildWechatRetryMessage(storedMessage)
             const wx = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
             const account = wx?.wxInfo?.wxid
             const talker = storedFileTalker(account,storedMessage.conversationWxId,storedMessage.wxSenderId,storedMessage.toWxid)
-            const filebox = await downloadWechatMedia(wxMessage,account,talker,config.BASE_API,(downloaded,total)=>{
+            filebox = await downloadWechatMedia(wxMessage,account,talker,config.BASE_API,(downloaded,total)=>{
                 const pct = total > 0 ? Math.round((downloaded / total) * 100) : 0
                 progress.update('wx-download', pct, buildTransferProgressText({
                     prefix: baseText,
@@ -4051,20 +4083,23 @@ export class TelegramBotClient extends AbstractClient {
                     transferredBytes: downloaded,
                     totalBytes: total,
                 }))
-            })
+            },{streamToDir: path.join('save-files', 'wx-dl-tmp')})
             if (!filebox) {
                 throw new Error('下载结果为空')
             }
 
-            const fileBuffer = await filebox.toBuffer()
+            const fileSource: Buffer | { filePath: string; size: number } = filebox.filePath && filebox.size
+                ? {filePath: filebox.filePath, size: filebox.size}
+                : await filebox.toBuffer()
+            const totalUploadBytes = Buffer.isBuffer(fileSource) ? fileSource.length : fileSource.size
             progress.update('tg-upload', 0, buildTransferProgressText({
                 prefix: baseText,
                 stageLabel: '正在上传到 Telegram…',
                 percent: 0,
                 transferredBytes: 0,
-                totalBytes: fileBuffer.length,
+                totalBytes: totalUploadBytes,
             }))
-            const sent = await this.sendWechatRetryFile(storedMessage.chatId, fileBuffer, {
+            const sent = await this.sendWechatRetryFile(storedMessage.chatId, fileSource, {
                 retryWxMsgId:wxMsgId,
                 noticeMessageId:replyToMessageId,
                 editMessageId:replyToMessageId,
@@ -4076,7 +4111,7 @@ export class TelegramBotClient extends AbstractClient {
                 caption: storedMessage.sender,
                 replyToMessageId: fileCard ? undefined : replyToMessageId,
                 onUploadProgress: (uploaded, total) => {
-                    const effectiveTotal = total || fileBuffer.length
+                    const effectiveTotal = total || totalUploadBytes
                     const pct = effectiveTotal > 0 ? Math.round((uploaded / effectiveTotal) * 100) : 0
                     progress.update('tg-upload', pct, buildTransferProgressText({
                         prefix: baseText,
@@ -4103,6 +4138,8 @@ export class TelegramBotClient extends AbstractClient {
                 await this.editWechatMediaRetryMessage(ctx, `${baseText}\n下载失败: ${e?.message || e}`, true, retryMarkup).catch(() => undefined)
             })
             throw e
+        } finally {
+            await filebox?.cleanup?.().catch(() => undefined)
         }
     }
 
@@ -4133,7 +4170,7 @@ export class TelegramBotClient extends AbstractClient {
         } as any)
     }
 
-    private async sendWechatRetryFile(chatId: number, fileBuffer: Buffer, options: {
+    private async sendWechatRetryFile(chatId: number, fileSource: Buffer | { filePath: string; size: number }, options: {
         fileName: string
         threadId?: number
         conversationWxId?: string
@@ -4147,7 +4184,9 @@ export class TelegramBotClient extends AbstractClient {
         retryWxMsgId?: string
         onUploadProgress?: (uploaded: number, total: number) => void
     }): Promise<{ message_id: string | number, editedInPlace?: boolean }> {
-        if (['document', 'video', 'audio'].includes(options.fileType) && fileBuffer.length > TELEGRAM_BOT_API_UPLOAD_LIMIT) {
+        const isBuffer = Buffer.isBuffer(fileSource)
+        const fileSize = isBuffer ? fileSource.length : fileSource.size
+        if (['document', 'video', 'audio'].includes(options.fileType) && fileSize > TELEGRAM_BOT_API_UPLOAD_LIMIT) {
             const noticeId = !options.useDedicatedUploadNotice
                 ? (options.noticeMessageId ?? options.replyToMessageId)
                 : undefined
@@ -4163,7 +4202,9 @@ export class TelegramBotClient extends AbstractClient {
                 type: 1,
                 file: {
                     fileName: options.fileName,
-                    file: fileBuffer,
+                    file: isBuffer ? fileSource : Buffer.alloc(0),
+                    filePath: isBuffer ? undefined : fileSource.filePath,
+                    fileSize,
                     sendType: options.fileType,
                     onUploadProgress: options.onUploadProgress,
                 },
@@ -4175,6 +4216,8 @@ export class TelegramBotClient extends AbstractClient {
                 }
             })
         }
+
+        const fileBuffer = isBuffer ? fileSource : await fs.promises.readFile(fileSource.filePath)
 
         const client = TelegramBotClient.getSpyClient('botClient').client as Telegraf
         const sendOptions: any = {

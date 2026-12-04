@@ -117,6 +117,31 @@ test('fetchWechatTpMedia downloads multi-chunk OpenIM files concurrently across 
   assert.equal(Buffer.compare(result.buffer, plain), 0)
   assert.equal(result.md5, md5)
   assert(maxInFlight >= 2, `expected concurrent workers, got maxInFlight=${maxInFlight}`)
+
+  // Verify disk-backed streaming mode writes exact decrypted bytes without holding full Buffer in RAM
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path')
+  const tmpDir = path.join(os.tmpdir(), `wx2tg-tp-disk-${process.pid}-${Date.now()}`)
+  try {
+    const streamed = await fetchWechatTpMedia({
+      kind: 'file',
+      url,
+      authKey,
+      aesKeyHex: keyHex,
+      fileName: 'parallel-disk.bin',
+      expectedBytes: plain.length,
+      expectedMd5: md5,
+      strictSize: true,
+    }, base.fetcher, undefined, {streamToDir: tmpDir, streamThresholdBytes: 512 * 1024})
+    assert(streamed.filePath && fs.existsSync(streamed.filePath))
+    assert.equal(streamed.buffer.length, 0)
+    assert.equal(streamed.size, plain.length)
+    assert.equal(streamed.md5, md5)
+    assert.equal(Buffer.compare(await fs.promises.readFile(streamed.filePath), plain), 0)
+    await streamed.cleanup()
+    assert.equal(fs.existsSync(streamed.filePath), false)
+  } finally {
+    await fs.promises.rm(tmpDir, {recursive: true, force: true}).catch(() => undefined)
+  }
 })
 
 test('tryDownloadWechatTpMedia parses OpenIM image XML (&amp; entities), prefers HD, falls back to tpurl, and sniffs PNG/JPG', async () => {

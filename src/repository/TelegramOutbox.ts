@@ -40,11 +40,39 @@ export class TelegramOutbox {
                     CREATE INDEX IF NOT EXISTS outbox_lane ON outbox(account,chatId,kind,state,seq);
                     CREATE INDEX IF NOT EXISTS outbox_chat ON outbox(account,chatId,state,seq);
                     UPDATE outbox SET state='unknown' WHERE state='sending';
-                    UPDATE outbox SET state='queued' WHERE state='enqueued';`,e=>e ? reject(e) : resolve())
+                    UPDATE outbox SET state='queued' WHERE state='enqueued';`,e=>{
+                    if(e)return reject(e)
+                    this.compactSqliteOnStartup().then(()=>resolve(),()=>resolve())
+                })
             })
         })
         // Account setup may finish later; callers still receive this rejection.
         void this.ready.catch(()=>undefined)
+    }
+    private execRaw(sql:string):Promise<void> {
+        return new Promise((resolve,reject)=>this.db.exec(sql,err=>err ? reject(err) : resolve()))
+    }
+    private getRaw<T>(sql:string):Promise<T|undefined> {
+        return new Promise((resolve,reject)=>this.db.get<T>(sql,(err,row)=>err ? reject(err) : resolve(row)))
+    }
+    private async compactSqliteOnStartup():Promise<void> {
+        try {
+            const av = await this.getRaw<{auto_vacuum:number}>('PRAGMA auto_vacuum')
+            const ps = await this.getRaw<{page_size:number}>('PRAGMA page_size')
+            const pc = await this.getRaw<{page_count:number}>('PRAGMA page_count')
+            const fc = await this.getRaw<{freelist_count:number}>('PRAGMA freelist_count')
+            const autoVacuum = Number(av?.auto_vacuum ?? 0)
+            const pageSize = Number(ps?.page_size ?? 4096)
+            const pageCount = Number(pc?.page_count ?? 0)
+            const freeBytes = Number(fc?.freelist_count ?? 0) * pageSize
+            if(autoVacuum !== 2 && (pageCount <= 4 || freeBytes >= 16 * 1024 * 1024)){
+                await this.execRaw('PRAGMA auto_vacuum=INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);')
+            }else if(autoVacuum === 2 && freeBytes >= 4 * 1024 * 1024){
+                await this.execRaw('PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);')
+            }
+        } catch {
+            // Best-effort space reclamation; never block startup if SQLite is temporarily busy.
+        }
     }
     private async run(sql:string,params:unknown[] = []):Promise<number> {
         await this.ready
@@ -138,7 +166,10 @@ export class TelegramOutbox {
     async cleanup(before:number) {
         // Only completed tombstones expire. Pending, failed and unknown payloads
         // survive both the old five-minute cache TTL and process restarts.
-        await this.run('DELETE FROM outbox WHERE state IN (\'sent\',\'cancelled\') AND updatedAt<?',[before])
+        const deleted = await this.run('DELETE FROM outbox WHERE state IN (\'sent\',\'cancelled\') AND updatedAt<?',[before])
+        if(!this.pg && deleted > 0){
+            await this.execRaw('PRAGMA incremental_vacuum(2000); PRAGMA wal_checkpoint(PASSIVE);').catch(()=>undefined)
+        }
     }
     async close() {if(this.pg){await this.ready.catch(()=>undefined);return this.pg.close()}await this.ready;await new Promise<void>((resolve,reject)=>this.db.close(error=>error ? reject(error) : resolve()))}
 }
