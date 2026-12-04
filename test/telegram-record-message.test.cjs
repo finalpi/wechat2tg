@@ -46,10 +46,10 @@ test('structured record layout uses Plan 3 dividers, color dots, code time pills
   const out = await prepareRecordMessage(layout, attachments, async a => a.id === '5' ? undefined : image, html => html)
   const html = JSON.parse(out.payload.rich_message).html
   assert.match(html, /^<h4>群聊的聊天记录<\/h4>\n<footer>2026\/12\/01 ～ 2026\/12\/02 · 共 7 条 · 张三、李四<\/footer>\n<hr\/>/)
-  assert.match(html, /<footer>2026\/12\/01<\/footer>\n<p>🔵 <b>张三<\/b>  <code>09:10<\/code><br>早安<br>今天开会吗<\/p>/)
+  assert.match(html, /<footer>2026\/12\/01<\/footer>\n<p>🔵 <b>张三<\/b> {2}<code>09:10<\/code><br>早安<br>今天开会吗<\/p>/)
   assert.match(html, /<tg-collage><img src="tg:\/\/photo\?id=img_3"\/><img src="tg:\/\/photo\?id=img_4"\/><\/tg-collage>/)
-  assert.match(html, /<hr\/>\n<footer>2026\/12\/02<\/footer>\n<p>🟢 <b>李四<\/b>  <code>09:11<\/code><br>\[图片\]<\/p>\n<p><code>09:12<\/code><br>收到<\/p>/)
-  assert.match(html, /<hr\/>\n<p>🔵 <b>张三<\/b>  <code>09:15<\/code><br>好的<\/p>/)
+  assert.match(html, /<hr\/>\n<footer>2026\/12\/02<\/footer>\n<p>🟢 <b>李四<\/b> {2}<code>09:11<\/code><br>\[图片\]<\/p>\n<p><code>09:12<\/code><br>收到<\/p>/)
+  assert.match(html, /<hr\/>\n<p>🔵 <b>张三<\/b> {2}<code>09:15<\/code><br>好的<\/p>/)
   assert.doesNotMatch(html, /<details|<tg-button/)
   assert.deepEqual(out.remaining.map(a => a.id), ['5'])
 

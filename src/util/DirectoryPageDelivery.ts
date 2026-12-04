@@ -21,11 +21,14 @@ export type DirectoryCallbackContext = {
 export type DirectoryDeliveryResult = 'sent' | 'edited' | 'unchanged' | 'failed';
 
 export type DirectoryDetailAvatar = {image: Buffer; label: string};
+export type DirectoryDetailContent = {html: string; plain: string};
 type RichPayload = {chat_id: number; rich_message: DirectoryRichMessage | string; reply_markup?: DirectoryMarkup; profile_avatar?: {source: Buffer; filename: string}};
 type DirectoryApiPayloads = {
     sendRichMessage: RichPayload & {message_thread_id?: number};
+    sendPhoto: {chat_id: number; photo: {source: Buffer; filename: string}; caption?: string; parse_mode?: 'HTML'; reply_markup?: DirectoryMarkup; message_thread_id?: number};
     sendMessage: {chat_id: number; text: string} & DirectoryReplyOptions;
     editMessageText: (RichPayload | ({chat_id: number; text: string} & Omit<DirectoryReplyOptions, 'message_thread_id'>)) & {message_id: number};
+    deleteMessage: {chat_id: number; message_id: number};
 };
 
 /**
@@ -174,10 +177,20 @@ export async function deliverDirectoryPage(
     return 'failed'
 }
 
+export async function deleteDirectoryMessage(ctx: DirectoryDeliveryContext, chatId?: number, messageId?: number): Promise<void> {
+    if (typeof ctx.telegram?.callApi !== 'function') return
+    if (chatId === undefined || messageId === undefined || !Number.isSafeInteger(messageId) || messageId <= 0) return
+    try {
+        await callDirectoryApi(ctx, 'deleteMessage', {chat_id: chatId, message_id: messageId})
+    } catch {
+        // Best-effort cleanup when replacing a photo/text message in-place.
+    }
+}
+
 /**
- * Native result/back links stay inside the rich body. Only an explicit native
- * rejection permits one plain reply with the original keyboard; no network retry.
- * Callers without rich source messages or markup retain the plain reply behavior.
+ * Native result/back links stay inside the rich body. When triggered from a
+ * callback with reply_markup, edit the originating message in-place first so
+ * interactive flows do not spam extra messages.
  */
 export async function replyDirectoryText(
     ctx: DirectoryDeliveryContext, text: string, reply_markup?: DirectoryMarkup, avatar?: DirectoryDetailAvatar,
@@ -185,6 +198,8 @@ export async function replyDirectoryText(
 ): Promise<boolean> {
     const message = sourceMessage(ctx)
     const topic = topicOptions(message?.message_thread_id)
+    const callbackMessageId = ctx.callbackQuery?.message?.message_id
+    const canEdit = Boolean(callbackMessageId && Number.isSafeInteger(callbackMessageId) && callbackMessageId > 0 && reply_markup && !avatar)
     if (!compatibility && reply_markup && (avatar || ctx.callbackQuery && isRichDirectoryMessage(ctx)) && typeof ctx.telegram?.callApi === 'function') {
         const chatId = message?.chat?.id ?? ctx.chat?.id
         if (chatId === undefined || (ctx.chat && ctx.chat.id !== chatId)) return false
@@ -204,24 +219,66 @@ export async function replyDirectoryText(
             }
             rich_message.blocks.push({type: 'paragraph', text: links})
         }
-        try {
-            // Telegraf 4 does not know rich_message is a JSON form field. Serialize
-            // it explicitly when uploading the collapsed avatar as an attachment.
-            await callDirectoryApi(ctx, 'sendRichMessage', {chat_id: chatId, rich_message: avatar ? JSON.stringify(rich_message) : rich_message,
-                ...(avatar ? {profile_avatar: {source: avatar.image, filename: 'profile-avatar.png'}} : {}), ...topic})
-            return true
-        } catch (error) {
-            const rejection = apiRejection(error)
-            const avatarRejected = avatar && rejection?.code === 400
-                && /wrong file identifier\/HTTP URL specified|IMAGE_PROCESS_FAILED|PHOTO_INVALID|can't parse (?:input media|file)|failed to (?:process|decode) (?:image|photo)/i.test(rejection.description)
-            if (!richRejected(error) && !avatarRejected) return false
-            if(richRejected(error))onRichRejected?.()
+        let editing = canEdit
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                if (editing && callbackMessageId) {
+                    await callDirectoryApi(ctx, 'editMessageText', {chat_id: chatId, message_id: callbackMessageId, rich_message})
+                } else {
+                    // Telegraf 4 does not know rich_message is a JSON form field. Serialize
+                    // it explicitly when uploading the collapsed avatar as an attachment.
+                    await callDirectoryApi(ctx, 'sendRichMessage', {chat_id: chatId, rich_message: avatar ? JSON.stringify(rich_message) : rich_message,
+                        ...(avatar ? {profile_avatar: {source: avatar.image, filename: 'profile-avatar.png'}} : {}), ...topic})
+                }
+                return true
+            } catch (error) {
+                const rejection = apiRejection(error)
+                if (editing && rejection?.code === 400) {
+                    if (/message is not modified/i.test(rejection.description)) return true
+                    if (/message to edit not found|message (?:can't|cannot|can not) be edited|message was deleted|there is no text in the message to edit/i.test(rejection.description)) {
+                        editing = false
+                        continue
+                    }
+                }
+                const avatarRejected = avatar && rejection?.code === 400
+                    && /wrong file identifier\/HTTP URL specified|IMAGE_PROCESS_FAILED|PHOTO_INVALID|can't parse (?:input media|file)|failed to (?:process|decode) (?:image|photo)/i.test(rejection.description)
+                if (!richRejected(error) && !avatarRejected) return false
+                if(richRejected(error))onRichRejected?.()
+                break
+            }
         }
         try {
+            if (canEdit && callbackMessageId) {
+                try {
+                    await callDirectoryApi(ctx, 'editMessageText', {chat_id: chatId, message_id: callbackMessageId, text, reply_markup})
+                    return true
+                } catch (editError) {
+                    const rejection = apiRejection(editError)
+                    if (rejection?.code === 400 && /message is not modified/i.test(rejection.description)) return true
+                    if (!rejection || rejection.code !== 400 || !/message to edit not found|message (?:can't|cannot|can not) be edited|message was deleted|there is no text in the message to edit/i.test(rejection.description)) {
+                        return false
+                    }
+                }
+            }
             await callDirectoryApi(ctx, 'sendMessage', {chat_id: chatId, text, reply_markup, ...topic})
             return true
         } catch {
             return false
+        }
+    }
+    if (canEdit && callbackMessageId && typeof ctx.telegram?.callApi === 'function') {
+        const chatId = message?.chat?.id ?? ctx.chat?.id
+        if (chatId !== undefined && (!ctx.chat || ctx.chat.id === chatId)) {
+            try {
+                await callDirectoryApi(ctx, 'editMessageText', {chat_id: chatId, message_id: callbackMessageId, text, reply_markup})
+                return true
+            } catch (error) {
+                const rejection = apiRejection(error)
+                if (rejection?.code === 400 && /message is not modified/i.test(rejection.description)) return true
+                if (!rejection || rejection.code !== 400 || !/message to edit not found|message (?:can't|cannot|can not) be edited|message was deleted|there is no text in the message to edit/i.test(rejection.description)) {
+                    return false
+                }
+            }
         }
     }
     try {
@@ -231,4 +288,94 @@ export async function replyDirectoryText(
     } catch {
         return false
     }
+}
+
+/**
+ * Contact detail cards use a clean Telegram photo + HTML caption card when an
+ * avatar is available (replacing the previous list message in-place by deleting
+ * it), or edit the callback message in-place when text-only.
+ */
+export async function replyDirectoryDetail(
+    ctx: DirectoryDeliveryContext,
+    detail: DirectoryDetailContent,
+    reply_markup?: DirectoryMarkup,
+    avatar?: Buffer,
+): Promise<boolean> {
+    const message = sourceMessage(ctx)
+    const topic = topicOptions(message?.message_thread_id)
+    const chatId = message?.chat?.id ?? ctx.chat?.id
+    if (chatId !== undefined && ctx.chat && ctx.chat.id !== chatId) return false
+    const raw = typeof ctx.telegram?.callApi === 'function' && chatId !== undefined
+    const callbackMessageId = ctx.callbackQuery?.message?.message_id
+    const hasEditableCallback = Boolean(raw && callbackMessageId && Number.isSafeInteger(callbackMessageId) && callbackMessageId > 0)
+    if (raw && avatar && detail.plain.length <= 1024 && detail.html.length <= 1024) {
+        let format: 'html' | 'plain' = 'html'
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                await callDirectoryApi(ctx, 'sendPhoto', {
+                    chat_id: chatId,
+                    photo: {source: avatar, filename: 'profile-avatar.jpg'},
+                    caption: format === 'html' ? detail.html : detail.plain,
+                    ...(format === 'html' ? {parse_mode: 'HTML' as const} : {}),
+                    ...(reply_markup ? {reply_markup} : {}),
+                    ...topic,
+                })
+                if (hasEditableCallback) await deleteDirectoryMessage(ctx, chatId, callbackMessageId)
+                return true
+            } catch (error) {
+                const rejection = apiRejection(error)
+                if (!rejection) return false
+                if (format === 'html' && rejection.code === 400 && formattingRejected(rejection.description)) {
+                    format = 'plain'
+                    continue
+                }
+                const photoRejected = rejection.code === 400
+                    && /wrong file identifier\/HTTP URL specified|IMAGE_PROCESS_FAILED|PHOTO_INVALID|can't parse (?:input media|file)|failed to (?:process|decode) (?:image|photo)|caption is too long/i.test(rejection.description)
+                if (!photoRejected) return false
+                break
+            }
+        }
+    }
+    let format: 'html' | 'plain' = 'html'
+    let editing = hasEditableCallback && !Boolean((ctx.callbackQuery?.message as {photo?: unknown} | undefined)?.photo)
+    for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+            const text = format === 'html' ? detail.html : detail.plain
+            const options: DirectoryReplyOptions = {
+                ...(format === 'html' ? {parse_mode: 'HTML' as const} : {}),
+                ...(reply_markup ? {reply_markup} : {}),
+                ...topic,
+            }
+            if (raw && editing && callbackMessageId) {
+                const editOptions: Omit<DirectoryReplyOptions, 'message_thread_id'> = {
+                    ...(format === 'html' ? {parse_mode: 'HTML' as const} : {}),
+                    ...(reply_markup ? {reply_markup} : {}),
+                }
+                await callDirectoryApi(ctx, 'editMessageText', {chat_id: chatId, message_id: callbackMessageId, text, ...editOptions})
+            } else if (raw) {
+                await callDirectoryApi(ctx, 'sendMessage', {chat_id: chatId, text, ...options})
+                if (hasEditableCallback) await deleteDirectoryMessage(ctx, chatId, callbackMessageId)
+            } else {
+                const legacyTopic = topicOptions(ctx.callbackQuery?.message?.message_thread_id ?? ctx.message?.message_thread_id)
+                await ctx.reply(text, {...options, ...legacyTopic})
+            }
+            return true
+        } catch (error) {
+            const rejection = apiRejection(error)
+            if (!rejection) return false
+            if (editing && rejection.code === 400) {
+                if (/message is not modified/i.test(rejection.description)) return true
+                if (/message to edit not found|message (?:can't|cannot|can not) be edited|message was deleted|there is no text in the message to edit/i.test(rejection.description)) {
+                    editing = false
+                    continue
+                }
+            }
+            if (format === 'html' && rejection.code === 400 && formattingRejected(rejection.description)) {
+                format = 'plain'
+                continue
+            }
+            return false
+        }
+    }
+    return false
 }

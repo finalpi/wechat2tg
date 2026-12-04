@@ -107,6 +107,7 @@ const enUS = {
   'directory.description': 'Description',
   'directory.group_nickname': 'Name in group',
   'directory.avatar': 'Avatar',
+  'directory.wecom': 'WeCom',
   'solitaire.join_button': 'Join solitaire',
   'solitaire.rejected': 'WeChat declined: {{reason}}',
   'solitaire.unknown': 'No confirmation from WeChat yet, please check the group.',

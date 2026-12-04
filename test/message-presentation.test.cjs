@@ -26,14 +26,14 @@ test('shared identity rendering honors all six configured prefixes, wrappers, de
     assert.equal(formatMessageIdentity(values,identity),prefix)
     assert.equal(formatMessageText(values,identity,'正文 😀 [微笑]'),`正文 😀 [微笑] | ${prefix} | 群昵称`)
     const blank = {...values,[key]:' \n '}
-    assert.equal(formatMessageIdentity(blank,identity),kind === 'room' ? '<b>群昵称: </b>' : kind === 'official' ? '<b>昵称 &lt;&amp;&gt;: </b>' : '<b>备注: </b>')
+    assert.equal(formatMessageIdentity(blank,identity),kind === 'room' ? '<b><a href="https://wx.invalid">群昵称</a></b>' : kind === 'official' ? '<b>昵称 &lt;&amp;&gt;: </b>' : '<b>备注: </b>')
   }
 })
 
 test('quote rendering escapes names once, honors body-only rules and retains user-chosen emoji', () => {
   const identity = {kind:'room',name:'<b>恶意</b> & "名"',memberName:'<群昵称>'}
   assert.equal(formatMessageQuote(defaults,identity,'安全 &lt;内容&gt; 😀 [微笑]'),
-    '<blockquote><b>&lt;群昵称&gt;: </b>\n安全 &lt;内容&gt; 😀 [微笑]</blockquote>')
+    '<blockquote><b><a href="https://wx.invalid">&lt;群昵称&gt;</a></b>\n安全 &lt;内容&gt; 😀 [微笑]</blockquote>')
   assert.equal(formatMessageQuote({...defaults,MESSAGE_DISPLAY:'#[body]'},identity,'正文'),'<blockquote>正文</blockquote>')
   assert.equal(formatMessageQuote({...defaults,ROOM_MESSAGE_GROUP:'⭐ #[name]',MESSAGE_DISPLAY:'<blockquote>#[identity]#[br]#[body]</blockquote>'},identity,'正文'),
     '<blockquote>⭐ &lt;b&gt;恶意&lt;/b&gt; &amp; &quot;名&quot;\n正文</blockquote>')
@@ -44,7 +44,7 @@ test('forwarded quote blocks use shared templates for every nested sender and pr
   const child = {recordinfo:{datalist:{count:1,dataitem:item({sourcename:'内层作者',datadesc:'内层正文 [微笑]'})}}}
   const result = await render([item({sourcename:'<原作者> & 明'}),item({datatype:17,datatitle:'内层 <&>',recordxml:child})],{kind:'room'})
   assert.match(result.content,/正文 😀 \[微笑\] — <u>&lt;原作者&gt; &amp; 明<\/u>/)
-  assert.match(result.layout.rows[0].html,/正文 😀 \[微笑\] — <u>&lt;原作者&gt; &amp; 明<\/u>  <code>09:10<\/code>/)
+  assert.match(result.layout.rows[0].html,/正文 😀 \[微笑\] — <u>&lt;原作者&gt; &amp; 明<\/u> {2}<code>09:10<\/code>/)
   assert.doesNotMatch(result.layout.rows[0].html,/<tg-button/)
   assert.match(result.content,/<code>09:10<\/code>/)
   assert.match(result.content,/内层 &lt;&amp;&gt;/)
@@ -57,8 +57,8 @@ test('forwarded quote blocks use shared templates for every nested sender and pr
 test('record source group identity wins over the recipient and default/blank templates never reintroduce decorations', async () => {
   const render = historyRenderer({CONTACT_MESSAGE_GROUP:'contact #[name]',ROOM_MESSAGE_GROUP:' \n '})
   const result = await render([item({sourcename:'来源群昵称',dataitemsource:{realchatname:'source@chatroom'}}),item({sourcename:'私聊作者'})],{kind:'contact'})
-  assert.match(result.content,/<b>来源群昵称<\/b>  <code>09:10<\/code>\n正文/)
-  assert.match(result.content,/contact 私聊作者  <code>09:10<\/code>\n正文/)
+  assert.match(result.content,/<b>来源群昵称<\/b> {2}<code>09:10<\/code>\n正文/)
+  assert.match(result.content,/contact 私聊作者 {2}<code>09:10<\/code>\n正文/)
   assert.doesNotMatch(result.content,/style=|🔵|🟠|tg-button/)
   assert(!result.content.includes('👤'))
 })
@@ -70,11 +70,11 @@ test('record times tolerate escaped separators, Unix seconds/millis and absent t
   assert.match(result.layout.rows[0].html,/09:10/)
   assert.equal(result.layout.rows[1].html.match(/<code>(.*?)<\/code>/)[1],result.layout.rows[2].html.match(/<code>(.*?)<\/code>/)[1])
   assert.equal(result.layout.rows.length,4);assert.doesNotMatch(result.layout.rows[3].html,/undefined|NaN|<code>/)
-  assert.match(result.layout.rows[0].html,/^<b>原作者<\/b>  <code>09:10<\/code>/)
+  assert.match(result.layout.rows[0].html,/^<b>原作者<\/b> {2}<code>09:10<\/code>/)
   assert.equal(result.layout.rows[0].speakerDot,'🔵')
-  assert.match(result.layout.rows[1].html,/^<b>B<\/b>  <code>/)
+  assert.match(result.layout.rows[1].html,/^<b>B<\/b> {2}<code>/)
   assert.equal(result.layout.rows[1].speakerDot,'🟢')
-  assert.match(result.layout.rows[2].html,/^<b>原作者<\/b>  <code>/)
+  assert.match(result.layout.rows[2].html,/^<b>原作者<\/b> {2}<code>/)
   assert.equal(result.layout.rows[2].speakerDot,'🔵')
   // A missing date is a grouping boundary: do not silently merge records across an unknown day.
   assert.match(result.layout.rows[3].html,/^<b>原作者<\/b>\nstill present$/)
@@ -98,9 +98,9 @@ test('speaker runs group same-speaker turns cleanly with color dots for multi-sp
   assert.equal(html[1],'[图片]')
   assert.equal(result.layout.rows[2].turnBreak,false)
   assert.equal(html[2],'<code>09:12</code>\n隔两分钟')
-  assert.match(html[4],/^<b>C<\/b>  <code>09:14<\/code>\n插话$/)
+  assert.match(html[4],/^<b>C<\/b> {2}<code>09:14<\/code>\n插话$/)
   assert.equal(result.layout.rows[4].speakerDot,'🟠')
-  assert.match(html[5],/^<b>B<\/b>  <code>09:15<\/code>\nB$/)
+  assert.match(html[5],/^<b>B<\/b> {2}<code>09:15<\/code>\nB$/)
   assert.equal(result.layout.rows[5].speakerDot,'🟢')
   assert.doesNotMatch(html.join(''),/tg-button|callback_data|href=|style="color:/)
   const singleSpeaker = await historyRenderer()([item({sourcename:'A'}),item({sourcename:'A',datadesc:'二'})])

@@ -81,11 +81,13 @@ function fixture({contacts = [], rooms = [], members = [], loggedIn = true, topi
     ...baseDependencies,
     '../util/LogUtil': {LogUtils: {debugLog: () => ({debug: () => undefined})}},
     '../util/PageHelper': {initBot: () => undefined},
+    '../util/FormatUtils': require('../dist/util/FormatUtils'),
   })
   const {TelegramBotClient} = load('client/TelegramBotClient.js', {
     ...baseDependencies,
     telegraf: {Markup},
     '../util/TelegramTopicUtils': require('../dist/util/TelegramTopicUtils'),
+    '../util/FormatUtils': require('../dist/util/FormatUtils'),
     '../base/BaseClient': {AbstractClient: class {static getSpyClient() {return hooks.missingClient ? undefined : wxClient}}},
     '../service/TelegramCommandHelper': commandHelper,
     '../service/WechatVoiceButton': require('../dist/service/WechatVoiceButton'),
@@ -131,7 +133,7 @@ function fixture({contacts = [], rooms = [], members = [], loggedIn = true, topi
     const rich_message = typeof payload?.rich_message === 'string' ? JSON.parse(payload.rich_message) : payload?.rich_message
     const record = {
       text: rich_message ? rich_message.blocks.map(richText).join('\n') : text,
-      options, rich_message, payload,
+      options, rich_message, payload, photo: payload?.photo,
       message_id: kind === 'edit' ? sourceId : ++messageId,
     }
     target.push(record)
@@ -159,21 +161,26 @@ function fixture({contacts = [], rooms = [], members = [], loggedIn = true, topi
   bot.use(async (ctx, next) => {
     ctx.telegram.callApi = async (method, payload) => {
       apiCalls.push({method, payload})
-      assert(['sendRichMessage', 'sendMessage', 'editMessageText'].includes(method), `Unexpected context API call: ${method}`)
+      assert(['sendRichMessage', 'sendMessage', 'editMessageText', 'sendPhoto', 'deleteMessage'].includes(method), `Unexpected context API call: ${method}`)
+      if (method === 'deleteMessage') return true
       if (method === 'sendRichMessage' || payload.rich_message) {
         const rich = typeof payload.rich_message === 'string' ? JSON.parse(payload.rich_message) : payload.rich_message
         assert(rich?.blocks?.length)
         assert(!('text' in payload), 'Native payload must omit text')
         assert(!('parse_mode' in payload), 'Native payload must omit parse_mode')
+      } else if (method === 'sendPhoto') {
+        assert(payload.photo)
+        assert.equal(typeof payload.caption, 'string')
       } else {
         assert.equal(typeof payload.text, 'string')
       }
       const options = {...payload}
       delete options.rich_message
       delete options.text
+      delete options.caption
       return method === 'editMessageText'
         ? result('edit', edits, payload.text, options, payload, payload.message_id)
-        : result('reply', replies, payload.text, options, payload)
+        : result('reply', replies, method === 'sendPhoto' ? payload.caption : payload.text, options, payload)
     }
     ctx.telegram.exportChatInviteLink = async () => {
       if (hooks.invite) return hooks.invite()
@@ -222,7 +229,7 @@ function fixture({contacts = [], rooms = [], members = [], loggedIn = true, topi
         message: {
           message_id: value.messageId ?? source?.message_id ?? 100,
           date: 1, from: bot.botInfo, chat: chat(value),
-          ...(native ? {rich_message: source.rich_message} : {text: source?.text || 'list'}),
+          ...(native ? {rich_message: source.rich_message} : source?.photo ? {photo: [{file_id: 'synthetic'}], caption: source.text} : {text: source?.text || 'list'}),
           ...thread(value),
         },
       }})
@@ -314,12 +321,11 @@ for (const [command, kind] of [['user', 'us'], ['official', 'of'], ['room', 'ro'
     assert.equal(f.resolve(dataButtons(f.edits.at(-1))[0].callback_data, context).state.page, 1)
     await f.action(button(second, ':h'), context)
     await f.action(dataButtons(second)[0].callback_data, context)
-    const success = f.replies.at(-1)
+    const success = f.edits.at(-1)
     assert.equal(resultText(success), zh['binding.success'])
     assert(success.rich_message)
     assert.equal(success.options.reply_markup, undefined)
     assert(richButtons(success).some(b => b.callback_data.endsWith(':b') && b.style === 'link'))
-    assert.equal(success.options.message_thread_id, 77)
     assert.equal(f.bindings[0].wxId, 'id_30')
     await f.action(button(success, ':b'), context)
     const restored = f.edits.at(-1)
@@ -368,7 +374,7 @@ for (const [command, kind] of [['user', 'us'], ['official', 'of'], ['room', 'ro'
     assert.equal(f.resolve(select, context).state.query, query)
     const nativeCalls = f.apiCalls.filter(call => call.payload.rich_message).length
     await f.action(select, context)
-    const success = f.replies.at(-1)
+    const success = f.edits.at(-1)
     assert.equal(success.text, zh['binding.success'])
     assert.equal(success.rich_message, undefined)
     assert.equal(f.bindings[0].wxId, 'id_30')
@@ -412,8 +418,8 @@ for (const failure of [
     assert.equal(second.payload.message_id, compatible.message_id)
     assert.equal(f.resolve(dataButtons(second)[0].callback_data, context).state.query, '用户')
     await f.action(dataButtons(second)[0].callback_data, context)
-    assert.equal(f.replies.at(-1).rich_message, undefined)
-    await f.action(button(f.replies.at(-1), ':b'), context)
+    assert.equal(f.edits.at(-1).rich_message, undefined)
+    await f.action(button(f.edits.at(-1), ':b'), context)
     assert.equal(f.edits.at(-1).rich_message, undefined)
     assert.equal(f.resolve(dataButtons(f.edits.at(-1))[0].callback_data, context).state.page, 2)
     assert.equal(f.apiCalls.filter(call => call.payload.rich_message).length, 1)
@@ -441,14 +447,14 @@ test('unsupported native selection result falls back with Back without repeating
   const f = fixture({contacts: mixed})
   await f.command('/user 用户', 'supergroup')
   await f.action(button(f.replies[0], ':p:2'), 'supergroup')
-  f.failures.reply.push(badRequest('rich_message is not supported'))
+  f.failures.edit.push(badRequest('rich_message is not supported'))
   await f.action(dataButtons(f.edits[0])[0].callback_data, 'supergroup')
   assert.equal(f.bindings.length, 1)
-  assert.equal(f.replies.length, 3)
-  assert(f.replies[1].rich_message)
-  assert.equal(f.replies[2].rich_message, undefined)
-  assert.equal(f.replies[2].text, zh['binding.success'])
-  await f.action(button(f.replies[2], ':b'), 'supergroup')
+  assert.equal(f.edits.length, 3)
+  assert(f.edits[1].rich_message)
+  assert.equal(f.edits[2].rich_message, undefined)
+  assert.equal(f.edits[2].text, zh['binding.success'])
+  await f.action(button(f.edits[2], ':b'), 'supergroup')
   assert.equal(f.edits.at(-1).rich_message, undefined)
   const restored = f.resolve(dataButtons(f.edits.at(-1))[0].callback_data, 'supergroup').state
   assert.equal(restored.query, '用户')
@@ -532,10 +538,10 @@ for (const [prefix, id, type] of [['of', 'gh_selected', 0], ['us', 'gh_legacy', 
     assert.deepEqual(f.selected, [id])
     assert.equal(f.bindings[0].wxId, id)
     assert.equal(f.bindings[0].type, type)
-    assert.equal(f.replies[0].text, zh['binding.success'])
-    assert.equal(button(f.replies[0], ':page-1'), `${prefix}:page-1`)
+    assert.equal(f.edits[0].text, zh['binding.success'])
+    assert.equal(button(f.edits[0], ':page-1'), `${prefix}:page-1`)
     await f.action(`${prefix}:page-1`, 'supergroup')
-    assert.equal(f.resolve(dataButtons(f.edits[0])[0].callback_data, 'supergroup').state.kind, prefix)
+    assert.equal(f.resolve(dataButtons(f.edits.at(-1))[0].callback_data, 'supergroup').state.kind, prefix)
   })
 }
 
@@ -543,28 +549,29 @@ for (const prefix of ['of', 'us']) {
   test(`${prefix}: topic link result has Back and never creates a legacy group`, async () => {
     const f = fixture({contacts: mixed, topic: {chatId: -10012345, threadId: 77}})
     await f.action(`${prefix}:brand_selected`)
-    assert.equal(f.replies[0].text, 'https://t.me/c/12345/77')
+    assert.equal(f.edits[0].text, 'https://t.me/c/12345/77')
     assert.equal(f.creations.length, 0)
-    assert.equal(button(f.replies[0], ':page-1'), `${prefix}:page-1`)
+    assert.equal(button(f.edits[0], ':page-1'), `${prefix}:page-1`)
     await f.command('/official')
-    await f.action(dataButtons(f.replies[1])[0].callback_data)
-    assert(f.replies[2].rich_message)
-    assert(richNodes(f.replies[2].rich_message.blocks, 'url').some(node => node.url === 'https://t.me/c/12345/77'))
-    assert.equal(f.replies[2].options.reply_markup, undefined)
-    await f.action(button(f.replies[2], ':b'))
-    assert.deepEqual(actions(f, f.edits[0]), official.slice(0, 30).map(c => c.userName))
+    await f.action(dataButtons(f.replies[0])[0].callback_data)
+    const result = f.edits.at(-1)
+    assert(result.rich_message)
+    assert(richNodes(result.rich_message.blocks, 'url').some(node => node.url === 'https://t.me/c/12345/77'))
+    assert.equal(result.options.reply_markup, undefined)
+    await f.action(button(result, ':b'))
+    assert.deepEqual(actions(f, f.edits.at(-1)), official.slice(0, 30).map(c => c.userName))
   })
 }
 
 for (const data of ['of:gh_selected', 'us:wxid_selected', 'ro:room@chatroom']) {
   test(`${data} cannot rebind the managed forum even when its reply fails`, async () => {
     const f = fixture({managedForum: true})
-    f.failures.reply.push(new Error('reply failed'))
+    f.failures.edit.push(new Error('edit failed'))
     await f.action(data, 'supergroup')
     assert.equal(f.bindings.length, 0)
     assert.equal(f.selected.length, 0)
-    assert.match(f.replies[0].text, /\/official/)
-    assert.equal(button(f.replies[0], ':page-1'), `${data.slice(0, 2)}:page-1`)
+    assert.match(f.edits[0].text, /\/official/)
+    assert.equal(button(f.edits[0], ':page-1'), `${data.slice(0, 2)}:page-1`)
   })
 }
 
@@ -574,8 +581,8 @@ test('new selection retains the managed-forum mutation guard', async () => {
   await f.action(dataButtons(f.replies[0])[0].callback_data, 'supergroup')
   assert.equal(f.selected.length, 0)
   assert.equal(f.bindings.length, 0)
-  assert.match(f.replies[1].text, /\/official/)
-  assert(button(f.replies[1], ':b'))
+  assert.match(f.edits.at(-1).text, /\/official/)
+  assert(button(f.edits.at(-1), ':b'))
 })
 
 test('other bot mentions are ignored and optional missing/logged-out wxClient is safe', async () => {
@@ -621,19 +628,19 @@ test('new selection failures return to the original search page and cannot mutat
   await f.action(button(f.replies[0], ':p:2'), 'supergroup')
   f.hooks.find = async () => null
   await f.action(dataButtons(f.edits[0])[0].callback_data, 'supergroup')
-  assert.equal(resultText(f.replies[1]), zh['pagination.selection_unavailable'])
-  assert(f.replies[1].rich_message)
-  await f.action(button(f.replies[1], ':b'), 'supergroup')
-  const restored = f.resolve(dataButtons(f.edits[1])[0].callback_data, 'supergroup').state
+  assert.equal(resultText(f.edits[1]), zh['pagination.selection_unavailable'])
+  assert(f.edits[1].rich_message)
+  await f.action(button(f.edits[1], ':b'), 'supergroup')
+  const restored = f.resolve(dataButtons(f.edits[2])[0].callback_data, 'supergroup').state
   assert.equal(restored.query, '用户')
   assert.equal(restored.page, 2)
   f.hooks.find = async () => {
     f.wxClient.wxInfo.wxid = 'new_account'
     return {name: () => 'wrong account'}
   }
-  await f.action(dataButtons(f.edits[1])[0].callback_data, 'supergroup')
+  await f.action(dataButtons(f.edits[2])[0].callback_data, 'supergroup')
   assert.equal(f.bindings.length, 0)
-  assert.equal(resultText(f.replies.at(-1)), zh['pagination.expired'])
+  assert.equal(resultText(f.edits.at(-1)), zh['pagination.expired'])
 })
 
 test('page numbers clamp after list shrink and legacy finite out-of-range requests', async () => {
@@ -791,14 +798,15 @@ for (const failure of [new Error('ETIMEDOUT'), {response: {error_code: 500}}, {r
     f.failures.reply.push(failure)
     await f.command('/official')
     assert.equal(f.replies.length, 2)
-    // A result-send failure must not repeat creation or send a fallback result.
-    f.failures.reply.push(failure)
+    // A result-edit failure must not repeat creation or send a fallback result.
+    f.failures.edit.push(failure)
     await f.action(dataButtons(f.replies[0])[0].callback_data)
     assert.equal(f.creations.length, 1)
     assert.equal(f.selected.length, 1)
-    assert.equal(f.replies.length, 3)
-    assert(f.replies[2].rich_message)
-    assert.equal(f.replies[2].options.reply_markup, undefined)
+    assert.equal(f.edits.length, 2)
+    assert.equal(f.replies.length, 2)
+    assert(f.edits[1].rich_message)
+    assert.equal(f.edits[1].options.reply_markup, undefined)
   })
 }
 
@@ -807,17 +815,17 @@ for (const kind of ['us', 'of', 'ro']) {
     const f = fixture()
     f.hooks.find = async () => null
     await f.action(`${kind}:missing`)
-    assert.equal(f.replies[0].text, zh['pagination.selection_unavailable'])
-    assert(button(f.replies[0], ':page-1'))
+    assert.equal(f.edits[0].text, zh['pagination.selection_unavailable'])
+    assert(button(f.edits[0], ':page-1'))
     delete f.hooks.find
     f.hooks.create = async () => null
     await f.action(`${kind}:null_group`)
-    assert.equal(f.replies[1].text, zh['pagination.selection_unavailable'])
+    assert.equal(f.edits[1].text, zh['pagination.selection_unavailable'])
     f.hooks.create = async () => {throw new Error('creation timeout')}
     await Promise.all([f.action(`${kind}:creation_failure`), f.action(`${kind}:creation_failure`)])
     assert.equal(f.creations.length, 2)
-    assert.equal(f.replies.at(-1).text, zh['pagination.selection_unavailable'])
-    assert(button(f.replies.at(-1), ':page-1'))
+    assert.equal(f.edits.at(-1).text, zh['pagination.selection_unavailable'])
+    assert(button(f.edits.at(-1), ':page-1'))
   })
 }
 
@@ -827,12 +835,12 @@ test('a temporarily unavailable selection can be retried after completion withou
   const select = dataButtons(f.replies[0])[0].callback_data
   f.hooks.find = async () => null
   await f.action(select, 'supergroup')
-  assert.equal(resultText(f.replies.at(-1)), zh['pagination.selection_unavailable'])
+  assert.equal(resultText(f.edits.at(-1)), zh['pagination.selection_unavailable'])
   delete f.hooks.find
   await f.action(select, 'supergroup')
   assert.equal(f.bindings.length, 1)
   assert.equal(f.bindings[0].wxId, 'wxid_0')
-  assert.equal(resultText(f.replies.at(-1)), zh['binding.success'])
+  assert.equal(resultText(f.edits.at(-1)), zh['binding.success'])
 })
 
 test('creation success keeps URL and token return, duplicate clicks do not create twice', async () => {
@@ -841,13 +849,13 @@ test('creation success keeps URL and token return, duplicate clicks do not creat
   const select = dataButtons(f.replies[0])[0].callback_data
   await Promise.all([f.action(select), f.action(select)])
   assert.equal(f.creations.length, 1)
-  assert.equal(resultText(f.replies[1]), zh['group.create_success'])
-  assert(f.replies[1].rich_message)
-  assert(richNodes(f.replies[1].rich_message.blocks, 'url').some(node => node.url === 'https://t.me/+synthetic'))
-  assert.equal(f.replies[1].options.reply_markup, undefined)
-  assert(richButtons(f.replies[1]).every(b => b.style === 'link'))
-  await f.action(button(f.replies[1], ':b'))
-  assert.equal(f.resolve(dataButtons(f.edits[0])[0].callback_data).state.query, '公众号')
+  assert.equal(resultText(f.edits[0]), zh['group.create_success'])
+  assert(f.edits[0].rich_message)
+  assert(richNodes(f.edits[0].rich_message.blocks, 'url').some(node => node.url === 'https://t.me/+synthetic'))
+  assert.equal(f.edits[0].options.reply_markup, undefined)
+  assert(richButtons(f.edits[0]).every(b => b.style === 'link'))
+  await f.action(button(f.edits[0], ':b'))
+  assert.equal(f.resolve(dataButtons(f.edits[1])[0].callback_data).state.query, '公众号')
 })
 
 test('repository, destination and optional group-update rejections are contained', async () => {
@@ -859,13 +867,13 @@ test('repository, destination and optional group-update rejections are contained
   delete f.hooks.repository
   f.hooks.resolve = async () => {throw new Error('destination unavailable')}
   await f.action('of:brand_selected')
-  assert.equal(f.replies.at(-1).text, zh['official.destination_unavailable'])
-  assert(button(f.replies.at(-1), ':page-1'))
+  assert.equal(f.edits.at(-1).text, zh['official.destination_unavailable'])
+  assert(button(f.edits.at(-1), ':page-1'))
   f.hooks.updateGroup = async () => {throw new Error('optional metadata failed')}
   await f.action('us:wx_selected', 'supergroup')
   assert.equal(f.bindings.length, 1)
-  assert.equal(f.replies.at(-1).text, zh['binding.success'])
-  f.failures.reply.push(new Error('selection reply failed'))
+  assert.equal(f.edits.at(-1).text, zh['binding.success'])
+  f.failures.edit.push(new Error('selection edit failed'))
   await f.action('ro:room@chatroom', 'supergroup')
   assert.equal(f.bindings.length, 2)
 })
@@ -880,15 +888,15 @@ for (const context of ['private', {type: 'supergroup', threadId: 77}]) {
     assert(f.menus.some(c => c.command === 'members' && c.description === zh['command.members']))
     await f.action(button(f.replies[0], ':p:2'), context)
     await f.action(dataButtons(f.edits.at(-1))[0].callback_data, context)
-    const detail = f.replies.at(-1)
-    assert.match(resultText(detail), /微信 ID：wxid_30/)
+    const detail = f.edits.at(-1)
+    assert.match(resultText(detail), /<b>备注 用户30<\/b>/)
     assert.match(resultText(detail), /昵称：用户30/)
-    assert.match(resultText(detail), /备注：备注 用户30/)
-    assert.match(resultText(detail), /微信号：real_alias/)
+    assert.match(resultText(detail), /微信号：<code>real_alias<\/code>/)
     assert.match(resultText(detail), /性别：女/)
     assert.match(resultText(detail), /地区：中国 \/ 广东 \/ 深圳/)
-    assert(resultText(detail).includes('<hello> & world'))
-    assert(detail.rich_message.skip_entity_detection)
+    assert(resultText(detail).includes('&lt;hello&gt; &amp; world'))
+    assert.match(resultText(detail), /微信 ID：<code>wxid_30<\/code>/)
+    assert.equal(detail.options.parse_mode, 'HTML')
     await f.action(button(detail, ':b'), context)
     const state = f.resolve(dataButtons(f.edits.at(-1))[0].callback_data, context).state
     assert.equal(state.kind, 'ct')
@@ -905,10 +913,10 @@ test('read-only contact compatibility buttons retain their details and return ac
   const page = f.replies.at(-1)
   assert.equal(page.rich_message, undefined)
   await f.action(dataButtons(page)[0].callback_data)
-  const detail = f.replies.at(-1)
+  const detail = f.edits.at(-1)
   assert.equal(detail.rich_message, undefined)
   assert.match(detail.text, /wxid_0/)
-  assert.equal(detail.options.parse_mode, undefined)
+  assert.equal(detail.options.parse_mode, 'HTML')
   await f.action(button(detail, ':b'))
   assert.equal(f.resolve(dataButtons(f.edits.at(-1))[0].callback_data).state.kind, 'ct')
   assert.equal(f.bindings.length + f.creations.length, 0)
@@ -926,8 +934,8 @@ for (const threadId of [undefined, 1, 77]) {
     await f.command('/contacts@test_bot', context)
     assert.equal(f.replies.length, 1, 'No intermediate contact list')
     const detail = f.replies[0]
-    assert.match(resultText(detail), /微信 ID：wxid_5/)
-    assert.match(resultText(detail), /昵称：用户5/)
+    assert.match(resultText(detail), /微信 ID：<code>wxid_5<\/code>/)
+    assert.match(resultText(detail), /<b>用户5<\/b>/)
     assert.equal(detail.options.message_thread_id, threadId > 1 ? threadId : undefined)
     assert.equal(f.events.filter(event => event === 'repository').length, 0, 'Do not load unrelated contacts')
     assert.equal(f.selected.length + f.bindings.length + f.creations.length, 0)
@@ -1001,8 +1009,8 @@ test('enterprise contacts are searchable via /user and /contacts, never listed a
     assert.equal(f.resolve(dataButtons(f.replies.at(-1))[0].callback_data).item.action,enterprise.userName)
     await f.command('/contacts ' + query)
     await f.action(dataButtons(f.replies.at(-1))[0].callback_data)
-    assert.match(resultText(f.replies.at(-1)),/worker_123@openim/)
-    assert.match(resultText(f.replies.at(-1)),/企微同事/)
+    assert.match(resultText(f.edits.at(-1)),/worker_123@openim/)
+    assert.match(resultText(f.edits.at(-1)),/企微同事/)
     await f.command('/official ' + query)
     assert.equal(dataButtons(f.replies.at(-1)).length,0)
     await f.command('/room ' + query)
@@ -1019,30 +1027,29 @@ test('/members exposes enterprise group members and their read-only profile', as
   const item = dataButtons(f.replies.at(-1))[0]
   assert.equal(f.resolve(item.callback_data,'supergroup').item.action,'worker@openim')
   await f.action(item.callback_data,'supergroup')
-  assert.match(resultText(f.replies.at(-1)),/worker@openim/)
-  assert.match(resultText(f.replies.at(-1)),/企微成员/)
+  assert.match(resultText(f.edits.at(-1)),/worker@openim/)
+  assert.match(resultText(f.edits.at(-1)),/企微成员/)
   assert.equal(f.bindings.length + f.creations.length,0)
 })
 
-test('/contacts profiles omit cache notices and keep one portrait collapsed in either language', async () => {
+test('/contacts profiles omit cache notices and send a photo card when avatar is available', async () => {
   for(const locale of [zh,en])for(const withAvatar of [false,true]){
     const contact = {userName:'worker@openim',nickName:'Example contact',sex:2,smallHeadImgUrl:withAvatar ? 'https://wx.qlogo.cn/avatar/selected' : undefined}
     const f = fixture({contacts:[contact],locale})
     await f.command('/contacts')
     await f.action(dataButtons(f.replies.at(-1))[0].callback_data)
-    const detail = f.replies.at(-1),text = resultText(detail)
-    assert.equal(text,[locale['directory.detail_title'],locale['directory.wxid'] + '：worker@openim',locale['directory.nickname'] + '：Example contact',locale['directory.sex'] + '：' + locale['directory.female']].join('\n'))
+    const detail = withAvatar ? f.replies.at(-1) : f.edits.at(-1),text = resultText(detail)
+    assert.equal(text,[`<b>Example contact</b> · <i>${locale['directory.wecom']}</i>`,`${locale['directory.sex']}：${locale['directory.female']}`,`${locale['directory.wxid']}：<code>worker@openim</code>`].join('\n\n'))
     assert(!/缓存|未提供|local cache|unavailable fields/i.test(text))
-    assert.equal(detail.rich_message.blocks.filter(block=>block.type === 'photo').length,0)
-    const avatars = detail.rich_message.blocks.filter(block=>block.type === 'details')
-    assert.equal(avatars.length,withAvatar ? 1 : 0)
-    if(withAvatar){assert.equal(avatars[0].summary,locale['directory.avatar']);assert.equal(avatars[0].is_open,undefined)}
-    assert.equal(JSON.stringify(detail.rich_message).split('Example contact').length - 1,1)
-    assert(messageButtons(detail).some(button=>button.text === locale['pagination.back']))
+    assert.equal(detail.options.parse_mode,'HTML')
+    assert.equal(Boolean(detail.photo),withAvatar)
+    if(withAvatar)assert(f.apiCalls.some(call=>call.method === 'deleteMessage'),'Photo detail cleans up the previous list message')
+    assert.equal(text.split('Example contact').length - 1,1)
+    assert(externalButtons(detail).some(button=>button.text === locale['pagination.back']))
   }
 })
 
-test('/members keeps avatars out of lists and collapses the selected portrait in details', async () => {
+test('/members keeps avatars out of lists and sends a photo card for the selected member', async () => {
   const members = groupMembers.map((member,index)=>({...member,avatarUrl:`https://wx.qlogo.cn/member/${index}`}))
   const f = fixture({members,topic:{type:1,wxId:'group@chatroom'}})
   const context = {type:'supergroup',threadId:77}
@@ -1054,21 +1061,18 @@ test('/members keeps avatars out of lists and collapses the selected portrait in
   assert.equal(richNodes(page.rich_message,'photo').length,0)
   await f.action(dataButtons(page)[0].callback_data,context)
   const detail = f.replies.at(-1)
-  assert.match(resultText(detail),/群内名称：群名30/)
-  assert.equal(detail.rich_message.blocks.filter(block=>block.type === 'photo').length,0)
-  const portraits = detail.rich_message.blocks.filter(block=>block.type === 'details')
-  assert.equal(portraits.length,1)
-  assert.equal(portraits[0].summary,'头像')
-  assert.equal(portraits[0].is_open,undefined)
-  assert.equal(portraits[0].blocks[0].caption,undefined)
-  assert.equal(portraits[0].blocks[0].photo.media,'attach://profile_avatar')
+  assert.match(resultText(detail),/<b>群名30<\/b>/)
+  assert.match(resultText(detail),/微信 ID：<code>member_30<\/code>/)
+  assert.equal(detail.options.parse_mode,'HTML')
+  assert(Buffer.isBuffer(detail.photo.source))
   assert(!resultText(detail).includes('缓存'))
-  assert.equal(JSON.stringify(detail.rich_message).split('群名30').length - 1,1)
-  assert(Buffer.isBuffer(detail.payload.profile_avatar.source))
+  assert.equal(resultText(detail).split('群名30').length - 1,1)
   assert.deepEqual(f.events.filter(event=>event.startsWith('avatar:')),['avatar:https://wx.qlogo.cn/member/30'])
   await f.action(button(detail,':b'),context)
-  assert.equal(richNodes(f.edits.at(-1).rich_message,'photo').length,0)
-  assert.equal(f.resolve(dataButtons(f.edits.at(-1))[0].callback_data,context).state.page,2)
+  const restored = f.replies.at(-1)
+  assert.equal(richNodes(restored.rich_message,'photo').length,0)
+  assert.equal(f.resolve(dataButtons(restored)[0].callback_data,context).state.page,2)
+  assert(f.apiCalls.filter(call=>call.method === 'deleteMessage').length >= 2,'Returning from photo detail cleans up the photo card')
 })
 
 test('avatar failure preserves names; an account switch during avatar loading never publishes the profile', async () => {
@@ -1079,12 +1083,12 @@ test('avatar failure preserves names; an account switch during avatar loading ne
   const select = dataButtons(f.replies.at(-1))[0].callback_data
   f.hooks.avatar = async()=>{throw new Error('image unavailable')}
   await f.action(select,context)
-  assert.match(resultText(f.replies.at(-1)),/群内名称：群名0/)
-  assert.equal(richNodes(f.replies.at(-1).rich_message,'photo').length,0)
+  assert.match(resultText(f.edits.at(-1)),/<b>群名0<\/b>/)
+  assert.equal(f.edits.at(-1).photo,undefined)
   f.hooks.avatar = async()=>{f.wxClient.wxInfo.wxid = 'other-account';return Buffer.from('photo')}
   await f.action(select,context)
-  assert.equal(resultText(f.replies.at(-1)),zh['pagination.expired'])
-  assert.equal(richNodes(f.replies.at(-1).rich_message,'photo').length,0)
+  assert.equal(resultText(f.edits.at(-1)),zh['pagination.expired'])
+  assert.equal(f.edits.at(-1).photo,undefined)
 })
 
 test('/members preserves group search/page, room identity, member pagination and non-friend detail', async () => {
@@ -1102,9 +1106,9 @@ test('/members preserves group search/page, room identity, member pagination and
   await f.action(button(members, ':p:2'), context)
   members = f.edits.at(-1)
   await f.action(dataButtons(members)[0].callback_data, context)
-  const detail = f.replies.at(-1)
-  assert.match(resultText(detail), /微信 ID：member_30/)
-  assert.match(resultText(detail), /群内名称：群名30/)
+  const detail = f.edits.at(-1)
+  assert.match(resultText(detail), /微信 ID：<code>member_30<\/code>/)
+  assert.match(resultText(detail), /<b>群名30<\/b>/)
   await f.action(button(detail, ':b'), context)
   const restoredMembers = f.edits.at(-1)
   const state = f.resolve(dataButtons(restoredMembers)[0].callback_data, context).state
@@ -1136,8 +1140,8 @@ test('/members in a bound topic resolves the exact topic and displays that WeCha
   assert.equal(f.resolve(dataButtons(page)[0].callback_data, context).state.kind, 'gm')
   assert(f.events.includes('members:bound@chatroom'))
   await f.action(dataButtons(page)[0].callback_data, context)
-  assert.match(resultText(f.replies.at(-1)), /好友昵称/)
-  assert.match(resultText(f.replies.at(-1)), /真实微信号/)
+  assert.match(resultText(f.edits.at(-1)), /好友昵称/)
+  assert.match(resultText(f.edits.at(-1)), /真实微信号/)
   assert.equal(f.bindings.length + f.creations.length, 0)
 })
 
@@ -1192,8 +1196,8 @@ test('member compatibility mode retains the room and group return across navigat
   assert.equal(members.rich_message, undefined)
   assert.equal(f.resolve(dataButtons(members)[0].callback_data).state.roomId, 'room@chatroom')
   await f.action(dataButtons(members)[0].callback_data)
-  assert.match(f.replies.at(-1).text, /member_30/)
-  await f.action(button(f.replies.at(-1), ':b'))
+  assert.match(f.edits.at(-1).text, /member_30/)
+  await f.action(button(f.edits.at(-1), ':b'))
   const parent = externalButtons(f.edits.at(-1)).find(b => b.text === zh['directory.back_groups'])
   await f.action(parent.callback_data)
   assert.equal(f.resolve(dataButtons(f.edits.at(-1))[0].callback_data).state.kind, 'gr')
@@ -1240,13 +1244,13 @@ test('read-only views do not expose records if the account changes while loading
   await f.command('/contacts')
   f.hooks.detail = async () => {f.wxClient.wxInfo.wxid = 'another'; return people[0]}
   await f.action(dataButtons(f.replies[0])[0].callback_data)
-  assert.equal(resultText(f.replies.at(-1)), zh['pagination.expired'])
+  assert.equal(resultText(f.edits.at(-1)), zh['pagination.expired'])
   f.wxClient.wxInfo.wxid = 'wx_owner'
   await f.command('/members')
   f.hooks.members = async () => {f.wxClient.wxInfo.wxid = 'another'; return groupMembers}
   await f.action(dataButtons(f.replies.at(-1))[0].callback_data)
   assert.equal(resultText(f.replies.at(-1)), zh['pagination.expired'])
-  assert.equal(f.edits.length, 0)
+  assert.equal(f.edits.length, 1)
 })
 
 test('deleted contacts and unavailable optional profile fields are handled without guessing', async () => {
@@ -1256,11 +1260,11 @@ test('deleted contacts and unavailable optional profile fields are handled witho
   const select = dataButtons(f.replies[0])[0].callback_data
   contacts.shift()
   await f.action(select)
-  assert.equal(resultText(f.replies.at(-1)), zh['pagination.selection_unavailable'])
-  assert(button(f.replies.at(-1), ':b'))
+  assert.equal(resultText(f.edits.at(-1)), zh['pagination.selection_unavailable'])
+  assert(button(f.edits.at(-1), ':b'))
   await f.command('/contacts')
   await f.action(dataButtons(f.replies.at(-1))[0].callback_data)
-  const detail = resultText(f.replies.at(-1))
+  const detail = resultText(f.edits.at(-1))
   assert.match(detail, /wxid_1/)
   assert(!/undefined|null|性别：|地区：/.test(detail))
   assert.equal(f.selected.length + f.bindings.length + f.creations.length, 0)
@@ -1272,7 +1276,7 @@ test('very long Unicode profile fields stay below Telegram limits without broken
     country: long, province: long, city: long, signature: long, description: long, verifyFlag: 0}]})
   await f.command('/contacts')
   await f.action(dataButtons(f.replies[0])[0].callback_data)
-  const detail = resultText(f.replies.at(-1))
+  const detail = resultText(f.edits.at(-1))
   assert(detail.length < 4096)
   assert(detail.includes('…'))
   assert.equal(detail, Buffer.from(detail).toString('utf8'))

@@ -236,7 +236,7 @@ export class WebMessageStore {
     async history(wxId: string, before = 0, query = '') {
         const hasQuery = Boolean(query)
         const escaped = hasQuery ? `%${query.replace(/[\\%_]/g, char => '\\' + char)}%` : ''
-        const sql = `SELECT * FROM inbox WHERE hidden=0 AND wxId = ? AND (CAST(? AS BIGINT) = 0 OR timestamp < (SELECT timestamp FROM inbox WHERE id = ?) OR (timestamp = (SELECT timestamp FROM inbox WHERE id = ?) AND id < ?))${hasQuery ? " AND body LIKE ? ESCAPE '\\'" : ''} ORDER BY timestamp DESC, id DESC LIMIT 51`
+        const sql = `SELECT * FROM inbox WHERE hidden=0 AND wxId = ? AND (CAST(? AS BIGINT) = 0 OR timestamp < (SELECT timestamp FROM inbox WHERE id = ?) OR (timestamp = (SELECT timestamp FROM inbox WHERE id = ?) AND id < ?))${hasQuery ? ' AND body LIKE ? ESCAPE \'\\\'' : ''} ORDER BY timestamp DESC, id DESC LIMIT 51`
         const params = hasQuery ? [wxId, before, before, before, before, escaped] : [wxId, before, before, before, before]
         const rows = await this.all(sql, params)
         const hasMore = rows.length > 50

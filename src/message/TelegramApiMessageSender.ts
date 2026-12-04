@@ -6,6 +6,7 @@ import {CustomFile} from 'telegram/client/uploads'
 import {Api} from 'telegram'
 import {config} from '../config'
 import {sendTelegramHtml} from '../util/TelegramPresentation'
+import {resolveSenderLinkPreview} from '../util/MessageTemplates'
 import {telegramCallbackButtons} from '../util/TelegramKeyboard'
 import {prepareTelegramMedia} from '../util/TelegramMedia'
 
@@ -123,8 +124,14 @@ export class TelegramApiMessageSender extends MessageSender {
             if(buttons.length)sendParam.buttons = [buttons]
             const pending = option?.parse_mode === 'HTML'
                 ? sendTelegramHtml(chatId,text,config.WECHAT_CUSTOM_EMOJI_ENABLED,4096,
-                    html=>this.sender.sendMessage(inputPeerChannelFromMessage,{...sendParam,message:html}),()=>true,'mtproto',
-                    (message,text)=>this.sender.editMessage(inputPeerChannelFromMessage,{message:message.id,text,parseMode:'html',...(sendParam.buttons ? {buttons:sendParam.buttons} : {})}))
+                    html=>{
+                        const preview = resolveSenderLinkPreview(html)
+                        return this.sender.sendMessage(inputPeerChannelFromMessage,{...sendParam,message:html,...(preview && 'is_disabled' in preview ? {linkPreview:false} : {})})
+                    },()=>true,'mtproto',
+                    (message,text)=>{
+                        const preview = resolveSenderLinkPreview(text)
+                        return this.sender.editMessage(inputPeerChannelFromMessage,{message:message.id,text,parseMode:'html',...(preview && 'is_disabled' in preview ? {linkPreview:false} : {}),...(sendParam.buttons ? {buttons:sendParam.buttons} : {})})
+                    })
                 : this.sender.sendMessage(inputPeerChannelFromMessage,sendParam)
             pending.then(res => {
                 resolve({

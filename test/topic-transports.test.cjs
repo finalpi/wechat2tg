@@ -65,6 +65,7 @@ function transport(kind, failure, enabled = false, displayOptions = {}) {
       '../config': {config: {WECHAT_CUSTOM_EMOJI_ENABLED: enabled}},
       '../util/WechatCustomEmoji': emojiHtml,
       '../util/TelegramPresentation': presentation,
+      '../util/MessageTemplates': require('../dist/util/MessageTemplates'),
       '../util/TelegramKeyboard': load('util/TelegramKeyboard.ts'),
       '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
       'abort-controller': AbortController,
@@ -78,6 +79,7 @@ function transport(kind, failure, enabled = false, displayOptions = {}) {
       '../config': {config: {WECHAT_CUSTOM_EMOJI_ENABLED: enabled}},
       '../util/WechatCustomEmoji': emojiHtml,
       '../util/TelegramPresentation': presentation,
+      '../util/MessageTemplates': require('../dist/util/MessageTemplates'),
       '../util/TelegramKeyboard': load('util/TelegramKeyboard.ts'),
       '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
       'telegram/client/uploads': {CustomFile: class {

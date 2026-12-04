@@ -27,6 +27,7 @@ export interface RecordLayout {
 }
 
 const DEFAULT_BOLD_COLON_TEMPLATE = /^<b>#\[(?:member_name|name|alias_first)\]: <\/b>$/
+const DEFAULT_ROOM_LINK_TEMPLATE = /^<b><a href="https:\/\/wx\.invalid">#\[member_name\]<\/a><\/b>$/
 const SPEAKER_DOTS = ['🔵', '🟢', '🟠', '🟣', '🔴', '🟡']
 
 function formatRecordSpeaker(values: Record<string, unknown>, identity: {kind: MessageIdentityKind; name: string; memberName: string; topic?: string}): string {
@@ -34,6 +35,9 @@ function formatRecordSpeaker(values: Record<string, unknown>, identity: {kind: M
   const formatted = formatMessageIdentity(values, identity)
   if (DEFAULT_BOLD_COLON_TEMPLATE.test(template)) {
     return formatted.replace(/^<b>([\s\S]*): <\/b>$/, '<b>$1</b>')
+  }
+  if (DEFAULT_ROOM_LINK_TEMPLATE.test(template)) {
+    return formatted.replace(/^<b><a href="https:\/\/wx\.invalid">([\s\S]*)<\/a><\/b>$/, '<b>$1</b>')
   }
   return formatted
 }

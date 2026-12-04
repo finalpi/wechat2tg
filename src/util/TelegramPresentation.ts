@@ -2,7 +2,7 @@ import {config} from '../config'
 import {settingsDatabase,startupOverrides} from '../webui/settings-db'
 import {TelegramDisplayPolicy,isDisplayMode,customEmojiRejected} from './TelegramDisplayPolicy'
 import {renderWechatCustomEmojiHtml,renderWechatEmojiFallbackHtml,stripTelegramCustomEmoji,splitTelegramHtml} from './WechatCustomEmoji'
-import {replyDirectoryText as replyDirectoryTextRaw,DirectoryDeliveryContext,DirectoryDetailAvatar} from './DirectoryPageDelivery'
+import {replyDirectoryText as replyDirectoryTextRaw,replyDirectoryDetail as replyDirectoryDetailRaw,DirectoryDeliveryContext,DirectoryDetailAvatar,DirectoryDetailContent} from './DirectoryPageDelivery'
 import type {DirectoryMarkup} from './DirectoryPager'
 import type {EmojiTransport} from './TelegramEmojiCapability'
 import {setTimeout,clearTimeout} from 'node:timers'
@@ -69,4 +69,8 @@ export function useRichDirectory(ctx:DirectoryDeliveryContext):boolean {
 export function replyDirectoryText(ctx:DirectoryDeliveryContext,text:string,markup?:DirectoryMarkup,avatar?:DirectoryDetailAvatar):Promise<boolean> {
     const chatId = ctx.callbackQuery?.message?.chat?.id ?? ctx.chat?.id
     return replyDirectoryTextRaw(ctx,text,markup,avatar,!useRichDirectory(ctx),()=>telegramDisplay.reject('richMessage',chatId))
+}
+
+export function replyDirectoryDetail(ctx:DirectoryDeliveryContext,detail:DirectoryDetailContent,markup?:DirectoryMarkup,avatar?:Buffer):Promise<boolean> {
+    return replyDirectoryDetailRaw(ctx,detail,markup,avatar)
 }

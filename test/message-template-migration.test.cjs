@@ -14,8 +14,8 @@ const expectedDefaults = {
   CONTACT_MESSAGE_GROUP: '<b>#[alias_first]: </b>',
   OFFICIAL_MESSAGE: '<b>#[name]: </b>',
   OFFICIAL_MESSAGE_GROUP: '<b>#[name]: </b>',
-  ROOM_MESSAGE: '<b>#[member_name]: </b>',
-  ROOM_MESSAGE_GROUP: '<b>#[member_name]: </b>',
+  ROOM_MESSAGE: '<b><a href="https://wx.invalid">#[member_name]</a></b>',
+  ROOM_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[member_name]</a></b>',
   MESSAGE_DISPLAY: '#[identity]#[br]#[body]',
 }
 const keys = Object.keys(expectedDefaults)
@@ -223,4 +223,22 @@ test('override reads still validate persisted keys and boolean representations',
   assert.equal(readOverrides(file).AUTO_CREATE_GROUPS, 'false')
   fs.writeFileSync(file, JSON.stringify({UNSUPPORTED: 'value'}))
   assert.throws(() => readOverrides(file), /不支持的配置项/)
+})
+
+test('v2 upgrade updates untouched legacy room templates to hyperlink style once without overwriting custom templates', t => {
+  const {file} = fixture(t)
+  const v1Backup = Object.fromEntries(keys.map(key => [key, null]))
+  fs.writeFileSync(markerPath(file), JSON.stringify({version: 1, completed: true, backup: v1Backup}), {mode: 0o600})
+  writeOverrides({
+    ...expectedDefaults,
+    ROOM_MESSAGE: '<b>#[member_name]: </b>',
+    ROOM_MESSAGE_GROUP: '<b>#[member_name]: </b>',
+  }, file)
+  const upgraded = migrateMessageTemplates(readOverrides(file), file, {})
+  assert.equal(upgraded.ROOM_MESSAGE, expectedDefaults.ROOM_MESSAGE)
+  assert.equal(upgraded.ROOM_MESSAGE_GROUP, expectedDefaults.ROOM_MESSAGE_GROUP)
+  // If the user explicitly reverts to the old format after v2, subsequent restarts respect their choice.
+  writeOverrides({...upgraded, ROOM_MESSAGE_GROUP: '<b>#[member_name]: </b>'}, file)
+  const afterCustom = migrateMessageTemplates(readOverrides(file), file, {})
+  assert.equal(afterCustom.ROOM_MESSAGE_GROUP, '<b>#[member_name]: </b>')
 })
