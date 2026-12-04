@@ -246,3 +246,36 @@ test('v2 and v3 upgrades update untouched legacy defaults to Style H once withou
   assert.equal(afterCustom.ROOM_MESSAGE_GROUP, '<b>#[member_name]: </b>')
   assert.equal(afterCustom.CONTACT_MESSAGE_GROUP, 'custom #[name]')
 })
+
+test('SettingsDatabase v3 upgrade updates legacy templates in SQLite once and preserves custom templates', async t => {
+  const {directory, file} = fixture(t)
+  const dbFile = path.join(directory, 'settings.db')
+  const {SettingsDatabase, MESSAGE_TEMPLATES_V3_MARKER} = require('../dist/webui/settings-db')
+  const {upgradeLegacyMessageTemplates} = require('../dist/webui/store')
+  writeOverrides({
+    CONTACT_MESSAGE: '<b>#[alias_first]: </b>',
+    CONTACT_MESSAGE_GROUP: 'custom #[name]',
+    OFFICIAL_MESSAGE: '<b>#[name]: </b>',
+    OFFICIAL_MESSAGE_GROUP: '<b>#[name]: </b>',
+    ROOM_MESSAGE: '<b>#[member_name]: </b>',
+    ROOM_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[member_name]</a></b>',
+    MESSAGE_DISPLAY: '#[identity]#[br]#[body]',
+  }, file)
+  const db = await SettingsDatabase.open(dbFile, file)
+  try {
+    assert.equal(db.document(MESSAGE_TEMPLATES_V3_MARKER).read(), undefined)
+    const {updated, changed} = upgradeLegacyMessageTemplates(db.savedEnvironment())
+    assert.equal(changed, true)
+    await db.saveEnvironment(updated)
+    await db.document(MESSAGE_TEMPLATES_V3_MARKER).write('1')
+    const saved = db.savedEnvironment()
+    assert.equal(saved.CONTACT_MESSAGE, expectedDefaults.CONTACT_MESSAGE)
+    assert.equal(saved.CONTACT_MESSAGE_GROUP, 'custom #[name]')
+    assert.equal(saved.OFFICIAL_MESSAGE_GROUP, expectedDefaults.OFFICIAL_MESSAGE_GROUP)
+    assert.equal(saved.ROOM_MESSAGE, expectedDefaults.ROOM_MESSAGE)
+    assert.equal(saved.ROOM_MESSAGE_GROUP, expectedDefaults.ROOM_MESSAGE_GROUP)
+    assert.equal(db.document(MESSAGE_TEMPLATES_V3_MARKER).read(), '1')
+  } finally {
+    await db.close()
+  }
+})

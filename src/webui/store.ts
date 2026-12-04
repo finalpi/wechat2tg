@@ -87,9 +87,7 @@ function upgradeRoomLinkTemplates(overrides: Record<string, string>, file: strin
     return updated
 }
 
-function upgradeStyleHTemplates(overrides: Record<string, string>, file: string): Record<string, string> {
-    const markerFile = `${file}.message-templates-v3.json`
-    if (fs.existsSync(markerFile)) return overrides
+export function upgradeLegacyMessageTemplates(overrides: Record<string, string>): {updated: Record<string, string>; changed: boolean} {
     let changed = false
     const updated = {...overrides}
     for (const [key, legacyValues] of Object.entries(LEGACY_DEFAULTS_BY_KEY) as [MessageTemplateKey, string[]][]) {
@@ -98,6 +96,13 @@ function upgradeStyleHTemplates(overrides: Record<string, string>, file: string)
             changed = true
         }
     }
+    return {updated, changed}
+}
+
+function upgradeStyleHTemplates(overrides: Record<string, string>, file: string): Record<string, string> {
+    const markerFile = `${file}.message-templates-v3.json`
+    if (fs.existsSync(markerFile)) return overrides
+    const {updated, changed} = upgradeLegacyMessageTemplates(overrides)
     if (changed) writeOverrides(updated, file)
     writeAtomicJson({version: 3, completed: true}, markerFile)
     return updated

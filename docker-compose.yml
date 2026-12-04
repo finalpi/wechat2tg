@@ -1,6 +1,6 @@
 services:
   wechat2tg:
-    image: finalpi/wechat2tg:v6.1.1-dev.22
+    image: finalpi/wechat2tg:v6.1.1-dev.23
     container_name: wechat2tg-v6
     environment:
       WEBUI_ENABLED: "${WEBUI_ENABLED:-true}"

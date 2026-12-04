@@ -1,5 +1,9 @@
 # v6：单分支、双发行通道
 
+## 开发预览：v6.1.1-dev.23
+
+- 补齐 `SettingsDatabase`（SQLite / PostgreSQL `app_settings`）启动时的一次性 v3 模板升级迁移（`message-templates-v3`），确保从 `v6.1.1-dev.*` 升级的存量实例也能把未修改的旧默认模板自动升级为样式 H，同时保留用户的自定义模板。
+
 ## 开发预览：v6.1.1-dev.22
 
 - 消息样式升级为「样式 H」（主题色加粗主名 + 去重轻标签 `<code>`）：新增 `#[member_tag]` 占位符，群聊与联系人默认按 `<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]` 展示，仅当群昵称/微信昵称与主名不同时才显示轻标签，无多余符号或重复名称；公众号默认使用主题色加粗名称。
