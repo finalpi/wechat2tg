@@ -306,7 +306,7 @@ function Workspace({token, theme, onToggleTheme, onLogout, miniApp = false}: {
               <CardContent className="flex flex-col gap-6">
                 {active === 'forward' && !snapshot.demo && <TelegramEmojiStatus token={token} />}
                 {environment.length > 0 && (
-                  <Section title="应用配置（重启生效）" fields={environment} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} envOverridden={snapshot.envOverridden} />
+                  <Section title={active === 'templates' ? '消息样式（实时生效）' : '应用配置（重启生效）'} fields={environment} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} envOverridden={snapshot.envOverridden} />
                 )}
                 {runtime.length > 0 && (
                   <Section title="机器人偏好" fields={runtime} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} />

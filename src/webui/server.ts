@@ -43,6 +43,14 @@ const aliases = {PROXY_PROTOCOL: 'PROTOCOL', PROXY_HOST: 'HOST', PROXY_PORT: 'PO
 export function createWebUIServer(options: Options) {
     const database = options.database
     const envOverrides = options.envOverrides || {}
+    const CREATE_TEMPLATE_DEFAULTS: Record<string, string> = {
+        CREATE_ROOM_NAME: '#[alias_first]',
+        CREATE_CONTACT_NAME: '#[alias]#[[name]]',
+    }
+    const LIVE_TEMPLATE_KEYS = new Set<string>([
+        ...Object.keys(MESSAGE_TEMPLATE_DEFAULTS),
+        ...Object.keys(CREATE_TEMPLATE_DEFAULTS),
+    ])
     const token = options.token || (database ? process.env.WEBUI_TOKEN || database.document('webui-token').read() : getAccessToken())
     if(!token || token.length < 16 && !options.token)throw new Error('WebUI 访问令牌无效')
     const file = options.file || settingsPath()
@@ -84,13 +92,9 @@ export function createWebUIServer(options: Options) {
                 secrets[f.key] = Boolean(value)
             } else values[f.key] = f.type === 'boolean' ? value === true || value === 'true' : value ?? ''
         }
-        const startupTemplates = resolveMessageTemplates(options.environment)
-        const savedTemplates = resolveMessageTemplates(environment)
-        // A saved value equal to its effective default does not need a restart.
-        const restartRequired = Object.entries(overrides).some(([key, value]) => envOverrides[key] === undefined && (
-            Object.prototype.hasOwnProperty.call(MESSAGE_TEMPLATE_DEFAULTS, key)
-                ? startupTemplates[key] !== savedTemplates[key]
-                : String(options.environment[aliases[key] || key] ?? fields.find(field=>field.key === key)?.defaultValue ?? '') !== value))
+        // Message templates apply immediately in memory and never require a restart.
+        const restartRequired = Object.entries(overrides).some(([key, value]) => envOverrides[key] === undefined && !LIVE_TEMPLATE_KEYS.has(key) && (
+            String(options.environment[aliases[key] || key] ?? fields.find(field=>field.key === key)?.defaultValue ?? '') !== value))
         const envOverridden = fields.filter(f=>f.source === 'environment' && envOverrides[f.key] !== undefined).map(f=>f.key)
         return {revision, values, secrets, envOverridden, restartRequired, runtimeAvailable: Boolean(options.runtime), startedAt, templateDefaults: MESSAGE_TEMPLATE_DEFAULTS, ...(options.demo ? {demo: true} : {})}
     }
@@ -474,6 +478,14 @@ export function createWebUIServer(options: Options) {
                     if (effective.MODE === 'callback' && Number(effective.CALLBACK_PORT) === Number(process.env.WEBUI_PORT || 17863)) return respond(res, 400, {error: 'portConflict'})
                     if(database)await database.saveEnvironment(overrides)
                     else writeOverrides(overrides,file)
+                    for (const key of Object.keys(patch)) {
+                        if (!LIVE_TEMPLATE_KEYS.has(key) || envOverrides[key] !== undefined) continue
+                        if (Object.prototype.hasOwnProperty.call(MESSAGE_TEMPLATE_DEFAULTS, key)) {
+                            options.environment[key] = resolveMessageTemplates({[key]: overrides[key]})[key as keyof typeof MESSAGE_TEMPLATE_DEFAULTS]
+                        } else {
+                            options.environment[key] = overrides[key]?.trim() ? overrides[key] : CREATE_TEMPLATE_DEFAULTS[key]
+                        }
+                    }
                 }
                 return respond(res, 200, await snapshot())
             })

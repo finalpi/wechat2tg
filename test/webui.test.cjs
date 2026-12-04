@@ -125,12 +125,13 @@ test('WebUI requires authentication, protects secrets, and saves topic settings 
   assert.equal(fs.statSync(file).mode & 0o777, 0o600)
 })
 
-test('blank message templates save as defaults and never report a spurious restart', async t => {
+test('message templates apply live in memory without requiring a restart', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wx2tg-webui-templates-'))
   const file = path.join(directory, 'webui.json')
   const token = 'synthetic-webui-token-0002'
   const defaults = require('../dist/util/MessageTemplates').MESSAGE_TEMPLATE_DEFAULTS
-  const server = createWebUIServer({file, token, environment: {ROOM_MESSAGE_GROUP: '<b>old</b>', BOT_TOKEN: 'synthetic'}})
+  const liveEnv = {ROOM_MESSAGE_GROUP: '<b>old</b>', BOT_TOKEN: 'synthetic'}
+  const server = createWebUIServer({file, token, environment: liveEnv})
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(async () => {server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); fs.rmSync(directory, {recursive: true})})
@@ -144,7 +145,9 @@ test('blank message templates save as defaults and never report a spurious resta
   const reset = await patch(current.revision, {ROOM_MESSAGE_GROUP: '', CONTACT_MESSAGE: '   '})
   assert.equal(reset.values.ROOM_MESSAGE_GROUP, defaults.ROOM_MESSAGE_GROUP)
   assert.equal(reset.values.CONTACT_MESSAGE, defaults.CONTACT_MESSAGE)
-  assert.equal(reset.restartRequired, true, 'Replacing a real custom template with its default still changes runtime')
+  assert.equal(liveEnv.ROOM_MESSAGE_GROUP, defaults.ROOM_MESSAGE_GROUP, 'Blank resets live runtime template to default immediately')
+  assert.equal(liveEnv.CONTACT_MESSAGE, defaults.CONTACT_MESSAGE)
+  assert.equal(reset.restartRequired, false, 'Live template reset never requires a restart')
   const blankServer = createWebUIServer({file: path.join(directory, 'blank.json'), token, environment: {}})
   blankServer.listen(0, '127.0.0.1')
   await once(blankServer, 'listening')
@@ -157,9 +160,11 @@ test('blank message templates save as defaults and never report a spurious resta
   assert.equal(blankSaved.restartRequired, false, 'Blank still means the unchanged default')
   assert.equal(readOverrides(file).ROOM_MESSAGE_GROUP, '')
   const customized = await (await fetch(url, {headers})).json()
-  const saved = await patch(customized.revision, {ROOM_MESSAGE_GROUP: '<b>#[name]</b>'})
+  const saved = await patch(customized.revision, {ROOM_MESSAGE_GROUP: '<b>#[name]</b>', CREATE_ROOM_NAME: '群 #[topic]'})
   assert.equal(saved.values.ROOM_MESSAGE_GROUP, '<b>#[name]</b>')
-  assert.equal(saved.restartRequired, true, 'A real template change still requires a restart')
+  assert.equal(liveEnv.ROOM_MESSAGE_GROUP, '<b>#[name]</b>', 'Custom template applies live in memory immediately')
+  assert.equal(liveEnv.CREATE_ROOM_NAME, '群 #[topic]')
+  assert.equal(saved.restartRequired, false, 'Template changes apply immediately without a restart')
   assert.equal(readOverrides(file).ROOM_MESSAGE_GROUP, '<b>#[name]</b>')
 })
 
