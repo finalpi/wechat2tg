@@ -1900,10 +1900,10 @@ export class TelegramBotClient extends AbstractClient {
                 const bot = TelegramBotClient.getSpyClient('botClient').client as Telegraf
                 const threadId = this.currentThread(ctx)
                 if (fileSize > WECHAT_LARGE_FILE_MAX_BYTES) {
-                    this.logger.warn(`Telegram 文件超过微信发送上限 (512MB)，跳过下载: messageId=${ctx.message.message_id}, fileName=${fileName}, fileSize=${this.formatBytes(fileSize)}`)
+                    this.logger.warn(`Telegram 文件超过微信发送上限 (1GB)，跳过下载: messageId=${ctx.message.message_id}, fileName=${fileName}, fileSize=${this.formatBytes(fileSize)}`)
                     await this.sendTelegramRequest(ctx.chat.id, () => bot.telegram.sendMessage(
                         ctx.chat.id,
-                        `文件超过微信 512MB 发送上限，无法发送到微信\n${fileName}`,
+                        `文件超过微信 1GB 发送上限，无法发送到微信\n${fileName}`,
                         {
                             message_thread_id: threadId,
                             reply_parameters: {message_id: ctx.message.message_id}
@@ -1911,9 +1911,9 @@ export class TelegramBotClient extends AbstractClient {
                     )).catch(() => undefined)
                     return
                 }
-                // 配置了大文件发送则发送大文件
+                // 配置了大文件发送则流式下载落盘并流式转发到微信
                 const cachePath = this.getTelegramLargeFileCachePath(ctx.chat.id, ctx.message.message_id, fileName)
-                this.logger.info(`收到 Telegram 大文件，开始下载: messageId=${ctx.message.message_id}, chatId=${ctx.chat.id}, fileName=${fileName}, fileSize=${this.formatBytes(fileSize)}, cachePath=${cachePath}`)
+                this.logger.info(`收到 Telegram 大文件，开始流式下载: messageId=${ctx.message.message_id}, chatId=${ctx.chat.id}, fileName=${fileName}, fileSize=${this.formatBytes(fileSize)}, cachePath=${cachePath}`)
                 const progress = new TransferProgressTracker({
                     chatId: ctx.chat.id,
                     sendMessage: async text => {
@@ -1933,11 +1933,12 @@ export class TelegramBotClient extends AbstractClient {
                         this.logger.warn(`大文件进度消息 ${stage} 失败: messageId=${ctx.message.message_id}, fileName=${fileName}, error=${(error as any)?.message || error}`)
                     }
                 })
-                const downloadPromise = this.readTelegramLargeFileCache(cachePath, fileSize).then(cachedBuffer => {
-                    if (cachedBuffer) return cachedBuffer
-                    return FileUtils.getInstance().downloadLargeFile(
+                const downloadPromise = this.statTelegramLargeFileCache(cachePath, fileSize).then(cachedSize => {
+                    if (cachedSize) return {filePath: cachePath, size: cachedSize}
+                    return FileUtils.getInstance().downloadLargeFileToPath(
                         ctx.message.message_id,
                         ctx.chat.id,
+                        cachePath,
                         p => {
                             progress.update('tg-download', p.percent, buildTransferProgressText({
                                 stageLabel: '正在从 Telegram 下载…',
@@ -1948,32 +1949,31 @@ export class TelegramBotClient extends AbstractClient {
                             }))
                         },
                         {beforePart: () => this.waitForForegroundTelegramIdle()}
-                    ).then(async buff => {
-                        if (buff) {
-                            const buffer = Buffer.isBuffer(buff) ? buff : Buffer.from(buff)
-                            await this.writeTelegramLargeFileCache(cachePath, buffer)
-                            return buffer
+                    ).then(async downloaded => {
+                        if (downloaded) {
+                            await this.pruneTelegramLargeFileCache(path.dirname(cachePath), path.basename(cachePath))
                         }
-                        return buff
+                        return downloaded
                     })
                 })
-                downloadPromise.then(buff => {
-                    if (buff) {
-                        const buffer = Buffer.isBuffer(buff) ? buff : Buffer.from(buff)
-                        this.logger.info(`Telegram 大文件下载完成，准备发送到微信: messageId=${ctx.message.message_id}, fileName=${fileName}, bufferSize=${this.formatBytes(buffer.length)}`)
+                downloadPromise.then(downloaded => {
+                    if (downloaded && downloaded.size > 0) {
+                        this.logger.info(`Telegram 大文件流式下载完成，准备发送到微信: messageId=${ctx.message.message_id}, fileName=${fileName}, size=${this.formatBytes(downloaded.size)}, path=${downloaded.filePath}`)
                         progress.update('wx-upload', 0, buildTransferProgressText({
                             stageLabel: '正在发送到微信…',
                             percent: 0,
                             transferredBytes: 0,
-                            totalBytes: buffer.length,
+                            totalBytes: downloaded.size,
                             fileName,
                         }))
                         baseMessage.content = fileName
                         baseMessage.file = {
                             fileName: fileName,
-                            file: buffer,
+                            file: Buffer.alloc(0),
+                            filePath: downloaded.filePath,
+                            fileSize: downloaded.size,
                             onUploadProgress: (uploaded, total) => {
-                                const effectiveTotal = total || buffer.length
+                                const effectiveTotal = total || downloaded.size
                                 const pct = effectiveTotal > 0 ? Math.min(95, Math.round((uploaded / effectiveTotal) * 85)) : 0
                                 progress.update('wx-upload', pct, buildTransferProgressText({
                                     stageLabel: uploaded >= effectiveTotal ? '正在提交微信服务器…' : '正在发送到微信…',
@@ -4381,6 +4381,22 @@ export class TelegramBotClient extends AbstractClient {
 
         const safeFileName = path.basename(fileName || 'telegram-large-file').replace(/[^\w.\-()[\]\u4e00-\u9fa5]/g, '_')
         return path.join(cacheDir, `${chatId}_${messageId}_${safeFileName}`)
+    }
+
+    private async statTelegramLargeFileCache(cachePath: string, expectedSize?: number): Promise<number | undefined> {
+        try {
+            const stat = await fs.promises.stat(cachePath)
+            if (!stat.isFile() || stat.size <= 0) return undefined
+            if (expectedSize && stat.size !== expectedSize) {
+                this.logger.warn(`Telegram 大文件缓存大小不匹配，删除旧缓存: cachePath=${cachePath}, cacheSize=${stat.size}, expectedSize=${expectedSize}`)
+                await fs.promises.unlink(cachePath).catch(() => undefined)
+                return undefined
+            }
+            this.logger.info(`命中 Telegram 大文件磁盘缓存: cachePath=${cachePath}, size=${this.formatBytes(stat.size)}`)
+            return stat.size
+        } catch {
+            return undefined
+        }
     }
 
     private async readTelegramLargeFileCache(cachePath: string, expectedSize?: number): Promise<Buffer | undefined> {

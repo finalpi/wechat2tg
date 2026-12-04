@@ -329,17 +329,37 @@ export class WeChatClient extends AbstractClient {
             const name = message.file.fileName
             const wireType = name.endsWith('.mp4') ? 43 : name.startsWith('语音') && name.endsWith('mp3') ? 34 : name.endsWith('.gif') ? 47 : /\.(jpg|jpeg|png|bmp|webp)$/i.test(name) ? 3 : 49
             const appType = wireType === 49 ? 6 : undefined
+            const declaredBytes = message.file.fileSize ?? message.file.file?.length ?? 0
+            if (shouldUseWechatLargeFileUpload(wireType, declaredBytes)) {
+                const selfId = this._wxInfo?.wxid
+                if (!selfId) throw new Error('wechatOffline')
+                const largeSource = message.file.filePath
+                    ? {filePath: message.file.filePath, size: declaredBytes}
+                    : message.file.file
+                this.logger.info(`通过微信大文件 CDN 通道流式发送: tgMsgId=${message.id}, toWxid=${binding.wxId}, fileName=${message.file.fileName}, size=${this.formatBytes(declaredBytes)}, streaming=${Boolean(message.file.filePath)}`)
+                if (journal) release = await this.recordTelegramJournal(() => journal.attempt(entry, {wireType, appType}), () => undefined)
+                attempted = true
+                const result = await sendWechatLargeFile(binding.wxId, selfId, message.file.fileName, largeSource, config.SEND_TO_WX_TIMEOUT, undefined, message.file.onUploadProgress)
+                if (journal) await this.recordTelegramJournal(() => journal.complete(entry, result, {wireType, appType}), undefined)
+                await this.saveTelegramWechatReceipt(context, message, result, 'file')
+                return true
+            }
+            const fileBuffer = message.file.file?.length
+                ? message.file.file
+                : message.file.filePath
+                    ? await fs.promises.readFile(message.file.filePath)
+                    : message.file.file
             if (message.file.fileName.endsWith('.mp4')) {
                 message.file.fileName = new Date().getTime() + 'video.mp4'
-                FileUtils.saveFile(message.file.file, message.file.fileName)
-                this.logger.info(`开始处理视频文件: tgMsgId=${message.id}, fileName=${message.file.fileName}, size=${this.formatBytes(message.file.file.length)}`)
+                FileUtils.saveFile(fileBuffer, message.file.fileName)
+                this.logger.info(`开始处理视频文件: tgMsgId=${message.id}, fileName=${message.file.fileName}, size=${this.formatBytes(fileBuffer.length)}`)
                 // 提取视频封面
                 const ffmpegUtil = new ConverterHelper()
                 const videoPath = `save-files/_temp/${message.file.fileName}`
                 const thumbPath = `save-files/_temp/${message.file.fileName}.jpg`
                 try {
                     await ffmpegUtil.extractThumbnail(videoPath, thumbPath)
-                    const fbv = FileBox.fromBuffer(message.file.file, message.file.fileName)
+                    const fbv = FileBox.fromBuffer(fileBuffer, message.file.fileName)
                     const fbt = FileBox.fromFile(thumbPath, message.file.fileName + '.jpg')
                     file = new WeVideo({
                         thumbBase64: await fbt.toBase64(), // 视频封面
@@ -350,30 +370,19 @@ export class WeChatClient extends AbstractClient {
                     await fs.promises.unlink(thumbPath).catch(() => undefined)
                 }
             } else if(message.file.fileName.startsWith('语音') && message.file.fileName.endsWith('mp3')){
-                const fbv = FileBox.fromBuffer(message.file.file, message.file.fileName)
+                const fbv = FileBox.fromBuffer(fileBuffer, message.file.fileName)
                 file = new Voice({
                     voiceBase64: await fbv.toBase64(),
                     voiceDuration: message.file.duration * 1000 || 9000,
                     type: 2
                 })
             }else if(message.file.fileName.endsWith('.gif')) {
-                const fbe = FileBox.fromBuffer(message.file.file, message.file.fileName)
+                const fbe = FileBox.fromBuffer(fileBuffer, message.file.fileName)
                 file = new Emoji({
                     emojiBase64: await fbe.toBase64()
                 })
             } else {
-                file = FileBox.fromBuffer(message.file.file, message.file.fileName)
-            }
-            if (shouldUseWechatLargeFileUpload(wireType, message.file.file.length)) {
-                const selfId = this._wxInfo?.wxid
-                if (!selfId) throw new Error('wechatOffline')
-                this.logger.info(`通过微信大文件 CDN 通道发送: tgMsgId=${message.id}, toWxid=${binding.wxId}, fileName=${message.file.fileName}, size=${this.formatBytes(message.file.file.length)}`)
-                if (journal) release = await this.recordTelegramJournal(() => journal.attempt(entry, {wireType, appType}), () => undefined)
-                attempted = true
-                const result = await sendWechatLargeFile(binding.wxId, selfId, message.file.fileName, message.file.file, config.SEND_TO_WX_TIMEOUT, undefined, message.file.onUploadProgress)
-                if (journal) await this.recordTelegramJournal(() => journal.complete(entry, result, {wireType, appType}), undefined)
-                await this.saveTelegramWechatReceipt(context, message, result, 'file')
-                return true
+                file = FileBox.fromBuffer(fileBuffer, message.file.fileName)
             }
             const destination = binding.type === 0 ? await this.client.Contact.find({id:binding.wxId}) : await this.client.Room.find({id:binding.wxId})
             if(!destination)throw new Error('recipientMissing')

@@ -60,7 +60,10 @@ function isRetriableMtprotoChunkError(error: any): boolean {
     return msg === 'TIMEOUT' || /TIMEOUT|CONNECTION|DISCONNECT|NOT_CONNECTED|ECONNRESET|ETIMEDOUT|EPIPE/i.test(msg)
 }
 
-export async function downloadDocumentInParallel(options: ParallelDocumentDownloadOptions): Promise<Buffer> {
+async function runParallelDocumentDownload(
+    options: ParallelDocumentDownloadOptions,
+    writeChunk: (bytes: Buffer, offset: number, length: number) => Promise<void> | void
+): Promise<number> {
     const {
         client,
         document,
@@ -77,7 +80,6 @@ export async function downloadDocumentInParallel(options: ParallelDocumentDownlo
     }
     const partCount = Math.ceil(totalBytes / chunkSize)
     const workerCount = Math.max(1, Math.min(options.workers ?? resolveLargeFileDownloadWorkers(), partCount))
-    const output = Buffer.allocUnsafe(totalBytes)
 
     let activeDcId: number | undefined = Number(document.dcId || client.session?.dcId || 0) || undefined
     let currentFileReference: Buffer = document.fileReference
@@ -137,7 +139,7 @@ export async function downloadDocumentInParallel(options: ParallelDocumentDownlo
                 if (bytes.length < expectedLen) {
                     throw new Error(`TIMEOUT: incomplete chunk at offset=${offset}, got=${bytes.length}, expected=${expectedLen}`)
                 }
-                bytes.copy(output, offset, 0, expectedLen)
+                await writeChunk(bytes, offset, expectedLen)
                 downloadedBytes += expectedLen
                 onProgress?.(downloadedBytes, totalBytes)
                 return
@@ -188,7 +190,52 @@ export async function downloadDocumentInParallel(options: ParallelDocumentDownlo
     await Promise.all(Array.from({length: workerCount}, () => worker()))
     if (failedError) throw failedError
     if (signal?.aborted) throw signal.reason || new Error('Telegram large file download aborted')
+    return totalBytes
+}
+
+export async function downloadDocumentInParallel(options: ParallelDocumentDownloadOptions): Promise<Buffer> {
+    const totalBytes = Number(options.document.size?.toJSNumber?.() ?? options.document.size ?? 0)
+    if (!Number.isSafeInteger(totalBytes) || totalBytes <= 0) {
+        throw new Error(`Invalid Telegram document size: ${totalBytes}`)
+    }
+    const output = Buffer.allocUnsafe(totalBytes)
+    await runParallelDocumentDownload(options, (bytes, offset, expectedLen) => {
+        bytes.copy(output, offset, 0, expectedLen)
+    })
     return output
+}
+
+/** Stream chunks directly to disk at their exact offsets so 512 MiB-1 GiB transfers stay at constant low RAM. */
+export async function downloadDocumentInParallelToFile(
+    options: ParallelDocumentDownloadOptions & { outputPath: string }
+): Promise<number> {
+    const {outputPath} = options
+    await fs.promises.mkdir(path.dirname(outputPath), {recursive: true})
+    const tempPath = `${outputPath}.${process.pid}.${Date.now()}.tmp`
+    const fh = await fs.promises.open(tempPath, 'w+')
+    let closed = false
+    try {
+        const totalBytes = await runParallelDocumentDownload(options, async (bytes, offset, expectedLen) => {
+            let written = 0
+            while (written < expectedLen) {
+                const res = await fh.write(bytes, written, expectedLen - written, offset + written)
+                if (!res.bytesWritten) throw new Error(`Short disk write at offset=${offset + written}`)
+                written += res.bytesWritten
+            }
+        })
+        await fh.close()
+        closed = true
+        const stat = await fs.promises.stat(tempPath)
+        if (stat.size !== totalBytes) {
+            throw new Error(`Downloaded file size mismatch: expected=${totalBytes}, actual=${stat.size}`)
+        }
+        await fs.promises.rename(tempPath, outputPath)
+        return totalBytes
+    } catch (error) {
+        if (!closed) await fh.close().catch(() => undefined)
+        await fs.promises.unlink(tempPath).catch(() => undefined)
+        throw error
+    }
 }
 
 function extractDownloadableDocument(message: any) {
@@ -427,6 +474,123 @@ export class FileUtils {
             return buffer
         }
         logger.warn(`Telegram 大文件下载失败: 未找到消息 messageId=${messageId}, chatId=${chatId}`)
+    }
+
+    /** Stream a Telegram large file directly to outputPath without holding the full file in RAM. */
+    public async downloadLargeFileToPath(
+        messageId: number,
+        chatId: string | number,
+        outputPath: string,
+        progressCallback?: (progress: LargeFileDownloadProgress) => void | Promise<void>,
+        options?: {beforePart?: () => Promise<void>}
+    ): Promise<{filePath: string; size: number} | undefined> {
+        const logger = LogUtils.config().getLogger('FileUtils')
+        const startTime = Date.now()
+        let lastProgressTime = Date.now()
+        let lastLogTime = 0
+        let lastLoggedPercent = -1
+        let lastDownloaded = 0
+        logger.info(`开始流式下载 Telegram 大文件: messageId=${messageId}, chatId=${chatId}, outputPath=${outputPath}`)
+        const mtClient = BotMTProtoClient.getSpyClient('botMTPClient').client
+        const chat = await mtClient.getInputEntity(chatId)
+        const messages = await mtClient?.getMessages(chat, {ids: messageId})
+        if (!messages?.[0]) {
+            logger.warn(`Telegram 大文件下载失败: 未找到消息 messageId=${messageId}, chatId=${chatId}`)
+            return undefined
+        }
+
+        const reportProgress = (downloadedBytes: number, totalBytes: number) => {
+            lastDownloaded = downloadedBytes
+            lastProgressTime = Date.now()
+
+            const percent = totalBytes > 0 ? Math.floor(downloadedBytes / totalBytes * 100) : 0
+            void Promise.resolve(progressCallback?.({
+                downloaded: downloadedBytes,
+                total: totalBytes,
+                percent
+            })).catch(() => undefined)
+            const shouldLog = Date.now() - lastLogTime >= this.LARGE_FILE_PROGRESS_LOG_INTERVAL ||
+                percent >= lastLoggedPercent + 5 ||
+                downloadedBytes >= totalBytes
+            if (shouldLog) {
+                lastLogTime = Date.now()
+                lastLoggedPercent = percent
+                logger.info(`Telegram 大文件下载进度: messageId=${messageId}, downloaded=${this.formatBytes(downloadedBytes)}, total=${totalBytes ? this.formatBytes(totalBytes) : 'unknown'}, progress=${totalBytes ? `${percent}%` : 'unknown'}`)
+            }
+        }
+
+        const abortSignal: {aborted: boolean; reason?: Error} = {aborted: false}
+        const doc = extractDownloadableDocument(messages[0])
+        const workers = resolveLargeFileDownloadWorkers()
+        const canUseParallel = Boolean(
+            doc &&
+            typeof mtClient?.getSender === 'function' &&
+            typeof mtClient?.invokeWithSender === 'function'
+        )
+
+        const runDownload = async (): Promise<number> => {
+            if (canUseParallel && doc) {
+                logger.info(`Telegram 大文件启用流式并发分片下载: messageId=${messageId}, size=${this.formatBytes(Number(doc.size?.toJSNumber?.() ?? doc.size ?? 0))}, chunkSize=512KB, workers=${workers}`)
+                try {
+                    return await downloadDocumentInParallelToFile({
+                        client: mtClient,
+                        document: doc,
+                        outputPath,
+                        chunkSize: LARGE_FILE_CHUNK_SIZE,
+                        workers,
+                        signal: abortSignal,
+                        beforePart: options?.beforePart,
+                        refreshFileReference: async () => {
+                            const refreshed = await mtClient.getMessages(chat, {ids: messageId})
+                            return extractDownloadableDocument(refreshed?.[0])?.fileReference
+                        },
+                        onProgress: reportProgress,
+                    })
+                } catch (error) {
+                    if (!(error instanceof CdnRedirectFallbackError)) throw error
+                    logger.warn(`Telegram 大文件返回 CDN 重定向，回退默认流式下载器: messageId=${messageId}`)
+                }
+            }
+            await fs.promises.mkdir(path.dirname(outputPath), {recursive: true})
+            const tempPath = `${outputPath}.${process.pid}.${Date.now()}.tmp`
+            try {
+                await messages[0].downloadMedia({
+                    outputFile: tempPath,
+                    progressCallback: (downloaded: any, fullSize: any) => {
+                        const downloadedBytes = Number(downloaded?.toJSNumber?.() ?? downloaded ?? 0)
+                        const totalBytes = Number(fullSize?.toJSNumber?.() ?? fullSize ?? 0)
+                        reportProgress(downloadedBytes, totalBytes)
+                    }
+                })
+                const stat = await fs.promises.stat(tempPath)
+                if (stat.size <= 0) throw new Error('Telegram fallback download produced empty file')
+                await fs.promises.rename(tempPath, outputPath)
+                return stat.size
+            } catch (error) {
+                await fs.promises.unlink(tempPath).catch(() => undefined)
+                throw error
+            }
+        }
+
+        const downloadPromise = runDownload()
+        const timeoutPromise = new Promise<never>((_, reject) => {
+            const interval = setInterval(() => {
+                if (Date.now() - lastProgressTime > this.LARGE_FILE_NO_PROGRESS_TIMEOUT) {
+                    clearInterval(interval)
+                    const timeoutErr = new Error(`Telegram large file download no progress for ${this.LARGE_FILE_NO_PROGRESS_TIMEOUT}ms, downloaded=${this.formatBytes(lastDownloaded)}`)
+                    abortSignal.aborted = true
+                    abortSignal.reason = timeoutErr
+                    reject(timeoutErr)
+                }
+            }, 5000)
+            interval.unref?.()
+            downloadPromise.finally(() => clearInterval(interval)).catch(() => undefined)
+        })
+        const size = await Promise.race([downloadPromise, timeoutPromise])
+        const costMs = Math.max(1, Date.now() - startTime)
+        const speedMbps = (size / (1024 * 1024)) / (costMs / 1000)
+        logger.info(`Telegram 大文件流式下载完成: messageId=${messageId}, size=${this.formatBytes(size)}, cost=${costMs}ms, speed=${speedMbps.toFixed(2)}MB/s`)
+        return {filePath: outputPath, size}
     }
 
     private formatBytes(bytes: number): string {

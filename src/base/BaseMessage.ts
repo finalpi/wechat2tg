@@ -23,6 +23,8 @@ export default interface BaseMessage {
     file?: {
         fileName: string,
         file: Buffer,
+        filePath?: string,
+        fileSize?: number,
         // 发送的类型
         sendType?: 'animation' | 'document' | 'audio' | 'photo' | 'video' | 'voice',
         duration?: number,

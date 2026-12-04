@@ -1,12 +1,16 @@
 /* eslint-disable @typescript-eslint/no-var-requires */
 const {test} = require('node:test')
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
 const {
   WECHAT_LARGE_FILE_THRESHOLD,
   WECHAT_LARGE_FILE_MAX_BYTES,
   shouldUseWechatLargeFileUpload,
   resolveWechatLargeFileTimeoutMs,
   parseWechatLargeFileResponse,
+  buildStreamingLargeFileMultipart,
   sendWechatLargeFile,
 } = require('../dist/util/WechatLargeFile')
 
@@ -18,10 +22,11 @@ test('shouldUseWechatLargeFileUpload matches only wireType 49 at or above 25MiB-
   assert.equal(shouldUseWechatLargeFileUpload(43, 30 * 1024 * 1024), false)
 })
 
-test('resolveWechatLargeFileTimeoutMs scales with file size and clamps to 30m', () => {
+test('resolveWechatLargeFileTimeoutMs scales with file size and clamps to 60m', () => {
   assert.equal(resolveWechatLargeFileTimeoutMs(30 * 1024 * 1024, 60_000), 180_000)
   assert.equal(resolveWechatLargeFileTimeoutMs(208 * 1024 * 1024, 60_000), 208 * 2500 + 60_000)
-  assert.equal(resolveWechatLargeFileTimeoutMs(1024 * 1024 * 1024, 60_000), 1_800_000)
+  assert.equal(resolveWechatLargeFileTimeoutMs(1024 * 1024 * 1024, 60_000), 1024 * 2500 + 60_000)
+  assert.equal(resolveWechatLargeFileTimeoutMs(2 * 1024 * 1024 * 1024, 60_000), 3_600_000)
 })
 
 test('parseWechatLargeFileResponse extracts valid receipt and rejects non-zero responses', () => {
@@ -102,5 +107,40 @@ test('sendWechatLargeFile posts multipart form to /Msg/SendLargeFileBinary and v
     () => sendWechatLargeFile('filehelper', 'wxid_sender', 'too-big.bin', Buffer.alloc(16), 60_000),
     /invalid large file buffer/
   )
-  assert.equal(WECHAT_LARGE_FILE_MAX_BYTES, 512 * 1024 * 1024)
+  assert.equal(WECHAT_LARGE_FILE_MAX_BYTES, 1024 * 1024 * 1024)
+})
+
+test('buildStreamingLargeFileMultipart and sendWechatLargeFile stream disk files with exact Content-Length and progress', async () => {
+  const tmpFile = path.join(os.tmpdir(), `wx2tg-stream-test-${process.pid}-${Date.now()}.bin`)
+  const payload = Buffer.from('0123456789abcdef'.repeat(4096))
+  await fs.promises.writeFile(tmpFile, payload)
+  try {
+    const progress = []
+    const built = buildStreamingLargeFileMultipart({
+      wxid: 'wxid_sender',
+      toWxid: 'filehelper',
+      fileName: 'big-"demo".apk',
+      filePath: tmpFile,
+      fileSize: payload.length,
+      onUploadProgress: (done, total) => progress.push([done, total]),
+    })
+    const chunks = []
+    for await (const c of built.stream) chunks.push(c)
+    const wire = Buffer.concat(chunks)
+    assert.equal(wire.length, built.contentLength)
+    assert.match(built.contentType, /^multipart\/form-data; boundary=/)
+    assert(wire.includes(Buffer.from('name="wxid"\r\n\r\nwxid_sender\r\n')))
+    assert(wire.includes(Buffer.from('name="toWxid"\r\n\r\nfilehelper\r\n')))
+    assert(wire.includes(Buffer.from('filename="big-\\"demo\\".apk"')))
+    assert(wire.includes(payload))
+    assert.deepEqual(progress.at(-1), [payload.length, payload.length])
+
+    // Reject > 1 GiB without reading file
+    await assert.rejects(
+      () => sendWechatLargeFile('filehelper', 'wxid_sender', 'huge.iso', {filePath: tmpFile, size: WECHAT_LARGE_FILE_MAX_BYTES + 1}, 60_000),
+      /1GB/
+    )
+  } finally {
+    await fs.promises.unlink(tmpFile).catch(() => undefined)
+  }
 })

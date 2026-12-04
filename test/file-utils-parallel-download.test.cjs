@@ -2,8 +2,11 @@
 const {test} = require('node:test')
 const assert = require('node:assert/strict')
 const crypto = require('node:crypto')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
 const bigInt = require('big-integer')
-const {downloadDocumentInParallel, resolveLargeFileDownloadWorkers} = require('../dist/util/FileUtils')
+const {downloadDocumentInParallel, downloadDocumentInParallelToFile, resolveLargeFileDownloadWorkers} = require('../dist/util/FileUtils')
 
 test('resolveLargeFileDownloadWorkers defaults to 6 and clamps invalid/high values', () => {
   assert.equal(resolveLargeFileDownloadWorkers(undefined), 6)
@@ -56,6 +59,41 @@ test('downloadDocumentInParallel reassembles out-of-order chunks with real paral
   assert.equal(Buffer.compare(out, payload), 0)
   assert(peakInFlight >= 2, `expected parallel requests, saw peak=${peakInFlight}`)
   assert.deepEqual(progressEvents.at(-1), [payload.length, payload.length])
+})
+
+test('downloadDocumentInParallelToFile streams out-of-order chunks directly to disk with exact byte integrity', async () => {
+  const chunkSize = 16 * 1024
+  const payload = crypto.randomBytes(chunkSize * 5 + 333)
+  const outPath = path.join(os.tmpdir(), `wx2tg-tg-dl-${process.pid}-${Date.now()}.bin`)
+  const client = {
+    session: {dcId: 4},
+    async getSender(dcId) { return {dcId} },
+    async invokeWithSender(request) {
+      const offset = Number(request.offset.toJSNumber())
+      await new Promise(resolve => setTimeout(resolve, offset === 0 ? 15 : 2))
+      return {bytes: payload.subarray(offset, Math.min(payload.length, offset + request.limit))}
+    },
+  }
+  try {
+    const written = await downloadDocumentInParallelToFile({
+      client,
+      outputPath: outPath,
+      document: {
+        id: bigInt(777),
+        accessHash: bigInt(888),
+        fileReference: Buffer.from('ref-disk'),
+        size: bigInt(payload.length),
+        dcId: 4,
+      },
+      chunkSize,
+      workers: 4,
+    })
+    assert.equal(written, payload.length)
+    const diskBytes = await fs.promises.readFile(outPath)
+    assert.equal(Buffer.compare(diskBytes, payload), 0)
+  } finally {
+    await fs.promises.unlink(outPath).catch(() => undefined)
+  }
 })
 
 test('downloadDocumentInParallel recovers from FileMigrateError, TIMEOUT, FloodWait, and FILE_REFERENCE_EXPIRED', async () => {
