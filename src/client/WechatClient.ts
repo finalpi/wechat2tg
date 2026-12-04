@@ -9,7 +9,7 @@ import {BindGroupService} from '../service/BindGroupService'
 import {UserMTProtoClient} from './UserMTProtoClient'
 import {BindGroup} from '../entity/BindGroup'
 import {FormatUtils} from '../util/FormatUtils'
-import {formatMessageIdentity, formatMessageQuote, messageIdentityTemplate, messageIdentityKind} from '../util/MessageTemplates'
+import {formatMessageIdentity, formatMessageQuote, messageIdentityTemplate, messageIdentityKind, templateUsesMemberName} from '../util/MessageTemplates'
 import {AbstractClient} from '../base/BaseClient'
 import BaseMessage from '../base/BaseMessage'
 import {ClientFactory} from './factory/ClientFactory'
@@ -630,15 +630,18 @@ export class WeChatClient extends AbstractClient {
         const identityKind = messageIdentityKind(wxId, official === true, bindGroup.threadId)
         const identityType = messageIdentityTemplate(config, identityKind)
         const usable = (value:string)=>value && !['undefined','null'].includes(value.trim()) ? value : ''
-        const senderName = usable(fromContact?.name()) || (msg.self() ? usable(this._wxInfo?.nickName) || '我' : fromContact?._wxid || msg.fromId)
+        const rawSenderName = usable(fromContact?.name()) || (msg.self() ? usable(this._wxInfo?.nickName) || '我' : '')
+        const fallbackSenderId = fromContact?._wxid || msg.fromId
+        const senderName = rawSenderName || fallbackSenderId
         let memberName = senderName
-        if (room && (identityType?.includes('member_name') || config.MESSAGE_DISPLAY?.includes('member_name'))) {
+        if (room && (templateUsesMemberName(identityType) || templateUsesMemberName(config.MESSAGE_DISPLAY))) {
             this.groupMemberName ??= createGroupMemberNameResolver(() => this._wxInfo?.wxid || '')
-            memberName = await this.groupMemberName(room.chatroomId, fromContact?._wxid || msg.fromId, memberName)
+            memberName = await this.groupMemberName(room.chatroomId, fallbackSenderId, memberName)
         }
+        const resolvedName = rawSenderName || memberName || fallbackSenderId
         const identity = formatMessageIdentity(config, {kind:identityKind,
-            alias:wxId !== 'app' && fromContact?._alias !== senderName ? usable(fromContact?._alias) : '',
-            name:wxId === 'app' ? '服务通知' : senderName, topic, memberName})
+            alias:wxId !== 'app' && fromContact?._alias !== resolvedName ? usable(fromContact?._alias) : '',
+            name:wxId === 'app' ? '服务通知' : resolvedName, topic, memberName})
         const messageParam: BaseMessage = {
             id: msg.newMsgId,
             senderId: contact?._wxid || msg.fromId,

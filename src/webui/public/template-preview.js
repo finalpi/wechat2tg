@@ -6,9 +6,12 @@
     const escapeHtml = value => String(value || '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
         .replaceAll('"', '&quot;').replaceAll('\'', '&#39;')
     const title = (template, alias, name, topic, memberName) => String(template || '').replace(/#\[(.*?)\]/g, (match, part) => {
-        const values = {member_name: memberName || name, alias_first: alias || name || topic, alias, name, topic}
-        for (const key of ['member_name', 'alias_first', 'alias', 'name', 'topic']) {
-            if (part.includes(key)) return values[key] ? part.replaceAll(key, values[key]) : ''
+        const alias_first = alias || name || topic
+        const member_name = memberName || name
+        const member_tag = member_name && member_name !== alias_first ? member_name : ''
+        const values = {member_tag, member_name, alias_first, alias, name, topic}
+        for (const key of ['member_tag', 'member_name', 'alias_first', 'alias', 'name', 'topic']) {
+            if (part.includes(key)) return values[key] ? part.replaceAll(key, () => values[key]) : ''
         }
         return match
     })
@@ -28,8 +31,8 @@
         const alias = kind === 'official' ? '' : sample.alias
         const name = kind === 'official' ? sample.official : sample.name
         const topic = kind === 'group' ? sample.topic : ''
-        const memberName = sample.memberName || sample.name
-        const identity = title(template(prefixKey), alias, name, topic, escapeHtml(memberName))
+        const memberName = kind === 'group' ? (sample.memberName || sample.name) : name
+        const identity = title(template(prefixKey), escapeHtml(alias), escapeHtml(name), escapeHtml(topic), escapeHtml(memberName))
         return {text: message(template('MESSAGE_DISPLAY'), identity, sample.body, memberName), plain: false}
     }
     // Never attach template-supplied nodes or attributes to the page. Rebuild only

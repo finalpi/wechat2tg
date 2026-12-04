@@ -9,13 +9,17 @@ const escapeHtml = (value: string) => value.replaceAll('&', '&amp;').replaceAll(
 
 function title(template: string, alias: string, name: string, topic: string, memberName: string): string {
   return String(template || '').replace(/#\[(.*?)\]/g, (match, part: string) => {
+    const alias_first = alias || name || topic
+    const member_name = memberName || name
+    const member_tag = member_name && member_name !== alias_first ? member_name : ''
     const values: Record<string, string> = {
-      member_name: memberName || name,
-      alias_first: alias || name || topic,
+      member_tag,
+      member_name,
+      alias_first,
       alias, name, topic,
     }
-    for (const key of ['member_name', 'alias_first', 'alias', 'name', 'topic']) {
-      if (part.includes(key)) return values[key] ? part.replaceAll(key, values[key]) : ''
+    for (const key of ['member_tag', 'member_name', 'alias_first', 'alias', 'name', 'topic']) {
+      if (part.includes(key)) return values[key] ? part.replaceAll(key, () => values[key]) : ''
     }
     return match
   })
@@ -57,8 +61,9 @@ export function TemplatePreview({values}: {values: Record<string, string>}) {
   const alias = kind === 'official' ? '' : sample.alias
   const name = kind === 'official' ? sample.official : sample.name
   const topic = kind === 'group' ? sample.topic : ''
-  const identity = title(values[prefixKey] || '', alias, name, topic, sample.memberName)
-  const text = message(values.MESSAGE_DISPLAY || '', identity, sample.body, sample.memberName)
+  const memberName = kind === 'group' ? (sample.memberName || sample.name) : name
+  const identity = title(values[prefixKey] || '', alias, name, topic, memberName)
+  const text = message(values.MESSAGE_DISPLAY || '', identity, sample.body, memberName)
   const preview = text.replace(/<[^>]*>/g, '')
 
   return (

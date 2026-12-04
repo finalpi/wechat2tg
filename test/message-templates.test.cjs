@@ -31,10 +31,13 @@ test('enterprise group members survive parsing and explicit mentions without all
   }
 })
 
-test('member_name is not confused with name, and legacy conditional wrappers keep working', () => {
-  const text = FormatUtils.transformTitleStr('#[member_name]|#[name]|#[(alias)]|#[[name]]|#[alias_first]|#[topic]', '备注', '昵称', '群名', '群昵称')
-  assert.equal(text, '群昵称|昵称|(备注)|[昵称]|备注|群名')
+test('member_name, member_tag are not confused with name, and legacy conditional wrappers keep working', () => {
+  const text = FormatUtils.transformTitleStr('#[member_name]|#[member_tag]|#[name]|#[(alias)]|#[[name]]|#[alias_first]|#[topic]', '备注', '昵称', '群名', '群昵称')
+  assert.equal(text, '群昵称|群昵称|昵称|(备注)|[昵称]|备注|群名')
   assert.equal(FormatUtils.transformTitleStr('#[member_name]', '备注', '昵称', '群名'), '昵称')
+  assert.equal(FormatUtils.transformTitleStr('#[alias_first]#[ · <code>member_tag</code>]', '', '昵称', '群名', '昵称'), '昵称')
+  assert.equal(FormatUtils.transformTitleStr('#[alias_first]#[ · <code>member_tag</code>]', '', '昵称', '群名', '群昵称'), '昵称 · <code>群昵称</code>')
+  assert.equal(FormatUtils.transformTitleStr('#[alias_first]#[ · <code>member_tag</code>]', '备注', '昵称', '群名', '备注'), '备注')
   assert.equal(FormatUtils.transformTitleStr('#[(alias)]#[[name]]', '', '昵称', ''), '[昵称]')
   assert.equal(FormatUtils.transformIdentityBodyStr('#[member_name]#[br]#[body]', 'identity', '正文 😀', '<群昵称> & "名"'), '&lt;群昵称&gt; &amp; &quot;名&quot;\n正文 😀')
 })
@@ -45,20 +48,26 @@ test('all seven defaults and blank-field preview match runtime, without decorati
     if (key === 'MESSAGE_DISPLAY') continue
     const group = key.startsWith('ROOM_'), official = key.startsWith('OFFICIAL_')
     const name = official ? sample.official : sample.name
-    const identity = FormatUtils.transformTitleStr(defaults[key], official ? '' : sample.alias, name, group ? sample.topic : '', sample.memberName)
-    const expected = FormatUtils.transformIdentityBodyStr(defaults.MESSAGE_DISPLAY, identity, sample.body, sample.memberName)
+    const memberName = group ? sample.memberName : name
+    const identity = FormatUtils.transformTitleStr(defaults[key], official ? '' : sample.alias, name, group ? sample.topic : '', memberName)
+    const expected = FormatUtils.transformIdentityBodyStr(defaults.MESSAGE_DISPLAY, identity, sample.body, memberName)
     for (const value of [undefined, '', ' \n\t ']) {
       assert.equal(preview.example(key, {[key]: value, MESSAGE_DISPLAY: value}, sample, 'group', defaults).text, expected)
     }
     assert(!/[👤🌐📣]/u.test(expected))
     if (group) {
-      assert.equal(expected, `<b><a href="${SENDER_LINK_URL}">自己的群昵称</a></b>\n正文 😀 [微笑]`)
-      assert(!expected.includes(sample.alias))
+      assert.equal(expected, `<b><a href="${SENDER_LINK_URL}">通讯录备注</a></b> · <code>自己的群昵称</code>\n正文 😀 [微笑]`)
       assert(!expected.includes(sample.topic))
+    } else if (official) {
+      assert.equal(expected, `<b><a href="${SENDER_LINK_URL}">公众号</a></b>\n正文 😀 [微笑]`)
+    } else {
+      assert.equal(expected, `<b><a href="${SENDER_LINK_URL}">通讯录备注</a></b> · <code>微信昵称</code>\n正文 😀 [微笑]`)
     }
   }
-  assert.equal(preview.example('MESSAGE_DISPLAY', {}, {...sample, memberName: ''}, 'group', defaults).text,
+  assert.equal(preview.example('MESSAGE_DISPLAY', {}, {...sample, alias: '', memberName: ''}, 'group', defaults).text,
     `<b><a href="${SENDER_LINK_URL}">微信昵称</a></b>\n正文 😀 [微笑]`)
+  assert.equal(preview.example('MESSAGE_DISPLAY', {}, {...sample, alias: ''}, 'group', defaults).text,
+    `<b><a href="${SENDER_LINK_URL}">微信昵称</a></b> · <code>自己的群昵称</code>\n正文 😀 [微笑]`)
   assert.equal(preview.example('CREATE_ROOM_NAME', {CREATE_ROOM_NAME: ''}, sample, 'group', defaults).text, '')
   assert.equal(preview.message('#[member_name]#[br]#[body]', '', sample.body, '<昵称>'),
     FormatUtils.transformIdentityBodyStr('#[member_name]#[br]#[body]', '', sample.body, '<昵称>'))
@@ -183,16 +192,15 @@ test('enterprise incoming messages are forwarded even when official-account rece
 })
 
 for (const selfMessage of [false, true]) {
-  test(`group forwarding uses the actual sender group nickname and preserves body emoji (self=${selfMessage})`, async t => {
+  test(`group forwarding renders Style H primary name with group nickname tag and preserves body emoji (self=${selfMessage})`, async t => {
     t.mock.method(groupApi, 'GetChatRoomMemberDetail', async () => result([member('sender', '<群内名字> & "明"')]))
     const f = forwardingFixture()
     f.message.self = () => selfMessage
     await f.client.onMessage(f.message)
     assert.equal(f.sent.length, 1)
-    assert.equal(f.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">&lt;群内名字&gt; &amp; &quot;明&quot;</a></b>`)
+    assert.equal(f.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">通讯录备注</a></b> · <code>&lt;群内名字&gt; &amp; &quot;明&quot;</code>`)
     assert.equal(f.sent[0].memberName, '<群内名字> & "明"')
     assert.equal(f.sent[0].content, '正文 😀 [微笑]')
-    assert(!f.sent[0].sender.includes('备注'))
     assert(!f.sent[0].sender.includes('错误收件人'))
   })
 }
@@ -200,8 +208,18 @@ for (const selfMessage of [false, true]) {
 test('member lookup failure does not drop an incoming group message', async t => {
   t.mock.method(groupApi, 'GetChatRoomMemberDetail', async () => {throw new Error('unavailable')})
   const f = forwardingFixture()
+  f.sender._alias = ''
   await f.client.onMessage(f.message)
   assert.equal(f.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">微信昵称</a></b>`)
+})
+
+test('group forwarding avoids raw wxid when contact nickname is absent but group member name resolves', async t => {
+  t.mock.method(groupApi, 'GetChatRoomMemberDetail', async () => result([member('sender', '群内真名')]))
+  const f = forwardingFixture()
+  f.sender._alias = ''
+  f.sender.name = () => ''
+  await f.client.onMessage(f.message)
+  assert.equal(f.sent[0].sender, `<b><a href="${SENDER_LINK_URL}">群内真名</a></b>`)
 })
 
 test('resolveSenderLinkPreview disables preview for synthetic sender link and preserves real body URLs', () => {

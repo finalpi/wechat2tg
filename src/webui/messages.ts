@@ -30,7 +30,7 @@ import {setWechatFileNotice} from '../util/WechatFileNotice'
 import {OfficialAccountTopic} from '../entity/OfficialAccountTopic'
 import {conversationMessages, originalTelegramMessage, telegramConversationRecents} from './telegram-history'
 import {isSameTelegramDestination} from '../util/TelegramTopicUtils'
-import {formatMessageIdentity, formatMessageQuote, formatMessageText, messageIdentityTemplate, messageIdentityKind} from '../util/MessageTemplates'
+import {formatMessageIdentity, formatMessageQuote, formatMessageText, messageIdentityTemplate, messageIdentityKind, templateUsesMemberName} from '../util/MessageTemplates'
 import {createGroupMemberNameResolver} from '../service/GroupMemberNameService'
 import {getChatHistory} from '../util/handleMsg'
 import {decodeHTML} from 'entities'
@@ -287,14 +287,16 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                     // Only old imports contain rendered prefixes; plain names may legitimately include '<'.
                     let fallbackName = String(fallback || senderId)
                     if(legacyHtml)fallbackName = decodeHTML(fallbackName.replace(/<[^>]*>/g,'')).replace(/^👤\s*/,'').replace(/ · WebUI$/,'').trim()
-                    const name = senderId === self?.wxid ? ownName : contact?.nickName || fallbackName
+                    const rawName = senderId === self?.wxid ? ownName : contact?.nickName || ''
+                    const name = rawName || fallbackName
                     const alias = senderId === self?.wxid ? '' : contact?.remark || ''
                     let memberName = name
-                    if(room && (messageIdentityTemplate(config,kind).includes('member_name') || config.MESSAGE_DISPLAY?.includes('member_name'))){
+                    if(room && (templateUsesMemberName(messageIdentityTemplate(config,kind)) || templateUsesMemberName(config.MESSAGE_DISPLAY))){
                         groupMemberName ??= createGroupMemberNameResolver(()=>client()?.hasLogin ? (client() as any)?.wxInfo?.wxid || '' : '')
                         memberName = await groupMemberName(row.wxId,senderId,name)
                     }
-                    return {kind,name,alias:alias !== name ? alias : '',topic,memberName}
+                    const resolvedName = rawName || (fallbackName === senderId ? memberName : fallbackName) || name
+                    return {kind,name:resolvedName,alias:alias !== resolvedName ? alias : '',topic,memberName}
                 }
                 const senderId = row.senderId || (row.direction === 'outgoing' ? self?.wxid || '' : room ? '' : row.wxId)
                 const identity = await identityFor(senderId,row.direction === 'outgoing' ? ownName : row.senderName,row.bodyFormat === 'telegram_html')

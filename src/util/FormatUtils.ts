@@ -14,8 +14,11 @@ export class FormatUtils{
     static transformTitleStr(inputString: string, alias: string, name: string, topic: string, memberName?: string): string {
         const alias_first = alias || name || topic
         const member_name = memberName || name
+        const member_tag = member_name && member_name !== alias_first ? member_name : ''
         inputString = inputString.replace(this.NAME_REGEXP, (match, p1) => {
-            if (p1.includes('member_name')) {
+            if (p1.includes('member_tag')) {
+                return member_tag ? p1.replaceAll('member_tag', () => member_tag) : ''
+            } else if (p1.includes('member_name')) {
                 return member_name ? p1.replaceAll('member_name', () => member_name) : ''
             } else if (p1.includes('alias_first')) {
                 return alias_first ? p1.replaceAll('alias_first', () => alias_first) : ''

@@ -139,8 +139,8 @@ function edit(f,value,container){
     updateSummary()
     if(f.group === 'templates')updateTemplatePreviews()
 }
-Object.assign(copy.en, {memberName:'Member group nickname, otherwise WeChat nickname',previewMemberName:'Group nickname',sampleMemberName:'Alex · Weekend',previewFallback:'Test without alias / group nickname'})
-Object.assign(copy.zh, {memberName:'成员自己的群昵称，没有时用微信昵称',previewMemberName:'成员群昵称',sampleMemberName:'小林（出行协调）',previewFallback:'测试没有备注 / 群昵称的情况'})
+Object.assign(copy.en, {memberName:'Member group nickname, otherwise WeChat nickname',memberTag:'Group or WeChat nickname when different from primary name',previewMemberName:'Group nickname',sampleMemberName:'Alex · Weekend',previewFallback:'Test without alias / group nickname'})
+Object.assign(copy.zh, {memberName:'成员自己的群昵称，没有时用微信昵称',memberTag:'群昵称或微信昵称（与主名不同时显示）',previewMemberName:'成员群昵称',sampleMemberName:'小林（出行协调）',previewFallback:'测试没有备注 / 群昵称的情况'})
 function previewSample(){return {alias:previewWithoutAlias ? '' : t('sampleAlias'),name:t('sampleName'),memberName:previewWithoutAlias ? '' : t('sampleMemberName'),topic:t('sampleTopic'),official:t('sampleOfficial'),groupAlias:previewWithoutAlias ? '' : t('sampleGroupAlias'),body:t('sampleBody')}}
 function previewValues(){return Object.fromEntries(data.fields.filter(f=>f.group === 'templates').map(f=>[f.key,currentValue(f)]))}
 function paintPreview(target,key){
