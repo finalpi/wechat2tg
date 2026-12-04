@@ -2,17 +2,13 @@ import {FormatUtils} from './FormatUtils'
 
 export const SENDER_LINK_URL = 'https://wx.invalid'
 
-const STYLE_H_CONTACT_TEMPLATE = `<b><a href="${SENDER_LINK_URL}">#[alias_first]</a></b>#[ · <code>member_tag</code>]`
-const STYLE_H_OFFICIAL_TEMPLATE = `<b><a href="${SENDER_LINK_URL}">#[name]</a></b>`
-const STYLE_H_ROOM_TEMPLATE = `<b><a href="${SENDER_LINK_URL}">#[alias_first]</a></b>#[ · <code>member_tag</code>]`
-
 export const MESSAGE_TEMPLATE_DEFAULTS = Object.freeze({
-    CONTACT_MESSAGE: STYLE_H_CONTACT_TEMPLATE,
-    CONTACT_MESSAGE_GROUP: STYLE_H_CONTACT_TEMPLATE,
-    OFFICIAL_MESSAGE: STYLE_H_OFFICIAL_TEMPLATE,
-    OFFICIAL_MESSAGE_GROUP: STYLE_H_OFFICIAL_TEMPLATE,
-    ROOM_MESSAGE: STYLE_H_ROOM_TEMPLATE,
-    ROOM_MESSAGE_GROUP: STYLE_H_ROOM_TEMPLATE,
+    CONTACT_MESSAGE: '<b>#[alias_first]: </b>',
+    CONTACT_MESSAGE_GROUP: '<b>#[alias_first]: </b>',
+    OFFICIAL_MESSAGE: '<b>#[name]: </b>',
+    OFFICIAL_MESSAGE_GROUP: '<b>#[name]: </b>',
+    ROOM_MESSAGE: `<b><a href="${SENDER_LINK_URL}">#[member_name]</a></b>`,
+    ROOM_MESSAGE_GROUP: `<b><a href="${SENDER_LINK_URL}">#[member_name]</a></b>`,
     MESSAGE_DISPLAY: '#[identity]#[br]#[body]',
 })
 

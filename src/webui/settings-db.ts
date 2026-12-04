@@ -6,7 +6,7 @@ import {Pool} from 'pg'
 import {APP_DATABASE,BOT_SETTINGS_LOCK,BOT_TABLES,botPostgresDsn} from '../DatabaseOptions'
 import {botStoreDefinitions,botStoreTables,postgresStoreMarker} from '../BotStoreSchema'
 import {persistedFields,validatePatch} from './schema'
-import {readOverrides,settingsPath,upgradeLegacyMessageTemplates} from './store'
+import {readOverrides,settingsPath} from './store'
 
 export {APP_DATABASE}
 const SETTINGS_TABLE_SQL = 'CREATE TABLE IF NOT EXISTS app_settings (name TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)'
@@ -173,18 +173,10 @@ export async function openStartupSettings(environment = process.env,file = APP_D
     }
 }
 
-export const MESSAGE_TEMPLATES_V3_MARKER = 'message-templates-v3'
-
 export let settingsDatabase:SettingsDatabase|undefined
 export let startupOverrides:Record<string,string>|undefined
 export async function initializeSettings() {
     settingsDatabase = await openStartupSettings()
-    const v3Marker = settingsDatabase.document(MESSAGE_TEMPLATES_V3_MARKER)
-    if (v3Marker.read() === undefined) {
-        const {updated, changed} = upgradeLegacyMessageTemplates(settingsDatabase.savedEnvironment())
-        if (changed) await settingsDatabase.saveEnvironment(updated)
-        await v3Marker.write('1')
-    }
     startupOverrides = environmentOverrides(process.env)
     for(const [key,value] of Object.entries(settingsDatabase.savedEnvironment())) {
         if(startupOverrides[key] === undefined)process.env[key] = value

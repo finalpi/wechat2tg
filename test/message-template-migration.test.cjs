@@ -10,12 +10,12 @@ const {MESSAGE_TEMPLATE_DEFAULTS, resolveMessageTemplates} = require('../dist/ut
 const {readOverrides, writeOverrides, migrateMessageTemplates} = require('../dist/webui/store')
 
 const expectedDefaults = {
-  CONTACT_MESSAGE: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
-  CONTACT_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
-  OFFICIAL_MESSAGE: '<b><a href="https://wx.invalid">#[name]</a></b>',
-  OFFICIAL_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[name]</a></b>',
-  ROOM_MESSAGE: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
-  ROOM_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]',
+  CONTACT_MESSAGE: '<b>#[alias_first]: </b>',
+  CONTACT_MESSAGE_GROUP: '<b>#[alias_first]: </b>',
+  OFFICIAL_MESSAGE: '<b>#[name]: </b>',
+  OFFICIAL_MESSAGE_GROUP: '<b>#[name]: </b>',
+  ROOM_MESSAGE: '<b><a href="https://wx.invalid">#[member_name]</a></b>',
+  ROOM_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[member_name]</a></b>',
   MESSAGE_DISPLAY: '#[identity]#[br]#[body]',
 }
 const keys = Object.keys(expectedDefaults)
@@ -225,57 +225,20 @@ test('override reads still validate persisted keys and boolean representations',
   assert.throws(() => readOverrides(file), /不支持的配置项/)
 })
 
-test('v2 and v3 upgrades update untouched legacy defaults to Style H once without overwriting custom templates', t => {
+test('v2 upgrade updates untouched legacy room templates to hyperlink style once without overwriting custom templates', t => {
   const {file} = fixture(t)
   const v1Backup = Object.fromEntries(keys.map(key => [key, null]))
   fs.writeFileSync(markerPath(file), JSON.stringify({version: 1, completed: true, backup: v1Backup}), {mode: 0o600})
   writeOverrides({
-    CONTACT_MESSAGE: '<b>#[alias_first]: </b>',
-    CONTACT_MESSAGE_GROUP: '<b>#[alias_first]: </b>',
-    OFFICIAL_MESSAGE: '<b>#[name]: </b>',
-    OFFICIAL_MESSAGE_GROUP: '<b>#[name]: </b>',
+    ...expectedDefaults,
     ROOM_MESSAGE: '<b>#[member_name]: </b>',
-    ROOM_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[member_name]</a></b>',
-    MESSAGE_DISPLAY: '#[identity]#[br]#[body]',
+    ROOM_MESSAGE_GROUP: '<b>#[member_name]: </b>',
   }, file)
   const upgraded = migrateMessageTemplates(readOverrides(file), file, {})
-  for (const key of keys) assert.equal(upgraded[key], expectedDefaults[key])
-  // If the user explicitly reverts to an old format after v3, subsequent restarts respect their choice.
-  writeOverrides({...upgraded, ROOM_MESSAGE_GROUP: '<b>#[member_name]: </b>', CONTACT_MESSAGE_GROUP: 'custom #[name]'}, file)
+  assert.equal(upgraded.ROOM_MESSAGE, expectedDefaults.ROOM_MESSAGE)
+  assert.equal(upgraded.ROOM_MESSAGE_GROUP, expectedDefaults.ROOM_MESSAGE_GROUP)
+  // If the user explicitly reverts to the old format after v2, subsequent restarts respect their choice.
+  writeOverrides({...upgraded, ROOM_MESSAGE_GROUP: '<b>#[member_name]: </b>'}, file)
   const afterCustom = migrateMessageTemplates(readOverrides(file), file, {})
   assert.equal(afterCustom.ROOM_MESSAGE_GROUP, '<b>#[member_name]: </b>')
-  assert.equal(afterCustom.CONTACT_MESSAGE_GROUP, 'custom #[name]')
-})
-
-test('SettingsDatabase v3 upgrade updates legacy templates in SQLite once and preserves custom templates', async t => {
-  const {directory, file} = fixture(t)
-  const dbFile = path.join(directory, 'settings.db')
-  const {SettingsDatabase, MESSAGE_TEMPLATES_V3_MARKER} = require('../dist/webui/settings-db')
-  const {upgradeLegacyMessageTemplates} = require('../dist/webui/store')
-  writeOverrides({
-    CONTACT_MESSAGE: '<b>#[alias_first]: </b>',
-    CONTACT_MESSAGE_GROUP: 'custom #[name]',
-    OFFICIAL_MESSAGE: '<b>#[name]: </b>',
-    OFFICIAL_MESSAGE_GROUP: '<b>#[name]: </b>',
-    ROOM_MESSAGE: '<b>#[member_name]: </b>',
-    ROOM_MESSAGE_GROUP: '<b><a href="https://wx.invalid">#[member_name]</a></b>',
-    MESSAGE_DISPLAY: '#[identity]#[br]#[body]',
-  }, file)
-  const db = await SettingsDatabase.open(dbFile, file)
-  try {
-    assert.equal(db.document(MESSAGE_TEMPLATES_V3_MARKER).read(), undefined)
-    const {updated, changed} = upgradeLegacyMessageTemplates(db.savedEnvironment())
-    assert.equal(changed, true)
-    await db.saveEnvironment(updated)
-    await db.document(MESSAGE_TEMPLATES_V3_MARKER).write('1')
-    const saved = db.savedEnvironment()
-    assert.equal(saved.CONTACT_MESSAGE, expectedDefaults.CONTACT_MESSAGE)
-    assert.equal(saved.CONTACT_MESSAGE_GROUP, 'custom #[name]')
-    assert.equal(saved.OFFICIAL_MESSAGE_GROUP, expectedDefaults.OFFICIAL_MESSAGE_GROUP)
-    assert.equal(saved.ROOM_MESSAGE, expectedDefaults.ROOM_MESSAGE)
-    assert.equal(saved.ROOM_MESSAGE_GROUP, expectedDefaults.ROOM_MESSAGE_GROUP)
-    assert.equal(db.document(MESSAGE_TEMPLATES_V3_MARKER).read(), '1')
-  } finally {
-    await db.close()
-  }
 })
