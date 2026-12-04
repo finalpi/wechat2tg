@@ -1,0 +1,519 @@
+use crate::model::ChatRecord;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+const SPEAKER_DOTS: &[&str] = &["🔵", "🟢", "🟠", "🟣", "🔴", "🟡"];
+const COLLAPSE_ROW_THRESHOLD: usize = 12;
+const COLLAPSE_CHAR_THRESHOLD: usize = 1500;
+const MAX_HR_BLOCKS: usize = 420;
+
+pub fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn format_quote_html(sender_name: &str, body_html: &str) -> String {
+    let clean_body = strip_blockquote_tags(body_html);
+    if sender_name.trim().is_empty() {
+        format!("<blockquote>{clean_body}</blockquote>")
+    } else {
+        format!(
+            "<blockquote><b>{}: </b>\n{clean_body}</blockquote>",
+            escape_html(sender_name.trim())
+        )
+    }
+}
+
+pub fn strip_blockquote_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(pos) = rest.find('<') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(end) = after.find('>') {
+            let tag = &after[1..end];
+            let lower = tag.trim().to_ascii_lowercase();
+            if lower.starts_with("blockquote")
+                || lower.starts_with("/blockquote")
+            {
+                rest = &after[end + 1..];
+                continue;
+            }
+            out.push_str(&after[..=end]);
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(after);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Splits long HTML messages cleanly on newline boundaries without cutting HTML entities.
+pub fn split_telegram_html(html: &str, max_chars: usize) -> Vec<String> {
+    if html.chars().count() <= max_chars {
+        return vec![html.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+
+    for line in html.split('\n') {
+        let line_len = line.chars().count();
+        let sep_len = usize::from(!current.is_empty());
+        if current_len + sep_len + line_len <= max_chars {
+            if !current.is_empty() {
+                current.push('\n');
+                current_len += 1;
+            }
+            current.push_str(line);
+            current_len += line_len;
+        } else {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+                current_len = 0;
+            }
+            if line_len <= max_chars {
+                current.push_str(line);
+                current_len = line_len;
+            } else {
+                // Hard wrap a single giant line safely on char boundaries.
+                let mut slice = String::new();
+                let mut count = 0usize;
+                for ch in line.chars() {
+                    if count >= max_chars {
+                        chunks.push(std::mem::take(&mut slice));
+                        count = 0;
+                    }
+                    slice.push(ch);
+                    count += 1;
+                }
+                if !slice.is_empty() {
+                    current = slice;
+                    current_len = count;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderedRecord {
+    pub rich_html: String,
+    pub compat_html: String,
+}
+
+struct RecordHeader {
+    rich_title: String,
+    compat_title: String,
+    meta: String,
+    multi_days: bool,
+    speaker_index: HashMap<String, usize>,
+}
+
+fn build_record_header(record: &ChatRecord) -> RecordHeader {
+    let raw_title = record.title.as_deref().unwrap_or("").trim();
+    let escaped_raw = escape_html(raw_title);
+    let rich_title = if !raw_title.is_empty() {
+        if raw_title.contains("聊天记录") {
+            escaped_raw.clone()
+        } else {
+            format!("[聊天记录] {escaped_raw}")
+        }
+    } else {
+        "[聊天记录]".to_string()
+    };
+    let compat_title = if !raw_title.is_empty() && raw_title != "[聊天记录]" {
+        format!("[聊天记录] {escaped_raw}")
+    } else {
+        "[聊天记录]".to_string()
+    };
+
+    let days: Vec<String> = record
+        .entries
+        .iter()
+        .filter(|e| !e.day.is_empty())
+        .map(|e| e.day.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let multi_days = days.len() > 1;
+    let title_date = if multi_days {
+        format!("{} ～ {}", days[0], days[days.len() - 1])
+    } else {
+        days.first().cloned().unwrap_or_default()
+    };
+
+    let mut speaker_index: HashMap<String, usize> = HashMap::new();
+    let mut speaker_names: Vec<String> = Vec::new();
+    for entry in &record.entries {
+        if !entry.sender_key.is_empty() && !speaker_index.contains_key(&entry.sender_key) {
+            let idx = speaker_index.len();
+            speaker_index.insert(entry.sender_key.clone(), idx);
+            if !entry.sender_name.is_empty() {
+                speaker_names.push(escape_html(&entry.sender_name));
+            }
+        }
+    }
+
+    let participants = if speaker_names.len() > 1 {
+        if speaker_names.len() <= 4 {
+            speaker_names.join("、")
+        } else {
+            format!(
+                "{} 等 {} 人",
+                speaker_names[..3].join("、"),
+                speaker_names.len()
+            )
+        }
+    } else {
+        String::new()
+    };
+
+    let mut meta_parts = Vec::new();
+    if !title_date.is_empty() {
+        meta_parts.push(title_date);
+    }
+    meta_parts.push(format!("共 {} 条", record.entries.len()));
+    if !participants.is_empty() {
+        meta_parts.push(participants);
+    }
+
+    RecordHeader {
+        rich_title,
+        compat_title,
+        meta: meta_parts.join(" · "),
+        multi_days,
+        speaker_index,
+    }
+}
+
+/// Renders a forwarded WeChat chat record into official Telegram Bot API 10.1+ Rich HTML
+/// using Plan 3 (细线分栏风): `<h4>` title, `<footer>` metadata, `<hr/>` speaker dividers,
+/// color dots for multi-speaker chats, `<code>` timestamps, `<tg-collage>` for consecutive
+/// inline photos, and `<details>` collapse for long transcripts.
+pub fn render_record_rich_html(
+    record: &ChatRecord,
+    embedded_image_ids: &HashSet<String>,
+    forwarder_prefix: Option<&str>,
+) -> String {
+    let header = build_record_header(record);
+    let mut blocks: Vec<String> = Vec::new();
+    if let Some(prefix) = forwarder_prefix
+        && !prefix.trim().is_empty()
+    {
+        blocks.push(format!("<p>{}</p>", prefix.trim()));
+    }
+    blocks.push(format!("<h4>{}</h4>", header.rich_title));
+    if !header.meta.is_empty() {
+        blocks.push(format!("<footer>{}</footer>", header.meta));
+    }
+    blocks.push("<hr/>".to_string());
+
+    let mut body_blocks: Vec<String> = Vec::new();
+    let mut current_day = String::new();
+    let mut prev_day = String::new();
+    let mut prev_time = String::new();
+    let mut prev_speaker_key = String::new();
+    let mut prev_speaker_name = String::new();
+
+    let mut pending_lines: Vec<String> = Vec::new();
+    let mut pending_photos: Vec<String> = Vec::new();
+
+    let flush_lines = |lines: &mut Vec<String>, out: &mut Vec<String>| {
+        if !lines.is_empty() {
+            out.push(format!("<p>{}</p>", lines.join("<br>")));
+            lines.clear();
+        }
+    };
+    let flush_photos = |photos: &mut Vec<String>, out: &mut Vec<String>| {
+        if photos.len() == 1 {
+            out.push(format!("<img src=\"tg://photo?id=img_{}\"/>", photos[0]));
+        } else if photos.len() > 1 {
+            let imgs: String = photos
+                .iter()
+                .map(|id| format!("<img src=\"tg://photo?id=img_{id}\"/>"))
+                .collect();
+            out.push(format!("<tg-collage>{imgs}</tg-collage>"));
+        }
+        photos.clear();
+    };
+    let push_divider = |out: &mut Vec<String>| {
+        if !out.is_empty()
+            && out.len() < MAX_HR_BLOCKS
+            && out.last().map(String::as_str) != Some("<hr/>")
+        {
+            out.push("<hr/>".to_string());
+        }
+    };
+
+    let multi_speaker = header.speaker_index.len() > 1;
+
+    for (idx, entry) in record.entries.iter().enumerate() {
+        let same_day = !entry.day.is_empty() && idx > 0 && entry.day == prev_day;
+        let same_turn = !entry.sender_key.is_empty()
+            && same_day
+            && entry.sender_key == prev_speaker_key
+            && entry.sender_name == prev_speaker_name;
+        let turn_break = !same_turn;
+        let time_changed = !entry.time.is_empty() && (turn_break || entry.time != prev_time);
+
+        if header.multi_days && !entry.day.is_empty() && entry.day != current_day {
+            flush_lines(&mut pending_lines, &mut body_blocks);
+            flush_photos(&mut pending_photos, &mut body_blocks);
+            push_divider(&mut body_blocks);
+            current_day = entry.day.clone();
+            body_blocks.push(format!("<footer>{}</footer>", escape_html(&entry.day)));
+        } else if turn_break {
+            flush_lines(&mut pending_lines, &mut body_blocks);
+            flush_photos(&mut pending_photos, &mut body_blocks);
+            push_divider(&mut body_blocks);
+        } else if time_changed {
+            flush_lines(&mut pending_lines, &mut body_blocks);
+            flush_photos(&mut pending_photos, &mut body_blocks);
+        }
+
+        if turn_break && !entry.sender_name.is_empty() {
+            let dot = if multi_speaker {
+                header
+                    .speaker_index
+                    .get(&entry.sender_key)
+                    .map(|i| format!("{} ", SPEAKER_DOTS[i % SPEAKER_DOTS.len()]))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let name_html = format!("<b>{}</b>", escape_html(&entry.sender_name));
+            if !entry.time.is_empty() {
+                pending_lines.push(format!(
+                    "{dot}{name_html}  <code>{}</code>",
+                    escape_html(&entry.time)
+                ));
+            } else {
+                pending_lines.push(format!("{dot}{name_html}"));
+            }
+        } else if time_changed && !entry.time.is_empty() {
+            pending_lines.push(format!("<code>{}</code>", escape_html(&entry.time)));
+        }
+
+        let embedded_img = entry
+            .image_id
+            .as_ref()
+            .filter(|id| embedded_image_ids.contains(*id));
+
+        if let Some(img_id) = embedded_img
+            && entry.is_image_only
+        {
+            flush_lines(&mut pending_lines, &mut body_blocks);
+            pending_photos.push(img_id.clone());
+        } else {
+            flush_photos(&mut pending_photos, &mut body_blocks);
+            let body = strip_blockquote_tags(&entry.body_html).replace('\n', "<br>");
+            pending_lines.push(body);
+            if let Some(img_id) = embedded_img {
+                flush_lines(&mut pending_lines, &mut body_blocks);
+                pending_photos.push(img_id.clone());
+            }
+        }
+
+        prev_day = entry.day.clone();
+        prev_time = entry.time.clone();
+        prev_speaker_key = entry.sender_key.clone();
+        prev_speaker_name = entry.sender_name.clone();
+    }
+
+    flush_lines(&mut pending_lines, &mut body_blocks);
+    flush_photos(&mut pending_photos, &mut body_blocks);
+
+    let total_chars: usize = record.entries.iter().map(|e| e.body_html.len()).sum();
+    if record.entries.len() > COLLAPSE_ROW_THRESHOLD || total_chars > COLLAPSE_CHAR_THRESHOLD {
+        blocks.push(format!(
+            "<details><summary>展开全部 {} 条消息</summary>\n{}\n</details>",
+            record.entries.len(),
+            body_blocks.join("\n")
+        ));
+    } else {
+        blocks.extend(body_blocks);
+    }
+
+    blocks.join("\n")
+}
+
+/// Compatibility fallback renderer using standard Telegram HTML `<blockquote expandable>`.
+pub fn render_record_compat_html(record: &ChatRecord) -> String {
+    let header = build_record_header(record);
+    if record.entries.is_empty() {
+        return format!(
+            "<blockquote expandable><b>{}</b>\n<i>共 0 条</i></blockquote>",
+            header.compat_title
+        );
+    }
+
+    let mut lines: Vec<String> = vec![format!("<b>{}</b>", header.compat_title)];
+    if !header.meta.is_empty() {
+        lines.push(format!("<i>{}</i>", header.meta));
+    }
+    lines.push(String::new());
+
+    let mut last_shown_day = String::new();
+    let mut prev_day = String::new();
+    let mut prev_time = String::new();
+    let mut prev_speaker_key = String::new();
+    let mut prev_speaker_name = String::new();
+    let mut just_inserted_day = false;
+
+    for (idx, entry) in record.entries.iter().enumerate() {
+        let same_day = !entry.day.is_empty() && idx > 0 && entry.day == prev_day;
+        let same_turn = !entry.sender_key.is_empty()
+            && same_day
+            && entry.sender_key == prev_speaker_key
+            && entry.sender_name == prev_speaker_name;
+        let turn_break = !same_turn;
+        let time_changed = !entry.time.is_empty() && (turn_break || entry.time != prev_time);
+
+        if header.multi_days && !entry.day.is_empty() && entry.day != last_shown_day {
+            if idx > 0 {
+                lines.push(String::new());
+            }
+            lines.push(format!("<i>── {} ──</i>", escape_html(&entry.day)));
+            last_shown_day = entry.day.clone();
+            just_inserted_day = true;
+        }
+
+        if turn_break {
+            if idx > 0 && !just_inserted_day {
+                lines.push(String::new());
+            }
+            let speaker_line = if !entry.sender_name.is_empty() {
+                let name = format!("<b>{}</b>", escape_html(&entry.sender_name));
+                if !entry.time.is_empty() {
+                    format!("{name}  <code>{}</code>", escape_html(&entry.time))
+                } else {
+                    name
+                }
+            } else if !entry.time.is_empty() {
+                format!("<code>{}</code>", escape_html(&entry.time))
+            } else {
+                String::new()
+            };
+            if !speaker_line.is_empty() {
+                lines.push(speaker_line);
+            }
+            lines.push(entry.body_html.clone());
+        } else if time_changed {
+            lines.push(format!("<code>{}</code>", escape_html(&entry.time)));
+            lines.push(entry.body_html.clone());
+        } else {
+            lines.push(entry.body_html.clone());
+        }
+
+        just_inserted_day = false;
+        prev_day = entry.day.clone();
+        prev_time = entry.time.clone();
+        prev_speaker_key = entry.sender_key.clone();
+        prev_speaker_name = entry.sender_name.clone();
+    }
+
+    let inner = strip_blockquote_tags(&lines.join("\n"));
+    format!("<blockquote expandable>{inner}</blockquote>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RecordEntry;
+
+    fn sample_entry(
+        index: usize,
+        sender: &str,
+        day: &str,
+        time: &str,
+        body: &str,
+    ) -> RecordEntry {
+        RecordEntry {
+            index,
+            sender_key: sender.to_string(),
+            sender_name: sender.to_string(),
+            day: day.to_string(),
+            time: time.to_string(),
+            body_html: escape_html(body),
+            image_id: None,
+            is_image_only: false,
+        }
+    }
+
+    #[test]
+    fn plan3_rich_html_renders_dividers_color_dots_collages_and_standalone_times() {
+        let mut img1 = sample_entry(3, "张三", "2026/12/01", "09:10", "[图片]");
+        img1.image_id = Some("3".into());
+        img1.is_image_only = true;
+        let mut img2 = sample_entry(4, "张三", "2026/12/01", "09:10", "[图片]");
+        img2.image_id = Some("4".into());
+        img2.is_image_only = true;
+
+        let record = ChatRecord {
+            title: Some("群聊的聊天记录".into()),
+            entries: vec![
+                sample_entry(1, "张三", "2026/12/01", "09:10", "早安"),
+                sample_entry(2, "张三", "2026/12/01", "09:10", "开会吗"),
+                img1,
+                img2,
+                sample_entry(5, "李四", "2026/12/02", "09:11", "开的"),
+                sample_entry(6, "李四", "2026/12/02", "09:12", "10点见"),
+            ],
+            attachments: vec![],
+        };
+
+        let embedded: HashSet<String> = ["3".into(), "4".into()].into_iter().collect();
+        let html = render_record_rich_html(&record, &embedded, None);
+        assert!(html.starts_with("<h4>群聊的聊天记录</h4>\n<footer>2026/12/01 ～ 2026/12/02 · 共 6 条 · 张三、李四</footer>\n<hr/>"));
+        assert!(html.contains("<p>🔵 <b>张三</b>  <code>09:10</code><br>早安<br>开会吗</p>"));
+        assert!(html.contains("<tg-collage><img src=\"tg://photo?id=img_3\"/><img src=\"tg://photo?id=img_4\"/></tg-collage>"));
+        assert!(html.contains("<hr/>\n<footer>2026/12/02</footer>\n<p>🟢 <b>李四</b>  <code>09:11</code><br>开的</p>\n<p><code>09:12</code><br>10点见</p>"));
+        assert!(!html.contains("<tg-button"));
+    }
+
+    #[test]
+    fn long_record_collapses_into_details() {
+        let entries = (1..=14)
+            .map(|i| sample_entry(i, "甲", "2026/12/03", "09:10", &format!("消息 {i}")))
+            .collect();
+        let record = ChatRecord {
+            title: None,
+            entries,
+            attachments: vec![],
+        };
+        let html = render_record_rich_html(&record, &HashSet::new(), None);
+        assert!(html.contains("<details><summary>展开全部 14 条消息</summary>"));
+        assert!(!html.contains("🔵"), "single-speaker records omit color dots");
+    }
+
+    #[test]
+    fn compat_html_groups_turns_and_escapes_blockquotes() {
+        let record = ChatRecord {
+            title: Some("测试群".into()),
+            entries: vec![
+                sample_entry(1, "A", "2026/12/03", "09:10", "第一句"),
+                sample_entry(2, "A", "2026/12/03", "09:10", "第二句"),
+                sample_entry(3, "B", "2026/12/03", "09:11", "收到"),
+            ],
+            attachments: vec![],
+        };
+        let compat = render_record_compat_html(&record);
+        assert!(compat.starts_with("<blockquote expandable><b>[聊天记录] 测试群</b>"));
+        assert!(compat.contains("<b>A</b>  <code>09:10</code>\n第一句\n第二句\n\n<b>B</b>  <code>09:11</code>\n收到"));
+    }
+}

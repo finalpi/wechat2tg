@@ -1,0 +1,12 @@
+[package]
+name = "bridge-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+qrcode.workspace = true
+tokio.workspace = true
+uuid.workspace = true

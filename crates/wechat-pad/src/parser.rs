@@ -1,0 +1,314 @@
+use crate::types::RawAddMsg;
+use bridge_core::{
+    CanonicalMessage, MessageContent, parse_app_msg, parse_chat_record, parse_quote, parse_revoke,
+    split_group_sender,
+};
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
+/// Safely extracts the sender display name from a private `@openim` PushContent (`"KK : hello"` -> `"KK"`).
+pub fn extract_openim_push_nick(push_content: Option<&str>) -> Option<String> {
+    let text = push_content?.trim();
+    let idx = text.find(':')?;
+    if idx == 0 {
+        return None;
+    }
+    let name = text[..idx].trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Normalizes a raw `wx2tg-server` `AddMsg` into a strongly-typed `CanonicalMessage`.
+/// Never panics on missing `PushContent` or `@openim` senders in `@chatroom` groups.
+pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
+    let raw_from = raw.from_user_name.string.trim();
+    let raw_to = raw.to_user_name.string.trim();
+    let is_from_room = raw_from.ends_with("@chatroom");
+    let is_to_room = raw_to.ends_with("@chatroom");
+    let is_room = is_from_room || is_to_room;
+    let is_self = !self_wxid.is_empty() && raw_from == self_wxid;
+
+    let (sender_id, body_str) = if is_from_room {
+        split_group_sender(raw_from, &raw.content.string)
+    } else {
+        (raw_from, raw.content.string.as_str())
+    };
+
+    let conversation_id = if is_from_room {
+        raw_from.to_string()
+    } else if is_to_room || is_self {
+        raw_to.to_string()
+    } else {
+        raw_from.to_string()
+    };
+
+    let content = parse_content(raw.msg_type, body_str);
+
+    CanonicalMessage {
+        new_msg_id: raw.new_msg_id.clone(),
+        msg_id: raw.msg_id,
+        conversation_id,
+        sender_id: sender_id.to_string(),
+        is_room,
+        is_self,
+        create_time: raw.create_time,
+        push_content: raw.push_content.clone(),
+        raw_content: body_str.to_string(),
+        content,
+    }
+}
+
+fn parse_content(msg_type: i32, body: &str) -> MessageContent {
+    match msg_type {
+        1 => MessageContent::Text {
+            text: body.to_string(),
+        },
+        3 => {
+            let (aes_key, cdn_url, length) = parse_img_attrs(body);
+            MessageContent::Image {
+                xml: body.to_string(),
+                aes_key,
+                cdn_url,
+                length,
+            }
+        }
+        34 => {
+            let (duration_ms, buf_id, length) = parse_voice_attrs(body);
+            MessageContent::Voice {
+                xml: body.to_string(),
+                duration_ms,
+                buf_id,
+                length,
+            }
+        }
+        43 | 62 => {
+            let (duration_sec, length) = parse_video_attrs(body);
+            MessageContent::Video {
+                xml: body.to_string(),
+                duration_sec,
+                length,
+            }
+        }
+        49 => parse_app_content(body),
+        10002 => {
+            if let Some(rev) = parse_revoke(body) {
+                MessageContent::Revoke {
+                    target_msg_id: rev.new_msg_id,
+                    replace_text: rev.replace_msg,
+                }
+            } else {
+                MessageContent::Unsupported {
+                    msg_type,
+                    label: "[系统消息]".into(),
+                }
+            }
+        }
+        other => MessageContent::Unsupported {
+            msg_type: other,
+            label: format!("[暂不支持的消息类型: {other}]"),
+        },
+    }
+}
+
+fn parse_app_content(body: &str) -> MessageContent {
+    if let Some(q) = parse_quote(body) {
+        let sender_id = if !q.refer_chatusr.is_empty() {
+            q.refer_chatusr
+        } else {
+            q.refer_fromusr
+        };
+        let refer_content = if q.refer_type == 1 || q.refer_type == 49 {
+            q.refer_content
+        } else {
+            "[图片/文件/其他消息]".to_string()
+        };
+        return MessageContent::Quote {
+            text: q.title,
+            refer_msg_id: q.refer_svrid,
+            refer_sender_id: sender_id,
+            refer_sender_name: q.refer_displayname,
+            refer_content,
+            refer_type: q.refer_type,
+        };
+    }
+
+    if let Some(app) = parse_app_msg(body) {
+        return match app.app_type {
+            6 => MessageContent::File {
+                title: app.title,
+                attach_id: app.attach_id,
+                file_ext: app.file_ext,
+                total_len: app.total_len,
+                aes_key: app.aes_key,
+                cdn_url: app.cdn_attach_url,
+                xml: body.to_string(),
+            },
+            19 => {
+                let record = parse_chat_record(&app.record_item);
+                MessageContent::ChatRecord {
+                    record,
+                    raw_xml: body.to_string(),
+                }
+            }
+            5 => MessageContent::Link {
+                title: app.title,
+                description: app.des,
+                url: app.url,
+            },
+            33 | 36 => MessageContent::MiniApp { title: app.title },
+            _ => MessageContent::Unsupported {
+                msg_type: 49,
+                label: if app.title.is_empty() {
+                    format!("[应用消息 type={}]", app.app_type)
+                } else {
+                    format!("[应用消息] {}", app.title)
+                },
+            },
+        };
+    }
+
+    MessageContent::Unsupported {
+        msg_type: 49,
+        label: "[应用消息]".into(),
+    }
+}
+
+fn parse_img_attrs(xml: &str) -> (String, String, u64) {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let (mut aes_key, mut cdn_url, mut length) = (String::new(), String::new(), 0u64);
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                if e.name().as_ref().eq_ignore_ascii_case(b"img") {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let v = attr.unescape_value().unwrap_or_default();
+                        match k.as_str() {
+                            "aeskey" => aes_key = v.into_owned(),
+                            "cdnmidimgurl" | "cdnbigimgurl" if cdn_url.is_empty() => {
+                                cdn_url = v.into_owned();
+                            }
+                            "hdlength" | "length" if length == 0 => {
+                                length = v.parse().unwrap_or(0);
+                            }
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    (aes_key, cdn_url, length)
+}
+
+fn parse_voice_attrs(xml: &str) -> (u32, String, u64) {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let (mut dur, mut buf_id, mut len) = (0u32, String::new(), 0u64);
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                if e.name().as_ref().eq_ignore_ascii_case(b"voicemsg") {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let v = attr.unescape_value().unwrap_or_default();
+                        match k.as_str() {
+                            "voicelength" => dur = v.parse().unwrap_or(0),
+                            "bufid" => buf_id = v.into_owned(),
+                            "length" => len = v.parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    (dur, buf_id, len)
+}
+
+fn parse_video_attrs(xml: &str) -> (u32, u64) {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let (mut dur, mut len) = (0u32, 0u64);
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                if e.name().as_ref().eq_ignore_ascii_case(b"videomsg") {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let v = attr.unescape_value().unwrap_or_default();
+                        match k.as_str() {
+                            "playlength" => dur = v.parse().unwrap_or(0),
+                            "length" => len = v.parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    (dur, len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SkBuiltinString;
+
+    #[test]
+    fn group_openim_without_push_content_normalizes_cleanly() {
+        let raw = RawAddMsg {
+            msg_id: 2,
+            new_msg_id: "2322497200000000348".into(),
+            from_user_name: SkBuiltinString {
+                string: "123456789@chatroom".into(),
+            },
+            to_user_name: SkBuiltinString {
+                string: "wxid_self".into(),
+            },
+            msg_type: 1,
+            content: SkBuiltinString {
+                string: "259849858500000302@openim:\n你好群友".into(),
+            },
+            status: 3,
+            img_status: 1,
+            img_buf: None,
+            create_time: 1700000100,
+            msg_source: None,
+            push_content: None,
+            msg_seq: 1,
+        };
+        let msg = normalize_add_msg("wxid_self", &raw);
+        assert!(msg.is_room);
+        assert_eq!(msg.conversation_id, "123456789@chatroom");
+        assert_eq!(msg.sender_id, "259849858500000302@openim");
+        match msg.content {
+            MessageContent::Text { text } => assert_eq!(text, "你好群友"),
+            other => panic!("unexpected content: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_openim_push_nick_handles_both_spacing_and_none() {
+        assert_eq!(extract_openim_push_nick(Some("KK : 你好")).as_deref(), Some("KK"));
+        assert_eq!(extract_openim_push_nick(Some("KK: 你好")).as_deref(), Some("KK"));
+        assert_eq!(extract_openim_push_nick(Some("无冒号推送")), None);
+        assert_eq!(extract_openim_push_nick(None), None);
+    }
+}

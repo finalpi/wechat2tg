@@ -1,0 +1,1023 @@
+use crate::MtprotoConfig;
+use crate::bot::generate_random_i64;
+use crate::events::{MtprotoEvent, MtprotoRole};
+use crate::session::BridgeMtprotoSession;
+use anyhow::{Context, Result, anyhow, bail};
+use bridge_storage::BridgeStore;
+use grammers_client::client::{LoginToken, PasswordToken};
+use grammers_client::update::Update;
+use grammers_client::{Client, SignInError};
+use grammers_mtsender::{InvocationError, SenderPool, UpdatesConfiguration};
+use grammers_session::Session;
+use grammers_session::types::{PeerId, PeerKind, PeerRef};
+use grammers_session::updates::UpdatesLike;
+use grammers_tl_types as tl;
+use std::collections::HashSet;
+use std::io::Cursor;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, mpsc};
+use tracing::{debug, info, warn};
+
+/// Result of submitting a Telegram login code or 2FA password.
+#[derive(Debug, Clone)]
+pub enum UserAuthStep {
+    CodeSent { phone: String },
+    PasswordRequired { hint: Option<String> },
+    SignedIn { user_id: i64, display_name: String },
+}
+
+enum PendingAuth {
+    None,
+    AwaitingCode(LoginToken),
+    AwaitingPassword(PasswordToken),
+}
+
+struct MetadataCooldown {
+    blocked_until: Option<Instant>,
+}
+
+/// User-authenticated MTProto client (replaces `UserMTProtoClient`,
+/// `TelegramGroupOperateService`, `TelegramChatFolderService`, and `GramJsOfficialForumTelegram`).
+#[derive(Clone)]
+pub struct UserMtprotoClient {
+    client: Client,
+    session: Arc<BridgeMtprotoSession>,
+    api_hash: String,
+    pending_auth: Arc<Mutex<PendingAuth>>,
+    updates_rx: Arc<Mutex<Option<mpsc::Receiver<UpdatesLike>>>>,
+    event_tx: mpsc::Sender<MtprotoEvent>,
+    self_user_id: Arc<Mutex<Option<i64>>>,
+    metadata_cooldown: Arc<Mutex<MetadataCooldown>>,
+    folder_lock: Arc<Mutex<()>>,
+}
+
+impl UserMtprotoClient {
+    /// Connects the User MTProto SenderPool, restores any persisted session from `BridgeStore`,
+    /// and if already authorized spawns the background update listener automatically.
+    pub async fn connect(
+        cfg: &MtprotoConfig,
+        store: Arc<dyn BridgeStore>,
+        event_tx: mpsc::Sender<MtprotoEvent>,
+    ) -> Result<Self> {
+        let session = Arc::new(BridgeMtprotoSession::load_or_create("user", store).await?);
+        let pool = SenderPool::with_configuration(
+            Arc::clone(&session),
+            cfg.api_id,
+            cfg.connection_params("user"),
+        );
+        let client = Client::new(pool.handle);
+        let runner = pool.runner;
+        let updates_rx = pool.updates;
+
+        tokio::spawn(async move {
+            runner.run().await;
+            warn!("User MTProto SenderPoolRunner exited");
+        });
+
+        let this = Self {
+            client,
+            session,
+            api_hash: cfg.api_hash.clone(),
+            pending_auth: Arc::new(Mutex::new(PendingAuth::None)),
+            updates_rx: Arc::new(Mutex::new(Some(updates_rx))),
+            event_tx,
+            self_user_id: Arc::new(Mutex::new(None)),
+            metadata_cooldown: Arc::new(Mutex::new(MetadataCooldown {
+                blocked_until: None,
+            })),
+            folder_lock: Arc::new(Mutex::new(())),
+        };
+
+        match this.client.is_authorized().await {
+            Ok(true) => {
+                if let Ok(me) = this.client.get_me().await {
+                    let uid = me.id().bare_id().unwrap_or(0);
+                    *this.self_user_id.lock().await = Some(uid);
+                    info!(user_id = uid, "User MTProto session restored");
+                }
+                this.spawn_update_listener().await;
+                let warm_clone = this.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = warm_clone.warm_dialog_cache(200).await {
+                        debug!(%err, "dialog peer cache warm-up finished with warning");
+                    }
+                });
+            }
+            Ok(false) => {
+                info!("User MTProto connected (not logged in yet; use /tglogin <phone>)");
+            }
+            Err(err) => {
+                warn!(%err, "failed to check initial User MTProto auth status");
+            }
+        }
+
+        Ok(this)
+    }
+
+    pub async fn is_authorized(&self) -> bool {
+        self.client.is_authorized().await.unwrap_or(false)
+    }
+
+    pub async fn self_user_id(&self) -> Option<i64> {
+        if let Some(id) = *self.self_user_id.lock().await {
+            return Some(id);
+        }
+        if let Ok(me) = self.client.get_me().await {
+            let id = me.id().bare_id();
+            *self.self_user_id.lock().await = id;
+            return id;
+        }
+        None
+    }
+
+    pub async fn me_summary(&self) -> Option<String> {
+        let me = self.client.get_me().await.ok()?;
+        let uid = me.id().bare_id().unwrap_or(0);
+        let name = me.full_name();
+        if let Some(u) = me.username() {
+            Some(format!("{name} (@{u}, id={uid})"))
+        } else {
+            Some(format!("{name} (id={uid})"))
+        }
+    }
+
+    /// Step 1 of interactive Telegram User login: requests a verification code via Telegram/SMS.
+    pub async fn request_login_code(&self, phone: &str) -> Result<UserAuthStep> {
+        let normalized = phone.trim().to_string();
+        if normalized.is_empty() {
+            bail!("手机号不能为空，例如 /tglogin +8613800138000");
+        }
+        let token = self
+            .client
+            .request_login_code(&normalized, &self.api_hash)
+            .await
+            .map_err(|e| anyhow!("request_login_code failed: {e}"))?;
+        *self.pending_auth.lock().await = PendingAuth::AwaitingCode(token);
+        Ok(UserAuthStep::CodeSent { phone: normalized })
+    }
+
+    /// Step 2: submits the verification code received via Telegram or SMS.
+    pub async fn submit_code(&self, code: &str) -> Result<UserAuthStep> {
+        let token = {
+            let mut guard = self.pending_auth.lock().await;
+            match std::mem::replace(&mut *guard, PendingAuth::None) {
+                PendingAuth::AwaitingCode(t) => t,
+                other => {
+                    *guard = other;
+                    bail!("请先执行 /tglogin <手机号> 获取验证码");
+                }
+            }
+        };
+
+        match self.client.sign_in(&token, code.trim()).await {
+            Ok(user) => {
+                self.session.save_now().await?;
+                let uid = user.id().bare_id().unwrap_or(0);
+                *self.self_user_id.lock().await = Some(uid);
+                self.spawn_update_listener().await;
+                let warm = self.clone();
+                tokio::spawn(async move {
+                    let _ = warm.warm_dialog_cache(200).await;
+                });
+                Ok(UserAuthStep::SignedIn {
+                    user_id: uid,
+                    display_name: user.full_name(),
+                })
+            }
+            Err(SignInError::PasswordRequired(pw_token)) => {
+                let hint = pw_token.hint().map(ToString::to_string);
+                *self.pending_auth.lock().await = PendingAuth::AwaitingPassword(pw_token);
+                Ok(UserAuthStep::PasswordRequired { hint })
+            }
+            Err(SignInError::InvalidCode) => {
+                *self.pending_auth.lock().await = PendingAuth::AwaitingCode(token);
+                bail!("验证码无效或已过期，请重新输入 /tgcode <验证码>")
+            }
+            Err(SignInError::SignUpRequired) => bail!("该手机号尚未注册 Telegram 账号"),
+            Err(err) => bail!("Telegram 登录失败: {err}"),
+        }
+    }
+
+    /// Step 3 (only if 2FA enabled): submits the Telegram cloud password.
+    pub async fn submit_2fa_password(&self, password: &str) -> Result<UserAuthStep> {
+        let pw_token = {
+            let mut guard = self.pending_auth.lock().await;
+            match std::mem::replace(&mut *guard, PendingAuth::None) {
+                PendingAuth::AwaitingPassword(t) => t,
+                other => {
+                    *guard = other;
+                    bail!("当前无需输入 2FA 密码，请先执行 /tglogin 与 /tgcode");
+                }
+            }
+        };
+
+        match self.client.check_password(pw_token, password.as_bytes()).await {
+            Ok(user) => {
+                self.session.save_now().await?;
+                let uid = user.id().bare_id().unwrap_or(0);
+                *self.self_user_id.lock().await = Some(uid);
+                self.spawn_update_listener().await;
+                let warm = self.clone();
+                tokio::spawn(async move {
+                    let _ = warm.warm_dialog_cache(200).await;
+                });
+                Ok(UserAuthStep::SignedIn {
+                    user_id: uid,
+                    display_name: user.full_name(),
+                })
+            }
+            Err(SignInError::InvalidPassword(retry_token)) => {
+                *self.pending_auth.lock().await = PendingAuth::AwaitingPassword(retry_token);
+                bail!("2FA 密码错误，请重新输入 /tg2fa <密码>")
+            }
+            Err(err) => bail!("2FA 验证失败: {err}"),
+        }
+    }
+
+    /// Signs out and clears the persisted User MTProto session.
+    pub async fn sign_out(&self) -> Result<()> {
+        let _ = self.client.sign_out().await;
+        *self.self_user_id.lock().await = None;
+        *self.pending_auth.lock().await = PendingAuth::None;
+        self.session.clear().await?;
+        Ok(())
+    }
+
+    /// Walks recent dialogs to warm `BridgeMtprotoSession`'s peer access-hash cache.
+    pub async fn warm_dialog_cache(&self, limit: usize) -> Result<usize> {
+        let mut dialogs = self.client.iter_dialogs();
+        let mut count = 0usize;
+        while count < limit {
+            match dialogs.next().await {
+                Ok(Some(_)) => count += 1,
+                Ok(None) => break,
+                Err(err) => {
+                    warn!(%err, count, "iter_dialogs interrupted");
+                    break;
+                }
+            }
+        }
+        self.session.save_now().await?;
+        debug!(count, "warmed User MTProto dialog peer cache");
+        Ok(count)
+    }
+
+    async fn spawn_update_listener(&self) {
+        let rx_opt = self.updates_rx.lock().await.take();
+        let Some(updates_rx) = rx_opt else {
+            return;
+        };
+        let stream_client = self.client.clone();
+        let event_tx = self.event_tx.clone();
+        let self_uid = self.self_user_id.clone();
+
+        tokio::spawn(async move {
+            let mut stream = match stream_client
+                .stream_updates(updates_rx, UpdatesConfiguration { catch_up: false })
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    warn!(%err, "failed to start User MTProto update stream");
+                    return;
+                }
+            };
+            loop {
+                match stream.next().await {
+                    Ok(Update::MessageDeleted(del)) => {
+                        let chat_id = del.channel_id().and_then(|cid| {
+                            PeerId::channel(cid).and_then(|p| p.bot_api_dialog_id())
+                        });
+                        let ids = del.into_messages();
+                        if !ids.is_empty() {
+                            let _ = event_tx
+                                .send(MtprotoEvent::MessagesDeleted {
+                                    source: MtprotoRole::User,
+                                    chat_id,
+                                    message_ids: ids,
+                                })
+                                .await;
+                        }
+                    }
+                    Ok(Update::NewMessage(msg)) => {
+                        let chat_id = match msg.peer_id().bot_api_dialog_id() {
+                            Some(id) if id < 0 => id,
+                            _ => continue,
+                        };
+                        let sender_uid = match msg.sender().and_then(|p| p.id().bare_id()) {
+                            Some(id) => id,
+                            None => continue,
+                        };
+                        let mine = *self_uid.lock().await;
+                        if Some(sender_uid) == mine {
+                            continue;
+                        }
+                        let text = msg.text().trim().to_string();
+                        if text.is_empty() || text.starts_with('/') {
+                            continue;
+                        }
+                        let topic_id = extract_topic_id(&msg.raw);
+                        let _ = event_tx
+                            .send(MtprotoEvent::OtherUserGroupMessage {
+                                chat_id,
+                                topic_id,
+                                message_id: msg.id(),
+                                sender_user_id: sender_uid,
+                                text,
+                            })
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(%err, "User MTProto update stream error");
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn resolve_peer_ref(&self, chat_id: i64) -> Result<PeerRef> {
+        let peer_id = PeerId::from_bot_api_dialog_id(chat_id)
+            .with_context(|| format!("invalid Telegram dialog ID: {chat_id}"))?;
+        if let Some(peer_ref) = self
+            .session
+            .peer_ref(peer_id)
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+        {
+            return Ok(peer_ref);
+        }
+        if peer_id.kind() == PeerKind::Chat {
+            return Ok(peer_id.to_ambient_ref());
+        }
+        // Populate cache from dialogs if missing access_hash after restart.
+        let _ = self.warm_dialog_cache(300).await;
+        if let Some(peer_ref) = self
+            .session
+            .peer_ref(peer_id)
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+        {
+            return Ok(peer_ref);
+        }
+        Ok(peer_id.to_ambient_ref())
+    }
+
+    async fn resolve_input_user(
+        &self,
+        user_id: i64,
+        username: Option<&str>,
+    ) -> Result<tl::enums::InputUser> {
+        if let Some(uname) = username.filter(|u| !u.trim().is_empty())
+            && let Ok(Some(peer)) = self
+                .client
+                .resolve_username(uname.trim().trim_start_matches('@'))
+                .await
+            && let Some(peer_ref) = peer.to_ref().await.ok().flatten()
+            && peer_ref.id.kind() == PeerKind::User
+        {
+            return Ok(tl::enums::InputUser::User(tl::types::InputUser {
+                user_id: peer_ref.id.bare_id_unchecked(),
+                access_hash: peer_ref.auth.hash(),
+            }));
+        }
+
+        let peer_ref = self.resolve_peer_ref(user_id).await?;
+        if peer_ref.id.kind() != PeerKind::User {
+            bail!("Telegram peer {user_id} is not a User");
+        }
+        Ok(tl::enums::InputUser::User(tl::types::InputUser {
+            user_id: peer_ref.id.bare_id_unchecked(),
+            access_hash: peer_ref.auth.hash(),
+        }))
+    }
+
+    async fn resolve_input_channel(&self, chat_id: i64) -> Result<tl::enums::InputChannel> {
+        let peer_ref = self.resolve_peer_ref(chat_id).await?;
+        if peer_ref.id.kind() != PeerKind::Channel {
+            bail!("chat {chat_id} is not a Telegram supergroup/channel");
+        }
+        Ok(tl::enums::InputChannel::Channel(tl::types::InputChannel {
+            channel_id: peer_ref.id.bare_id_unchecked(),
+            access_hash: peer_ref.auth.hash(),
+        }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Dedicated Group Operations (parity with TelegramGroupOperateService.ts)
+    // -------------------------------------------------------------------------
+
+    /// Creates a new dedicated Telegram group (`messages.createChat`) with the Owner + Bot,
+    /// promotes the Bot to group admin, and returns the Bot API dialog ID (`-chat_id`).
+    pub async fn create_bound_group(
+        &self,
+        title: &str,
+        owner_id: i64,
+        bot_id: i64,
+        bot_username: Option<&str>,
+    ) -> Result<i64> {
+        let safe_title = if title.trim().is_empty() {
+            "未命名".to_string()
+        } else {
+            title.trim().chars().take(128).collect()
+        };
+
+        let bot_input = self.resolve_input_user(bot_id, bot_username).await?;
+        let mut users = vec![bot_input.clone()];
+        if let Some(my_id) = self.self_user_id().await
+            && owner_id > 0
+            && owner_id != my_id
+            && let Ok(owner_input) = self.resolve_input_user(owner_id, None).await
+        {
+            users.push(owner_input);
+        }
+
+        let tl::enums::messages::InvitedUsers::Users(invited) = self
+            .client
+            .invoke(&tl::functions::messages::CreateChat {
+                users,
+                title: safe_title.clone(),
+                ttl_period: None,
+            })
+            .await
+            .map_err(|e| anyhow!("messages.createChat failed: {e}"))?;
+
+        let raw_chat_id = extract_created_chat_id(&invited.updates)
+            .ok_or_else(|| anyhow!("messages.createChat returned no chat id"))?;
+
+        // Promote bot to admin so it can receive all messages and manage the group.
+        if let Err(err) = self
+            .client
+            .invoke(&tl::functions::messages::EditChatAdmin {
+                chat_id: raw_chat_id,
+                user_id: bot_input,
+                is_admin: true,
+            })
+            .await
+        {
+            warn!(raw_chat_id, %err, "EditChatAdmin for bot failed (group still usable)");
+        }
+
+        let bot_api_chat_id = -raw_chat_id;
+        info!(chat_id = bot_api_chat_id, title = %safe_title, "created dedicated Telegram bound group");
+        Ok(bot_api_chat_id)
+    }
+
+    /// Updates a bound group's title (supports both basic Chat and supergroup Channel),
+    /// honoring FloodWait cooldowns without blocking message forwarding.
+    pub async fn update_group_title(&self, chat_id: i64, title: &str) -> Result<Vec<i32>> {
+        if self.in_metadata_cooldown().await {
+            return Ok(Vec::new());
+        }
+        let safe_title: String = title.trim().chars().take(128).collect();
+        if safe_title.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let peer_id = PeerId::from_bot_api_dialog_id(chat_id)
+            .with_context(|| format!("invalid chat_id {chat_id}"))?;
+
+        let result = match peer_id.kind() {
+            PeerKind::Chat => {
+                self.client
+                    .invoke(&tl::functions::messages::EditChatTitle {
+                        chat_id: peer_id.bare_id_unchecked(),
+                        title: safe_title,
+                    })
+                    .await
+            }
+            PeerKind::Channel => {
+                let channel = self.resolve_input_channel(chat_id).await?;
+                self.client
+                    .invoke(&tl::functions::channels::EditTitle {
+                        channel,
+                        title: safe_title,
+                    })
+                    .await
+            }
+            PeerKind::User => return Ok(Vec::new()),
+        };
+
+        match result {
+            Ok(updates) => Ok(extract_service_notice_ids(&updates)),
+            Err(err) => {
+                self.record_flood_wait(&err).await;
+                Err(anyhow!("update_group_title failed: {err}"))
+            }
+        }
+    }
+
+    /// Uploads and updates a bound group's avatar photo (supports both Chat and Channel).
+    pub async fn update_group_avatar(&self, chat_id: i64, png_bytes: Vec<u8>) -> Result<Vec<i32>> {
+        if self.in_metadata_cooldown().await || png_bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let peer_id = PeerId::from_bot_api_dialog_id(chat_id)
+            .with_context(|| format!("invalid chat_id {chat_id}"))?;
+
+        let size = png_bytes.len();
+        let mut cursor = Cursor::new(png_bytes);
+        let uploaded = self
+            .client
+            .upload_stream(&mut cursor, size, "avatar.png".to_string())
+            .await
+            .map_err(|e| anyhow!("avatar upload_stream failed: {e}"))?;
+
+        let photo = tl::enums::InputChatPhoto::InputChatUploadedPhoto(
+            tl::types::InputChatUploadedPhoto {
+                file: Some(uploaded.raw),
+                video: None,
+                video_start_ts: None,
+                video_emoji_markup: None,
+            },
+        );
+
+        let result = match peer_id.kind() {
+            PeerKind::Chat => {
+                self.client
+                    .invoke(&tl::functions::messages::EditChatPhoto {
+                        chat_id: peer_id.bare_id_unchecked(),
+                        photo,
+                    })
+                    .await
+            }
+            PeerKind::Channel => {
+                let channel = self.resolve_input_channel(chat_id).await?;
+                self.client
+                    .invoke(&tl::functions::channels::EditPhoto { channel, photo })
+                    .await
+            }
+            PeerKind::User => return Ok(Vec::new()),
+        };
+
+        match result {
+            Ok(updates) => Ok(extract_service_notice_ids(&updates)),
+            Err(err) => {
+                self.record_flood_wait(&err).await;
+                Err(anyhow!("update_group_avatar failed: {err}"))
+            }
+        }
+    }
+
+    /// Deletes or leaves a bound Telegram group on unbind.
+    pub async fn delete_or_quit_group(&self, chat_id: i64) -> Result<()> {
+        let peer_id = PeerId::from_bot_api_dialog_id(chat_id)
+            .with_context(|| format!("invalid chat_id {chat_id}"))?;
+        match peer_id.kind() {
+            PeerKind::Chat => {
+                self.client
+                    .invoke(&tl::functions::messages::DeleteChat {
+                        chat_id: peer_id.bare_id_unchecked(),
+                    })
+                    .await
+                    .map_err(|e| anyhow!("messages.deleteChat failed: {e}"))?;
+            }
+            PeerKind::Channel => {
+                let channel = self.resolve_input_channel(chat_id).await?;
+                self.client
+                    .invoke(&tl::functions::channels::LeaveChannel { channel })
+                    .await
+                    .map_err(|e| anyhow!("channels.leaveChannel failed: {e}"))?;
+            }
+            PeerKind::User => {}
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Chat Folder Organizer (`WeChat`, `WeChat 2`, ...)
+    // Parity with TelegramChatFolderService.ts
+    // -------------------------------------------------------------------------
+
+    /// Ensures the primary `WeChat` chat folder exists and pins the bridge bot inside it.
+    pub async fn ensure_primary_folder(&self, bot_id: i64, bot_username: Option<&str>) -> Result<()> {
+        let _guard = self.folder_lock.lock().await;
+        let peer = if let Some(u) = bot_username.filter(|s| !s.trim().is_empty())
+            && let Ok(Some(p)) = self
+                .client
+                .resolve_username(u.trim().trim_start_matches('@'))
+                .await
+            && let Some(r) = p.to_ref().await.ok().flatten()
+        {
+            r.into()
+        } else {
+            self.resolve_peer_ref(bot_id).await?.into()
+        };
+        self.place_peer_in_wechat_folder(peer, true).await
+    }
+
+    /// Best-effort places a bound Telegram group into `WeChat` / `WeChat 2` / ... folder.
+    pub async fn add_chat_to_folder(&self, chat_id: i64) -> Result<()> {
+        let _guard = self.folder_lock.lock().await;
+        let peer: tl::enums::InputPeer = self.resolve_peer_ref(chat_id).await?.into();
+        self.place_peer_in_wechat_folder(peer, false).await
+    }
+
+    async fn place_peer_in_wechat_folder(
+        &self,
+        peer: tl::enums::InputPeer,
+        primary: bool,
+    ) -> Result<()> {
+        let tl::enums::messages::DialogFilters::Filters(resp) = self
+            .client
+            .invoke(&tl::functions::messages::GetDialogFilters {})
+            .await
+            .map_err(|e| anyhow!("GetDialogFilters failed: {e}"))?;
+
+        let peer_key = input_peer_key(&peer);
+        let mut managed: Vec<tl::types::DialogFilter> = Vec::new();
+        let mut used_ids: HashSet<i32> = HashSet::new();
+        let mut used_titles: HashSet<String> = HashSet::new();
+
+        for f in resp.filters {
+            match f {
+                tl::enums::DialogFilter::Filter(df) => {
+                    let title = dialog_filter_title(&df.title);
+                    used_ids.insert(df.id);
+                    used_titles.insert(title.clone());
+                    if wechat_folder_ordinal(&title).is_some() {
+                        managed.push(df);
+                    }
+                }
+                tl::enums::DialogFilter::Chatlist(cl) => {
+                    used_ids.insert(cl.id);
+                    used_titles.insert(dialog_filter_title(&cl.title));
+                }
+                tl::enums::DialogFilter::Default => {}
+            }
+        }
+
+        managed.sort_by_key(|f| wechat_folder_ordinal(&dialog_filter_title(&f.title)).unwrap_or(0));
+
+        // Do not alter an existing primary "WeChat" folder during startup bootstrap.
+        if primary
+            && managed
+                .iter()
+                .any(|f| dialog_filter_title(&f.title) == "WeChat")
+        {
+            return Ok(());
+        }
+
+        // Respect explicit user exclusion.
+        if managed
+            .iter()
+            .any(|f| f.exclude_peers.iter().any(|p| input_peer_key(p) == peer_key))
+        {
+            return Ok(());
+        }
+
+        // Already present in one of the WeChat folders.
+        if managed.iter().any(|f| {
+            f.include_peers
+                .iter()
+                .chain(f.pinned_peers.iter())
+                .any(|p| input_peer_key(p) == peer_key)
+        }) {
+            return Ok(());
+        }
+
+        // Try appending to an existing managed folder (< 100 chats).
+        if !primary {
+            for folder in &managed {
+                if folder.include_peers.len() + folder.pinned_peers.len() >= 100 {
+                    continue;
+                }
+                let mut updated = folder.clone();
+                updated.include_peers.push(peer.clone());
+                match self
+                    .client
+                    .invoke(&tl::functions::messages::UpdateDialogFilter {
+                        id: updated.id,
+                        filter: Some(tl::enums::DialogFilter::Filter(updated)),
+                    })
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(err)
+                        if err.is("DIALOG_FILTER_INCLUDE_TOO_MUCH")
+                            || err.is("FILTER_INCLUDE_TOO_MUCH") =>
+                    {
+                        continue;
+                    }
+                    Err(err) => {
+                        debug!(%err, "UpdateDialogFilter skipped");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // Create a new `WeChat` / `WeChat N` folder.
+        let Some(new_id) = (2..=255).find(|id| !used_ids.contains(id)) else {
+            return Ok(());
+        };
+        let mut title = "WeChat".to_string();
+        let mut n = 1u32;
+        while used_titles.contains(&title) {
+            n += 1;
+            title = format!("WeChat {n}");
+        }
+
+        let new_filter = tl::types::DialogFilter {
+            contacts: false,
+            non_contacts: false,
+            groups: false,
+            broadcasts: false,
+            bots: false,
+            exclude_muted: false,
+            exclude_read: false,
+            exclude_archived: false,
+            title_noanimate: false,
+            id: new_id,
+            title: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+                text: title.clone(),
+                entities: Vec::new(),
+            }),
+            emoticon: None,
+            color: None,
+            pinned_peers: if primary {
+                vec![peer.clone()]
+            } else {
+                Vec::new()
+            },
+            include_peers: vec![peer],
+            exclude_peers: Vec::new(),
+        };
+
+        match self
+            .client
+            .invoke(&tl::functions::messages::UpdateDialogFilter {
+                id: new_id,
+                filter: Some(tl::enums::DialogFilter::Filter(new_filter)),
+            })
+            .await
+        {
+            Ok(_) => info!(folder = %title, id = new_id, "created Telegram WeChat folder"),
+            Err(err) => debug!(%err, "skipped creating Telegram folder"),
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Official Account Forum (parity with OfficialAccountForumAdapters.ts)
+    // -------------------------------------------------------------------------
+
+    /// Creates a private Forum supergroup (`megagroup: true, forum: true`) for Official Accounts
+    /// or Topic-mode bridging, invites the Bot, promotes it with topic/invite/delete rights,
+    /// and returns the Bot API dialog ID (`-100...`).
+    pub async fn create_official_forum(
+        &self,
+        title: &str,
+        bot_id: i64,
+        bot_username: Option<&str>,
+    ) -> Result<i64> {
+        let updates = self
+            .client
+            .invoke(&tl::functions::channels::CreateChannel {
+                broadcast: false,
+                megagroup: true,
+                for_import: false,
+                forum: true,
+                title: title.trim().chars().take(128).collect(),
+                about: "WeChat official-account / bridge forum".to_string(),
+                geo_point: None,
+                address: None,
+                ttl_period: None,
+            })
+            .await
+            .map_err(|e| anyhow!("channels.createChannel failed: {e}"))?;
+
+        let (channel_id, access_hash) = extract_created_channel(&updates)
+            .ok_or_else(|| anyhow!("CreateChannel returned no supergroup"))?;
+        let chat_id = PeerId::channel(channel_id)
+            .and_then(|p| p.bot_api_dialog_id())
+            .ok_or_else(|| anyhow!("invalid channel id {channel_id}"))?;
+
+        let input_channel = tl::enums::InputChannel::Channel(tl::types::InputChannel {
+            channel_id,
+            access_hash,
+        });
+        let bot_user = self.resolve_input_user(bot_id, bot_username).await?;
+
+        let _ = self
+            .client
+            .invoke(&tl::functions::channels::InviteToChannel {
+                channel: input_channel.clone(),
+                users: vec![bot_user.clone()],
+            })
+            .await;
+
+        self.client
+            .invoke(&tl::functions::channels::EditAdmin {
+                channel: input_channel,
+                user_id: bot_user,
+                admin_rights: tl::enums::ChatAdminRights::Rights(tl::types::ChatAdminRights {
+                    change_info: false,
+                    post_messages: false,
+                    edit_messages: false,
+                    delete_messages: true,
+                    ban_users: false,
+                    invite_users: true,
+                    pin_messages: false,
+                    add_admins: false,
+                    anonymous: false,
+                    manage_call: false,
+                    other: false,
+                    manage_topics: true,
+                    post_stories: false,
+                    edit_stories: false,
+                    delete_stories: false,
+                    manage_direct_messages: false,
+                    manage_ranks: false,
+                    manage_linked_peers: false,
+                    manage_welcome_messages: false,
+                }),
+                rank: Some("WeChat Bridge".to_string()),
+            })
+            .await
+            .map_err(|e| anyhow!("channels.editAdmin for forum failed: {e}"))?;
+
+        let _ = self.add_chat_to_folder(chat_id).await;
+        info!(chat_id, title, "created Forum supergroup with bot admin");
+        Ok(chat_id)
+    }
+
+    /// Creates a Forum Topic inside a supergroup via MTProto `messages.createForumTopic`.
+    pub async fn create_forum_topic(&self, chat_id: i64, title: &str) -> Result<i32> {
+        let peer: tl::enums::InputPeer = self.resolve_peer_ref(chat_id).await?.into();
+        let random_id = generate_random_i64();
+        let updates = self
+            .client
+            .invoke(&tl::functions::messages::CreateForumTopic {
+                title_missing: false,
+                peer,
+                title: title.trim().chars().take(128).collect(),
+                icon_color: None,
+                icon_emoji_id: None,
+                random_id,
+                send_as: None,
+            })
+            .await
+            .map_err(|e| anyhow!("messages.createForumTopic failed: {e}"))?;
+
+        extract_created_topic_id(&updates, random_id)
+            .ok_or_else(|| anyhow!("CreateForumTopic returned no topic service-message id"))
+    }
+
+    async fn in_metadata_cooldown(&self) -> bool {
+        self.metadata_cooldown
+            .lock()
+            .await
+            .blocked_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    async fn record_flood_wait(&self, err: &InvocationError) {
+        if let InvocationError::Rpc(rpc) = err
+            && rpc.code == 420
+        {
+            let secs = rpc.value.unwrap_or(60).max(5) as u64;
+            self.metadata_cooldown.lock().await.blocked_until =
+                Some(Instant::now() + Duration::from_secs(secs));
+            warn!(secs, "Telegram FloodWait on group metadata sync; pausing metadata updates");
+        }
+    }
+}
+
+fn dialog_filter_title(t: &tl::enums::TextWithEntities) -> String {
+    match t {
+        tl::enums::TextWithEntities::Entities(e) => e.text.clone(),
+    }
+}
+
+fn wechat_folder_ordinal(title: &str) -> Option<u64> {
+    if title == "WeChat" {
+        return Some(1);
+    }
+    let suffix = title.strip_prefix("WeChat ")?;
+    let n: u64 = suffix.parse().ok()?;
+    (n >= 2).then_some(n)
+}
+
+fn input_peer_key(p: &tl::enums::InputPeer) -> (u8, i64) {
+    match p {
+        tl::enums::InputPeer::User(u) => (1, u.user_id),
+        tl::enums::InputPeer::Chat(c) => (2, c.chat_id),
+        tl::enums::InputPeer::Channel(c) => (3, c.channel_id),
+        tl::enums::InputPeer::UserFromMessage(u) => (1, u.user_id),
+        tl::enums::InputPeer::ChannelFromMessage(c) => (3, c.channel_id),
+        _ => (0, 0),
+    }
+}
+
+fn extract_created_chat_id(updates: &tl::enums::Updates) -> Option<i64> {
+    let chats = match updates {
+        tl::enums::Updates::Updates(u) => &u.chats,
+        tl::enums::Updates::Combined(u) => &u.chats,
+        _ => return None,
+    };
+    for c in chats {
+        if let tl::enums::Chat::Chat(chat) = c {
+            return Some(chat.id);
+        }
+    }
+    None
+}
+
+fn extract_created_channel(updates: &tl::enums::Updates) -> Option<(i64, i64)> {
+    let chats = match updates {
+        tl::enums::Updates::Updates(u) => &u.chats,
+        tl::enums::Updates::Combined(u) => &u.chats,
+        _ => return None,
+    };
+    for c in chats {
+        if let tl::enums::Chat::Channel(ch) = c
+            && ch.megagroup
+        {
+            return Some((ch.id, ch.access_hash.unwrap_or(0)));
+        }
+    }
+    None
+}
+
+fn extract_created_topic_id(updates: &tl::enums::Updates, random_id: i64) -> Option<i32> {
+    let list = match updates {
+        tl::enums::Updates::Updates(u) => &u.updates,
+        tl::enums::Updates::Combined(u) => &u.updates,
+        _ => return None,
+    };
+    for u in list {
+        if let tl::enums::Update::NewChannelMessage(m) = u
+            && let tl::enums::Message::Service(s) = &m.message
+            && matches!(s.action, tl::enums::MessageAction::TopicCreate(_))
+        {
+            return Some(s.id);
+        }
+    }
+    for u in list {
+        if let tl::enums::Update::MessageId(m) = u
+            && m.random_id == random_id
+        {
+            return Some(m.id);
+        }
+    }
+    None
+}
+
+fn extract_service_notice_ids(updates: &tl::enums::Updates) -> Vec<i32> {
+    let list = match updates {
+        tl::enums::Updates::Updates(u) => u.updates.as_slice(),
+        tl::enums::Updates::Combined(u) => u.updates.as_slice(),
+        _ => return Vec::new(),
+    };
+    let mut ids = Vec::new();
+    for u in list {
+        let msg = match u {
+            tl::enums::Update::NewMessage(m) => &m.message,
+            tl::enums::Update::NewChannelMessage(m) => &m.message,
+            _ => continue,
+        };
+        if let tl::enums::Message::Service(s) = msg
+            && matches!(
+                s.action,
+                tl::enums::MessageAction::ChatEditPhoto(_)
+                    | tl::enums::MessageAction::ChatEditTitle(_)
+            )
+        {
+            ids.push(s.id);
+        }
+    }
+    ids
+}
+
+fn extract_topic_id(raw: &tl::enums::Update) -> Option<i64> {
+    let msg = match raw {
+        tl::enums::Update::NewMessage(m) => &m.message,
+        tl::enums::Update::NewChannelMessage(m) => &m.message,
+        _ => return None,
+    };
+    if let tl::enums::Message::Message(m) = msg
+        && let Some(tl::enums::MessageReplyHeader::Header(hdr)) = &m.reply_to
+        && hdr.forum_topic
+    {
+        return hdr.reply_to_top_id.or(hdr.reply_to_msg_id).map(i64::from);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wechat_folder_ordinals_match_original_rules() {
+        assert_eq!(wechat_folder_ordinal("WeChat"), Some(1));
+        assert_eq!(wechat_folder_ordinal("WeChat 2"), Some(2));
+        assert_eq!(wechat_folder_ordinal("WeChat 10"), Some(10));
+        assert_eq!(wechat_folder_ordinal("WeChat 1"), None);
+        assert_eq!(wechat_folder_ordinal("WeChat 0"), None);
+        assert_eq!(wechat_folder_ordinal("Work"), None);
+    }
+}

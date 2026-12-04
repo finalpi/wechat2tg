@@ -1,0 +1,581 @@
+use crate::html::escape_html;
+use crate::model::{ChatRecord, RecordAttachmentRef, RecordEntry};
+use chrono::{DateTime, FixedOffset};
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
+/// Splits a WeChat group message body (`<sender>:\n<content>`).
+/// Safe for `@openim` senders (`259849858500000302@openim:\nhello`) and bodies lacking `:\n`.
+pub fn split_group_sender<'a>(from_room: &'a str, content: &'a str) -> (&'a str, &'a str) {
+    if !from_room.ends_with("@chatroom") {
+        return (from_room, content);
+    }
+    match content.find(":\n") {
+        Some(idx) if idx > 0 => (&content[..idx], &content[idx + 2..]),
+        _ => (from_room, content),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedQuote {
+    pub title: String,
+    pub refer_type: i32,
+    pub refer_svrid: String,
+    pub refer_fromusr: String,
+    pub refer_chatusr: String,
+    pub refer_displayname: String,
+    pub refer_content: String,
+}
+
+pub fn parse_quote(xml: &str) -> Option<ParsedQuote> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut app_type = 0i32;
+    let mut out = ParsedQuote::default();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(t)) => {
+                let val = t.unescape().unwrap_or_default().into_owned();
+                assign_quote_field(&stack, &val, &mut app_type, &mut out);
+            }
+            Ok(Event::CData(c)) => {
+                let val = String::from_utf8_lossy(c.as_ref()).into_owned();
+                assign_quote_field(&stack, &val, &mut app_type, &mut out);
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return None,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if app_type == 57 { Some(out) } else { None }
+}
+
+fn assign_quote_field(stack: &[String], val: &str, app_type: &mut i32, out: &mut ParsedQuote) {
+    let path = stack.join("/");
+    match path.as_str() {
+        p if p.ends_with("appmsg/type") => {
+            if let Ok(t) = val.trim().parse::<i32>() {
+                *app_type = t;
+            }
+        }
+        p if p.ends_with("appmsg/title") => out.title.push_str(val),
+        p if p.ends_with("refermsg/type") => {
+            if let Ok(t) = val.trim().parse::<i32>() {
+                out.refer_type = t;
+            }
+        }
+        p if p.ends_with("refermsg/svrid") => out.refer_svrid.push_str(val.trim()),
+        p if p.ends_with("refermsg/fromusr") => out.refer_fromusr.push_str(val.trim()),
+        p if p.ends_with("refermsg/chatusr") => out.refer_chatusr.push_str(val.trim()),
+        p if p.ends_with("refermsg/displayname") => out.refer_displayname.push_str(val),
+        p if p.ends_with("refermsg/content") => out.refer_content.push_str(val),
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedAppMsg {
+    pub app_type: i32,
+    pub title: String,
+    pub des: String,
+    pub url: String,
+    pub attach_id: String,
+    pub file_ext: String,
+    pub total_len: u64,
+    pub aes_key: String,
+    pub cdn_attach_url: String,
+    pub record_item: String,
+}
+
+pub fn parse_app_msg(xml: &str) -> Option<ParsedAppMsg> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut out = ParsedAppMsg::default();
+    let mut saw_appmsg = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if name == "appmsg" {
+                    saw_appmsg = true;
+                }
+                stack.push(name);
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(t)) => {
+                let val = t.unescape().unwrap_or_default().into_owned();
+                assign_app_field(&stack, &val, &mut out);
+            }
+            Ok(Event::CData(c)) => {
+                let val = String::from_utf8_lossy(c.as_ref()).into_owned();
+                assign_app_field(&stack, &val, &mut out);
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return None,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    saw_appmsg.then_some(out)
+}
+
+fn assign_app_field(stack: &[String], val: &str, out: &mut ParsedAppMsg) {
+    let path = stack.join("/");
+    match path.as_str() {
+        p if p.ends_with("appmsg/type") => {
+            if let Ok(t) = val.trim().parse::<i32>() {
+                out.app_type = t;
+            }
+        }
+        p if p.ends_with("appmsg/title") => out.title.push_str(val),
+        p if p.ends_with("appmsg/des") => out.des.push_str(val),
+        p if p.ends_with("appmsg/url") => out.url.push_str(val.trim()),
+        p if p.ends_with("appattach/attachid") => out.attach_id.push_str(val.trim()),
+        p if p.ends_with("appattach/fileext") => out.file_ext.push_str(val.trim()),
+        p if p.ends_with("appattach/totallen") => {
+            if let Ok(n) = val.trim().parse::<u64>() {
+                out.total_len = n;
+            }
+        }
+        p if p.ends_with("appattach/aeskey") => out.aes_key.push_str(val.trim()),
+        p if p.ends_with("appattach/cdnattachurl") => out.cdn_attach_url.push_str(val.trim()),
+        p if p.ends_with("appmsg/recorditem") => out.record_item.push_str(val),
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedRevoke {
+    pub new_msg_id: String,
+    pub replace_msg: String,
+    pub session: String,
+}
+
+pub fn parse_revoke(xml: &str) -> Option<ParsedRevoke> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut out = ParsedRevoke::default();
+    let mut saw = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if name == "revokemsg" {
+                    saw = true;
+                }
+                stack.push(name);
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(t)) => {
+                let val = t.unescape().unwrap_or_default().into_owned();
+                assign_revoke_field(&stack, &val, &mut out);
+            }
+            Ok(Event::CData(c)) => {
+                let val = String::from_utf8_lossy(c.as_ref()).into_owned();
+                assign_revoke_field(&stack, &val, &mut out);
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return None,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    saw.then_some(out)
+}
+
+fn assign_revoke_field(stack: &[String], val: &str, out: &mut ParsedRevoke) {
+    match stack.last().map(String::as_str) {
+        Some("newmsgid") => out.new_msg_id.push_str(val.trim()),
+        Some("replacemsg") => out.replace_msg.push_str(val),
+        Some("session") => out.session.push_str(val.trim()),
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct RawRecordItem {
+    data_type: i32,
+    data_id: String,
+    source_name: String,
+    hash_username: String,
+    source_time: String,
+    src_create_time: String,
+    data_desc: String,
+    data_title: String,
+    link: String,
+    cdn_url: String,
+    cdn_key: String,
+    data_size: u64,
+    data_fmt: String,
+    full_md5: String,
+}
+
+/// Parses a WeChat `<recordinfo>` XML payload into a clean `ChatRecord`.
+pub fn parse_chat_record(record_xml: &str) -> ChatRecord {
+    let mut reader = Reader::from_str(record_xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut title = String::new();
+    let mut items: Vec<RawRecordItem> = Vec::new();
+    let mut current: Option<RawRecordItem> = None;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if name == "dataitem" {
+                    let mut item = RawRecordItem::default();
+                    for attr in e.attributes().flatten() {
+                        let key = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let val = attr.unescape_value().unwrap_or_default();
+                        match key.as_str() {
+                            "datatype" => item.data_type = val.trim().parse().unwrap_or(0),
+                            "dataid" => item.data_id = val.into_owned(),
+                            _ => {}
+                        }
+                    }
+                    current = Some(item);
+                }
+                stack.push(name);
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if name == "dataitem"
+                    && let Some(item) = current.take()
+                {
+                    items.push(item);
+                }
+                stack.pop();
+            }
+            Ok(Event::Text(t)) => {
+                let val = t.unescape().unwrap_or_default().into_owned();
+                assign_record_field(&stack, &val, &mut title, current.as_mut());
+            }
+            Ok(Event::CData(c)) => {
+                let val = String::from_utf8_lossy(c.as_ref()).into_owned();
+                assign_record_field(&stack, &val, &mut title, current.as_mut());
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let mut entries = Vec::with_capacity(items.len());
+    let mut attachments = Vec::new();
+
+    for (idx, item) in items.into_iter().enumerate() {
+        let id = (idx + 1).to_string();
+        let (day, time) = parse_record_time(&item.source_time, &item.src_create_time);
+        let sender_name = item.source_name.trim().to_string();
+        let sender_key = if !item.hash_username.is_empty() {
+            item.hash_username.clone()
+        } else {
+            sender_name.clone()
+        };
+
+        let mut image_id = None;
+        let mut is_image_only = false;
+        let body_html = match item.data_type {
+            1 => escape_html(&item.data_desc),
+            2 => {
+                if !item.cdn_url.is_empty() && !item.cdn_key.is_empty() {
+                    let ext = normalize_image_ext(&item.data_fmt);
+                    attachments.push(RecordAttachmentRef {
+                        id: id.clone(),
+                        kind: "image".into(),
+                        title: "图片".into(),
+                        file_name: format!(
+                            "{}.{ext}",
+                            if item.data_id.is_empty() {
+                                format!("image-{id}")
+                            } else {
+                                item.data_id.clone()
+                            }
+                        ),
+                        data_id: if item.data_id.is_empty() {
+                            id.clone()
+                        } else {
+                            item.data_id.clone()
+                        },
+                        cdn_url: item.cdn_url.clone(),
+                        cdn_key: item.cdn_key.clone(),
+                        data_len: item.data_size,
+                        full_md5: item.full_md5.clone(),
+                    });
+                }
+                image_id = Some(id.clone());
+                is_image_only = true;
+                "[图片]".to_string()
+            }
+            4 => {
+                if !item.cdn_url.is_empty() && !item.cdn_key.is_empty() {
+                    attachments.push(RecordAttachmentRef {
+                        id: id.clone(),
+                        kind: "video".into(),
+                        title: if item.data_title.is_empty() {
+                            "视频".into()
+                        } else {
+                            item.data_title.clone()
+                        },
+                        file_name: format!("video-{id}.mp4"),
+                        data_id: item.data_id.clone(),
+                        cdn_url: item.cdn_url.clone(),
+                        cdn_key: item.cdn_key.clone(),
+                        data_len: item.data_size,
+                        full_md5: item.full_md5.clone(),
+                    });
+                }
+                if item.data_title.is_empty() {
+                    "[视频]".to_string()
+                } else {
+                    format!("[视频] {}", escape_html(&item.data_title))
+                }
+            }
+            5 => {
+                let link_title = escape_html(&item.data_title);
+                if item.link.starts_with("http://") || item.link.starts_with("https://") {
+                    format!("<a href=\"{}\">{link_title}</a>", escape_html(&item.link))
+                } else {
+                    link_title
+                }
+            }
+            8 => {
+                if !item.cdn_url.is_empty() && !item.cdn_key.is_empty() {
+                    attachments.push(RecordAttachmentRef {
+                        id: id.clone(),
+                        kind: "file".into(),
+                        title: if item.data_title.is_empty() {
+                            "文件".into()
+                        } else {
+                            item.data_title.clone()
+                        },
+                        file_name: if item.data_title.is_empty() {
+                            format!("file-{id}")
+                        } else {
+                            item.data_title.clone()
+                        },
+                        data_id: item.data_id.clone(),
+                        cdn_url: item.cdn_url.clone(),
+                        cdn_key: item.cdn_key.clone(),
+                        data_len: item.data_size,
+                        full_md5: item.full_md5.clone(),
+                    });
+                }
+                if item.data_title.is_empty() {
+                    "[文件]".to_string()
+                } else {
+                    format!("[文件] {}", escape_html(&item.data_title))
+                }
+            }
+            17 => {
+                if item.data_title.is_empty() {
+                    "[聊天记录]".to_string()
+                } else {
+                    format!("[聊天记录] {}", escape_html(&item.data_title))
+                }
+            }
+            19 => {
+                if item.data_title.is_empty() {
+                    "[小程序]".to_string()
+                } else {
+                    format!("[小程序] {}", escape_html(&item.data_title))
+                }
+            }
+            _ => "[未知类型]".to_string(),
+        };
+
+        entries.push(RecordEntry {
+            index: idx + 1,
+            sender_key,
+            sender_name,
+            day,
+            time,
+            body_html,
+            image_id,
+            is_image_only,
+        });
+    }
+
+    ChatRecord {
+        title: if title.trim().is_empty() {
+            None
+        } else {
+            Some(title.trim().to_string())
+        },
+        entries,
+        attachments,
+    }
+}
+
+fn assign_record_field(
+    stack: &[String],
+    val: &str,
+    title: &mut String,
+    current: Option<&mut RawRecordItem>,
+) {
+    let path = stack.join("/");
+    if let Some(item) = current {
+        match stack.last().map(String::as_str) {
+            Some("sourcename") => item.source_name.push_str(val),
+            Some("hashusername") => item.hash_username.push_str(val.trim()),
+            Some("sourcetime") => item.source_time.push_str(val.trim()),
+            Some("srcmsgcreatetime") => item.src_create_time.push_str(val.trim()),
+            Some("datadesc") => item.data_desc.push_str(val),
+            Some("datatitle") => item.data_title.push_str(val),
+            Some("link") => item.link.push_str(val.trim()),
+            Some("cdndataurl") => item.cdn_url.push_str(val.trim()),
+            Some("cdndatakey") => item.cdn_key.push_str(val.trim()),
+            Some("datasize") | Some("fullsize") if item.data_size == 0 => {
+                if let Ok(n) = val.trim().parse::<u64>() {
+                    item.data_size = n;
+                }
+            }
+            Some("datafmt") => item.data_fmt.push_str(val.trim()),
+            Some("fullmd5") => item.full_md5.push_str(val.trim()),
+            _ => {}
+        }
+    } else if path.ends_with("recordinfo/title") {
+        title.push_str(val);
+    }
+}
+
+fn normalize_image_ext(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "png" => "png",
+        "gif" => "gif",
+        "webp" => "webp",
+        "jpeg" => "jpeg",
+        _ => "jpg",
+    }
+}
+
+/// Parses WeChat wall-clock strings (`2026-11-13 09:10:11`) or Unix timestamps (s/ms) into (day, HH:mm).
+pub fn parse_record_time(source_time: &str, unix_candidate: &str) -> (String, String) {
+    for raw in [source_time.trim(), unix_candidate.trim()] {
+        if raw.is_empty() {
+            continue;
+        }
+        // Unix seconds (10 digits) or milliseconds (13 digits)
+        if (raw.len() == 10 || raw.len() == 13)
+            && raw.chars().all(|c| c.is_ascii_digit())
+            && let Ok(num) = raw.parse::<i64>()
+        {
+            let secs = if raw.len() == 13 { num / 1000 } else { num };
+            let offset = FixedOffset::east_opt(8 * 3600).unwrap();
+            if let Some(dt) = DateTime::from_timestamp(secs, 0) {
+                let local = dt.with_timezone(&offset);
+                return (
+                    local.format("%Y/%m/%d").to_string(),
+                    local.format("%H:%M").to_string(),
+                );
+            }
+        }
+        // Wall-clock format: YYYY-MM-DD HH:MM[:SS] or YYYY/MM/DD HH:MM
+        let cleaned = raw.replace("&#x20;", " ").replace("&#32;", " ");
+        let mut parts = cleaned.split_whitespace();
+        if let Some(date_part) = parts.next() {
+            let nums: Vec<&str> = date_part
+                .split(['-', '/', '年', '月', '日'])
+                .filter(|s| !s.is_empty())
+                .collect();
+            if nums.len() == 3
+                && let (Ok(y), Ok(m), Ok(d)) = (
+                    nums[0].parse::<u32>(),
+                    nums[1].parse::<u32>(),
+                    nums[2].parse::<u32>(),
+                )
+                && (1..=12).contains(&m)
+                && (1..=31).contains(&d)
+            {
+                let day = format!("{y:04}/{m:02}/{d:02}");
+                let time = parts
+                    .next()
+                    .and_then(|t| {
+                        let hm: Vec<&str> = t.split(':').collect();
+                        if hm.len() >= 2 {
+                            let h: u32 = hm[0].parse().ok()?;
+                            let min: u32 = hm[1].parse().ok()?;
+                            if h < 24 && min < 60 {
+                                return Some(format!("{h:02}:{min:02}"));
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or_default();
+                return (day, time);
+            }
+        }
+    }
+    (String::new(), String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_group_sender_handles_openim_and_plain() {
+        assert_eq!(
+            split_group_sender("12345@chatroom", "259849858500000302@openim:\n你好世界"),
+            ("259849858500000302@openim", "你好世界")
+        );
+        assert_eq!(
+            split_group_sender("wxid_alice", "hello:\nworld"),
+            ("wxid_alice", "hello:\nworld")
+        );
+    }
+
+    #[test]
+    fn parse_chat_record_extracts_title_items_and_times() {
+        let xml = r#"<recordinfo>
+          <title>群聊的聊天记录</title>
+          <datalist count="2">
+            <dataitem datatype="1" dataid="1">
+              <sourcename>张三</sourcename>
+              <sourcetime>2026-12-03 09:10:11</sourcetime>
+              <datadesc>hello &lt;world&gt;</datadesc>
+            </dataitem>
+            <dataitem datatype="2" dataid="2">
+              <sourcename>李四</sourcename>
+              <sourcetime>2026-12-03 09:11:00</sourcetime>
+              <cdndataurl>cdn-1</cdndataurl>
+              <cdndatakey>key-1</cdndatakey>
+              <datasize>1024</datasize>
+              <datafmt>jpg</datafmt>
+            </dataitem>
+          </datalist>
+        </recordinfo>"#;
+        let rec = parse_chat_record(xml);
+        assert_eq!(rec.title.as_deref(), Some("群聊的聊天记录"));
+        assert_eq!(rec.entries.len(), 2);
+        assert_eq!(rec.entries[0].body_html, "hello &lt;world&gt;");
+        assert_eq!(rec.entries[0].time, "09:10");
+        assert_eq!(rec.attachments.len(), 1);
+        assert_eq!(rec.attachments[0].file_name, "2.jpg");
+    }
+}

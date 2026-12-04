@@ -1,0 +1,25 @@
+[package]
+name = "bridge-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wechat2tg-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bridge-core = { path = "../bridge-core" }
+bridge-media = { path = "../bridge-media" }
+bridge-storage = { path = "../bridge-storage" }
+chrono.workspace = true
+dotenvy.workspace = true
+serde_json.workspace = true
+telegram = { path = "../telegram" }
+telegram-mtproto = { path = "../telegram-mtproto" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wechat-pad = { path = "../wechat-pad" }

@@ -1,0 +1,22 @@
+services:
+  wechat2tg-rs:
+    build: .
+    container_name: wechat2tg-rs
+    env_file: .env
+    volumes:
+      - ./storage:/app/storage
+    ports:
+      - "8056:8056"
+    restart: unless-stopped
+    depends_on:
+      - wx2tg-server
+
+  wx2tg-server:
+    image: finalpi/wx2tg-server:v6-latest
+    container_name: wx2tg-server
+    ports:
+      - "8058:8058"
+    volumes:
+      - ./conf:/usr/wic-go/conf
+      - ./server-data:/usr/wic-go/data
+    restart: unless-stopped

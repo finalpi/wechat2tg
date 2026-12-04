@@ -1,0 +1,187 @@
+use anyhow::{Context, Result, bail};
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::{ColorType, ImageEncoder, Luma, imageops::FilterType};
+use qrcode::QrCode;
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::process::Command;
+use uuid::Uuid;
+
+/// Renders a QR code string into a crisp PNG byte buffer using pure Rust.
+pub fn render_qr_png(content: &str) -> Result<Vec<u8>> {
+    let code = QrCode::new(content.as_bytes()).context("failed to encode QR code")?;
+    let img = code
+        .render::<Luma<u8>>()
+        .min_dimensions(320, 320)
+        .quiet_zone(true)
+        .build();
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out).write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        ColorType::L8.into(),
+    )?;
+    Ok(out)
+}
+
+/// Resizes an image to fit within 1280x1280 and encodes it as JPEG (q=82) for inline Telegram rich cards.
+pub fn prepare_record_preview_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(raw).context("failed to decode preview image")?;
+    let resized = if img.width() > 1280 || img.height() > 1280 {
+        img.resize(1280, 1280, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = resized.to_rgb8();
+    let mut out = Cursor::new(Vec::new());
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
+    enc.encode(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        ColorType::Rgb8.into(),
+    )?;
+    Ok(out.into_inner())
+}
+
+#[derive(Clone)]
+pub struct MediaConverter {
+    pub ffmpeg_bin: String,
+    pub silk_decoder_bin: String,
+    pub silk_encoder_bin: String,
+}
+
+impl MediaConverter {
+    pub fn new(ffmpeg_bin: String, silk_decoder_bin: String, silk_encoder_bin: String) -> Self {
+        Self {
+            ffmpeg_bin,
+            silk_decoder_bin,
+            silk_encoder_bin,
+        }
+    }
+
+    /// Converts Telegram `.oga`/`.ogg` voice to MP3 (compatible with `wx2tg-server` SendVoice type=2).
+    pub async fn ogg_to_mp3(&self, ogg_bytes: &[u8]) -> Result<Vec<u8>> {
+        let dir = temp_job_dir()?;
+        let input = dir.join("in.ogg");
+        let output = dir.join("out.mp3");
+        tokio::fs::write(&input, ogg_bytes).await?;
+
+        let status = tokio::time::timeout(
+            Duration::from_secs(30),
+            Command::new(&self.ffmpeg_bin)
+                .args(["-y", "-loglevel", "error", "-i"])
+                .arg(&input)
+                .args(["-ac", "1", "-ar", "24000", "-b:a", "48k"])
+                .arg(&output)
+                .status(),
+        )
+        .await
+        .context("ffmpeg ogg->mp3 timed out")??;
+
+        let res = if status.success() {
+            Ok(tokio::fs::read(&output).await?)
+        } else {
+            Err(anyhow::anyhow!("ffmpeg ogg->mp3 failed with status {status}"))
+        };
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        res
+    }
+
+    /// Converts WeChat SILK v3 (or AMR/MP3) voice bytes into Telegram OGG/Opus voice bytes.
+    pub async fn wechat_voice_to_ogg(&self, raw: &[u8]) -> Result<Vec<u8>> {
+        let dir = temp_job_dir()?;
+        let is_silk = raw.starts_with(b"\x02#!SILK_V3") || raw.starts_with(b"#!SILK_V3");
+        let output = dir.join("out.ogg");
+
+        let result = if is_silk {
+            let silk_in = dir.join("in.silk");
+            let pcm_mid = dir.join("mid.pcm");
+            tokio::fs::write(&silk_in, raw).await?;
+
+            let dec = tokio::time::timeout(
+                Duration::from_secs(20),
+                Command::new(&self.silk_decoder_bin)
+                    .arg(&silk_in)
+                    .arg(&pcm_mid)
+                    .status(),
+            )
+            .await
+            .context("silk decoder timed out")??;
+            if !dec.success() {
+                bail!("silk decoder failed with {dec}");
+            }
+
+            let enc = tokio::time::timeout(
+                Duration::from_secs(30),
+                Command::new(&self.ffmpeg_bin)
+                    .args([
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "s16le",
+                        "-ar",
+                        "24000",
+                        "-ac",
+                        "1",
+                        "-i",
+                    ])
+                    .arg(&pcm_mid)
+                    .args(["-c:a", "libopus", "-b:a", "32k"])
+                    .arg(&output)
+                    .status(),
+            )
+            .await
+            .context("ffmpeg pcm->ogg timed out")??;
+            if !enc.success() {
+                bail!("ffmpeg pcm->ogg failed with {enc}");
+            }
+            Ok(tokio::fs::read(&output).await?)
+        } else {
+            let input = dir.join("in.audio");
+            tokio::fs::write(&input, raw).await?;
+            let enc = tokio::time::timeout(
+                Duration::from_secs(30),
+                Command::new(&self.ffmpeg_bin)
+                    .args(["-y", "-loglevel", "error", "-i"])
+                    .arg(&input)
+                    .args(["-c:a", "libopus", "-ac", "1", "-b:a", "32k"])
+                    .arg(&output)
+                    .status(),
+            )
+            .await
+            .context("ffmpeg audio->ogg timed out")??;
+            if !enc.success() {
+                bail!("ffmpeg audio->ogg failed with {enc}");
+            }
+            Ok(tokio::fs::read(&output).await?)
+        };
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        result
+    }
+}
+
+fn temp_job_dir() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("wx2tg-media-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_valid_qr_png_and_resizes_preview_jpeg() -> Result<()> {
+        let png = render_qr_png("https://weixin.qq.com/x/synthetic")?;
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let jpeg = prepare_record_preview_jpeg(&png)?;
+        assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        Ok(())
+    }
+}

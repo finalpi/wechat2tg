@@ -1,0 +1,132 @@
+use anyhow::{Context, Result};
+use std::net::SocketAddr;
+use wechat_pad::ProxyInfo;
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub bot_token: String,
+    pub tg_owner_id: i64,
+    pub tg_forum_chat_id: Option<i64>,
+    pub tg_api_base: Option<String>,
+    pub tg_proxy: Option<String>,
+    pub tg_api_id: Option<i32>,
+    pub tg_api_hash: Option<String>,
+
+    pub wx_server_url: String,
+    pub wx_wxid: Option<String>,
+    pub wx_device_type: String,
+    pub wx_device_id: Option<String>,
+    pub wx_device_name: Option<String>,
+    pub wx_receive_mode: String,
+    pub wx_callback_bind: SocketAddr,
+    pub wx_poll_interval_ms: u64,
+    pub wx_proxy: Option<ProxyInfo>,
+
+    pub database_url: String,
+    pub forward_self_messages: bool,
+    pub rich_messages_enabled: bool,
+    pub auto_create_group: bool,
+    pub auto_sync_group_meta: bool,
+    pub auto_organize_folder: bool,
+    pub official_account_forum_enabled: bool,
+
+    pub ffmpeg_bin: String,
+    pub silk_decoder_bin: String,
+    pub silk_encoder_bin: String,
+}
+
+impl AppConfig {
+    pub fn from_env() -> Result<Self> {
+        let _ = dotenvy::dotenv();
+
+        let bot_token = std::env::var("BOT_TOKEN")
+            .context("BOT_TOKEN environment variable is required")?;
+        let tg_owner_id: i64 = std::env::var("TG_OWNER_ID")
+            .unwrap_or_else(|_| "0".into())
+            .trim()
+            .parse()
+            .context("TG_OWNER_ID must be an integer")?;
+        let tg_forum_chat_id = std::env::var("TG_FORUM_CHAT_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().parse::<i64>())
+            .transpose()
+            .context("TG_FORUM_CHAT_ID must be an integer")?;
+
+        let wx_callback_bind: SocketAddr = std::env::var("WX_CALLBACK_BIND")
+            .unwrap_or_else(|_| "0.0.0.0:8056".into())
+            .parse()
+            .context("WX_CALLBACK_BIND must be host:port")?;
+
+        let wx_proxy_ip = std::env::var("WX_PROXY_IP").unwrap_or_default();
+        let wx_proxy = if wx_proxy_ip.trim().is_empty() {
+            None
+        } else {
+            Some(ProxyInfo {
+                proxy_ip: wx_proxy_ip,
+                proxy_user: std::env::var("WX_PROXY_USER").unwrap_or_default(),
+                proxy_password: std::env::var("WX_PROXY_PASSWORD").unwrap_or_default(),
+            })
+        };
+
+        let tg_api_id = std::env::var("TG_API_ID")
+            .or_else(|_| std::env::var("API_ID"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().parse::<i32>())
+            .transpose()
+            .context("TG_API_ID / API_ID must be a 32-bit integer")?;
+        let tg_api_hash = std::env::var("TG_API_HASH")
+            .or_else(|_| std::env::var("API_HASH"))
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        Ok(Self {
+            bot_token,
+            tg_owner_id,
+            tg_forum_chat_id,
+            tg_api_base: std::env::var("TG_API_BASE").ok().filter(|s| !s.trim().is_empty()),
+            tg_proxy: std::env::var("TG_PROXY").ok().filter(|s| !s.trim().is_empty()),
+            tg_api_id,
+            tg_api_hash,
+            wx_server_url: std::env::var("WX_SERVER_URL")
+                .or_else(|_| std::env::var("BASE_API"))
+                .unwrap_or_else(|_| "http://127.0.0.1:8058/api".into()),
+            wx_wxid: std::env::var("WX_WXID").ok().filter(|s| !s.trim().is_empty()),
+            wx_device_type: std::env::var("WX_DEVICE_TYPE")
+                .or_else(|_| std::env::var("DEVICE_TYPE"))
+                .unwrap_or_else(|_| "ipad".into()),
+            wx_device_id: std::env::var("WX_DEVICE_ID").ok().filter(|s| !s.trim().is_empty()),
+            wx_device_name: std::env::var("WX_DEVICE_NAME").ok().filter(|s| !s.trim().is_empty()),
+            wx_receive_mode: std::env::var("WX_RECEIVE_MODE")
+                .or_else(|_| std::env::var("MODE"))
+                .unwrap_or_else(|_| "callback".into()),
+            wx_callback_bind,
+            wx_poll_interval_ms: std::env::var("WX_POLL_INTERVAL_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1500),
+            wx_proxy,
+            database_url: std::env::var("DATABASE_URL")
+                .unwrap_or_else(|_| "sqlite://./storage/wechat2tg.db?mode=rwc".into()),
+            forward_self_messages: parse_bool_env("FORWARD_SELF_MESSAGES", false),
+            rich_messages_enabled: parse_bool_env("RICH_MESSAGES_ENABLED", true),
+            auto_create_group: parse_bool_env("AUTO_CREATE_GROUP", true),
+            auto_sync_group_meta: parse_bool_env("AUTO_SYNC_GROUP_META", true),
+            auto_organize_folder: parse_bool_env("AUTO_ORGANIZE_FOLDER", true),
+            official_account_forum_enabled: parse_bool_env("OFFICIAL_ACCOUNT_FORUM_ENABLED", false),
+            ffmpeg_bin: std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".into()),
+            silk_decoder_bin: std::env::var("SILK_DECODER_BIN")
+                .unwrap_or_else(|_| "silk_v3_decoder".into()),
+            silk_encoder_bin: std::env::var("SILK_ENCODER_BIN")
+                .unwrap_or_else(|_| "silk_v3_encoder".into()),
+        })
+    }
+}
+
+fn parse_bool_env(key: &str, default: bool) -> bool {
+    std::env::var(key)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(default)
+}
