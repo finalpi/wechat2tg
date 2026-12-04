@@ -7,8 +7,19 @@ const TP_CHUNK_BYTES = 512 * 1024
 const TP_MIN_CHUNK_BYTES = 64 * 1024
 const TP_MAX_CHUNKS = 16_384
 const TP_CHUNK_TIMEOUT_MS = 60_000
-const TP_PARALLEL_WORKERS = 4
+const TP_CHUNK_MAX_RETRIES = 3
+const TP_PARALLEL_WORKERS = (() => {
+    const parsed = Number.parseInt(String(process.env.WECHAT_TP_DOWNLOAD_WORKERS || ''), 10)
+    if (!Number.isFinite(parsed) || parsed < 1) return 16
+    return Math.min(24, parsed)
+})()
 const TP_USER_AGENT = 'MicroMessenger Client'
+const tpHttpsAgent = new https.Agent({
+    keepAlive: true,
+    maxSockets: 28,
+    maxFreeSockets: 16,
+    keepAliveMsecs: 30_000,
+})
 
 const MAX_TP_IMAGE_BYTES = 50 * 1024 * 1024
 const MAX_TP_VIDEO_BYTES = 200 * 1024 * 1024
@@ -243,7 +254,7 @@ function parseContentRange(raw: string): {start: number; end: number; size: numb
 
 export const defaultTpHttpFetch: TpHttpFetch = (url, headers, timeoutMs, maxBytes) => {
     return new Promise((resolve, reject) => {
-        const req = https.get(url, {headers, timeout: timeoutMs}, res => {
+        const req = https.get(url, {agent: tpHttpsAgent, headers, timeout: timeoutMs}, res => {
             const status = res.statusCode || 0
             // Never follow redirects automatically (https.get does not follow redirects).
             if (status >= 300 && status < 400) {
@@ -314,29 +325,50 @@ export async function fetchWechatTpMedia(
     const maxChunks = Math.min(TP_MAX_CHUNKS, Math.max(16, Math.ceil(cipherLimit / TP_MIN_CHUNK_BYTES)))
 
     const fetchRange = async (start: number, requestedEnd: number, maxResponseBytes: number) => {
-        const res = await httpFetch(
-            url,
-            {
-                'Accept-Encoding': 'identity',
-                'User-Agent': TP_USER_AGENT,
-                'authkey': authKey,
-                'Range': `bytes=${start}-${requestedEnd}`,
-            },
-            TP_CHUNK_TIMEOUT_MS,
-            maxResponseBytes
-        )
-        if (res.status !== 200 && res.status !== 206) {
-            throw new Error(`企业微信媒体下载失败 (HTTP ${res.status})`)
+        let lastErr: unknown
+        for (let attempt = 0; attempt < TP_CHUNK_MAX_RETRIES; attempt++) {
+            try {
+                const res = await httpFetch(
+                    url,
+                    {
+                        'Accept-Encoding': 'identity',
+                        'User-Agent': TP_USER_AGENT,
+                        'authkey': authKey,
+                        'Range': `bytes=${start}-${requestedEnd}`,
+                    },
+                    TP_CHUNK_TIMEOUT_MS,
+                    maxResponseBytes
+                )
+                if (res.status !== 200 && res.status !== 206) {
+                    const err = new Error(`企业微信媒体下载失败 (HTTP ${res.status})`)
+                    if ((res.status === 408 || res.status === 429 || res.status >= 500) && attempt + 1 < TP_CHUNK_MAX_RETRIES) {
+                        lastErr = err
+                        await new Promise(r => setTimeout(r, 300 * (attempt + 1)))
+                        continue
+                    }
+                    throw err
+                }
+                const xErrno = headerValue(res.headers, 'x-errno')
+                if (xErrno !== undefined && xErrno.trim() !== '0') {
+                    throw new Error(`企业微信媒体服务端返回错误 (x-errno=${xErrno.trim()})`)
+                }
+                const enc = headerValue(res.headers, 'content-encoding')
+                if (enc && enc.trim().toLowerCase() !== 'identity') {
+                    throw new Error('企业微信媒体响应编码不受支持')
+                }
+                return res
+            } catch (err) {
+                lastErr = err
+                const msg = String((err as any)?.message || err || '')
+                const retryable = msg.includes('网络请求失败') || msg.includes('连接读取失败') || msg.includes('下载超时')
+                if (retryable && attempt + 1 < TP_CHUNK_MAX_RETRIES) {
+                    await new Promise(r => setTimeout(r, 300 * (attempt + 1)))
+                    continue
+                }
+                throw err
+            }
         }
-        const xErrno = headerValue(res.headers, 'x-errno')
-        if (xErrno !== undefined && xErrno.trim() !== '0') {
-            throw new Error(`企业微信媒体服务端返回错误 (x-errno=${xErrno.trim()})`)
-        }
-        const enc = headerValue(res.headers, 'content-encoding')
-        if (enc && enc.trim().toLowerCase() !== 'identity') {
-            throw new Error('企业微信媒体响应编码不受支持')
-        }
-        return res
+        throw lastErr instanceof Error ? lastErr : new Error('企业微信媒体下载失败')
     }
 
     // Fetch chunk 0 first to discover exact ciphertext total length and verify Range support.

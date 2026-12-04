@@ -169,10 +169,12 @@ export class TelegramBotApiMessageSender extends MessageSender {
             timeoutId.unref?.()
 
             const mediaParamName = this.getTelegramMediaParamName(file.fileType)
+            const captionAbove = ['photo', 'video', 'animation'].includes(file.fileType)
             const send = (caption:string|undefined)=>this.sender.telegram.callApi(`send${file.fileType.charAt(0).toUpperCase()}${file.fileType.slice(1)}` as any, {
                 chat_id: chatId,
                 [mediaParamName]: {source: file.buff, filename: file.filename},
                 caption,
+                ...(captionAbove && caption ? {show_caption_above_media: true} : {}),
                 ...sendParam,
                 // Pinned Telegraf serializes reply_markup in multipart, but not
                 // the newer reply_parameters object. Encode it explicitly so
@@ -181,7 +183,11 @@ export class TelegramBotApiMessageSender extends MessageSender {
             }, {signal: abortController.signal}).then(message=>{if(timeoutId)clearTimeout(timeoutId);return message})
             const pending = file.caption !== undefined && option?.parse_mode === 'HTML'
                 ? sendTelegramHtml(chatId,file.caption,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,send,()=>!settled,'botApi',
-                    (message,caption)=>this.sender.telegram.editMessageCaption(chatId,message.message_id,undefined,caption,{parse_mode:'HTML',...(replyMarkup ? {reply_markup:replyMarkup} : {})})) : send(file.caption)
+                    (message,caption)=>this.sender.telegram.editMessageCaption(chatId,message.message_id,undefined,caption,{
+                        parse_mode:'HTML',
+                        ...(captionAbove ? {show_caption_above_media: true} : {}),
+                        ...(replyMarkup ? {reply_markup:replyMarkup} : {})
+                    } as any)) : send(file.caption)
             pending.then((msg: { message_id: number }) => {
                 settled = true
                 if (timeoutId) clearTimeout(timeoutId)

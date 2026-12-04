@@ -90,6 +90,7 @@ function fixture(customEmojiEnabled = false) {
     '../util/WechatLocation': locationUtils,
     '../service/WechatVoiceButton': require('../dist/service/WechatVoiceButton'),
     '../util/WechatFileDownload': require('../dist/util/WechatFileDownload'),
+    '../util/TransferProgress': require('../dist/util/TransferProgress'),
     '../util/WechatFileNotice': require('../dist/util/WechatFileNotice'),
     '../util/SafeError': require('../dist/util/SafeError'),
     '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
@@ -399,7 +400,7 @@ test('large-file upload sends document via MTProto sendFile with pacing and no p
   assert.equal(uploads.length,1)
   assert.equal(uploads[0].args[0],chatId)
   assert.equal(uploads[0].args[1].forceDocument,true)
-  assert.equal(uploads[0].args[1].workers,4)
+  assert.equal(uploads[0].args[1].workers,8)
   assert.equal(typeof uploads[0].args[1].progressCallback,'function')
   assert.equal(f.sent.filter(s=>s.method === 'editMessageText').length,0)
 })
@@ -708,20 +709,17 @@ test('only the matching download button fetches once, updates status without blo
   await f.action('wfd:wx-1',f.ctx(77,{message_id:900,text:'我:\n[文件]\ntest.bin\n大小: 4 B'}))
   assert.equal(calls,1)
   const textEdits = f.sent.filter(s=>s.method === 'editMessageText').map(s=>s.args[3])
-  assert(textEdits.some(t=>t.includes('正在从微信下载文件')))
-  assert(textEdits.some(t=>t.includes('正在上传到 Telegram')))
-  assert.equal(f.sent.filter(s=>s.method === 'editMessageMedia').length,0)
-  const docs = f.sent.filter(s=>s.method === 'sendDocument')
-  assert.equal(docs.length,1)
-  assert.equal(docs[0].args[1].filename,'test.bin')
-  assert.equal(docs[0].args[2].message_thread_id,77)
-  assert.equal(docs[0].args[2].reply_parameters,undefined)
-  const deletes = f.sent.filter(s=>s.method === 'deleteMessage')
-  assert.equal(deletes.length,1)
-  assert.equal(deletes[0].args[1],900)
+  assert(textEdits.some(t=>t.includes('正在从微信下载')))
+  const mediaEdits = f.sent.filter(s=>s.method === 'editMessageMedia')
+  assert.equal(mediaEdits.length,1)
+  assert.equal(mediaEdits[0].args[1],900)
+  assert.equal(mediaEdits[0].args[3].type,'document')
+  assert.equal(mediaEdits[0].args[3].media.filename,'test.bin')
+  assert.equal(f.sent.filter(s=>s.method === 'sendDocument').length,0)
+  assert.equal(f.sent.filter(s=>s.method === 'deleteMessage').length,0)
 })
 
-test('wmr file retry keeps filename and size in status edits', async () => {
+test('wmr file retry keeps filename and size in status edits and replaces placeholder in place', async () => {
   const f = fixture()
   const xml = '<msg><appmsg><type>6</type><title>Ovis-mac-arm64.dmg</title><appattach><totallen>1048576</totallen></appattach></appmsg></msg>'
   f.messages.stored = {...outbound(), wxMsgId: 'wx-2', source_text: xml, source_type: 'file', tgBotMsgId: 905, type: 0}
@@ -729,8 +727,9 @@ test('wmr file retry keeps filename and size in status edits', async () => {
   f.client.wxTypeToTgFileType = () => 'document'
   await f.action('wmr:wx-2', f.ctx(77, {message_id: 905, text: '上传状态未知\nOvis-mac-arm64.dmg\n请先检查 Telegram 是否已收到'}))
   const textEdits = f.sent.filter(s => s.method === 'editMessageText').map(s => s.args[3])
-  assert(textEdits.some(t => t.includes('Ovis-mac-arm64.dmg') && t.includes('正在从微信下载文件')))
-  assert(textEdits.some(t => t.includes('Ovis-mac-arm64.dmg') && t.includes('正在上传到 Telegram')))
+  assert(textEdits.some(t => t.includes('Ovis-mac-arm64.dmg') && t.includes('正在从微信下载')))
+  const mediaEdit = f.sent.find(s => s.method === 'editMessageMedia')
+  assert(mediaEdit && mediaEdit.args[1] === 905 && mediaEdit.args[3].media.filename === 'Ovis-mac-arm64.dmg')
 })
 
 test('retry preserves stored destination after feature disable and forbidden send never retargets', async () => {
@@ -741,7 +740,9 @@ test('retry preserves stored destination after feature disable and forbidden sen
   f.client.wxTypeToTgFileType = () => 'document'
   f.client.editWechatMediaRetryMessage = async () => undefined
   await f.action('wmr:wx-1', f.ctx())
-  assert.equal(f.sent.find(s => s.method === 'sendDocument').args[2].message_thread_id, 77)
+  const edited = f.sent.find(s => s.method === 'editMessageMedia')
+  assert.equal(edited.args[0], chatId)
+  assert.equal(edited.args[1], 20)
   const msg = outbound()
   await f.client.dealException({response: {error_code: 403}}, msg)
   assert.equal(msg.chatId, chatId)

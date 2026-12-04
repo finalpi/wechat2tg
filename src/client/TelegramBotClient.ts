@@ -97,7 +97,7 @@ const TELEGRAM_MT_UPLOAD_NO_PROGRESS_TIMEOUT_MS = 120_000
 const TELEGRAM_MT_UPLOAD_MAX_TIMEOUT_MS = 30 * 60_000
 const TELEGRAM_MT_UPLOAD_WORKERS = (() => {
     const parsed = Number.parseInt(String(process.env.TG_LARGE_FILE_UPLOAD_WORKERS || ''), 10)
-    if (!Number.isFinite(parsed) || parsed < 1) return 6
+    if (!Number.isFinite(parsed) || parsed < 1) return 8
     return Math.min(12, parsed)
 })()
 const TELEGRAM_MT_UPLOAD_PART_SIZE = 512 * 1024
@@ -609,7 +609,7 @@ export class TelegramBotClient extends AbstractClient {
         }
     }
 
-    private async sendLargeDocumentViaTelegramApi(message: BaseMessage): Promise<{ message_id: string | number }> {
+    private async sendLargeDocumentViaTelegramApi(message: BaseMessage): Promise<{ message_id: string | number, editedInPlace?: boolean }> {
         const botMTPClient = TelegramBotClient.getSpyClient('botMTPClient')
         if (!botMTPClient?.hasLogin || !botMTPClient?.client) {
             throw new Error('Telegram API client not logged in')
@@ -618,7 +618,10 @@ export class TelegramBotClient extends AbstractClient {
         const fileName = message.file.fileName || 'wechat-large-file'
         const totalSize = message.file.file.length
         const noticeId: number | undefined = message.param?.telegramUploadNoticeMessageId
+        const editMessageId: number | undefined = message.param?.editMessageId
+        const beforeFinalCommit: (() => Promise<void>) | undefined = message.param?.beforeFinalCommit
         const uploadStartedAt = Date.now()
+        let editedInPlace = false
 
         try {
             const inputPeer = await botMTPClient.client.getInputEntity(message.chatId)
@@ -633,6 +636,22 @@ export class TelegramBotClient extends AbstractClient {
                             message.file.file,
                             progressCallback
                         )
+                        if (editMessageId) {
+                            await beforeFinalCommit?.()
+                            try {
+                                const edited = await botMTPClient.client.editMessage(inputPeer, {
+                                    message: editMessageId,
+                                    file: uploadedFile,
+                                    text: caption || '',
+                                    parseMode: 'html',
+                                    forceDocument: true,
+                                })
+                                editedInPlace = true
+                                return edited?.id ? edited : {id: editMessageId}
+                            } catch (editErr) {
+                                this.logger.warn(`MTProto 原地替换大文件消息失败，降级为发送新消息: fileName=${fileName}, messageId=${editMessageId}, error=${(editErr as any)?.message || editErr}`)
+                            }
+                        }
                         return botMTPClient.client.sendFile(inputPeer, {
                             file: uploadedFile,
                             caption,
@@ -651,7 +670,7 @@ export class TelegramBotClient extends AbstractClient {
                 message.file?.onUploadProgress
             ),()=>true,'mtproto',(message,caption)=>botMTPClient.client.editMessage(inputPeer,{message:message.id,text:caption,parseMode:'html'})), {background: true})
             if(!Number.isSafeInteger(result?.id) || result.id <= 0)throw new Error('Missing Telegram document receipt')
-            return {message_id: result.id}
+            return {message_id: result.id, editedInPlace}
         } catch (e) {
             await this.resetBotMTPClientConnection(botMTPClient).catch(resetError => {
                 this.logger.warn(`重置 Telegram MTProto 连接失败: fileName=${fileName}, error=${resetError?.message || resetError}`)
@@ -959,10 +978,11 @@ export class TelegramBotClient extends AbstractClient {
                 message_thread_id: message.threadId,
                 caption,
                 parse_mode: 'HTML',
+                show_caption_above_media: true,
                 reply_markup: {
                     inline_keyboard: [[Markup.button.callback('添加为好友', `af:${message.businessCardId}`)]]
                 },
-            }),()=>true,'botApi',(sent,caption)=>client.telegram.editMessageCaption(message.chatId,sent.message_id,undefined,caption,{parse_mode:'HTML'})))
+            } as any),()=>true,'botApi',(sent,caption)=>client.telegram.editMessageCaption(message.chatId,sent.message_id,undefined,caption,{parse_mode:'HTML',show_caption_above_media:true} as any)))
 
             messageEntity.tgBotMsgId = parseInt(msgRes.message_id + '')
             await this.messageService.createOrUpdate(messageEntity)
@@ -4047,6 +4067,8 @@ export class TelegramBotClient extends AbstractClient {
             const sent = await this.sendWechatRetryFile(storedMessage.chatId, fileBuffer, {
                 retryWxMsgId:wxMsgId,
                 noticeMessageId:replyToMessageId,
+                editMessageId:replyToMessageId,
+                beforeFinalCommit: () => progress.stopWithoutDelete(),
                 threadId: storedMessage.threadId,
                 conversationWxId: storedMessage.conversationWxId,
                 fileName: filebox.name,
@@ -4069,9 +4091,11 @@ export class TelegramBotClient extends AbstractClient {
             // must never turn it back into a retryable file send.
             await this.messageService.createOrUpdate(Object.assign(storedMessage,{type:1,tgBotMsgId:Number(sent.message_id)}))
                 .catch(()=>this.logger.warn(`重试文件已送达，但回执保存失败: wxMsgId=${wxMsgId}`))
-            const deleted = await progress.finishSuccess()
-            if (!deleted && replyToMessageId) {
-                await this.editWechatMediaRetryMessage(ctx, `${baseText}\n✅ 文件已发送`, false).catch(() => undefined)
+            if (!sent.editedInPlace) {
+                const deleted = await progress.finishSuccess()
+                if (!deleted && replyToMessageId) {
+                    await this.editWechatMediaRetryMessage(ctx, `${baseText}\n✅ 文件已发送`, false).catch(() => undefined)
+                }
             }
         } catch (e) {
             if(e instanceof TelegramUploadResultUnknownError)throw e
@@ -4117,10 +4141,12 @@ export class TelegramBotClient extends AbstractClient {
         caption?: string
         replyToMessageId?: number
         noticeMessageId?: number
+        editMessageId?: number
+        beforeFinalCommit?: () => Promise<void>
         useDedicatedUploadNotice?: boolean
         retryWxMsgId?: string
         onUploadProgress?: (uploaded: number, total: number) => void
-    }) {
+    }): Promise<{ message_id: string | number, editedInPlace?: boolean }> {
         if (['document', 'video', 'audio'].includes(options.fileType) && fileBuffer.length > TELEGRAM_BOT_API_UPLOAD_LIMIT) {
             const noticeId = !options.useDedicatedUploadNotice
                 ? (options.noticeMessageId ?? options.replyToMessageId)
@@ -4143,7 +4169,9 @@ export class TelegramBotClient extends AbstractClient {
                 },
                 param: {
                     reply_id: options.replyToMessageId,
-                    telegramUploadNoticeMessageId: noticeId
+                    telegramUploadNoticeMessageId: noticeId,
+                    editMessageId: options.editMessageId,
+                    beforeFinalCommit: options.beforeFinalCommit,
                 }
             })
         }
@@ -4167,11 +4195,32 @@ export class TelegramBotClient extends AbstractClient {
         if (prepared.fileType === 'photo' && prepared.buff.length > 5 * 1024 * 1024) {
             prepared.fileType = 'document'
         }
+        const captionAbove = ['photo', 'video', 'animation'].includes(prepared.fileType)
         // This direct retry path also uploads multipart through pinned Telegraf.
         if(sendOptions.reply_parameters)sendOptions.reply_parameters = JSON.stringify(sendOptions.reply_parameters)
-        const send = async (caption?:string):Promise<{message_id:number}> => {
-            const extra = {...sendOptions,caption}
+        const send = async (caption?:string):Promise<{message_id:number, editedInPlace?: boolean}> => {
             const file = {source:prepared.buff,filename:prepared.filename}
+            if (options.editMessageId && prepared.fileType !== 'voice') {
+                await options.beforeFinalCommit?.()
+                try {
+                    const edited = await this.sendTelegramRequest<any>(chatId, () => client.telegram.editMessageMedia(
+                        chatId,
+                        options.editMessageId,
+                        undefined,
+                        {
+                            type: prepared.fileType,
+                            media: file,
+                            ...(caption !== undefined ? {caption, parse_mode: 'HTML'} : {}),
+                            ...(captionAbove && caption ? {show_caption_above_media: true} : {}),
+                        } as any,
+                        {reply_markup: {inline_keyboard: []}}
+                    ))
+                    return {message_id: Number(edited?.message_id) || options.editMessageId, editedInPlace: true}
+                } catch (editErr) {
+                    this.logger.warn(`Bot API 原地替换媒体消息失败，降级为发送新消息: fileName=${prepared.filename}, messageId=${options.editMessageId}, error=${(editErr as any)?.message || editErr}`)
+                }
+            }
+            const extra = {...sendOptions,caption,...(captionAbove && caption ? {show_caption_above_media: true} : {})}
             return this.sendTelegramRequest<{message_id: number}>(chatId, (): Promise<{message_id: number}> => {
                 if(prepared.fileType === 'photo')return client.telegram.sendPhoto(chatId,file,extra)
                 if(prepared.fileType === 'video')return client.telegram.sendVideo(chatId,file,extra)
@@ -4182,7 +4231,11 @@ export class TelegramBotClient extends AbstractClient {
         }
         if(options.caption === undefined)return send()
         return sendTelegramHtml(chatId,options.caption,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,send,()=>true,'botApi',
-            (sent,caption)=>this.sendTelegramRequest(chatId, () => client.telegram.editMessageCaption(chatId,sent.message_id,undefined,caption,{parse_mode:'HTML',reply_markup:sendOptions.reply_markup})))
+            (sent,caption)=>this.sendTelegramRequest(chatId, () => client.telegram.editMessageCaption(chatId,sent.message_id,undefined,caption,{
+                parse_mode:'HTML',
+                ...(captionAbove ? {show_caption_above_media: true} : {}),
+                reply_markup: (sent as any)?.editedInPlace ? {inline_keyboard: []} : sendOptions.reply_markup
+            } as any)))
     }
 
     private async editWechatMediaRetryMessage(

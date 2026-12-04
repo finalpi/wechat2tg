@@ -158,6 +158,14 @@ export class TransferProgressTracker {
         })
     }
 
+    /** Stop accepting further progress edits and wait for any in-flight edit without deleting the message (e.g. before in-place media replacement). */
+    public async stopWithoutDelete(): Promise<void> {
+        this.closed = true
+        if (this.inFlight) {
+            await this.inFlight.catch(() => undefined)
+        }
+    }
+
     /** Wait for any in-flight Telegram edit and delete the progress message cleanly. */
     public async finishSuccess(): Promise<boolean> {
         this.closed = true

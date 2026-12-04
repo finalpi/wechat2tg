@@ -162,3 +162,29 @@ test('TransferProgressTracker awaits in-flight edit before auto-deleting and sho
   await errTracker.finishFailure('发送失败: test')
   assert.deepEqual(errEvents, [['send', '发送失败: test']])
 })
+
+test('TransferProgressTracker.stopWithoutDelete waits for in-flight edit and never deletes', async () => {
+  let releaseEdit
+  const events = []
+  const tracker = new TransferProgressTracker({
+    chatId: 42,
+    existingMessageId: 500,
+    now: () => 5000,
+    editMessage: async (id, text) => {
+      events.push(['edit-start', id, text])
+      await new Promise(resolve => { releaseEdit = resolve })
+      events.push(['edit-done', id, text])
+    },
+    deleteMessage: async id => { events.push(['delete', id]) },
+  })
+  tracker.update('dl', 0, 'dl 0%', true)
+  const stopPromise = tracker.stopWithoutDelete()
+  assert.equal(events.length, 1)
+  releaseEdit()
+  await stopPromise
+  tracker.update('dl', 50, 'dl 50%', true)
+  assert.deepEqual(events, [
+    ['edit-start', 500, 'dl 0%'],
+    ['edit-done', 500, 'dl 0%'],
+  ])
+})
