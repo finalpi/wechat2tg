@@ -20,7 +20,6 @@ import {AbstractClient} from '../base/BaseClient'
 import BaseMessage from '../base/BaseMessage'
 import {ClientFactory} from './factory/ClientFactory'
 import {Configuration} from '../entity/Configuration'
-import {SimpleMessageSendQueueHelper} from '../util/SimpleMessageSendQueueHelper'
 import {MessageSender, Option} from '../message/MessageSender'
 import {SenderFactory} from '../message/SenderFactory'
 import {FormatUtils} from '../util/FormatUtils'
@@ -28,7 +27,6 @@ import {messageIdentityKind} from '../util/MessageTemplates'
 import {splitTelegramHtml} from '../util/WechatCustomEmoji'
 import {renderTelegramHtml as renderWechatCustomEmojiHtml,sendTelegramHtml,telegramDisplay,replyDirectoryText,useRichDirectory} from '../util/TelegramPresentation'
 import {TelegramEmojiProbe} from '../util/TelegramEmojiProbe'
-import {customEmojiRejected} from '../util/TelegramDisplayPolicy'
 import {handleTelegramDisplayCommand} from '../util/TelegramDisplayCommand'
 import {Message} from '../entity/Message'
 import {MessageService} from '../service/MessageService'
@@ -2146,7 +2144,7 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private async showDirectoryPage(ctx: Context, kind: DirectoryKind, query: string, page: number, edit: boolean, compatibility = false,
-        context: {roomId?: string; parentToken?: string} = {}) {
+        context: {roomId?: string; parentToken?: string; boundName?: string} = {}) {
         if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) {
             await replyDirectoryText(ctx, this.i18n.t('login.please_login_wx'))
             return
@@ -2169,7 +2167,7 @@ export class TelegramBotClient extends AbstractClient {
                         avatarUrl: member.avatarUrl || avatars.get(member.wxId)}))
                 const rooms = await WxRoomRepository.getInstance().getAll()
                 const room = rooms.find(row => row.chatroomId === context.roomId)
-                notice = (room?.remark || room?.nickName || context.roomId) + '\n' + context.roomId
+                notice = (room?.remark || room?.nickName || context.boundName || context.roomId) + '\n' + context.roomId
             } else if (kind === 'ro' || kind === 'gr') {
                 const repository = WxRoomRepository.getInstance()
                 const rooms = query ? await repository.getByNickNameOrRemark(query) : await repository.getAll()
@@ -2207,20 +2205,23 @@ export class TelegramBotClient extends AbstractClient {
         }
     }
 
-    private async showContactDetails(ctx: Context, state: DirectoryState, wxId: string, selectedName: string) {
-        const markup = {inline_keyboard: [[this.getDirectoryPager().backButton(state.token,
-            (key, params) => this.translateDirectory(key, params))]]}
+    private async showContactDetails(ctx: Context, state: DirectoryState | null, wxId: string, selectedName: string) {
+        const initialScope = JSON.stringify(this.directoryScope(ctx))
+        const stillInScope = () => state ? this.getDirectoryPager().resolve(this.directoryScope(ctx), 'dl:' + state.token + ':b')
+            : initialScope === JSON.stringify(this.directoryScope(ctx))
+        const markup = state ? {inline_keyboard: [[this.getDirectoryPager().backButton(state.token,
+            (key, params) => this.translateDirectory(key, params))]]} : undefined
         const reply = (text: string) => replyDirectoryText(ctx, text, markup)
         if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) {
             await reply(this.i18n.t('login.please_login_wx'))
             return
         }
         const contact = await WxContactRepository.getInstance().getByUserName(wxId)
-        if (!this.getDirectoryPager().resolve(this.directoryScope(ctx), 'dl:' + state.token + ':b')) {
+        if (!stillInScope()) {
             await reply(this.i18n.t('pagination.expired'))
             return
         }
-        if (!contact && state.kind !== 'gm') {
+        if (!contact && state && state.kind !== 'gm') {
             await reply(this.i18n.t('pagination.selection_unavailable'))
             return
         }
@@ -2232,7 +2233,8 @@ export class TelegramBotClient extends AbstractClient {
             lines.push(this.i18n.t('directory.' + key) + '：' + (points.length > 200 ? points.slice(0, 199).join('') + '…' : clean))
         }
         field('wxid', wxId)
-        if (state.kind === 'gm') field('group_nickname', selectedName)
+        if (state?.kind === 'gm') field('group_nickname', selectedName)
+        if (!state && selectedName && selectedName !== wxId && selectedName !== contact?.nickName && selectedName !== contact?.remark) field('bound_name', selectedName)
         field('nickname', contact?.nickName)
         field('remark', contact?.remark)
         field('alias', contact?.alias)
@@ -2242,7 +2244,7 @@ export class TelegramBotClient extends AbstractClient {
         field('region', [contact?.country, contact?.province, contact?.city].filter(Boolean).join(' / '))
         field('signature', contact?.signature)
         field('description', contact?.description)
-        const member = state.kind === 'gm' ? state.items.find(item => item.action === wxId) : undefined
+        const member = state?.kind === 'gm' ? state.items.find(item => item.action === wxId) : undefined
         const avatarUrl = [member?.avatarUrl, contact?.smallHeadImgUrl, contact?.bigHeadImgUrl]
             .find(url => typeof url === 'string' && allowedAvatarURL(url))
         let avatar: {image: Buffer; label: string} | undefined
@@ -2253,7 +2255,7 @@ export class TelegramBotClient extends AbstractClient {
         // Avatar generation may involve a network read. Recheck account/scope
         // before publishing any profile data after that asynchronous boundary.
         if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin
-            || !this.getDirectoryPager().resolve(this.directoryScope(ctx), 'dl:' + state.token + ':b')) {
+            || !stillInScope()) {
             await reply(this.i18n.t('pagination.expired'))
             return
         }
@@ -2367,11 +2369,7 @@ export class TelegramBotClient extends AbstractClient {
             if (ctx.chat?.type === 'private' && ctx.from?.id === settings.chatId) await this.configureMiniAppMenu(settings.chatId)
         })
 
-        bot.help((ctx) => ctx.replyWithMarkdownV2(`${this.i18n.t('help.title')}
-
-${this.i18n.t('help.description')}
-
-${this.i18n.t('help.instructions')}`))
+        bot.help(ctx => replyDirectoryText(ctx, TgCommandHelper.helpText()))
 
         bot.command('login', async ctx => {
             if (ctx.chat && ctx.chat.type.includes('group')) {
@@ -2623,6 +2621,24 @@ ${this.i18n.t('help.instructions')}`))
         bot.command('official', ctx => this.showContactList(ctx, ctx.payload.trim(), true))
 
         bot.command('room', ctx => this.showDirectoryPage(ctx, 'ro', ctx.payload.trim(), 1, false))
+
+        bot.command(['info','member'], async ctx => {
+            if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) return replyDirectoryText(ctx, this.i18n.t('login.please_login_wx'))
+            try {
+                const scope = this.directoryScope(ctx)
+                const binding = ctx.chat?.type.includes('group') ? await this.bindGroupService.resolveTelegram(ctx.chat.id, this.currentThread(ctx)) : undefined
+                if (JSON.stringify(scope) !== JSON.stringify(this.directoryScope(ctx))) return replyDirectoryText(ctx, this.i18n.t('pagination.expired'))
+                if (!binding?.wxId) return replyDirectoryText(ctx, this.i18n.t('directory.no_binding'))
+                if (binding.type === 1) {
+                    await this.showDirectoryPage(ctx, 'gm', '', 1, false, false, {roomId: binding.wxId, boundName: binding.name})
+                } else {
+                    await this.showContactDetails(ctx, null, binding.wxId, binding.name)
+                }
+            } catch (error) {
+                this.logger?.warn('Bound profile unavailable', error?.code || error?.name)
+                await replyDirectoryText(ctx, this.i18n.t('pagination.unavailable'))
+            }
+        })
 
         // Read-only browsing never enters the existing bind/create selection path.
         bot.command('contacts', async ctx => {

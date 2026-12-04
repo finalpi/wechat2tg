@@ -1,5 +1,10 @@
 # v6：单分支、双发行通道
 
+## 开发预览：v6.1.1-dev.17
+
+- 新增 / Added：`/info`（别名 `/member`）只读查看当前绑定的个人资料或微信群及成员。Show the bound contact or group and its members in the current Telegram chat or topic.
+- 修正 / Fixed：`/help` 与命令菜单共用分类与说明，区分查资料、绑定、转发方向及解散 Telegram 群。Help and the command menu now distinguish lookup, binding, forwarding direction and group deletion.
+
 ## 开发预览：v6.1.1-dev.16
 
 - 镜像瘦身：剥离 Node、SQLite、SILK 调试符号，移除未使用的浏览器包、测试文件与编译产物。发布时对新镜像层使用 gzip 9，保留现有功能和 gzip 客户端兼容性。

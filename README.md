@@ -310,6 +310,7 @@ Disable the bot's privacy mode. Open BotFather, enter `/mybots`, select your bot
 
 - `/contacts [name or remark]`: Read-only contact directory. Select a name to view cached WeChat ID, username, remark, region, signature and other available details; pagination and Back preserve your position. Never binds or creates groups. Without arguments in a Telegram group/topic bound to an individual contact, shows that contact directly (also with `/contacts@your_bot`). An explicit search still opens the list.
 
+- `/info` (alias `/member`): Show the WeChat contact or group bound to this Telegram chat or topic. Groups include their ID and a paginated member list; an unbound chat does not open the address book.
 - `/members [group name or remark]`: Select a WeChat group, browse its members and open member details. Supports pagination and returning to the original group list. Without arguments in a bound Telegram group or topic, opens the corresponding WeChat group directly. Only known profile fields are displayed.
 
 - `/revoke`: Revoke message (reply to the message to be revoked)
@@ -324,7 +325,7 @@ Disable the bot's privacy mode. Open BotFather, enter `/mybots`, select your bot
 
 - `/unbind`: Unbind WeChat group or WeChat user (only supported in group usage)
 
-- `/quit`: Exit and disband group
+- `/quit`: Delete and unbind the Telegram group, not the WeChat group. To keep the Telegram group, use `/unbind`.
 
 Contact, official-account, and group searches also support bot mentions in groups:
 

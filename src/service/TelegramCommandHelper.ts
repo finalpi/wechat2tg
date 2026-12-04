@@ -3,41 +3,27 @@ import {LogUtils} from '../util/LogUtil'
 import {initBot} from '../util/PageHelper'
 import I18n from '../i18n'
 
+// The Telegram menu and /help use the same order and localized descriptions.
+const sections = {
+    lookup: ['info', 'contacts', 'members'],
+    bind: ['user', 'room', 'official', 'update'],
+    relay: ['message', 'forward', 'revoke', 'location'],
+    social: ['add', 'getqr', 'ai', 'solitaire', 'join', 'moments', 'savemoments'],
+    settings: ['start', 'login', 'relogin', 'settings', 'display', 'help'],
+    removal: ['unbind', 'quit', 'logout'],
+}
+
 export default class TgCommandHelper {
+    public static helpText() {
+        const i18n = I18n.getInstance()
+        return Object.entries(sections).map(([section, names]) => [
+            i18n.t('commands.' + section), ...names.map(name => `/${name} — ${i18n.t('command.' + name)}`),
+        ].join('\n')).join('\n\n')
+    }
 
     public static setCommand(bot: Telegraf) {
         const i18n = I18n.getInstance()
-
-        const commands = [
-            {command: 'help', description: i18n.t('command.help')},
-            {command: 'start', description: i18n.t('command.start')},
-            {command: 'login', description: i18n.t('command.login')},
-            {command: 'logout', description: i18n.t('command.logout')},
-            // {command: 'flogin', description: i18n.t('command.flogin')},
-            {command: 'update', description: i18n.t('command.update')},
-            {command: 'add', description: i18n.t('command.add')},
-            {command: 'message', description: i18n.t('command.message')},
-            {command: 'forward', description: i18n.t('command.forward')},
-            {command: 'location', description: i18n.t('command.location')},
-            {command: 'revoke', description: i18n.t('command.revoke')},
-            {command: 'settings', description: i18n.t('command.settings')},
-            {command: 'display', description: i18n.t('command.display')},
-            {command: 'ai', description: i18n.t('command.ai')},
-            {command: 'user', description: i18n.t('command.user')},
-            {command: 'official', description: i18n.t('command.official')},
-            {command: 'room', description: i18n.t('command.room')},
-            {command: 'solitaire', description: i18n.t('command.solitaire')},
-            {command: 'join', description: i18n.t('command.join')},
-            {command: 'contacts', description: i18n.t('command.contacts')},
-            {command: 'moments', description: i18n.t('command.moments')},
-            {command: 'savemoments', description: i18n.t('command.savemoments')},
-            {command: 'members', description: i18n.t('command.members')},
-            {command: 'relogin', description: i18n.t('command.relogin')},
-            {command: 'getqr', description: i18n.t('command.getqr')},
-            {command: 'unbind', description: i18n.t('command.unbind')},
-            {command: 'quit', description: i18n.t('command.quit')},
-        ]
-
+        const commands = Object.values(sections).flat().map(command => ({command, description: i18n.t('command.' + command)}))
         bot.telegram.setMyCommands(commands).then(r => {
             LogUtils.debugLog().debug('set commands success %s', r)
         })

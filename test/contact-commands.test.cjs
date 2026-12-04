@@ -272,7 +272,7 @@ for (const [command, prefix, rows] of [['user', 'us', people], ['official', 'of'
     assert.deepEqual(actions(f, f.edits[1]), rows.slice(30).map(c => c.userName))
     assert.equal(f.edits[1].rich_message, undefined)
     assert.equal(f.edits[1].options.parse_mode, 'HTML')
-    if (command === 'official') assert(f.menus.some(c => c.command === command && c.description === '查看公众号'))
+    if (command === 'official') assert(f.menus.some(c => c.command === command && c.description === zh['command.official']))
   })
 }
 
@@ -1139,6 +1139,47 @@ test('/members in a bound topic resolves the exact topic and displays that WeCha
   assert.match(resultText(f.replies.at(-1)), /好友昵称/)
   assert.match(resultText(f.replies.at(-1)), /真实微信号/)
   assert.equal(f.bindings.length + f.creations.length, 0)
+})
+
+test('/info shows only the bound person, even with incomplete directory data', async () => {
+  for (const contacts of [people, []]) {
+    const f = fixture({contacts, topic: {type: 0, wxId: 'wxid_5', name: '绑定名称'}})
+    await f.command('/info@test_bot', 'supergroup')
+    const text = resultText(f.replies.at(-1))
+    assert.match(text, /wxid_5/); assert.match(text, /绑定名称/)
+    if (contacts.length) assert.match(text, /用户5/)
+    assert.equal(f.selected.length + f.bindings.length + f.creations.length, 0)
+  }
+})
+
+test('/info resolves the current topic and includes its room identity and member pages', async () => {
+  const f = fixture({members: groupMembers})
+  const context = {type: 'supergroup', threadId: 88}
+  f.hooks.telegramBinding = async (_, threadId) => {
+    assert.equal(threadId, 88); return {type: 1, wxId: 'bound@chatroom', name: '绑定群名'}
+  }
+  await f.command('/info', context)
+  const first = f.replies.at(-1)
+  assert.match(first.text, /绑定群名/); assert.match(first.text, /bound@chatroom/)
+  await f.action(button(first, ':p:2'), context)
+  assert.equal(f.resolve(dataButtons(f.edits.at(-1))[0].callback_data, context).item.action, 'member_30')
+})
+
+test('/member aliases /info; help and the menu share the same public commands', async () => {
+  const f = fixture({topic: {type: 0, wxId: 'wxid_5'}, contacts: people})
+  await f.command('/member', 'supergroup')
+  assert.match(resultText(f.replies.at(-1)), /wxid_5/)
+  await f.command('/help')
+  const text = resultText(f.replies.at(-1))
+  assert.equal(f.menus[0].command, 'info')
+  for (const {command,description} of f.menus) assert(text.includes(`/${command} — ${description}`))
+})
+
+test('/info without a binding does not open the directory', async () => {
+  const f = fixture({contacts: people})
+  await f.command('/info', 'supergroup')
+  assert.equal(resultText(f.replies.at(-1)), zh['directory.no_binding'])
+  assert(!f.events.includes('repository'))
 })
 
 test('member compatibility mode retains the room and group return across navigation', async () => {
