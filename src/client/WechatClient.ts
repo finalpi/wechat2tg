@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import {Emoji, Voice, WxBot} from 'wx2tg-puppet'
+import {loginApi} from 'wx2tg-puppet/dist/api/LoginApi'
 import {Message as WxMessage} from 'wx2tg-puppet'
 import {ConfigurationService} from '../service/ConfigurationService'
 import QRCode from 'qrcode'
@@ -132,7 +133,13 @@ export class WeChatClient extends AbstractClient {
     }
 
     private markWechatRejection(error:any){
-        if(error && typeof error === 'object' && (error.code === 'wechatSendRejected' || /(?:发送|上传)(?:文本|图片|文件|引用|语音|视频|表情)(?:消息)?失败[:：]/.test(String(error.message || '')) || (error.response?.status >= 400 && error.response?.status < 500)))error.deliveryRejected = true
+        const msg = String(error?.message || '')
+        if(error && typeof error === 'object' && (error.code === 'wechatSendRejected' || /(?:发送|上传)(?:文本|图片|文件|引用|语音|视频|表情)(?:消息)?失败[:：]/.test(msg) || (error.response?.status >= 400 && error.response?.status < 500)))error.deliveryRejected = true
+        if (/用户可能退出|已退出登录|未找到登录信息|登录上下文不存在|登录.*(?:失效|过期)/.test(msg)) {
+            this.hasLogin = false
+            this.loginReady = undefined
+            loginEvent('session-expired-on-send', {source: 'bridge'})
+        }
         return error
     }
 
@@ -210,7 +217,9 @@ export class WeChatClient extends AbstractClient {
         // Callback mode can deliver messages before start() resolves.
         this.startTime = Math.floor(Date.now() / 1000)
         this.client.start().then(async () => {
-            getGeWeChatDataSource().initialize().then(() => {
+            const ds = getGeWeChatDataSource()
+            const ready = ds.isInitialized ? Promise.resolve() : ds.initialize()
+            ready.then(() => {
                 this.logger.info('DataSource initialized')
                 messageEvents?.publish({type: 'status'})
                 messageEvents?.publish({type: 'contacts'})
@@ -284,7 +293,44 @@ export class WeChatClient extends AbstractClient {
 
     async logout(): Promise<boolean> {
         this.hasLogin = false
+        this.loginReady = undefined
         return true
+    }
+
+    /** Probe wx2tg-server with HeartBeat to verify whether a locally "logged-in"
+     * session is actually still alive or was silently kicked offline. */
+    async isSessionAlive(): Promise<boolean> {
+        if (!this.hasLogin || !this._wxInfo?.wxid) return false
+        try {
+            const heartbeat = (await loginApi.HeartBeat(this._wxInfo.wxid))?.data as {
+                Success?: boolean; Code?: number; Message?: string;
+                Data?: {BaseResponse?: {ret?: number}; baseResponse?: {ret?: number}};
+            } | undefined
+            const native = heartbeat?.Data?.BaseResponse ?? heartbeat?.Data?.baseResponse
+            if (heartbeat?.Success === true && heartbeat.Code === 0 && native?.ret === 0) {
+                return true
+            }
+            // Explicit non-active response from wx2tg-server proves the session is gone.
+            if (heartbeat && typeof heartbeat === 'object') {
+                this.hasLogin = false
+                this.loginReady = undefined
+                loginEvent('session-probe-expired', {source: 'bridge', code: heartbeat.Code})
+                return false
+            }
+        } catch {
+            // Transient network error does not prove logout; let /login force override.
+        }
+        return true
+    }
+
+    async resetForRelogin(clearCache = false): Promise<void> {
+        this.qrDelivery?.cancel()
+        this.scanMsgId = undefined
+        this.hasLogin = false
+        this.loginReady = undefined
+        if (clearCache && typeof this.client?.clearCache === 'function') {
+            await this.client.clearCache().catch(() => undefined)
+        }
     }
 
     async sendMessage(message: BaseMessage): Promise<boolean> {

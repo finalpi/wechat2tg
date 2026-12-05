@@ -14,7 +14,7 @@ const deliveryModule = require('../dist/util/DirectoryPageDelivery')
 function load(file, dependencies) {
   const exports = {}
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist', file), 'utf8'), {
-    exports, console, Buffer,
+    exports, console, Buffer, process,
     require: name => dependencies[name] || {},
   })
   return exports
@@ -1280,4 +1280,44 @@ test('very long Unicode profile fields stay below Telegram limits without broken
   assert(detail.length < 4096)
   assert(detail.includes('…'))
   assert.equal(detail, Buffer.from(detail).toString('utf8'))
+})
+
+test('/login probes stale sessions, supports /login force, and /relogin falls back to QR when loginTwice fails', async () => {
+  const f = fixture()
+  let loginCalls = 0, resetCalls = [], alive = true, twice = false
+  f.wxClient.hasLogin = true
+  f.wxClient.isSessionAlive = async () => alive
+  f.wxClient.resetForRelogin = async clear => {resetCalls.push(clear); f.wxClient.hasLogin = false}
+  f.wxClient.loginSuccess = async () => undefined
+  f.wxClient.client.loginTwice = async () => twice
+  f.client.configurationService = {getConfig: async () => ({chatId: 456}), saveConfig: async () => undefined}
+  f.client.configureMiniAppMenu = async () => undefined
+  f.client.loginWechatClient = () => {loginCalls++}
+  f.client.loginUserClient = () => {loginCalls++}
+
+  // Alive session blocks plain /login with guidance
+  await f.command('/login')
+  assert.equal(f.replies.at(-1).text, zh['login.already_logged_in'])
+  assert.equal(loginCalls, 0)
+
+  // Stale session (HeartBeat expired) automatically resets and triggers login
+  alive = false
+  await f.command('/login')
+  assert.deepEqual(resetCalls, [false])
+  assert.equal(loginCalls, 1)
+
+  // /login force overrides even when alive=true and clears cache
+  f.wxClient.hasLogin = true
+  alive = true
+  await f.command('/login force')
+  assert.deepEqual(resetCalls, [false, true])
+  assert.equal(loginCalls, 2)
+
+  // /relogin never blocks on stale hasLogin; falls back to QR when loginTwice fails
+  f.wxClient.hasLogin = true
+  twice = false
+  await f.command('/relogin')
+  assert.deepEqual(resetCalls, [false, true, true])
+  assert.equal(f.replies.at(-1).text, zh['login.relogin_fallback_qr'])
+  assert.equal(loginCalls, 3)
 })

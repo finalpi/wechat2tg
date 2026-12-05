@@ -1,6 +1,7 @@
 const enUS = {
   'login.welcome': 'Please enter /login to log in, or enter /help to view help\nPlease note that after executing /login, you will be the owner of this bot',
-  'login.already_logged_in': 'Already logged in, please do not log in repeatedly',
+  'login.already_logged_in': 'Already logged in. If the session is offline, send /relogin to reconnect or /login force to scan a new QR code.',
+  'login.relogin_fallback_qr': 'Secondary login failed. Clearing stale session and requesting a fresh QR code…',
   'login.success': 'Telegram client login successful!',
   'login.failed': 'Login failed',
   'login.group_not_allowed': 'This command cannot be used in groups',

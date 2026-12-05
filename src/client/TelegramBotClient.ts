@@ -2540,9 +2540,18 @@ export class TelegramBotClient extends AbstractClient {
             if (ctx.chat && ctx.chat.type.includes('group')) {
                 return ctx.reply(this.i18n.t('login.group_not_allowed'))
             }
-            const wxClient = TelegramBotClient.getSpyClient('wxClient')
+            const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined
+            const force = /^(?:force|-f|--force)$/i.test((ctx.payload || '').trim())
             if (wxClient && wxClient.hasLogin) {
-                return ctx.reply(this.i18n.t('login.already_logged_in'))
+                const alive = force ? false : (typeof wxClient.isSessionAlive === 'function' ? await wxClient.isSessionAlive() : true)
+                if (alive) {
+                    return ctx.reply(this.i18n.t('login.already_logged_in'))
+                }
+                if (typeof wxClient.resetForRelogin === 'function') {
+                    await wxClient.resetForRelogin(force)
+                } else {
+                    wxClient.hasLogin = false
+                }
             }
             // 首次登录设置主人 chatId
             const config = await this.configurationService.getConfig()
@@ -2563,19 +2572,35 @@ export class TelegramBotClient extends AbstractClient {
         })
 
         bot.command('relogin', async ctx => {
-            const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
-
-            if (wxClient && wxClient.hasLogin) {
-                return ctx.reply(this.i18n.t('login.already_logged_in'))
+            if (ctx.chat && ctx.chat.type.includes('group')) {
+                return ctx.reply(this.i18n.t('login.group_not_allowed'))
             }
+            const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined
             if (!wxClient?.client) {
+                const userClient = TelegramBotClient.getSpyClient('userMTPClient')
+                if (userClient && userClient.hasLogin) {
+                    this.loginWechatClient()
+                    return
+                }
                 return ctx.reply(this.i18n.t('login.failed'))
             }
-            const status = await wxClient.client.loginTwice()
+            let status = false
+            try {
+                status = Boolean(await wxClient.client.loginTwice())
+            } catch {
+                status = false
+            }
             if (status) {
+                wxClient.hasLogin = true
                 await wxClient.loginSuccess()
             } else {
-                return ctx.reply(this.i18n.t('login.failed'))
+                if (typeof wxClient.resetForRelogin === 'function') {
+                    await wxClient.resetForRelogin(true)
+                } else {
+                    wxClient.hasLogin = false
+                }
+                await ctx.reply(this.i18n.t('login.relogin_fallback_qr'))
+                this.loginWechatClient()
             }
         })
 
