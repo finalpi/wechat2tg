@@ -633,6 +633,7 @@ export class TelegramBotClient extends AbstractClient {
         const totalSize = message.file.fileSize ?? message.file.file.length
         const noticeId: number | undefined = message.param?.telegramUploadNoticeMessageId
         const editMessageId: number | undefined = message.param?.editMessageId
+        const editTargetIsMedia = Boolean(message.param?.editTargetIsMedia)
         const beforeFinalCommit: (() => Promise<void>) | undefined = message.param?.beforeFinalCommit
         const uploadStartedAt = Date.now()
         let editedInPlace = false
@@ -655,7 +656,7 @@ export class TelegramBotClient extends AbstractClient {
                             uploadSource,
                             progressCallback
                         )
-                        if (editMessageId) {
+                        if (editMessageId && editTargetIsMedia) {
                             await beforeFinalCommit?.()
                             try {
                                 const edited = await botMTPClient.client.editMessage(inputPeer, {
@@ -663,10 +664,13 @@ export class TelegramBotClient extends AbstractClient {
                                     file: uploadedFile,
                                     text: caption || '',
                                     parseMode: 'html',
-                                    forceDocument: true,
+                                    forceDocument: !isStreamingVideo,
                                 })
-                                editedInPlace = true
-                                return edited?.id ? edited : {id: editMessageId}
+                                if (edited?.media) {
+                                    editedInPlace = true
+                                    return edited?.id ? edited : {id: editMessageId}
+                                }
+                                this.logger.warn(`MTProto 原地替换未附带媒体，降级为发送新消息: fileName=${fileName}, messageId=${editMessageId}`)
                             } catch (editErr) {
                                 this.logger.warn(`MTProto 原地替换大文件消息失败，降级为发送新消息: fileName=${fileName}, messageId=${editMessageId}, error=${(editErr as any)?.message || editErr}`)
                             }
@@ -4285,9 +4289,7 @@ export class TelegramBotClient extends AbstractClient {
                 replyToMessageId,
                 storedMessage.threadId,
                 {
-                    editMessageId: statusMessageId || undefined,
                     noticeMessageId: statusMessageId || undefined,
-                    beforeFinalCommit: () => progress.stopWithoutDelete(),
                     onUploadProgress: (uploaded, total) => {
                         const effectiveTotal = total || totalUploadBytes
                         const pct = effectiveTotal > 0 ? Math.round((uploaded / effectiveTotal) * 100) : 0
@@ -4453,8 +4455,9 @@ export class TelegramBotClient extends AbstractClient {
             const sent = await this.sendWechatRetryFile(storedMessage.chatId, fileSource, {
                 retryWxMsgId: wxMsgId,
                 noticeMessageId: cardMessageId || undefined,
-                editMessageId: cardMessageId || undefined,
-                beforeFinalCommit: () => progress.stopWithoutDelete(),
+                editMessageId: isPhotoCard && cardMessageId ? cardMessageId : undefined,
+                editTargetIsMedia: isPhotoCard,
+                beforeFinalCommit: isPhotoCard ? () => progress.stopWithoutDelete() : undefined,
                 threadId: storedMessage.threadId,
                 conversationWxId: storedMessage.conversationWxId,
                 fileName: resolved.fileName,
@@ -4562,11 +4565,14 @@ export class TelegramBotClient extends AbstractClient {
                 transferredBytes: 0,
                 totalBytes: totalUploadBytes,
             }))
+            const retryMsg = ctx.callbackQuery?.message as any
+            const retryTargetIsMedia = Boolean(retryMsg?.photo || retryMsg?.video || retryMsg?.document || retryMsg?.animation)
             const sent = await this.sendWechatRetryFile(storedMessage.chatId, fileSource, {
                 retryWxMsgId:wxMsgId,
                 noticeMessageId:replyToMessageId,
-                editMessageId:replyToMessageId,
-                beforeFinalCommit: () => progress.stopWithoutDelete(),
+                editMessageId:retryTargetIsMedia ? replyToMessageId : undefined,
+                editTargetIsMedia:retryTargetIsMedia,
+                beforeFinalCommit: retryTargetIsMedia ? () => progress.stopWithoutDelete() : undefined,
                 threadId: storedMessage.threadId,
                 conversationWxId: storedMessage.conversationWxId,
                 fileName: filebox.name,
@@ -4647,6 +4653,7 @@ export class TelegramBotClient extends AbstractClient {
         replyToMessageId?: number
         noticeMessageId?: number
         editMessageId?: number
+        editTargetIsMedia?: boolean
         beforeFinalCommit?: () => Promise<void>
         useDedicatedUploadNotice?: boolean
         retryWxMsgId?: string
@@ -4686,6 +4693,7 @@ export class TelegramBotClient extends AbstractClient {
                     reply_id: options.replyToMessageId,
                     telegramUploadNoticeMessageId: noticeId,
                     editMessageId: options.editMessageId,
+                    editTargetIsMedia: options.editTargetIsMedia,
                     beforeFinalCommit: options.beforeFinalCommit,
                 }
             })

@@ -718,16 +718,14 @@ test('only the matching download button fetches once, updates status without blo
   assert.equal(calls,1)
   const textEdits = f.sent.filter(s=>s.method === 'editMessageText').map(s=>s.args[3])
   assert(textEdits.some(t=>t.includes('正在从微信下载')))
-  const mediaEdits = f.sent.filter(s=>s.method === 'editMessageMedia')
-  assert.equal(mediaEdits.length,1)
-  assert.equal(mediaEdits[0].args[1],900)
-  assert.equal(mediaEdits[0].args[3].type,'document')
-  assert.equal(mediaEdits[0].args[3].media.filename,'test.bin')
-  assert.equal(f.sent.filter(s=>s.method === 'sendDocument').length,0)
-  assert.equal(f.sent.filter(s=>s.method === 'deleteMessage').length,0)
+  const docSends = f.sent.filter(s=>s.method === 'sendDocument')
+  assert.equal(docSends.length,1)
+  assert.equal(docSends[0].args[1].filename,'test.bin')
+  assert.equal(f.sent.filter(s=>s.method === 'editMessageMedia').length,0)
+  assert.equal(f.sent.filter(s=>s.method === 'deleteMessage' && s.args[1] === 900).length,1)
 })
 
-test('wmr file retry keeps filename and size in status edits and replaces placeholder in place', async () => {
+test('wmr file retry keeps filename and size in status edits, sends document, and removes text placeholder', async () => {
   const f = fixture()
   const xml = '<msg><appmsg><type>6</type><title>Ovis-mac-arm64.dmg</title><appattach><totallen>1048576</totallen></appattach></appmsg></msg>'
   f.messages.stored = {...outbound(), wxMsgId: 'wx-2', source_text: xml, source_type: 'file', tgBotMsgId: 905, type: 0}
@@ -736,11 +734,13 @@ test('wmr file retry keeps filename and size in status edits and replaces placeh
   await f.action('wmr:wx-2', f.ctx(77, {message_id: 905, text: '上传状态未知\nOvis-mac-arm64.dmg\n请先检查 Telegram 是否已收到'}))
   const textEdits = f.sent.filter(s => s.method === 'editMessageText').map(s => s.args[3])
   assert(textEdits.some(t => t.includes('Ovis-mac-arm64.dmg') && t.includes('正在从微信下载')))
-  const mediaEdit = f.sent.find(s => s.method === 'editMessageMedia')
-  assert(mediaEdit && mediaEdit.args[1] === 905 && mediaEdit.args[3].media.filename === 'Ovis-mac-arm64.dmg')
+  const docSend = f.sent.find(s => s.method === 'sendDocument')
+  assert(docSend && docSend.args[1].filename === 'Ovis-mac-arm64.dmg')
+  assert.equal(f.sent.filter(s => s.method === 'editMessageMedia').length, 0)
+  assert.equal(f.sent.filter(s => s.method === 'deleteMessage' && s.args[1] === 905).length, 1)
 })
 
-test('chrfw merged chat history attachment shows download/upload progress bar and replaces placeholder in place', async () => {
+test('chrfw merged chat history attachment shows download/upload progress bar, sends document, and deletes text progress placeholder', async () => {
   const f = fixture()
   f.messages.stored = {...outbound(), wxMsgId: 'wx-chrfw', source_text: '<msg/>', source_type: 'chat_histroy', tgBotMsgId: 910, type: 0}
   f.client.findChatHistoryAttachment = async () => ({
@@ -758,9 +758,44 @@ test('chrfw merged chat history attachment shows download/upload progress bar an
   await f.action('chrfw:wx-chrfw:root:att-1', f.ctx(77, {message_id: 910}))
   const replies = f.sent.filter(s => s.method === 'reply').map(s => s.args[1])
   assert(replies.some(t => t.includes('report.pdf') && t.includes('正在从微信下载')))
-  const mediaEdit = f.sent.find(s => s.method === 'editMessageMedia')
-  assert(mediaEdit && mediaEdit.args[1] === 900 && mediaEdit.args[3].media.filename === 'report.pdf')
-  assert.equal(f.sent.filter(s => s.method === 'deleteMessage').length, 0)
+  const docSend = f.sent.find(s => s.method === 'sendDocument')
+  assert(docSend && docSend.args[1].filename === 'report.pdf')
+  assert.equal(f.sent.filter(s => s.method === 'editMessageMedia').length, 0)
+  assert.equal(f.sent.filter(s => s.method === 'deleteMessage' && s.args[1] === 900).length, 1)
+})
+
+test('chrfw large file (>50MB) uploads via MTProto sendFile and deletes text progress placeholder instead of text-only editMessage', async () => {
+  const f = fixture()
+  const largeSize = 60 * 1024 * 1024
+  f.messages.stored = {...outbound(), wxMsgId: 'wx-chrfw-big', source_text: '<msg/>', source_type: 'chat_histroy', tgBotMsgId: 912, type: 0}
+  f.client.findChatHistoryAttachment = async () => ({
+    id: 'att-big',
+    type: 'file',
+    title: 'archive.dmg',
+    fileName: 'archive.dmg',
+    payload: {dataLen: largeSize},
+  })
+  let mtEditCalls = 0
+  f.mt.client.session = {dcId: 5}
+  f.mt.client.getSender = async () => ({send: async () => undefined})
+  f.mt.client.editMessage = async () => { mtEditCalls++; return {id: 900} }
+  f.client.uploadLargeFileWithPriority = async (_client, name, _src, progressCb) => {
+    progressCb?.(0.5)
+    progressCb?.(1)
+    return {className: 'InputFileBig', name}
+  }
+  f.client.downloadChatHistoryAttachmentSource = async (_att, _stored, onProgress) => {
+    onProgress?.(largeSize, largeSize)
+    return {source: {filePath: '/tmp/synthetic-large.bin', size: largeSize}}
+  }
+  await f.action('chrfw:wx-chrfw-big:root:att-big', f.ctx(77, {message_id: 912}))
+  assert.equal(mtEditCalls, 0, 'must never call MTProto editMessage on a text-only progress message')
+  const mtFile = f.sent.find(s => s.method === 'mtFile')
+  assert(mtFile, 'expected MTProto sendFile delivery')
+  assert.equal(mtFile.args[1].file.name, 'archive.dmg')
+  assert.equal(mtFile.args[1].replyTo, 912)
+  assert.equal(mtFile.args[1].topMsgId, 77)
+  assert.equal(f.sent.filter(s => s.method === 'deleteMessage' && s.args[1] === 900).length, 1)
 })
 
 test('nested chat history chrw expansion and chrfw callback resolve multi-level nestedId (1 -> 1.2) for both file and animated emoji sticker', async () => {
@@ -817,11 +852,12 @@ test('nested chat history chrw expansion and chrfw callback resolve multi-level 
     'file:nested-installer.dmg',
     'emoji:900150983cd24fb0d6963f7d28e17f72.gif',
   ])
-  const mediaEdits = f.sent.filter(s => s.method === 'editMessageMedia')
-  assert.equal(mediaEdits.length, 2)
-  assert.equal(mediaEdits[0].args[3].type, 'document')
-  assert.equal(mediaEdits[0].args[3].media.filename, 'nested-installer.dmg')
-  assert.equal(mediaEdits[1].args[3].type, 'animation')
+  const docSend = f.sent.find(s => s.method === 'sendDocument')
+  const animSend = f.sent.find(s => s.method === 'sendAnimation')
+  assert(docSend && docSend.args[1].filename === 'nested-installer.dmg')
+  assert(animSend, 'expected nested animated GIF sticker sent via sendAnimation')
+  assert.equal(f.sent.filter(s => s.method === 'editMessageMedia').length, 0)
+  assert.equal(f.sent.filter(s => s.method === 'deleteMessage' && s.args[1] === 900).length, 2)
   const progressReplies = f.sent.filter(s => s.method === 'reply' && typeof s.args[1] === 'string' && s.args[1].includes('正在从微信下载'))
   assert.equal(progressReplies.length, 2)
   assert(progressReplies.every(r => r.args[2]?.message_thread_id === 77 && r.args[2]?.reply_parameters?.message_id === 916))
@@ -868,9 +904,10 @@ test('retry preserves stored destination after feature disable and forbidden sen
   f.client.wxTypeToTgFileType = () => 'document'
   f.client.editWechatMediaRetryMessage = async () => undefined
   await f.action('wmr:wx-1', f.ctx())
-  const edited = f.sent.find(s => s.method === 'editMessageMedia')
-  assert.equal(edited.args[0], chatId)
-  assert.equal(edited.args[1], 20)
+  const docSent = f.sent.find(s => s.method === 'sendDocument')
+  assert.equal(docSent.args[0], chatId)
+  assert.equal(docSent.args[2].message_thread_id, 77)
+  assert.equal(JSON.parse(docSent.args[2].reply_parameters).message_id, 20)
   const msg = outbound()
   await f.client.dealException({response: {error_code: 403}}, msg)
   assert.equal(msg.chatId, chatId)
