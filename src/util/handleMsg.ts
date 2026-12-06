@@ -69,7 +69,7 @@ export interface ChatHistoryEntry {
 
 export interface ChatHistoryAttachment {
   id: string
-  type: 'image' | 'file' | 'video'
+  type: 'image' | 'file' | 'video' | 'emoji'
   title: string
   fileName: string
   sourceName: string
@@ -201,6 +201,12 @@ export async function getChatHistory(
           chatContent = `[文件]${item.datatitle ? ` ${FormatUtils.escapeHtml(String(item.datatitle))}` : ''}`
         } else if (dataType === 19) {
           chatContent = `[${dataTypeName}]${item.datatitle ? ` ${FormatUtils.escapeHtml(String(item.datatitle))}` : ''}`
+        } else if (dataType === 37) {
+          const attachment = buildEmojiAttachment(item, index)
+          if (attachment) {
+            attachments.push(attachment)
+          }
+          chatContent = FormatUtils.escapeHtml(String(item.datadesc || '[动画表情]'))
         } else {
           chatContent = `[${dataTypeName || '不明'}]`
         }
@@ -224,7 +230,9 @@ export async function getChatHistory(
           justInsertedDay = true
         }
 
-        const imageFields = dataType === 2 ? {imageId: String(index + 1), isImageOnly: true} : {}
+        const visualAttachmentId = String(index + 1)
+        const hasInlineVisual = dataType === 2 || (dataType === 37 && attachments.some(a => a.id === visualAttachmentId))
+        const imageFields = hasInlineVisual ? {imageId: visualAttachmentId, isImageOnly: true} : {}
         if (standard) {
           const speakerHtml = name ? formatRecordSpeaker(config, identity) : ''
           const speakerDot = speakerMap.size > 1 && key ? SPEAKER_DOTS[speakerMap.get(key)!.index % SPEAKER_DOTS.length] : undefined
@@ -383,6 +391,44 @@ function buildVideoAttachment(item: any, index: number): ChatHistoryAttachment |
       dataId: String(item.dataid || index + 1),
       dataLen: Number.isFinite(size) && size > 0 ? size : 0,
       fullMd5: String(item.fullmd5 || '')
+    }
+  }
+}
+
+function buildEmojiAttachment(item: any, index: number): ChatHistoryAttachment | undefined {
+  const emoji = item.emojiitem
+  if (!emoji || typeof emoji !== 'object') {
+    return undefined
+  }
+  const cdnUrl = String(emoji.cdnurlstring || '').trim()
+  const encryptUrl = String(emoji.encrypturlstring || '').trim()
+  const tpUrl = String(emoji.tpurlstring || '').trim()
+  const authKey = String(emoji.authkey || '').trim()
+  const aesKey = String(emoji.aeskey || '').trim()
+  const md5 = String(emoji.md5 || item.fullmd5 || '').trim()
+  if (!cdnUrl && !(encryptUrl && aesKey) && !(tpUrl && aesKey)) {
+    return undefined
+  }
+  const width = Number(emoji.uiemoticonwidth || 0)
+  const height = Number(emoji.uiemoticonheight || 0)
+  const emoticonType = Number(emoji.uiemoticontype || 0)
+  const ext = emoticonType === 2 ? 'gif' : 'png'
+  return {
+    id: `${index + 1}`,
+    type: 'emoji',
+    title: String(item.datadesc || '表情'),
+    fileName: `${md5 || item.dataid || `emoji-${index + 1}`}.${ext}`,
+    sourceName: String(item.sourcename || ''),
+    payload: {
+      md5,
+      cdnUrl,
+      encryptUrl,
+      tpUrl,
+      authKey,
+      aesKey,
+      width: Number.isFinite(width) && width > 0 ? width : 0,
+      height: Number.isFinite(height) && height > 0 ? height : 0,
+      emoticonType: Number.isFinite(emoticonType) ? emoticonType : 0
     }
   }
 }

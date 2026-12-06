@@ -1,11 +1,16 @@
 import sharp from 'sharp'
 import {axiosInstance} from 'wx2tg-puppet/dist/utils/axiosInstance'
 import type {ChatHistoryAttachment,RecordLayout} from './handleMsg'
+import {downloadRecordEmojiBuffer} from './RecordEmoji'
 
 const MiB = 1024 * 1024
 
 // Automatic previews use one bounded request. Expensive chunked retries remain user-initiated.
 export async function loadRecordPreview(a:ChatHistoryAttachment,account:string):Promise<Buffer|undefined> {
+    if(a.type === 'emoji'){
+        const {buffer} = await downloadRecordEmojiBuffer(a.payload,{timeoutMs:5000,maxBytes:5 * MiB})
+        return sharp(buffer,{limitInputPixels:16000000}).timeout({seconds:3}).rotate().resize({width:512,height:512,fit:'inside',withoutEnlargement:true}).flatten({background:'white'}).jpeg({quality:85}).toBuffer()
+    }
     if(!account)return
     const p = a.payload
     const {data} = await axiosInstance.post('/Tools/CdnDownloadRecordItem',{Wxid:account,DataType:2,IsThumb:0,
@@ -130,7 +135,7 @@ export async function prepareRecordMessage(layout:RecordLayout,attachments:ChatH
     if(render(inline).length > 30000)return
     const rowImageIds = new Set(layout.rows.map(r=>r.imageId).filter(Boolean))
     const candidates = attachments.filter(a=>{
-        if(a.type !== 'image' || !/^\d+$/.test(a.id) || !rowImageIds.has(a.id))return false
+        if((a.type !== 'image' && a.type !== 'emoji') || !/^\d+$/.test(a.id) || !rowImageIds.has(a.id))return false
         const size = Number(a.payload?.dataLen)
         return !size || (Number.isSafeInteger(size) && size >= 1 && size <= 5 * MiB)
     }).slice(0,12)

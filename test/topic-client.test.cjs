@@ -92,6 +92,11 @@ function fixture(customEmojiEnabled = false) {
     '../util/WechatLocation': locationUtils,
     '../service/WechatVoiceButton': require('../dist/service/WechatVoiceButton'),
     '../util/WechatFileDownload': require('../dist/util/WechatFileDownload'),
+    '../util/RecordEmoji': require('../dist/util/RecordEmoji'),
+    '../util/TelegramRecordMessage': {
+      prepareRecordMessage: require('../dist/util/TelegramRecordMessage').prepareRecordMessage,
+      loadRecordPreview: async () => undefined,
+    },
     '../util/TransferProgress': require('../dist/util/TransferProgress'),
     '../util/WechatChannels': channelsDep,
     '../util/WechatFileNotice': require('../dist/util/WechatFileNotice'),
@@ -756,6 +761,70 @@ test('chrfw merged chat history attachment shows download/upload progress bar an
   const mediaEdit = f.sent.find(s => s.method === 'editMessageMedia')
   assert(mediaEdit && mediaEdit.args[1] === 900 && mediaEdit.args[3].media.filename === 'report.pdf')
   assert.equal(f.sent.filter(s => s.method === 'deleteMessage').length, 0)
+})
+
+test('nested chat history chrw expansion and chrfw callback resolve multi-level nestedId (1 -> 1.2) for both file and animated emoji sticker', async () => {
+  const {Message: RealWxMessage} = require('wx2tg-puppet')
+  const {getChatHistory: realGetChatHistory} = require('../dist/util/handleMsg')
+  const f = fixture()
+  // Minimal valid 2-frame animated GIF89a so prepareTelegramMedia preserves fileType='animation'
+  const gifBytes = Buffer.from([
+    0x47,0x49,0x46,0x38,0x39,0x61, 0x01,0x00,0x01,0x00, 0x80,0x00,0x00, 0xff,0xff,0xff, 0x00,0x00,0x00,
+    0x21,0xf9,0x04,0x04,0x0a,0x00,0x00,0x00,
+    0x2c,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00, 0x02,0x02,0x44,0x01,0x00,
+    0x21,0xf9,0x04,0x04,0x0a,0x00,0x00,0x00,
+    0x2c,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00, 0x02,0x02,0x4c,0x01,0x00,
+    0x3b,
+  ])
+  const escapeXml = xml => xml.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  const lvl2Xml = `<recordinfo><title>三层记录</title><datalist count="2"><dataitem datatype="8" dataid="f1"><sourcename>乙</sourcename><sourcetime>2026-12-06 10:02:00</sourcetime><datatitle>nested-installer.dmg</datatitle><cdndataurl>3057020100044b3049</cdndataurl><cdndatakey>00112233445566778899aabbccddeeff</cdndatakey><datasize>1048576</datasize><fullmd5>900150983cd24fb0d6963f7d28e17f72</fullmd5></dataitem><dataitem datatype="37" dataid="e2"><sourcename>甲</sourcename><sourcetime>2026-12-06 10:03:00</sourcetime><datadesc>[动画表情]</datadesc><emojiitem><md5>900150983cd24fb0d6963f7d28e17f72</md5><cdnurlstring>http://vweixinf.tc.qq.com/demo.gif</cdnurlstring><uiemoticontype>2</uiemoticontype></emojiitem></dataitem></datalist></recordinfo>`
+  const lvl1Xml = `<recordinfo><title>二层记录</title><datalist count="2"><dataitem datatype="1"><sourcename>甲</sourcename><sourcetime>2026-12-06 10:00:00</sourcetime><datadesc>先看内层</datadesc></dataitem><dataitem datatype="17"><sourcename>乙</sourcename><sourcetime>2026-12-06 10:01:00</sourcetime><datatitle>三层记录</datatitle><recordxml>${escapeXml(lvl2Xml)}</recordxml></dataitem></datalist></recordinfo>`
+  const rootRecordXml = `<recordinfo><title>顶层记录</title><datalist count="1"><dataitem datatype="17"><sourcename>甲</sourcename><sourcetime>2026-12-06 09:55:00</sourcetime><datatitle>二层记录</datatitle><recordxml>${lvl1Xml}</recordxml></dataitem></datalist></recordinfo>`
+  const parsedHistory = await realGetChatHistory(
+    RealWxMessage.getXmlToJson(rootRecordXml),
+    {type: () => RealWxMessage.Type.ChatHistroy, text: () => rootRecordXml},
+    RealWxMessage.Type,
+    RealWxMessage.getXmlToJson,
+  )
+  Object.assign(f.history, parsedHistory)
+
+  f.client.client = {telegram: f.ctx().telegram}
+  f.messages.stored = {...outbound(), wxMsgId: 'wx-nested-1', source_text: '<msg/>', source_type: 'chat_histroy', tgBotMsgId: 915, type: 0}
+  const seenTargets = []
+  f.client.downloadChatHistoryAttachment = async (att, _stored, onProgress) => {
+    seenTargets.push(`${att.type}:${att.fileName}`)
+    onProgress?.(512, 1024)
+    onProgress?.(1024, 1024)
+    return att.type === 'emoji' ? gifBytes : Buffer.from('nested-dmg-bytes')
+  }
+
+  // 1. Expand level-2 nested record ("1.2") via chrw and verify nested rich card exposes nested file & emoji buttons
+  await f.action('chrw:wx-nested-1:1.2', f.ctx(77, {message_id: 916}))
+  const richExpand = f.sent.find(s => s.method === 'callApi' && s.args[0] === 'sendRichMessage')
+  assert(richExpand, 'expected expanded nested chat history sendRichMessage call')
+  const btnData = Array.from(richExpand.args[1].reply_markup.inline_keyboard.flat(), b => `${b.text}|${b.callback_data}`)
+  assert.deepEqual(btnData, [
+    '下载文件 1|chrfw:wx-nested-1:1.2:1',
+    '下载表情 2|chrfw:wx-nested-1:1.2:2',
+  ])
+
+  // 2. Click download on level-2 nested file (nestedId = "1.2", attachmentId = "1")
+  await f.action('chrfw:wx-nested-1:1.2:1', f.ctx(77, {message_id: 916}))
+  // 3. Click download on level-2 nested emoji sticker (nestedId = "1.2", attachmentId = "2")
+  await f.action('chrfw:wx-nested-1:1.2:2', f.ctx(77, {message_id: 916}))
+
+  assert.deepEqual(seenTargets, [
+    'file:nested-installer.dmg',
+    'emoji:900150983cd24fb0d6963f7d28e17f72.gif',
+  ])
+  const mediaEdits = f.sent.filter(s => s.method === 'editMessageMedia')
+  assert.equal(mediaEdits.length, 2)
+  assert.equal(mediaEdits[0].args[3].type, 'document')
+  assert.equal(mediaEdits[0].args[3].media.filename, 'nested-installer.dmg')
+  assert.equal(mediaEdits[1].args[3].type, 'animation')
+  const progressReplies = f.sent.filter(s => s.method === 'reply' && typeof s.args[1] === 'string' && s.args[1].includes('正在从微信下载'))
+  assert.equal(progressReplies.length, 2)
+  assert(progressReplies.every(r => r.args[2]?.message_thread_id === 77 && r.args[2]?.reply_parameters?.message_id === 916))
 })
 
 test('wch callback updates photo preview card with progress bar and replaces it in place with playable video', async () => {

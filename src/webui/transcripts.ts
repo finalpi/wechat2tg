@@ -50,8 +50,8 @@ export async function parseTranscript(source:string):Promise<ParsedTranscript> {
         const raw=source?.recordinfo?.datalist?.dataitem,items=Array.isArray(raw)?raw:raw?[raw]:[]
         target.entries=items.map((item,index)=>{
             const id=String(index+1),code=Number(item.datatype)
-            const type=({1:'text',2:'image',3:'voice',4:'video',5:'link',8:'file',17:'record',19:'mini_app'})[code]||'unknown'
-            const entry:ChatHistoryEntry={id,sender:String(item.sourcename??'').slice(0,200),time:String(item.sourcetime??'').slice(0,60),type,text:String(code===1?item.datadesc??'':code===5||code===19?item.datatitle??'':'')}
+            const type=({1:'text',2:'image',3:'voice',4:'video',5:'link',8:'file',17:'record',19:'mini_app',37:'emoji'})[code]||'unknown'
+            const entry:ChatHistoryEntry={id,sender:String(item.sourcename??'').slice(0,200),time:String(item.sourcetime??'').slice(0,60),type,text:String(code===1?item.datadesc??'':code===5||code===19?item.datatitle??'':code===37?item.datadesc??'[动画表情]':'')}
             if(target.attachments.some(a=>a.id===id))entry.attachmentId=id
             const nestedId=path==='root'?id:`${path}.${id}`,child=target.nestedRecords.find(r=>r.id===nestedId)
             if(child){entry.nestedId=nestedId;annotate(item.recordxml,child,nestedId)}

@@ -60,6 +60,7 @@ import http from 'http'
 import {LogUtils} from '../util/LogUtil'
 import {ChatHistoryAttachment, getChatHistory, NestedChatHistory, RecordLayout} from '../util/handleMsg'
 import {prepareRecordMessage,loadRecordPreview} from '../util/TelegramRecordMessage'
+import {downloadRecordEmojiBuffer,sniffRecordEmojiImage} from '../util/RecordEmoji'
 import {MessageTypeUtils} from '../util/MessageTypeUtils'
 import {downloadWechatMedia,storedFileTalker,streamCdnRecordItem,type WechatMediaDownloadOptions} from '../util/WechatFileDownload'
 import {buildTransferProgressText, TransferProgressTracker} from '../util/TransferProgress'
@@ -3687,7 +3688,10 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private getAttachmentButtonText(attachment: ChatHistoryAttachment) {
-        return attachment.type === 'image' ? '下载图片' : attachment.type === 'video' ? '下载视频' : '下载文件'
+        if (attachment.type === 'image') return '下载图片'
+        if (attachment.type === 'video') return '下载视频'
+        if (attachment.type === 'emoji') return '下载表情'
+        return '下载文件'
     }
 
     private async sendRichRecord(stored:Message,path:string,layout:RecordLayout,attachments:ChatHistoryAttachment[],children:NestedChatHistory[],replyId?:number,wrap = (html:string)=>html):Promise<{message_id:number}|undefined> {
@@ -3819,11 +3823,20 @@ export class TelegramBotClient extends AbstractClient {
         onProgress?: (downloaded: number, total: number) => void,
         options?: WechatMediaDownloadOptions,
     ): Promise<{ source: Buffer | { filePath: string; size: number }; cleanup?: () => Promise<void> }> {
+        if (attachment.type === 'emoji') {
+            const downloaded = await downloadRecordEmojiBuffer(attachment.payload, {onProgress})
+            const ext = downloaded.ext || 'gif'
+            if (!attachment.fileName.toLowerCase().endsWith(`.${ext}`)) {
+                attachment.fileName = attachment.fileName.replace(/\.[^.]+$/, '') + `.${ext}`
+            }
+            return {source: downloaded.buffer}
+        }
+
         const wxConfig = await wxConfigService.get()
         const wxid = wxConfig?.wxid || ''
         const expectedSize = Number(attachment.payload.dataLen || 0)
 
-        const tryStreamRecordItem = async (body: Record<string, unknown>, md5?: string) => {
+        const tryStreamRecordItem = async (body: Record<string, unknown>, md5?: string, strictLargeFile = false) => {
             if (!config.BASE_API || expectedSize <= 0) return undefined
             try {
                 const streamed = await streamCdnRecordItem(config.BASE_API, body, {
@@ -3839,8 +3852,12 @@ export class TelegramBotClient extends AbstractClient {
                 if (streamed.buffer) {
                     return {source: streamed.buffer}
                 }
-            } catch {
-                // Fall back to standard JSON/chunk download below without leaking CDN credentials.
+            } catch (error) {
+                const msg = (error as any)?.message || String(error)
+                this.logger.warn(`聊天记录附件快速流式下载失败: type=${attachment.type}, size=${expectedSize}, reason=${msg}`)
+                if (msg.includes('通道忙') || (strictLargeFile && expectedSize > 20 * 1024 * 1024)) {
+                    throw error
+                }
             }
             return undefined
         }
@@ -3933,7 +3950,7 @@ export class TelegramBotClient extends AbstractClient {
                 IsThumb: 0,
                 Wxid: wxid
             }
-            const streamed = await tryStreamRecordItem(body, attachment.payload.fullMd5)
+            const streamed = await tryStreamRecordItem(body, attachment.payload.fullMd5, true)
             if (streamed) return streamed
             const buffer = await this.downloadRecordItemFileAttachment(attachment, wxid)
             onProgress?.(buffer.length, expectedSize || buffer.length)
@@ -4204,7 +4221,11 @@ export class TelegramBotClient extends AbstractClient {
             transferredBytes: 0,
             totalBytes: declaredSize > 0 ? declaredSize : undefined,
         })
-        const statusMessage = await ctx.reply(initialText)
+        const statusReplyOptions: any = {
+            ...(storedMessage.threadId ? {message_thread_id: storedMessage.threadId} : {}),
+            ...(replyToMessageId ? {reply_parameters: {message_id: replyToMessageId}} : {}),
+        }
+        const statusMessage = await ctx.reply(initialText, Object.keys(statusReplyOptions).length ? statusReplyOptions : undefined)
         const statusMessageId = Number(statusMessage?.message_id || 0)
         const progress = new TransferProgressTracker({
             chatId: ctx.chat.id,
@@ -4304,11 +4325,18 @@ export class TelegramBotClient extends AbstractClient {
             onUploadProgress?: (uploaded: number, total: number) => void
         },
     ) {
+        let fileType: 'animation' | 'document' | 'photo' | 'video' =
+            attachment.type === 'image' ? 'photo' : attachment.type === 'video' ? 'video' : 'document'
+        if (attachment.type === 'emoji') {
+            const sniffed = Buffer.isBuffer(fileSource) ? sniffRecordEmojiImage(fileSource) : undefined
+            fileType = sniffed?.ext === 'gif' ? 'animation' : 'photo'
+        }
+        const hideCaption = attachment.type === 'image' || attachment.type === 'emoji'
         return await this.sendWechatRetryFile(chatId, fileSource, {
             threadId,
             fileName: attachment.fileName,
-            fileType: attachment.type === 'image' ? 'photo' : attachment.type === 'video' ? 'video' : 'document',
-            caption: attachment.type === 'image' ? undefined : String(attachment.title ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+            fileType,
+            caption: hideCaption ? undefined : String(attachment.title ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
             replyToMessageId,
             editMessageId: progressOptions?.editMessageId,
             noticeMessageId: progressOptions?.noticeMessageId,

@@ -225,6 +225,7 @@ export async function streamCdnRecordItem(
     meta: {
         size: number
         md5?: string
+        preferBinary?: boolean
         onProgress?: (downloaded: number, total: number) => void
         streamToDir?: string
         streamThresholdBytes?: number
@@ -236,20 +237,31 @@ export async function streamCdnRecordItem(
         throw new Error('微信文件大小无效')
     }
     const md5 = typeof meta.md5 === 'string' && /^[0-9a-f]{32}$/i.test(meta.md5.trim()) ? meta.md5.trim() : undefined
+    const binary = Boolean(md5 && meta.preferBinary !== false)
     const streamThreshold = meta.streamThresholdBytes ?? DEFAULT_STREAM_TO_DISK_BYTES
     const useDiskStream = Boolean(meta.streamToDir && size > streamThreshold)
     let filePath: string | undefined
     try {
         const response = await axios.post<Readable>(baseURL.replace(/\/+$/, '') + '/Tools/CdnDownloadRecordItem', body, {
-            headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+            headers: {'Content-Type': 'application/json', Accept: binary ? 'application/octet-stream' : 'application/json'},
             timeout: 180000,
             signal: AbortSignal.timeout(600000),
             maxRedirects: 0,
             responseType: 'stream',
         })
+        const contentType = String(response.headers['content-type'] || '').split(';')[0].trim().toLowerCase()
+        const isOctetStream = binary && contentType === 'application/octet-stream'
+        if (isOctetStream && (response.status !== 200 || Number(response.headers['content-length']) !== size)) {
+            response.data.destroy()
+            throw new Error('微信文件长度不符')
+        }
         if (useDiskStream && meta.streamToDir) {
             filePath = path.join(meta.streamToDir, `wx-rec-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}.bin`)
-            await decodeFileResponseToFile(response.data, {size, md5, onProgress: meta.onProgress}, filePath)
+            if (isOctetStream && md5) {
+                await readBinaryFileToFile(response.data, size, md5, filePath, meta.onProgress)
+            } else {
+                await decodeFileResponseToFile(response.data, {size, md5, onProgress: meta.onProgress}, filePath)
+            }
             const savedPath = filePath
             return {
                 filePath: savedPath,
@@ -257,14 +269,24 @@ export async function streamCdnRecordItem(
                 cleanup: async () => { await fs.promises.unlink(savedPath).catch(() => undefined) },
             }
         }
+        if (isOctetStream && md5) {
+            const buffer = await readBinaryFile(response.data, size, md5, meta.onProgress)
+            return {buffer, size: buffer.length}
+        }
         const buffer = await decodeFileResponse(response.data, {size, md5, onProgress: meta.onProgress})
         return {buffer, size: buffer.length}
     } catch (error) {
         if (filePath) await fs.promises.unlink(filePath).catch(() => undefined)
         if (axios.isAxiosError(error)) {
             error.response?.data?.destroy?.()
+            if (binary && error.response?.status === 503) {
+                throw new Error('微信文件下载通道忙，请稍后重试')
+            }
         }
-        throw error
+        if (error instanceof Error && error.message.startsWith('微信文件')) {
+            throw new Error(error.message)
+        }
+        throw new Error('微信聊天记录附件下载失败或数据不完整')
     }
 }
 
