@@ -82,6 +82,13 @@ import {handleRedPacketCallback} from '../service/RedPacketTelegram'
 import {loadRedPacketCover} from '../util/RedPacketCover'
 import {prepareTelegramMedia} from '../util/TelegramMedia'
 import {getWechatQrCode} from '../service/WechatQrCodeService'
+import {
+    followOfficialAccount,
+    OfficialFollowError,
+    ResolvedOfficialAccount,
+    resolveOfficialAccountFromQr,
+    sendTextToOfficialAccount,
+} from '../service/WechatOfficialFollowService'
 import {ensureDefaultBotAvatar} from '../service/TelegramBotAvatar'
 import {handleTransferCallback} from '../service/TransferTelegram'
 import {installStickerCollection,STICKER_COLLECTION_UPDATES} from '../service/StickerCollectionTelegram'
@@ -1686,7 +1693,25 @@ export class TelegramBotClient extends AbstractClient {
             this.pendingMediaDownloadTasks.add(task)
             void task.finally(() => this.pendingMediaDownloadTasks?.delete(task))
         })
+
+        bot.action(/^wof:/, async ctx => {
+            const ticketId = ctx.match.input.slice(4)
+            await this.handleFollowOfficialConfirm(ctx, ticketId)
+        })
+
+        bot.action(/^wofc:/, async ctx => {
+            const ticketId = ctx.match.input.slice(5)
+            await this.handleFollowOfficialCancel(ctx, ticketId)
+        })
     }
+
+    private pendingOfficialFollows?: Map<string, {
+        chatId: number
+        threadId?: number
+        resolved: ResolvedOfficialAccount
+        autoSendText?: string
+        expiresAt: number
+    }>
 
     private pendingMediaDownloadTasks?: Set<Promise<void>>
 
@@ -1784,8 +1809,14 @@ export class TelegramBotClient extends AbstractClient {
         bot.on(message('document'), ctx =>
             this.handleFileMessage.call(this, ctx, 'document'))
 
-        bot.on(message('photo'), ctx =>
-            this.handleFileMessage.call(this, ctx, 'photo'))
+        bot.on(message('photo'), ctx => {
+            const caption = String((ctx.message as any)?.caption || '').trim()
+            if (/^\/follow(?:@[a-zA-Z0-9_]+)?(?:\s+|$)/.test(caption)) {
+                const rest = caption.replace(/^\/follow(?:@[a-zA-Z0-9_]+)?\s*/, '').trim()
+                return this.handleFollowOfficialCommand(ctx, rest, (ctx.message as any).photo)
+            }
+            return this.handleFileMessage.call(this, ctx, 'photo')
+        })
 
         bot.on(message('sticker'), async ctx => {
             if (!TelegramBotClient.getSpyClient('wxClient').hasReady || !TelegramBotClient.getSpyClient('wxClient').hasLogin) {
@@ -2940,6 +2971,158 @@ export class TelegramBotClient extends AbstractClient {
             const imageBuffer = Buffer.from(base64Data, 'base64')
             ctx.replyWithPhoto({source: imageBuffer})
         })
+
+        bot.command('follow', async ctx => {
+            await this.handleFollowOfficialCommand(ctx, String((ctx as any).payload || '').trim())
+        })
+    }
+
+    private prunePendingOfficialFollows(now = Date.now()) {
+        if (!this.pendingOfficialFollows) return
+        for (const [id, entry] of this.pendingOfficialFollows) {
+            if (entry.expiresAt <= now) this.pendingOfficialFollows.delete(id)
+        }
+        while (this.pendingOfficialFollows.size > 50) {
+            const oldest = this.pendingOfficialFollows.keys().next().value
+            if (!oldest) break
+            this.pendingOfficialFollows.delete(oldest)
+        }
+    }
+
+    private async handleFollowOfficialCommand(ctx: Context, rawArgs: string, attachedPhotos?: Array<{file_id: string}>) {
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) {
+            await ctx.reply(this.i18n.t('login.please_login_wx'), replyOpts)
+            return
+        }
+
+        const replyMsg = (ctx.message as any)?.reply_to_message
+        const photos = attachedPhotos?.length ? attachedPhotos : replyMsg?.photo
+        const replyDoc = !photos?.length && replyMsg?.document?.mime_type?.startsWith('image/') ? replyMsg.document : undefined
+
+        let qrUrl = ''
+        let autoSendText = ''
+        const trimmedArgs = rawArgs.trim()
+        if (trimmedArgs) {
+            const urlMatch = trimmedArgs.match(/^(https?:\/\/\S+)(?:\s+([\s\S]+))?$/i)
+            if (urlMatch) {
+                qrUrl = urlMatch[1].trim()
+                autoSendText = (urlMatch[2] || '').trim()
+            } else {
+                autoSendText = trimmedArgs
+            }
+        }
+
+        if (!qrUrl && !photos?.length && !replyDoc) {
+            await ctx.reply(
+                '请使用以下任一方式扫码关注公众号：\n'
+                + '1. 发送二维码图片并附配文 <code>/follow</code>（或 <code>/follow 验证码</code>）\n'
+                + '2. 回复任意二维码图片发送 <code>/follow</code>（或 <code>/follow 验证码</code>）\n'
+                + '3. 直接发送 <code>/follow 二维码链接 [可选验证码]</code>',
+                {...replyOpts, parse_mode: 'HTML'},
+            )
+            return
+        }
+
+        try {
+            let imageBuffer: Buffer | undefined
+            if (!qrUrl) {
+                const fileId = photos?.length ? photos[photos.length - 1].file_id : replyDoc.file_id
+                const fileLink = await ctx.telegram.getFileLink(fileId)
+                imageBuffer = await FileUtils.downloadBufferWithProxy(fileLink.href)
+            }
+            const resolved = await resolveOfficialAccountFromQr({qrUrl: qrUrl || undefined, imageBuffer})
+            this.pendingOfficialFollows ??= new Map()
+            this.prunePendingOfficialFollows()
+            const ticketId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+            this.pendingOfficialFollows.set(ticketId, {
+                chatId: ctx.chat.id,
+                threadId,
+                resolved,
+                autoSendText: autoSendText || undefined,
+                expiresAt: Date.now() + 10 * 60 * 1000,
+            })
+
+            const lines = [
+                `<b>${FormatUtils.escapeHtml(resolved.nickName || '未命名公众号')}</b> · <code>公众号</code>`,
+            ]
+            if (resolved.signature) {
+                lines.push(FormatUtils.escapeHtml(resolved.signature.slice(0, 200)))
+            }
+            if (autoSendText) {
+                lines.push(`关注后自动发送：<code>${FormatUtils.escapeHtml(autoSendText)}</code>`)
+            }
+            const caption = lines.join('\n')
+            const keyboard = {
+                inline_keyboard: [[
+                    {text: autoSendText ? '✅ 确认关注并发送' : '✅ 确认关注', callback_data: `wof:${ticketId}`},
+                    {text: '取消', callback_data: `wofc:${ticketId}`},
+                ]],
+            }
+            await ctx.reply(caption, {...replyOpts, parse_mode: 'HTML', reply_markup: keyboard})
+        } catch (error) {
+            const msg = error instanceof OfficialFollowError
+                ? error.message
+                : `识别公众号二维码失败：${(error as any)?.message || error}`
+            await ctx.reply(msg, replyOpts)
+        }
+    }
+
+    private async handleFollowOfficialConfirm(ctx: Context, ticketId: string) {
+        this.prunePendingOfficialFollows()
+        const entry = this.pendingOfficialFollows?.get(ticketId)
+        if (!entry || entry.chatId !== ctx.chat?.id) {
+            await ctx.answerCbQuery('该关注请求已过期或无效').catch(() => undefined)
+            return
+        }
+        this.pendingOfficialFollows!.delete(ticketId)
+        await ctx.answerCbQuery('正在关注公众号…').catch(() => undefined)
+        const msgId = (ctx.callbackQuery?.message as any)?.message_id
+        const updateCard = async (html: string) => {
+            if (msgId && ctx.chat?.id) {
+                await ctx.telegram.editMessageText(ctx.chat.id, msgId, undefined, html, {parse_mode: 'HTML'}).catch(() => undefined)
+            } else {
+                await ctx.reply(html, {parse_mode: 'HTML'}).catch(() => undefined)
+            }
+        }
+        try {
+            const {username} = await followOfficialAccount(entry.resolved)
+            const lines = [
+                `✅ 已关注公众号 <b>${FormatUtils.escapeHtml(entry.resolved.nickName || username)}</b>`,
+                `<code>${FormatUtils.escapeHtml(username)}</code>`,
+            ]
+            if (entry.autoSendText) {
+                await telegramSleep(800)
+                await sendTextToOfficialAccount(username, entry.autoSendText)
+                lines.push(`📨 已发送：<code>${FormatUtils.escapeHtml(entry.autoSendText)}</code>`)
+            }
+            await updateCard(lines.join('\n'))
+        } catch (error) {
+            const reason = error instanceof OfficialFollowError ? error.message : ((error as any)?.message || String(error))
+            await updateCard(`❌ 关注公众号失败：${FormatUtils.escapeHtml(reason)}`)
+        }
+    }
+
+    private async handleFollowOfficialCancel(ctx: Context, ticketId: string) {
+        this.prunePendingOfficialFollows()
+        const entry = this.pendingOfficialFollows?.get(ticketId)
+        if (!entry || entry.chatId !== ctx.chat?.id) {
+            await ctx.answerCbQuery('操作已过期').catch(() => undefined)
+            return
+        }
+        this.pendingOfficialFollows!.delete(ticketId)
+        await ctx.answerCbQuery('已取消').catch(() => undefined)
+        const msgId = (ctx.callbackQuery?.message as any)?.message_id
+        if (msgId && ctx.chat?.id) {
+            await ctx.telegram.editMessageText(
+                ctx.chat.id,
+                msgId,
+                undefined,
+                `已取消关注 <b>${FormatUtils.escapeHtml(entry.resolved.nickName || '公众号')}</b>`,
+                {parse_mode: 'HTML'},
+            ).catch(() => undefined)
+        }
     }
 
     private async updateGroupByChatId(chatId: number) {

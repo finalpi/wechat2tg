@@ -17,6 +17,17 @@ import {safeErrorDetails} from '../util/SafeError'
 import {AutomationEngine} from '../automation/engine'
 import {AutomationError} from '../automation/contracts'
 import {isDisplayMode,TelegramDisplayPolicy} from '../util/TelegramDisplayPolicy'
+import {
+    decodeBase64ImageInput,
+    followOfficialAccount,
+    followOfficialAndOptionallySend,
+    OfficialFollowDeps,
+    OfficialFollowError,
+    OfficialReplyWaiter,
+    resolveOfficialAccountFromQr,
+    sendTextToOfficialAccount,
+    waitForOfficialAccountReplies,
+} from '../service/WechatOfficialFollowService'
 
 export interface RuntimeAdapter {
     read(): Promise<Record<string, unknown>>
@@ -34,6 +45,7 @@ interface Options {
     mcpTokens?: {write:string,read:string}
     automation?: AutomationEngine
     display?: TelegramDisplayPolicy
+    officialFollowDeps?: OfficialFollowDeps
     /** Only the isolated dev entry point enables this; never inferred from an outage. */
     demo?: boolean
 }
@@ -51,6 +63,39 @@ export function createWebUIServer(options: Options) {
         ...Object.keys(MESSAGE_TEMPLATE_DEFAULTS),
         ...Object.keys(CREATE_TEMPLATE_DEFAULTS),
     ])
+    const LIVE_ENVIRONMENT_KEYS = new Set<string>([
+        ...LIVE_TEMPLATE_KEYS,
+        'OPEN_API_KEY',
+    ])
+    const effectiveOpenApiKey = (): string => {
+        const saved = effectiveValues(readSaved())
+        const raw = String(saved.OPEN_API_KEY ?? options.environment.OPEN_API_KEY ?? '').trim()
+        return raw.length >= 16 ? raw : ''
+    }
+    const officialReplyWaiter = (): OfficialReplyWaiter | undefined => {
+        if (!options.messages?.history) return undefined
+        return {
+            subscribe: options.messages.subscribe?.bind(options.messages),
+            fetchRecentIncoming: async (username: string, sinceMs: number) => {
+                const hist: any = await options.messages!.history(username, 0, '')
+                const rows: any[] = Array.isArray(hist?.messages) ? hist.messages : Array.isArray(hist) ? hist : []
+                return rows
+                    .filter(row => {
+                        if (!row || row.direction !== 'in') return false
+                        const ts = typeof row.createdAt === 'number'
+                            ? row.createdAt
+                            : Date.parse(String(row.createdAt || ''))
+                        return Number.isFinite(ts) && ts >= sinceMs
+                    })
+                    .map(row => ({
+                        ...(row.id !== undefined ? {id: Number(row.id)} : {}),
+                        type: String(row.type || 'text'),
+                        body: String(row.body || ''),
+                        ...(row.createdAt ? {createdAt: String(row.createdAt)} : {}),
+                    }))
+            },
+        }
+    }
     const token = options.token || (database ? process.env.WEBUI_TOKEN || database.document('webui-token').read() : getAccessToken())
     if(!token || token.length < 16 && !options.token)throw new Error('WebUI 访问令牌无效')
     const file = options.file || settingsPath()
@@ -92,8 +137,8 @@ export function createWebUIServer(options: Options) {
                 secrets[f.key] = Boolean(value)
             } else values[f.key] = f.type === 'boolean' ? value === true || value === 'true' : value ?? ''
         }
-        // Message templates apply immediately in memory and never require a restart.
-        const restartRequired = Object.entries(overrides).some(([key, value]) => envOverrides[key] === undefined && !LIVE_TEMPLATE_KEYS.has(key) && (
+        // Message templates and OPEN_API_KEY apply immediately in memory and never require a restart.
+        const restartRequired = Object.entries(overrides).some(([key, value]) => envOverrides[key] === undefined && !LIVE_ENVIRONMENT_KEYS.has(key) && (
             String(options.environment[aliases[key] || key] ?? fields.find(field=>field.key === key)?.defaultValue ?? '') !== value))
         const envOverridden = fields.filter(f=>f.source === 'environment' && envOverrides[f.key] !== undefined).map(f=>f.key)
         return {revision, values, secrets, envOverridden, restartRequired, runtimeAvailable: Boolean(options.runtime), startedAt, templateDefaults: MESSAGE_TEMPLATE_DEFAULTS, ...(options.demo ? {demo: true} : {})}
@@ -183,6 +228,112 @@ export function createWebUIServer(options: Options) {
                 recordAuthFailure(ip, now)
                 const status = [401, 403, 503].includes(error?.status) ? error.status : 401
                 return respond(res, status, {error: status === 503 ? 'miniAppUnavailable' : status === 403 ? 'miniAppForbidden' : 'miniAppUnauthorized'})
+            }
+        }
+        if (route?.startsWith('/api/open/')) {
+            if (options.demo) return respond(res, 403, {error: 'demoReadOnly'})
+            const headerKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : ''
+            const bearerMatch = /^Bearer (\S+)$/.exec(req.headers.authorization || '')
+            const candidateKey = headerKey || bearerMatch?.[1] || ''
+            const configuredOpenKey = effectiveOpenApiKey()
+            const keyMatches = Boolean(candidateKey) && (
+                (Boolean(configuredOpenKey) && timingSafeEqual(digest(candidateKey), digest(configuredOpenKey)))
+                || timingSafeEqual(digest(candidateKey), digest(token))
+            )
+            if (!keyMatches) {
+                if ((attempts.get(ip)?.count || 0) >= 20) return respond(res, 429, {error: 'rateLimited'})
+                recordAuthFailure(ip, now)
+                return respond(res, 401, {error: 'unauthorized'})
+            }
+            if (route === '/api/open/capabilities') {
+                if (req.method !== 'GET') return respond(res, 405, {error: 'methodNotAllowed'})
+                return respond(res, 200, {
+                    ok: true,
+                    capabilities: [
+                        'official.resolve',
+                        'official.follow',
+                        'official.follow-and-send',
+                        'official.send',
+                    ],
+                })
+            }
+            if (!route.startsWith('/api/open/official/')) {
+                return respond(res, 404, {error: 'notFound'})
+            }
+            if (req.method !== 'POST') return respond(res, 405, {error: 'methodNotAllowed'})
+            if (!req.headers['content-type']?.startsWith('application/json')) return respond(res, 415, {error: 'jsonRequired'})
+            try {
+                const body = await readJsonBody(req, 12 * 1024 * 1024)
+                if (!body || typeof body !== 'object' || Array.isArray(body)) {
+                    return respond(res, 400, {error: 'invalidRequest'})
+                }
+                const imageBuffer = typeof body.qrImageBase64 === 'string' && body.qrImageBase64.trim()
+                    ? decodeBase64ImageInput(body.qrImageBase64)
+                    : undefined
+                const qrUrl = typeof body.qrUrl === 'string' ? body.qrUrl.trim() : undefined
+
+                if (route === '/api/open/official/resolve') {
+                    const resolved = await resolveOfficialAccountFromQr({qrUrl, imageBuffer}, options.officialFollowDeps)
+                    return respond(res, 200, {
+                        ok: true,
+                        qrUrl: resolved.qrUrl,
+                        nickName: resolved.nickName,
+                        signature: resolved.signature,
+                        alias: resolved.alias,
+                        appId: resolved.appId,
+                        headImgUrl: resolved.headImgUrl,
+                    })
+                }
+                if (route === '/api/open/official/follow') {
+                    const resolved = await resolveOfficialAccountFromQr({qrUrl, imageBuffer}, options.officialFollowDeps)
+                    const {username} = await followOfficialAccount(resolved, undefined, options.officialFollowDeps)
+                    return respond(res, 200, {
+                        ok: true,
+                        username,
+                        nickName: resolved.nickName,
+                        signature: resolved.signature,
+                        appId: resolved.appId,
+                        followed: true,
+                    })
+                }
+                if (route === '/api/open/official/follow-and-send') {
+                    const result = await followOfficialAndOptionallySend({
+                        qrUrl,
+                        imageBuffer,
+                        message: typeof body.message === 'string' ? body.message : undefined,
+                        followDelayMs: body.followDelayMs !== undefined ? Number(body.followDelayMs) : undefined,
+                        waitReplyMs: body.waitReplyMs !== undefined ? Number(body.waitReplyMs) : undefined,
+                    }, options.officialFollowDeps, officialReplyWaiter())
+                    return respond(res, 200, result)
+                }
+                if (route === '/api/open/official/send') {
+                    const username = typeof body.username === 'string' ? body.username.trim() : ''
+                    const messageText = typeof body.message === 'string' ? body.message : ''
+                    const sentAt = Date.now()
+                    const sentRes = await sendTextToOfficialAccount(username, messageText, undefined, options.officialFollowDeps)
+                    const waitReplyMs = body.waitReplyMs !== undefined ? Number(body.waitReplyMs) : 0
+                    const replies = waitReplyMs > 0
+                        ? await waitForOfficialAccountReplies(sentRes.username, sentAt - 1000, waitReplyMs, officialReplyWaiter())
+                        : []
+                    return respond(res, 200, {
+                        ok: true,
+                        username: sentRes.username,
+                        sent: true,
+                        message: sentRes.text,
+                        ...(sentRes.newMsgId ? {newMsgId: sentRes.newMsgId} : {}),
+                        replies,
+                    })
+                }
+                return respond(res, 404, {error: 'notFound'})
+            } catch (error) {
+                if (error instanceof OfficialFollowError) {
+                    return respond(res, error.status, {error: error.code, message: error.message})
+                }
+                if (error?.status && typeof error?.code === 'string') {
+                    return respond(res, error.status, {error: error.code})
+                }
+                console.error('[WebUI] %s %s failed', req.method, route, safeErrorDetails(error))
+                return respond(res, 500, {error: 'serverError'})
             }
         }
         const authMatch = /^Bearer (\S+)$/.exec(req.headers.authorization || '')
@@ -479,8 +630,10 @@ export function createWebUIServer(options: Options) {
                     if(database)await database.saveEnvironment(overrides)
                     else writeOverrides(overrides,file)
                     for (const key of Object.keys(patch)) {
-                        if (!LIVE_TEMPLATE_KEYS.has(key) || envOverrides[key] !== undefined) continue
-                        if (Object.prototype.hasOwnProperty.call(MESSAGE_TEMPLATE_DEFAULTS, key)) {
+                        if (!LIVE_ENVIRONMENT_KEYS.has(key) || envOverrides[key] !== undefined) continue
+                        if (key === 'OPEN_API_KEY') {
+                            options.environment[key] = overrides[key]?.trim() || ''
+                        } else if (Object.prototype.hasOwnProperty.call(MESSAGE_TEMPLATE_DEFAULTS, key)) {
                             options.environment[key] = resolveMessageTemplates({[key]: overrides[key]})[key as keyof typeof MESSAGE_TEMPLATE_DEFAULTS]
                         } else {
                             options.environment[key] = overrides[key]?.trim() ? overrides[key] : CREATE_TEMPLATE_DEFAULTS[key]

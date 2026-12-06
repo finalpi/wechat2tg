@@ -79,6 +79,7 @@ export const config = {
 
     // OpenAI-compatible AI 回复建议配置
     AI_API_KEY: process.env.AI_API_KEY?.toString() || '',
+    OPEN_API_KEY: process.env.OPEN_API_KEY?.trim() || '',
     AI_API_URL: process.env.AI_API_URL?.toString() || '',
     AI_MODEL: process.env.AI_MODEL?.toString() || 'gpt-4o-mini',
     AI_CONTEXT_LIMIT: parseInt(process.env.AI_CONTEXT_LIMIT || '20'),

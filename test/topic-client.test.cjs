@@ -84,6 +84,8 @@ function fixture(customEmojiEnabled = false) {
   }
   const channelsReal = require('../dist/util/WechatChannels')
   const channelsDep = {...channelsReal}
+  const officialFollowReal = require('../dist/service/WechatOfficialFollowService')
+  const officialFollowDep = {...officialFollowReal}
   const deps = {
     telegraf: {Markup}, 'telegraf/filters': {message: name => name},
     '../base/BaseClient': {AbstractClient: class {static getSpyClient(name) {return spy(name)}}},
@@ -99,6 +101,7 @@ function fixture(customEmojiEnabled = false) {
     },
     '../util/TransferProgress': require('../dist/util/TransferProgress'),
     '../util/WechatChannels': channelsDep,
+    '../service/WechatOfficialFollowService': officialFollowDep,
     '../util/WechatFileNotice': require('../dist/util/WechatFileNotice'),
     '../util/SafeError': require('../dist/util/SafeError'),
     '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
@@ -152,7 +155,7 @@ function fixture(customEmojiEnabled = false) {
     await match.fn(context)
     if (wait) await client.waitForPendingMediaDownloads()
   }
-  return {client, bind, messages, sent, saved, forwarded, lookups, commands, ctx, action, mt, Filename, history, formatting, channelsDep,
+  return {client, bind, messages, sent, saved, forwarded, lookups, commands, ctx, action, mt, Filename, history, formatting, channelsDep, officialFollowDep,
     text: context => handlers.find(h => h.kind === 'text').fn(context),
     location: context => handlers.find(h => Array.isArray(h.kind) && h.kind.some(field=>field in context.message)).fn(context),
     disable: () => {enabled = false},
@@ -914,4 +917,52 @@ test('retry preserves stored destination after feature disable and forbidden sen
   assert.equal(msg.threadId, 77)
   await f.client.sendTextMsgSynchronously(msg)
   assert.equal(f.sent.find(s => s.method === 'text').args[2].message_thread_id, 77)
+})
+
+test('Telegram /follow resolves QR photo, renders confirmation card, and confirms follow + optional verification code send', async () => {
+  const f = fixture()
+  const sentActions = []
+  f.officialFollowDep.resolveOfficialAccountFromQr = async input => {
+    assert(Buffer.isBuffer(input.imageBuffer))
+    return {
+      qrUrl: 'http://weixin.qq.com/r/mp/Demo1',
+      fullUrl: 'http://weixin.qq.com/r/mp/Demo1@qr',
+      v1: 'v3_demo@stranger',
+      v2: 'v4_demo@stranger',
+      nickName: '示例公众号',
+      signature: '测试简介',
+      alias: 'demo_mp',
+      verifyFlag: 8,
+      brandFlag: 2,
+      headImgUrl: '',
+      appId: 'wx123',
+    }
+  }
+  f.officialFollowDep.followOfficialAccount = async resolved => {
+    sentActions.push(`follow:${resolved.v1}`)
+    return {username: 'gh_demo12345678'}
+  }
+  f.officialFollowDep.sendTextToOfficialAccount = async (username, text) => {
+    sentActions.push(`send:${username}:${text}`)
+    return {username, text}
+  }
+
+  const cmdCtx = f.ctx(77, {reply_to_message: {photo: [{file_id: 'qr-photo-1'}]}})
+  cmdCtx.payload = '619164'
+  await f.commands.get('follow')(cmdCtx)
+
+  const confirmReply = f.sent.find(s => s.method === 'reply' && s.args[2]?.reply_markup?.inline_keyboard)
+  assert(confirmReply, 'expected confirmation card with inline keyboard')
+  assert.match(confirmReply.args[1], /示例公众号/)
+  assert.match(confirmReply.args[1], /619164/)
+  const confirmBtn = confirmReply.args[2].reply_markup.inline_keyboard[0][0]
+  assert.match(confirmBtn.callback_data, /^wof:/)
+
+  await f.action(confirmBtn.callback_data, f.ctx(77, {message_id: 900}))
+  assert.deepEqual(sentActions, [
+    'follow:v3_demo@stranger',
+    'send:gh_demo12345678:619164',
+  ])
+  const edited = f.sent.find(s => s.method === 'editMessageText' && s.args[1] === 900)
+  assert(edited && edited.args[3].includes('已关注公众号') && edited.args[3].includes('619164'))
 })

@@ -86,6 +86,7 @@ export const fields: Field[] = [
     numeric('advanced', 'MESSAGE_RETENTION_DAYS', '消息保留天数', '超过此期限的记录将被清理。', 1, 3650),
     field('advanced', 'LOG_LEVEL', '日志级别', '日志级别。', 'select', {options: ['trace', 'debug', 'info', 'warn', 'error', 'fatal']}),
     field('advanced', 'WEBUI_MINI_APP_URL', 'Telegram Mini App 地址', '根路径 HTTPS 地址；仅主人可用，保存后重启。'),
+    field('advanced', 'OPEN_API_KEY', '开放接口 API Key', '供外部程序通过 X-API-Key / Bearer 调用 /api/open/* 开放接口（公众号扫码关注、发送验证码及后续扩展能力），至少 16 位；保存后立即生效。', 'password'),
     field('advanced', 'DEBUG_MODE', '调试模式', '调试模式。', 'boolean'),
 ]
 fields.find(f => f.key === 'API_ID').required = true
@@ -120,6 +121,11 @@ export function validatePatch(source: Field['source'], patch: unknown, persisted
         const text = String(value)
         if (key === 'WEBUI_MINI_APP_URL') {
             try {normalizeMiniAppUrl(text)} catch {throw new Error('Mini App 地址必须是无参数的根路径 HTTPS URL')}
+        }
+        if (key === 'OPEN_API_KEY' && text) {
+            if (!/^[A-Za-z0-9._~-]{16,256}$/.test(text)) {
+                throw new Error('开放接口 API Key 须为 16–256 位字母、数字或 . _ ~ - 字符')
+            }
         }
         if (text.length > 4096 || text.includes('\0')) throw new Error(`${definition.label}内容过长或包含非法字符`)
         if (definition.required && !text.trim()) throw new Error(`请填写${definition.label}`)

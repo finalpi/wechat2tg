@@ -1,6 +1,6 @@
 {
   "name": "wechat2tg",
-  "version": "6.1.1-dev.38",
+  "version": "6.1.1-dev.39",
   "description": "simple kit send wechat message to telegram",
   "main": "app.ts",
   "esModuleInterop": true,
@@ -33,6 +33,7 @@
     "fluent-ffmpeg": "^2.1.2",
     "htmlparser2": "6.1.0",
     "https-proxy-agent": "^6.2.1",
+    "jsqr": "^1.4.0",
     "log4js": "^6.9.1",
     "mqtt": "^5.15.0",
     "pg": "^8.23.1",
