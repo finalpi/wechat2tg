@@ -9,8 +9,6 @@ import {configService as wxConfigService} from 'wx2tg-puppet/dist/services/confi
 const MAX_QR_IMAGE_BYTES = 10 * 1024 * 1024
 const MAX_QR_PIXELS = 25_000_000
 const MAX_OFFICIAL_TEXT_LENGTH = 2000
-const DEFAULT_FOLLOW_DELAY_MS = 800
-const MAX_FOLLOW_DELAY_MS = 5000
 const MAX_WAIT_REPLY_MS = 30_000
 
 export class OfficialFollowError extends Error {
@@ -18,6 +16,7 @@ export class OfficialFollowError extends Error {
         public readonly code: string,
         public readonly status: number,
         message: string,
+        public readonly details?: unknown,
     ) {
         super(message)
         this.name = 'OfficialFollowError'
@@ -44,11 +43,11 @@ export interface OfficialFollowDeps {
     searchFriend?: (body: Record<string, unknown>) => Promise<{data: any}>
     sendFriendRequest?: (body: Record<string, unknown>) => Promise<{data: any}>
     sendTxt?: (body: Record<string, unknown>) => Promise<{data: any}>
-    sleep?: (ms: number) => Promise<void>
 }
 
 export interface OfficialReplyMessage {
     id?: number
+    direction?: 'in' | 'out'
     type: string
     body: string
     createdAt?: string
@@ -130,24 +129,6 @@ export async function decodeQrCodeFromImage(imageBuffer: Buffer): Promise<string
     throw new OfficialFollowError('qrDecodeFailed', 400, '未能从图片中识别出二维码')
 }
 
-export function decodeBase64ImageInput(raw: string): Buffer {
-    if (typeof raw !== 'string' || !raw.trim()) {
-        throw new OfficialFollowError('invalidImage', 400, '请提供有效的二维码图片 Base64')
-    }
-    const stripped = raw.trim().replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, '').replace(/\s+/g, '')
-    if (!stripped || stripped.length > Math.ceil(MAX_QR_IMAGE_BYTES * 4 / 3) + 128) {
-        throw new OfficialFollowError('imageTooLarge', 413, '二维码图片过大（上限 10 MB）')
-    }
-    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(stripped) || stripped.length % 4 !== 0) {
-        throw new OfficialFollowError('invalidImage', 400, '二维码图片 Base64 格式无效')
-    }
-    const buf = Buffer.from(stripped, 'base64')
-    if (!buf.length || buf.length > MAX_QR_IMAGE_BYTES) {
-        throw new OfficialFollowError('invalidImage', 400, '二维码图片内容无效')
-    }
-    return buf
-}
-
 export function validateWechatOfficialQrUrl(rawUrl: string): string {
     const trimmed = String(rawUrl || '').trim()
     if (!trimmed || trimmed.length > 2048) {
@@ -170,7 +151,7 @@ export function validateWechatOfficialQrUrl(rawUrl: string): string {
     const isWechatQrHost = host === 'weixin.qq.com' || host === 'u.wechat.com'
     const isValidPath = /^\/(?:r|q)\/[^/]+/i.test(path)
     if (!isWechatQrHost || !isValidPath) {
-        throw new OfficialFollowError('unsupportedQr', 400, '仅支持微信个人/公众号二维码链接（weixin.qq.com/r/... 或 /q/...）')
+        throw new OfficialFollowError('unsupportedQr', 400, '仅支持微信二维码链接（weixin.qq.com/r/... 或 /q/...）')
     }
     return trimmed
 }
@@ -386,66 +367,4 @@ export async function waitForOfficialAccountReplies(
             finish(latest)
         }, boundedWait)
     })
-}
-
-export async function followOfficialAndOptionallySend(
-    input: {
-        qrUrl?: string
-        imageBuffer?: Buffer
-        message?: string
-        followDelayMs?: number
-        waitReplyMs?: number
-        wxid?: string
-    },
-    deps: OfficialFollowDeps = {},
-    waiter?: OfficialReplyWaiter,
-): Promise<{
-    ok: true
-    username: string
-    nickName: string
-    signature: string
-    appId: string
-    followed: true
-    sent: boolean
-    message?: string
-    newMsgId?: string
-    replies: OfficialReplyMessage[]
-}> {
-    const resolved = await resolveOfficialAccountFromQr(input, deps)
-    const {username} = await followOfficialAccount(resolved, input.wxid, deps)
-
-    const messageText = typeof input.message === 'string' ? input.message.trim() : ''
-    let sent = false
-    let newMsgId: string | undefined
-    let replies: OfficialReplyMessage[] = []
-
-    if (messageText) {
-        const delayMs = input.followDelayMs === undefined
-            ? DEFAULT_FOLLOW_DELAY_MS
-            : Math.max(0, Math.min(MAX_FOLLOW_DELAY_MS, Math.floor(Number(input.followDelayMs) || 0)))
-        if (delayMs > 0) {
-            const sleep = deps.sleep ?? (ms => new Promise(r => setTimeout(r, ms)))
-            await sleep(delayMs)
-        }
-        const sentAt = Date.now()
-        const sentRes = await sendTextToOfficialAccount(username, messageText, input.wxid, deps)
-        sent = true
-        newMsgId = sentRes.newMsgId
-        if (input.waitReplyMs && input.waitReplyMs > 0) {
-            replies = await waitForOfficialAccountReplies(username, sentAt - 1000, input.waitReplyMs, waiter)
-        }
-    }
-
-    return {
-        ok: true,
-        username,
-        nickName: resolved.nickName,
-        signature: resolved.signature,
-        appId: resolved.appId,
-        followed: true,
-        sent,
-        ...(sent ? {message: messageText} : {}),
-        ...(newMsgId ? {newMsgId} : {}),
-        replies,
-    }
 }

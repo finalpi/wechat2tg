@@ -86,7 +86,7 @@ export const fields: Field[] = [
     numeric('advanced', 'MESSAGE_RETENTION_DAYS', '消息保留天数', '超过此期限的记录将被清理。', 1, 3650),
     field('advanced', 'LOG_LEVEL', '日志级别', '日志级别。', 'select', {options: ['trace', 'debug', 'info', 'warn', 'error', 'fatal']}),
     field('advanced', 'WEBUI_MINI_APP_URL', 'Telegram Mini App 地址', '根路径 HTTPS 地址；仅主人可用，保存后重启。'),
-    field('advanced', 'OPEN_API_KEY', '开放接口 API Key', '供外部程序通过 X-API-Key / Bearer 调用 /api/open/* 开放接口（公众号扫码关注、发送验证码及后续扩展能力），至少 16 位；保存后立即生效。', 'password'),
+    field('advanced', 'OPEN_API_KEY', '开放接口 API Key', '供外部程序通过 X-API-Key / Bearer 调用 /api/open/* 开放接口（如搜索已关注公众号、向公众号发消息、读取回复及后续扩展能力），至少 16 位；保存后立即生效。', 'password'),
     field('advanced', 'DEBUG_MODE', '调试模式', '调试模式。', 'boolean'),
 ]
 fields.find(f => f.key === 'API_ID').required = true

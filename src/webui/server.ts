@@ -18,13 +18,11 @@ import {AutomationEngine} from '../automation/engine'
 import {AutomationError} from '../automation/contracts'
 import {isDisplayMode,TelegramDisplayPolicy} from '../util/TelegramDisplayPolicy'
 import {
-    decodeBase64ImageInput,
-    followOfficialAccount,
-    followOfficialAndOptionallySend,
+    isValidOfficialAccountUsername,
     OfficialFollowDeps,
     OfficialFollowError,
+    OfficialReplyMessage,
     OfficialReplyWaiter,
-    resolveOfficialAccountFromQr,
     sendTextToOfficialAccount,
     waitForOfficialAccountReplies,
 } from '../service/WechatOfficialFollowService'
@@ -72,6 +70,79 @@ export function createWebUIServer(options: Options) {
         const raw = String(saved.OPEN_API_KEY ?? options.environment.OPEN_API_KEY ?? '').trim()
         return raw.length >= 16 ? raw : ''
     }
+    const normalizeMessageRow = (row: any): (OfficialReplyMessage & {timestamp?: number}) | undefined => {
+        if (!row || typeof row !== 'object') return undefined
+        const rawDir = String(row.direction || '').toLowerCase()
+        const direction: 'in' | 'out' | undefined = rawDir === 'incoming' || rawDir === 'in'
+            ? 'in'
+            : rawDir === 'outgoing' || rawDir === 'out'
+                ? 'out'
+                : undefined
+        const tsNum = typeof row.timestamp === 'number' && Number.isFinite(row.timestamp)
+            ? row.timestamp
+            : typeof row.createdAt === 'number' && Number.isFinite(row.createdAt)
+                ? row.createdAt
+                : Date.parse(String(row.createdAt || ''))
+        const timestamp = Number.isFinite(tsNum) ? tsNum : undefined
+        const createdAt = row.createdAt ? String(row.createdAt) : (timestamp ? new Date(timestamp).toISOString() : undefined)
+        return {
+            ...(row.id !== undefined ? {id: Number(row.id)} : {}),
+            ...(direction ? {direction} : {}),
+            type: String(row.type || 'text'),
+            body: String(row.body || ''),
+            ...(timestamp !== undefined ? {timestamp} : {}),
+            ...(createdAt ? {createdAt} : {}),
+        }
+    }
+    const searchFollowedOfficialAccounts = async (query: string, limit = 20): Promise<Array<{username: string; name: string; nickname: string}>> => {
+        if (!options.messages?.contacts) {
+            throw new OfficialFollowError('messagesUnavailable', 503, '消息服务尚未就绪')
+        }
+        const boundedLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 20)))
+        const collected: Array<{username: string; name: string; nickname: string}> = []
+        const seen = new Set<string>()
+        let offset = 0
+        for (let page = 0; page < 5 && collected.length < boundedLimit; page++) {
+            const res: any = await options.messages.contacts(query, 'official', offset)
+            const list: any[] = Array.isArray(res?.contacts) ? res.contacts : []
+            for (const item of list) {
+                const wxId = String(item?.wxId || '').trim()
+                if (!isValidOfficialAccountUsername(wxId) || seen.has(wxId)) continue
+                seen.add(wxId)
+                collected.push({
+                    username: wxId,
+                    name: String(item?.name || item?.nickname || wxId),
+                    nickname: String(item?.nickname || item?.name || wxId),
+                })
+                if (collected.length >= boundedLimit) break
+            }
+            if (!res?.hasMore || !list.length) break
+            offset = Number(res?.offset) || (offset + list.length)
+        }
+        return collected
+    }
+    const resolveFollowedOfficialTarget = async (usernameInput?: string, nameInput?: string): Promise<{username: string; name: string}> => {
+        const rawUsername = String(usernameInput || '').trim()
+        const rawName = String(nameInput || '').trim()
+        if (rawUsername) {
+            if (!isValidOfficialAccountUsername(rawUsername)) {
+                throw new OfficialFollowError('invalidOfficialUsername', 400, '仅允许操作有效的公众号 ID（gh_...）')
+            }
+            return {username: rawUsername, name: rawName || rawUsername}
+        }
+        if (!rawName || rawName.length > 100) {
+            throw new OfficialFollowError('invalidRequest', 400, '请提供公众号 username（gh_...）或公众号名称 name')
+        }
+        const candidates = await searchFollowedOfficialAccounts(rawName, 20)
+        if (!candidates.length) {
+            throw new OfficialFollowError('officialNotFound', 404, `未找到已关注的公众号：${rawName}`)
+        }
+        const lower = rawName.toLowerCase()
+        const exact = candidates.filter(c => c.name.toLowerCase() === lower || c.nickname.toLowerCase() === lower)
+        if (exact.length === 1) return {username: exact[0].username, name: exact[0].name}
+        if (candidates.length === 1) return {username: candidates[0].username, name: candidates[0].name}
+        throw new OfficialFollowError('officialAmbiguous', 409, '匹配到多个已关注公众号，请改用精确 username', candidates.slice(0, 10))
+    }
     const officialReplyWaiter = (): OfficialReplyWaiter | undefined => {
         if (!options.messages?.history) return undefined
         return {
@@ -80,19 +151,8 @@ export function createWebUIServer(options: Options) {
                 const hist: any = await options.messages!.history(username, 0, '')
                 const rows: any[] = Array.isArray(hist?.messages) ? hist.messages : Array.isArray(hist) ? hist : []
                 return rows
-                    .filter(row => {
-                        if (!row || row.direction !== 'in') return false
-                        const ts = typeof row.createdAt === 'number'
-                            ? row.createdAt
-                            : Date.parse(String(row.createdAt || ''))
-                        return Number.isFinite(ts) && ts >= sinceMs
-                    })
-                    .map(row => ({
-                        ...(row.id !== undefined ? {id: Number(row.id)} : {}),
-                        type: String(row.type || 'text'),
-                        body: String(row.body || ''),
-                        ...(row.createdAt ? {createdAt: String(row.createdAt)} : {}),
-                    }))
+                    .map(normalizeMessageRow)
+                    .filter((m): m is (OfficialReplyMessage & {timestamp?: number}) => Boolean(m && m.direction === 'in' && (m.timestamp === undefined || m.timestamp >= sinceMs)))
             },
         }
     }
@@ -250,67 +310,71 @@ export function createWebUIServer(options: Options) {
                 return respond(res, 200, {
                     ok: true,
                     capabilities: [
-                        'official.resolve',
-                        'official.follow',
-                        'official.follow-and-send',
+                        'official.accounts',
                         'official.send',
+                        'official.messages',
                     ],
                 })
             }
             if (!route.startsWith('/api/open/official/')) {
                 return respond(res, 404, {error: 'notFound'})
             }
-            if (req.method !== 'POST') return respond(res, 405, {error: 'methodNotAllowed'})
-            if (!req.headers['content-type']?.startsWith('application/json')) return respond(res, 415, {error: 'jsonRequired'})
             try {
-                const body = await readJsonBody(req, 12 * 1024 * 1024)
-                if (!body || typeof body !== 'object' || Array.isArray(body)) {
-                    return respond(res, 400, {error: 'invalidRequest'})
+                if (route === '/api/open/official/accounts') {
+                    if (req.method !== 'GET') return respond(res, 405, {error: 'methodNotAllowed'})
+                    const params = new URL(req.url, 'http://localhost').searchParams
+                    const q = (params.get('q') || '').trim()
+                    const limit = Number(params.get('limit') || '20')
+                    if (q.length > 100 || !Number.isFinite(limit) || limit < 1 || limit > 100) {
+                        return respond(res, 400, {error: 'invalidRequest'})
+                    }
+                    const accounts = await searchFollowedOfficialAccounts(q, limit)
+                    return respond(res, 200, {ok: true, accounts, total: accounts.length})
                 }
-                const imageBuffer = typeof body.qrImageBase64 === 'string' && body.qrImageBase64.trim()
-                    ? decodeBase64ImageInput(body.qrImageBase64)
-                    : undefined
-                const qrUrl = typeof body.qrUrl === 'string' ? body.qrUrl.trim() : undefined
-
-                if (route === '/api/open/official/resolve') {
-                    const resolved = await resolveOfficialAccountFromQr({qrUrl, imageBuffer}, options.officialFollowDeps)
-                    return respond(res, 200, {
-                        ok: true,
-                        qrUrl: resolved.qrUrl,
-                        nickName: resolved.nickName,
-                        signature: resolved.signature,
-                        alias: resolved.alias,
-                        appId: resolved.appId,
-                        headImgUrl: resolved.headImgUrl,
-                    })
-                }
-                if (route === '/api/open/official/follow') {
-                    const resolved = await resolveOfficialAccountFromQr({qrUrl, imageBuffer}, options.officialFollowDeps)
-                    const {username} = await followOfficialAccount(resolved, undefined, options.officialFollowDeps)
-                    return respond(res, 200, {
-                        ok: true,
-                        username,
-                        nickName: resolved.nickName,
-                        signature: resolved.signature,
-                        appId: resolved.appId,
-                        followed: true,
-                    })
-                }
-                if (route === '/api/open/official/follow-and-send') {
-                    const result = await followOfficialAndOptionallySend({
-                        qrUrl,
-                        imageBuffer,
-                        message: typeof body.message === 'string' ? body.message : undefined,
-                        followDelayMs: body.followDelayMs !== undefined ? Number(body.followDelayMs) : undefined,
-                        waitReplyMs: body.waitReplyMs !== undefined ? Number(body.waitReplyMs) : undefined,
-                    }, options.officialFollowDeps, officialReplyWaiter())
-                    return respond(res, 200, result)
+                if (route === '/api/open/official/messages') {
+                    if (req.method !== 'GET') return respond(res, 405, {error: 'methodNotAllowed'})
+                    if (!options.messages?.history) return respond(res, 503, {error: 'messagesUnavailable'})
+                    const params = new URL(req.url, 'http://localhost').searchParams
+                    const target = await resolveFollowedOfficialTarget(params.get('username') || '', params.get('name') || '')
+                    const dirParam = (params.get('direction') || 'all').toLowerCase()
+                    if (!['all', 'in', 'out', 'incoming', 'outgoing'].includes(dirParam)) {
+                        return respond(res, 400, {error: 'invalidRequest'})
+                    }
+                    const wantDir = dirParam === 'in' || dirParam === 'incoming' ? 'in' : dirParam === 'out' || dirParam === 'outgoing' ? 'out' : 'all'
+                    const afterId = Number(params.get('afterId') || '0')
+                    const since = Number(params.get('since') || '0')
+                    const limit = Math.max(1, Math.min(50, Math.floor(Number(params.get('limit') || '20'))))
+                    if (!Number.isFinite(afterId) || afterId < 0 || !Number.isFinite(since) || since < 0) {
+                        return respond(res, 400, {error: 'invalidRequest'})
+                    }
+                    const hist: any = await options.messages.history(target.username, 0, '')
+                    const rows: any[] = Array.isArray(hist?.messages) ? hist.messages : Array.isArray(hist) ? hist : []
+                    const messages = rows
+                        .map(normalizeMessageRow)
+                        .filter((m): m is (OfficialReplyMessage & {timestamp?: number}) => {
+                            if (!m) return false
+                            if (wantDir !== 'all' && m.direction !== wantDir) return false
+                            if (afterId > 0 && (!m.id || m.id <= afterId)) return false
+                            if (since > 0 && (m.timestamp === undefined || m.timestamp < since)) return false
+                            return true
+                        })
+                        .slice(-limit)
+                    return respond(res, 200, {ok: true, username: target.username, name: target.name, messages})
                 }
                 if (route === '/api/open/official/send') {
-                    const username = typeof body.username === 'string' ? body.username.trim() : ''
+                    if (req.method !== 'POST') return respond(res, 405, {error: 'methodNotAllowed'})
+                    if (!req.headers['content-type']?.startsWith('application/json')) return respond(res, 415, {error: 'jsonRequired'})
+                    const body = await readJsonBody(req, 65536)
+                    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+                        return respond(res, 400, {error: 'invalidRequest'})
+                    }
+                    const target = await resolveFollowedOfficialTarget(
+                        typeof body.username === 'string' ? body.username : '',
+                        typeof body.name === 'string' ? body.name : '',
+                    )
                     const messageText = typeof body.message === 'string' ? body.message : ''
                     const sentAt = Date.now()
-                    const sentRes = await sendTextToOfficialAccount(username, messageText, undefined, options.officialFollowDeps)
+                    const sentRes = await sendTextToOfficialAccount(target.username, messageText, undefined, options.officialFollowDeps)
                     const waitReplyMs = body.waitReplyMs !== undefined ? Number(body.waitReplyMs) : 0
                     const replies = waitReplyMs > 0
                         ? await waitForOfficialAccountReplies(sentRes.username, sentAt - 1000, waitReplyMs, officialReplyWaiter())
@@ -318,6 +382,7 @@ export function createWebUIServer(options: Options) {
                     return respond(res, 200, {
                         ok: true,
                         username: sentRes.username,
+                        name: target.name,
                         sent: true,
                         message: sentRes.text,
                         ...(sentRes.newMsgId ? {newMsgId: sentRes.newMsgId} : {}),
@@ -327,7 +392,11 @@ export function createWebUIServer(options: Options) {
                 return respond(res, 404, {error: 'notFound'})
             } catch (error) {
                 if (error instanceof OfficialFollowError) {
-                    return respond(res, error.status, {error: error.code, message: error.message})
+                    return respond(res, error.status, {
+                        error: error.code,
+                        message: error.message,
+                        ...(error.details !== undefined ? {candidates: error.details} : {}),
+                    })
                 }
                 if (error?.status && typeof error?.code === 'string') {
                     return respond(res, error.status, {error: error.code})

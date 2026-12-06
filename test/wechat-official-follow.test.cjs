@@ -1,7 +1,6 @@
 /* eslint-disable @typescript-eslint/no-var-requires */
 const {test} = require('node:test')
 const assert = require('node:assert/strict')
-const http = require('node:http')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -10,20 +9,18 @@ const QRCode = require('qrcode')
 const sharp = require('sharp')
 
 const {
-  decodeBase64ImageInput,
   decodeQrCodeFromImage,
   followOfficialAccount,
-  followOfficialAndOptionallySend,
   isValidOfficialAccountUsername,
   resolveOfficialAccountFromQr,
   sendTextToOfficialAccount,
   validateWechatOfficialQrUrl,
+  waitForOfficialAccountReplies,
 } = require('../dist/service/WechatOfficialFollowService')
 const {createWebUIServer} = require('../dist/webui/server')
 
 async function makeWideScreenshotWithQr(content) {
   const qrPng = await QRCode.toBuffer(content, {width: 240, margin: 2})
-  // Simulate a wide desktop screenshot (780x280) with the QR code on the left side
   return sharp({create: {width: 780, height: 280, channels: 4, background: {r: 255, g: 255, b: 255, alpha: 1}}})
     .composite([{input: qrPng, left: 40, top: 20}])
     .png()
@@ -82,7 +79,6 @@ function makeFakeOfficialDeps(overrides = {}) {
         },
       }
     },
-    sleep: async () => undefined,
     ...overrides,
   }
 }
@@ -90,11 +86,7 @@ function makeFakeOfficialDeps(overrides = {}) {
 test('decodeQrCodeFromImage decodes wide screenshots and validateWechatOfficialQrUrl enforces WeChat QR hosts', async () => {
   const qrUrl = 'http://weixin.qq.com/r/mp/SyntheticDemoCode1234'
   const widePng = await makeWideScreenshotWithQr(qrUrl)
-  const decoded = await decodeQrCodeFromImage(widePng)
-  assert.equal(decoded, qrUrl)
-
-  const fromDataUrl = decodeBase64ImageInput(`data:image/png;base64,${widePng.toString('base64')}`)
-  assert.equal(await decodeQrCodeFromImage(fromDataUrl), qrUrl)
+  assert.equal(await decodeQrCodeFromImage(widePng), qrUrl)
 
   assert.equal(validateWechatOfficialQrUrl(qrUrl), qrUrl)
   assert.throws(() => validateWechatOfficialQrUrl('https://evil.example/r/demo'), /仅支持微信/)
@@ -104,7 +96,7 @@ test('decodeQrCodeFromImage decodes wide screenshots and validateWechatOfficialQ
   assert.equal(isValidOfficialAccountUsername('12345@chatroom'), false)
 })
 
-test('resolveOfficialAccountFromQr rejects non-official personal QR codes and follow/send enforces gh_ prefix', async () => {
+test('resolveOfficialAccountFromQr rejects personal QR codes and follow/send enforces gh_ prefix', async () => {
   const personalDeps = makeFakeOfficialDeps({
     searchFriend: async () => ({
       data: {
@@ -129,7 +121,6 @@ test('resolveOfficialAccountFromQr rejects non-official personal QR codes and fo
   const deps = makeFakeOfficialDeps()
   const resolved = await resolveOfficialAccountFromQr({qrUrl: 'http://weixin.qq.com/r/mp/SyntheticDemoCode1234'}, deps)
   assert.equal(resolved.nickName, '示例公众号')
-  assert.equal(resolved.appId, 'wx1234567890abcdef')
   const followed = await followOfficialAccount(resolved, undefined, deps)
   assert.equal(followed.username, 'gh_demo12345678')
 
@@ -143,9 +134,7 @@ test('resolveOfficialAccountFromQr rejects non-official personal QR codes and fo
   )
 })
 
-test('followOfficialAndOptionallySend follows, sends verification code, and returns official account auto-reply', async () => {
-  const deps = makeFakeOfficialDeps()
-  const qrPng = await makeWideScreenshotWithQr('http://weixin.qq.com/r/mp/VerifyFlowCode999')
+test('waitForOfficialAccountReplies captures incoming official account replies via event subscription', async () => {
   const listeners = new Set()
   const replies = []
   const waiter = {
@@ -156,29 +145,17 @@ test('followOfficialAndOptionallySend follows, sends verification code, and retu
     fetchRecentIncoming: async () => [...replies],
   }
   setTimeout(() => {
-    replies.push({id: 42, type: 'text', body: '验证成功，已解锁下载', createdAt: new Date().toISOString()})
+    replies.push({id: 42, direction: 'in', type: 'text', body: '验证成功，已解锁下载', createdAt: new Date().toISOString()})
     for (const fn of listeners) fn({type: 'messages', wxId: 'gh_demo12345678', ids: [42]})
-  }, 50)
+  }, 40)
 
-  const result = await followOfficialAndOptionallySend({
-    imageBuffer: qrPng,
-    message: '619164',
-    followDelayMs: 0,
-    waitReplyMs: 3000,
-  }, deps, waiter)
-
-  assert.equal(result.ok, true)
-  assert.equal(result.username, 'gh_demo12345678')
-  assert.equal(result.followed, true)
-  assert.equal(result.sent, true)
-  assert.equal(result.message, '619164')
-  assert.equal(result.newMsgId, '9988776655')
-  assert.equal(result.replies.length, 1)
-  assert.match(result.replies[0].body, /验证成功/)
+  const got = await waitForOfficialAccountReplies('gh_demo12345678', Date.now() - 1000, 3000, waiter)
+  assert.equal(got.length, 1)
+  assert.match(got[0].body, /验证成功/)
 })
 
-test('HTTP /api/open/* enforces scoped OPEN_API_KEY least privilege, capabilities discovery, and live config updates', {timeout: 15000}, async t => {
-  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wx-official-api-'))
+test('HTTP /api/open/* searches followed official accounts, sends/receives messages, and enforces OPEN_API_KEY least privilege', {timeout: 15000}, async t => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wx-open-api-'))
   t.after(async () => fs.promises.rm(tmpDir, {recursive: true, force: true}))
   const deps = makeFakeOfficialDeps()
   const env = {
@@ -187,6 +164,17 @@ test('HTTP /api/open/* enforces scoped OPEN_API_KEY least privilege, capabilitie
     API_ID: '12345',
     API_HASH: 'synthetic-api-hash',
   }
+  const now = Date.now()
+  const followedAccounts = [
+    {wxId: 'gh_demo12345678', name: '示例研究社', nickname: '示例研究社', kind: 'contact'},
+    {wxId: 'gh_news99998888', name: '示例资讯号', nickname: '示例资讯号', kind: 'contact'},
+    {wxId: 'wxid_should_filter', name: '示例好友', nickname: '示例好友', kind: 'contact'},
+  ]
+  const storedMessages = [
+    {id: 1, direction: 'outgoing', type: 'text', body: '旧消息', timestamp: now - 60_000},
+    {id: 2, direction: 'incoming', type: 'text', body: '旧回复', timestamp: now - 50_000},
+    {id: 3, direction: 'incoming', type: 'text', body: '验证成功 619164', timestamp: now + 100},
+  ]
   const server = createWebUIServer({
     environment: env,
     token: 'webui-owner-token-0123456789abcdef',
@@ -194,10 +182,16 @@ test('HTTP /api/open/* enforces scoped OPEN_API_KEY least privilege, capabilitie
     officialFollowDeps: deps,
     messages: {
       status: async () => ({}),
-      contacts: async () => ({}),
-      history: async () => ({
-        messages: [{id: 7, direction: 'in', type: 'text', body: '已收到验证码 619164', createdAt: new Date().toISOString()}],
-      }),
+      contacts: async (query, kind) => {
+        assert.equal(kind, 'official')
+        const q = String(query || '').toLowerCase()
+        const matched = followedAccounts.filter(c => !q || c.name.toLowerCase().includes(q) || c.wxId.toLowerCase().includes(q))
+        return {contacts: matched, hasMore: false, offset: matched.length}
+      },
+      history: async wxId => {
+        assert.equal(wxId, 'gh_demo12345678')
+        return {messages: storedMessages}
+      },
       locate: async () => ({}),
       send: async () => ({}),
       groupMembers: async () => ({}),
@@ -214,99 +208,81 @@ test('HTTP /api/open/* enforces scoped OPEN_API_KEY least privilege, capabilitie
     await new Promise(resolve => server.close(resolve))
   })
   const base = `http://127.0.0.1:${server.address().port}`
-  const postJson = async (route, body, headers = {}) => {
-    const res = await fetch(`${base}${route}`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json', ...headers},
-      body: JSON.stringify(body),
-    })
-    return {status: res.status, json: await res.json()}
-  }
+  const authHeader = {'X-API-Key': env.OPEN_API_KEY}
 
-  // 1. Missing or wrong key is rejected
-  const unauth = await postJson('/api/open/official/resolve', {qrUrl: 'http://weixin.qq.com/r/mp/Demo1'})
-  assert.equal(unauth.status, 401)
+  // 1. Missing key rejected; OPEN_API_KEY cannot access admin /api/config
+  assert.equal((await fetch(`${base}/api/open/capabilities`)).status, 401)
+  assert.equal((await fetch(`${base}/api/config`, {headers: {Authorization: `Bearer ${env.OPEN_API_KEY}`}})).status, 401)
 
-  // 2. Scoped OPEN_API_KEY CANNOT access WebUI admin /api/config (least privilege)
-  const adminDenied = await fetch(`${base}/api/config`, {
-    headers: {Authorization: `Bearer ${env.OPEN_API_KEY}`},
+  // 2. Capabilities discovery
+  const caps = await (await fetch(`${base}/api/open/capabilities`, {headers: authHeader})).json()
+  assert.deepEqual(caps.capabilities, ['official.accounts', 'official.send', 'official.messages'])
+
+  // 3. Search followed official accounts (filters out non-gh_ contacts)
+  const searchRes = await (await fetch(`${base}/api/open/official/accounts?q=${encodeURIComponent('示例')}`, {headers: authHeader})).json()
+  assert.equal(searchRes.ok, true)
+  assert.deepEqual(searchRes.accounts.map(a => a.username), ['gh_demo12345678', 'gh_news99998888'])
+
+  // 4. Send message by official account name + capture incoming reply
+  const sendByNameRes = await fetch(`${base}/api/open/official/send`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', Authorization: `Bearer ${env.OPEN_API_KEY}`},
+    body: JSON.stringify({name: '示例研究社', message: '619164', waitReplyMs: 1000}),
   })
-  assert.equal(adminDenied.status, 401)
+  assert.equal(sendByNameRes.status, 200)
+  const sendByName = await sendByNameRes.json()
+  assert.equal(sendByName.username, 'gh_demo12345678')
+  assert.equal(sendByName.sent, true)
+  assert.equal(sendByName.replies.length, 1)
+  assert.equal(sendByName.replies[0].body, '验证成功 619164')
 
-  // 2b. Capabilities discovery works with OPEN_API_KEY
-  const capsRes = await fetch(`${base}/api/open/capabilities`, {
-    headers: {'X-API-Key': env.OPEN_API_KEY},
+  // 5. Ambiguous name returns 409 with candidate list; missing returns 404; non-gh_ returns 400
+  const ambigRes = await fetch(`${base}/api/open/official/send`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', ...authHeader},
+    body: JSON.stringify({name: '示例', message: '619164'}),
   })
-  assert.equal(capsRes.status, 200)
-  const caps = await capsRes.json()
-  assert.deepEqual(caps.capabilities, ['official.resolve', 'official.follow', 'official.follow-and-send', 'official.send'])
+  assert.equal(ambigRes.status, 409)
+  const ambig = await ambigRes.json()
+  assert.equal(ambig.error, 'officialAmbiguous')
+  assert.equal(ambig.candidates.length, 2)
 
-  // 3. X-API-Key works on /api/open/official/resolve without leaking v1/v2 tickets
-  const resolved = await postJson(
-    '/api/open/official/resolve',
-    {qrUrl: 'http://weixin.qq.com/r/mp/Demo1'},
-    {'X-API-Key': env.OPEN_API_KEY},
-  )
-  assert.equal(resolved.status, 200)
-  assert.equal(resolved.json.nickName, '示例公众号')
-  assert.equal(resolved.json.v1, undefined)
-  assert.equal(resolved.json.v2, undefined)
-
-  // 4. One-shot follow-and-send with base64 QR screenshot + verification code + auto-reply capture
-  const qrPng = await makeWideScreenshotWithQr('http://weixin.qq.com/r/mp/DemoOneShot')
-  const oneShot = await postJson(
-    '/api/open/official/follow-and-send',
-    {
-      qrImageBase64: qrPng.toString('base64'),
-      message: '619164',
-      followDelayMs: 0,
-      waitReplyMs: 1000,
-    },
-    {Authorization: `Bearer ${env.OPEN_API_KEY}`},
-  )
-  assert.equal(oneShot.status, 200)
-  assert.equal(oneShot.json.username, 'gh_demo12345678')
-  assert.equal(oneShot.json.followed, true)
-  assert.equal(oneShot.json.sent, true)
-  assert.equal(oneShot.json.replies[0].body, '已收到验证码 619164')
-
-  // 5. Direct /api/open/official/send rejects non-gh_ wxids
-  const badTarget = await postJson(
-    '/api/open/official/send',
-    {username: 'wxid_friend_123', message: 'hi'},
-    {'X-API-Key': env.OPEN_API_KEY},
-  )
-  assert.equal(badTarget.status, 400)
-  assert.equal(badTarget.json.error, 'invalidOfficialUsername')
-
-  // 6. Live update of OPEN_API_KEY via WebUI PATCH /api/config takes effect immediately without restartRequired
-  const cfgRes = await fetch(`${base}/api/config`, {
-    headers: {Authorization: 'Bearer webui-owner-token-0123456789abcdef'},
+  const missingRes = await fetch(`${base}/api/open/official/send`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', ...authHeader},
+    body: JSON.stringify({name: '不存在的公众号', message: '619164'}),
   })
-  const cfg = await cfgRes.json()
+  assert.equal(missingRes.status, 404)
+
+  const nonOfficialRes = await fetch(`${base}/api/open/official/send`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', ...authHeader},
+    body: JSON.stringify({username: 'wxid_friend_123', message: 'hi'}),
+  })
+  assert.equal(nonOfficialRes.status, 400)
+
+  // 6. Read incoming messages by name + afterId filter
+  const msgsRes = await fetch(`${base}/api/open/official/messages?name=${encodeURIComponent('示例研究社')}&direction=incoming&afterId=2`, {headers: authHeader})
+  assert.equal(msgsRes.status, 200)
+  const msgs = await msgsRes.json()
+  assert.equal(msgs.username, 'gh_demo12345678')
+  assert.equal(msgs.messages.length, 1)
+  assert.equal(msgs.messages[0].id, 3)
+  assert.equal(msgs.messages[0].direction, 'in')
+  assert.equal(msgs.messages[0].body, '验证成功 619164')
+
+  // 7. Live update OPEN_API_KEY via WebUI PATCH /api/config takes effect immediately without restartRequired
+  const cfg = await (await fetch(`${base}/api/config`, {headers: {Authorization: 'Bearer webui-owner-token-0123456789abcdef'}})).json()
   assert.equal(cfg.secrets.OPEN_API_KEY, true)
-  assert.equal(cfg.values.OPEN_API_KEY, '')
-
   const rotatedKey = 'rotated-open-api-key-9876543210'
   const patchRes = await fetch(`${base}/api/config`, {
     method: 'PATCH',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer webui-owner-token-0123456789abcdef',
-    },
-    body: JSON.stringify({
-      source: 'environment',
-      revision: cfg.revision,
-      values: {OPEN_API_KEY: rotatedKey},
-    }),
+    headers: {'Content-Type': 'application/json', Authorization: 'Bearer webui-owner-token-0123456789abcdef'},
+    body: JSON.stringify({source: 'environment', revision: cfg.revision, values: {OPEN_API_KEY: rotatedKey}}),
   })
   const patched = await patchRes.json()
   assert.equal(patchRes.status, 200)
   assert.equal(patched.restartRequired, false)
-
-  // Old key now fails, new key works immediately
-  const oldKeyRes = await postJson('/api/open/official/resolve', {qrUrl: 'http://weixin.qq.com/r/mp/Demo2'}, {'X-API-Key': 'open-api-key-0123456789abcdef'})
-  assert.equal(oldKeyRes.status, 401)
-  const newKeyRes = await postJson('/api/open/official/resolve', {qrUrl: 'http://weixin.qq.com/r/mp/Demo2'}, {'X-API-Key': rotatedKey})
-  assert.equal(newKeyRes.status, 200)
+  assert.equal((await fetch(`${base}/api/open/capabilities`, {headers: {'X-API-Key': 'open-api-key-0123456789abcdef'}})).status, 401)
+  assert.equal((await fetch(`${base}/api/open/capabilities`, {headers: {'X-API-Key': rotatedKey}})).status, 200)
 })

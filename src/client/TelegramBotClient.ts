@@ -87,7 +87,6 @@ import {
     OfficialFollowError,
     ResolvedOfficialAccount,
     resolveOfficialAccountFromQr,
-    sendTextToOfficialAccount,
 } from '../service/WechatOfficialFollowService'
 import {ensureDefaultBotAvatar} from '../service/TelegramBotAvatar'
 import {handleTransferCallback} from '../service/TransferTelegram'
@@ -1709,9 +1708,10 @@ export class TelegramBotClient extends AbstractClient {
         chatId: number
         threadId?: number
         resolved: ResolvedOfficialAccount
-        autoSendText?: string
         expiresAt: number
     }>
+
+    private pendingFollowPrompts?: Map<string, number>
 
     private pendingMediaDownloadTasks?: Set<Promise<void>>
 
@@ -1749,6 +1749,9 @@ export class TelegramBotClient extends AbstractClient {
         bot.on(message('text'), async ctx => {
             // 识别文本类型
             const rawText = ctx.message.text
+            if (await this.consumePendingFollowPrompt(ctx, {text: rawText})) {
+                return
+            }
             // 处理完毕
             const messageId = ctx.message.message_id
             const chatId = ctx.chat.id
@@ -1806,14 +1809,30 @@ export class TelegramBotClient extends AbstractClient {
         bot.on(message('video'), ctx =>
             this.handleFileMessage.call(this, ctx, 'video'))
 
-        bot.on(message('document'), ctx =>
-            this.handleFileMessage.call(this, ctx, 'document'))
+        bot.on(message('document'), async ctx => {
+            const doc = (ctx.message as any)?.document
+            const caption = String((ctx.message as any)?.caption || '').trim()
+            if (doc?.mime_type?.startsWith('image/')) {
+                if (/^\/follow(?:@[a-zA-Z0-9_]+)?(?:\s+|$)/.test(caption)) {
+                    await this.handleFollowOfficialCommand(ctx, caption.replace(/^\/follow(?:@[a-zA-Z0-9_]+)?\s*/, '').trim(), undefined, doc)
+                    return
+                }
+                if (await this.consumePendingFollowPrompt(ctx, {document: doc})) {
+                    return
+                }
+            }
+            return this.handleFileMessage.call(this, ctx, 'document')
+        })
 
-        bot.on(message('photo'), ctx => {
+        bot.on(message('photo'), async ctx => {
             const caption = String((ctx.message as any)?.caption || '').trim()
             if (/^\/follow(?:@[a-zA-Z0-9_]+)?(?:\s+|$)/.test(caption)) {
                 const rest = caption.replace(/^\/follow(?:@[a-zA-Z0-9_]+)?\s*/, '').trim()
-                return this.handleFollowOfficialCommand(ctx, rest, (ctx.message as any).photo)
+                await this.handleFollowOfficialCommand(ctx, rest, (ctx.message as any).photo)
+                return
+            }
+            if (await this.consumePendingFollowPrompt(ctx, {photos: (ctx.message as any).photo})) {
+                return
             }
             return this.handleFileMessage.call(this, ctx, 'photo')
         })
@@ -2977,19 +2996,73 @@ export class TelegramBotClient extends AbstractClient {
         })
     }
 
+    private followPromptKey(ctx: Context): string {
+        return `${ctx.chat?.id || 0}:${this.currentThread(ctx) || 0}`
+    }
+
     private prunePendingOfficialFollows(now = Date.now()) {
-        if (!this.pendingOfficialFollows) return
-        for (const [id, entry] of this.pendingOfficialFollows) {
-            if (entry.expiresAt <= now) this.pendingOfficialFollows.delete(id)
+        if (this.pendingOfficialFollows) {
+            for (const [id, entry] of this.pendingOfficialFollows) {
+                if (entry.expiresAt <= now) this.pendingOfficialFollows.delete(id)
+            }
+            while (this.pendingOfficialFollows.size > 50) {
+                const oldest = this.pendingOfficialFollows.keys().next().value
+                if (!oldest) break
+                this.pendingOfficialFollows.delete(oldest)
+            }
         }
-        while (this.pendingOfficialFollows.size > 50) {
-            const oldest = this.pendingOfficialFollows.keys().next().value
-            if (!oldest) break
-            this.pendingOfficialFollows.delete(oldest)
+        if (this.pendingFollowPrompts) {
+            for (const [key, expiresAt] of this.pendingFollowPrompts) {
+                if (expiresAt <= now) this.pendingFollowPrompts.delete(key)
+            }
         }
     }
 
-    private async handleFollowOfficialCommand(ctx: Context, rawArgs: string, attachedPhotos?: Array<{file_id: string}>) {
+    private async consumePendingFollowPrompt(
+        ctx: Context,
+        input: {text?: string; photos?: Array<{file_id: string}>; document?: {file_id: string}},
+    ): Promise<boolean> {
+        this.prunePendingOfficialFollows()
+        const key = this.followPromptKey(ctx)
+        if (!this.pendingFollowPrompts?.has(key)) return false
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+
+        if (input.text !== undefined) {
+            const trimmed = input.text.trim()
+            if (/^\/cancel(?:@[a-zA-Z0-9_]+)?$/i.test(trimmed)) {
+                this.pendingFollowPrompts.delete(key)
+                await ctx.reply('已取消扫码关注。', replyOpts)
+                return true
+            }
+            if (/^https?:\/\/\S+$/i.test(trimmed)) {
+                this.pendingFollowPrompts.delete(key)
+                await this.handleFollowOfficialCommand(ctx, trimmed)
+                return true
+            }
+            // Non-URL command or other text: do not hijack unrelated commands.
+            if (trimmed.startsWith('/')) {
+                this.pendingFollowPrompts.delete(key)
+                return false
+            }
+            await ctx.reply('请发送公众号二维码图片或二维码链接（发送 /cancel 取消）。', replyOpts)
+            return true
+        }
+
+        if (input.photos?.length || input.document) {
+            this.pendingFollowPrompts.delete(key)
+            await this.handleFollowOfficialCommand(ctx, '', input.photos, input.document)
+            return true
+        }
+        return false
+    }
+
+    private async handleFollowOfficialCommand(
+        ctx: Context,
+        rawArgs: string,
+        attachedPhotos?: Array<{file_id: string}>,
+        attachedDoc?: {file_id: string},
+    ) {
         const threadId = this.currentThread(ctx)
         const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
         if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) {
@@ -2999,32 +3072,24 @@ export class TelegramBotClient extends AbstractClient {
 
         const replyMsg = (ctx.message as any)?.reply_to_message
         const photos = attachedPhotos?.length ? attachedPhotos : replyMsg?.photo
-        const replyDoc = !photos?.length && replyMsg?.document?.mime_type?.startsWith('image/') ? replyMsg.document : undefined
+        const replyDoc = attachedDoc || (!photos?.length && replyMsg?.document?.mime_type?.startsWith('image/') ? replyMsg.document : undefined)
 
-        let qrUrl = ''
-        let autoSendText = ''
         const trimmedArgs = rawArgs.trim()
-        if (trimmedArgs) {
-            const urlMatch = trimmedArgs.match(/^(https?:\/\/\S+)(?:\s+([\s\S]+))?$/i)
-            if (urlMatch) {
-                qrUrl = urlMatch[1].trim()
-                autoSendText = (urlMatch[2] || '').trim()
-            } else {
-                autoSendText = trimmedArgs
-            }
-        }
+        const urlMatch = trimmedArgs.match(/^(https?:\/\/\S+)$/i)
+        const qrUrl = urlMatch ? urlMatch[1].trim() : ''
 
         if (!qrUrl && !photos?.length && !replyDoc) {
+            this.pendingFollowPrompts ??= new Map()
+            this.prunePendingOfficialFollows()
+            this.pendingFollowPrompts.set(this.followPromptKey(ctx), Date.now() + 10 * 60 * 1000)
             await ctx.reply(
-                '请使用以下任一方式扫码关注公众号：\n'
-                + '1. 发送二维码图片并附配文 <code>/follow</code>（或 <code>/follow 验证码</code>）\n'
-                + '2. 回复任意二维码图片发送 <code>/follow</code>（或 <code>/follow 验证码</code>）\n'
-                + '3. 直接发送 <code>/follow 二维码链接 [可选验证码]</code>',
+                '请直接发送公众号二维码图片或二维码链接（支持截图，发送 /cancel 取消）。\n也可以回复已有二维码图片并发送 /follow，或直接发送 <code>/follow 二维码链接</code>。',
                 {...replyOpts, parse_mode: 'HTML'},
             )
             return
         }
 
+        this.pendingFollowPrompts?.delete(this.followPromptKey(ctx))
         try {
             let imageBuffer: Buffer | undefined
             if (!qrUrl) {
@@ -3040,7 +3105,6 @@ export class TelegramBotClient extends AbstractClient {
                 chatId: ctx.chat.id,
                 threadId,
                 resolved,
-                autoSendText: autoSendText || undefined,
                 expiresAt: Date.now() + 10 * 60 * 1000,
             })
 
@@ -3050,13 +3114,10 @@ export class TelegramBotClient extends AbstractClient {
             if (resolved.signature) {
                 lines.push(FormatUtils.escapeHtml(resolved.signature.slice(0, 200)))
             }
-            if (autoSendText) {
-                lines.push(`关注后自动发送：<code>${FormatUtils.escapeHtml(autoSendText)}</code>`)
-            }
             const caption = lines.join('\n')
             const keyboard = {
                 inline_keyboard: [[
-                    {text: autoSendText ? '✅ 确认关注并发送' : '✅ 确认关注', callback_data: `wof:${ticketId}`},
+                    {text: '✅ 确认关注', callback_data: `wof:${ticketId}`},
                     {text: '取消', callback_data: `wofc:${ticketId}`},
                 ]],
             }
@@ -3092,11 +3153,6 @@ export class TelegramBotClient extends AbstractClient {
                 `✅ 已关注公众号 <b>${FormatUtils.escapeHtml(entry.resolved.nickName || username)}</b>`,
                 `<code>${FormatUtils.escapeHtml(username)}</code>`,
             ]
-            if (entry.autoSendText) {
-                await telegramSleep(800)
-                await sendTextToOfficialAccount(username, entry.autoSendText)
-                lines.push(`📨 已发送：<code>${FormatUtils.escapeHtml(entry.autoSendText)}</code>`)
-            }
             await updateCard(lines.join('\n'))
         } catch (error) {
             const reason = error instanceof OfficialFollowError ? error.message : ((error as any)?.message || String(error))

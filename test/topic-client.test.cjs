@@ -157,6 +157,7 @@ function fixture(customEmojiEnabled = false) {
   }
   return {client, bind, messages, sent, saved, forwarded, lookups, commands, ctx, action, mt, Filename, history, formatting, channelsDep, officialFollowDep,
     text: context => handlers.find(h => h.kind === 'text').fn(context),
+    photo: context => handlers.find(h => h.kind === 'photo').fn(context),
     location: context => handlers.find(h => Array.isArray(h.kind) && h.kind.some(field=>field in context.message)).fn(context),
     disable: () => {enabled = false},
   }
@@ -919,14 +920,14 @@ test('retry preserves stored destination after feature disable and forbidden sen
   assert.equal(f.sent.find(s => s.method === 'text').args[2].message_thread_id, 77)
 })
 
-test('Telegram /follow resolves QR photo, renders confirmation card, and confirms follow + optional verification code send', async () => {
+test('Telegram /follow prompts for QR photo/link, intercepts next photo without forwarding to WeChat, and confirms follow', async () => {
   const f = fixture()
   const sentActions = []
   f.officialFollowDep.resolveOfficialAccountFromQr = async input => {
-    assert(Buffer.isBuffer(input.imageBuffer))
+    assert(Buffer.isBuffer(input.imageBuffer) || input.qrUrl === 'http://weixin.qq.com/r/mp/Direct1')
     return {
-      qrUrl: 'http://weixin.qq.com/r/mp/Demo1',
-      fullUrl: 'http://weixin.qq.com/r/mp/Demo1@qr',
+      qrUrl: input.qrUrl || 'http://weixin.qq.com/r/mp/Demo1',
+      fullUrl: `${input.qrUrl || 'http://weixin.qq.com/r/mp/Demo1'}@qr`,
       v1: 'v3_demo@stranger',
       v2: 'v4_demo@stranger',
       nickName: '示例公众号',
@@ -942,27 +943,32 @@ test('Telegram /follow resolves QR photo, renders confirmation card, and confirm
     sentActions.push(`follow:${resolved.v1}`)
     return {username: 'gh_demo12345678'}
   }
-  f.officialFollowDep.sendTextToOfficialAccount = async (username, text) => {
-    sentActions.push(`send:${username}:${text}`)
-    return {username, text}
-  }
 
-  const cmdCtx = f.ctx(77, {reply_to_message: {photo: [{file_id: 'qr-photo-1'}]}})
-  cmdCtx.payload = '619164'
-  await f.commands.get('follow')(cmdCtx)
+  // 1. Bare /follow prompts for QR image or link
+  const promptCtx = f.ctx(77, {})
+  promptCtx.payload = ''
+  await f.commands.get('follow')(promptCtx)
+  assert(f.sent.some(s => s.method === 'reply' && String(s.args[1]).includes('请直接发送公众号二维码图片或二维码链接')))
+
+  // 2. Sending a plain photo next resolves QR and shows confirm button without forwarding to WeChat
+  await f.photo(f.ctx(77, {photo: [{file_id: 'qr-photo-2'}]}))
+  assert.equal(f.forwarded.length, 0, 'QR photo must not be forwarded to WeChat')
 
   const confirmReply = f.sent.find(s => s.method === 'reply' && s.args[2]?.reply_markup?.inline_keyboard)
   assert(confirmReply, 'expected confirmation card with inline keyboard')
   assert.match(confirmReply.args[1], /示例公众号/)
-  assert.match(confirmReply.args[1], /619164/)
   const confirmBtn = confirmReply.args[2].reply_markup.inline_keyboard[0][0]
   assert.match(confirmBtn.callback_data, /^wof:/)
 
+  // 3. Clicking confirm button follows the official account
   await f.action(confirmBtn.callback_data, f.ctx(77, {message_id: 900}))
-  assert.deepEqual(sentActions, [
-    'follow:v3_demo@stranger',
-    'send:gh_demo12345678:619164',
-  ])
+  assert.deepEqual(sentActions, ['follow:v3_demo@stranger'])
   const edited = f.sent.find(s => s.method === 'editMessageText' && s.args[1] === 900)
-  assert(edited && edited.args[3].includes('已关注公众号') && edited.args[3].includes('619164'))
+  assert(edited && edited.args[3].includes('已关注公众号') && edited.args[3].includes('gh_demo12345678'))
+
+  // 4. Direct /follow <url> parses immediately
+  const directCtx = f.ctx(77, {})
+  directCtx.payload = 'http://weixin.qq.com/r/mp/Direct1'
+  await f.commands.get('follow')(directCtx)
+  assert.equal(f.sent.filter(s => s.method === 'reply' && s.args[2]?.reply_markup?.inline_keyboard).length, 2)
 })
