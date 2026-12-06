@@ -559,20 +559,31 @@ export class TelegramBotClient extends AbstractClient {
             const autoTencent = isVoice && configuration.autoTranscript && ['auto','tencent'].includes(config.VOICE_TRANSCRIPT_PROVIDER)
                 && config.TENCENT_SECRET_ID && config.TENCENT_SECRET_KEY
 
-            const shouldUseTelegramApiForLargeFile = ['document', 'video', 'audio'].includes(message.file.sendType) && message.file.file.length > TELEGRAM_BOT_API_UPLOAD_LIMIT
+            const fileSize = message.file.fileSize ?? message.file.file.length
+            const fileCaption = message.file.caption ?? message.sender
+            const shouldUseTelegramApiForLargeFile = ['document', 'video', 'audio'].includes(message.file.sendType) && (Boolean(message.file.filePath) || fileSize > TELEGRAM_BOT_API_UPLOAD_LIMIT)
             const msgRes = shouldUseTelegramApiForLargeFile
                 ? await this.sendLargeDocumentViaTelegramApi(message)
                 : await this.sendTelegramRequest(message.chatId, () => this.messageSender.sendFile(message.chatId, {
                     buff: message.file.file,
                     filename: message.file.fileName,
                     fileType: message.file.sendType,
-                    caption: message.sender
+                    caption: fileCaption,
+                    width: message.file.width,
+                    height: message.file.height,
+                    duration: message.file.duration,
+                    thumbnail: message.file.thumbnail,
+                    supportsStreaming: message.file.supportsStreaming,
                 }, {
                     parse_mode: 'HTML',
                     message_thread_id: message.threadId,
                     reply_id: message.param?.reply_id,
                     ...(button ? {inline_keyboard:[button]} : {})
                 }))
+
+            if (message.file.cleanupAfterSend && message.file.filePath) {
+                await fs.promises.unlink(message.file.filePath).catch(() => undefined)
+            }
 
             messageEntity.tgBotMsgId = parseInt(msgRes.message_id + '')
             await this.messageService.createOrUpdate(messageEntity)
@@ -625,7 +636,9 @@ export class TelegramBotClient extends AbstractClient {
 
         try {
             const inputPeer = await botMTPClient.client.getInputEntity(message.chatId)
-            const result = await this.sendTelegramRequest(message.chatId, () => sendTelegramHtml(message.chatId,message.sender,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,caption=>this.runTelegramUploadWithTimeout(
+            const largeCaption = message.file.caption ?? message.sender
+            const isStreamingVideo = message.file.sendType === 'video' && Boolean(message.file.supportsStreaming)
+            const result = await this.sendTelegramRequest(message.chatId, () => sendTelegramHtml(message.chatId,largeCaption,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,caption=>this.runTelegramUploadWithTimeout(
                 fileName,
                 totalSize,
                 async progressCallback => {
@@ -661,7 +674,11 @@ export class TelegramBotClient extends AbstractClient {
                             replyTo: message.param?.reply_id ?? message.threadId,
                             topMsgId: message.threadId,
                             parseMode: 'html',
-                            forceDocument: true,
+                            forceDocument: !isStreamingVideo,
+                            ...(isStreamingVideo ? {
+                                supportsStreaming: true,
+                                ...(message.file.thumbnail?.length ? {thumb: message.file.thumbnail} : {}),
+                            } : {}),
                         })
                     }
                     const file = message.file.filePath
@@ -669,7 +686,11 @@ export class TelegramBotClient extends AbstractClient {
                         : new CustomFile(fileName,totalSize,'',message.file.file)
                     return botMTPClient.client.sendFile(inputPeer,{
                         file,caption,replyTo:message.param?.reply_id ?? message.threadId,topMsgId:message.threadId,
-                        parseMode:'html',forceDocument:true,workers:TELEGRAM_MT_UPLOAD_WORKERS,progressCallback,
+                        parseMode:'html',forceDocument:!isStreamingVideo,workers:TELEGRAM_MT_UPLOAD_WORKERS,progressCallback,
+                        ...(isStreamingVideo ? {
+                            supportsStreaming: true,
+                            ...(message.file.thumbnail?.length ? {thumb: message.file.thumbnail} : {}),
+                        } : {}),
                     })
                 },
                 message.file?.onUploadProgress

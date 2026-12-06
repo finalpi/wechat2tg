@@ -8,7 +8,12 @@ export abstract class MessageSender {
         buff: Buffer,
         filename: string,
         caption?: string,
-        fileType: 'animation' | 'document' | 'audio' | 'photo' | 'video' | 'voice'
+        fileType: 'animation' | 'document' | 'audio' | 'photo' | 'video' | 'voice',
+        width?: number,
+        height?: number,
+        duration?: number,
+        thumbnail?: Buffer,
+        supportsStreaming?: boolean,
     }, option?: Option): Promise<SendResult>
 
     abstract editFile(chatId: string | number, msgId: string | number, file: {

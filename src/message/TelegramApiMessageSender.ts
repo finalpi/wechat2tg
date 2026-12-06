@@ -147,7 +147,12 @@ export class TelegramApiMessageSender extends MessageSender {
         buff: Buffer,
         filename: string,
         caption?: string,
-        fileType: 'animation' | 'document' | 'audio' | 'photo' | 'video' | 'voice'
+        fileType: 'animation' | 'document' | 'audio' | 'photo' | 'video' | 'voice',
+        width?: number,
+        height?: number,
+        duration?: number,
+        thumbnail?: Buffer,
+        supportsStreaming?: boolean,
     }, option?: Option): Promise<SendResult> {
         file = await prepareTelegramMedia(file)
         const inputPeerChannelFromMessage = await this.sender.getInputEntity(chatId) || chatId

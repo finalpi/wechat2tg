@@ -123,8 +123,20 @@ export class TelegramBotApiMessageSender extends MessageSender {
         buff: Buffer,
         filename: string,
         caption?: string,
-        fileType: 'animation' | 'document' | 'audio' | 'photo' | 'video' | 'voice'
+        fileType: 'animation' | 'document' | 'audio' | 'photo' | 'video' | 'voice',
+        width?: number,
+        height?: number,
+        duration?: number,
+        thumbnail?: Buffer,
+        supportsStreaming?: boolean,
     }, option?: Option): Promise<SendResult> {
+        const videoMeta = {
+            width: file.width,
+            height: file.height,
+            duration: file.duration,
+            thumbnail: file.thumbnail,
+            supportsStreaming: file.supportsStreaming,
+        }
         file = await prepareTelegramMedia(file)
         this.sendAction(Number(chatId), 'upload_document', option?.message_thread_id)
         const sendParam: tt.ExtraReplyMessage = {}
@@ -170,11 +182,19 @@ export class TelegramBotApiMessageSender extends MessageSender {
 
             const mediaParamName = this.getTelegramMediaParamName(file.fileType)
             const captionAbove = ['photo', 'video', 'animation'].includes(file.fileType)
+            const videoExtra = file.fileType === 'video' ? {
+                ...(videoMeta.width ? {width: Math.round(videoMeta.width)} : {}),
+                ...(videoMeta.height ? {height: Math.round(videoMeta.height)} : {}),
+                ...(videoMeta.duration ? {duration: Math.round(videoMeta.duration)} : {}),
+                ...(videoMeta.supportsStreaming ? {supports_streaming: true} : {}),
+                ...(videoMeta.thumbnail?.length ? {thumbnail: {source: videoMeta.thumbnail, filename: 'thumb.jpg'}} : {}),
+            } : {}
             const send = (caption:string|undefined)=>this.sender.telegram.callApi(`send${file.fileType.charAt(0).toUpperCase()}${file.fileType.slice(1)}` as any, {
                 chat_id: chatId,
                 [mediaParamName]: {source: file.buff, filename: file.filename},
                 caption,
                 ...(captionAbove && caption ? {show_caption_above_media: true} : {}),
+                ...videoExtra,
                 ...sendParam,
                 // Pinned Telegraf serializes reply_markup in multipart, but not
                 // the newer reply_parameters object. Encode it explicitly so

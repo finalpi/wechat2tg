@@ -27,7 +27,13 @@ export default interface BaseMessage {
         fileSize?: number,
         // 发送的类型
         sendType?: 'animation' | 'document' | 'audio' | 'photo' | 'video' | 'voice',
+        caption?: string,
+        width?: number,
+        height?: number,
         duration?: number,
+        thumbnail?: Buffer,
+        supportsStreaming?: boolean,
+        cleanupAfterSend?: boolean,
         onUploadProgress?: (uploaded: number, total: number) => void,
     },
     // 名片微信id
