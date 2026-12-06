@@ -86,6 +86,9 @@ function fixture(customEmojiEnabled = false) {
   const channelsDep = {...channelsReal}
   const officialFollowReal = require('../dist/service/WechatOfficialFollowService')
   const officialFollowDep = {...officialFollowReal}
+  const friendRemarkReal = require('../dist/service/WechatFriendRemarkService')
+  const friendRemarkDep = {...friendRemarkReal}
+  const contactsStore = new Map()
   const deps = {
     telegraf: {Markup}, 'telegraf/filters': {message: name => name},
     '../base/BaseClient': {AbstractClient: class {static getSpyClient(name) {return spy(name)}}},
@@ -102,6 +105,16 @@ function fixture(customEmojiEnabled = false) {
     '../util/TransferProgress': require('../dist/util/TransferProgress'),
     '../util/WechatChannels': channelsDep,
     '../service/WechatOfficialFollowService': officialFollowDep,
+    '../service/WechatFriendRemarkService': friendRemarkDep,
+    '../repository/WxContactRepository': {
+      WxContactRepository: {
+        getInstance: () => ({
+          getByUserName: async id => contactsStore.get(id) || null,
+          createOrUpdate: async c => {contactsStore.set(c.userName, c); return c},
+        }),
+      },
+    },
+    '../webui/message-events': {messageEvents: {publish: noop}},
     '../util/WechatFileNotice': require('../dist/util/WechatFileNotice'),
     '../util/SafeError': require('../dist/util/SafeError'),
     '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
@@ -144,7 +157,10 @@ function fixture(customEmojiEnabled = false) {
     return {chat: {id, type: 'supergroup'}, message, update: {message}, text: message.text,
       telegram: Object.assign(Object.create(telegram), {getFileLink: async () => new URL('https://invalid.example/file')}),
       reply: async (text, options) => {sent.push({method: 'reply', args: [id, text, options]}); return {message_id: 900}},
-      answerCbQuery: async () => undefined, editMessageReplyMarkup: async () => undefined, editMessageText: async () => undefined,
+      replyWithPhoto: async (photo, options) => {sent.push({method: 'replyWithPhoto', args: [id, photo, options]}); return {message_id: 902}},
+      deleteMessage: async () => {sent.push({method: 'deleteMessage', args: [id]}); return true},
+      answerCbQuery: async (text) => {sent.push({method: 'answerCbQuery', args: [text]}); return undefined},
+      editMessageReplyMarkup: async () => undefined, editMessageText: async () => undefined,
     }
   }
   const action = async (data, context, {wait = true} = {}) => {
@@ -155,7 +171,7 @@ function fixture(customEmojiEnabled = false) {
     await match.fn(context)
     if (wait) await client.waitForPendingMediaDownloads()
   }
-  return {client, bind, messages, sent, saved, forwarded, lookups, commands, ctx, action, mt, Filename, history, formatting, channelsDep, officialFollowDep,
+  return {client, bind, messages, sent, saved, forwarded, lookups, commands, ctx, action, mt, wxClient, Filename, history, formatting, channelsDep, officialFollowDep, friendRemarkDep, contactsStore,
     text: context => handlers.find(h => h.kind === 'text').fn(context),
     photo: context => handlers.find(h => h.kind === 'photo').fn(context),
     location: context => handlers.find(h => Array.isArray(h.kind) && h.kind.some(field=>field in context.message)).fn(context),
@@ -971,4 +987,85 @@ test('Telegram /follow prompts for QR photo/link, intercepts next photo without 
   directCtx.payload = 'http://weixin.qq.com/r/mp/Direct1'
   await f.commands.get('follow')(directCtx)
   assert.equal(f.sent.filter(s => s.method === 'reply' && s.args[2]?.reply_markup?.inline_keyboard).length, 2)
+})
+
+test('accepting a friend request sends a contact card with remark button, and clicking it sets remark without forwarding to WeChat', async () => {
+  const f = fixture()
+  let accepted = false
+  const remarkCalls = []
+  f.wxClient.getFriendShipByWxId = id => id === 'wxid_newfriend01'
+    ? {
+      formId: 'wxid_newfriend01',
+      fromName: '测试新友',
+      bigHeadImgUrl: 'https://wx.qlogo.cn/mmhead/demo/0',
+      accept: async () => {accepted = true},
+    }
+    : undefined
+  f.friendRemarkDep.fetchFriendCardProfile = async (wxId, fallback) => ({
+    wxId,
+    nickName: fallback.nickName || '测试新友',
+    alias: 'new_friend_id',
+    sex: 2,
+    region: '上海',
+    signature: '很高兴认识你',
+    avatarBuffer: Buffer.from('fake-avatar-jpg'),
+  })
+  f.friendRemarkDep.setWechatFriendRemark = async (wxId, rawRemark) => {
+    remarkCalls.push([wxId, rawRemark])
+    return {wxId, remark: rawRemark === '-' ? '' : rawRemark}
+  }
+  f.contactsStore.set('wxid_newfriend01', {userName: 'wxid_newfriend01', nickName: '测试新友', remark: ''})
+
+  // 1. Click accept on friend request -> sends photo contact card with ✏️ 修改备注 button
+  await f.action('fr:wxid_newfriend01', f.ctx(undefined, {}, 555))
+  assert.equal(accepted, true)
+  const photoCard = f.sent.find(s => s.method === 'replyWithPhoto')
+  assert(photoCard, 'expected contact card photo reply')
+  assert(photoCard.args[2].caption.includes('测试新友'))
+  assert(photoCard.args[2].caption.includes('new_friend_id'))
+  const remarkBtn = photoCard.args[2].reply_markup.inline_keyboard[0][0]
+  assert.equal(remarkBtn.text, '✏️ 修改备注')
+  assert.equal(remarkBtn.callback_data, 'rmk:wxid_newfriend01')
+  assert(f.sent.some(s => s.method === 'deleteMessage'))
+
+  // 2. Click ✏️ 修改备注 button -> prompts user for new remark
+  await f.action('rmk:wxid_newfriend01', f.ctx(undefined, {}, 555))
+  assert(f.sent.some(s => s.method === 'reply' && String(s.args[1]).includes('设置的新备注')))
+
+  // 3. User types remark in next text message -> updates WeChat remark, updates cache, does NOT forward to WeChat
+  await f.text(f.ctx(undefined, {text: '产品同学'}, 555))
+  assert.deepEqual(remarkCalls, [['wxid_newfriend01', '产品同学']])
+  assert.equal(f.forwarded.length, 0, 'remark input must never be forwarded to WeChat')
+  assert.equal(f.contactsStore.get('wxid_newfriend01').remark, '产品同学')
+  assert(f.sent.some(s => s.method === 'reply' && String(s.args[1]).includes('好友备注已更新为') && String(s.args[1]).includes('产品同学')))
+})
+
+test('/remark command works in bound friend group, supports clearing with -, and rejects official account topics', async () => {
+  const f = fixture()
+  const remarkCalls = []
+  f.friendRemarkDep.setWechatFriendRemark = async (wxId, rawRemark) => {
+    remarkCalls.push([wxId, rawRemark])
+    return {wxId, remark: rawRemark === '-' ? '' : rawRemark}
+  }
+
+  // Bound legacy friend chat (chatId != managed forum id -> resolves to wxid_legacy)
+  const setCtx = f.ctx(undefined, {}, -200999)
+  setCtx.payload = '核心客户'
+  await f.commands.get('remark')(setCtx)
+  assert.deepEqual(remarkCalls, [['wxid_legacy', '核心客户']])
+  assert(f.sent.some(s => s.method === 'reply' && String(s.args[1]).includes('核心客户')))
+
+  // Clear remark with -
+  const clearCtx = f.ctx(undefined, {}, -200999)
+  clearCtx.payload = '-'
+  await f.commands.get('remark')(clearCtx)
+  assert.deepEqual(remarkCalls[1], ['wxid_legacy', '-'])
+  assert(f.sent.some(s => s.method === 'reply' && String(s.args[1]).includes('已清空好友备注')))
+
+  // Official account topic (gh_news) must be rejected
+  const oaCtx = f.ctx(77, {}, chatId)
+  oaCtx.payload = '非法备注'
+  await f.commands.get('remark')(oaCtx)
+  assert.equal(remarkCalls.length, 2)
+  assert(f.sent.some(s => s.method === 'reply' && String(s.args[1]).includes('仅支持修改普通微信好友的备注')))
 })

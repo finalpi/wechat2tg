@@ -165,6 +165,7 @@ const zhCN = {
   'command.members': '查看微信群成员（只读）',
   'command.getqr': '获取我的二维码名片',
   'command.follow': '扫码关注公众号',
+  'command.remark': '修改当前好友备注（传 - 清空）',
   'command.unbind': '解绑群组',
   'command.quit': '解散当前 Telegram 群并解绑（不会解散微信群）',
   'wechat.scan_qr_code': '请扫描二维码登录,第一次登录加载时间较长，请耐心等待',

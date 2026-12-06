@@ -88,6 +88,14 @@ import {
     ResolvedOfficialAccount,
     resolveOfficialAccountFromQr,
 } from '../service/WechatOfficialFollowService'
+import {
+    buildRemarkCallbackData,
+    fetchFriendCardProfile,
+    formatNewFriendCardHtml,
+    FriendRemarkError,
+    isEditableFriendWxId,
+    setWechatFriendRemark,
+} from '../service/WechatFriendRemarkService'
 import {ensureDefaultBotAvatar} from '../service/TelegramBotAvatar'
 import {handleTransferCallback} from '../service/TransferTelegram'
 import {installStickerCollection,STICKER_COLLECTION_UPDATES} from '../service/StickerCollectionTelegram'
@@ -1580,17 +1588,75 @@ export class TelegramBotClient extends AbstractClient {
         })
 
         bot.action(/^fr:/, async ctx => {
-            const wxId = ctx.match.input.split(':')[1]
+            const wxId = ctx.match.input.slice(3).trim()
             const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
-            const friend = wxClient.getFriendShipByWxId(wxId)
-            if (friend) {
-                friend.accept()
-                ctx.reply(this.i18n.t('add.request_sent'))
-            } else {
-                ctx.reply(this.i18n.t('add.no_user'))
+            const friend = wxClient?.getFriendShipByWxId(wxId)
+            const threadId = this.currentThread(ctx)
+            const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+            if (!friend) {
+                await ctx.reply(this.i18n.t('add.no_user'), replyOpts)
+                await ctx.deleteMessage().catch(() => undefined)
+                await ctx.answerCbQuery().catch(() => undefined)
+                return
             }
-            ctx.deleteMessage()
-            ctx.answerCbQuery()
+            try {
+                await friend.accept()
+                await ctx.answerCbQuery('已通过好友请求').catch(() => undefined)
+                const profile = await fetchFriendCardProfile(wxId, {
+                    nickName: String(friend.fromName || ''),
+                    avatarUrl: String(friend.bigHeadImgUrl || friend.smallHeadImgUrl || ''),
+                })
+                const cardHtml = formatNewFriendCardHtml(profile, '已通过好友验证，现在可以开始聊天了')
+                const remarkCb = buildRemarkCallbackData(wxId)
+                const replyMarkup = remarkCb
+                    ? {inline_keyboard: [[Markup.button.callback('✏️ 修改备注', remarkCb)]]}
+                    : undefined
+                if (profile.avatarBuffer) {
+                    await ctx.replyWithPhoto(
+                        {source: profile.avatarBuffer, filename: 'friend-card.jpg'},
+                        {
+                            ...replyOpts,
+                            caption: cardHtml,
+                            parse_mode: 'HTML',
+                            ...(replyMarkup ? {reply_markup: replyMarkup} : {}),
+                        },
+                    )
+                } else {
+                    await ctx.reply(cardHtml, {
+                        ...replyOpts,
+                        parse_mode: 'HTML',
+                        ...(replyMarkup ? {reply_markup: replyMarkup} : {}),
+                    })
+                }
+                await ctx.deleteMessage().catch(() => undefined)
+                if (wxClient?.client?.Contact?.find) {
+                    void wxClient.client.Contact.find({id: wxId}).catch(() => undefined)
+                }
+            } catch (e: any) {
+                this.logger.error('通过好友请求失败:', safeErrorDetails(e))
+                await ctx.answerCbQuery('通过好友请求失败').catch(() => undefined)
+                await ctx.reply(`通过好友请求失败：${FormatUtils.escapeHtml(String(e?.message || e))}`, {
+                    ...replyOpts,
+                    parse_mode: 'HTML',
+                })
+            }
+        })
+
+        bot.action(/^rmk:/, async ctx => {
+            const wxId = ctx.match.input.slice(4).trim()
+            const threadId = this.currentThread(ctx)
+            const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+            if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) {
+                await ctx.answerCbQuery(this.i18n.t('login.please_login_wx')).catch(() => undefined)
+                return
+            }
+            if (!isEditableFriendWxId(wxId)) {
+                await ctx.answerCbQuery('仅支持修改普通微信好友的备注').catch(() => undefined)
+                return
+            }
+            await ctx.answerCbQuery('请输入新备注').catch(() => undefined)
+            const displayName = await this.resolveFriendDisplayName(wxId)
+            await this.startRemarkPrompt(ctx, wxId, displayName, replyOpts)
         })
 
         bot.action(/^chr:/, async ctx => {
@@ -1713,6 +1779,12 @@ export class TelegramBotClient extends AbstractClient {
 
     private pendingFollowPrompts?: Map<string, number>
 
+    private pendingRemarkPrompts?: Map<string, {
+        wxId: string
+        displayName: string
+        expiresAt: number
+    }>
+
     private pendingMediaDownloadTasks?: Set<Promise<void>>
 
     async waitForPendingMediaDownloads(): Promise<void> {
@@ -1749,6 +1821,9 @@ export class TelegramBotClient extends AbstractClient {
         bot.on(message('text'), async ctx => {
             // 识别文本类型
             const rawText = ctx.message.text
+            if (await this.consumePendingRemarkPrompt(ctx, rawText)) {
+                return
+            }
             if (await this.consumePendingFollowPrompt(ctx, {text: rawText})) {
                 return
             }
@@ -2994,6 +3069,198 @@ export class TelegramBotClient extends AbstractClient {
         bot.command('follow', async ctx => {
             await this.handleFollowOfficialCommand(ctx, String((ctx as any).payload || '').trim())
         })
+
+        bot.command('remark', async ctx => {
+            await this.handleRemarkCommand(ctx, String((ctx as any).payload || '').trim())
+        })
+    }
+
+    private prunePendingRemarkPrompts(now = Date.now()) {
+        if (!this.pendingRemarkPrompts) return
+        for (const [key, entry] of this.pendingRemarkPrompts) {
+            if (entry.expiresAt <= now) this.pendingRemarkPrompts.delete(key)
+        }
+        while (this.pendingRemarkPrompts.size > 50) {
+            const oldest = this.pendingRemarkPrompts.keys().next().value
+            if (!oldest) break
+            this.pendingRemarkPrompts.delete(oldest)
+        }
+    }
+
+    private async resolveFriendDisplayName(wxId: string): Promise<string> {
+        try {
+            const contact = await WxContactRepository.getInstance().getByUserName(wxId)
+            if (contact?.remark || contact?.nickName) {
+                return String(contact.remark || contact.nickName)
+            }
+        } catch {
+            // Fall through to binding or wxId.
+        }
+        try {
+            const bind = await this.bindGroupService.getByWxId(wxId)
+            if (bind?.alias || bind?.name) {
+                return String(bind.alias || bind.name)
+            }
+        } catch {
+            // Fall through to wxId.
+        }
+        return wxId
+    }
+
+    private async startRemarkPrompt(ctx: Context, wxId: string, displayName: string, replyOpts: any) {
+        this.pendingRemarkPrompts ??= new Map()
+        this.prunePendingRemarkPrompts()
+        const key = this.followPromptKey(ctx)
+        this.pendingRemarkPrompts.set(key, {
+            wxId,
+            displayName,
+            expiresAt: Date.now() + 10 * 60 * 1000,
+        })
+        await ctx.reply(
+            `请直接发送给 <b>${FormatUtils.escapeHtml(displayName)}</b> 设置的新备注（发送 <code>-</code> 清空备注，发送 <code>/cancel</code> 取消）。`,
+            {...replyOpts, parse_mode: 'HTML'},
+        )
+    }
+
+    private async consumePendingRemarkPrompt(ctx: Context, rawText: string): Promise<boolean> {
+        this.prunePendingRemarkPrompts()
+        const key = this.followPromptKey(ctx)
+        const pending = this.pendingRemarkPrompts?.get(key)
+        if (!pending) return false
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        const trimmed = rawText.trim()
+        if (/^\/cancel(?:@[a-zA-Z0-9_]+)?$/i.test(trimmed)) {
+            this.pendingRemarkPrompts.delete(key)
+            await ctx.reply('已取消修改备注。', replyOpts)
+            return true
+        }
+        if (trimmed.startsWith('/')) {
+            this.pendingRemarkPrompts.delete(key)
+            return false
+        }
+        this.pendingRemarkPrompts.delete(key)
+        await this.applyFriendRemark(ctx, pending.wxId, trimmed, replyOpts)
+        return true
+    }
+
+    private async handleRemarkCommand(ctx: Context, rawArgs: string) {
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) {
+            await ctx.reply(this.i18n.t('login.please_login_wx'), replyOpts)
+            return
+        }
+        const bound = await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId)
+        let targetWxId = ''
+        let remarkInput = rawArgs.trim()
+
+        if (bound) {
+            if (bound.type === 1 || !isEditableFriendWxId(bound.wxId)) {
+                await ctx.reply('仅支持修改普通微信好友的备注（不支持微信群或公众号）。', replyOpts)
+                return
+            }
+            targetWxId = bound.wxId
+        } else if (remarkInput) {
+            const firstSpace = remarkInput.search(/\s/)
+            if (firstSpace > 0) {
+                const candidate = remarkInput.slice(0, firstSpace).trim()
+                if (isEditableFriendWxId(candidate)) {
+                    targetWxId = candidate
+                    remarkInput = remarkInput.slice(firstSpace + 1).trim()
+                }
+            } else if (isEditableFriendWxId(remarkInput)) {
+                targetWxId = remarkInput
+                remarkInput = ''
+            }
+        }
+
+        if (!targetWxId) {
+            await ctx.reply(
+                '请在好友对应的 Telegram 群组中使用 <code>/remark 新备注</code>（传 <code>-</code> 清空），或直接发送 <code>/remark</code> 进入输入模式；\n也可在私聊中使用 <code>/remark 好友wxid 新备注</code>。',
+                {...replyOpts, parse_mode: 'HTML'},
+            )
+            return
+        }
+
+        if (!remarkInput) {
+            const displayName = await this.resolveFriendDisplayName(targetWxId)
+            await this.startRemarkPrompt(ctx, targetWxId, displayName, replyOpts)
+            return
+        }
+
+        this.pendingRemarkPrompts?.delete(this.followPromptKey(ctx))
+        await this.applyFriendRemark(ctx, targetWxId, remarkInput, replyOpts)
+    }
+
+    private async applyFriendRemark(ctx: Context, targetWxId: string, rawRemark: string, replyOpts: any) {
+        try {
+            const result = await setWechatFriendRemark(targetWxId, rawRemark)
+            let groupSynced = false
+            const wxClient = TelegramBotClient.getSpyClient('wxClient')
+            try {
+                const wxContact = await wxClient?.client?.Contact?.find?.({id: targetWxId})
+                if (wxContact?.sync) {
+                    await wxContact.sync().catch(() => undefined)
+                }
+            } catch {
+                // Best-effort puppet contact sync.
+            }
+            let syncedNickName = ''
+            try {
+                const repo = WxContactRepository.getInstance()
+                const stored = await repo.getByUserName(targetWxId)
+                if (stored) {
+                    syncedNickName = String(stored.nickName || '').trim()
+                    if (stored.remark !== result.remark) {
+                        stored.remark = result.remark
+                        await repo.createOrUpdate(stored)
+                    }
+                }
+            } catch {
+                // Best-effort local contact cache sync.
+            }
+            try {
+                messageEvents.publish({type: 'contacts'})
+            } catch {
+                // Ignore if WebUI event bus is unavailable.
+            }
+            try {
+                const bindItem = await this.bindGroupService.getByWxId(targetWxId)
+                if (bindItem && bindItem.type === 0 && !bindItem.threadId && !await this.bindGroupService.isManagedForum(bindItem.chatId)) {
+                    bindItem.alias = result.remark
+                    if (syncedNickName) {
+                        bindItem.name = syncedNickName
+                    }
+                    const userMtpClient = TelegramBotClient.getSpyClient('userMTPClient')?.client
+                    if (userMtpClient) {
+                        const telegramGroupOperateService = new TelegramGroupOperateService(this.bindGroupService, userMtpClient)
+                        await telegramGroupOperateService.updateGroup(bindItem)
+                        groupSynced = true
+                    } else {
+                        await this.bindGroupService.createOrUpdate(bindItem)
+                    }
+                }
+            } catch (syncErr) {
+                this.logger.warn('修改备注后同步 Telegram 群名称失败:', safeErrorDetails(syncErr))
+            }
+
+            const statusLine = result.remark
+                ? `✅ 好友备注已更新为：<b>${FormatUtils.escapeHtml(result.remark)}</b>`
+                : '✅ 已清空好友备注'
+            const syncNote = groupSynced ? '\n已同步更新绑定的 Telegram 群名称。' : ''
+            await ctx.reply(`${statusLine}${syncNote}`, {
+                ...replyOpts,
+                parse_mode: 'HTML',
+            })
+        } catch (e: any) {
+            const msg = e instanceof FriendRemarkError ? e.message : String(e?.message || e)
+            this.logger.warn('修改好友备注失败:', safeErrorDetails(e))
+            await ctx.reply(`修改好友备注失败：${FormatUtils.escapeHtml(msg)}`, {
+                ...replyOpts,
+                parse_mode: 'HTML',
+            })
+        }
     }
 
     private followPromptKey(ctx: Context): string {

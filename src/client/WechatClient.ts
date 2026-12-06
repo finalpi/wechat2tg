@@ -52,6 +52,13 @@ import {emitWechatAutomation} from '../automation/events'
 import {LoginQrDelivery} from '../util/LoginQrDelivery'
 import {loginEvent} from '../util/LoginDiagnostics'
 import {readLinkDetails,linkArticles,articleText} from '../webui/articles'
+import {
+    buildRemarkCallbackData,
+    fetchFriendCardProfile,
+    formatNewFriendCardHtml,
+    isEditableFriendWxId,
+    isNewFriendAddedNotice,
+} from '../service/WechatFriendRemarkService'
 
 
 export class WeChatClient extends AbstractClient {
@@ -580,7 +587,8 @@ export class WeChatClient extends AbstractClient {
             // A solitaire changed by our own account is state, not chatter: without it
             // the forwarded list never updates and joining cannot continue.
             const isOwnSolitaire = msg.type() === WxMessage.Type.Solitaire
-            if (!configuration.selfMessage && !isOwnSolitaire) {
+            const isOwnNewFriendNotice = !room && isNewFriendAddedNotice(String(msg.text() || msg._text || ''))
+            if (!configuration.selfMessage && !isOwnSolitaire && !isOwnNewFriendNotice) {
                 if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(msg.newMsgId),'excluded')
                 return
             }
@@ -776,9 +784,15 @@ export class WeChatClient extends AbstractClient {
                 await WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 break
             }
-            case WxMessage.Type.Text:
+            case WxMessage.Type.Text: {
+                const rawText = String(messageParam.content ?? '')
+                if (!room && official === false && isEditableFriendWxId(wxId) && isNewFriendAddedNotice(rawText)) {
+                    await this.populateNewFriendCardMessage(messageParam, wxId, contact, rawText)
+                    await WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
+                    break
+                }
                 // 因为是html模式 原始的文本中的&<>需要转义
-                messageParam.content = FormatUtils.escapeHtml(String(messageParam.content ?? ''))
+                messageParam.content = FormatUtils.escapeHtml(rawText)
                 // emoji 转换
                 messageParam.content = emojiConverter.convert(messageParam.content, configuration, config.WECHAT_CUSTOM_EMOJI_ENABLED)
                 if (await msg.mentionSelf()) {
@@ -796,6 +810,7 @@ export class WeChatClient extends AbstractClient {
                 }
                 WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 break
+            }
             case WxMessage.Type.Link:
                 messageParam.articles = linkArticles(readLinkDetails(msg._xml))
                 messageParam.content = articleText(messageParam.articles) || '[链接]'
@@ -1040,6 +1055,13 @@ export class WeChatClient extends AbstractClient {
                     await WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                     break
                 }
+                const rawNotice = String(msg.text() || msg._text || '')
+                if (!room && official === false && isEditableFriendWxId(wxId) && isNewFriendAddedNotice(rawNotice)) {
+                    messageParam.source_type = WxMessage.Type.AddFriend
+                    await this.populateNewFriendCardMessage(messageParam, wxId, contact, rawNotice)
+                    await WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
+                    break
+                }
                 const redPacket = wechatRedPacketNotice(String(msg.type()),String(msg.text() || ''))
                 if(redPacket){
                     messageParam.source_type = WxMessage.Type.RedPacket
@@ -1064,6 +1086,42 @@ export class WeChatClient extends AbstractClient {
                 }
                 break
             }
+        }
+    }
+
+    private async populateNewFriendCardMessage(messageParam: BaseMessage, wxId: string, contact: any, rawNotice: string) {
+        const avatarUrl = contact ? await contact.avatar().catch(() => '') : ''
+        const profile = await fetchFriendCardProfile(wxId, {
+            nickName: String(contact?.name?.() || ''),
+            remark: String(contact?._alias || ''),
+            avatarUrl: typeof avatarUrl === 'string' ? avatarUrl : '',
+        })
+        const cardHtml = formatNewFriendCardHtml(profile, rawNotice)
+        const remarkCb = buildRemarkCallbackData(wxId)
+        if (remarkCb) {
+            messageParam.param = {
+                ...(messageParam.param || {}),
+                inline_keyboard: [{
+                    text: '✏️ 修改备注',
+                    callback_data: remarkCb,
+                }],
+            }
+        }
+        if (profile.avatarBuffer) {
+            messageParam.type = 1
+            messageParam.file = {
+                fileName: 'friend-card.jpg',
+                file: profile.avatarBuffer,
+                sendType: 'photo',
+                caption: cardHtml,
+            }
+        } else {
+            messageParam.type = 0
+            messageParam.sender = ''
+            messageParam.content = cardHtml
+        }
+        if (contact?.sync) {
+            void contact.sync().catch(() => undefined)
         }
     }
 
