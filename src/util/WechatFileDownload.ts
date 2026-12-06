@@ -212,6 +212,62 @@ export async function readBinaryFileToFile(
     }
 }
 
+export interface StreamCdnRecordItemResult {
+    buffer?: Buffer
+    filePath?: string
+    size: number
+    cleanup?: () => Promise<void>
+}
+
+export async function streamCdnRecordItem(
+    baseURL: string,
+    body: Record<string, unknown>,
+    meta: {
+        size: number
+        md5?: string
+        onProgress?: (downloaded: number, total: number) => void
+        streamToDir?: string
+        streamThresholdBytes?: number
+    },
+): Promise<StreamCdnRecordItemResult> {
+    if (!baseURL) throw new Error('微信服务端未配置')
+    const size = Number(meta.size)
+    if (!Number.isSafeInteger(size) || size < 1 || size > MAX_WECHAT_FILE_BYTES) {
+        throw new Error('微信文件大小无效')
+    }
+    const md5 = typeof meta.md5 === 'string' && /^[0-9a-f]{32}$/i.test(meta.md5.trim()) ? meta.md5.trim() : undefined
+    const streamThreshold = meta.streamThresholdBytes ?? DEFAULT_STREAM_TO_DISK_BYTES
+    const useDiskStream = Boolean(meta.streamToDir && size > streamThreshold)
+    let filePath: string | undefined
+    try {
+        const response = await axios.post<Readable>(baseURL.replace(/\/+$/, '') + '/Tools/CdnDownloadRecordItem', body, {
+            headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+            timeout: 180000,
+            signal: AbortSignal.timeout(600000),
+            maxRedirects: 0,
+            responseType: 'stream',
+        })
+        if (useDiskStream && meta.streamToDir) {
+            filePath = path.join(meta.streamToDir, `wx-rec-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}.bin`)
+            await decodeFileResponseToFile(response.data, {size, md5, onProgress: meta.onProgress}, filePath)
+            const savedPath = filePath
+            return {
+                filePath: savedPath,
+                size,
+                cleanup: async () => { await fs.promises.unlink(savedPath).catch(() => undefined) },
+            }
+        }
+        const buffer = await decodeFileResponse(response.data, {size, md5, onProgress: meta.onProgress})
+        return {buffer, size: buffer.length}
+    } catch (error) {
+        if (filePath) await fs.promises.unlink(filePath).catch(() => undefined)
+        if (axios.isAxiosError(error)) {
+            error.response?.data?.destroy?.()
+        }
+        throw error
+    }
+}
+
 export async function downloadWechatMedia(
     msg:Message,
     account:string,

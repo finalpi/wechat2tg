@@ -42,7 +42,7 @@ import {withNativeWechatReceipt} from '../webui/wechat-receipt'
 import {sendWechatLocation} from '../util/WechatLocation'
 import {sendWechatLargeFile, shouldUseWechatLargeFileUpload} from '../util/WechatLargeFile'
 import {tryDownloadWechatTpMedia, type TpMediaKind} from '../util/WechatTpMedia'
-import {resolveWechatChannelsMessage} from '../util/WechatChannels'
+import {buildWechatChannelsPreview} from '../util/WechatChannels'
 import {getWechatCallStatus, formatWechatCallStatus} from '../util/WechatCallStatus'
 import {isSameTelegramDestination} from '../util/TelegramTopicUtils'
 import {WechatAccountClassificationService} from '../service/WechatAccountClassificationService'
@@ -980,77 +980,62 @@ export class WeChatClient extends AbstractClient {
                 break
             }
             case WxMessage.Type.VideoAccount: {
-                const resolved = await resolveWechatChannelsMessage(
+                const preview = await buildWechatChannelsPreview(
                     String(msg._xml || msg.text() || ''),
-                    this._wxInfo?.wxid || '',
                     identity,
                 )
-                if (resolved?.kind === 'video') {
+                if (preview?.kind === 'photo') {
                     messageParam.type = 1
                     messageParam.file = {
-                        fileName: resolved.fileName,
-                        file: resolved.file,
-                        filePath: resolved.filePath,
-                        fileSize: resolved.fileSize,
-                        sendType: 'video',
-                        caption: resolved.caption,
-                        width: resolved.width,
-                        height: resolved.height,
-                        duration: resolved.duration,
-                        thumbnail: resolved.thumbnail,
-                        supportsStreaming: true,
-                        cleanupAfterSend: Boolean(resolved.filePath),
-                    }
-                } else if (resolved?.kind === 'photo') {
-                    messageParam.type = 1
-                    messageParam.file = {
-                        fileName: resolved.fileName,
-                        file: resolved.file,
+                        fileName: preview.fileName,
+                        file: preview.file,
                         sendType: 'photo',
-                        caption: resolved.caption,
+                        caption: preview.caption,
                     }
-                } else if (resolved?.kind === 'text') {
+                } else if (preview?.kind === 'text') {
                     messageParam.type = 0
-                    messageParam.content = resolved.body
+                    messageParam.content = preview.body
                 } else {
                     messageParam.content = '[视频号]'
+                }
+                if (preview?.canResolveVideo) {
+                    messageParam.param = {
+                        ...messageParam.param,
+                        inline_keyboard: [{
+                            text: '▶ 解析视频',
+                            callback_data: `wch:${messageParam.id}`,
+                        }],
+                    }
                 }
                 await WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 break
             }
             default: {
-                const channelsFallback = /<(?:finderFeed|finderLive)(?:\s|>)/i.test(String(msg._xml || msg.text() || ''))
-                    ? await resolveWechatChannelsMessage(String(msg._xml || msg.text() || ''), this._wxInfo?.wxid || '', identity)
+                const channelsPreview = /<(?:finderFeed|finderLive)(?:\s|>)/i.test(String(msg._xml || msg.text() || ''))
+                    ? await buildWechatChannelsPreview(String(msg._xml || msg.text() || ''), identity)
                     : undefined
-                if (channelsFallback) {
+                if (channelsPreview) {
                     messageParam.source_type = WxMessage.Type.VideoAccount
-                    if (channelsFallback.kind === 'video') {
+                    if (channelsPreview.kind === 'photo') {
                         messageParam.type = 1
                         messageParam.file = {
-                            fileName: channelsFallback.fileName,
-                            file: channelsFallback.file,
-                            filePath: channelsFallback.filePath,
-                            fileSize: channelsFallback.fileSize,
-                            sendType: 'video',
-                            caption: channelsFallback.caption,
-                            width: channelsFallback.width,
-                            height: channelsFallback.height,
-                            duration: channelsFallback.duration,
-                            thumbnail: channelsFallback.thumbnail,
-                            supportsStreaming: true,
-                            cleanupAfterSend: Boolean(channelsFallback.filePath),
-                        }
-                    } else if (channelsFallback.kind === 'photo') {
-                        messageParam.type = 1
-                        messageParam.file = {
-                            fileName: channelsFallback.fileName,
-                            file: channelsFallback.file,
+                            fileName: channelsPreview.fileName,
+                            file: channelsPreview.file,
                             sendType: 'photo',
-                            caption: channelsFallback.caption,
+                            caption: channelsPreview.caption,
                         }
                     } else {
                         messageParam.type = 0
-                        messageParam.content = channelsFallback.body
+                        messageParam.content = channelsPreview.body
+                    }
+                    if (channelsPreview.canResolveVideo) {
+                        messageParam.param = {
+                            ...messageParam.param,
+                            inline_keyboard: [{
+                                text: '▶ 解析视频',
+                                callback_data: `wch:${messageParam.id}`,
+                            }],
+                        }
                     }
                     await WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                     break

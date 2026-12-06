@@ -10,6 +10,8 @@ const {
   hasMp4FtypMagic,
   selectChannelsDownloadTarget,
   formatChannelsCaption,
+  formatChannelsProgressCaption,
+  buildWechatChannelsPreview,
   WECHAT_CHANNELS_ENC_LEN,
 } = require('../dist/util/WechatChannels')
 
@@ -154,4 +156,29 @@ test('formatChannelsCaption produces clean, minimal HTML with expandable blockqu
     isLive: true,
   })
   assert.equal(liveCaption, '<b>直播间</b> · <code>视频号直播</code>\n开播啦')
+
+  const progressCaption = formatChannelsProgressCaption('<b>示例频道</b> · <code>视频号 · 0:27</code>\n精彩内容', {
+    stageLabel: '正在下载并解密视频…',
+    percent: 42,
+    transferredBytes: 1024 * 1024,
+    totalBytes: 2 * 1024 * 1024,
+  })
+  assert.match(progressCaption, /⏳ 正在下载并解密视频…\n<code>\[████░░░░░░\] 42% \(1\.0 MB \/ 2\.0 MB\)<\/code>$/)
+})
+
+test('buildWechatChannelsPreview builds photo preview card with resolve button without fetching video', async () => {
+  const xml = `<msg><appmsg><type>51</type><finderFeed>
+    <objectId>15061030384696432870</objectId>
+    <feedType>4</feedType>
+    <nickname>示例频道</nickname>
+    <desc>测试简介</desc>
+    <mediaList><media><mediaType>4</mediaType><thumbUrl>https://wxapp.tc.qq.com/251/20304/stodownload?a=1</thumbUrl><videoPlayDuration>27</videoPlayDuration></media></mediaList>
+  </finderFeed></appmsg></msg>`
+  const preview = await buildWechatChannelsPreview(xml, '', {
+    downloadCover: async () => Buffer.from([0xff, 0xd8, 0xff]),
+  })
+  assert.ok(preview)
+  assert.equal(preview.kind, 'photo')
+  assert.equal(preview.canResolveVideo, true)
+  assert.equal(preview.caption, '<b>示例频道</b> · <code>视频号 · 0:27</code>\n测试简介')
 })

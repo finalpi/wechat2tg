@@ -96,6 +96,27 @@ export interface ChannelsDownloadTarget {
     isEncrypted: boolean
 }
 
+export type ChannelsPreviewCard =
+    | {
+        kind: 'photo'
+        fileName: string
+        file: Buffer
+        caption: string
+        canResolveVideo: boolean
+        nickname: string
+        desc: string
+        durationSec: number
+    }
+    | {
+        kind: 'text'
+        body: string
+        caption: string
+        canResolveVideo: boolean
+        nickname: string
+        desc: string
+        durationSec: number
+    }
+
 export type ResolvedChannelsMessage =
     | {
         kind: 'video'
@@ -574,7 +595,13 @@ async function prepareVideoThumbnail(coverUrl: string): Promise<Buffer | undefin
     }
 }
 
-async function downloadChannelsVideoToTempFile(url: string, decodeKey: string, maxBytes: number): Promise<{filePath: string; fileSize: number; header: Buffer}> {
+async function downloadChannelsVideoToTempFile(
+    url: string,
+    decodeKey: string,
+    maxBytes: number,
+    onProgress?: (downloaded: number, total: number) => void,
+    estimatedTotalBytes = 0,
+): Promise<{filePath: string; fileSize: number; header: Buffer}> {
     if (!isAllowedChannelsMediaUrl(url)) {
         throw new Error('Disallowed channels media URL')
     }
@@ -589,6 +616,7 @@ async function downloadChannelsVideoToTempFile(url: string, decodeKey: string, m
     })
 
     const contentLength = Number(response.headers['content-length'] || 0)
+    const effectiveTotal = contentLength > 0 ? contentLength : estimatedTotalBytes
     if (contentLength > maxBytes) {
         response.data?.destroy?.()
         throw new Error(`Channels video exceeds limit (${contentLength} > ${maxBytes})`)
@@ -609,6 +637,7 @@ async function downloadChannelsVideoToTempFile(url: string, decodeKey: string, m
                 headerChunks.push(Buffer.from(chunk.subarray(0, need)))
                 headerLen += need
             }
+            onProgress?.(written, effectiveTotal)
             cb(null, chunk)
         },
     })
@@ -616,6 +645,7 @@ async function downloadChannelsVideoToTempFile(url: string, decodeKey: string, m
     try {
         const decryptor = createChannelsDecryptTransform(decodeKey, WECHAT_CHANNELS_ENC_LEN)
         await pipeline(response.data, decryptor, limiter, fs.createWriteStream(filePath))
+        onProgress?.(written, effectiveTotal || written)
         return {filePath, fileSize: written, header: Buffer.concat(headerChunks)}
     } catch (error) {
         await fs.promises.unlink(filePath).catch(() => undefined)
@@ -623,9 +653,108 @@ async function downloadChannelsVideoToTempFile(url: string, decodeKey: string, m
     }
 }
 
+export async function buildWechatChannelsPreview(
+    xml: string,
+    identity: string,
+    options?: { downloadCover?: (url: string) => Promise<Buffer | undefined> },
+): Promise<ChannelsPreviewCard | undefined> {
+    const parsed = parseFinderFeedXml(xml)
+    if (!parsed) return undefined
+
+    const firstMedia = parsed.mediaList[0]
+    const coverUrl = firstMedia?.coverUrl || firstMedia?.thumbUrl || ''
+    const durationSec = firstMedia?.videoPlayDuration || 0
+    const isVideoFeed = !parsed.isLive && (parsed.feedType === 4 || firstMedia?.mediaType === 4 || (parsed.feedType === 0 && Boolean(parsed.objectId)))
+    const canResolveVideo = isVideoFeed && Boolean(parsed.objectId)
+
+    const caption = formatChannelsCaption(identity, {
+        nickname: parsed.nickname,
+        desc: parsed.desc,
+        durationSec,
+        isLive: parsed.isLive,
+        isVideo: isVideoFeed,
+        isFallback: isVideoFeed,
+    })
+    const body = formatChannelsCaption('', {
+        nickname: parsed.nickname,
+        desc: parsed.desc,
+        durationSec,
+        isLive: parsed.isLive,
+        isVideo: isVideoFeed,
+        isFallback: isVideoFeed,
+    })
+
+    if (coverUrl) {
+        try {
+            const coverBuf = await (options?.downloadCover ?? downloadImageBuffer)(coverUrl)
+            if (coverBuf && coverBuf.length > 0) {
+                return {
+                    kind: 'photo',
+                    fileName: `channels-preview-${parsed.objectId || 'cover'}.jpg`,
+                    file: coverBuf,
+                    caption,
+                    canResolveVideo,
+                    nickname: parsed.nickname,
+                    desc: parsed.desc,
+                    durationSec,
+                }
+            }
+        } catch {
+            // Fall back to text preview card if cover download fails.
+        }
+    }
+
+    return {
+        kind: 'text',
+        body,
+        caption,
+        canResolveVideo,
+        nickname: parsed.nickname,
+        desc: parsed.desc,
+        durationSec,
+    }
+}
+
+export function formatChannelsProgressCaption(baseCaption: string, params: {
+    stageLabel: string
+    percent: number
+    transferredBytes?: number
+    totalBytes?: number
+}): string {
+    const pct = Math.max(0, Math.min(100, Math.round(params.percent || 0)))
+    const filled = Math.round(pct / 10)
+    const bar = '█'.repeat(filled) + '░'.repeat(10 - filled)
+    const fmt = (bytes: number) => {
+        if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+        const units = ['B', 'KB', 'MB', 'GB']
+        let val = bytes
+        let idx = 0
+        while (val >= 1024 && idx < units.length - 1) {
+            val /= 1024
+            idx++
+        }
+        return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`
+    }
+    const sizeText = params.totalBytes && params.totalBytes > 0
+        ? ` (${fmt(params.transferredBytes || 0)} / ${fmt(params.totalBytes)})`
+        : params.transferredBytes && params.transferredBytes > 0
+            ? ` (${fmt(params.transferredBytes)})`
+            : ''
+    const progressBlock = `⏳ ${FormatUtils.escapeHtml(params.stageLabel)}\n<code>[${bar}] ${pct}%${sizeText}</code>`
+    const trimmedBase = String(baseCaption || '').trim()
+    if (!trimmedBase) return progressBlock
+    if (trimmedBase.length + progressBlock.length + 2 <= 1000) {
+        return `${trimmedBase}\n\n${progressBlock}`
+    }
+    const firstTwoLines = trimmedBase.split('\n').slice(0, 2).join('\n')
+    return `${firstTwoLines}\n\n${progressBlock}`
+}
+
 export interface ResolveChannelsOptions {
     maxVideoBytes?: number
     botApiMaxBytes?: number
+    strictVideo?: boolean
+    onProgress?: (downloaded: number, total: number) => void
     fetchDetail?: (wxid: string, objectId: string, objectNonceId: string) => Promise<FinderObjectDetail | undefined>
 }
 
@@ -664,7 +793,13 @@ export async function resolveWechatChannelsMessage(
                         const target = selectChannelsDownloadTarget(firstMedia, botApiMaxBytes)
                         if (target) {
                             const [downloaded, thumbnail] = await Promise.all([
-                                downloadChannelsVideoToTempFile(target.url, target.decodeKey, maxVideoBytes),
+                                downloadChannelsVideoToTempFile(
+                                    target.url,
+                                    target.decodeKey,
+                                    maxVideoBytes,
+                                    options.onProgress,
+                                    firstMedia.fileSize || 0,
+                                ),
                                 coverUrl ? prepareVideoThumbnail(coverUrl) : Promise.resolve(undefined),
                             ])
                             if (target.isEncrypted && !hasMp4FtypMagic(downloaded.header)) {
@@ -735,8 +870,12 @@ export async function resolveWechatChannelsMessage(
                 }
             }
         } catch (error) {
+            if (options.strictVideo) throw error
             logger.warn(`视频号媒体解析降级为封面卡片: objectId=${parsed.objectId}, error=${(error as Error)?.message || error}`)
         }
+    }
+    if (options.strictVideo) {
+        throw new Error('该视频号暂不支持解析视频或已失效')
     }
 
     const fallbackCaption = formatChannelsCaption(identity, {

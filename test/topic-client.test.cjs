@@ -82,6 +82,8 @@ function fixture(customEmojiEnabled = false) {
     transformIdentityBodyStr: (_mode, _sender, content) => content,
     escapeHtml: require('../dist/util/FormatUtils').FormatUtils.escapeHtml,
   }
+  const channelsReal = require('../dist/util/WechatChannels')
+  const channelsDep = {...channelsReal}
   const deps = {
     telegraf: {Markup}, 'telegraf/filters': {message: name => name},
     '../base/BaseClient': {AbstractClient: class {static getSpyClient(name) {return spy(name)}}},
@@ -91,6 +93,7 @@ function fixture(customEmojiEnabled = false) {
     '../service/WechatVoiceButton': require('../dist/service/WechatVoiceButton'),
     '../util/WechatFileDownload': require('../dist/util/WechatFileDownload'),
     '../util/TransferProgress': require('../dist/util/TransferProgress'),
+    '../util/WechatChannels': channelsDep,
     '../util/WechatFileNotice': require('../dist/util/WechatFileNotice'),
     '../util/SafeError': require('../dist/util/SafeError'),
     '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
@@ -144,7 +147,7 @@ function fixture(customEmojiEnabled = false) {
     await match.fn(context)
     if (wait) await client.waitForPendingMediaDownloads()
   }
-  return {client, bind, messages, sent, saved, forwarded, lookups, commands, ctx, action, mt, Filename, history, formatting,
+  return {client, bind, messages, sent, saved, forwarded, lookups, commands, ctx, action, mt, Filename, history, formatting, channelsDep,
     text: context => handlers.find(h => h.kind === 'text').fn(context),
     location: context => handlers.find(h => Array.isArray(h.kind) && h.kind.some(field=>field in context.message)).fn(context),
     disable: () => {enabled = false},
@@ -730,6 +733,62 @@ test('wmr file retry keeps filename and size in status edits and replaces placeh
   assert(textEdits.some(t => t.includes('Ovis-mac-arm64.dmg') && t.includes('正在从微信下载')))
   const mediaEdit = f.sent.find(s => s.method === 'editMessageMedia')
   assert(mediaEdit && mediaEdit.args[1] === 905 && mediaEdit.args[3].media.filename === 'Ovis-mac-arm64.dmg')
+})
+
+test('chrfw merged chat history attachment shows download/upload progress bar and replaces placeholder in place', async () => {
+  const f = fixture()
+  f.messages.stored = {...outbound(), wxMsgId: 'wx-chrfw', source_text: '<msg/>', source_type: 'chat_histroy', tgBotMsgId: 910, type: 0}
+  f.client.findChatHistoryAttachment = async () => ({
+    id: 'att-1',
+    type: 'file',
+    title: 'report.pdf',
+    fileName: 'report.pdf',
+    payload: {dataLen: 1048576},
+  })
+  f.client.downloadChatHistoryAttachment = async (_att, _stored, onProgress) => {
+    onProgress?.(524288, 1048576)
+    onProgress?.(1048576, 1048576)
+    return Buffer.from('pdf-bytes')
+  }
+  await f.action('chrfw:wx-chrfw:root:att-1', f.ctx(77, {message_id: 910}))
+  const replies = f.sent.filter(s => s.method === 'reply').map(s => s.args[1])
+  assert(replies.some(t => t.includes('report.pdf') && t.includes('正在从微信下载')))
+  const mediaEdit = f.sent.find(s => s.method === 'editMessageMedia')
+  assert(mediaEdit && mediaEdit.args[1] === 900 && mediaEdit.args[3].media.filename === 'report.pdf')
+  assert.equal(f.sent.filter(s => s.method === 'deleteMessage').length, 0)
+})
+
+test('wch callback updates photo preview card with progress bar and replaces it in place with playable video', async () => {
+  const f = fixture()
+  const xml = '<msg><appmsg><type>51</type><finderFeed><objectId>15061030384696432870</objectId><objectNonceId>nonce</objectNonceId><feedType>4</feedType><nickname>示例频道</nickname><desc>精彩内容</desc><mediaList><media><mediaType>4</mediaType><videoPlayDuration>27</videoPlayDuration></media></mediaList></finderFeed></appmsg></msg>'
+  f.messages.stored = {...outbound(), wxMsgId: 'wx-ch-1', source_text: xml, source_type: 'video_account', tgBotMsgId: 920, type: 1}
+  f.channelsDep.resolveWechatChannelsMessage = async (_xml, _wxid, _identity, opts) => {
+    opts?.onProgress?.(512 * 1024, 1024 * 1024)
+    opts?.onProgress?.(1024 * 1024, 1024 * 1024)
+    return {
+      kind: 'video',
+      fileName: 'channels-15061030384696432870.mp4',
+      file: Buffer.from('000000206674797069736f6d00000200', 'hex'),
+      fileSize: 16,
+      width: 720,
+      height: 1280,
+      duration: 27,
+      thumbnail: Buffer.from([0xff, 0xd8, 0xff]),
+      caption: '<b>示例频道</b> · <code>视频号</code>\n精彩内容',
+    }
+  }
+  await f.action('wch:wx-ch-1', f.ctx(77, {message_id: 920, photo: [{file_id: 'p1'}]}))
+  const captionEdits = f.sent.filter(s => s.method === 'editMessageCaption').map(s => s.args[3])
+  assert(captionEdits.some(c => c.includes('正在获取视频号链接')))
+  const mediaEdit = f.sent.find(s => s.method === 'editMessageMedia')
+  assert(mediaEdit, 'expected in-place editMessageMedia')
+  assert.equal(mediaEdit.args[1], 920)
+  assert.equal(mediaEdit.args[3].type, 'video')
+  assert.equal(mediaEdit.args[3].supports_streaming, true)
+  assert.equal(mediaEdit.args[3].width, 720)
+  assert.equal(mediaEdit.args[3].height, 1280)
+  assert.equal(mediaEdit.args[3].duration, 27)
+  assert.equal(mediaEdit.args[3].media.filename, 'channels-15061030384696432870.mp4')
 })
 
 test('retry preserves stored destination after feature disable and forbidden send never retargets', async () => {

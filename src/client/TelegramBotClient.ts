@@ -61,8 +61,9 @@ import {LogUtils} from '../util/LogUtil'
 import {ChatHistoryAttachment, getChatHistory, NestedChatHistory, RecordLayout} from '../util/handleMsg'
 import {prepareRecordMessage,loadRecordPreview} from '../util/TelegramRecordMessage'
 import {MessageTypeUtils} from '../util/MessageTypeUtils'
-import {downloadWechatMedia,storedFileTalker} from '../util/WechatFileDownload'
+import {downloadWechatMedia,storedFileTalker,streamCdnRecordItem,type WechatMediaDownloadOptions} from '../util/WechatFileDownload'
 import {buildTransferProgressText, TransferProgressTracker} from '../util/TransferProgress'
+import {formatChannelsCaption, formatChannelsProgressCaption, parseFinderFeedXml, resolveWechatChannelsMessage} from '../util/WechatChannels'
 import {parseWechatFileMeta} from '../util/WechatFileNotice'
 import {hasWechatPackFallback,inspectTelegramTextForWechat,TelegramTextEntity} from '../util/TelegramTextUtils'
 import {TelegramIngressEmojiHistory} from '../util/TelegramIngressEmojiHistory'
@@ -559,6 +560,7 @@ export class TelegramBotClient extends AbstractClient {
             const autoTencent = isVoice && configuration.autoTranscript && ['auto','tencent'].includes(config.VOICE_TRANSCRIPT_PROVIDER)
                 && config.TENCENT_SECRET_ID && config.TENCENT_SECRET_KEY
 
+            const inlineKeyboard = button ? [button] : message.param?.inline_keyboard
             const fileSize = message.file.fileSize ?? message.file.file.length
             const fileCaption = message.file.caption ?? message.sender
             const shouldUseTelegramApiForLargeFile = ['document', 'video', 'audio'].includes(message.file.sendType) && (Boolean(message.file.filePath) || fileSize > TELEGRAM_BOT_API_UPLOAD_LIMIT)
@@ -578,7 +580,7 @@ export class TelegramBotClient extends AbstractClient {
                     parse_mode: 'HTML',
                     message_thread_id: message.threadId,
                     reply_id: message.param?.reply_id,
-                    ...(button ? {inline_keyboard:[button]} : {})
+                    ...(inlineKeyboard?.length ? {inline_keyboard: inlineKeyboard} : {})
                 }))
 
             if (message.file.cleanupAfterSend && message.file.filePath) {
@@ -1603,55 +1605,57 @@ export class TelegramBotClient extends AbstractClient {
             }
         })
 
-        bot.action(/^chrfw:/, async ctx => {
-            try {
-                const [, wxMsgId, nestedId, attachmentId] = ctx.match.input.split(':')
-                await ctx.answerCbQuery('开始下载')
-                const statusMessage = await ctx.reply('正在下载合并消息附件...')
-                const storedMessage = await this.messageService.getByWxMsgId(wxMsgId)
-                if (!this.belongsToContext(storedMessage, ctx) || !storedMessage?.source_text) {
-                    await ctx.reply('原始聊天记录已过期，无法下载附件')
-                    return
-                }
-
-                const attachment = await this.findChatHistoryAttachment(storedMessage, nestedId, attachmentId)
-                if (!attachment) {
-                    await ctx.reply('没有找到这个附件')
-                    return
-                }
-                const fileBuffer = await this.downloadChatHistoryAttachment(attachment, storedMessage)
-                const replyToMessageId = ctx.callbackQuery?.message?.['message_id'] || storedMessage.tgBotMsgId
-                await this.sendChatHistoryAttachment(ctx.chat.id, fileBuffer, attachment, Number(replyToMessageId), storedMessage.threadId)
-                await ctx.telegram.deleteMessage(ctx.chat.id, statusMessage.message_id).catch(() => undefined)
-            } catch (e) {
-                this.logger.error('下载聊天记录附件失败:', e)
-                await ctx.reply('附件下载失败')
+        const activeChatHistoryDownloads = new Set<string>()
+        const dispatchChatHistoryAttachment = async (ctx: Context, mode: 'wx' | 'bot', id: string, nestedId: string, attachmentId: string) => {
+            const key = `${ctx.chat.id}:${mode}:${id}:${nestedId}:${attachmentId}`
+            if (activeChatHistoryDownloads.has(key)) {
+                await ctx.answerCbQuery('附件正在下载中，请稍候').catch(() => undefined)
+                return
             }
+            activeChatHistoryDownloads.add(key)
+            await ctx.answerCbQuery('开始下载').catch(() => undefined)
+            const task = this.handleChatHistoryAttachmentAction(ctx, mode, id, nestedId, attachmentId)
+                .catch(e => {
+                    this.logger.error('下载聊天记录附件失败:', safeErrorDetails(e))
+                })
+                .finally(() => {
+                    activeChatHistoryDownloads.delete(key)
+                })
+            this.pendingMediaDownloadTasks ??= new Set()
+            this.pendingMediaDownloadTasks.add(task)
+            void task.finally(() => this.pendingMediaDownloadTasks?.delete(task))
+        }
+
+        bot.action(/^chrfw:/, async ctx => {
+            const [, wxMsgId, nestedId, attachmentId] = ctx.match.input.split(':')
+            await dispatchChatHistoryAttachment(ctx, 'wx', wxMsgId, nestedId, attachmentId)
         })
 
         bot.action(/^chrf:/, async ctx => {
-            try {
-                const [, tgBotMsgId, nestedId, attachmentId] = ctx.match.input.split(':')
-                await ctx.answerCbQuery('开始下载')
-                const statusMessage = await ctx.reply('正在下载合并消息附件...')
-                const storedMessage = await this.messageService.getByBotMsgId(ctx.chat.id, Number(tgBotMsgId), this.currentThread(ctx))
-                if (!this.belongsToContext(storedMessage, ctx) || !storedMessage?.source_text) {
-                    await ctx.reply('原始聊天记录已过期，无法下载附件')
-                    return
-                }
+            const [, tgBotMsgId, nestedId, attachmentId] = ctx.match.input.split(':')
+            await dispatchChatHistoryAttachment(ctx, 'bot', tgBotMsgId, nestedId, attachmentId)
+        })
 
-                const attachment = await this.findChatHistoryAttachment(storedMessage, nestedId, attachmentId)
-                if (!attachment) {
-                    await ctx.reply('没有找到这个附件')
-                    return
-                }
-                const fileBuffer = await this.downloadChatHistoryAttachment(attachment, storedMessage)
-                await this.sendChatHistoryAttachment(ctx.chat.id, fileBuffer, attachment, Number(tgBotMsgId), storedMessage.threadId)
-                await ctx.telegram.deleteMessage(ctx.chat.id, statusMessage.message_id).catch(() => undefined)
-            } catch (e) {
-                this.logger.error('下载聊天记录附件失败:', e)
-                await ctx.reply('附件下载失败')
+        const activeChannelsResolves = new Set<string>()
+        bot.action(/^wch:/, async ctx => {
+            const wxMsgId = ctx.match.input.split(':')[1]
+            const key = `${ctx.chat.id}:${wxMsgId}`
+            if (activeChannelsResolves.has(key)) {
+                await ctx.answerCbQuery('视频号正在解析中，请稍候').catch(() => undefined)
+                return
             }
+            activeChannelsResolves.add(key)
+            await ctx.answerCbQuery('开始解析视频号').catch(() => undefined)
+            const task = this.handleWechatChannelsResolveAction(ctx, wxMsgId)
+                .catch(e => {
+                    this.logger.error(`解析视频号失败: wxMsgId=${wxMsgId}`, safeErrorDetails(e))
+                })
+                .finally(() => {
+                    activeChannelsResolves.delete(key)
+                })
+            this.pendingMediaDownloadTasks ??= new Set()
+            this.pendingMediaDownloadTasks.add(task)
+            void task.finally(() => this.pendingMediaDownloadTasks?.delete(task))
         })
 
         const activeMediaRetries = new Set<string>()
@@ -3795,23 +3799,87 @@ export class TelegramBotClient extends AbstractClient {
         return undefined
     }
 
-    public async downloadChatHistoryAttachment(attachment: ChatHistoryAttachment, storedMessage: Message): Promise<Buffer> {
+    public async downloadChatHistoryAttachment(
+        attachment: ChatHistoryAttachment,
+        storedMessage: Message,
+        onProgress?: (downloaded: number, total: number) => void,
+    ): Promise<Buffer> {
+        const result = await this.downloadChatHistoryAttachmentSource(attachment, storedMessage, onProgress)
+        try {
+            if (Buffer.isBuffer(result.source)) return result.source
+            return await fs.promises.readFile(result.source.filePath)
+        } finally {
+            await result.cleanup?.().catch(() => undefined)
+        }
+    }
+
+    private async downloadChatHistoryAttachmentSource(
+        attachment: ChatHistoryAttachment,
+        storedMessage: Message,
+        onProgress?: (downloaded: number, total: number) => void,
+        options?: WechatMediaDownloadOptions,
+    ): Promise<{ source: Buffer | { filePath: string; size: number }; cleanup?: () => Promise<void> }> {
         const wxConfig = await wxConfigService.get()
         const wxid = wxConfig?.wxid || ''
+        const expectedSize = Number(attachment.payload.dataLen || 0)
+
+        const tryStreamRecordItem = async (body: Record<string, unknown>, md5?: string) => {
+            if (!config.BASE_API || expectedSize <= 0) return undefined
+            try {
+                const streamed = await streamCdnRecordItem(config.BASE_API, body, {
+                    size: expectedSize,
+                    md5,
+                    onProgress,
+                    streamToDir: options?.streamToDir,
+                    streamThresholdBytes: options?.streamThresholdBytes,
+                })
+                if (streamed.filePath) {
+                    return {source: {filePath: streamed.filePath, size: streamed.size}, cleanup: streamed.cleanup}
+                }
+                if (streamed.buffer) {
+                    return {source: streamed.buffer}
+                }
+            } catch {
+                // Fall back to standard JSON/chunk download below without leaking CDN credentials.
+            }
+            return undefined
+        }
+
         if (attachment.type === 'video') {
-            // Forwarded records have CDN credentials, not the ordinary video's
-            // 32-bit MsgId. Download the full video with the server's type-4 path.
-            const response = await toolsApi.CdnDownloadRecordItem({
+            const body = {
                 Wxid: wxid,
                 CdnDataKey: attachment.payload.rawCdnDataKey,
                 CdnDataUrl: attachment.payload.cdnDataUrl,
                 DataId: attachment.payload.dataId || attachment.id,
-                DataSize: attachment.payload.dataLen || 0,
+                DataSize: expectedSize,
                 DataType: 4,
                 IsThumb: 0,
                 FullMd5: attachment.payload.fullMd5 || '',
                 Diagnostic: false
-            })
+            }
+            const streamed = await tryStreamRecordItem(body, attachment.payload.fullMd5)
+            if (streamed) {
+                const header = Buffer.isBuffer(streamed.source)
+                    ? streamed.source.subarray(0, 12)
+                    : await (async () => {
+                        const fh = await fs.promises.open((streamed.source as {filePath: string}).filePath, 'r')
+                        try {
+                            const buf = Buffer.alloc(12)
+                            await fh.read(buf, 0, 12, 0)
+                            return buf
+                        } finally {
+                            await fh.close()
+                        }
+                    })()
+                if (header.length >= 12 && header.subarray(4, 8).toString() === 'ftyp') {
+                    return streamed
+                }
+                await streamed.cleanup?.().catch(() => undefined)
+                throw new Error('聊天记录视频返回格式不是 MP4')
+            }
+            // Forwarded records have CDN credentials, not the ordinary video's
+            // 32-bit MsgId. Download the full video with the server's type-4 path.
+            const response = await toolsApi.CdnDownloadRecordItem(body)
             if (response.data?.Success !== true || Number(response.data?.Code) !== 0) {
                 throw new Error('聊天记录视频下载失败')
             }
@@ -3819,37 +3887,62 @@ export class TelegramBotClient extends AbstractClient {
             if (buffer.length < 12 || buffer.subarray(4, 8).toString() !== 'ftyp') {
                 throw new Error('聊天记录视频返回格式不是 MP4')
             }
-            return buffer
+            onProgress?.(buffer.length, expectedSize || buffer.length)
+            return {source: buffer}
         }
         if (attachment.type === 'image') {
             const recordItemAesKey = attachment.payload.rawFileAesKey || attachment.payload.fileAesKey
-            this.logger.info(`下载聊天记录图片附件(recorditem): dataSize=${attachment.payload.dataLen}`)
-            const response = await toolsApi.CdnDownloadRecordItem({
+            this.logger.info(`下载聊天记录图片附件(recorditem): dataSize=${expectedSize}`)
+            const body = {
                 CdnDataKey: recordItemAesKey,
                 CdnDataUrl: attachment.payload.fileNo,
                 DataId: attachment.id,
-                DataSize: attachment.payload.dataLen || 0,
+                DataSize: expectedSize,
                 FullMd5: attachment.payload.fullMd5 || '',
                 IsThumb: 0,
                 Wxid: wxid
-            })
+            }
+            const streamed = await tryStreamRecordItem(body, attachment.payload.fullMd5)
+            if (streamed) return streamed
+            const response = await toolsApi.CdnDownloadRecordItem(body)
             this.logger.info(`下载聊天记录图片附件(recorditem): message=${response.data?.Message}, success=${response.data?.Success}, dataKeys=${Object.keys(response.data?.Data || {}).join(',')}`)
             if (response.data?.Message === '成功' || response.data?.Success === true) {
                 try {
-                    return this.extractImageDownloadBuffer(response.data)
+                    const buffer = this.extractImageDownloadBuffer(response.data)
+                    onProgress?.(buffer.length, expectedSize || buffer.length)
+                    return {source: buffer}
                 } catch (e) {
                     this.logger.warn('聊天记录图片 recorditem CDN 返回成功但解析失败，尝试分片下载')
                 }
             }
 
-            return await this.downloadImageAttachmentChunks(attachment, wxid, storedMessage)
+            const buffer = await this.downloadImageAttachmentChunks(attachment, wxid, storedMessage, onProgress)
+            return {source: buffer}
         }
 
         if (attachment.type === 'file') {
-            return await this.downloadRecordItemFileAttachment(attachment, wxid)
+            const recordItemKey = attachment.payload.rawCdnDataKey || attachment.payload.cdnDataKey
+            this.logger.info(`下载聊天记录文件附件(recorditem): dataSize=${expectedSize}`)
+            const body = {
+                CdnDataKey: recordItemKey,
+                CdnDataUrl: attachment.payload.cdnDataUrl,
+                DataId: attachment.id,
+                DataSize: expectedSize,
+                DataType: 8,
+                FullMd5: attachment.payload.fullMd5 || '',
+                IsThumb: 0,
+                Wxid: wxid
+            }
+            const streamed = await tryStreamRecordItem(body, attachment.payload.fullMd5)
+            if (streamed) return streamed
+            const buffer = await this.downloadRecordItemFileAttachment(attachment, wxid)
+            onProgress?.(buffer.length, expectedSize || buffer.length)
+            return {source: buffer}
         }
 
-        return await this.downloadFileAttachmentChunks(attachment, wxid)
+        const buffer = await this.downloadFileAttachmentChunks(attachment, wxid)
+        onProgress?.(buffer.length, expectedSize || buffer.length)
+        return {source: buffer}
     }
 
     private extractImageDownloadBuffer(responseData: any): Buffer {
@@ -3908,7 +4001,12 @@ export class TelegramBotClient extends AbstractClient {
         })
     }
 
-    private async downloadImageAttachmentChunks(attachment: ChatHistoryAttachment, wxid: string, storedMessage: Message): Promise<Buffer> {
+    private async downloadImageAttachmentChunks(
+        attachment: ChatHistoryAttachment,
+        wxid: string,
+        storedMessage: Message,
+        onProgress?: (downloaded: number, total: number) => void,
+    ): Promise<Buffer> {
         const totalSize = Number(attachment.payload.dataLen || 0)
         const msgId = storedMessage.msgId
         const toWxidCandidates = [
@@ -3956,6 +4054,7 @@ export class TelegramBotClient extends AbstractClient {
         const downloadedLength = firstChunkData.length || firstChunkData.buffer.length
         const chunks = FileChunkHelper.calculateChunks(totalSize, downloadedLength)
         let completeBuffer = firstChunkData.buffer
+        onProgress?.(completeBuffer.length, totalSize)
 
         for (let i = 1; i < chunks.length; i++) {
             const chunk = chunks[i]
@@ -3969,6 +4068,7 @@ export class TelegramBotClient extends AbstractClient {
             }))
             const chunkData = this.extractChunkDownloadBuffer(response.data)
             completeBuffer = Buffer.concat([completeBuffer, chunkData.buffer])
+            onProgress?.(completeBuffer.length, totalSize)
         }
 
         return completeBuffer
@@ -4070,15 +4170,304 @@ export class TelegramBotClient extends AbstractClient {
         return undefined
     }
 
-    private async sendChatHistoryAttachment(chatId: number, fileBuffer: Buffer, attachment: ChatHistoryAttachment, replyToMessageId: number, threadId?: number) {
-        await this.sendWechatRetryFile(chatId, fileBuffer, {
+    private async handleChatHistoryAttachmentAction(
+        ctx: Context,
+        mode: 'wx' | 'bot',
+        id: string,
+        nestedId: string,
+        attachmentId: string,
+    ): Promise<void> {
+        const storedMessage = mode === 'wx'
+            ? await this.messageService.getByWxMsgId(id)
+            : await this.messageService.getByBotMsgId(ctx.chat.id, Number(id), this.currentThread(ctx))
+        if (!this.belongsToContext(storedMessage, ctx) || !storedMessage?.source_text) {
+            await ctx.reply('原始聊天记录已过期，无法下载附件')
+            return
+        }
+
+        const attachment = await this.findChatHistoryAttachment(storedMessage, nestedId, attachmentId)
+        if (!attachment) {
+            await ctx.reply('没有找到这个附件')
+            return
+        }
+
+        const replyToMessageId = mode === 'wx'
+            ? Number(ctx.callbackQuery?.message?.['message_id'] || storedMessage.tgBotMsgId || 0)
+            : Number(id)
+        const declaredSize = Number(attachment.payload?.dataLen || 0)
+        const displayName = attachment.fileName || attachment.title || '合并消息附件'
+        const prefix = declaredSize > 0 ? `${displayName} (${this.formatBytes(declaredSize)})` : displayName
+        const initialText = buildTransferProgressText({
+            prefix,
+            stageLabel: '正在从微信下载…',
+            percent: 0,
+            transferredBytes: 0,
+            totalBytes: declaredSize > 0 ? declaredSize : undefined,
+        })
+        const statusMessage = await ctx.reply(initialText)
+        const statusMessageId = Number(statusMessage?.message_id || 0)
+        const progress = new TransferProgressTracker({
+            chatId: ctx.chat.id,
+            existingMessageId: statusMessageId || undefined,
+            editMessage: async (msgId, text) => {
+                await ctx.telegram.editMessageText(ctx.chat.id, msgId, undefined, text).catch(err => {
+                    if (!String((err as any)?.message || err).includes('message is not modified')) throw err
+                })
+            },
+            deleteMessage: async msgId => {
+                await ctx.telegram.deleteMessage(ctx.chat.id, msgId)
+            },
+            onError: (stage, error) => {
+                this.logger.warn(`合并消息附件进度消息 ${stage} 失败: id=${id}, error=${(error as any)?.message || error}`)
+            }
+        })
+        let cleanup: (() => Promise<void>) | undefined
+        try {
+            const onDownloadProgress = (downloaded: number, total: number) => {
+                const effectiveTotal = total || declaredSize
+                const pct = effectiveTotal > 0 ? Math.round((downloaded / effectiveTotal) * 100) : 0
+                progress.update('wx-download', pct, buildTransferProgressText({
+                    prefix,
+                    stageLabel: '正在从微信下载…',
+                    percent: pct,
+                    transferredBytes: downloaded,
+                    totalBytes: effectiveTotal > 0 ? effectiveTotal : undefined,
+                }))
+            }
+            const hasCustomDownloadOverride = Object.prototype.hasOwnProperty.call(this, 'downloadChatHistoryAttachment')
+            let fileSource: Buffer | { filePath: string; size: number }
+            if (hasCustomDownloadOverride) {
+                fileSource = await this.downloadChatHistoryAttachment(attachment, storedMessage, onDownloadProgress)
+            } else {
+                const downloaded = await this.downloadChatHistoryAttachmentSource(
+                    attachment,
+                    storedMessage,
+                    onDownloadProgress,
+                    {streamToDir: path.join('save-files', 'wx-dl-tmp')},
+                )
+                fileSource = downloaded.source
+                cleanup = downloaded.cleanup
+            }
+
+            const totalUploadBytes = Buffer.isBuffer(fileSource) ? fileSource.length : fileSource.size
+            progress.update('tg-upload', 0, buildTransferProgressText({
+                prefix,
+                stageLabel: '正在上传到 Telegram…',
+                percent: 0,
+                transferredBytes: 0,
+                totalBytes: totalUploadBytes,
+            }))
+            const sent = await this.sendChatHistoryAttachment(
+                ctx.chat.id,
+                fileSource,
+                attachment,
+                replyToMessageId,
+                storedMessage.threadId,
+                {
+                    editMessageId: statusMessageId || undefined,
+                    noticeMessageId: statusMessageId || undefined,
+                    beforeFinalCommit: () => progress.stopWithoutDelete(),
+                    onUploadProgress: (uploaded, total) => {
+                        const effectiveTotal = total || totalUploadBytes
+                        const pct = effectiveTotal > 0 ? Math.round((uploaded / effectiveTotal) * 100) : 0
+                        progress.update('tg-upload', pct, buildTransferProgressText({
+                            prefix,
+                            stageLabel: '正在上传到 Telegram…',
+                            percent: pct,
+                            transferredBytes: uploaded,
+                            totalBytes: effectiveTotal,
+                        }))
+                    },
+                },
+            )
+            if (!sent?.editedInPlace) {
+                await progress.finishSuccess()
+            }
+        } catch (e) {
+            await progress.finishFailure(`${prefix}\n下载失败: ${(e as any)?.message || e}`)
+            throw e
+        } finally {
+            await cleanup?.().catch(() => undefined)
+        }
+    }
+
+    private async sendChatHistoryAttachment(
+        chatId: number,
+        fileSource: Buffer | { filePath: string; size: number },
+        attachment: ChatHistoryAttachment,
+        replyToMessageId: number,
+        threadId?: number,
+        progressOptions?: {
+            editMessageId?: number
+            noticeMessageId?: number
+            beforeFinalCommit?: () => Promise<void>
+            onUploadProgress?: (uploaded: number, total: number) => void
+        },
+    ) {
+        return await this.sendWechatRetryFile(chatId, fileSource, {
             threadId,
             fileName: attachment.fileName,
             fileType: attachment.type === 'image' ? 'photo' : attachment.type === 'video' ? 'video' : 'document',
             caption: attachment.type === 'image' ? undefined : String(attachment.title ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
             replyToMessageId,
-            useDedicatedUploadNotice: true
+            editMessageId: progressOptions?.editMessageId,
+            noticeMessageId: progressOptions?.noticeMessageId,
+            beforeFinalCommit: progressOptions?.beforeFinalCommit,
+            onUploadProgress: progressOptions?.onUploadProgress,
+            useDedicatedUploadNotice: !progressOptions?.editMessageId,
         })
+    }
+
+    private async handleWechatChannelsResolveAction(ctx: Context, wxMsgId: string): Promise<void> {
+        const storedMessage = await this.messageService.getByWxMsgId(wxMsgId)
+        const callbackMessage = ctx.callbackQuery?.message as any
+        const cardMessageId = Number(callbackMessage?.message_id || 0)
+        if (!this.belongsToContext(storedMessage, ctx) || !storedMessage?.source_text) {
+            await ctx.reply('原始视频号消息已过期，无法解析')
+            return
+        }
+
+        const parsed = parseFinderFeedXml(storedMessage.source_text)
+        if (!parsed) {
+            await ctx.reply('无法解析该视频号消息')
+            return
+        }
+
+        const isPhotoCard = Array.isArray(callbackMessage?.photo) && callbackMessage.photo.length > 0
+        const firstMedia = parsed.mediaList[0]
+        const baseCaption = formatChannelsCaption(storedMessage.sender || '', {
+            nickname: parsed.nickname,
+            desc: parsed.desc,
+            durationSec: firstMedia?.videoPlayDuration || 0,
+            isLive: parsed.isLive,
+            isVideo: true,
+            isFallback: true,
+        })
+        const retryMarkup = {inline_keyboard: [[{text: '重试解析视频', callback_data: `wch:${wxMsgId}`}]]}
+        const editCard = async (html: string, replyMarkup?: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }) => {
+            if (!cardMessageId) return
+            const markup = replyMarkup ?? {inline_keyboard: []}
+            if (isPhotoCard) {
+                await ctx.telegram.editMessageCaption(storedMessage.chatId, cardMessageId, undefined, html, {
+                    parse_mode: 'HTML',
+                    show_caption_above_media: true,
+                    reply_markup: markup,
+                } as any).catch(err => {
+                    if (!String((err as any)?.message || err).includes('message is not modified')) throw err
+                })
+            } else {
+                await ctx.telegram.editMessageText(storedMessage.chatId, cardMessageId, undefined, html, {
+                    parse_mode: 'HTML',
+                    reply_markup: markup,
+                } as any).catch(err => {
+                    if (!String((err as any)?.message || err).includes('message is not modified')) throw err
+                })
+            }
+        }
+
+        const progress = new TransferProgressTracker({
+            chatId: storedMessage.chatId,
+            existingMessageId: cardMessageId || undefined,
+            editMessage: async (_msgId, text) => {
+                await editCard(text)
+            },
+            deleteMessage: async msgId => {
+                await ctx.telegram.deleteMessage(storedMessage.chatId, msgId)
+            },
+            onError: (stage, error) => {
+                this.logger.warn(`视频号解析进度更新 ${stage} 失败: wxMsgId=${wxMsgId}, error=${(error as any)?.message || error}`)
+            },
+        })
+
+        progress.update('channels-meta', 0, formatChannelsProgressCaption(baseCaption, {
+            stageLabel: '正在获取视频号链接…',
+            percent: 0,
+        }), true)
+
+        let tempFilePath: string | undefined
+        try {
+            const wx = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
+            const wxid = wx?.wxInfo?.wxid || (await wxConfigService.get())?.wxid || ''
+            const resolved = await resolveWechatChannelsMessage(
+                storedMessage.source_text,
+                wxid,
+                storedMessage.sender || '',
+                {
+                    strictVideo: true,
+                    onProgress: (downloaded, total) => {
+                        const pct = total > 0 ? Math.round((downloaded / total) * 100) : 0
+                        progress.update('wx-download', pct, formatChannelsProgressCaption(baseCaption, {
+                            stageLabel: '正在下载并解密视频…',
+                            percent: pct,
+                            transferredBytes: downloaded,
+                            totalBytes: total > 0 ? total : undefined,
+                        }))
+                    },
+                },
+            )
+            if (!resolved || resolved.kind !== 'video') {
+                throw new Error('未获取到可播放的视频号视频')
+            }
+
+            tempFilePath = resolved.filePath
+            const fileSource: Buffer | { filePath: string; size: number } = resolved.filePath
+                ? {filePath: resolved.filePath, size: resolved.fileSize}
+                : resolved.file
+            const totalUploadBytes = resolved.fileSize
+
+            progress.update('tg-upload', 0, formatChannelsProgressCaption(baseCaption, {
+                stageLabel: '正在上传到 Telegram…',
+                percent: 0,
+                transferredBytes: 0,
+                totalBytes: totalUploadBytes,
+            }))
+
+            const sent = await this.sendWechatRetryFile(storedMessage.chatId, fileSource, {
+                retryWxMsgId: wxMsgId,
+                noticeMessageId: cardMessageId || undefined,
+                editMessageId: cardMessageId || undefined,
+                beforeFinalCommit: () => progress.stopWithoutDelete(),
+                threadId: storedMessage.threadId,
+                conversationWxId: storedMessage.conversationWxId,
+                fileName: resolved.fileName,
+                fileType: 'video',
+                caption: resolved.caption,
+                width: resolved.width,
+                height: resolved.height,
+                duration: resolved.duration,
+                thumbnail: resolved.thumbnail,
+                supportsStreaming: true,
+                replyToMessageId: cardMessageId || undefined,
+                onUploadProgress: (uploaded, total) => {
+                    const effectiveTotal = total || totalUploadBytes
+                    const pct = effectiveTotal > 0 ? Math.round((uploaded / effectiveTotal) * 100) : 0
+                    progress.update('tg-upload', pct, formatChannelsProgressCaption(baseCaption, {
+                        stageLabel: '正在上传到 Telegram…',
+                        percent: pct,
+                        transferredBytes: uploaded,
+                        totalBytes: effectiveTotal,
+                    }))
+                },
+            })
+
+            await this.messageService.createOrUpdate(Object.assign(storedMessage, {type: 1, tgBotMsgId: Number(sent.message_id)}))
+                .catch(() => this.logger.warn(`视频号视频已送达，但回执保存失败: wxMsgId=${wxMsgId}`))
+            if (!sent.editedInPlace) {
+                await progress.stopWithoutDelete()
+                await editCard(baseCaption).catch(() => undefined)
+            }
+        } catch (e) {
+            if (e instanceof TelegramUploadResultUnknownError) throw e
+            const errMsg = FormatUtils.escapeHtml(String((e as any)?.message || e || '解析失败'))
+            await progress.finishFailure('', async () => {
+                await editCard(`${baseCaption}\n\n解析失败: ${errMsg}`, retryMarkup).catch(() => undefined)
+            })
+            throw e
+        } finally {
+            if (tempFilePath) {
+                await fs.promises.unlink(tempFilePath).catch(() => undefined)
+            }
+        }
     }
 
     private async retryWechatMediaDownload(ctx: Context, wxMsgId: string, fileCard = false) {
@@ -4222,6 +4611,11 @@ export class TelegramBotClient extends AbstractClient {
         conversationWxId?: string
         fileType: 'animation' | 'document' | 'audio' | 'photo' | 'video' | 'voice'
         caption?: string
+        width?: number
+        height?: number
+        duration?: number
+        thumbnail?: Buffer
+        supportsStreaming?: boolean
         replyToMessageId?: number
         noticeMessageId?: number
         editMessageId?: number
@@ -4252,6 +4646,12 @@ export class TelegramBotClient extends AbstractClient {
                     filePath: isBuffer ? undefined : fileSource.filePath,
                     fileSize,
                     sendType: options.fileType,
+                    caption: options.caption,
+                    width: options.width,
+                    height: options.height,
+                    duration: options.duration,
+                    thumbnail: options.thumbnail,
+                    supportsStreaming: options.supportsStreaming,
                     onUploadProgress: options.onUploadProgress,
                 },
                 param: {
@@ -4285,6 +4685,13 @@ export class TelegramBotClient extends AbstractClient {
             prepared.fileType = 'document'
         }
         const captionAbove = ['photo', 'video', 'animation'].includes(prepared.fileType)
+        const videoMeta = prepared.fileType === 'video' ? {
+            ...(options.width ? {width: Math.round(options.width)} : {}),
+            ...(options.height ? {height: Math.round(options.height)} : {}),
+            ...(options.duration ? {duration: Math.round(options.duration)} : {}),
+            ...(options.supportsStreaming ? {supports_streaming: true} : {}),
+            ...(options.thumbnail?.length ? {thumbnail: {source: options.thumbnail, filename: 'thumb.jpg'}} : {}),
+        } : {}
         // This direct retry path also uploads multipart through pinned Telegraf.
         if(sendOptions.reply_parameters)sendOptions.reply_parameters = JSON.stringify(sendOptions.reply_parameters)
         const send = async (caption?:string):Promise<{message_id:number, editedInPlace?: boolean}> => {
@@ -4301,6 +4708,7 @@ export class TelegramBotClient extends AbstractClient {
                             media: file,
                             ...(caption !== undefined ? {caption, parse_mode: 'HTML'} : {}),
                             ...(captionAbove && caption ? {show_caption_above_media: true} : {}),
+                            ...videoMeta,
                         } as any,
                         {reply_markup: {inline_keyboard: []}}
                     ))
@@ -4309,7 +4717,7 @@ export class TelegramBotClient extends AbstractClient {
                     this.logger.warn(`Bot API 原地替换媒体消息失败，降级为发送新消息: fileName=${prepared.filename}, messageId=${options.editMessageId}, error=${(editErr as any)?.message || editErr}`)
                 }
             }
-            const extra = {...sendOptions,caption,...(captionAbove && caption ? {show_caption_above_media: true} : {})}
+            const extra = {...sendOptions,caption,...(captionAbove && caption ? {show_caption_above_media: true} : {}),...videoMeta}
             return this.sendTelegramRequest<{message_id: number}>(chatId, (): Promise<{message_id: number}> => {
                 if(prepared.fileType === 'photo')return client.telegram.sendPhoto(chatId,file,extra)
                 if(prepared.fileType === 'video')return client.telegram.sendVideo(chatId,file,extra)
