@@ -9,7 +9,7 @@ const sections = {
     lookup: ['info', 'contacts', 'members'],
     bind: ['user', 'room', 'official', 'update'],
     relay: ['message', 'forward', 'revoke', 'location'],
-    social: ['add', 'remark', 'follow', 'getqr', 'ai', 'solitaire', 'join', 'moments', 'savemoments'],
+    social: ['add', 'remark', 'at', 'follow', 'getqr', 'ai', 'solitaire', 'join', 'moments', 'savemoments'],
     settings: ['start', 'login', 'relogin', 'settings', 'display', 'help'],
     removal: ['unbind', 'quit', 'logout'],
 }

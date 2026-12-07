@@ -55,10 +55,13 @@ If you cannot sign in, please submit a [WeChat login compatibility report](https
 + [x] Image messages
 + [x] Video messages
 + [x] Audio/Video calls (notification only)
-+ [x] File messages
++ [x] File messages (disk-streamed large file transfers: up to 1 GiB Telegram → WeChat, automatic Bot MTProto delivery over 50 MB WeChat → Telegram)
++ [x] Merged chat histories (nested history expansion, custom `datatype=37` stickers, and fast binary streaming attachment downloads with progress)
++ [x] WeChat Channels videos (cover preview card with on-demand video decryption & forwarding)
 + [x] Link messages
 + [x] Group chat messages
-+ [x] Group chat @mentions (converts @everyone and @you to Telegram @you)
++ [x] Group chat @mentions (WeChat → Telegram converts `@everyone` and `@you` to Telegram `@you`; Telegram → WeChat supports reply `@ text`, direct `@nickname text`/`@all` with ambiguity picker, and `/at` multi-select picker, confirmed with an `👌` reaction)
++ [x] Friend requests & new-friend contact cards (displays an avatar profile card with a one-tap **✏️ 修改备注** button when a friend is added)
 + [x] Official account messages
 + [x] Emoji
 + [x] Location messages
@@ -98,7 +101,7 @@ The same WebUI can open from the owner’s private-chat **控制台** menu. Conf
 
 #### Configuration console
 
-- Configure Telegram / WeChat connections, forwarding preferences, message templates, proxies, AI / speech recognition, retries, retention, and logging.
+- Configure Telegram / WeChat connections, forwarding preferences, message templates, proxies, AI / speech recognition, retries, retention, and logging. Message templates (with one-click reset to defaults) and `OPEN_API_KEY` hot-reload immediately without restarting.
 - Existing-field validation, unsaved-change tracking, conflict detection, responsive layouts and restart feedback are available. Telegram bot language settings do not imply equivalent WebUI language switching.
 - Telegram and WeChat proxies are presented separately. Message templates have live contact, group, and official-account previews, including missing-alias examples. Previews use sample data and never send messages.
 - Sign in with `WEBUI_TOKEN` (at least 16 characters), or retrieve the generated SQLite-backed token with `node dist/settings-cli.js --webui-token`. Sign-in opens chat by default. Ordinary browsers save the access token locally for refresh/reopen; Mini App sessions remain separate and memory-only. Signing out or a rejected token clears saved credentials.
@@ -150,6 +153,17 @@ Manage MCP directly in the WebUI **MCP access** page:
 | `wechat_get_send_status` | Check WeChat submission and Telegram synchronization |
 
 MCP uses the existing WeChat login and send queue. Reading messages does not wake an idle AI or enable automatic replies. Cursor-based reception is separate from Telegram unread counters. See [MCP setup, parameters, and client examples](docs/MCP.md).
+
+### Open API (`/api/open/*`)
+
+For external scripts and integrations, you can configure a dedicated `OPEN_API_KEY` (minimum 16 characters; hot-reloads immediately when saved under WebUI **Settings → Advanced** without restarting):
+
+- **Least-privilege isolation**: authenticates via `X-API-Key: <key>` or `Authorization: Bearer <key>` and is **strictly scoped to `/api/open/*`** (cannot access WebUI management or configuration endpoints).
+- **Available endpoints**:
+  - `GET /api/open/capabilities`: inspect enabled Open API capabilities
+  - `GET /api/open/official/accounts?q=<query>&limit=<n>`: search already-followed WeChat official accounts
+  - `POST /api/open/official/send`: send a text message to a followed official account (`gh_*`), with optional `waitReply` to capture immediate replies (useful for verification codes, lookups, etc.)
+  - `GET /api/open/official/messages?wxId=<gh_*>&limit=<n>`: read recent messages for an official account
 
 ### Persistence and configuration precedence
 
@@ -319,6 +333,12 @@ Disable the bot's privacy mode. Open BotFather, enter `/mybots`, select your bot
 
 - `/getqr`: Get personal QR code information
 
+- `/follow [qr-url]`: Follow a WeChat official account via QR code. Run `/follow` and send a QR screenshot/link (`/cancel` to abort), reply to a QR photo, or pass a QR URL directly, then confirm via inline button.
+
+- `/remark [new-remark]`: Set or clear a WeChat friend's remark (`-` or `clear` to remove; bare `/remark` enters prompt mode; private chat supports `/remark <friend-wxid> <new-remark>`). Automatically syncs local contact cache and bound Telegram group title.
+
+- `/at [query] [message]`: Send native WeChat `@` mentions in a bound WeChat group. Supports an interactive multi-select paginated picker (`/at` or `/at query`), one-step `/at name message`, reply-to-member `/at message` or `@ message`, and direct inline `@nickname message` (with disambiguation buttons on duplicate names and an `👌` reaction confirmation on delivery).
+
 - `/settings`: Program settings
 
 - `/ai`: Generate AI reply suggestions from the current WeChat chat context (for example, `/ai make it more polite`; use `/ai context 30` to save the default context message count, or `/ai -n 30 make it more polite` to override it for one request)
@@ -382,6 +402,7 @@ Starting with v6.0.15, directories use native Telegram RichMessage: click names 
 |`WEBUI_PORT`| No | WebUI and MCP port; default `17863` |
 |`WEBUI_BIND_ADDRESS`| No | Compose host bind address; default `0.0.0.0` |
 |`WEBUI_TOKEN`| No | WebUI access credential, minimum 16 characters; generated if omitted |
+|`OPEN_API_KEY`| No | Scoped API key (minimum 16 characters) for `/api/open/*` only; cannot access WebUI management endpoints; hot-reloads when saved in WebUI |
 |`WEBUI_CONFIG_PATH`| No | Legacy migration source; defaults to `storage/webui-config.json` and does not move the SQLite database |
 |`MCP_ENABLED`| No | Initial MCP enablement; default `true`, then overridden by saved MCP settings |
 |`MCP_TOKEN`, `MCP_READ_TOKEN`| No | Initial read/send and read-only credentials; generated if omitted, must differ |

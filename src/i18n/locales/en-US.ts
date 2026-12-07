@@ -166,6 +166,7 @@ const enUS = {
   'command.getqr': 'Get my QR code card',
   'command.follow': 'Follow official account via QR code',
   'command.remark': 'Set or clear remark for the bound friend (use - to clear)',
+  'command.at': 'Mention group members or @all in a WeChat group',
   'command.unbind': 'Unbind group',
   'command.quit': 'Delete and unbind the Telegram group, not the WeChat group',
   'wechat.scan_qr_code': 'Please scan the QR code to log in, the first login may take some time, please be patient',

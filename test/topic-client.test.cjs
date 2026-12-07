@@ -88,6 +88,8 @@ function fixture(customEmojiEnabled = false) {
   const officialFollowDep = {...officialFollowReal}
   const friendRemarkReal = require('../dist/service/WechatFriendRemarkService')
   const friendRemarkDep = {...friendRemarkReal}
+  const groupMentionReal = require('../dist/service/TelegramGroupMentionService')
+  const groupMembers = []
   const contactsStore = new Map()
   const deps = {
     telegraf: {Markup}, 'telegraf/filters': {message: name => name},
@@ -106,6 +108,13 @@ function fixture(customEmojiEnabled = false) {
     '../util/WechatChannels': channelsDep,
     '../service/WechatOfficialFollowService': officialFollowDep,
     '../service/WechatFriendRemarkService': friendRemarkDep,
+    '../service/TelegramGroupMentionService': groupMentionReal,
+    '../webui/mentions': {
+      createGroupMentionService: () => ({
+        members: async () => [...groupMembers],
+        send: async () => null,
+      }),
+    },
     '../repository/WxContactRepository': {
       WxContactRepository: {
         getInstance: () => ({
@@ -160,7 +169,8 @@ function fixture(customEmojiEnabled = false) {
       replyWithPhoto: async (photo, options) => {sent.push({method: 'replyWithPhoto', args: [id, photo, options]}); return {message_id: 902}},
       deleteMessage: async () => {sent.push({method: 'deleteMessage', args: [id]}); return true},
       answerCbQuery: async (text) => {sent.push({method: 'answerCbQuery', args: [text]}); return undefined},
-      editMessageReplyMarkup: async () => undefined, editMessageText: async () => undefined,
+      editMessageReplyMarkup: async () => undefined,
+      editMessageText: async (text, options) => {sent.push({method: 'editMessageText', args: [id, text, options]}); return undefined},
     }
   }
   const action = async (data, context, {wait = true} = {}) => {
@@ -171,7 +181,7 @@ function fixture(customEmojiEnabled = false) {
     await match.fn(context)
     if (wait) await client.waitForPendingMediaDownloads()
   }
-  return {client, bind, messages, sent, saved, forwarded, lookups, commands, ctx, action, mt, wxClient, Filename, history, formatting, channelsDep, officialFollowDep, friendRemarkDep, contactsStore,
+  return {client, bind, messages, sent, saved, forwarded, lookups, commands, ctx, action, mt, wxClient, Filename, history, formatting, channelsDep, officialFollowDep, friendRemarkDep, groupMembers, contactsStore,
     text: context => handlers.find(h => h.kind === 'text').fn(context),
     photo: context => handlers.find(h => h.kind === 'photo').fn(context),
     location: context => handlers.find(h => Array.isArray(h.kind) && h.kind.some(field=>field in context.message)).fn(context),
@@ -1068,4 +1078,73 @@ test('/remark command works in bound friend group, supports clearing with -, and
   await f.commands.get('remark')(oaCtx)
   assert.equal(remarkCalls.length, 2)
   assert(f.sent.some(s => s.method === 'reply' && String(s.args[1]).includes('仅支持修改普通微信好友的备注')))
+})
+
+test('WeChat group mentions support reply @, direct @name, ambiguity disambiguation, and /at interactive picker', async () => {
+  const f = fixture()
+  const roomChatId = -300888
+  const roomWxId = '123456@chatroom'
+  f.bind.resolveTelegram = async (id, thread) => id === roomChatId
+    ? {chatId: roomChatId, wxId: roomWxId, type: 1, isReceive: true, isForwardOthers: true}
+    : undefined
+  f.groupMembers.push(
+    {wxId: 'me', name: '我', nickname: '我', displayName: '我', hasAvatar: false},
+    {wxId: 'wxid_ls', name: '李四', nickname: '李四', displayName: '李四', hasAvatar: false},
+    {wxId: 'wxid_z1', name: '张伟', nickname: '研发张伟', displayName: '张伟', hasAvatar: false},
+    {wxId: 'wxid_z2', name: '张伟', nickname: '产品张伟', displayName: '张伟', hasAvatar: false},
+  )
+
+  // 1. Reply + "@ 收到" pings replied WeChat member without quote XML
+  f.messages.stored = {chatId: roomChatId, wxSenderId: 'wxid_ls', sender: '<b>李四</b>'}
+  await f.text(f.ctx(0, {message_id: 301, text: '@ 收到，马上看', reply_to_message: {message_id: 100}}, roomChatId))
+  assert.equal(f.forwarded.length, 1)
+  assert.equal(f.forwarded[0].content, '@李四 收到，马上看')
+  assert.equal(f.forwarded[0].param.at, 'wxid_ls')
+  assert.equal(f.forwarded[0].param.mentionReactionMessageId, 301)
+
+  // 2. Ordinary reply without leading "@" keeps quote behavior
+  await f.text(f.ctx(0, {message_id: 302, text: '普通引用回复', reply_to_message: {message_id: 100}}, roomChatId))
+  assert.equal(f.forwarded.length, 2)
+  assert.equal(f.forwarded[1].param.at, undefined)
+  assert.equal(f.forwarded[1].param.replyMessageId, 100)
+
+  // 3. Direct "@李四 下午开会" resolves and sends real At immediately
+  await f.text(f.ctx(0, {message_id: 303, text: '@李四 下午开会'}, roomChatId))
+  assert.equal(f.forwarded.length, 3)
+  assert.equal(f.forwarded[2].content, '@李四 下午开会')
+  assert.equal(f.forwarded[2].param.at, 'wxid_ls')
+  assert.equal(f.forwarded[2].param.mentionReactionMessageId, 303)
+
+  // 4. Ambiguous "@张伟 帮忙看下" pauses and shows candidate buttons, then clicking picks exact wxid
+  await f.text(f.ctx(0, {message_id: 304, text: '@张伟 帮忙看下'}, roomChatId))
+  assert.equal(f.forwarded.length, 3, 'ambiguous mention must wait for user choice')
+  const disambigReply = f.sent.find(s => s.method === 'reply' && String(s.args[1]).includes('找到多位匹配'))
+  assert(disambigReply, 'expected disambiguation card')
+  const secondCandidateBtn = disambigReply.args[2].reply_markup.inline_keyboard[0][1]
+  assert.match(secondCandidateBtn.callback_data, /^atd:/)
+  assert(secondCandidateBtn.text.includes('产品张伟'))
+  await f.action(secondCandidateBtn.callback_data, f.ctx(0, {message_id: 900}, roomChatId))
+  assert.equal(f.forwarded.length, 4)
+  assert.equal(f.forwarded[3].content, '@张伟 帮忙看下')
+  assert.equal(f.forwarded[3].param.at, 'wxid_z2')
+  assert.equal(f.forwarded[3].param.mentionReactionMessageId, 304)
+
+  // 5. /at interactive picker: multi-select 2 members -> confirm -> next text intercepted and sent with At
+  const atCmdCtx = f.ctx(0, {message_id: 305}, roomChatId)
+  atCmdCtx.payload = ''
+  await f.commands.get('at')(atCmdCtx)
+  const pickerReply = f.sent.find(s => s.method === 'reply' && String(s.args[1]).includes('选择要 @ 的群成员'))
+  assert(pickerReply, 'expected /at picker panel')
+  const kb = pickerReply.args[2].reply_markup.inline_keyboard
+  const memberBtn0 = kb[1][0].callback_data // wxid_ls
+  const memberBtn1 = kb[1][1].callback_data // wxid_z1
+  const confirmBtn = kb[kb.length - 1][0].callback_data
+  await f.action(memberBtn0, f.ctx(0, {message_id: 900}, roomChatId))
+  await f.action(memberBtn1, f.ctx(0, {message_id: 900}, roomChatId))
+  await f.action(confirmBtn, f.ctx(0, {message_id: 900}, roomChatId))
+  await f.text(f.ctx(0, {message_id: 306, text: '请大家看一下文档'}, roomChatId))
+  assert.equal(f.forwarded.length, 5)
+  assert.equal(f.forwarded[4].content, '@李四 @张伟 请大家看一下文档')
+  assert.equal(f.forwarded[4].param.at, 'wxid_ls,wxid_z1')
+  assert.equal(f.forwarded[4].param.mentionReactionMessageId, 306)
 })

@@ -55,10 +55,13 @@
 + [x] 图片消息
 + [x] 视频消息
 + [x] 音频/视频通话（仅消息提醒）
-+ [x] 文件消息
++ [x] 文件消息（支持大文件磁盘流式收发，Telegram → 微信最高 1 GiB，微信 → Telegram 超 50 MB 自动走 Bot MTProto）
++ [x] 合并聊天记录（支持多层嵌套展开、自定义表情包解析及附件快速流式下载与进度提示）
++ [x] 视频号消息（展示封面预览卡片，按需点击「▶ 解析视频」解密并转发）
 + [x] 链接消息
 + [x] 群聊消息
-+ [x] 群聊@消息（@所有人和@你 会转换成 Telegram @你）
++ [x] 群聊@消息（微信 → Telegram：`@所有人`/`@你` 转为 Telegram `@你`；Telegram → 微信：支持回复消息发 `@ 内容`、直接打 `@昵称 内容`/`@所有人` 及 `/at` 选人面板，真 `@` 发出后贴 `👌` Reaction 确认）
++ [x] 好友申请与新好友名片（接受好友或收到新增好友提示时展示头像名片卡片，附「✏️ 修改备注」按钮）
 + [x] 公众号消息
 + [x] emoji
 + [x] 位置消息
@@ -99,7 +102,7 @@ WebUI 随应用启动，当前 React 界面主要为中文。Docker Compose **�
 
 #### 配置控制台
 
-- 配置 Telegram / 微信连接、转发偏好、消息样式、代理、AI / 语音识别，以及重试、历史清理和日志选项。
+- 配置 Telegram / 微信连接、转发偏好、消息样式、代理、AI / 语音识别，以及重试、历史清理和日志选项；消息模板与 `OPEN_API_KEY` 保存后热生效（无需重启），模板支持一键恢复默认。
 - 支持已有配置字段校验、未保存更改提示、冲突检测、手机布局和重启提示。Telegram 机器人语言设置不代表 WebUI 已支持相同的语言切换。
 - Telegram 代理和微信代理分块展示。消息模板支持联系人、群聊和公众号实时预览，也可测试没有备注时的回退结果；预览仅使用示例数据，不发送消息。
 - 使用至少 16 字符的 `WEBUI_TOKEN` 登录；不设置时自动生成并保存到 SQLite，可用 `node dist/settings-cli.js --webui-token` 查看。登录后默认进入聊天。普通浏览器会在本地保存访问令牌，刷新或重新打开后可恢复登录；Mini App 会话独立且仅保存在内存。退出登录或服务器拒绝旧令牌时清除保存值。
@@ -151,6 +154,17 @@ WebUI 随应用启动，当前 React 界面主要为中文。Docker Compose **�
 | `wechat_get_send_status` | 查询微信提交和 Telegram 同步结果 |
 
 MCP 复用已有微信登录和发送队列。读取消息不会自动唤醒空闲 AI，也不会启用自动回复；增量游标与 Telegram 未送达标记分别统计。完整参数、连接方式与示例见 [MCP 文档](docs/MCP.md)。
+
+### 开放接口（`/api/open/*`）
+
+为方便外部脚本或自动化程序集成，支持配置独立的 `OPEN_API_KEY`（至少 16 位，可在 WebUI「设置 → 高级 → 开放接口 API Key」直接配置并热生效，无需重启）：
+
+- **最小权限隔离**：通过 `X-API-Key: <key>` 或 `Authorization: Bearer <key>` 鉴权，**仅可访问 `/api/open/*`**，不能访问 WebUI 配置或管理接口。
+- **当前已开放能力**：
+  - `GET /api/open/capabilities`：查询当前已启用的开放接口能力列表
+  - `GET /api/open/official/accounts?q=<关键词>&limit=<数量>`：搜索已关注的微信公众号
+  - `POST /api/open/official/send`：向指定已关注公众号（`gh_*`）发送文本消息，支持可选 `waitReply` 等待并同步返回公众号回复（适用于验证码/查件等场景）
+  - `GET /api/open/official/messages?wxId=<gh_*>&limit=<数量>`：读取指定公众号的近期消息记录
 
 ### 持久化与配置优先级
 
@@ -328,6 +342,12 @@ docker compose logs --tail=100 wechat2tg
 
 - `/getqr`：获取个人名片信息
 
+- `/follow [二维码链接]`：扫码关注微信公众号。可直接发 `/follow` 后发送二维码截图或链接（发送 `/cancel` 取消），也可回复二维码图片或直接带链接发送，解析后点按钮确认关注。
+
+- `/remark [新备注]`：修改或清空普通微信好友备注（传 `-` 或 `clear` 清空，单发 `/remark` 进入输入模式；私聊支持 `/remark <好友wxid> <新备注>`），修改后自动同步本地缓存与绑定 Telegram 群名称。
+
+- `/at [关键词] [消息内容]`：在已绑定的微信群聊中真 `@` 群成员或 `@所有人`。支持无参弹出多选/翻页选人面板、`/at 关键词 消息` 一步发送、回复成员消息发 `/at 内容` 或直接回复 `@ 内容`，以及在群内直接打 `@昵称 内容`（重名时自动弹窗确认，发送成功后贴 `👌` Reaction）。
+
 - `/settings`：程序设置
 
 - `/ai`：根据当前微信聊天上下文生成 AI 回复建议（例如：`/ai 帮我礼貌一点回复`；使用 `/ai context 30` 可保存默认上下文消息条数，使用 `/ai -n 30 帮我礼貌一点回复` 可为本次请求临时覆盖）
@@ -391,6 +411,7 @@ docker compose logs --tail=100 wechat2tg
 |`WEBUI_PORT`| 否 | WebUI 与 MCP 端口，默认 `17863` |
 |`WEBUI_BIND_ADDRESS`| 否 | Compose 宿主机绑定地址，默认 `0.0.0.0` |
 |`WEBUI_TOKEN`| 否 | WebUI 访问令牌，至少 16 字符；不填则自动生成 |
+|`OPEN_API_KEY`| 否 | 开放接口（`/api/open/*`）专用 API Key，至少 16 字符，最小权限不可访问 WebUI 管理接口；在 WebUI 保存后热生效，无需重启 |
 |`WEBUI_CONFIG_PATH`| 否 | 旧 WebUI 配置迁移来源，默认 `storage/webui-config.json`；不改变 SQLite 位置 |
 |`MCP_ENABLED`| 否 | MCP 初始启用状态，默认 `true`；之后以已保存 MCP 设置为准 |
 |`MCP_TOKEN`、`MCP_READ_TOKEN`| 否 | MCP 初始读写 / 只读凭证，不填自动生成，两者必须不同 |

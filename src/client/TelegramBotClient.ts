@@ -39,7 +39,7 @@ import TgCommandHelper from '../service/TelegramCommandHelper'
 import {TelegramGroupOperateService} from '../service/TelegramGroupOperateService'
 import {WxContactRepository} from '../repository/WxContactRepository'
 import {DirectoryKind, DirectoryPager, DirectoryScope, DirectoryState} from '../util/DirectoryPager'
-import {createGroupMentionService} from '../webui/mentions'
+import {createGroupMentionService, type GroupMember} from '../webui/mentions'
 import {createDirectoryAvatar} from '../util/DirectoryAvatar'
 import {allowedAvatarURL} from '../util/AvatarURL'
 import {answerDirectoryCallback, deleteDirectoryMessage, deliverDirectoryPage, isRichDirectoryMessage} from '../util/DirectoryPageDelivery'
@@ -96,6 +96,16 @@ import {
     isEditableFriendWxId,
     setWechatFriendRemark,
 } from '../service/WechatFriendRemarkService'
+import {
+    buildWechatMentionPayload,
+    extractReplyMentionBody,
+    filterGroupMembers,
+    type ForcedMentionMatch,
+    isMentionableWechatGroup,
+    matchMemberQuery,
+    memberSelectableList,
+    resolveDirectGroupMentions,
+} from '../service/TelegramGroupMentionService'
 import {ensureDefaultBotAvatar} from '../service/TelegramBotAvatar'
 import {handleTransferCallback} from '../service/TransferTelegram'
 import {installStickerCollection,STICKER_COLLECTION_UPDATES} from '../service/StickerCollectionTelegram'
@@ -1768,6 +1778,37 @@ export class TelegramBotClient extends AbstractClient {
             const ticketId = ctx.match.input.slice(5)
             await this.handleFollowOfficialCancel(ctx, ticketId)
         })
+
+        bot.action(/^atm:/, async ctx => {
+            const [, ticketId, idxStr] = ctx.match.input.split(':')
+            await this.handleAtPickerToggle(ctx, ticketId, Number(idxStr))
+        })
+
+        bot.action(/^atp:/, async ctx => {
+            const [, ticketId, pageStr] = ctx.match.input.split(':')
+            await this.handleAtPickerPage(ctx, ticketId, Number(pageStr))
+        })
+
+        bot.action(/^ata:/, async ctx => {
+            await this.handleAtPickerSelectAll(ctx, ctx.match.input.slice(4))
+        })
+
+        bot.action(/^atg:/, async ctx => {
+            await this.handleAtPickerConfirm(ctx, ctx.match.input.slice(4))
+        })
+
+        bot.action(/^atx:/, async ctx => {
+            await this.handleAtCancel(ctx, ctx.match.input.slice(4))
+        })
+
+        bot.action(/^atd:/, async ctx => {
+            const [, ticketId, idxStr] = ctx.match.input.split(':')
+            await this.handleAtDisambiguatePick(ctx, ticketId, Number(idxStr))
+        })
+
+        bot.action(/^atr:/, async ctx => {
+            await this.handleAtDisambiguateRaw(ctx, ctx.match.input.slice(4))
+        })
     }
 
     private pendingOfficialFollows?: Map<string, {
@@ -1782,6 +1823,44 @@ export class TelegramBotClient extends AbstractClient {
     private pendingRemarkPrompts?: Map<string, {
         wxId: string
         displayName: string
+        expiresAt: number
+    }>
+
+    private pendingAtPickers?: Map<string, {
+        chatId: number
+        threadId?: number
+        wxId: string
+        query: string
+        members: GroupMember[]
+        selected: Set<string>
+        page: number
+        expiresAt: number
+    }>
+
+    private pendingAtDisambiguations?: Map<string, {
+        chatId: number
+        threadId?: number
+        wxId: string
+        sourceMessageId: number
+        token: string
+        spanStart: number
+        spanEnd: number
+        candidates: GroupMember[]
+        members: GroupMember[]
+        originalText: string
+        forced: ForcedMentionMatch[]
+        expiresAt: number
+    }>
+
+    private pendingAtPrompts?: Map<string, {
+        chatId: number
+        threadId?: number
+        wxId: string
+        members: GroupMember[]
+        selectedWxIds: string[]
+        all: boolean
+        displayLabels: string[]
+        panelMessageId?: number
         expiresAt: number
     }>
 
@@ -1821,6 +1900,9 @@ export class TelegramBotClient extends AbstractClient {
         bot.on(message('text'), async ctx => {
             // 识别文本类型
             const rawText = ctx.message.text
+            if (await this.consumePendingAtPrompt(ctx, rawText)) {
+                return
+            }
             if (await this.consumePendingRemarkPrompt(ctx, rawText)) {
                 return
             }
@@ -1845,18 +1927,62 @@ export class TelegramBotClient extends AbstractClient {
             }
             const entities = 'entities' in ctx.message && Array.isArray(ctx.message.entities) ? ctx.message.entities : undefined
             const text = await this.restoreIncomingEmoji(rawText,entities,ctx)
+            const threadId = this.currentThread(ctx)
+            const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
             const message: BaseMessage = {
                 id: messageId + '',
                 senderId: '',
                 wxId: '',
                 sender: '{me}',
                 chatId: chatId,
-                threadId: this.currentThread(ctx),
+                threadId,
                 conversationWxId: exist.wxId,
                 content: text,
                 type: 0
             }
             message.param = await this.ingressReply(ctx)
+
+            if (isMentionableWechatGroup(exist)) {
+                const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
+                const selfWxId = wxClient?.wxInfo?.wxid || ''
+                const replyToId = Number((ctx.message as any)?.reply_to_message?.message_id || 0)
+                const replyMention = replyToId > 0 ? extractReplyMentionBody(text) : {isReplyMention: false, body: ''}
+                if (replyMention.isReplyMention) {
+                    const storedReply = await this.messageService.getByBotMsgId(chatId, replyToId, threadId)
+                    const targetWxId = String(storedReply?.wxSenderId || '').trim()
+                    if (!targetWxId || targetWxId.endsWith('@chatroom')) {
+                        await ctx.reply('未找到被回复消息对应的微信群成员，请改用 @昵称 或 /at 选人。', replyOpts)
+                        return
+                    }
+                    if (selfWxId && targetWxId === selfWxId) {
+                        await ctx.reply('这条消息是你自己发的，无法 @ 自己。', replyOpts)
+                        return
+                    }
+                    const members = await this.getDirectoryMembers().members(exist.wxId).catch(() => [] as GroupMember[])
+                    const matched = members.find(m => m.wxId === targetWxId)
+                    const fallbackName = String(storedReply?.sender || '').replace(/<[^>]*>/g, '').replace(/[：:]\s*$/, '').trim()
+                    const displayName = matched?.name || fallbackName || targetWxId
+                    message.content = replyMention.body ? `@${displayName} ${replyMention.body}` : `@${displayName}`
+                    message.param = {at: targetWxId, mentionReactionMessageId: messageId}
+                    TelegramBotClient.getSpyClient('wxClient').sendMessage(message)
+                    return
+                }
+                if (text.includes('@')) {
+                    const members = await this.getDirectoryMembers().members(exist.wxId).catch(() => [] as GroupMember[])
+                    const resolved = resolveDirectGroupMentions(text, members, selfWxId)
+                    if (resolved.status === 'resolved') {
+                        message.content = resolved.text
+                        message.param = {
+                            ...(message.param || {}),
+                            at: resolved.at,
+                            mentionReactionMessageId: messageId,
+                        }
+                    } else if (resolved.status === 'ambiguous') {
+                        await this.openAtDisambiguation(ctx, exist.wxId, messageId, members, resolved)
+                        return
+                    }
+                }
+            }
             // 发送消息到微信
             TelegramBotClient.getSpyClient('wxClient').sendMessage(message)
         })
@@ -3073,6 +3199,585 @@ export class TelegramBotClient extends AbstractClient {
         bot.command('remark', async ctx => {
             await this.handleRemarkCommand(ctx, String((ctx as any).payload || '').trim())
         })
+
+        bot.command('at', async ctx => {
+            await this.handleAtCommand(ctx, String((ctx as any).payload || '').trim())
+        })
+    }
+
+    private prunePendingAtState(now = Date.now()) {
+        const pruneMap = <T extends {expiresAt: number}>(map?: Map<string, T>) => {
+            if (!map) return
+            for (const [k, v] of map) {
+                if (v.expiresAt <= now) map.delete(k)
+            }
+            while (map.size > 50) {
+                const oldest = map.keys().next().value
+                if (!oldest) break
+                map.delete(oldest)
+            }
+        }
+        pruneMap(this.pendingAtPickers)
+        pruneMap(this.pendingAtDisambiguations)
+        pruneMap(this.pendingAtPrompts)
+    }
+
+    private duplicateMentionNames(members: GroupMember[]): Set<string> {
+        const counts = new Map<string, number>()
+        for (const m of members) {
+            counts.set(m.name, (counts.get(m.name) || 0) + 1)
+        }
+        const dups = new Set<string>()
+        for (const [name, count] of counts) {
+            if (count > 1) dups.add(name)
+        }
+        return dups
+    }
+
+    private formatMentionMemberLabel(member: GroupMember, dups: Set<string>): string {
+        let label = member.name || member.wxId
+        if (dups.has(member.name)) {
+            const extra = member.nickname && member.nickname !== member.name
+                ? member.nickname
+                : member.wxId.slice(-6)
+            label = `${label} (${extra})`
+        }
+        return label.length > 20 ? `${label.slice(0, 19)}…` : label
+    }
+
+    private buildAtPickerCard(ticketId: string, state: {
+        query: string
+        members: GroupMember[]
+        selected: Set<string>
+        page: number
+    }) {
+        const pageSize = 8
+        const totalPages = Math.max(1, Math.ceil(state.members.length / pageSize))
+        const page = Math.max(0, Math.min(state.page, totalPages - 1))
+        state.page = page
+        const slice = state.members.slice(page * pageSize, (page + 1) * pageSize)
+        const dups = this.duplicateMentionNames(state.members)
+        const rows: any[][] = []
+
+        rows.push([Markup.button.callback('📢 @所有人', `ata:${ticketId}`)])
+
+        for (let i = 0; i < slice.length; i += 2) {
+            const row: any[] = []
+            for (const member of slice.slice(i, i + 2)) {
+                const idx = state.members.indexOf(member)
+                const checked = state.selected.has(member.wxId)
+                const text = `${checked ? '✅ ' : ''}${this.formatMentionMemberLabel(member, dups)}`
+                row.push(Markup.button.callback(text, `atm:${ticketId}:${idx}`))
+            }
+            rows.push(row)
+        }
+
+        if (totalPages > 1) {
+            const nav: any[] = []
+            if (page > 0) nav.push(Markup.button.callback('◀️ 上一页', `atp:${ticketId}:${page - 1}`))
+            nav.push(Markup.button.callback(`${page + 1} / ${totalPages}`, `atp:${ticketId}:${page}`))
+            if (page < totalPages - 1) nav.push(Markup.button.callback('下一页 ▶️', `atp:${ticketId}:${page + 1}`))
+            rows.push(nav)
+        }
+
+        const selectedCount = state.selected.size
+        rows.push([
+            Markup.button.callback(selectedCount > 0 ? `✍️ 下一步（已选 ${selectedCount} 人）` : '✍️ 选好了，输入消息', `atg:${ticketId}`),
+            Markup.button.callback('❌ 取消', `atx:${ticketId}`),
+        ])
+
+        const chosenNames = state.members
+            .filter(m => state.selected.has(m.wxId))
+            .map(m => `@${m.name}`)
+        const header = state.query
+            ? `<b>选择要 @ 的群成员</b>（筛选：<code>${FormatUtils.escapeHtml(state.query)}</code>，共 ${state.members.length} 人）`
+            : `<b>选择要 @ 的群成员</b>（共 ${state.members.length} 人，支持多选）`
+        const selectedLine = chosenNames.length
+            ? `\n已选：<code>${FormatUtils.escapeHtml(chosenNames.join(' '))}</code>`
+            : '\n点击成员勾选后，点「✍️ 选好了，输入消息」发送内容。'
+        return {
+            html: `${header}${selectedLine}`,
+            reply_markup: {inline_keyboard: rows},
+        }
+    }
+
+    private async openAtPicker(ctx: Context, wxId: string, members: GroupMember[], query: string, replyOpts: any) {
+        this.pendingAtPickers ??= new Map()
+        this.prunePendingAtState()
+        const ticketId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`
+        const state = {
+            chatId: ctx.chat.id,
+            threadId: this.currentThread(ctx),
+            wxId,
+            query,
+            members,
+            selected: new Set<string>(),
+            page: 0,
+            expiresAt: Date.now() + 10 * 60 * 1000,
+        }
+        this.pendingAtPickers.set(ticketId, state)
+        const card = this.buildAtPickerCard(ticketId, state)
+        await ctx.reply(card.html, {
+            ...replyOpts,
+            parse_mode: 'HTML',
+            reply_markup: card.reply_markup,
+        })
+    }
+
+    private buildAtDisambiguationCard(ticketId: string, token: string, candidates: GroupMember[]) {
+        const dups = this.duplicateMentionNames(candidates)
+        const rows: any[][] = []
+        for (let i = 0; i < candidates.length; i += 2) {
+            const row: any[] = []
+            for (let j = i; j < Math.min(i + 2, candidates.length); j++) {
+                row.push(Markup.button.callback(
+                    `@${this.formatMentionMemberLabel(candidates[j], dups)}`,
+                    `atd:${ticketId}:${j}`,
+                ))
+            }
+            rows.push(row)
+        }
+        rows.push([
+            Markup.button.callback('📝 按原文本直接发送', `atr:${ticketId}`),
+            Markup.button.callback('❌ 取消', `atx:${ticketId}`),
+        ])
+        return {
+            html: `找到多位匹配 <b>@${FormatUtils.escapeHtml(token)}</b> 的群成员，请选择要 @ 的人：`,
+            reply_markup: {inline_keyboard: rows},
+        }
+    }
+
+    private async openAtDisambiguation(
+        ctx: Context,
+        wxId: string,
+        sourceMessageId: number,
+        members: GroupMember[],
+        ambiguous: Extract<ReturnType<typeof resolveDirectGroupMentions>, {status: 'ambiguous'}>,
+    ) {
+        this.pendingAtDisambiguations ??= new Map()
+        this.prunePendingAtState()
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        if (sourceMessageId > 0) {
+            replyOpts.reply_parameters = {message_id: sourceMessageId}
+        }
+        const ticketId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`
+        this.pendingAtDisambiguations.set(ticketId, {
+            chatId: ctx.chat.id,
+            threadId,
+            wxId,
+            sourceMessageId,
+            token: ambiguous.token,
+            spanStart: ambiguous.spanStart,
+            spanEnd: ambiguous.spanEnd,
+            candidates: ambiguous.candidates,
+            members,
+            originalText: ambiguous.originalText,
+            forced: [...ambiguous.forced],
+            expiresAt: Date.now() + 10 * 60 * 1000,
+        })
+        const card = this.buildAtDisambiguationCard(ticketId, ambiguous.token, ambiguous.candidates)
+        await ctx.reply(card.html, {
+            ...replyOpts,
+            parse_mode: 'HTML',
+            reply_markup: card.reply_markup,
+        })
+    }
+
+    private dispatchWechatMentionMessage(
+        chatId: number,
+        threadId: number | undefined,
+        wxId: string,
+        sourceMessageId: number,
+        content: string,
+        at: string,
+    ) {
+        const message: BaseMessage = {
+            id: String(sourceMessageId || Date.now()),
+            senderId: '',
+            wxId: '',
+            sender: '{me}',
+            chatId,
+            threadId,
+            conversationWxId: wxId,
+            content,
+            type: 0,
+            param: {
+                at,
+                ...(sourceMessageId > 0 ? {mentionReactionMessageId: sourceMessageId} : {}),
+            },
+        }
+        TelegramBotClient.getSpyClient('wxClient').sendMessage(message)
+    }
+
+    private async handleAtCommand(ctx: Context, rawArgs: string) {
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
+        if (!wxClient?.hasLogin) {
+            await ctx.reply(this.i18n.t('login.please_login_wx'), replyOpts)
+            return
+        }
+        const bound = await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId)
+        if (!isMentionableWechatGroup(bound)) {
+            await ctx.reply('请在已绑定的微信群聊中使用 /at。', replyOpts)
+            return
+        }
+
+        const selfWxId = wxClient.wxInfo?.wxid || ''
+        const replyToId = Number((ctx.message as any)?.reply_to_message?.message_id || 0)
+        if (replyToId > 0) {
+            const storedReply = await this.messageService.getByBotMsgId(ctx.chat.id, replyToId, threadId)
+            const targetWxId = String(storedReply?.wxSenderId || '').trim()
+            if (targetWxId && !targetWxId.endsWith('@chatroom')) {
+                if (selfWxId && targetWxId === selfWxId) {
+                    await ctx.reply('这条消息是你自己发的，无法 @ 自己。', replyOpts)
+                    return
+                }
+                const members = await this.getDirectoryMembers().members(bound.wxId).catch(() => [] as GroupMember[])
+                const matched = members.find(m => m.wxId === targetWxId)
+                const fallbackName = String(storedReply?.sender || '').replace(/<[^>]*>/g, '').replace(/[：:]\s*$/, '').trim()
+                const displayName = matched?.name || fallbackName || targetWxId
+                if (rawArgs) {
+                    const content = `@${displayName} ${rawArgs}`
+                    this.dispatchWechatMentionMessage(ctx.chat.id, threadId, bound.wxId, (ctx.message as any)?.message_id || 0, content, targetWxId)
+                    return
+                }
+                this.pendingAtPrompts ??= new Map()
+                this.prunePendingAtState()
+                const targetMember: GroupMember = matched || {wxId: targetWxId, name: displayName, nickname: displayName, displayName, hasAvatar: false}
+                const sent = await ctx.reply(
+                    `已选择 <b>@${FormatUtils.escapeHtml(displayName)}</b>，请直接发送消息内容（发送 <code>/cancel</code> 取消）。`,
+                    {...replyOpts, parse_mode: 'HTML'},
+                )
+                this.pendingAtPrompts.set(this.followPromptKey(ctx), {
+                    chatId: ctx.chat.id,
+                    threadId,
+                    wxId: bound.wxId,
+                    members: [targetMember],
+                    selectedWxIds: [targetWxId],
+                    all: false,
+                    displayLabels: [`@${displayName}`],
+                    panelMessageId: sent?.message_id,
+                    expiresAt: Date.now() + 10 * 60 * 1000,
+                })
+                return
+            }
+        }
+
+        let members: GroupMember[]
+        try {
+            members = await this.getDirectoryMembers().members(bound.wxId)
+        } catch {
+            await ctx.reply('获取微信群成员列表失败，请稍后重试。', replyOpts)
+            return
+        }
+        const selectable = memberSelectableList(members, selfWxId)
+        if (selectable.length === 0) {
+            await ctx.reply('当前微信群聊没有其他可 @ 的成员。', replyOpts)
+            return
+        }
+
+        if (!rawArgs) {
+            await this.openAtPicker(ctx, bound.wxId, selectable, '', replyOpts)
+            return
+        }
+
+        const firstSpace = rawArgs.search(/\s/)
+        if (firstSpace < 0) {
+            const token = rawArgs.replace(/^@/, '').trim()
+            if (token.toLowerCase() === 'all' || token === '所有人') {
+                this.pendingAtPrompts ??= new Map()
+                this.prunePendingAtState()
+                const sent = await ctx.reply(
+                    '📢 已选择 <b>@所有人</b>，请直接发送消息内容（发送 <code>/cancel</code> 取消）。',
+                    {...replyOpts, parse_mode: 'HTML'},
+                )
+                this.pendingAtPrompts.set(this.followPromptKey(ctx), {
+                    chatId: ctx.chat.id,
+                    threadId,
+                    wxId: bound.wxId,
+                    members: selectable,
+                    selectedWxIds: [],
+                    all: true,
+                    displayLabels: ['@所有人'],
+                    panelMessageId: sent?.message_id,
+                    expiresAt: Date.now() + 10 * 60 * 1000,
+                })
+                return
+            }
+            const filtered = filterGroupMembers(selectable, token)
+            if (filtered.length === 0) {
+                await ctx.reply(`未找到匹配「${FormatUtils.escapeHtml(token)}」的群成员，发送 <code>/at</code> 查看全部成员。`, {
+                    ...replyOpts,
+                    parse_mode: 'HTML',
+                })
+                return
+            }
+            await this.openAtPicker(ctx, bound.wxId, filtered, token, replyOpts)
+            return
+        }
+
+        const targetToken = rawArgs.slice(0, firstSpace).replace(/^@/, '').trim()
+        const bodyText = rawArgs.slice(firstSpace + 1).trim()
+        const cmdMsgId = Number((ctx.message as any)?.message_id || 0)
+
+        if (targetToken.toLowerCase() === 'all' || targetToken === '所有人') {
+            this.dispatchWechatMentionMessage(ctx.chat.id, threadId, bound.wxId, cmdMsgId, `@所有人 ${bodyText}`, 'notify@all')
+            return
+        }
+
+        const matched = matchMemberQuery(selectable, targetToken)
+        if (matched.length === 1) {
+            const payload = buildWechatMentionPayload(selectable, [matched[0].wxId], false, bodyText)
+            this.dispatchWechatMentionMessage(ctx.chat.id, threadId, bound.wxId, cmdMsgId, payload.text, payload.at)
+            return
+        }
+        if (matched.length > 1) {
+            await this.openAtDisambiguation(ctx, bound.wxId, cmdMsgId, selectable, {
+                status: 'ambiguous',
+                token: targetToken,
+                spanStart: 0,
+                spanEnd: targetToken.length + 1,
+                candidates: matched.slice(0, 12),
+                originalText: `@${targetToken} ${bodyText}`,
+                forced: [],
+            })
+            return
+        }
+
+        // Also try direct resolution in case the member's display name contains spaces (e.g. /at Alice (产品) 你好)
+        const directFromArgs = resolveDirectGroupMentions(`@${rawArgs.replace(/^@/, '')}`, selectable, selfWxId)
+        if (directFromArgs.status === 'resolved') {
+            this.dispatchWechatMentionMessage(ctx.chat.id, threadId, bound.wxId, cmdMsgId, directFromArgs.text, directFromArgs.at)
+            return
+        }
+        if (directFromArgs.status === 'ambiguous') {
+            await this.openAtDisambiguation(ctx, bound.wxId, cmdMsgId, selectable, directFromArgs)
+            return
+        }
+
+        await ctx.reply(`未找到匹配「${FormatUtils.escapeHtml(targetToken)}」的群成员，发送 <code>/at</code> 按钮选人。`, {
+            ...replyOpts,
+            parse_mode: 'HTML',
+        })
+    }
+
+    private async consumePendingAtPrompt(ctx: Context, rawText: string): Promise<boolean> {
+        this.prunePendingAtState()
+        const key = this.followPromptKey(ctx)
+        const pending = this.pendingAtPrompts?.get(key)
+        if (!pending) return false
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        const trimmed = rawText.trim()
+
+        if (/^\/cancel(?:@[a-zA-Z0-9_]+)?$/i.test(trimmed)) {
+            this.pendingAtPrompts.delete(key)
+            if (pending.panelMessageId) {
+                await ctx.telegram.editMessageText(pending.chatId, pending.panelMessageId, undefined, '已取消 @ 群成员。').catch(() => undefined)
+            } else {
+                await ctx.reply('已取消 @ 群成员。', replyOpts)
+            }
+            return true
+        }
+        if (trimmed.startsWith('/')) {
+            this.pendingAtPrompts.delete(key)
+            return false
+        }
+
+        this.pendingAtPrompts.delete(key)
+        const entities = 'entities' in ctx.message && Array.isArray((ctx.message as any).entities) ? (ctx.message as any).entities : undefined
+        const restored = await this.restoreIncomingEmoji(rawText, entities, ctx as any)
+        const payload = buildWechatMentionPayload(pending.members, pending.selectedWxIds, pending.all, restored)
+        const msgId = Number((ctx.message as any)?.message_id || 0)
+        this.dispatchWechatMentionMessage(pending.chatId, pending.threadId, pending.wxId, msgId, payload.text, payload.at)
+        if (pending.panelMessageId) {
+            const preview = restored.trim().slice(0, 80)
+            const summary = `✅ 已发送给 <b>${FormatUtils.escapeHtml(payload.displayLabels.join(' '))}</b>${preview ? `：${FormatUtils.escapeHtml(preview)}` : ''}`
+            await ctx.telegram.editMessageText(pending.chatId, pending.panelMessageId, undefined, summary, {parse_mode: 'HTML'}).catch(() => undefined)
+        }
+        return true
+    }
+
+    private async handleAtPickerToggle(ctx: Context, ticketId: string, index: number) {
+        this.prunePendingAtState()
+        const state = this.pendingAtPickers?.get(ticketId)
+        if (!state || state.chatId !== ctx.chat?.id) {
+            await ctx.answerCbQuery('选人面板已过期，请重新发送 /at').catch(() => undefined)
+            return
+        }
+        const member = state.members[index]
+        if (!member) {
+            await ctx.answerCbQuery('成员不存在').catch(() => undefined)
+            return
+        }
+        if (state.selected.has(member.wxId)) {
+            state.selected.delete(member.wxId)
+        } else {
+            if (state.selected.size >= 20) {
+                await ctx.answerCbQuery('单条消息最多 @ 20 位成员').catch(() => undefined)
+                return
+            }
+            state.selected.add(member.wxId)
+        }
+        state.expiresAt = Date.now() + 10 * 60 * 1000
+        const card = this.buildAtPickerCard(ticketId, state)
+        await ctx.editMessageText(card.html, {parse_mode: 'HTML', reply_markup: card.reply_markup}).catch(() => undefined)
+        await ctx.answerCbQuery().catch(() => undefined)
+    }
+
+    private async handleAtPickerPage(ctx: Context, ticketId: string, page: number) {
+        this.prunePendingAtState()
+        const state = this.pendingAtPickers?.get(ticketId)
+        if (!state || state.chatId !== ctx.chat?.id) {
+            await ctx.answerCbQuery('选人面板已过期，请重新发送 /at').catch(() => undefined)
+            return
+        }
+        state.page = Number.isFinite(page) ? page : 0
+        state.expiresAt = Date.now() + 10 * 60 * 1000
+        const card = this.buildAtPickerCard(ticketId, state)
+        await ctx.editMessageText(card.html, {parse_mode: 'HTML', reply_markup: card.reply_markup}).catch(() => undefined)
+        await ctx.answerCbQuery().catch(() => undefined)
+    }
+
+    private async handleAtPickerSelectAll(ctx: Context, ticketId: string) {
+        this.prunePendingAtState()
+        const state = this.pendingAtPickers?.get(ticketId)
+        if (!state || state.chatId !== ctx.chat?.id) {
+            await ctx.answerCbQuery('选人面板已过期，请重新发送 /at').catch(() => undefined)
+            return
+        }
+        this.pendingAtPickers?.delete(ticketId)
+        const panelMessageId = Number((ctx.callbackQuery as any)?.message?.message_id || 0) || undefined
+        this.pendingAtPrompts ??= new Map()
+        this.pendingAtPrompts.set(this.followPromptKey(ctx), {
+            chatId: state.chatId,
+            threadId: state.threadId,
+            wxId: state.wxId,
+            members: state.members,
+            selectedWxIds: [],
+            all: true,
+            displayLabels: ['@所有人'],
+            panelMessageId,
+            expiresAt: Date.now() + 10 * 60 * 1000,
+        })
+        await ctx.editMessageText(
+            '📢 已选择 <b>@所有人</b>，请直接发送消息内容（发送 <code>/cancel</code> 取消）。',
+            {parse_mode: 'HTML'},
+        ).catch(() => undefined)
+        await ctx.answerCbQuery('请输入消息内容').catch(() => undefined)
+    }
+
+    private async handleAtPickerConfirm(ctx: Context, ticketId: string) {
+        this.prunePendingAtState()
+        const state = this.pendingAtPickers?.get(ticketId)
+        if (!state || state.chatId !== ctx.chat?.id) {
+            await ctx.answerCbQuery('选人面板已过期，请重新发送 /at').catch(() => undefined)
+            return
+        }
+        const selectedWxIds = [...state.selected]
+        if (selectedWxIds.length === 0) {
+            await ctx.answerCbQuery('请先点击选择至少 1 位群成员').catch(() => undefined)
+            return
+        }
+        this.pendingAtPickers?.delete(ticketId)
+        const chosenLabels = state.members
+            .filter(m => state.selected.has(m.wxId))
+            .map(m => `@${m.name}`)
+        const panelMessageId = Number((ctx.callbackQuery as any)?.message?.message_id || 0) || undefined
+        this.pendingAtPrompts ??= new Map()
+        this.pendingAtPrompts.set(this.followPromptKey(ctx), {
+            chatId: state.chatId,
+            threadId: state.threadId,
+            wxId: state.wxId,
+            members: state.members,
+            selectedWxIds,
+            all: false,
+            displayLabels: chosenLabels,
+            panelMessageId,
+            expiresAt: Date.now() + 10 * 60 * 1000,
+        })
+        await ctx.editMessageText(
+            `已选择 <b>${FormatUtils.escapeHtml(chosenLabels.join(' '))}</b>，请直接发送消息内容（发送 <code>/cancel</code> 取消）。`,
+            {parse_mode: 'HTML'},
+        ).catch(() => undefined)
+        await ctx.answerCbQuery('请输入消息内容').catch(() => undefined)
+    }
+
+    private async handleAtCancel(ctx: Context, ticketId: string) {
+        this.pendingAtPickers?.delete(ticketId)
+        this.pendingAtDisambiguations?.delete(ticketId)
+        await ctx.editMessageText('已取消 @ 群成员。').catch(() => undefined)
+        await ctx.answerCbQuery('已取消').catch(() => undefined)
+    }
+
+    private async handleAtDisambiguatePick(ctx: Context, ticketId: string, index: number) {
+        this.prunePendingAtState()
+        const state = this.pendingAtDisambiguations?.get(ticketId)
+        if (!state || state.chatId !== ctx.chat?.id) {
+            await ctx.answerCbQuery('确认已过期，请重新发送消息').catch(() => undefined)
+            return
+        }
+        const picked = state.candidates[index]
+        if (!picked) {
+            await ctx.answerCbQuery('成员不存在').catch(() => undefined)
+            return
+        }
+        const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
+        const selfWxId = wxClient?.wxInfo?.wxid || ''
+        const nextForced: ForcedMentionMatch[] = [
+            ...state.forced,
+            {spanStart: state.spanStart, spanEnd: state.spanEnd, member: picked},
+        ]
+        const resolved = resolveDirectGroupMentions(state.originalText, state.members, selfWxId, nextForced)
+        if (resolved.status === 'ambiguous') {
+            state.token = resolved.token
+            state.spanStart = resolved.spanStart
+            state.spanEnd = resolved.spanEnd
+            state.candidates = resolved.candidates
+            state.forced = nextForced
+            state.expiresAt = Date.now() + 10 * 60 * 1000
+            const card = this.buildAtDisambiguationCard(ticketId, resolved.token, resolved.candidates)
+            await ctx.editMessageText(card.html, {parse_mode: 'HTML', reply_markup: card.reply_markup}).catch(() => undefined)
+            await ctx.answerCbQuery(`已选择 @${picked.name}，请继续确认下一个 @`).catch(() => undefined)
+            return
+        }
+        this.pendingAtDisambiguations?.delete(ticketId)
+        if (resolved.status === 'resolved') {
+            this.dispatchWechatMentionMessage(state.chatId, state.threadId, state.wxId, state.sourceMessageId, resolved.text, resolved.at)
+            await ctx.editMessageText(
+                `✅ 已发送并 @ <b>${FormatUtils.escapeHtml(resolved.displayLabels.join(' '))}</b>`,
+                {parse_mode: 'HTML'},
+            ).catch(() => undefined)
+            await ctx.answerCbQuery('已发送').catch(() => undefined)
+            return
+        }
+        await ctx.answerCbQuery('解析失败，请重试').catch(() => undefined)
+    }
+
+    private async handleAtDisambiguateRaw(ctx: Context, ticketId: string) {
+        this.prunePendingAtState()
+        const state = this.pendingAtDisambiguations?.get(ticketId)
+        if (!state || state.chatId !== ctx.chat?.id) {
+            await ctx.answerCbQuery('确认已过期').catch(() => undefined)
+            return
+        }
+        this.pendingAtDisambiguations?.delete(ticketId)
+        const message: BaseMessage = {
+            id: String(state.sourceMessageId || Date.now()),
+            senderId: '',
+            wxId: '',
+            sender: '{me}',
+            chatId: state.chatId,
+            threadId: state.threadId,
+            conversationWxId: state.wxId,
+            content: state.originalText,
+            type: 0,
+        }
+        TelegramBotClient.getSpyClient('wxClient').sendMessage(message)
+        await ctx.editMessageText('✅ 已按原文本直接发送（未带 @ 提醒）。').catch(() => undefined)
+        await ctx.answerCbQuery('已发送原文本').catch(() => undefined)
     }
 
     private prunePendingRemarkPrompts(now = Date.now()) {

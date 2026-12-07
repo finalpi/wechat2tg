@@ -47,6 +47,7 @@ import {getWechatCallStatus, formatWechatCallStatus} from '../util/WechatCallSta
 import {isSameTelegramDestination} from '../util/TelegramTopicUtils'
 import {WechatAccountClassificationService} from '../service/WechatAccountClassificationService'
 import {createGroupMemberNameResolver} from '../service/GroupMemberNameService'
+import {createGroupMentionService} from '../webui/mentions'
 import {solitaireJoins} from '../service/SolitaireService'
 import {emitWechatAutomation} from '../automation/events'
 import {LoginQrDelivery} from '../util/LoginQrDelivery'
@@ -180,18 +181,36 @@ export class WeChatClient extends AbstractClient {
             const destination = binding.type === 0 ? await this.client.Contact.find({id:binding.wxId}) : await this.client.Room.find({id:binding.wxId})
             if(!destination)throw new Error('recipientMissing')
             let body = String(message.content ?? ''),source = body,wireType = 1,appType:number|undefined,reference:Message|null = null
-            if(quoteMsg && /^[1-9]\d{0,19}$/.test(String(quoteMsg.wxMsgId || ''))){
+            const explicitAt = binding.type !== 0 && typeof message.param?.at === 'string' ? message.param.at.trim() : ''
+            if(!explicitAt && quoteMsg && /^[1-9]\d{0,19}$/.test(String(quoteMsg.wxMsgId || ''))){
                 reference = quoteMsg;wireType = 49;appType = 57
                 const types = {text:1,image:3,voice:34,video:43,emoji:47,file:49,link:49,quote:49,chat_histroy:49,location:48,contact:42}
                 source = quoteXML(body,{id:quoteMsg.id || 0,remoteId:String(quoteMsg.wxMsgId),wxId:binding.wxId,senderId:quoteMsg.wxSenderId || binding.wxId,name:String(quoteMsg.sender || quoteMsg.wxSenderId || '').replace(/<[^>]*>/g,''),type:Number(quoteMsg.source_type) || types[quoteMsg.source_type] || 1,preview:String(quoteMsg.content || '').slice(0,500),content:String(quoteMsg.source_text || quoteMsg.content || '')})
-            }else if(binding.type !== 0 && body.startsWith('@all')){
+            }else if(!explicitAt && binding.type !== 0 && body.startsWith('@all')){
                 body = '@所有人 ' + body.replace('@all','');source = body
             }
             if(journal)release = await this.recordTelegramJournal(()=>journal.attempt(entry,{body,quote:reference,wireType,appType,source}),()=>undefined)
             attempted = true
-            const result = reference ? await sendQuote(binding.wxId,this._wxInfo?.wxid || '',source) : binding.type !== 0 && String(message.content).startsWith('@all') ? await destination.say(String(message.content).replace('@all',''),'@all') : await destination.say(message.content)
+            let result: any
+            if (explicitAt) {
+                const mentionSvc = createGroupMentionService(() => this._wxInfo?.wxid || '')
+                result = await mentionSvc.send(binding.wxId, body, explicitAt)
+            } else if (reference) {
+                result = await sendQuote(binding.wxId,this._wxInfo?.wxid || '',source)
+            } else if (binding.type !== 0 && String(message.content).startsWith('@all')) {
+                result = await destination.say(String(message.content).replace('@all',''),'@all')
+            } else {
+                result = await destination.say(message.content)
+            }
             if(journal)await this.recordTelegramJournal(()=>journal.complete(entry,result,{wireType,appType,source}),undefined)
             await this.saveTelegramWechatReceipt(context,message,result,reference ? 'quote' : 'text',source)
+            const reactionMsgId = Number(message.param?.mentionReactionMessageId || 0)
+            if (explicitAt && reactionMsgId > 0) {
+                const bot: Telegraf = WeChatClient.getSpyClient('botClient')?.client
+                if (bot?.telegram) {
+                    void (bot.telegram as any).setMessageReaction?.(message.chatId, reactionMsgId, [{type: 'emoji', emoji: '👌'}]).catch(() => undefined)
+                }
+            }
         }catch(error){
             const rejection = this.markWechatRejection(error)
             if(context?.journal)await this.recordTelegramJournal(()=>context.journal.fail(context.entry,rejection,{attempted}),undefined)
