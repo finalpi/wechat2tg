@@ -1347,29 +1347,49 @@ export class TelegramBotClient extends AbstractClient {
         return this.belongsToContext(stored, ctx) ? {replyMessageId: replyId} : undefined
     }
 
+    private async notifyCallbackError(ctx: Context, text: string): Promise<void> {
+        if (typeof ctx.answerCbQuery === 'function') {
+            try {
+                await ctx.answerCbQuery(text, {show_alert: true})
+                return
+            } catch {
+                // Fall back to chat reply if callback query already expired or was answered.
+            }
+        }
+        await replyDirectoryText(ctx, text)
+    }
+
+    private formatSolitaireHtml(title: string): string {
+        const lines = title.replace(/\r\n?/g, '\n').split('\n')
+        const head = FormatUtils.escapeHtml(lines[0] || '')
+        const body = lines.slice(1).join('\n').trim()
+        if (!body) return `<b>${head}</b>`
+        return `<b>${head}</b>\n\n<blockquote>${FormatUtils.escapeHtml(body)}</blockquote>`
+    }
+
     /** Owner-only: the group nickname is what WeChat shows in the solitaire list. */
     private async handleSolitaireJoin(ctx: Context, callback: string): Promise<void> {
-        try {
-            await ctx.answerCbQuery()
-        } catch (error) {
-            this.logger?.debug?.('Solitaire callback acknowledge failed', error?.code || error?.name)
-        }
         const ownerId = ctx.from?.id
         const config = await this.configurationService.getConfig()
         if (!ownerId || ownerId !== config.chatId) {
-            await replyDirectoryText(ctx, this.i18n.t('solitaire.owner_only'))
+            await this.notifyCallbackError(ctx, this.i18n.t('solitaire.owner_only'))
             return
         }
         const token = callback.slice(3)
         const target = solitaireJoins.resolve(token, ownerId)
         if (!target) {
-            await replyDirectoryText(ctx, this.i18n.t('solitaire.expired'))
+            await this.notifyCallbackError(ctx, this.i18n.t('solitaire.expired'))
             return
         }
         const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
         if (!wxClient?.hasLogin) {
-            await replyDirectoryText(ctx, this.i18n.t('login.please_login_wx'))
+            await this.notifyCallbackError(ctx, this.i18n.t('login.please_login_wx'))
             return
+        }
+        try {
+            await ctx.answerCbQuery()
+        } catch (error) {
+            this.logger?.debug?.('Solitaire callback acknowledge failed', error?.code || error?.name)
         }
         try {
             this.groupMemberNames ??= createGroupMemberNameResolver(() => wxClient.wxInfo?.wxid || '')
@@ -1407,7 +1427,7 @@ export class TelegramBotClient extends AbstractClient {
         if (!ownerId) return
         try {
             const {joinToken, customToken} = solitaireJoins.register(ownerId, target.toWxid, target.selfId, newMsgId)
-            const html = title.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+            const html = this.formatSolitaireHtml(title)
             const threadId = this.currentThread(ctx)
             await ctx.reply(html, {
                 parse_mode: 'HTML',
@@ -1432,21 +1452,21 @@ export class TelegramBotClient extends AbstractClient {
 
     /** Asks for the entry text; the reply is the plain-text fallback for rich input. */
     private async handleSolitaireCustom(ctx: Context, callback: string): Promise<void> {
-        try {
-            await ctx.answerCbQuery()
-        } catch (error) {
-            this.logger?.debug?.('Solitaire custom acknowledge failed', error?.code || error?.name)
-        }
         const ownerId = ctx.from?.id
         const config = await this.configurationService.getConfig()
         if (!ownerId || ownerId !== config.chatId) {
-            await replyDirectoryText(ctx, this.i18n.t('solitaire.owner_only'))
+            await this.notifyCallbackError(ctx, this.i18n.t('solitaire.owner_only'))
             return
         }
         const target = solitaireJoins.resolve(callback.slice(4), ownerId)
         if (!target) {
-            await replyDirectoryText(ctx, this.i18n.t('solitaire.expired'))
+            await this.notifyCallbackError(ctx, this.i18n.t('solitaire.expired'))
             return
+        }
+        try {
+            await ctx.answerCbQuery()
+        } catch (error) {
+            this.logger?.debug?.('Solitaire custom acknowledge failed', error?.code || error?.name)
         }
         solitaireJoins.setPending(ownerId, ctx.chat?.id, this.currentThread(ctx), target)
         await ctx.reply(this.i18n.t('solitaire.custom_prompt'), {
@@ -1517,7 +1537,8 @@ export class TelegramBotClient extends AbstractClient {
             }else {
                 inputCode = this.phoneCode
             }
-            ctx.editMessageText(`${this.i18n.t('auth.verification_code_2')}: ${inputCode}`, {
+            ctx.editMessageText(`<b>${FormatUtils.escapeHtml(this.i18n.t('auth.verification_code_2'))}</b>\n\n<code>${FormatUtils.escapeHtml(inputCode || '______')}</code>`, {
+                parse_mode: 'HTML',
                 reply_markup: {
                     inline_keyboard: [
                         [
@@ -1536,14 +1557,14 @@ export class TelegramBotClient extends AbstractClient {
                             {text: '9', callback_data: 'num-9'},
                         ],
                         [
-                            {text: 'Del⬅️', callback_data: 'num-100'},
+                            {text: '⌫ 删除', callback_data: 'num-100'},
                             {text: '0', callback_data: 'num-0'},
-                            {text: 'Sub✅', callback_data: 'num-#'},
+                            {text: '✅ 提交', callback_data: 'num-#'},
                         ]
                     ]
                 }
-            })
-            ctx.answerCbQuery()
+            }).catch(() => undefined)
+            ctx.answerCbQuery().catch(() => undefined)
         })
 
         bot.action(/^af:/, async ctx => {
@@ -1553,12 +1574,11 @@ export class TelegramBotClient extends AbstractClient {
             if (friend) {
                 friend.v3 = friend.username
                 TelegramBotClient.getSpyClient('wxClient').client.Friendship.add(friend, this.i18n.t('add.greeting'))
-                ctx.reply(this.i18n.t('add.request_sent'))
+                await ctx.editMessageReplyMarkup({inline_keyboard: []}).catch(() => undefined)
+                await ctx.answerCbQuery(`✅ ${this.i18n.t('add.request_sent')}`, {show_alert: true}).catch(() => undefined)
             } else {
-                ctx.reply(this.i18n.t('add.no_user'))
+                await ctx.answerCbQuery(`❌ ${this.i18n.t('add.no_user')}`, {show_alert: true}).catch(() => undefined)
             }
-            ctx.deleteMessage()
-            ctx.answerCbQuery()
         })
 
         bot.action(/^message/, async ctx => {
@@ -2692,7 +2712,7 @@ export class TelegramBotClient extends AbstractClient {
             if (options.code) {
                 htmlFields.push(`${FormatUtils.escapeHtml(label)}：<code>${escaped}</code>`)
             } else if (options.quote) {
-                htmlFields.push(`${FormatUtils.escapeHtml(label)}：${escaped}`)
+                htmlFields.push(`${FormatUtils.escapeHtml(label)}：<i>${escaped}</i>`)
             } else {
                 htmlFields.push(`${FormatUtils.escapeHtml(label)}：${escaped}`)
             }
@@ -2972,6 +2992,7 @@ export class TelegramBotClient extends AbstractClient {
             if (await this.blockForumMutation(ctx)) return
             if (ctx.chat && ctx.chat.type.includes('group')) {
                 await this.updateGroupByChatId(ctx.chat.id)
+                await ctx.reply(`✅ ${this.i18n.t('update.success')}`)
             } else {
                 return ctx.reply(this.i18n.t('update.group_only'))
             }
@@ -3212,10 +3233,18 @@ export class TelegramBotClient extends AbstractClient {
                 ctx.reply(this.i18n.t('login.please_login_wx'))
                 return
             }
-            const qr = await getWechatQrCode()
-            const base64Data = qr.qrCode.replace(/^data:image\/\w+;base64,/, '')
-            const imageBuffer = Buffer.from(base64Data, 'base64')
-            ctx.replyWithPhoto({source: imageBuffer})
+            try {
+                const qr = await getWechatQrCode()
+                const base64Data = qr.qrCode.replace(/^data:image\/\w+;base64,/, '')
+                const imageBuffer = Buffer.from(base64Data, 'base64')
+                await ctx.replyWithPhoto({source: imageBuffer}, {
+                    caption: '<b>我的微信二维码名片</b>',
+                    parse_mode: 'HTML',
+                })
+            } catch (error) {
+                this.logger.warn('获取微信二维码失败:', safeErrorDetails(error))
+                await ctx.reply('❌ 获取微信二维码失败，请稍后重试')
+            }
         })
 
         bot.command('follow', async ctx => {
@@ -3300,9 +3329,9 @@ export class TelegramBotClient extends AbstractClient {
 
         if (totalPages > 1) {
             const nav: any[] = []
-            if (page > 0) nav.push(Markup.button.callback('◀️ 上一页', `atp:${ticketId}:${page - 1}`))
+            if (page > 0) nav.push(Markup.button.callback('◀ 上一页', `atp:${ticketId}:${page - 1}`))
             nav.push(Markup.button.callback(`${page + 1} / ${totalPages}`, `atp:${ticketId}:${page}`))
-            if (page < totalPages - 1) nav.push(Markup.button.callback('下一页 ▶️', `atp:${ticketId}:${page + 1}`))
+            if (page < totalPages - 1) nav.push(Markup.button.callback('下一页 ▶', `atp:${ticketId}:${page + 1}`))
             rows.push(nav)
         }
 
@@ -4116,7 +4145,7 @@ export class TelegramBotClient extends AbstractClient {
             const keyboard = {
                 inline_keyboard: [[
                     {text: '✅ 确认关注', callback_data: `wof:${ticketId}`},
-                    {text: '取消', callback_data: `wofc:${ticketId}`},
+                    {text: '❌ 取消', callback_data: `wofc:${ticketId}`},
                 ]],
             }
             await ctx.reply(caption, {...replyOpts, parse_mode: 'HTML', reply_markup: keyboard})
@@ -4576,7 +4605,8 @@ export class TelegramBotClient extends AbstractClient {
                 }),
             phoneCode: async () =>
                 new Promise((resolve, reject) => {
-                    sendPrompt(this.chatId, this.i18n.t('auth.verification_code'), {
+                    sendPrompt(this.chatId, `<b>${FormatUtils.escapeHtml(this.i18n.t('auth.verification_code_2'))}</b>\n\n<code>______</code>`, {
+                        parse_mode: 'HTML',
                         reply_markup: {
                             inline_keyboard: [
                                 [
@@ -4595,9 +4625,9 @@ export class TelegramBotClient extends AbstractClient {
                                     {text: '9', callback_data: 'num-9'}
                                 ],
                                 [
-                                    {text: 'Del⬅️', callback_data: 'num-100'},
+                                    {text: '⌫ 删除', callback_data: 'num-100'},
                                     {text: '0', callback_data: 'num-0'},
-                                    {text: 'Sub✅', callback_data: 'num-#'},
+                                    {text: '✅ 提交', callback_data: 'num-#'},
                                 ]
                             ]
                         }
@@ -5610,7 +5640,7 @@ export class TelegramBotClient extends AbstractClient {
             isVideo: true,
             isFallback: true,
         })
-        const retryMarkup = {inline_keyboard: [[{text: '重试解析视频', callback_data: `wch:${wxMsgId}`}]]}
+        const retryMarkup = {inline_keyboard: [[{text: '🔄 重试解析视频', callback_data: `wch:${wxMsgId}`}]]}
         const editCard = async (html: string, replyMarkup?: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }) => {
             if (!cardMessageId) return
             const markup = replyMarkup ?? {inline_keyboard: []}
@@ -5752,7 +5782,7 @@ export class TelegramBotClient extends AbstractClient {
         const baseText = fileCard
             ? String(callbackMessage?.['text'] || fallbackBase).split(/\n(?:⏳ |下载失败:|✅ )/)[0] || fallbackBase
             : fallbackBase
-        const retryMarkup = {inline_keyboard:[[{text:'重试下载',callback_data:`${fileCard ? 'wfd' : 'wmr'}:${wxMsgId}`}]]}
+        const retryMarkup = {inline_keyboard:[[{text:'🔄 重试下载',callback_data:`${fileCard ? 'wfd' : 'wmr'}:${wxMsgId}`}]]}
         const progress = new TransferProgressTracker({
             chatId: storedMessage.chatId,
             existingMessageId: replyToMessageId,

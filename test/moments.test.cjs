@@ -164,7 +164,7 @@ test('ret 207 lets the owner browse every returned post in the bound topic witho
     assert.ok(JSON.parse(payload.rich_message).blocks.some(block=>block.text === `样例动态 ${id}\n[旺柴]`))
     const next = payload.reply_markup.inline_keyboard.flat().find(button=>button.callback_data.endsWith(':next'))
     if(id < 4) {
-      assert.equal(next.text,'下一条')
+      assert.equal(next.text,'下一条 ▶')
       await f.controller.callback(f.groupCallback,next.callback_data.split(':')[1],'next')
     } else assert.equal(next,undefined)
   }
@@ -245,7 +245,7 @@ test('native rich Moments embeds images and falls back only after a definite rej
   assert.equal(blocks[0].text.type,'bold')
   assert.equal(blocks.find(block=>block.type === 'collage').blocks[0].photo.media,'attach://moment_0')
   assert.equal(payload.moment_0.source.toString(),'one')
-  assert.match(payload.reply_markup.inline_keyboard.flat()[0].callback_data,/:next$/)
+  assert.ok(payload.reply_markup.inline_keyboard.flat().some(button=>/:next$/.test(button.callback_data)))
   const unsupported = telegramFixture(a.archive,{rich:true,richError:{response:{error_code:404,description:'Not Found'}}})
   await unsupported.controller.command(unsupported.group)
   assert.deepEqual(unsupported.rejections,[-10])
@@ -385,4 +385,136 @@ test('other users and switched accounts cannot read or follow old Moments button
   await f.controller.command(f.ctx)
   assert.equal(f.replies.length,previousReplies)
   assert.equal(f.albums.length,previousAlbums)
+})
+
+test('standard Telegram Moments paginates in-place in a single message with progress, prev/next, photo switching, and settings edits',async t=>{
+  const a = await archiveFixture(t)
+  const ops = []
+  let nextMessageId = 100
+  const messages = new Map()
+  const session = {...mode}
+  const controller = new MomentsTelegram({
+    session:async()=>session,
+    archive:a.archive,
+    boundContact:async()=>contact,
+    fetchPage:async(_session,who,cursor)=>parseMomentsPage(finalPage,who,cursor),
+    photos:async()=>[Buffer.from('img-1'),Buffer.from('img-2')],
+    rich:{allowed:()=>false,rejected:()=>{}},
+  })
+  const telegram = {
+    async sendPhoto(chat,photo,extra) {
+      const id = ++nextMessageId
+      messages.set(id,{kind:'photo',chat,photo,caption:extra.caption,reply_markup:extra.reply_markup})
+      ops.push({op:'sendPhoto',id,chat,caption:extra.caption,extra})
+      return {message_id:id}
+    },
+    async editMessageMedia(chat,messageId,_inline,media,extra) {
+      messages.set(messageId,{kind:'photo',chat,photo:media.media,caption:media.caption,reply_markup:extra.reply_markup})
+      ops.push({op:'editMessageMedia',id:messageId,chat,caption:media.caption,media,extra})
+      return {message_id:messageId}
+    },
+    async sendMessage(chat,text,extra) {
+      const id = ++nextMessageId
+      messages.set(id,{kind:'text',chat,text,reply_markup:extra.reply_markup})
+      ops.push({op:'sendMessage',id,chat,text,extra})
+      return {message_id:id}
+    },
+    async editMessageText(chat,messageId,_inline,text,extra) {
+      messages.set(messageId,{kind:'text',chat,text,reply_markup:extra.reply_markup})
+      ops.push({op:'editMessageText',id:messageId,chat,text,extra})
+      return {message_id:messageId}
+    },
+    async deleteMessage(chat,messageId) {
+      messages.delete(messageId)
+      ops.push({op:'deleteMessage',id:messageId,chat})
+      return true
+    },
+    async sendMediaGroup() {throw new Error('should not send separate media group when caption fits in photo')},
+    async callApi() {throw new Error('rich disabled')},
+  }
+  const answers = []
+  const groupCtx = {chat:{id:-10,type:'supergroup'},from:{id:7},message:{message_thread_id:42},telegram,async answerCbQuery(text){answers.push(text)}}
+  const cbCtx = (messageId)=>({chat:{id:-10,type:'supergroup'},from:{id:7},callbackQuery:{message:{message_id:messageId,message_thread_id:42}},telegram,async answerCbQuery(text){answers.push(text)}})
+  const activeEntry = ()=>{
+    assert.equal(messages.size,1,'chat should only ever contain one active Moments message')
+    return Array.from(messages.entries())[0]
+  }
+  const tap = async(action)=>{
+    const [id,msg] = activeEntry()
+    const btn = msg.reply_markup.inline_keyboard.flat().find(b=>b.callback_data.endsWith(`:${action}`))
+    assert.ok(btn,`missing button ${action}`)
+    await controller.callback(cbCtx(id),btn.callback_data.split(':')[1],action)
+  }
+
+  // 1. Initial /moments sends 1 photo card with progress 1/4 and photo 1/2
+  await controller.command(groupCtx)
+  let [cardId,card] = activeEntry()
+  assert.equal(ops.at(-1).op,'sendPhoto')
+  assert.equal(ops.at(-1).extra.protect_content,true)
+  assert.match(card.caption,/第 1\/4 条/)
+  assert.match(card.caption,/图片 1\/2/)
+  assert.match(card.caption,/样例动态 1/)
+
+  // 2. Clicking noop keeps ticket alive and sends nothing
+  const opCountBeforeNoop = ops.length
+  await tap('noop')
+  assert.equal(ops.length,opCountBeforeNoop)
+
+  // 3. Switching photo pnext/pprev edits the SAME photo message in-place
+  await tap('pnext')
+  assert.equal(ops.at(-1).op,'editMessageMedia')
+  assert.equal(ops.at(-1).id,cardId)
+  assert.match(activeEntry()[1].caption,/图片 2\/2/)
+  await tap('pprev')
+  assert.equal(ops.at(-1).op,'editMessageMedia')
+  assert.equal(ops.at(-1).id,cardId)
+  assert.match(activeEntry()[1].caption,/图片 1\/2/)
+
+  // 4. Next / prev post edits the SAME photo message in-place without re-fetching
+  await tap('next')
+  assert.equal(ops.at(-1).op,'editMessageMedia')
+  assert.equal(ops.at(-1).id,cardId)
+  assert.match(activeEntry()[1].caption,/第 2\/4 条/)
+  assert.match(activeEntry()[1].caption,/样例动态 2/)
+  await tap('prev')
+  assert.equal(ops.at(-1).op,'editMessageMedia')
+  assert.equal(ops.at(-1).id,cardId)
+  assert.match(activeEntry()[1].caption,/第 1\/4 条/)
+  assert.match(activeEntry()[1].caption,/样例动态 1/)
+
+  // 5. Switching to settings sends text card and deletes the old photo card; toggling edits in-place
+  await tap('settings')
+  const [settingsId] = activeEntry()
+  assert.notEqual(settingsId,cardId)
+  assert.ok(ops.some(op=>op.op === 'deleteMessage' && op.id === cardId))
+  await tap('on')
+  assert.equal(ops.at(-1).op,'editMessageText')
+  assert.equal(ops.at(-1).id,settingsId)
+  assert.match(activeEntry()[1].text,/已开启/)
+
+  // 6. Save all edits the same settings message to "正在保存" and then updates it in-place to "保存完成"
+  await tap('saveall')
+  assert.equal(ops.at(-1).op,'editMessageText')
+  assert.equal(ops.at(-1).id,settingsId)
+  assert.match(activeEntry()[1].text,/正在保存/)
+  for(let i = 0;i < 160 && !activeEntry()[1].text.includes('保存完成');i++)await new Promise(resolve=>setTimeout(resolve,15))
+  assert.equal(ops.at(-1).op,'editMessageText')
+  assert.equal(ops.at(-1).id,settingsId)
+  assert.match(activeEntry()[1].text,/保存完成/)
+  assert.match(activeEntry()[1].text,/新增 4 条/)
+
+  // 7. Archive mode shows 1/4 and supports next + prev in-place
+  await tap('archive')
+  const [archiveId,archiveCard] = activeEntry()
+  assert.equal(archiveCard.kind,'photo')
+  assert.match(archiveCard.caption,/本地归档/)
+  assert.match(archiveCard.caption,/第 1\/4 条/)
+  await tap('next')
+  assert.equal(ops.at(-1).op,'editMessageMedia')
+  assert.equal(ops.at(-1).id,archiveId)
+  assert.match(activeEntry()[1].caption,/第 2\/4 条/)
+  await tap('prev')
+  assert.equal(ops.at(-1).op,'editMessageMedia')
+  assert.equal(ops.at(-1).id,archiveId)
+  assert.match(activeEntry()[1].caption,/第 1\/4 条/)
 })

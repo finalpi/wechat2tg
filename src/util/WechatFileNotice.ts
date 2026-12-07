@@ -24,6 +24,6 @@ export function setWechatFileNotice(message:BaseMessage,source:string):void {
     message.type = 0
     message.source_text = xml
     message.source_type = 'file'
-    message.content = `[文件]\n${FormatUtils.escapeHtml(title)}\n大小: ${size}`
-    message.param = {...message.param,inline_keyboard:[{text:'下载文件',callback_data:`wfd:${message.id}`}]}
+    message.content = `📄 <b>${FormatUtils.escapeHtml(title)}</b>\n大小：<code>${size}</code>`
+    message.param = {...message.param,inline_keyboard:[{text:'📥 下载文件',callback_data:`wfd:${message.id}`}]}
 }

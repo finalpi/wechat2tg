@@ -35,6 +35,7 @@ function fixture() {
         'solitaire.join_button': '参与接龙', 'solitaire.custom_button': '自定义参与',
       }[key] || key)})}
       if (name === '../service/WechatAccountClassificationService') return {WechatAccountClassificationService: {getInstance: () => ({isOfficialAccount: async () => false})}}
+      if (name === '../service/WechatFriendRemarkService') return require('../dist/service/WechatFriendRemarkService')
       return {}
     },
   })
@@ -183,7 +184,7 @@ test('red-packet SDK messages and legacy unknown placeholders retain group/topic
     f.client.bindGroupService.resolveWechat = async()=>({chatId:-100123,threadId:77,wxId:'room@chatroom',type:1,isReceive:true})
     await f.client.onMessage(packet)
     assert.equal(f.sent.length,1)
-    assert.equal(f.sent[0].content,legacy ? '🧧 收到红包，请在微信客户端查看。' : '微信红包')
+    assert.equal(f.sent[0].content,legacy ? '🧧 收到红包，请在微信客户端查看。' : '🧧 <b>微信红包</b>')
     assert.equal(f.sent[0].source_type,'red_packet');assert.equal(f.sent[0].threadId,77);assert.equal(f.sent[0].chatId,-100123)
     assert(!f.sent[0].content.includes('private-payment-url'))
   }

@@ -108,12 +108,12 @@ const serviceApi = require('../dist/service/SolitaireService')
 
 function fixture({loggedIn = true, groupName = '我的群昵称', result = {status: 'joined'}, createResult = {status: 'joined'}, binding = {chatId: -100123, wxId: 'room@chatroom', type: 1}} = {}) {
   solitaireJoins.clear()
-  const replies = [], names = [], bodies = [], edits = [], deleted = []
+  const replies = [], alerts = [], names = [], bodies = [], edits = [], deleted = []
   const i18n = {t: (key, params = {}) => Object.entries(params).reduce((value, [name, replacement]) => value.replaceAll(`{{${name}}}`, replacement), zh[key] || key)}
   const wxClient = {hasLogin: loggedIn, wxInfo: {wxid: 'wxid_self', nickName: '微信昵称'}}
   const exports = {}
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist/client/TelegramBotClient.js'), 'utf8'), {
-    exports, console, Buffer,
+    exports, console, Buffer, process,
     require: name => ({
       '../i18n': {getInstance: () => i18n},
       '../base/BaseClient': {AbstractClient: class {static getSpyClient() {return wxClient}}},
@@ -146,17 +146,17 @@ function fixture({loggedIn = true, groupName = '我的群昵称', result = {stat
     action: noop, use: noop, on: noop, hears: noop})
   const reply = async text => {replies.push(text); return {message_id: 2}}
   const ctx = fromId => ({from: {id: fromId}, chat: {id: -100123, type: 'supergroup'},
-    callbackQuery: {message: {message_id: 1}}, answerCbQuery: async () => true, reply,
+    callbackQuery: {message: {message_id: 1}}, answerCbQuery: async text => {if (text) alerts.push(text); return true}, reply,
     editMessageText: async (text, options) => {edits.push({text, options}); return {message_id: 1}},
     deleteMessage: async () => {deleted.push(1)}})
   const command = (name, {payload = '', fromId = 456, type = 'supergroup'} = {}) => {
     const record = {payload, replies}
     const context = {from: {id: fromId}, chat: {id: -100123, type}, payload,
-      message: {message_id: 3}, reply, answerCbQuery: async () => true,
+      message: {message_id: 3}, reply, answerCbQuery: async text => {if (text) alerts.push(text); return true},
       telegram: {}}
     return commands.get(name)(context).then(() => record)
   }
-  return {client, ctx, replies, names, bodies, edits, deleted, command}
+  return {client, ctx, replies, alerts, names, bodies, edits, deleted, command}
 }
 
 function tokenFor(ownerId = 456) {
@@ -189,14 +189,16 @@ test('a genuinely empty name is refused instead of sending anything', async () =
 test('non-owner taps the button: nothing is sent to WeChat', async () => {
   const f = fixture()
   await f.client.handleSolitaireJoin(f.ctx(999), `sl:${tokenFor(456)}`)
-  assert.deepEqual(f.replies, [zh['solitaire.owner_only']])
+  assert.deepEqual(f.alerts, [zh['solitaire.owner_only']])
+  assert.deepEqual(f.replies, [])
   assert.equal(f.names.length + f.bodies.length, 0)
 })
 
 test('expired or unknown tokens fail closed without sending', async () => {
   const f = fixture()
   await f.client.handleSolitaireJoin(f.ctx(456), 'sl:missing-token')
-  assert.deepEqual(f.replies, [zh['solitaire.expired']])
+  assert.deepEqual(f.alerts, [zh['solitaire.expired']])
+  assert.deepEqual(f.replies, [])
   assert.equal(f.bodies.length, 0)
 })
 
@@ -217,7 +219,8 @@ test('an uncertain outcome says so and does not resend', async () => {
 test('logged-out WeChat refuses before building a request', async () => {
   const f = fixture({loggedIn: false})
   await f.client.handleSolitaireJoin(f.ctx(456), `sl:${tokenFor()}`)
-  assert.deepEqual(f.replies, [zh['login.please_login_wx']])
+  assert.deepEqual(f.alerts, [zh['login.please_login_wx']])
+  assert.deepEqual(f.replies, [])
   assert.equal(f.bodies.length, 0)
 })
 
@@ -284,7 +287,7 @@ test('the typed entry message is kept, not deleted', async () => {
   await f.client.dealWithCommand(f.ctx(456), '2 份')
   assert.deepEqual(f.deleted, [], 'the user entry stays in the chat')
   assert.equal(JSON.parse(f.bodies[0]).Content, '2 份')
-  assert.equal(f.replies.at(-1), '#接龙\n\n1. 2 份', 'the updated list is posted as a new message')
+  assert.equal(f.replies.at(-1), '<b>#接龙</b>\n\n<blockquote>1. 2 份</blockquote>', 'the updated list is posted as a new HTML card')
 })
 
 test('a successful join sends a fresh list message with both buttons', async () => {
@@ -294,7 +297,7 @@ test('a successful join sends a fresh list message with both buttons', async () 
   assert.deepEqual(f.edits, [], 'never edit the source message')
   assert.equal(f.bodies.length, 1, 'exactly one server request')
   // the reply carries the list; buttons are on the reply markup (options ignored by fixture)
-  assert.equal(f.replies[0], list.replaceAll('<', '&lt;').replaceAll('>', '&gt;'))
+  assert.equal(f.replies[0], '<b>#接龙</b>\n\n<blockquote>周五聚餐\n\n1. 报名\n2. 我</blockquote>')
   const next = solitaireJoins.latest(456, 'room@chatroom')
   assert.equal(next.newMsgId, '9007199254740994000', 'buttons chain to the newest message id')
 })
@@ -303,6 +306,6 @@ test('a successful /solitaire create also posts the new list', async () => {
   const list = '#接龙\n\n周五聚餐\n\n1. 报名'
   const f = fixture({createResult: {status: 'joined', title: list, newMsgId: '42'}})
   await f.command('solitaire', {payload: '周五聚餐 | 报名'})
-  assert.equal(f.replies[0], list)
+  assert.equal(f.replies[0], '<b>#接龙</b>\n\n<blockquote>周五聚餐\n\n1. 报名</blockquote>')
   assert.equal(solitaireJoins.latest(456, 'room@chatroom').newMsgId, '42')
 })

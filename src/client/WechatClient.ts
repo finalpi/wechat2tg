@@ -530,11 +530,10 @@ export class WeChatClient extends AbstractClient {
             const tgBotClient: Telegraf = WeChatClient.getSpyClient('botClient')?.client
             if (!tgBotClient?.telegram) return
             void this.configurationService.getConfig().then(config => {
-                return tgBotClient.telegram.sendMessage(config.chatId,
-                    i18n.t('wechat.friend_request', {
-                        name: `<b>${FormatUtils.escapeHtml(String(friendship.fromName || ''))}</b>`,
-                        hello: FormatUtils.escapeHtml(String(friendship.hello?.() || ''))
-                    }), {
+                const name = `<b>${FormatUtils.escapeHtml(String(friendship.fromName || ''))}</b>`
+                const hello = FormatUtils.escapeHtml(String(friendship.hello?.() || '').trim())
+                const body = i18n.t('wechat.friend_request', {name, hello: hello || '—'})
+                return tgBotClient.telegram.sendMessage(config.chatId, body, {
                     parse_mode: 'HTML',
                     reply_markup: {
                         inline_keyboard: [[Markup.button.callback(i18n.t('wechat.accept'), `fr:${friendship.formId}`)]]

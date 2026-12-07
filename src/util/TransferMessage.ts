@@ -15,8 +15,8 @@ export async function decorateTransferMessage(message:BaseMessage,source:string,
     message.source_type = 'transfer'
     const label = packet?.received ? '收款通知' : !packet?.claimable ? '请在微信查看'
         : outgoing ? '已转出' : group && packet.receiver !== account ? '群内转账' : '收到转账'
-    message.content = packet ? `[转账] ${label} ¥${(packet.amountFen / 100).toFixed(2)}${packet.memo ? `\n备注：${FormatUtils.escapeHtml(packet.memo)}` : ''}`
-        : '[转账] 请在微信查看详情（当前消息缺少可安全操作的转账信息）。'
+    message.content = packet ? `💰 <b>${label}</b>  <code>¥${(packet.amountFen / 100).toFixed(2)}</code>${packet.memo ? `\n<i>${FormatUtils.escapeHtml(packet.memo)}</i>` : ''}`
+        : '💰 <b>转账</b>\n<i>请在微信查看详情（当前消息缺少可安全操作的转账信息）。</i>'
     // No native identifiers or signed payload are put into callback_data.
     const conversation = message.conversationWxId || message.wxId
     const envelope = {sender,recipient,group}

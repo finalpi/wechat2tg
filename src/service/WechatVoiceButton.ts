@@ -7,7 +7,7 @@ import {transcribeWechatVoice} from './WechatVoiceTranscript'
 export function wechatVoiceButton(account:string,talker:string,id:string){
     if(!account || !talker || !/^[1-9]\d{0,18}$/.test(id) || BigInt(id) > 9223372036854775807n)return undefined
     const digest = createHash('sha256').update(JSON.stringify([account,talker,id])).digest('hex').slice(0,32)
-    return {text:'微信语音转文字',callback_data:`wvt:${digest}`}
+    return {text:'🎙 微信语音转文字',callback_data:`wvt:${digest}`}
 }
 
 export function voiceClickHandler(deps:{

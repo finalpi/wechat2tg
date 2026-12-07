@@ -1,6 +1,5 @@
 import {Telegraf} from 'telegraf'
 import {LogUtils} from '../util/LogUtil'
-import {initBot} from '../util/PageHelper'
 import {FormatUtils} from '../util/FormatUtils'
 import I18n from '../i18n'
 
@@ -47,7 +46,7 @@ export default class TgCommandHelper {
         })
     }
 
-    public static setSimpleCommandHandler(bot: Telegraf) {
-        initBot(bot)
+    public static setSimpleCommandHandler(_bot: Telegraf) {
+        // Legacy paging: handler removed; directory commands use DirectoryPager in-place editing.
     }
 }
