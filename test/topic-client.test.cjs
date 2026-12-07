@@ -127,6 +127,7 @@ function fixture(customEmojiEnabled = false) {
     '../util/WechatFileNotice': require('../dist/util/WechatFileNotice'),
     '../util/SafeError': require('../dist/util/SafeError'),
     '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
+    '../util/StickerConverterQueue': require('../dist/util/StickerConverterQueue'),
     '../config': {config: {AI_API_KEY: 'synthetic', AI_API_URL: 'https://invalid.example', AI_CONTEXT_LIMIT: 2, WECHAT_CUSTOM_EMOJI_ENABLED: customEmojiEnabled}},
     '../util/WechatCustomEmoji': emojiHtml,
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
@@ -533,6 +534,7 @@ test('formatted custom-emoji HTML splits at 4096 in order with first ID and raw 
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
     '../util/TelegramKeyboard': require('../dist/util/TelegramKeyboard'),
     '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
+    '../util/StickerConverterQueue': require('../dist/util/StickerConverterQueue'),
     '../util/MessageTemplates': require('../dist/util/MessageTemplates'),
     'abort-controller': AbortController,
   })

@@ -34,6 +34,7 @@ import {FileUtils} from '../util/FileUtils'
 import {WECHAT_LARGE_FILE_MAX_BYTES} from '../util/WechatLargeFile'
 import sharp from 'sharp'
 import {ConverterHelper} from '../util/FfmpegUtils'
+import {sanitizeStickerUniqueId, StickerConverterQueue} from '../util/StickerConverterQueue'
 import * as path from 'node:path'
 import TgCommandHelper from '../service/TelegramCommandHelper'
 import {TelegramGroupOperateService} from '../service/TelegramGroupOperateService'
@@ -1908,6 +1909,12 @@ export class TelegramBotClient extends AbstractClient {
         return restored.text
     }
 
+    private stickerConverterQueue?: StickerConverterQueue
+
+    private getStickerConverterQueue(): StickerConverterQueue {
+        return this.stickerConverterQueue ??= new StickerConverterQueue(2)
+    }
+
     onMessage(bot: Telegraf) {
         bot.on(message('text'), async ctx => {
             // 识别文本类型
@@ -2056,69 +2063,77 @@ export class TelegramBotClient extends AbstractClient {
                 return
             }
             const chatId = ctx.chat.id
-            const exist = await this.bindGroupService.resolveTelegram(chatId, this.currentThread(ctx))
+            const threadId = this.currentThread(ctx)
+            const exist = await this.bindGroupService.resolveTelegram(chatId, threadId)
             if (!exist) {
                 // 未绑定消息直接返回
                 return
             }
-            const fileId = ctx.message.sticker.file_id
+            const sticker = ctx.message.sticker
+            const fileId = sticker.file_id
+            const uniqueId = sticker.file_unique_id || fileId
+            const startedAt = Date.now()
 
-            ctx.telegram.getFileLink(fileId).then(async fileLink => {
-                const uniqueId = ctx.message.sticker.file_unique_id
-                const href = fileLink.href
-                const fileName = `${uniqueId}-${href.substring(href.lastIndexOf('/') + 1, href.length)}`
-                const saveFile = `save-files/${fileName}`
-                const gifFile = `save-files/${fileName.slice(0, fileName.lastIndexOf('.'))}.gif`
-
-                const lottie_config = {
-                    width: 128,
-                    height: 128
-                }
-                // 微信不能发超过1Mb的gif文件
-                if (saveFile.endsWith('.tgs')) {
-                    lottie_config.width = 512
-                    lottie_config.height = 512
-                }
-
-                // gif 缓存存在且大小合法（>0 且 <= 1MB），否则清理损坏/超限缓存重新转换
-                const maxCachedGifBytes = 1024 * 1024
-                let hasValidGifCache = false
-                if (fs.existsSync(gifFile)) {
-                    try {
-                        const stat = fs.statSync(gifFile)
-                        if (stat.size > 0 && stat.size <= maxCachedGifBytes) {
-                            hasValidGifCache = true
-                        } else {
-                            fs.unlinkSync(gifFile)
-                        }
-                    } catch {
-                        hasValidGifCache = false
-                    }
-                }
-                if (hasValidGifCache) {
-                    this.sendGif(saveFile, gifFile, ctx, lottie_config)
-                } else if (!fs.existsSync(saveFile)) {
-                    FileUtils.downloadWithProxy(fileLink.toString(), saveFile).then(() => {
-                        this.sendGif(saveFile, gifFile, ctx, lottie_config)
-                    }).catch(err => {
-                        this.logger.error('下载 Telegram 贴纸失败:', safeErrorDetails(err))
-                        return ctx.reply(this.i18n.t('send.failed'), {
-                            reply_parameters: {
-                                message_id: ctx.message.message_id
+            void (async () => {
+                try {
+                    const {gifPath, buffer, cached} = await this.getStickerConverterQueue().resolveGifBuffer({
+                        uniqueId,
+                        cacheDir: 'save-files',
+                        downloadAndConvert: async targetGifPath => {
+                            const fileLink = await ctx.telegram.getFileLink(fileId)
+                            const href = fileLink.href || fileLink.toString()
+                            const urlExt = path.extname(href.split('?')[0]).toLowerCase()
+                            const ext = ['.tgs', '.webm', '.webp', '.gif'].includes(urlExt)
+                                ? urlExt
+                                : sticker.is_animated ? '.tgs' : sticker.is_video ? '.webm' : '.webp'
+                            const tmpInput = path.join('save-files', `${sanitizeStickerUniqueId(uniqueId)}.${process.pid}.${Date.now()}${ext}`)
+                            try {
+                                await FileUtils.downloadWithProxy(fileLink.toString(), tmpInput)
+                                const converter = new ConverterHelper()
+                                if (ext === '.tgs') {
+                                    await converter.tgsToGif(tmpInput, targetGifPath, {width: 240, height: 240})
+                                } else if (ext === '.webm') {
+                                    await converter.webmToGif(tmpInput, targetGifPath)
+                                } else if (ext === '.webp') {
+                                    await converter.webpToGif(tmpInput, targetGifPath)
+                                } else {
+                                    await fs.promises.rename(tmpInput, targetGifPath)
+                                }
+                            } finally {
+                                await fs.promises.unlink(tmpInput).catch(() => undefined)
                             }
-                        })
+                        },
                     })
-                } else {
-                    this.sendGif(saveFile, gifFile, ctx, lottie_config)
-                }
-            }).catch(err => {
-                this.logger.error('获取 Telegram 贴纸链接失败:', safeErrorDetails(err))
-                ctx.reply(this.i18n.t('send.failed'), {
-                    reply_parameters: {
-                        message_id: ctx.message.message_id
+
+                    this.logger.debug(`贴纸就绪: uniqueId=${uniqueId}, cached=${cached}, bytes=${buffer.length}, ms=${Date.now() - startedAt}`)
+                    const fileName = path.basename(gifPath)
+                    const baseMessage: BaseMessage = {
+                        id: ctx.message.message_id + '',
+                        senderId: '',
+                        wxId: '',
+                        sender: '{me}',
+                        chatId,
+                        threadId,
+                        conversationWxId: exist.wxId,
+                        param: await this.ingressReply(ctx),
+                        content: fileName,
+                        type: 1,
+                        file: {
+                            fileName,
+                            file: buffer,
+                        },
                     }
-                })
-            })
+                    TelegramBotClient.getSpyClient('wxClient').sendMessage(baseMessage)
+                } catch (e) {
+                    this.logger.error('贴纸转换或发送失败:', safeErrorDetails(e))
+                    await ctx.reply(this.i18n.t('send.sticker_convert_failed'), {
+                        ...(threadId ? {message_thread_id: threadId} : {}),
+                        reply_parameters: {
+                            message_id: ctx.message.message_id,
+                        },
+                    }).catch(() => undefined)
+                }
+            })()
         })
     }
 
@@ -2149,26 +2164,25 @@ export class TelegramBotClient extends AbstractClient {
             const chatId = ctx.chat.id
             const exist = await this.bindGroupService.resolveTelegram(chatId, this.currentThread(ctx))
             if (!exist) return
+            const buffer = fs.promises?.readFile
+                ? await fs.promises.readFile(gifFile)
+                : fs.readFileSync(gifFile)
+            const fileName = path.basename(gifFile)
             const baseMessage: BaseMessage = {
                 id: messageId + '',
                 senderId: '',
                 wxId: '',
                 sender: '{me}',
-                chatId: chatId,
+                chatId,
                 threadId: this.currentThread(ctx),
                 conversationWxId: exist.wxId,
                 param: await this.ingressReply(ctx),
-                content: '',
-                type: 1
-            }
-            const buffer = fs.readFileSync(gifFile)
-
-            // 提取文件名
-            const fileName = path.basename(gifFile)
-            baseMessage.content = fileName
-            baseMessage.file = {
-                fileName: fileName,
-                file: Buffer.from(buffer),
+                content: fileName,
+                type: 1,
+                file: {
+                    fileName,
+                    file: Buffer.from(buffer),
+                },
             }
             TelegramBotClient.getSpyClient('wxClient').sendMessage(baseMessage)
         } catch (e) {
