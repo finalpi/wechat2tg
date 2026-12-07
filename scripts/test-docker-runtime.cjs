@@ -19,7 +19,7 @@ async function main(){
   assert(imgEntries.some(name=>name.includes('linuxmusl')),`missing Alpine musl sharp binary: ${imgEntries.join(', ')}`)
   assert.equal(typeof app('mqtt').connect,'function')
   assert.equal(app('zod').string().parse('runtime'),'runtime')
-  for(const extra of ['fluent-ffmpeg/coverage','gifwrap/test','@jimp/tiff/test','quickjs-emscripten/dist/index.global.js','wx-voice/silk/libSKP_SILK_SDK.a','mqtt/dist','zod/src'])assert(!fs.existsSync(`/app/node_modules/${extra}`),`media development files shipped: ${extra}`)
+  for(const extra of ['fluent-ffmpeg/coverage','gifwrap/test','@jimp/tiff/test','quickjs-emscripten/dist/index.global.js','wx-voice/silk/libSKP_SILK_SDK.a','wx-voice/silk/src','@jitl/quickjs-wasmfile-debug-sync/dist/emscripten-module.wasm','@modelcontextprotocol/sdk/dist/esm','mqtt/dist','zod/src'])assert(!fs.existsSync(`/app/node_modules/${extra}`),`media development files shipped: ${extra}`)
   for(const command of ['npm','yarn','ffprobe'])assert.notEqual(spawnSync('which',[command]).status,0,`unnecessary tool shipped: ${command}`)
   for(const name of ['src','webui','test','vendor','.env'])assert(!fs.existsSync(`/app/${name}`),`unnecessary/private input shipped: ${name}`)
   assert(!fs.existsSync('/root/.npm/_cacache'),'npm download cache shipped')

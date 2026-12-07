@@ -17,7 +17,8 @@ RUN git clone --branch v1.1.1 https://github.com/ed-asriyan/lottie-converter.git
 WORKDIR /application
 RUN conan profile detect
 RUN conan install . --build=missing -s build_type=Release
-RUN cmake -DCMAKE_BUILD_TYPE=Release -DLOTTIE_MODULE=OFF CMakeLists.txt && cmake --build . --config Release
+RUN cmake -DCMAKE_BUILD_TYPE=Release -DLOTTIE_MODULE=OFF CMakeLists.txt && cmake --build . --config Release \
+ && strip /application/bin/lottie_to_png
 
 FROM alpine:3.21 AS builder-ffmpeg
 RUN apk add --no-cache \
@@ -125,7 +126,7 @@ RUN chmod +x /usr/bin/lottie_to_png /usr/bin/lottie_common.sh /usr/bin/lottie_to
 
 COPY --from=builder-app /app/node_modules ./node_modules
 COPY --from=builder-app /app/dist ./dist
-COPY package.json package-lock.json VERSION ./
+COPY package.json VERSION ./
 # Preserve the documented MCP stdio entry point; omit other development scripts.
 COPY scripts/wechat-mcp.cjs ./scripts/wechat-mcp.cjs
 RUN ln -s /app/node_modules/wx-voice/bin.js /usr/local/bin/wx-voice

@@ -3,10 +3,7 @@ import {execFile} from 'node:child_process'
 import TgsUtils from './TgsUtils'
 import WxLimitConstants from '../constant/WxLimitConstant'
 import sharp from 'sharp'
-import {FileBox} from 'file-box'
 import {ffmpegBinary, probeMediaDuration} from './FfmpegBinary'
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const ffmpeg = require('fluent-ffmpeg')
 
 const WEBM_INITIAL_MAX_SIDE = 240
 const WEBM_INITIAL_FPS = 20
@@ -76,10 +73,6 @@ export function computeNextWebmPlan(
 }
 
 export class ConverterHelper {
-    constructor() {
-        ffmpeg.setFfmpegPath(ffmpegBinary())
-    }
-
     private async safeUnlink(filePath: string | Buffer): Promise<void> {
         if (typeof filePath === 'string') {
             await fs.promises.unlink(filePath).catch(() => undefined)
@@ -126,42 +119,22 @@ export class ConverterHelper {
     }
 
     async oggToMp3(inputFile: string | Buffer, outputFile: string): Promise<Buffer> {
-        return new Promise((resolve, reject) => {
-            let settled = false
-            const command = ffmpeg(inputFile)
-                .inputFormat('ogg')  // 指定输入格式为 OGG
-                .outputFormat('mp3') // 指定输出格式为 MP3
-            const timer = setTimeout(() => {
-                if (settled) return
-                settled = true
-                try { command.kill('SIGKILL') } catch { /* ignore */ }
-                void Promise.all([this.safeUnlink(inputFile), this.safeUnlink(outputFile)]).finally(() => reject(new Error('OGG to MP3 conversion timeout')))
-            }, 60000)
-            timer.unref?.()
-            command
-                .on('error', (err) => {
-                    clearTimeout(timer)
-                    if (settled) return
-                    settled = true
-                    void Promise.all([this.safeUnlink(inputFile), this.safeUnlink(outputFile)]).finally(() => reject(`Error during conversion: ${err.message}`))
-                })
-                .on('end', () => {
-                    clearTimeout(timer)
-                    if (settled) return
-                    console.log('Conversion finished!')
-                    const fb = FileBox.fromFile(outputFile)
-                    fb.toBuffer().then(async buffer => {
-                        settled = true
-                        await Promise.all([this.safeUnlink(inputFile), this.safeUnlink(outputFile)])
-                        resolve(buffer) // 转换完成后 resolve
-                    }).catch(async err => {
-                        settled = true
-                        await Promise.all([this.safeUnlink(inputFile), this.safeUnlink(outputFile)])
-                        reject(err)
-                    })
-                })
-                .save(outputFile) // 将转换后的 MP3 保存为指定文件
-        })
+        if (typeof inputFile !== 'string') {
+            throw new Error('OGG input file must be a path')
+        }
+        try {
+            await new Promise<void>((resolve, reject) => {
+                execFile(
+                    ffmpegBinary(),
+                    ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'ogg', '-i', inputFile, '-f', 'mp3', outputFile],
+                    {timeout: 60000, maxBuffer: 2 * 1024 * 1024},
+                    err => err ? reject(new Error(`Error during conversion: ${err.message}`)) : resolve(),
+                )
+            })
+            return await fs.promises.readFile(outputFile)
+        } finally {
+            await Promise.all([this.safeUnlink(inputFile), this.safeUnlink(outputFile)])
+        }
     }
 
     async webmToGif(inputFile: string | Buffer, outputFile: string): Promise<void> {
