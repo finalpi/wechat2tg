@@ -2,9 +2,9 @@ import sharp from 'sharp'
 import {loadAvatar} from '../webui/avatars'
 import {largeGroupAvatarURL} from './GroupAvatar'
 
-export const DETAIL_AVATAR_SIZE = 640
+export const DETAIL_AVATAR_SIZE = 256
 
-/** Render a clean HD square portrait for Telegram sendPhoto detail cards (no
+/** Render a compact square portrait for Telegram sendPhoto detail cards (no
  * circular white-matte cutout that causes pillarboxed sidebars). */
 export async function renderDirectoryAvatar(image: Buffer): Promise<Buffer> {
     const size = DETAIL_AVATAR_SIZE

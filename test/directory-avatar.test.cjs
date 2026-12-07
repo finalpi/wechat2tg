@@ -17,7 +17,8 @@ test('profile portrait is a clean square JPEG without white-corner circular cuto
   assert.equal(info.height,DETAIL_AVATAR_SIZE)
   const pixel = (x,y)=>Array.from(data.subarray((y * info.width + x) * 4,(y * info.width + x) * 4 + 4))
   // Corners and center are all filled with the portrait (no white circle matte).
-  for(const [x,y] of [[0,0],[DETAIL_AVATAR_SIZE - 1,0],[0,DETAIL_AVATAR_SIZE - 1],[DETAIL_AVATAR_SIZE - 1,DETAIL_AVATAR_SIZE - 1],[256,256]]){
+  const center = Math.floor(DETAIL_AVATAR_SIZE / 2)
+  for(const [x,y] of [[0,0],[DETAIL_AVATAR_SIZE - 1,0],[0,DETAIL_AVATAR_SIZE - 1],[DETAIL_AVATAR_SIZE - 1,DETAIL_AVATAR_SIZE - 1],[center,center]]){
     const [r,g,b] = pixel(x,y)
     assert(r > 230 && g < 30 && b < 30, `expected red portrait pixel at (${x},${y}), got (${r},${g},${b})`)
   }
