@@ -965,8 +965,16 @@ export class TelegramBotClient extends AbstractClient {
         startedAt: number,
         threadId?: number
     ): Promise<{ status: 'delivered', messageId: number } | { status: 'missing' } | { status: 'unknown' }> {
+        // Telegram forbids bots from calling messages.getHistory ({limit: 10} -> BOT_METHOD_INVALID).
+        // Prefer the logged-in user MTProto client; only fall back to botMTPClient if unavailable.
+        const userMTPClient = TelegramBotClient.getSpyClient('userMTPClient')
         const botMTPClient = TelegramBotClient.getSpyClient('botMTPClient')
-        if (!botMTPClient?.hasLogin || !botMTPClient?.client?.connected || typeof botMTPClient.client.getMessages !== 'function') {
+        const reader = (userMTPClient?.hasLogin && userMTPClient?.client?.connected && typeof userMTPClient.client.getMessages === 'function')
+            ? userMTPClient
+            : (botMTPClient?.hasLogin && botMTPClient?.client?.connected && typeof botMTPClient.client.getMessages === 'function')
+                ? botMTPClient
+                : undefined
+        if (!reader) {
             return { status: 'unknown' }
         }
         const expected = this.stripTelegramHtml(htmlChunk)
@@ -975,8 +983,8 @@ export class TelegramBotClient extends AbstractClient {
         }
         try {
             const messages = await this.withDeadline((async () => {
-                const inputPeer = await botMTPClient.client.getInputEntity(chatId)
-                return botMTPClient.client.getMessages(inputPeer, { limit: 10 })
+                const inputPeer = await reader.client.getInputEntity(chatId)
+                return reader.client.getMessages(inputPeer, { limit: 10 })
             })(), 10_000, 'MTProto text delivery check')
             const minDateSec = Math.floor((startedAt - 15_000) / 1000)
             for (const msg of messages || []) {
@@ -1007,9 +1015,13 @@ export class TelegramBotClient extends AbstractClient {
         noticeId?: number
     ): Promise<number | undefined> {
         try {
+            const userMTPClient = !noticeId ? TelegramBotClient.getSpyClient('userMTPClient') : undefined
+            const reader = (!noticeId && userMTPClient?.hasLogin && userMTPClient?.client?.connected && typeof userMTPClient.client.getMessages === 'function')
+                ? userMTPClient
+                : botMTPClient
             const messages = await this.withDeadline((async () => {
-                const inputPeer = await botMTPClient.client.getInputEntity(chatId)
-                return botMTPClient.client.getMessages(inputPeer, noticeId ? {ids:[noticeId]} : {limit:10})
+                const inputPeer = await reader.client.getInputEntity(chatId)
+                return reader.client.getMessages(inputPeer, noticeId ? {ids:[noticeId]} : {limit:10})
             })(), 15_000, 'MTProto document delivery check')
             for (const msg of messages || []) {
                 if(noticeId && msg?.id !== noticeId)continue
@@ -2567,7 +2579,7 @@ export class TelegramBotClient extends AbstractClient {
                 const members = await this.getDirectoryMembers().members(context.roomId)
                 const contacts = await WxContactRepository.getInstance().getAll()
                 const remarks = new Map(contacts.map(contact => [contact.userName, contact.remark]))
-                const avatars = new Map(contacts.map(contact => [contact.userName, contact.smallHeadImgUrl || contact.bigHeadImgUrl]))
+                const avatars = new Map(contacts.map(contact => [contact.userName, contact.bigHeadImgUrl || contact.smallHeadImgUrl]))
                 const search = query.toLocaleLowerCase()
                 items = members.filter(member => !query || [member.wxId, member.name, member.nickname, remarks.get(member.wxId)]
                     .some(value => value?.toLocaleLowerCase().includes(search)))
@@ -2691,7 +2703,7 @@ export class TelegramBotClient extends AbstractClient {
         const htmlSections = [headerHtml, ...(htmlFields.length ? [htmlFields.join('\n')] : []), wxidHtml]
         const plainSections = [headerPlain, ...(plainFields.length ? [plainFields.join('\n')] : []), wxidPlain]
         const member = state?.kind === 'gm' ? state.items.find(item => item.action === wxId) : undefined
-        const avatarUrl = [member?.avatarUrl, contact?.smallHeadImgUrl, contact?.bigHeadImgUrl]
+        const avatarUrl = [contact?.bigHeadImgUrl, member?.avatarUrl, contact?.smallHeadImgUrl]
             .find(url => typeof url === 'string' && allowedAvatarURL(url))
         let avatar: Buffer | undefined
         if (avatarUrl) {
