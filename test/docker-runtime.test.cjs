@@ -34,7 +34,7 @@ test('production artifacts retain compiled native voice, minimal ffmpeg, media t
     /COPY --from=builder-ffmpeg \/usr\/local\/bin\/ffmpeg \/usr\/local\/bin\/ffmpeg/,
     /COPY --from=builder-app \/app\/node_modules \.\/node_modules/,
     /COPY --from=builder-app \/app\/dist \.\/dist/,
-    /COPY package.json package-lock.json VERSION/,
+    /COPY package\.json (?:package-lock\.json )?VERSION/,
     /COPY scripts\/wechat-mcp.cjs/,
     /COPY --from=builder-gifski .*\/usr\/bin\/gifski/,
     /COPY --from=builder-lottie-to-png .*lottie_to_png/,

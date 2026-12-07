@@ -23,9 +23,10 @@ function fixture({rejectPrompt = false} = {}) {
     return true
   }}
   vm.runInNewContext(fs.readFileSync(require.resolve('../dist/client/TelegramBotClient'),'utf8'),{
-    exports,require(name) {
+    exports,process,require(name) {
       if(name === '../base/BaseClient')return {AbstractClient:class {static getSpyClient() {return client}}}
       if(name === '../util/SafeError')return {safeErrorDetails}
+      if(name === '../util/FormatUtils')return require('../dist/util/FormatUtils')
       return {}
     },
     setInterval(fn) {timers.set(++id,fn);return id},clearInterval(handle) {timers.delete(handle)},
@@ -54,7 +55,7 @@ test('startup and repeated login triggers share one flow before and after reques
   await f.tick()
   assert.equal(f.bot.loginUserClient(),task)
   assert.deepEqual(f.calls,['auth.SendCode'])
-  assert.deepEqual(f.prompts,['auth.phone_number','auth.verification_code'])
+  assert.deepEqual(f.prompts,['auth.phone_number','<b>auth.verification_code_2</b>\n\n<code>______</code>'])
   f.bot.phoneCode = '12345#'
   await f.tick()
   await task

@@ -159,6 +159,7 @@ function forwardingFixture() {
         getSession:async()=>{throw Error('Enterprise classification must not query the server')},readFlags:async()=>{throw Error('Enterprise classification must not require VerifyFlag')},backfillFlags:async()=>undefined,
       })}}
       if (name === '../webui/message-visibility') return {isControlMessage: () => false}
+      if (name === '../service/WechatFriendRemarkService') return require('../dist/service/WechatFriendRemarkService')
       if (name === '../util/EmojiUtils') return {EmojiConverter: class {convert(value) {return value}}}
       if (name === 'wx2tg-puppet') return {Message: {Type: {Text: 1, Quote:49}, getXmlToJson:require('wx2tg-puppet').Message.getXmlToJson}}
       return {}

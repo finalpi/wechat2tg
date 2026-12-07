@@ -141,7 +141,7 @@ export function fileMessageRequest(account:string,talker:string,id:unknown,xml:s
 // The SDK retains the raw sender-prefixed XML on incoming room messages.
 // Only remove the specific WeChat room envelope, not arbitrary leading text.
 export function wechatFileXml(msg:Message) {
-    return String(msg._xml || msg.text() || '').replace(/^[^<>\s:]+:\r?\n(?=\s*<)/,'')
+    return String(msg._xml || (typeof msg.text === 'function' ? msg.text() : '') || '').replace(/^[^<>\s:]+:\r?\n(?=\s*<)/,'')
 }
 
 export function storedFileTalker(account:string,conversation:string,sender:string,to:string) {

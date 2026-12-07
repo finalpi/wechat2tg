@@ -535,7 +535,7 @@ test('native button is present with no cloud credentials and never auto-submits,
   assert.equal((await client.sendFileMessage(message,{})).success,true)
   assert.deepEqual(calls.map(c=>c.method),['request','sendFile'])
   const button = calls[1].args[2].inline_keyboard[0]
-  assert.equal(button.text,'微信语音转文字');assert.match(button.callback_data,/^wvt:[a-f0-9]{32}$/)
+  assert.equal(button.text,'🎙 微信语音转文字');assert.match(button.callback_data,/^wvt:[a-f0-9]{32}$/)
   calls.length = 0;client.configurationService.getConfig = async()=>({autoTranscript:false})
   await client.sendFileMessage(message,{});await settle()
   assert.deepEqual(calls.map(c=>c.method),['request','sendFile'])

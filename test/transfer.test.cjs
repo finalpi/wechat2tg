@@ -99,7 +99,7 @@ test('group transfer forwarding adds the receive button only for its intended re
   const decorate = (message,xml,outgoing = false)=>exports.decorateTransferMessage(message,xml,'wx_self',outgoing,'wx_peer','room@chatroom',true)
   const mine = {...original}
   await decorate(mine,source)
-  assert.match(mine.content,/收到转账 ¥12\.30/)
+  assert.match(mine.content,/收到转账<\/b>\s*<code>¥12\.30<\/code>/)
   assert.match(mine.param.inline_keyboard[0].callback_data,/^tfo:[a-f0-9]{32}$/)
   const another = {...original}
   await decorate(another,source.replace('wx_self','wx_other'))

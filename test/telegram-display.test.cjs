@@ -122,7 +122,7 @@ test('existing authorized user session refreshes only the configured owner membe
   const f = fixture(t),exports = {},vm = require('node:vm')
   let identity = {id:{toString:()=> '201'},premium:true},fail = false
   const user = {client:{getMe:async()=>{if(fail)throw Error('unavailable');return identity}}}
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../dist/client/TelegramBotClient.js'),'utf8'),{exports,require:name=>({
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../dist/client/TelegramBotClient.js'),'utf8'),{exports,process,require:name=>({
     '../base/BaseClient':{AbstractClient:class {static getSpyClient(){return user}}},
     '../util/TelegramPresentation':f,
   }[name] || {})})
