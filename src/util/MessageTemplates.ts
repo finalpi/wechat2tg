@@ -28,6 +28,7 @@ export interface MessageIdentity {
     topic?: string
     memberName?: string
     bound?: boolean
+    self?: boolean
 }
 
 export function messageIdentityKind(wxId: string, official = false, threadId?: number): MessageIdentityKind {
@@ -44,7 +45,13 @@ export function messageIdentityTemplate(values: Record<string, unknown>, kind: M
 
 export function formatMessageIdentity(values: Record<string, unknown>, identity: MessageIdentity): string {
     const html = (value = '') => FormatUtils.escapeHtml(value)
-    return FormatUtils.transformTitleStr(messageIdentityTemplate(values, identity.kind, identity.bound),
+    const template = messageIdentityTemplate(values, identity.kind, identity.bound)
+    // In 1-on-1 contact chats where the prefix is omitted by default, still tag
+    // own (self-sent) messages so they remain distinguishable from the peer's.
+    if (!template && identity.kind === 'contact' && identity.self) {
+        return `<a href="${SENDER_LINK_URL}">${html(identity.name || '我')}</a>`
+    }
+    return FormatUtils.transformTitleStr(template,
         html(identity.alias), html(identity.name), html(identity.topic), html(identity.memberName || identity.name))
 }
 

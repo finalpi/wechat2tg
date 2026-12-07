@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 const {FormatUtils} = require('../dist/util/FormatUtils')
-const {MESSAGE_TEMPLATE_DEFAULTS: defaults, SENDER_LINK_URL, resolveSenderLinkPreview} = require('../dist/util/MessageTemplates')
+const {MESSAGE_TEMPLATE_DEFAULTS: defaults, SENDER_LINK_URL, resolveSenderLinkPreview, formatMessageIdentity} = require('../dist/util/MessageTemplates')
 const preview = require('../src/webui/public/template-preview')
 const {groupApi} = require('wx2tg-puppet/dist/api/GroupApi')
 const {createGroupMemberNameResolver} = require('../dist/service/GroupMemberNameService')
@@ -304,4 +304,16 @@ test('native WeChat quote fallback honors the same templates, escapes XML titles
     assert.equal(f.sent[0].content,'<blockquote>&lt;b&gt;原文&lt;/b&gt; &amp; [微笑] / <u>引用人 &lt;&amp;&gt;</u></blockquote>\n正文 😀 [微笑]')
     assert.equal(f.sent[0].param?.reply_id,undefined)
   }
+})
+
+test('1-on-1 contact chat omits peer prefix by default but tags self-sent messages with sender link', () => {
+  assert.equal(formatMessageIdentity(defaults, {kind: 'contact', name: '对方', self: false}), '')
+  assert.equal(
+    formatMessageIdentity(defaults, {kind: 'contact', name: '我自己', self: true}),
+    '<a href="https://wx.invalid">我自己</a>',
+  )
+  assert.equal(
+    formatMessageIdentity({CONTACT_MESSAGE_GROUP: '<b>#[name]</b>'}, {kind: 'contact', name: '我自己', self: true}),
+    '<b>我自己</b>',
+  )
 })

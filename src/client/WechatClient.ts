@@ -749,7 +749,7 @@ export class WeChatClient extends AbstractClient {
         const memberName = resolvedMemberName || rawSenderName || senderAlias || fallbackSenderId
         const identity = formatMessageIdentity(config, {kind:identityKind,
             alias:senderAlias && senderAlias !== resolvedName ? senderAlias : '',
-            name:wxId === 'app' ? '服务通知' : resolvedName, topic, memberName})
+            name:wxId === 'app' ? '服务通知' : resolvedName, topic, memberName, self: isSelf})
         const messageParam: BaseMessage = {
             id: effectiveMsgId,
             senderId: payRedPacket ? (payRedPacket.fromUserName || msg.fromId) : (contact?._wxid || msg.fromId),

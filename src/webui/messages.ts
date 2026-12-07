@@ -296,7 +296,7 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                         memberName = await groupMemberName(row.wxId,senderId,name)
                     }
                     const resolvedName = rawName || (fallbackName === senderId ? memberName : fallbackName) || name
-                    return {kind,name:resolvedName,alias:alias !== resolvedName ? alias : '',topic,memberName}
+                    return {kind,name:resolvedName,alias:alias !== resolvedName ? alias : '',topic,memberName,self:Boolean(senderId && senderId === self?.wxid)}
                 }
                 const senderId = row.senderId || (row.direction === 'outgoing' ? self?.wxid || '' : room ? '' : row.wxId)
                 const identity = await identityFor(senderId,row.direction === 'outgoing' ? ownName : row.senderName,row.bodyFormat === 'telegram_html')
