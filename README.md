@@ -179,7 +179,7 @@ Normal startup leaves the WebUI available if Telegram credentials are missing. T
 
 ## Installation & Deployment
 
-See the [release notes](docs/releases.md) for updates. On ARM64, verify that your chosen `wx2tg-server` image supports your host architecture; the bot and server are separate images.
+See the [release notes](docs/releases.md) for updates. `finalpi/wx2tg-server:v6.0.40` and later (including `v6-latest`) natively publish multi-architecture `linux/amd64` and `linux/arm64` images; the bot and server remain separate images.
 
 For a new deployment, copy `.env.example` to `.env` and configure the environment variables. SQLite remains the default. To opt in to PostgreSQL for the server archive, the bot's databases (including history, outbox and archives), or both on one instance, use the [PostgreSQL setup and migration guide](docs/postgresql.md). Bot PostgreSQL support requires a build that includes this change.
 
@@ -249,6 +249,9 @@ services:
       - ./server-logs:/usr/wic-go/logs
     environment:
       MESSAGE_STORE_POSTGRES_DSN: "${MESSAGE_STORE_POSTGRES_DSN:-}"
+      # Optional: switch to a newer protocol preset if WeChat login returns -106 (defaults: 8.0.75 / 4.1.1)
+      WECHAT_IOS_PROTOCOL_PRESET: "${WECHAT_IOS_PROTOCOL_PRESET:-}"
+      WECHAT_MAC_PROTOCOL_PRESET: "${WECHAT_MAC_PROTOCOL_PRESET:-}"
     restart: unless-stopped
     depends_on:
       - wx2tg-redis
@@ -488,6 +491,32 @@ Send a message starting with `@all` to @everyone, only supports text messages @e
 ---
 
 ## Frequently Asked Questions
+
+### Login fails with error `-106` ("Your WeChat version is too old")
+
+Some accounts require a newer WeChat client protocol version and fail sign-in or re-auth with error `-106`. Starting with `wx2tg-server:v6.0.41`, the server ships with built-in protocol presets (each bundling a matched client version and device fingerprint) so you can switch versions via configuration without rebuilding:
+
+1. **Upgrade `wx2tg-server`** to `finalpi/wx2tg-server:v6.0.41` or `finalpi/wx2tg-server:v6-latest`.
+2. **Select a newer preset** (environment variables take precedence over `conf/app.conf`):
+   - Under the `wx2tg-server` service in `docker-compose.yml` (or pass through from `.env`):
+     ```yaml
+     wx2tg-server:
+       environment:
+         # iOS / iPad presets: default 8.0.75, available: 8.0.75 / 8.0.81
+         WECHAT_IOS_PROTOCOL_PRESET: "8.0.81"
+         # Mac presets: default 4.1.1, available: 3.8.10 / 4.1.1 / 4.2.1
+         WECHAT_MAC_PROTOCOL_PRESET: "4.2.1"
+     ```
+   - Alternatively, set `wechatiosprotocolpreset = "8.0.81"` and/or `wechatmacprotocolpreset = "4.2.1"` in `conf/app.conf`.
+3. **Recreate `wx2tg-server` and verify the active preset**:
+   ```bash
+   docker compose up -d wx2tg-server
+   curl http://127.0.0.1:8058/api/Tools/ProtocolVersion
+   ```
+   Startup logs will print `ios protocol preset=8.0.81 build=8.0.81.35 client_version=0x18005123` (and the active Mac preset), and `/api/Tools/ProtocolVersion` reports `activePreset` / `activeMacPreset` plus all available presets.
+4. **Re-scan the QR code to activate the new version**:
+   - Existing logged-in sessions intentionally keep their original `ClientVersion` and matching fingerprint so switching presets does not break healthy sessions.
+   - To migrate an account hitting `-106` onto the new preset, send `/login force` to the Telegram bot (this keeps your saved `deviceId` while initializing the session with the new preset version) and scan the fresh QR code.
 
 ### Why am I prompted to enter a verification code?
 

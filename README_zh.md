@@ -180,7 +180,7 @@ MCP 复用已有微信登录和发送队列。读取消息不会自动唤醒空�
 
 ## 部署安装
 
-更新记录见[发行说明](docs/releases.md)。ARM64 部署请确认所选 `wx2tg-server` 镜像支持该架构；Bot 和服务端使用不同的镜像。
+更新记录见[发行说明](docs/releases.md)。`finalpi/wx2tg-server:v6.0.40` 及以上版本（含 `v6-latest`）已原生支持 `linux/amd64` 与 `linux/arm64` 双架构；Bot 和服务端使用各自独立的镜像。
 
 全新部署先复制一份 `.env.example` 为 `.env` 文件，然后配置环境变量。默认仍使用 SQLite。服务端归档和 Bot 业务数据库（含 WebUI 历史、队列和业务归档）可以分别启用 PostgreSQL、共用同一个实例，详见 [PostgreSQL 配置与迁移](docs/postgresql.md)。Bot 端需使用包含此功能的构建。
 
@@ -250,6 +250,9 @@ services:
       - ./server-logs:/usr/wic-go/logs
     environment:
       MESSAGE_STORE_POSTGRES_DSN: "${MESSAGE_STORE_POSTGRES_DSN:-}"
+      # 遇到微信登录报错 -106（应用版本过低）时可切换新版协议预设（留空使用默认 8.0.75 / 4.1.1）
+      WECHAT_IOS_PROTOCOL_PRESET: "${WECHAT_IOS_PROTOCOL_PRESET:-}"
+      WECHAT_MAC_PROTOCOL_PRESET: "${WECHAT_MAC_PROTOCOL_PRESET:-}"
     restart: unless-stopped
     depends_on:
       - wx2tg-redis
@@ -505,6 +508,32 @@ MESSAGE_DISPLAY='#[identity]#[br]#[body]'
 ---
 
 ## 常见问题
+
+### 登录提示 `-106`（你的应用版本过低）怎么办？
+
+部分账号或风控策略会要求更高的微信客户端协议版本，从而在扫码登录或续登时返回 `-106`（“你的应用版本过低”）。从 `wx2tg-server:v6.0.41` 起，服务端内置了多套配套完整设备指纹的协议版本预设，**无需修改代码或重新打包**，按以下步骤切换即可：
+
+1. **升级服务端镜像**至 `finalpi/wx2tg-server:v6.0.41` 或 `finalpi/wx2tg-server:v6-latest`。
+2. **配置新版协议预设**（环境变量优先级高于 `conf/app.conf`）：
+   - 在 `docker-compose.yml` 的 `wx2tg-server` 服务下添加环境变量（或写入 `.env` 并透传给 `wx2tg-server`）：
+     ```yaml
+     wx2tg-server:
+       environment:
+         # iOS / iPad 登录预设：默认 8.0.75，可选 8.0.75 / 8.0.81
+         WECHAT_IOS_PROTOCOL_PRESET: "8.0.81"
+         # Mac 登录预设：默认 4.1.1，可选 3.8.10 / 4.1.1 / 4.2.1
+         WECHAT_MAC_PROTOCOL_PRESET: "4.2.1"
+     ```
+   - 也可以在 `conf/app.conf` 中设置 `wechatiosprotocolpreset = "8.0.81"`、`wechatmacprotocolpreset = "4.2.1"`。
+3. **重建并确认新预设已生效**：
+   ```bash
+   docker compose up -d wx2tg-server
+   curl http://127.0.0.1:8058/api/Tools/ProtocolVersion
+   ```
+   启动日志中会出现 `ios protocol preset=8.0.81 build=8.0.81.35 client_version=0x18005123`（以及对应的 `mac protocol preset=...`），接口返回中的 `activePreset` / `activeMacPreset` 也会显示当前生效版本。
+4. **重新扫码登录以启用新版本**：
+   - 为保护既有老会话不因指纹错配触发风控，**已登录的老会话不会在重启后被强行改写版本号**；
+   - 遇到 `-106` 需要切到新协议版本时，在 Telegram 中向 Bot 发送 `/login force` 强制重新取码（会保留原有 `deviceId` 并按新预设版本生成会话），使用手机微信重新扫码登录即可。
 
 ### 为什么提示我输入验证码？
 

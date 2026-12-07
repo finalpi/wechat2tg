@@ -34,6 +34,9 @@ services:
     environment:
       # 仅 messagestore=postgres 时使用，真实 DSN 放入未提交的 .env。
       MESSAGE_STORE_POSTGRES_DSN: "${MESSAGE_STORE_POSTGRES_DSN:-}"
+      # 遇到登录报错 -106（应用版本过低）时可切换新版协议预设（留空使用默认 8.0.75 / 4.1.1）
+      WECHAT_IOS_PROTOCOL_PRESET: "${WECHAT_IOS_PROTOCOL_PRESET:-}"
+      WECHAT_MAC_PROTOCOL_PRESET: "${WECHAT_MAC_PROTOCOL_PRESET:-}"
     restart: unless-stopped
     depends_on:
       - wx2tg-redis
