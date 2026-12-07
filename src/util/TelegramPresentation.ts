@@ -72,5 +72,7 @@ export function replyDirectoryText(ctx:DirectoryDeliveryContext,text:string,mark
 }
 
 export function replyDirectoryDetail(ctx:DirectoryDeliveryContext,detail:DirectoryDetailContent,markup?:DirectoryMarkup,avatar?:Buffer):Promise<boolean> {
-    return replyDirectoryDetailRaw(ctx,detail,markup,avatar)
+    const chatId = ctx.callbackQuery?.message?.chat?.id ?? ctx.chat?.id
+    const compatibility = !telegramDisplay.allows('richMessage',chatId)
+    return replyDirectoryDetailRaw(ctx,detail,markup,avatar,compatibility,()=>telegramDisplay.reject('richMessage',chatId))
 }

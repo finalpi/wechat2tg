@@ -126,6 +126,7 @@ function fixture({loggedIn = true, groupName = '我的群昵称', result = {stat
       }},
       '../util/DirectoryPageDelivery': require('../dist/util/DirectoryPageDelivery'),
       '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
+      '../util/TelegramRichCard': require('../dist/util/TelegramRichCard'),
       // __importDefault wraps this object, so expose the methods directly.
       '../service/TelegramCommandHelper': {setCommand: noop, setSimpleCommandHandler: noop},
       '../util/TelegramTopicUtils': require('../dist/util/TelegramTopicUtils'),

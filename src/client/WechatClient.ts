@@ -32,7 +32,7 @@ import I18n from '../i18n'
 import {LogUtils} from '../util/LogUtil'
 import {WebMessageStore} from '../webui/message-store'
 import {isControlMessage} from '../webui/message-visibility'
-import {wechatRedPacketNotice} from '../util/WechatRedPacket'
+import {wechatRedPacketNotice,readPayMsgRedPacket} from '../util/WechatRedPacket'
 import {decorateRedPacketMessage} from '../util/RedPacketMessage'
 import {decorateTransferMessage,observeTransferReceipt} from '../util/TransferMessage'
 import {TelegramOutbox,TelegramOutboxEntry} from '../webui/telegram-outbox'
@@ -576,8 +576,11 @@ export class WeChatClient extends AbstractClient {
         await this.waitForLogin()
         if(isControlMessage(String(msg.type()),String(msg._xml || msg.text() || '')))return
         if(process.env.WEBUI_ENABLED !== 'false' && await WebMessageStore.getInstance().isManagedEcho(msg))return
+        const payRedPacket = msg.type() === WxMessage.Type.Unknown
+            ? readPayMsgRedPacket(String(msg._xml || msg.text() || ''))
+            : undefined
         if(msg.type() === WxMessage.Type.File)this.logger.debug('收到微信文件消息（隐藏附件凭据）')
-        else if(msg.type() === WxMessage.Type.RedPacket || /<wcpayinfo\b/i.test(String(msg._xml || '')))this.logger.debug('收到微信支付消息（隐藏支付载荷）')
+        else if(msg.type() === WxMessage.Type.RedPacket || payRedPacket || /<wcpayinfo\b/i.test(String(msg._xml || '')))this.logger.debug('收到微信支付消息（隐藏支付载荷）')
         else this.logger.debug(`收到微信消息: type=${msg.type()}, msgId=${msg.newMsgId}, toId=${msg.toId}, text=${msg.text()?.substring(0, 100)}, xml=${msg._xml}`)
 
         // TODO: 只处理新消息，丢弃历史消息（未来可以增加选项更好的保存聊天记录）
@@ -590,18 +593,27 @@ export class WeChatClient extends AbstractClient {
         if(msg.type() === WxMessage.Type.Transfer && msg.self() && this._wxInfo?.wxid && msg.fromId === this._wxInfo.wxid)
             await observeTransferReceipt(String(msg._xml || ''),this._wxInfo.wxid,msg.toId)
         // 过滤重复消息
-        const oldMsg = await this.messageService.getByWxMsgId(msg.newMsgId)
+        const effectiveMsgId = payRedPacket?.msgSvrId || msg.newMsgId
+        const oldMsg = await this.messageService.getByWxMsgId(effectiveMsgId)
         if (oldMsg) {
             return
         }
         await emitWechatAutomation?.(msg,this._wxInfo?.wxid)
         // 查找 group
         let wxId
-        const room = await msg.room()
+        let room = await msg.room()
         const fromContact = await msg.from()
         let contact = fromContact
         const configuration = await this.configurationService.getConfig()
-        if (msg.self()) {
+        const isSelf = msg.self() || Boolean(payRedPacket && this._wxInfo?.wxid && payRedPacket.fromUserName === this._wxInfo.wxid)
+        if (payRedPacket) {
+            wxId = payRedPacket.toUserName
+            if (!room && (wxId.endsWith('@chatroom') || wxId.endsWith('@im.chatroom'))) {
+                const found = await this.client?.Room?.find?.({id: wxId}).catch(() => undefined)
+                room = found || ({chatroomId: wxId, name: wxId, remark: '', avatar: async () => ({url: ''})} as any)
+            }
+        }
+        if (isSelf) {
             // A solitaire changed by our own account is state, not chatter: without it
             // the forwarded list never updates and joining cannot continue.
             const isOwnSolitaire = msg.type() === WxMessage.Type.Solitaire
@@ -610,7 +622,7 @@ export class WeChatClient extends AbstractClient {
                 if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(msg.newMsgId),'excluded')
                 return
             }
-            contact = await msg.to()
+            if (!payRedPacket) contact = await msg.to()
         }
         const alias = contact ? await contact.alias() : ''
         let topic
@@ -618,8 +630,8 @@ export class WeChatClient extends AbstractClient {
             //
             wxId = room.chatroomId
             topic = room.name
-        } else {
-            wxId = contact?._wxid || (msg.self() ? msg.toId : msg.fromId)
+        } else if (!wxId) {
+            wxId = contact?._wxid || (isSelf ? msg.toId : msg.fromId)
         }
         if (wxId === 'filehelper') {
             if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(msg.newMsgId),'excluded')
@@ -739,8 +751,8 @@ export class WeChatClient extends AbstractClient {
             alias:senderAlias && senderAlias !== resolvedName ? senderAlias : '',
             name:wxId === 'app' ? '服务通知' : resolvedName, topic, memberName})
         const messageParam: BaseMessage = {
-            id: msg.newMsgId,
-            senderId: contact?._wxid || msg.fromId,
+            id: effectiveMsgId,
+            senderId: payRedPacket ? (payRedPacket.fromUserName || msg.fromId) : (contact?._wxid || msg.fromId),
             wxId: wxId,
             sender: identity,
             memberName,
@@ -749,9 +761,9 @@ export class WeChatClient extends AbstractClient {
             conversationWxId: wxId,
             type: 0,
             content: msg.text() + '',
-            source_type: msg.type(),
-            source_text: msg.text(),
-            toWxid: msg.toId,
+            source_type: payRedPacket ? WxMessage.Type.RedPacket : msg.type(),
+            source_text: payRedPacket ? payRedPacket.xml : msg.text(),
+            toWxid: payRedPacket ? payRedPacket.toUserName : msg.toId,
             msgId: msg._msgId,
             createTime: msg._createTime
         }
@@ -760,7 +772,7 @@ export class WeChatClient extends AbstractClient {
         let fileBuff: Buffer
         let msgJson
         const emojiConverter = new EmojiConverter()
-        switch (msg.type()) {
+        switch (payRedPacket ? WxMessage.Type.RedPacket : msg.type()) {
             case WxMessage.Type.Solitaire: {
                 // The SDK exposes the complete visible title/list, keeping raw XML
                 // separately. Never leak solitaire_info or silently discard subtype 53.
@@ -973,7 +985,7 @@ export class WeChatClient extends AbstractClient {
                 WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 break
             case WxMessage.Type.RedPacket:
-                await decorateRedPacketMessage(messageParam,String(msg._xml || ''),this._wxInfo?.wxid || '',msg.self())
+                await decorateRedPacketMessage(messageParam,payRedPacket ? payRedPacket.xml : String(msg._xml || ''),this._wxInfo?.wxid || '',isSelf)
                 await WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 break
             case WxMessage.Type.Transfer:

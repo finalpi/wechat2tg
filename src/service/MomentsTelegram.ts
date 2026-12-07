@@ -4,6 +4,7 @@ import {MomentsArchive,MomentsContact} from './MomentsArchive'
 import {downloadMomentPhotos,fetchMomentsPage,momentsContactId,MomentsReadError} from './WechatMoments'
 import type {Moment,MomentsSession} from './WechatMoments'
 import {articleMessageRejected} from '../util/TelegramArticleMessage'
+import {htmlToRichHtml} from '../util/TelegramRichCard'
 import {momentsScope as scope,syncMoments} from './MomentsSync'
 import type {MomentsCheckpoint} from './MomentsSync'
 import {getTelegramThreadId} from '../util/TelegramTopicUtils'
@@ -178,22 +179,51 @@ export class MomentsTelegram {
         if(!await active())return undefined
         let displayed:DisplayedMessage|undefined
         let richSent = false
-        if(typeof content !== 'string' && (this.deps.rich?.allowed(chatId) ?? true)) {
+        const richAllowedForPost = this.deps.rich?.allowed(chatId) ?? true
+        const richAllowedForText = this.deps.rich?.allowed(chatId) === true
+        if((typeof content !== 'string' && richAllowedForPost) || (typeof content === 'string' && richAllowedForText)) {
             const richMarkup = {inline_keyboard:keys(token,{rich:true}).filter(row=>row.length)}
-            try {
-                const sent = await to.telegram.callApi('sendRichMessage' as any,{
-                    chat_id:chatId,message_thread_id:threadId,protect_content:true,reply_markup:richMarkup,...momentRichPayload(content),
-                } as any)
-                richSent = true
-                const sentId = messageIdOf(sent)
-                if(sentId)displayed = {messageId:sentId,kind:'rich'}
-                if(previous) {
-                    const toDelete = [...(previous.extraIds || []),...(previous.messageId !== sentId ? [previous.messageId] : [])]
-                    await this.cleanupMessages(to,toDelete)
+            const isRichTextOnly = typeof content === 'string' || content.images.length === 0
+            const richPayload = typeof content === 'string'
+                ? {rich_message:{html:htmlToRichHtml(content),skip_entity_detection:true}}
+                : momentRichPayload(content)
+            let tryEditRich = Boolean(isRichTextOnly && previous?.kind === 'rich' && previous.messageId > 0)
+            for(let attempt = 0;attempt < 2;attempt++) {
+                try {
+                    if(tryEditRich && previous?.messageId) {
+                        const edited = await to.telegram.callApi('editMessageText' as any,{
+                            chat_id:chatId,message_id:previous.messageId,reply_markup:richMarkup,rich_message:richPayload.rich_message,
+                        } as any)
+                        richSent = true
+                        displayed = {messageId:messageIdOf(edited) ?? previous.messageId,kind:'rich'}
+                        if(previous.extraIds?.length)await this.cleanupMessages(to,previous.extraIds)
+                    } else {
+                        const sent = await to.telegram.callApi('sendRichMessage' as any,{
+                            chat_id:chatId,message_thread_id:threadId,protect_content:true,reply_markup:richMarkup,...richPayload,
+                        } as any)
+                        richSent = true
+                        const sentId = messageIdOf(sent)
+                        if(sentId)displayed = {messageId:sentId,kind:'rich'}
+                        if(previous) {
+                            const toDelete = [...(previous.extraIds || []),...(previous.messageId !== sentId ? [previous.messageId] : [])]
+                            await this.cleanupMessages(to,toDelete)
+                        }
+                    }
+                    break
+                } catch(error) {
+                    if(tryEditRich && isNotModifiedError(error)) {
+                        richSent = true
+                        displayed = {messageId:previous!.messageId,kind:'rich'}
+                        break
+                    }
+                    if(tryEditRich && isUneditableError(error)) {
+                        tryEditRich = false
+                        continue
+                    }
+                    if(!articleMessageRejected(error))throw error // Ambiguous delivery is not safe to repeat.
+                    this.deps.rich?.rejected(chatId)
+                    break
                 }
-            } catch(error) {
-                if(!articleMessageRejected(error))throw error // Ambiguous delivery is not safe to repeat.
-                this.deps.rich?.rejected(chatId)
             }
         }
         if(!richSent) {

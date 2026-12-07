@@ -3,6 +3,44 @@ import {XMLValidator} from 'fast-xml-parser'
 import {redPacketCoverURL} from './RedPacketCover'
 
 export interface WechatRedPacket {title:string;coverUrl:string;openedCoverUrl:string;bubbleCoverUrl:string;xml:string;sendId:string;claimable:boolean}
+export interface PayMsgRedPacket {xml:string;fromUserName:string;toUserName:string;msgSvrId:string;packet:WechatRedPacket}
+
+/**
+ * WeChat delivers some self-sent group red packets (e.g. in groups with WeCom
+ * members) only as a self-to-self `<sysmsg type="paymsg"><paymsg><PayMsgType>14</PayMsgType>`
+ * wrapper whose `<appmsgcontent>` holds the URL-encoded `<msg><appmsg><type>2001</type>` XML
+ * and `<tousername>` holds the actual destination chatroom/contact.
+ */
+export function readPayMsgRedPacket(source:unknown):PayMsgRedPacket|undefined {
+    if(typeof source !== 'string' || source.length > 524288)return undefined
+    try {
+        let xml = source
+        if(source.trimStart().startsWith('{')){
+            const stored = JSON.parse(source)
+            xml = stored.xml || stored.Content || ''
+        }
+        if(typeof xml !== 'string' || xml.length > 262144 || /<!DOCTYPE|<!ENTITY/i.test(xml))return undefined
+        if(!/<sysmsg\b[^>]*\btype\s*=\s*["']paymsg["']/i.test(xml))return undefined
+        const root = parseDocument(xml,{xmlMode:true,decodeEntities:true})
+        const child = (node:any,name:string)=>{
+            const matches = node?.children?.filter((item:any)=>item.type === 'tag' && item.name === name) || []
+            return matches.length === 1 ? matches[0] : undefined
+        }
+        const sysmsg = child(root,'sysmsg'), paymsg = child(sysmsg,'paymsg')
+        if(!sysmsg || sysmsg.attribs?.type !== 'paymsg' || !paymsg)return undefined
+        const text = (name:string)=>{const value = child(paymsg,name);return value ? DomUtils.textContent(value).trim() : ''}
+        if(text('PayMsgType') !== '14')return undefined
+        const encoded = text('appmsgcontent')
+        const toUserName = text('tousername')
+        const fromUserName = text('fromusername')
+        const msgSvrId = text('msgsvrid')
+        if(!encoded || !toUserName)return undefined
+        const decoded = decodeURIComponent(encoded.replace(/\+/g,' '))
+        const packet = readWechatRedPacket(decoded,true)
+        if(!packet)return undefined
+        return {xml:packet.xml,fromUserName,toUserName,msgSvrId,packet}
+    } catch {return undefined}
+}
 
 /** Parse only message-owned data. Public callers must not expose xml/sendId or native URLs. */
 export function readWechatRedPacket(source:unknown,outgoing = false):WechatRedPacket|undefined {

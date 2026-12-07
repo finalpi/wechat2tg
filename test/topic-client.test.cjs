@@ -131,6 +131,7 @@ function fixture(customEmojiEnabled = false) {
     '../config': {config: {AI_API_KEY: 'synthetic', AI_API_URL: 'https://invalid.example', AI_CONTEXT_LIMIT: 2, WECHAT_CUSTOM_EMOJI_ENABLED: customEmojiEnabled}},
     '../util/WechatCustomEmoji': emojiHtml,
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
+    '../util/TelegramRichCard': require('../dist/util/TelegramRichCard'),
     '../util/handleMsg': {getChatHistory: async (_record, _message, _types, _parser, _prefix, context) => {history.context = context; return history}},
     '../util/MessageTemplates': require('../dist/util/MessageTemplates'),
     '../service/WechatAccountClassificationService': {WechatAccountClassificationService:{getInstance:()=>({isOfficialAccount:async()=>false})}},
@@ -532,6 +533,7 @@ test('formatted custom-emoji HTML splits at 4096 in order with first ID and raw 
     '../config': {config: {WECHAT_CUSTOM_EMOJI_ENABLED: true}},
     '../util/WechatCustomEmoji': emojiHtml,
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
+    '../util/TelegramRichCard': require('../dist/util/TelegramRichCard'),
     '../util/TelegramKeyboard': require('../dist/util/TelegramKeyboard'),
     '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
     '../util/StickerConverterQueue': require('../dist/util/StickerConverterQueue'),
@@ -982,10 +984,14 @@ test('Telegram /follow prompts for QR photo/link, intercepts next photo without 
   await f.photo(f.ctx(77, {photo: [{file_id: 'qr-photo-2'}]}))
   assert.equal(f.forwarded.length, 0, 'QR photo must not be forwarded to WeChat')
 
-  const confirmReply = f.sent.find(s => s.method === 'reply' && s.args[2]?.reply_markup?.inline_keyboard)
+  const cardPayload = s => s.method === 'callApi' && (s.args[0] === 'sendRichMessage' || s.args[0] === 'sendMessage')
+    ? {text: s.args[1]?.text || s.args[1]?.rich_message?.html || '', markup: s.args[1]?.reply_markup}
+    : s.method === 'reply' ? {text: String(s.args[1] || ''), markup: s.args[2]?.reply_markup} : undefined
+  const confirmCards = () => f.sent.map(cardPayload).filter(c => c && c.markup?.inline_keyboard)
+  const confirmReply = confirmCards()[0]
   assert(confirmReply, 'expected confirmation card with inline keyboard')
-  assert.match(confirmReply.args[1], /示例公众号/)
-  const confirmBtn = confirmReply.args[2].reply_markup.inline_keyboard[0][0]
+  assert.match(confirmReply.text, /示例公众号/)
+  const confirmBtn = confirmReply.markup.inline_keyboard[0][0]
   assert.match(confirmBtn.callback_data, /^wof:/)
 
   // 3. Clicking confirm button follows the official account
@@ -998,7 +1004,7 @@ test('Telegram /follow prompts for QR photo/link, intercepts next photo without 
   const directCtx = f.ctx(77, {})
   directCtx.payload = 'http://weixin.qq.com/r/mp/Direct1'
   await f.commands.get('follow')(directCtx)
-  assert.equal(f.sent.filter(s => s.method === 'reply' && s.args[2]?.reply_markup?.inline_keyboard).length, 2)
+  assert.equal(confirmCards().length, 2)
 })
 
 test('accepting a friend request sends a contact card with remark button, and clicking it sets remark without forwarding to WeChat', async () => {
@@ -1135,9 +1141,12 @@ test('WeChat group mentions support reply @, direct @name, ambiguity disambiguat
   const atCmdCtx = f.ctx(0, {message_id: 305}, roomChatId)
   atCmdCtx.payload = ''
   await f.commands.get('at')(atCmdCtx)
-  const pickerReply = f.sent.find(s => s.method === 'reply' && String(s.args[1]).includes('选择要 @ 的群成员'))
+  const pickerReply = f.sent.map(s => s.method === 'callApi' && (s.args[0] === 'sendRichMessage' || s.args[0] === 'sendMessage')
+    ? {text: s.args[1]?.text || s.args[1]?.rich_message?.html || '', markup: s.args[1]?.reply_markup}
+    : s.method === 'reply' ? {text: String(s.args[1] || ''), markup: s.args[2]?.reply_markup} : undefined)
+    .find(c => c && c.text.includes('选择要 @ 的群成员'))
   assert(pickerReply, 'expected /at picker panel')
-  const kb = pickerReply.args[2].reply_markup.inline_keyboard
+  const kb = pickerReply.markup.inline_keyboard
   const memberBtn0 = kb[1][0].callback_data // wxid_ls
   const memberBtn1 = kb[1][1].callback_data // wxid_z1
   const confirmBtn = kb[kb.length - 1][0].callback_data

@@ -190,6 +190,28 @@ test('red-packet SDK messages and legacy unknown placeholders retain group/topic
   }
 })
 
+test('self-sent group red packet wrapped in sysmsg paymsg PayMsgType=14 routes to tousername room', async () => {
+  const f = fixture()
+  const innerXml = '<msg><appmsg><type><![CDATA[2001]]></type><wcpayinfo><receivertitle><![CDATA[恭喜发财，大吉大利]]></receivertitle><nativeurl><![CDATA[wxpay://c2cbizmessagehandler/hongbao/receivehongbao?sendid=180000889620261207&sign=secret]]></nativeurl><paymsgid><![CDATA[180000889620261207]]></paymsgid></wcpayinfo></appmsg></msg>'
+  const sysmsgXml = `<sysmsg type="paymsg"><paymsg><PayMsgType>14</PayMsgType><appmsgcontent><![CDATA[${encodeURIComponent(innerXml)}]]></appmsgcontent><fromusername><![CDATA[self]]></fromusername><tousername><![CDATA[48375430841@chatroom]]></tousername><msgsvrid><![CDATA[5119288738455409463]]></msgsvrid></paymsg></sysmsg>`
+  const msg = new WxMessage({MsgType: 0, Content: sysmsgXml, xml: sysmsgXml, MsgId: '675008461', NewMsgId: '221018419146490638', FromUserName: 'self', ToUserName: 'self', CreateTime: 2})
+  msg.from = async () => ({_wxid: 'self', _alias: '', alias: async () => '', name: () => 'Me'})
+  msg.to = async () => ({_wxid: 'self', _alias: '', alias: async () => '', name: () => 'Me'})
+  msg.room = async () => undefined
+  msg.self = () => true
+  f.client.bindGroupService.resolveWechat = async wxId => wxId === '48375430841@chatroom'
+    ? ({chatId: -100999, threadId: 0, wxId: '48375430841@chatroom', type: 1, isReceive: true})
+    : undefined
+  await f.client.onMessage(msg)
+  assert.equal(f.sent.length, 1)
+  assert.equal(f.sent[0].chatId, -100999)
+  assert.equal(f.sent[0].wxId, '48375430841@chatroom')
+  assert.equal(f.sent[0].id, '5119288738455409463')
+  assert.equal(f.sent[0].source_type, 'red_packet')
+  assert.equal(f.sent[0].content, '🧧 <b>恭喜发财，大吉大利</b>')
+  assert(!f.sent[0].content.includes('secret'))
+})
+
 test('ordinary own messages stay filtered when self messages are disabled', async () => {
   const {client, sent} = fixture()
   client.configurationService.getConfig = async () => ({selfMessage: false, receivePublicAccount: true, chatId: 456})

@@ -26,6 +26,7 @@ import {FormatUtils} from '../util/FormatUtils'
 import {messageIdentityKind, resolveSenderLinkPreview} from '../util/MessageTemplates'
 import {splitTelegramHtml} from '../util/WechatCustomEmoji'
 import {renderTelegramHtml as renderWechatCustomEmojiHtml,sendTelegramHtml,telegramDisplay,replyDirectoryText,replyDirectoryDetail} from '../util/TelegramPresentation'
+import {deliverRichCard} from '../util/TelegramRichCard'
 import {TelegramEmojiProbe} from '../util/TelegramEmojiProbe'
 import {handleTelegramDisplayCommand} from '../util/TelegramDisplayCommand'
 import {Message} from '../entity/Message'
@@ -1429,14 +1430,13 @@ export class TelegramBotClient extends AbstractClient {
             const {joinToken, customToken} = solitaireJoins.register(ownerId, target.toWxid, target.selfId, newMsgId)
             const html = this.formatSolitaireHtml(title)
             const threadId = this.currentThread(ctx)
-            await ctx.reply(html, {
-                parse_mode: 'HTML',
+            await deliverRichCard(ctx, {
+                html,
                 reply_markup: {inline_keyboard: [[
                     {text: this.i18n.t('solitaire.join_button'), callback_data: `sl:${joinToken}`},
                     {text: this.i18n.t('solitaire.custom_button'), callback_data: `slc:${customToken}`},
                 ]]},
-                ...(threadId ? {message_thread_id: threadId} : {}),
-            })
+            }, {threadId})
         } catch (error) {
             this.logger?.warn('Solitaire update send failed', error?.code || error?.name)
         }
@@ -1537,8 +1537,8 @@ export class TelegramBotClient extends AbstractClient {
             }else {
                 inputCode = this.phoneCode
             }
-            ctx.editMessageText(`<b>${FormatUtils.escapeHtml(this.i18n.t('auth.verification_code_2'))}</b>\n\n<code>${FormatUtils.escapeHtml(inputCode || '______')}</code>`, {
-                parse_mode: 'HTML',
+            void deliverRichCard(ctx, {
+                html: `<b>${FormatUtils.escapeHtml(this.i18n.t('auth.verification_code_2'))}</b>\n\n<code>${FormatUtils.escapeHtml(inputCode || '______')}</code>`,
                 reply_markup: {
                     inline_keyboard: [
                         [
@@ -1563,7 +1563,7 @@ export class TelegramBotClient extends AbstractClient {
                         ]
                     ]
                 }
-            }).catch(() => undefined)
+            }, {edit: true}).catch(() => undefined)
             ctx.answerCbQuery().catch(() => undefined)
         })
 
@@ -1587,9 +1587,9 @@ export class TelegramBotClient extends AbstractClient {
                 bindGroup.isReceive = !bindGroup.isReceive
                 await this.bindGroupService.createOrUpdate(bindGroup)
                 const card = this.renderReceiveStatusCard(bindGroup.isReceive)
-                await ctx.editMessageText(card.html, {parse_mode: 'HTML', reply_markup: card.reply_markup}).catch(() => undefined)
+                await deliverRichCard(ctx, card, {edit: true})
             }
-            ctx.answerCbQuery()
+            ctx.answerCbQuery().catch(() => undefined)
         })
 
         bot.action(/^forward/, async ctx => {
@@ -1598,9 +1598,9 @@ export class TelegramBotClient extends AbstractClient {
                 bindGroup.isForwardOthers = !bindGroup.isForwardOthers
                 await this.bindGroupService.createOrUpdate(bindGroup)
                 const card = this.renderForwardStatusCard(bindGroup.isForwardOthers)
-                await ctx.editMessageText(card.html, {parse_mode: 'HTML', reply_markup: card.reply_markup}).catch(() => undefined)
+                await deliverRichCard(ctx, card, {edit: true})
             }
-            ctx.answerCbQuery()
+            ctx.answerCbQuery().catch(() => undefined)
         })
 
         bot.action(/^st:/, async ctx => {
@@ -1623,7 +1623,7 @@ export class TelegramBotClient extends AbstractClient {
             this.i18n.setLanguage(config.language)
             // 同时更新标题与按钮
             const title = `<b>${FormatUtils.escapeHtml(this.i18n.t('settings.title').replace(/[：:]\s*$/, ''))}</b>`
-            await ctx.editMessageText(title, {parse_mode: 'HTML', reply_markup: await this.getSettingButton()}).catch(() => undefined)
+            await deliverRichCard(ctx, {html: title, reply_markup: await this.getSettingButton()}, {edit: true})
             // 更新设置
             TgCommandHelper.setCommand(bot)
             // 发送语言已切换的提示
@@ -2978,10 +2978,7 @@ export class TelegramBotClient extends AbstractClient {
 
         bot.command('settings', async ctx => {
             const title = `<b>${FormatUtils.escapeHtml(this.i18n.t('settings.title').replace(/[：:]\s*$/, ''))}</b>`
-            ctx.sendMessage(title, {
-                parse_mode: 'HTML',
-                reply_markup: await this.getSettingButton()
-            })
+            await deliverRichCard(ctx, {html: title, reply_markup: await this.getSettingButton()})
         })
 
         bot.command('ai', async ctx => {
@@ -3016,10 +3013,7 @@ export class TelegramBotClient extends AbstractClient {
                     return
                 }
                 const card = this.renderReceiveStatusCard(bindGroup.isReceive)
-                ctx.reply(card.html, {
-                    parse_mode: 'HTML',
-                    reply_markup: card.reply_markup
-                })
+                await deliverRichCard(ctx, card)
             } else {
                 return ctx.reply(this.i18n.t('message.group_only'))
             }
@@ -3033,10 +3027,7 @@ export class TelegramBotClient extends AbstractClient {
                     return
                 }
                 const card = this.renderForwardStatusCard(bindGroup.isForwardOthers)
-                ctx.reply(card.html, {
-                    parse_mode: 'HTML',
-                    reply_markup: card.reply_markup
-                })
+                await deliverRichCard(ctx, card)
             } else {
                 return ctx.reply(this.i18n.t('forward.group_only'))
             }
@@ -3372,11 +3363,7 @@ export class TelegramBotClient extends AbstractClient {
         }
         this.pendingAtPickers.set(ticketId, state)
         const card = this.buildAtPickerCard(ticketId, state)
-        await ctx.reply(card.html, {
-            ...replyOpts,
-            parse_mode: 'HTML',
-            reply_markup: card.reply_markup,
-        })
+        await deliverRichCard(ctx, card, {threadId: state.threadId})
     }
 
     private buildAtDisambiguationCard(ticketId: string, token: string, candidates: GroupMember[]) {
@@ -3678,7 +3665,7 @@ export class TelegramBotClient extends AbstractClient {
         }
         state.expiresAt = Date.now() + 10 * 60 * 1000
         const card = this.buildAtPickerCard(ticketId, state)
-        await ctx.editMessageText(card.html, {parse_mode: 'HTML', reply_markup: card.reply_markup}).catch(() => undefined)
+        await deliverRichCard(ctx, card, {edit: true})
         await ctx.answerCbQuery().catch(() => undefined)
     }
 
@@ -3692,7 +3679,7 @@ export class TelegramBotClient extends AbstractClient {
         state.page = Number.isFinite(page) ? page : 0
         state.expiresAt = Date.now() + 10 * 60 * 1000
         const card = this.buildAtPickerCard(ticketId, state)
-        await ctx.editMessageText(card.html, {parse_mode: 'HTML', reply_markup: card.reply_markup}).catch(() => undefined)
+        await deliverRichCard(ctx, card, {edit: true})
         await ctx.answerCbQuery().catch(() => undefined)
     }
 
@@ -4148,7 +4135,7 @@ export class TelegramBotClient extends AbstractClient {
                     {text: '❌ 取消', callback_data: `wofc:${ticketId}`},
                 ]],
             }
-            await ctx.reply(caption, {...replyOpts, parse_mode: 'HTML', reply_markup: keyboard})
+            await deliverRichCard(ctx, {html: caption, reply_markup: keyboard}, {threadId})
         } catch (error) {
             const msg = error instanceof OfficialFollowError
                 ? error.message
@@ -4309,27 +4296,31 @@ export class TelegramBotClient extends AbstractClient {
         const aiOptions = this.parseAiCommandOptions(args)
 
         if (!args || action === 'help') {
-            await ctx.reply([
-                `<b>AI</b>`,
-                `<code>/ai status</code>`,
-                FormatUtils.escapeHtml(this.i18n.t('ai.help.generate')),
-                FormatUtils.escapeHtml(this.i18n.t('ai.help.context')),
-                FormatUtils.escapeHtml(this.i18n.t('ai.help.context_config')),
-                '',
-                `<i>${FormatUtils.escapeHtml(this.i18n.t('ai.help.config'))}</i>`
-            ].join('\n'), {parse_mode: 'HTML'})
+            await deliverRichCard(ctx, {
+                html: [
+                    `<b>AI</b>`,
+                    `<code>/ai status</code>`,
+                    FormatUtils.escapeHtml(this.i18n.t('ai.help.generate')),
+                    FormatUtils.escapeHtml(this.i18n.t('ai.help.context')),
+                    FormatUtils.escapeHtml(this.i18n.t('ai.help.context_config')),
+                    '',
+                    `<i>${FormatUtils.escapeHtml(this.i18n.t('ai.help.config'))}</i>`
+                ].join('\n'),
+            })
             return
         }
 
         if (action === 'status') {
             const appConfig = await this.configurationService.getConfig()
-            await ctx.reply([
-                `<b>AI Status</b>`,
-                `API Key：<code>${FormatUtils.escapeHtml(config.AI_API_KEY ? this.i18n.t('ai.status.configured') : this.i18n.t('ai.status.not_configured'))}</code>`,
-                `API URL：<code>${FormatUtils.escapeHtml(config.AI_API_URL || this.i18n.t('ai.status.not_configured'))}</code>`,
-                `Model：<code>${FormatUtils.escapeHtml(config.AI_MODEL || 'gpt-4o-mini')}</code>`,
-                `Context：<code>${FormatUtils.escapeHtml(String(appConfig.aiContextLimit || config.AI_CONTEXT_LIMIT || 20))}</code>`
-            ].join('\n'), {parse_mode: 'HTML'})
+            await deliverRichCard(ctx, {
+                html: [
+                    `<b>AI Status</b>`,
+                    `API Key：<code>${FormatUtils.escapeHtml(config.AI_API_KEY ? this.i18n.t('ai.status.configured') : this.i18n.t('ai.status.not_configured'))}</code>`,
+                    `API URL：<code>${FormatUtils.escapeHtml(config.AI_API_URL || this.i18n.t('ai.status.not_configured'))}</code>`,
+                    `Model：<code>${FormatUtils.escapeHtml(config.AI_MODEL || 'gpt-4o-mini')}</code>`,
+                    `Context：<code>${FormatUtils.escapeHtml(String(appConfig.aiContextLimit || config.AI_CONTEXT_LIMIT || 20))}</code>`
+                ].join('\n'),
+            })
             return
         }
 

@@ -1,6 +1,37 @@
 import type {Context} from 'telegraf'
 import type {DirectoryMarkup, DirectoryRichMessage, DirectoryRichText, DirectoryView} from './DirectoryPager'
 
+/**
+ * Convert a standard Telegram HTML card (<b>, <i>, <code>, <blockquote>, <a>)
+ * into clean Telegram native rich_message HTML (<h4>, <p>, <blockquote>, <footer>).
+ */
+export function htmlToRichHtml(html: string, photoId?: string): string {
+    const normalized = html.replace(/\r\n?/g, '\n').trim()
+    const blocks: string[] = []
+    if (photoId) {
+        blocks.push(`<img src="tg://photo?id=${photoId}"/>`)
+    }
+    const paragraphs = normalized.split(/\n{2,}/)
+    paragraphs.forEach((raw, index) => {
+        const chunk = raw.trim()
+        if (!chunk) return
+        if (/^<blockquote(?:\s+expandable)?>[\s\S]*<\/blockquote>$/i.test(chunk)) {
+            blocks.push(chunk.replace(/\n/g, '<br>'))
+            return
+        }
+        if (index === 0 && !chunk.includes('\n') && /^<b>[\s\S]+<\/b>(?:\s*·\s*(?:<i>|<code>)[\s\S]+(?:<\/i>|<\/code>))?$/.test(chunk)) {
+            blocks.push(`<h4>${chunk}</h4>`)
+            return
+        }
+        if (index === paragraphs.length - 1 && paragraphs.length > 1 && !chunk.includes('\n') && /^<i>[\s\S]+<\/i>$/.test(chunk)) {
+            blocks.push(`<footer>${chunk.slice(3, -4)}</footer>`)
+            return
+        }
+        blocks.push(`<p>${chunk.replace(/\n/g, '<br>')}</p>`)
+    })
+    return blocks.join('\n')
+}
+
 export type DirectoryReplyOptions = {
     parse_mode?: 'HTML';
     reply_markup?: DirectoryMarkup;
@@ -300,6 +331,8 @@ export async function replyDirectoryDetail(
     detail: DirectoryDetailContent,
     reply_markup?: DirectoryMarkup,
     avatar?: Buffer,
+    compatibility = true,
+    onRichRejected?: () => void,
 ): Promise<boolean> {
     const message = sourceMessage(ctx)
     const topic = topicOptions(message?.message_thread_id)
@@ -308,6 +341,52 @@ export async function replyDirectoryDetail(
     const raw = typeof ctx.telegram?.callApi === 'function' && chatId !== undefined
     const callbackMessageId = ctx.callbackQuery?.message?.message_id
     const hasEditableCallback = Boolean(raw && callbackMessageId && Number.isSafeInteger(callbackMessageId) && callbackMessageId > 0)
+    if (raw && !compatibility) {
+        const photoId = avatar ? 'profile_avatar' : undefined
+        const richObj: Record<string, unknown> = {
+            html: htmlToRichHtml(detail.html, photoId),
+            ...(avatar ? {media: [{id: 'profile_avatar', media: {type: 'photo', media: 'attach://profile_avatar'}}]} : {}),
+            skip_entity_detection: true,
+        }
+        const richField = avatar ? JSON.stringify(richObj) : richObj
+        let editingRich = Boolean(hasEditableCallback && !avatar)
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                if (editingRich && callbackMessageId) {
+                    await (ctx.telegram!.callApi as (m: string, p: Record<string, unknown>) => Promise<unknown>)('editMessageText', {
+                        chat_id: chatId,
+                        message_id: callbackMessageId,
+                        rich_message: richField,
+                        ...(reply_markup ? {reply_markup} : {}),
+                    })
+                } else {
+                    await (ctx.telegram!.callApi as (m: string, p: Record<string, unknown>) => Promise<unknown>)('sendRichMessage', {
+                        chat_id: chatId,
+                        rich_message: richField,
+                        ...(avatar ? {profile_avatar: {source: avatar, filename: 'profile-avatar.jpg'}} : {}),
+                        ...(reply_markup ? {reply_markup} : {}),
+                        ...topic,
+                    })
+                    if (hasEditableCallback) await deleteDirectoryMessage(ctx, chatId, callbackMessageId)
+                }
+                return true
+            } catch (error) {
+                const rejection = apiRejection(error)
+                if (editingRich && rejection?.code === 400) {
+                    if (/message is not modified/i.test(rejection.description)) return true
+                    if (/message to edit not found|message (?:can't|cannot|can not) be edited|message was deleted|there is no text in the message to edit/i.test(rejection.description)) {
+                        editingRich = false
+                        continue
+                    }
+                }
+                const avatarRejected = avatar && rejection?.code === 400
+                    && /wrong file identifier\/HTTP URL specified|IMAGE_PROCESS_FAILED|PHOTO_INVALID|can't parse (?:input media|file)|failed to (?:process|decode) (?:image|photo)/i.test(rejection.description)
+                if (!richRejected(error) && !avatarRejected) break
+                if (richRejected(error)) onRichRejected?.()
+                break
+            }
+        }
+    }
     if (raw && avatar && detail.plain.length <= 1024 && detail.html.length <= 1024) {
         let format: 'html' | 'plain' = 'html'
         for (let attempt = 0; attempt < 2; attempt++) {
