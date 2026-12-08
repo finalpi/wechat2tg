@@ -7,7 +7,7 @@ A self-hosted bridge for sending and receiving WeChat messages through Telegram.
 ## Warnings
 
 > [!WARNING]
-> **Use the iPad protocol.** It is the main protocol maintained by this project. Use other protocols with caution. Users have reported account suspensions with the Windows protocol; do not use it.
+> **Use the iPad or Mac protocol.** This project actively maintains both the **iPad** (`DEVICE_TYPE=ipad`) and **Mac** (`DEVICE_TYPE=mac`) client protocols, and starting with `wx2tg-server:v6.0.41` both support specifying the client protocol version preset via `WECHAT_IOS_PROTOCOL_PRESET` (default `8.0.75`, available `8.0.75` / `8.0.81`) and `WECHAT_MAC_PROTOCOL_PRESET` (default `4.1.1`, available `3.8.10` / `4.1.1` / `4.2.1`); see [switching protocol presets](#login-fails-with-error--106-your-wechat-version-is-too-old). Use other protocols with caution. Users have reported account suspensions with the Windows protocol; do not use it.
 >
 > This is an unofficial integration for research and learning. WeChat may reject logins, end sessions, or restrict accounts. A successful login does not guarantee continued access. Do not use it for illegal purposes.
 >
@@ -25,13 +25,13 @@ A self-hosted bridge for sending and receiving WeChat messages through Telegram.
 
 **Login order:** configure the bot → send `/login` in its private chat → complete Telegram user sign-in if prompted → scan or confirm the WeChat login. A Telegram code prompt does not mean that the Bot Token or API ID/hash is wrong. Large-file transfer uses the bot's own MTProto session, not the personal account.
 
-Current stable release: **v6.1.0**. See the [release notes and upgrade guidance](docs/releases.md) for stable and development builds. Community: [Telegram group](https://t.me/+AD02MEZa-og3ZGY1).
+Current stable release: **v6.1.1**. See the [release notes and upgrade guidance](docs/releases.md) for stable and development builds. Community: [Telegram group](https://t.me/+AD02MEZa-og3ZGY1).
 
 ## What works and what does not
 
 ### WeChat login compatibility
 
-The iPad protocol is the recommended option, not a guarantee. If a recent WeChat protocol change causes the server to reject a login, there may be no working fix for that device or version in the current release. Changing the Bot Token or Telegram API credentials will not fix a WeChat-side rejection.
+The iPad and Mac protocols are the recommended and actively maintained options (and support selecting specific protocol version presets via `WECHAT_IOS_PROTOCOL_PRESET` / `WECHAT_MAC_PROTOCOL_PRESET`), not a guarantee. If a recent WeChat protocol change causes the server to reject a login, try switching to a newer preset or wait for a server update; changing the Bot Token or Telegram API credentials will not fix a WeChat-side rejection.
 
 If you cannot sign in, please submit a [WeChat login compatibility report](https://github.com/finalpi/wechat2tg/issues/new?template=wechat-login.yml). Include the **device model and exact WeChat app version on the main device you normally use with that account**, the selected `DEVICE_TYPE`, the exact running `wx2tg-server` version, the bot version, and where login stopped. Reports help identify patterns; they do not guarantee a fix. Do not post account details, login secrets, QR codes, or raw logs.
 
@@ -181,11 +181,11 @@ Normal startup leaves the WebUI available if Telegram credentials are missing. T
 
 See the [release notes](docs/releases.md) for updates. `finalpi/wx2tg-server:v6.0.40` and later (including `v6-latest`) natively publish multi-architecture `linux/amd64` and `linux/arm64` images; the bot and server remain separate images.
 
-For a new deployment, copy `.env.example` to `.env` and configure the environment variables. SQLite remains the default. To opt in to PostgreSQL for the server archive, the bot's databases (including history, outbox and archives), or both on one instance, use the [PostgreSQL setup and migration guide](docs/postgresql.md). Bot PostgreSQL support requires a build that includes this change.
+For a new deployment, copy `.env.example` to `.env` and configure the environment variables. **Database backend is selectable between SQLite (default) and PostgreSQL**: leave the PostgreSQL DSNs empty to use local SQLite out of the box (`./config` for the bot and `./server-data/messages` for the server), or configure PostgreSQL independently for the bot, the server archive, or both sharing one PostgreSQL instance (see [Database Backend: SQLite vs. PostgreSQL](#database-backend-sqlite-vs-postgresql) and the [PostgreSQL setup and migration guide](docs/postgresql.md)).
 
 Copy `app.conf.example` to `app.conf` in the `conf` directory and set the Redis address to your deployed Redis address. For existing deployments, merge the new settings instead of overwriting your ports, Redis credentials, and callback URL.
 
-Keep `MODE=polling` in `.env` and `syncmessage=false`, `msgpush=false` on the server. Server-side message archiving now defaults to SQLite at host path `./server-data/messages`, independent of the bot database under `./config`. Puppet `6.0.12` supports message-bearing callbacks and binary file sections. To switch to callback mode, also configure `msgpush=true` and a reachable callback URL on the server; see the linked notes.
+**Message delivery defaults to `callback` mode**: `.env.example` sets `MODE=callback` (`CALLBACK_PORT=8056`), paired with `msgpush = true`, `syncmessage = true` (short-link fallback), and `syncmessagebusinessuri = "http://wechat2tg:8056/message/callback/{0}"` in `app.conf.example`. Within the same Docker Compose network, `wx2tg-server` pushes directly to `http://wechat2tg:8056` without exposing port `8056` on the host. If you prefer polling instead, set `MODE=polling` in `.env` and set `msgpush = false`, `syncmessage = false` in `conf/app.conf`.
 
 Use Docker Engine with Docker Compose v2, or Node.js 18+ for local development. Native SQLite, image-processing, and media-conversion dependencies must match the runtime platform.
 
@@ -224,12 +224,14 @@ services:
       WEBUI_ENABLED: "${WEBUI_ENABLED:-true}"
       WEBUI_HOST: "0.0.0.0"
       WEBUI_PORT: "${WEBUI_PORT:-17863}"
+      # Database backend: leave empty for SQLite (default, ./config), or set a PostgreSQL DSN
       BOT_POSTGRES_DSN: "${BOT_POSTGRES_DSN:-}"
+      # Set to true once (after backing up ./config) to auto-migrate existing bot SQLite data into PostgreSQL
       BOT_POSTGRES_AUTO_MIGRATE: "${BOT_POSTGRES_AUTO_MIGRATE:-false}"
       MESSAGE_STORE_POSTGRES_DSN: ""
     ports:
       - "${WEBUI_BIND_ADDRESS:-0.0.0.0}:${WEBUI_PORT:-17863}:${WEBUI_PORT:-17863}"
-      # - "8056:8056" # callback 模式且需宿主机访问时启用 / Optional callback exposure
+      # - "8056:8056" # Callback works internally on the Compose network; uncomment only for host/cross-host callback
     volumes:
       - ./config:/app/storage
       - ./save-files:/app/save-files # 保存文件夹挂载后贴纸文件不需要重新转换
@@ -248,6 +250,7 @@ services:
       - ./server-data:/usr/wic-go/data
       - ./server-logs:/usr/wic-go/logs
     environment:
+      # Database backend: leave empty for SQLite (default, ./server-data/messages), or set DSN + messagestore="postgres" in conf/app.conf
       MESSAGE_STORE_POSTGRES_DSN: "${MESSAGE_STORE_POSTGRES_DSN:-}"
       # Optional: switch to a newer protocol preset if WeChat login returns -106 (defaults: 8.0.75 / 4.1.1)
       WECHAT_IOS_PROTOCOL_PRESET: "${WECHAT_IOS_PROTOCOL_PRESET:-}"
@@ -270,6 +273,23 @@ services:
       timeout: 10s
       retries: 3
     restart: unless-stopped
+
+  # Optional: bundled PostgreSQL instance (SQLite is used by default; uncomment if you want PostgreSQL without an external server)
+  # wx2tg-postgres:
+  #   image: postgres:16-alpine
+  #   container_name: wx2tg-postgres
+  #   environment:
+  #     POSTGRES_USER: "wechat2tg"
+  #     POSTGRES_PASSWORD: "CHANGE_ME_STRONG_PASSWORD"
+  #     POSTGRES_DB: "wechat2tg_bot"
+  #   volumes:
+  #     - ./pg-data:/var/lib/postgresql/data
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U wechat2tg -d wechat2tg_bot"]
+  #     interval: 15s
+  #     timeout: 5s
+  #     retries: 5
+  #   restart: unless-stopped
 ```
 
 | Host port | Service | Default exposure |
@@ -277,7 +297,32 @@ services:
 | TCP `17863` | WebUI and MCP (`/mcp`) | All host interfaces |
 | TCP `8058` | WeChat protocol service | As defined in Compose |
 | TCP `16379` | Redis (`6379` inside the container) | As defined in Compose |
-| TCP `8056` | Optional callback mode | Commented out; enable only if needed |
+| TCP `8056` | Default `callback` listener | Internal Compose network; uncomment only if host/cross-host access is needed |
+
+#### Database Backend: SQLite vs. PostgreSQL
+
+Both `wechat2tg` (bot config, bindings, WebUI history, outbox, red-packet/transfer journals, Moments archive) and `wx2tg-server` (WeChat message archive) let you freely choose between **SQLite** and **PostgreSQL**:
+
+- **SQLite (default, zero extra setup)**: leave `BOT_POSTGRES_DSN` and `MESSAGE_STORE_POSTGRES_DSN` empty in `.env`, and keep `messagestore = "sqlite"` in `conf/app.conf`. Data is persisted under `./config` and `./server-data/messages`.
+- **PostgreSQL (optional, recommended for large history or high concurrency)**: either connect to an external PostgreSQL server or uncomment `wx2tg-postgres` in `docker-compose.yml`, create separate databases/roles for bot and server (you can enable PG for only one component or both on the same instance), then configure:
+
+  1. In `.env`:
+     ```dotenv
+     # Bot database (leave empty to keep bot on SQLite)
+     BOT_POSTGRES_DSN=postgresql://wechat2tg_app:PASSWORD@wx2tg-postgres:5432/wechat2tg_bot
+     # Optional: set true once after backing up ./config to auto-migrate existing SQLite data
+     BOT_POSTGRES_AUTO_MIGRATE=false
+
+     # Server message archive (leave empty to keep server on SQLite)
+     MESSAGE_STORE_POSTGRES_DSN=postgresql://wechat_archive_app:PASSWORD@wx2tg-postgres:5432/wechat_archive
+     ```
+  2. In `conf/app.conf` (only when enabling PostgreSQL for `wx2tg-server`):
+     ```ini
+     savelocalmessage = true
+     messagestore = "postgres"
+     messagepgautomigratesqlite = true
+     ```
+  3. Recreate containers with `docker compose up -d`. Full setup, permissions, and migration steps are documented in [PostgreSQL setup and migration guide](docs/postgresql.md).
 
 Set `WEBUI_PORT` in `.env` to change both the container listener and published WebUI port. Set `WEBUI_BIND_ADDRESS=127.0.0.1` for local-only access. Compose always uses `WEBUI_HOST=0.0.0.0` inside the container. Port/binding or `.env` changes require recreating the container (`docker compose up -d`); a process restart alone does not change Docker port mappings.
 
@@ -369,7 +414,7 @@ Starting with v6.0.15, directories use native Telegram RichMessage: click names 
 |`BOT_TOKEN`| Yes | Telegram Bot token, created via [BotFather](https://t.me/BotFather) |
 |`API_ID`| Yes | Telegram API ID                                                     |
 |`API_HASH`| Yes | Telegram API HASH                                                   |
-|`DEVICE_TYPE`| Yes | WeChat login protocol: ipad, car, mac, pad, win, ipadX              |
+|`DEVICE_TYPE`| Yes | WeChat login protocol: `ipad` / `mac` (recommended & maintained, version presets configurable), `car`, `pad`, `win`, `ipadX` |
 |`BASE_API`| Yes | wx2tg-server container API request address, full path required      |
 |`BOT_POSTGRES_DSN`| No | Dedicated bot PostgreSQL database URI; leave empty to use SQLite |
 |`BOT_POSTGRES_AUTO_MIGRATE`| No | Set to `true` after backing up to migrate existing bot SQLite data on startup; default `false` |
@@ -392,7 +437,7 @@ Starting with v6.0.15, directories use native Telegram RichMessage: click names 
 |`AI_API_URL`| No | OpenAI-compatible chat completions URL, e.g. `https://api.openai.com/v1/chat/completions` |
 |`AI_MODEL`| No | AI model name, default: `gpt-4o-mini`                               |
 |`AI_CONTEXT_LIMIT`| No | Fallback default number of recent WeChat conversation messages used as AI context, default: `20`; runtime default can be saved with `/ai context <count>` and overridden per request with `/ai -n <count>` |
-|`MODE`, `CALLBACK_PORT`, `CALLBACK_API`, `FILE_API`| No | Message delivery mode, callback listener/URL, and optional file service |
+|`MODE`, `CALLBACK_PORT`, `CALLBACK_API`, `FILE_API`| No | Message delivery mode (default `callback`, paired with `msgpush=true` and `syncmessage=true` on server; optional `polling`), callback listener port (`8056`), callback URL, and optional file service |
 |`WX_PROXY_HOST`, `WX_PROXY_USERNAME`, `WX_PROXY_PASSWORD`| No | Independent WeChat SOCKS login proxy |
 |`TENCENT_SECRET_ID`, `TENCENT_SECRET_KEY`| No | Tencent Cloud ASR credentials |
 |`SEND_TO_WX_MAX_RETRIES`, `SEND_TO_WX_TIMEOUT`| No | Existing WeChat forwarding retries (`3`) and timeout (`30000` ms) |

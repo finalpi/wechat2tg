@@ -7,7 +7,7 @@
 ## 警告信息
 
 > [!WARNING]
-> **推荐使用 iPad 协议。** 本项目主要维护 iPad 协议，其他协议请谨慎选择。据用户反馈，Windows 协议存在封号风险，请勿使用。
+> **推荐使用 iPad 或 Mac 协议。** 本项目目前同时维护 **iPad**（`DEVICE_TYPE=ipad`）与 **Mac**（`DEVICE_TYPE=mac`）客户端协议，从 `wx2tg-server:v6.0.41` 起均支持指定客户端协议版本预设：`WECHAT_IOS_PROTOCOL_PRESET`（默认 `8.0.75`，可选 `8.0.75` / `8.0.81`）、`WECHAT_MAC_PROTOCOL_PRESET`（默认 `4.1.1`，可选 `3.8.10` / `4.1.1` / `4.2.1`），详见[协议版本预设切换说明](#登录提示--106你的应用版本过低怎么办)。其他协议请谨慎选择；据用户反馈，Windows 协议存在封号风险，请勿使用。
 >
 > 本项目不是微信官方客户端，仅供技术研究和学习，严禁用于非法用途。微信可能拒绝登录、使会话失效或限制账号；能登录不代表能一直在线。
 >
@@ -25,13 +25,13 @@
 
 **登录顺序：** 配好 Bot → 在机器人私聊发送 `/login` → 按提示完成 Telegram 个人账号登录（已有可用会话则跳过）→ 扫码或确认微信登录。Telegram 要求验证码不代表 Bot Token 或 API ID / Hash 配错了。大文件传输用的是 Bot 自己的 MTProto 会话，不依赖个人账号来传文件。
 
-当前正式版：**v6.1.0**。正式版、开发版变更与升级说明见 [发行说明](docs/releases.md)。交流：[Telegram 用户群](https://t.me/+AD02MEZa-og3ZGY1)。
+当前正式版：**v6.1.1**。正式版、开发版变更与升级说明见 [发行说明](docs/releases.md)。交流：[Telegram 用户群](https://t.me/+AD02MEZa-og3ZGY1)。
 
 ## 目前能做什么、不能做什么
 
 ### 微信登录兼容性
 
-推荐 iPad 协议，但不是所有账号都能登录。如果微信更新协议后拒绝当前服务端的登录请求，现有版本可能没有可用的解决办法。修改 Telegram Bot Token 或 API 凭证不能解决微信侧拒绝登录的问题。
+推荐使用当前重点维护的 iPad 或 Mac 协议（支持通过 `WECHAT_IOS_PROTOCOL_PRESET` / `WECHAT_MAC_PROTOCOL_PRESET` 指定客户端版本预设），但并不保证所有账号都能登录。如果微信更新协议后拒绝当前服务端的登录请求，可尝试切换新版预设或等待服务端更新；修改 Telegram Bot Token 或 API 凭证不能解决微信侧拒绝登录的问题。
 
 如果你登录不上，欢迎提交 [微信登录失败统计](https://github.com/finalpi/wechat2tg/issues/new?template=wechat-login.yml)。请填写**该账号平时使用的主力设备型号和微信的准确版本**，另填部署选用的 `DEVICE_TYPE`、实际运行的 `wx2tg-server` 具体版本、Bot 版本，以及卡在哪一步。统计用于排查兼容性，不保证能修复。不要公开账号信息、登录凭证、二维码或完整日志。
 
@@ -182,11 +182,11 @@ MCP 复用已有微信登录和发送队列。读取消息不会自动唤醒空�
 
 更新记录见[发行说明](docs/releases.md)。`finalpi/wx2tg-server:v6.0.40` 及以上版本（含 `v6-latest`）已原生支持 `linux/amd64` 与 `linux/arm64` 双架构；Bot 和服务端使用各自独立的镜像。
 
-全新部署先复制一份 `.env.example` 为 `.env` 文件，然后配置环境变量。默认仍使用 SQLite。服务端归档和 Bot 业务数据库（含 WebUI 历史、队列和业务归档）可以分别启用 PostgreSQL、共用同一个实例，详见 [PostgreSQL 配置与迁移](docs/postgresql.md)。Bot 端需使用包含此功能的构建。
+全新部署先复制一份 `.env.example` 为 `.env` 文件，然后配置环境变量。**数据库后端支持自由选择 SQLite（默认）或 PostgreSQL**：留空 PG 连接串即开箱使用本地 SQLite（Bot 存在 `./config`，服务端归档存在 `./server-data/messages`）；也可按需将 Bot 业务库、服务端消息归档单独或同时切换到 PostgreSQL（两者可共用同一个 PG 实例、使用各自独立数据库），详见下方[数据库后端选择：SQLite 与 PostgreSQL](#数据库后端选择sqlite-与-postgresql)及 [PostgreSQL 配置与迁移](docs/postgresql.md)。
 
 复制项目中的 `app.conf.example` 为 `app.conf` 文件到 `conf` 目录，将 Redis 地址设置为你部署的 Redis 的地址。已有部署请合并新增配置，不要直接覆盖自己的端口、Redis 凭据和回调地址。
 
-默认保留 `.env` 中的 `MODE=polling`，以及 server 的 `syncmessage=false`、`msgpush=false`。服务端新增消息归档默认启用 SQLite，保存在宿主机 `./server-data/messages`，与 bot 的 `./config` 数据库独立。puppet `6.0.12` 已支持带正文回调和二进制文件分片；切换到 callback 时需同时配置 server 的 `msgpush=true` 和可达的回调地址，详见上面的说明。
+**消息接收默认采用 `callback` 推送模式**：`.env.example` 默认配置 `MODE=callback`（`CALLBACK_PORT=8056`），配套 `app.conf.example` 中的 `msgpush = true`、`syncmessage = true`（短链兜底）与 `syncmessagebusinessuri = "http://wechat2tg:8056/message/callback/{0}"`。在同一 Docker Compose 网络内，`wx2tg-server` 直接推送至 `http://wechat2tg:8056`，无需将 `8056` 端口暴露到宿主机。如需改为轮询模式，可在 `.env` 中设 `MODE=polling` 并在 `conf/app.conf` 中关闭 `msgpush = false`、`syncmessage = false`。
 
 Docker 部署使用 Docker Engine 和 Docker Compose v2；本地开发使用 Node.js 18+。SQLite、图像处理和媒体转换等原生依赖需要与实际运行平台匹配。
 
@@ -225,12 +225,14 @@ services:
       WEBUI_ENABLED: "${WEBUI_ENABLED:-true}"
       WEBUI_HOST: "0.0.0.0"
       WEBUI_PORT: "${WEBUI_PORT:-17863}"
+      # 数据库后端可选：留空默认使用 SQLite（./config）；填写 PostgreSQL DSN 即切换为 PG
       BOT_POSTGRES_DSN: "${BOT_POSTGRES_DSN:-}"
+      # 已有 SQLite 迁移到 PG 时设为 true（先备份），迁移完成后可改回 false
       BOT_POSTGRES_AUTO_MIGRATE: "${BOT_POSTGRES_AUTO_MIGRATE:-false}"
       MESSAGE_STORE_POSTGRES_DSN: ""
     ports:
       - "${WEBUI_BIND_ADDRESS:-0.0.0.0}:${WEBUI_PORT:-17863}:${WEBUI_PORT:-17863}"
-      # - "8056:8056" # callback 模式且需宿主机访问时启用 / Optional callback exposure
+      # - "8056:8056" # callback 模式下同 Compose 网络直连；仅需宿主机/跨机回调时取消注释
     volumes:
       - ./config:/app/storage
       - ./save-files:/app/save-files # 保存文件夹挂载后贴纸文件不需要重新转换
@@ -249,6 +251,7 @@ services:
       - ./server-data:/usr/wic-go/data
       - ./server-logs:/usr/wic-go/logs
     environment:
+      # 数据库后端可选：留空默认使用 SQLite（./server-data/messages）；使用 PG 时填入 DSN 并将 conf/app.conf 的 messagestore 改为 "postgres"
       MESSAGE_STORE_POSTGRES_DSN: "${MESSAGE_STORE_POSTGRES_DSN:-}"
       # 遇到微信登录报错 -106（应用版本过低）时可切换新版协议预设（留空使用默认 8.0.75 / 4.1.1）
       WECHAT_IOS_PROTOCOL_PRESET: "${WECHAT_IOS_PROTOCOL_PRESET:-}"
@@ -271,6 +274,23 @@ services:
       timeout: 10s
       retries: 3
     restart: unless-stopped
+
+  # 可选：内置 PostgreSQL 实例（默认使用 SQLite，无需启用；如需使用 PG 且没有外部 PG 实例，可取消下方注释）
+  # wx2tg-postgres:
+  #   image: postgres:16-alpine
+  #   container_name: wx2tg-postgres
+  #   environment:
+  #     POSTGRES_USER: "wechat2tg"
+  #     POSTGRES_PASSWORD: "CHANGE_ME_STRONG_PASSWORD"
+  #     POSTGRES_DB: "wechat2tg_bot"
+  #   volumes:
+  #     - ./pg-data:/var/lib/postgresql/data
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U wechat2tg -d wechat2tg_bot"]
+  #     interval: 15s
+  #     timeout: 5s
+  #     retries: 5
+  #   restart: unless-stopped
 ```
 
 | 宿主机端口 | 服务 | 默认开放方式 |
@@ -278,7 +298,32 @@ services:
 | TCP `17863` | WebUI 与 MCP（`/mcp`） | 所有宿主机网络接口 |
 | TCP `8058` | 微信协议服务 | 按 Compose 配置开放 |
 | TCP `16379` | Redis（容器内 `6379`） | 按 Compose 配置开放 |
-| TCP `8056` | 可选 callback 模式 | 默认注释，需要时再启用 |
+| TCP `8056` | 默认 `callback` 回调端口 | 同 Compose 网络直连，仅需宿主机/跨机访问时取消注释 |
+
+#### 数据库后端选择：SQLite 与 PostgreSQL
+
+`wechat2tg`（配置、绑定、WebUI 消息历史、发送队列、红包/转账流水、朋友圈归档）与 `wx2tg-server`（微信消息归档）均支持在 **SQLite** 与 **PostgreSQL** 之间自由选择，且两侧相互独立、互不强制：
+
+- **SQLite（默认，零额外配置）**：保持 `.env` 中 `BOT_POSTGRES_DSN` 和 `MESSAGE_STORE_POSTGRES_DSN` 留空、`conf/app.conf` 中 `messagestore = "sqlite"` 即可，数据持久化在宿主机 `./config` 与 `./server-data/messages`。
+- **PostgreSQL（可选，适合大数据量/高并发）**：可连接已有外部 PG，或取消上方 Compose 中 `wx2tg-postgres` 的注释，为 Bot 和服务端分别创建独立数据库与账号（也可只将其中一侧切到 PG，另一侧继续用 SQLite），按需填写以下配置：
+
+  1. 在 `.env` 中配置连接串：
+     ```dotenv
+     # Bot 业务数据库（留空则 Bot 继续使用 SQLite）
+     BOT_POSTGRES_DSN=postgresql://wechat2tg_app:PASSWORD@wx2tg-postgres:5432/wechat2tg_bot
+     # 已有 Bot SQLite 数据需迁移时，先备份 ./config 并临时设为 true，迁移完成后改回 false
+     BOT_POSTGRES_AUTO_MIGRATE=false
+
+     # 服务端消息归档数据库（留空则服务端继续使用 SQLite）
+     MESSAGE_STORE_POSTGRES_DSN=postgresql://wechat_archive_app:PASSWORD@wx2tg-postgres:5432/wechat_archive
+     ```
+  2. 在 `conf/app.conf` 中切换服务端存储类型（仅服务端启用 PG 时需要）：
+     ```ini
+     savelocalmessage = true
+     messagestore = "postgres"
+     messagepgautomigratesqlite = true
+     ```
+  3. 执行 `docker compose up -d` 重建容器使配置生效。完整权限规划、共享实例建库与存量迁移步骤见 [PostgreSQL 配置与迁移](docs/postgresql.md)。
 
 在 `.env` 修改 `WEBUI_PORT` 可同时改变容器监听端口和宿主机 WebUI 映射端口；`WEBUI_BIND_ADDRESS=127.0.0.1` 可改为仅本机访问。Compose 内的 `WEBUI_HOST` 固定为 `0.0.0.0`。修改端口映射、绑定地址或 `.env` 后执行 `docker compose up -d` 重建容器，仅重启进程不会改变 Docker 端口映射。
 
@@ -378,7 +423,7 @@ docker compose logs --tail=100 wechat2tg
 |`BOT_TOKEN`| 是    | Telegram Bot 的 token，通过 [BotFather](https://t.me/BotFather) 创建 |
 |`API_ID`| 是    | Telegram API 的 API ID                                          |
 |`API_HASH`| 是    | Telegram API 的 API HASH                                        |
-|`DEVICE_TYPE`| 是    | 微信登录协议:ipad,car,mac,pad,win,ipadX                              |
+|`DEVICE_TYPE`| 是    | 微信登录协议：`ipad` / `mac`（推荐且重点维护，支持指定版本预设），其余可选 `car`、`pad`、`win`、`ipadX` |
 |`BASE_API`| 是    | wx2tg-server 容器的 API 请求地址，需要填入完整路径名                            |
 |`BOT_POSTGRES_DSN`| 否 | Bot 专用 PostgreSQL 连接串，留空使用 SQLite |
 |`BOT_POSTGRES_AUTO_MIGRATE`| 否 | 备份后设为 `true`，下次启动自动迁移已有 Bot SQLite 数据；默认 `false` |
@@ -401,7 +446,7 @@ docker compose logs --tail=100 wechat2tg
 |`AI_API_URL`| 否    | OpenAI-compatible chat completions 请求地址，例如 `https://api.openai.com/v1/chat/completions` |
 |`AI_MODEL`| 否    | AI 模型名称，默认：`gpt-4o-mini`                                      |
 |`AI_CONTEXT_LIMIT`| 否    | AI 上下文使用的兜底默认消息条数，默认：`20`；运行时默认值可通过 `/ai context <条数>` 保存到 sqlite，也可通过 `/ai -n <条数>` 为单次请求覆盖 |
-|`MODE`、`CALLBACK_PORT`、`CALLBACK_API`、`FILE_API`| 否 | 消息模式、回调监听端口 / 地址、可选文件服务 |
+|`MODE`、`CALLBACK_PORT`、`CALLBACK_API`、`FILE_API`| 否 | 消息响应模式（默认 `callback`，配套服务端 `msgpush=true`、`syncmessage=true`；可选 `polling`）、回调监听端口（`8056`）/ 地址、可选文件服务 |
 |`WX_PROXY_HOST`、`WX_PROXY_USERNAME`、`WX_PROXY_PASSWORD`| 否 | 独立的微信 SOCKS 登录代理 |
 |`TENCENT_SECRET_ID`、`TENCENT_SECRET_KEY`| 否 | 腾讯云 ASR 凭证 |
 |`SEND_TO_WX_MAX_RETRIES`、`SEND_TO_WX_TIMEOUT`| 否 | 原有微信转发重试次数（`3`）与超时（`30000` 毫秒） |
