@@ -307,18 +307,18 @@ export function buildMentionInlineResults(
         }
     }
 
-    // When locked to a single room and query is empty, also append quick-edit hints at the bottom so users discover remark/name editing!
-    if (lockedSingleRoom && !cleanRaw && entries.length === 1 && results.length < MAX_INLINE_RESULTS - 2) {
+    // When query is empty, also append quick-edit hints at the bottom so users discover remark/name editing.
+    if (!cleanRaw && entries.length >= 1 && results.length < MAX_INLINE_RESULTS - 2) {
         const room = entries[0].room
-        const prefix = inlineRoomPrefix(room.id, room.wxId)
+        const prefix = lockedSingleRoom ? `${inlineRoomPrefix(room.id, room.wxId)} ` : ''
         results.push(
             {
                 type: 'article',
                 id: shortResultId(`tip-remark:${room.wxId}`),
-                title: '✏️ 修改群备注：继续输入 备注 新备注',
-                description: `示例：${prefix} 备注 新群备注（传 - 清空）`,
+                title: '✏️ 修改群备注：输入 备注 新备注',
+                description: `示例：${prefix}备注 新群备注（传 - 清空）`,
                 input_message_content: {
-                    message_text: `✏️ 请在输入框继续输入：<code>${FormatUtils.escapeHtml(prefix)} 备注 新群备注</code>`,
+                    message_text: `✏️ 请在输入框继续输入：<code>${FormatUtils.escapeHtml(prefix)}备注 新群备注</code>`,
                     parse_mode: 'HTML',
                     link_preview_options: {is_disabled: true},
                 },
@@ -326,10 +326,10 @@ export function buildMentionInlineResults(
             {
                 type: 'article',
                 id: shortResultId(`tip-name:${room.wxId}`),
-                title: '🏷 修改群实际名称：继续输入 群名 新名称',
-                description: `示例：${prefix} 群名 新群名称`,
+                title: '🏷 修改群实际名称：输入 群名 新名称',
+                description: `示例：${prefix}群名 新群名称`,
                 input_message_content: {
-                    message_text: `🏷 请在输入框继续输入：<code>${FormatUtils.escapeHtml(prefix)} 群名 新群名称</code>`,
+                    message_text: `🏷 请在输入框继续输入：<code>${FormatUtils.escapeHtml(prefix)}群名 新群名称</code>`,
                     parse_mode: 'HTML',
                     link_preview_options: {is_disabled: true},
                 },

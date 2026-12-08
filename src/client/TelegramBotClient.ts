@@ -249,6 +249,14 @@ export class TelegramBotClient extends AbstractClient {
             telegramDisplay.configure(ctx.botInfo.id,chatId)
             telegramDisplay.observeOwner(ctx.from)
 
+            if (ctx.inlineQuery) {
+                if (ctx.inlineQuery.from?.id === chatId) {
+                    return next()
+                }
+                await ctx.answerInlineQuery([], {cache_time: 0, is_personal: true}).catch(() => undefined)
+                return
+            }
+
             if (ctx.chat && ctx.chat.type.includes('group') && ctx.message && ctx.message.from.id === chatId) {
                 return next()
             }
@@ -3376,15 +3384,6 @@ export class TelegramBotClient extends AbstractClient {
             rows.push(nav)
         }
 
-        const inlinePrefix = inlineRoomPrefix(state.bindGroupId, state.wxId)
-        if (inlinePrefix) {
-            rows.push([
-                {text: '⚡ Inline 快捷 @', switch_inline_query_current_chat: `${inlinePrefix} `},
-                {text: '✏️ 改群备注', switch_inline_query_current_chat: `${inlinePrefix} 备注 `},
-                {text: '🏷 改群名称', switch_inline_query_current_chat: `${inlinePrefix} 群名 `},
-            ])
-        }
-
         const selectedCount = state.selected.size
         rows.push([
             Markup.button.callback(selectedCount > 0 ? `✍️ 下一步（已选 ${selectedCount} 人）` : '✍️ 选好了，输入消息', `atg:${ticketId}`),
@@ -4286,13 +4285,30 @@ export class TelegramBotClient extends AbstractClient {
             }
 
             const lockedSingleRoom = Boolean(parsed.groupRef && targets.length === 1)
-            const roomSlice = targets.slice(0, lockedSingleRoom ? 1 : 3)
+            let roomSlice = targets.slice(0, lockedSingleRoom ? 1 : (parsed.rawText ? 8 : 3))
+            let effectiveQuery = parsed.rawText
+            // Also allow typing "<group name keyword> [member keyword] [body]" without '#' to filter by group directly in Inline Mode.
+            if (!parsed.groupRef && parsed.rawText) {
+                const spaceIdx = parsed.rawText.search(/\s/)
+                const firstWord = (spaceIdx < 0 ? parsed.rawText : parsed.rawText.slice(0, spaceIdx)).trim().toLowerCase()
+                const restAfterFirst = spaceIdx < 0 ? '' : parsed.rawText.slice(spaceIdx + 1).trim()
+                if (firstWord) {
+                    const matchedRooms = targets.filter(r =>
+                        String(r.alias || '').toLowerCase().includes(firstWord)
+                        || String(r.name || '').toLowerCase().includes(firstWord),
+                    )
+                    if (matchedRooms.length > 0 && matchedRooms.length < targets.length) {
+                        roomSlice = matchedRooms.slice(0, 3)
+                        effectiveQuery = restAfterFirst
+                    }
+                }
+            }
             const entries = await Promise.all(roomSlice.map(async room => {
                 const members = await this.getDirectoryMembers().members(room.wxId).catch(() => [] as GroupMember[])
                 return {room, members}
             }))
             const selfWxId = wxClient.wxInfo?.wxid || ''
-            await answer(buildMentionInlineResults(entries, parsed.rawText, selfWxId, lockedSingleRoom))
+            await answer(buildMentionInlineResults(entries, effectiveQuery, selfWxId, lockedSingleRoom || roomSlice.length === 1))
         } catch (error) {
             this.logger?.warn('Inline query failed:', safeErrorDetails(error))
             await answer([])
