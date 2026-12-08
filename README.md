@@ -384,6 +384,7 @@ Disable the bot's privacy mode. Open BotFather, enter `/mybots`, select your bot
 - `/follow [qr-url]`: Follow a WeChat official account via QR code. Run `/follow` and send a QR screenshot/link (`/cancel` to abort), reply to a QR photo, or pass a QR URL directly, then confirm via inline button.
 
 - `/remark [new-remark]`: Set or clear a WeChat friend's remark (`-` or `clear` to remove; bare `/remark` enters prompt mode; private chat supports `/remark <friend-wxid> <new-remark>`). Automatically syncs local contact cache and bound Telegram group title.
+- `/nick [new-nickname]`: Set or clear **your own display name inside the bound WeChat group** (`-` or `clear` to reset to your default WeChat nickname; bare `/nick` enters prompt mode; private chat supports `/nick <roomId@chatroom> <new-nickname>`; requires `wx2tg-server:v6.0.42+`).
 
 - `/at [query] [message]`: Send native WeChat `@` mentions in a bound WeChat group. Supports an interactive multi-select paginated picker (`/at` or `/at query`), one-step `/at name message`, reply-to-member `/at message` or `@ message`, and direct inline `@nickname message` (with disambiguation buttons on duplicate names and an `👌` reaction confirmation on delivery).
 

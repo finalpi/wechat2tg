@@ -99,6 +99,11 @@ import {
     setWechatFriendRemark,
 } from '../service/WechatFriendRemarkService'
 import {
+    GroupNicknameError,
+    isEditableGroupChatId,
+    setWechatGroupNickname,
+} from '../service/WechatGroupNicknameService'
+import {
     buildWechatMentionPayload,
     extractReplyMentionBody,
     filterGroupMembers,
@@ -1859,6 +1864,12 @@ export class TelegramBotClient extends AbstractClient {
         expiresAt: number
     }>
 
+    private pendingGroupNickPrompts?: Map<string, {
+        chatRoomId: string
+        groupName: string
+        expiresAt: number
+    }>
+
     private pendingAtPickers?: Map<string, {
         chatId: number
         threadId?: number
@@ -1943,6 +1954,9 @@ export class TelegramBotClient extends AbstractClient {
                 return
             }
             if (await this.consumePendingRemarkPrompt(ctx, rawText)) {
+                return
+            }
+            if (await this.consumePendingGroupNickPrompt(ctx, rawText)) {
                 return
             }
             if (await this.consumePendingFollowPrompt(ctx, {text: rawText})) {
@@ -3246,6 +3260,10 @@ export class TelegramBotClient extends AbstractClient {
             await this.handleRemarkCommand(ctx, String((ctx as any).payload || '').trim())
         })
 
+        bot.command('nick', async ctx => {
+            await this.handleGroupNickCommand(ctx, String((ctx as any).payload || '').trim())
+        })
+
         bot.command('at', async ctx => {
             await this.handleAtCommand(ctx, String((ctx as any).payload || '').trim())
         })
@@ -4004,6 +4022,150 @@ export class TelegramBotClient extends AbstractClient {
             const msg = e instanceof FriendRemarkError ? e.message : String(e?.message || e)
             this.logger.warn('修改好友备注失败:', safeErrorDetails(e))
             await ctx.reply(`修改好友备注失败：${FormatUtils.escapeHtml(msg)}`, {
+                ...replyOpts,
+                parse_mode: 'HTML',
+            })
+        }
+    }
+
+    private prunePendingGroupNickPrompts(now = Date.now()) {
+        if (!this.pendingGroupNickPrompts) return
+        for (const [key, entry] of this.pendingGroupNickPrompts) {
+            if (entry.expiresAt <= now) this.pendingGroupNickPrompts.delete(key)
+        }
+        while (this.pendingGroupNickPrompts.size > 50) {
+            const oldest = this.pendingGroupNickPrompts.keys().next().value
+            if (!oldest) break
+            this.pendingGroupNickPrompts.delete(oldest)
+        }
+    }
+
+    private async resolveGroupDisplayName(chatRoomId: string): Promise<string> {
+        try {
+            const bound = await this.bindGroupService.getByWxId(chatRoomId)
+            const name = String(bound?.name || bound?.alias || '').trim()
+            if (name) return name
+        } catch {
+            // Fall back to chatRoomId.
+        }
+        return chatRoomId
+    }
+
+    private async startGroupNickPrompt(ctx: Context, chatRoomId: string, groupName: string, replyOpts: any) {
+        this.pendingGroupNickPrompts ??= new Map()
+        this.prunePendingGroupNickPrompts()
+        const key = this.followPromptKey(ctx)
+        this.pendingGroupNickPrompts.set(key, {
+            chatRoomId,
+            groupName,
+            expiresAt: Date.now() + 10 * 60 * 1000,
+        })
+        await ctx.reply(
+            `请直接发送你在群 <b>${FormatUtils.escapeHtml(groupName)}</b> 内的新昵称（发送 <code>-</code> 清空自定义昵称，发送 <code>/cancel</code> 取消）。`,
+            {...replyOpts, parse_mode: 'HTML'},
+        )
+    }
+
+    private async consumePendingGroupNickPrompt(ctx: Context, rawText: string): Promise<boolean> {
+        this.prunePendingGroupNickPrompts()
+        const key = this.followPromptKey(ctx)
+        const pending = this.pendingGroupNickPrompts?.get(key)
+        if (!pending) return false
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        const trimmed = rawText.trim()
+        if (/^\/cancel(?:@[a-zA-Z0-9_]+)?$/i.test(trimmed)) {
+            this.pendingGroupNickPrompts.delete(key)
+            await ctx.reply('已取消修改群内昵称。', replyOpts)
+            return true
+        }
+        if (trimmed.startsWith('/')) {
+            this.pendingGroupNickPrompts.delete(key)
+            return false
+        }
+        this.pendingGroupNickPrompts.delete(key)
+        await this.applyGroupNickname(ctx, pending.chatRoomId, pending.groupName, trimmed, replyOpts)
+        return true
+    }
+
+    private async handleGroupNickCommand(ctx: Context, rawArgs: string) {
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) {
+            await ctx.reply(this.i18n.t('login.please_login_wx'), replyOpts)
+            return
+        }
+        const bound = await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId)
+        let targetRoomId = ''
+        let nickInput = rawArgs.trim()
+
+        if (bound) {
+            if (bound.type !== 1 || !isEditableGroupChatId(bound.wxId)) {
+                await ctx.reply('仅支持在微信群聊对应的 Telegram 群组/话题中修改自己在群内的昵称。', replyOpts)
+                return
+            }
+            targetRoomId = bound.wxId
+        } else if (nickInput) {
+            const firstSpace = nickInput.search(/\s/)
+            if (firstSpace > 0) {
+                const candidate = nickInput.slice(0, firstSpace).trim()
+                if (isEditableGroupChatId(candidate)) {
+                    targetRoomId = candidate
+                    nickInput = nickInput.slice(firstSpace + 1).trim()
+                }
+            } else if (isEditableGroupChatId(nickInput)) {
+                targetRoomId = nickInput
+                nickInput = ''
+            }
+        }
+
+        if (!targetRoomId) {
+            await ctx.reply(
+                '请在微信群聊对应的 Telegram 群组/话题中使用 <code>/nick 新昵称</code>（传 <code>-</code> 清空），或直接发送 <code>/nick</code> 进入输入模式；\n也可在私聊中使用 <code>/nick 群ID@chatroom 新昵称</code>。',
+                {...replyOpts, parse_mode: 'HTML'},
+            )
+            return
+        }
+
+        const groupName = await this.resolveGroupDisplayName(targetRoomId)
+        if (!nickInput) {
+            await this.startGroupNickPrompt(ctx, targetRoomId, groupName, replyOpts)
+            return
+        }
+
+        this.pendingGroupNickPrompts?.delete(this.followPromptKey(ctx))
+        await this.applyGroupNickname(ctx, targetRoomId, groupName, nickInput, replyOpts)
+    }
+
+    private async applyGroupNickname(ctx: Context, chatRoomId: string, groupName: string, rawNickname: string, replyOpts: any) {
+        try {
+            const result = await setWechatGroupNickname(chatRoomId, rawNickname)
+            const wxClient = TelegramBotClient.getSpyClient('wxClient')
+            try {
+                const wxRoom = await wxClient?.client?.Room?.find?.({id: chatRoomId})
+                if (wxRoom?.sync) {
+                    await wxRoom.sync().catch(() => undefined)
+                }
+            } catch {
+                // Best-effort puppet room sync.
+            }
+            try {
+                messageEvents.publish({type: 'contacts'})
+            } catch {
+                // Ignore if WebUI event bus is unavailable.
+            }
+
+            const statusLine = result.nickname
+                ? `✅ 已将你在群 <b>${FormatUtils.escapeHtml(groupName)}</b> 内的昵称修改为：<b>${FormatUtils.escapeHtml(result.nickname)}</b>`
+                : `✅ 已清空你在群 <b>${FormatUtils.escapeHtml(groupName)}</b> 内的自定义昵称（恢复为默认微信昵称）`
+            await ctx.reply(statusLine, {
+                ...replyOpts,
+                parse_mode: 'HTML',
+            })
+        } catch (e: any) {
+            const msg = e instanceof GroupNicknameError ? e.message : String(e?.message || e)
+            this.logger.warn('修改群内昵称失败:', safeErrorDetails(e))
+            await ctx.reply(`修改群内昵称失败：${FormatUtils.escapeHtml(msg)}`, {
                 ...replyOpts,
                 parse_mode: 'HTML',
             })
