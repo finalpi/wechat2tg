@@ -1715,6 +1715,10 @@ export class TelegramBotClient extends AbstractClient {
             }
         })
 
+        bot.action(/^gm:(remark|name|nick|refresh|cancel)$/, async ctx => {
+            await this.handleGroupPanelCallback(ctx, ctx.match[1] as 'remark' | 'name' | 'nick' | 'refresh' | 'cancel')
+        })
+
         bot.action(/^rmk:/, async ctx => {
             const wxId = ctx.match.input.slice(4).trim()
             const threadId = this.currentThread(ctx)
@@ -1895,6 +1899,13 @@ export class TelegramBotClient extends AbstractClient {
         expiresAt: number
     }>
 
+    private pendingGroupManagePrompts?: Map<string, {
+        kind: 'group_remark' | 'group_name' | 'group_nick'
+        roomWxId: string
+        panelMessageId?: number
+        expiresAt: number
+    }>
+
     private lastActiveGroupChatId?: number
 
     private pendingAtPickers?: Map<string, {
@@ -1983,6 +1994,9 @@ export class TelegramBotClient extends AbstractClient {
             // 识别文本类型
             const rawText = ctx.message.text
             if (await this.consumeInlineActionMessage(ctx)) {
+                return
+            }
+            if (await this.consumePendingGroupManagePrompt(ctx, rawText)) {
                 return
             }
             if (await this.consumePendingAtPrompt(ctx, rawText)) {
@@ -3294,6 +3308,15 @@ export class TelegramBotClient extends AbstractClient {
             await this.handleFollowOfficialCommand(ctx, String((ctx as any).payload || '').trim())
         })
 
+        bot.command('group', async ctx => {
+            await this.handleGroupPanelCommand(ctx, String((ctx as any).payload || '').trim())
+        })
+
+        bot.command('rename', async ctx => {
+            const nameArg = String((ctx as any).payload || '').trim()
+            await this.handleGroupPanelCommand(ctx, nameArg ? `name ${nameArg}` : '')
+        })
+
         bot.command('remark', async ctx => {
             await this.handleRemarkCommand(ctx, String((ctx as any).payload || '').trim())
         })
@@ -4380,10 +4403,29 @@ export class TelegramBotClient extends AbstractClient {
     ): Promise<void> {
         const threadId = this.currentThread(ctx)
         const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        const outcome = await this.executeGroupManageAction(kind, roomWxId, rawValue)
+        if (outcome.ok && outcome.statusLine) {
+            await deliverRichCard(ctx, {html: outcome.statusLine}, {threadId})
+        } else {
+            await ctx.reply(`❌ 操作失败：${FormatUtils.escapeHtml(outcome.errorMessage || '未知错误')}`, {...replyOpts, parse_mode: 'HTML'})
+        }
+    }
+
+    private async executeGroupManageAction(
+        kind: 'group_remark' | 'group_name' | 'group_nick',
+        roomWxId: string,
+        rawValue: string,
+    ): Promise<{
+        ok: boolean
+        statusLine?: string
+        errorMessage?: string
+        overrides?: {actualName?: string; remark?: string; myNick?: string}
+    }> {
         try {
             let statusLine = ''
             let newRemark: string | undefined
             let newName: string | undefined
+            let newNick: string | undefined
             if (kind === 'group_remark') {
                 const res = await setWechatGroupRemark(roomWxId, rawValue)
                 newRemark = res.remark
@@ -4396,6 +4438,7 @@ export class TelegramBotClient extends AbstractClient {
                 statusLine = `✅ 群实际名称已更新为：<b>${FormatUtils.escapeHtml(res.name)}</b>`
             } else {
                 const res = await setWechatGroupSelfNickname(roomWxId, rawValue)
+                newNick = res.nickname
                 statusLine = res.nickname
                     ? `✅ 我在本群的昵称已更新为：<b>${FormatUtils.escapeHtml(res.nickname)}</b>`
                     : '✅ 已清空我在本群的昵称'
@@ -4412,10 +4455,11 @@ export class TelegramBotClient extends AbstractClient {
                 }
                 try {
                     const bindItem = await this.bindGroupService.getByWxId(roomWxId)
-                    if (bindItem && bindItem.type === 1 && !bindItem.threadId && !await this.bindGroupService.isManagedForum(bindItem.chatId)) {
+                    if (bindItem && bindItem.type === 1) {
                         if (newRemark !== undefined) bindItem.alias = newRemark
                         if (newName !== undefined) bindItem.name = newName
-                        const userMtpClient = TelegramBotClient.getSpyClient('userMTPClient')?.client
+                        const canSyncTgGroup = !bindItem.threadId && !await this.bindGroupService.isManagedForum(bindItem.chatId)
+                        const userMtpClient = canSyncTgGroup ? TelegramBotClient.getSpyClient('userMTPClient')?.client : undefined
                         if (userMtpClient) {
                             const telegramGroupOperateService = new TelegramGroupOperateService(this.bindGroupService, userMtpClient)
                             await telegramGroupOperateService.updateGroup(bindItem)
@@ -4435,15 +4479,252 @@ export class TelegramBotClient extends AbstractClient {
             }
 
             const syncNote = groupSynced ? '\n已同步更新绑定的 Telegram 群名称。' : ''
-            await deliverRichCard(ctx, {html: `${statusLine}${syncNote}`}, {threadId})
+            return {
+                ok: true,
+                statusLine: `${statusLine}${syncNote}`,
+                overrides: {
+                    ...(newName !== undefined ? {actualName: newName} : {}),
+                    ...(newRemark !== undefined ? {remark: newRemark} : {}),
+                    ...(newNick !== undefined ? {myNick: newNick} : {}),
+                },
+            }
         } catch (e: any) {
             const msg = e instanceof GroupManageError ? e.message : String(e?.message || e)
             this.logger?.warn('修改微信群信息失败:', safeErrorDetails(e))
-            await ctx.reply(`❌ 操作失败：${FormatUtils.escapeHtml(msg)}`, {
-                ...replyOpts,
+            return {ok: false, errorMessage: msg}
+        }
+    }
+
+    private prunePendingGroupManagePrompts(now = Date.now()) {
+        if (!this.pendingGroupManagePrompts) return
+        for (const [k, v] of this.pendingGroupManagePrompts) {
+            if (v.expiresAt <= now) this.pendingGroupManagePrompts.delete(k)
+        }
+        while (this.pendingGroupManagePrompts.size > 50) {
+            const oldest = this.pendingGroupManagePrompts.keys().next().value
+            if (!oldest) break
+            this.pendingGroupManagePrompts.delete(oldest)
+        }
+    }
+
+    private async buildGroupPanelCard(
+        binding: BindGroup,
+        statusBanner?: string,
+        overrides?: {actualName?: string; remark?: string; myNick?: string},
+    ): Promise<{html: string; reply_markup: {inline_keyboard: Array<Array<Record<string, unknown>>>}}> {
+        const roomWxId = binding.wxId
+        let actualName = overrides?.actualName !== undefined ? overrides.actualName : String(binding.name || '').trim()
+        let remark = overrides?.remark !== undefined ? overrides.remark : String(binding.alias || '').trim()
+        try {
+            const rooms = await WxRoomRepository.getInstance().getAll()
+            const stored = rooms.find(r => r.chatroomId === roomWxId)
+            if (overrides?.actualName === undefined && stored?.nickName) actualName = stored.nickName
+            if (overrides?.remark === undefined && stored?.remark !== undefined && !remark) remark = String(stored.remark || '').trim()
+        } catch {
+            // Fall back to binding metadata.
+        }
+        let myNick = overrides?.myNick !== undefined ? overrides.myNick : ''
+        if (overrides?.myNick === undefined) {
+            try {
+                const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined
+                const selfWxId = wxClient?.wxInfo?.wxid || ''
+                if (selfWxId) {
+                    const members = await this.getDirectoryMembers().members(roomWxId).catch(() => [] as GroupMember[])
+                    const me = members.find(m => m.wxId === selfWxId)
+                    myNick = String(me?.displayName || '').trim()
+                }
+            } catch {
+                // Best-effort own group nickname lookup.
+            }
+        }
+
+        const displayTitle = remark || actualName || roomWxId
+        const prefix = inlineRoomPrefix(binding.id, roomWxId)
+        const sections: string[] = [
+            `<b>${FormatUtils.escapeHtml(displayTitle)} · 微信群管理</b>`,
+        ]
+        if (statusBanner) {
+            sections.push(`<blockquote>${statusBanner}</blockquote>`)
+        }
+        sections.push([
+            `群实际名称：<code>${FormatUtils.escapeHtml(actualName || '未命名群聊')}</code>`,
+            `群备注：<code>${FormatUtils.escapeHtml(remark || '未设置')}</code>`,
+            `我的群昵称：<code>${FormatUtils.escapeHtml(myNick || '默认微信昵称')}</code>`,
+            `微信群 ID：<code>${FormatUtils.escapeHtml(roomWxId)}</code>`,
+        ].join('\n'))
+        sections.push('<i>点下方按钮可直接修改，或点「⚡ 快捷 @ 群成员」带当前群参数选人；可将此卡片置顶随时使用。</i>')
+
+        const rows: Array<Array<Record<string, unknown>>> = []
+        if (prefix) {
+            rows.push([{text: '⚡ 快捷 @ 群成员', switch_inline_query_current_chat: `${prefix} `}])
+        }
+        rows.push([
+            {text: '✏️ 改群备注', callback_data: 'gm:remark'},
+            {text: '🏷 改群实际名称', callback_data: 'gm:name'},
+        ])
+        rows.push([
+            {text: '🪪 改我的群昵称', callback_data: 'gm:nick'},
+            {text: '🔄 刷新信息', callback_data: 'gm:refresh'},
+        ])
+        return {
+            html: sections.join('\n\n'),
+            reply_markup: {inline_keyboard: rows},
+        }
+    }
+
+    private async handleGroupPanelCommand(ctx: Context, rawArgs: string): Promise<void> {
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) {
+            await ctx.reply(this.i18n.t('login.please_login_wx'), replyOpts)
+            return
+        }
+        const bound = await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId)
+        if (!bound?.wxId) {
+            await ctx.reply('请在已绑定的微信群或好友聊天中使用 /group。', replyOpts)
+            return
+        }
+        // In a 1-on-1 friend chat, show a clean rich remark card instead of failing.
+        if (bound.type === 0 && isEditableFriendWxId(bound.wxId)) {
+            const displayName = await this.resolveFriendDisplayName(bound.wxId)
+            const remarkCb = buildRemarkCallbackData(bound.wxId)
+            await deliverRichCard(ctx, {
+                html: [
+                    `<b>${FormatUtils.escapeHtml(displayName)} · 好友管理</b>`,
+                    [
+                        `当前备注：<code>${FormatUtils.escapeHtml(bound.alias || '未设置')}</code>`,
+                        `微信 ID：<code>${FormatUtils.escapeHtml(bound.wxId)}</code>`,
+                    ].join('\n'),
+                    '<i>点击下方按钮可修改或清空好友备注。</i>',
+                ].join('\n\n'),
+                ...(remarkCb ? {reply_markup: {inline_keyboard: [[{text: '✏️ 修改好友备注', callback_data: remarkCb}]]}} : {}),
+            }, {threadId})
+            return
+        }
+        if (bound.type !== 1 || !isEditableRoomWxId(bound.wxId)) {
+            await ctx.reply('当前聊天不支持群管理面板（请在已绑定的微信群中使用）。', replyOpts)
+            return
+        }
+
+        // Optional direct shorthand: /group name <新群名> | /group remark <新备注> | /group nick <新昵称>
+        const args = rawArgs.trim()
+        if (args) {
+            const m = args.match(/^(remark|备注|name|群名|nick|群昵称)\s+([\s\S]+)$/i)
+            if (m) {
+                const kw = m[1].toLowerCase()
+                const val = m[2].trim()
+                const kind: 'group_remark' | 'group_name' | 'group_nick' =
+                    (kw === 'remark' || kw === '备注') ? 'group_remark'
+                        : (kw === 'name' || kw === '群名') ? 'group_name' : 'group_nick'
+                const outcome = await this.executeGroupManageAction(kind, bound.wxId, val)
+                if (outcome.ok && outcome.statusLine) {
+                    const refreshed = await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId) || bound
+                    const card = await this.buildGroupPanelCard(refreshed, outcome.statusLine, outcome.overrides)
+                    await deliverRichCard(ctx, card, {threadId})
+                } else {
+                    await ctx.reply(`❌ 操作失败：${FormatUtils.escapeHtml(outcome.errorMessage || '未知错误')}`, {...replyOpts, parse_mode: 'HTML'})
+                }
+                return
+            }
+        }
+
+        const card = await this.buildGroupPanelCard(bound)
+        await deliverRichCard(ctx, card, {threadId})
+    }
+
+    private async handleGroupPanelCallback(
+        ctx: Context,
+        action: 'remark' | 'name' | 'nick' | 'refresh' | 'cancel',
+    ): Promise<void> {
+        const threadId = this.currentThread(ctx)
+        if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) {
+            await ctx.answerCbQuery(this.i18n.t('login.please_login_wx'), {show_alert: true}).catch(() => undefined)
+            return
+        }
+        const bound = await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId)
+        if (!bound || bound.type !== 1 || !isEditableRoomWxId(bound.wxId)) {
+            await ctx.answerCbQuery('当前聊天未绑定微信群', {show_alert: true}).catch(() => undefined)
+            return
+        }
+        const key = this.followPromptKey(ctx)
+        if (action === 'cancel' || action === 'refresh') {
+            this.pendingGroupManagePrompts?.delete(key)
+            const card = await this.buildGroupPanelCard(bound, action === 'refresh' ? '<i>已刷新最新群信息</i>' : undefined)
+            await deliverRichCard(ctx, card, {edit: true, threadId})
+            await ctx.answerCbQuery(action === 'refresh' ? '已刷新' : '已取消').catch(() => undefined)
+            return
+        }
+
+        const kindMap = {
+            remark: {kind: 'group_remark' as const, title: '✏️ 修改群备注', hint: '请直接发送新的群备注（发送 <code>-</code> 清空，仅自己可见）。'},
+            name: {kind: 'group_name' as const, title: '🏷 修改群实际名称', hint: '请直接发送新的群实际名称（群内所有人可见）。'},
+            nick: {kind: 'group_nick' as const, title: '🪪 修改我的群昵称', hint: '请直接发送你在本群的新昵称（发送 <code>-</code> 恢复默认）。'},
+        }[action]
+
+        this.pendingGroupManagePrompts ??= new Map()
+        this.prunePendingGroupManagePrompts()
+        const panelMessageId = Number((ctx.callbackQuery?.message as any)?.message_id || 0) || undefined
+        this.pendingGroupManagePrompts.set(key, {
+            kind: kindMap.kind,
+            roomWxId: bound.wxId,
+            panelMessageId,
+            expiresAt: Date.now() + 10 * 60 * 1000,
+        })
+
+        const groupTitle = bound.alias || bound.name || bound.wxId
+        await deliverRichCard(ctx, {
+            html: [
+                `<b>${kindMap.title}</b>`,
+                kindMap.hint,
+                `<i>目标群：${FormatUtils.escapeHtml(groupTitle)}</i>`,
+            ].join('\n\n'),
+            reply_markup: {inline_keyboard: [[{text: '❌ 取消并返回', callback_data: 'gm:cancel'}]]},
+        }, {edit: true, threadId})
+        await ctx.answerCbQuery('请在输入框发送新名称').catch(() => undefined)
+    }
+
+    private async consumePendingGroupManagePrompt(ctx: Context, rawText: string): Promise<boolean> {
+        this.prunePendingGroupManagePrompts()
+        const key = this.followPromptKey(ctx)
+        const pending = this.pendingGroupManagePrompts?.get(key)
+        if (!pending) return false
+        const threadId = this.currentThread(ctx)
+        const trimmed = rawText.trim()
+        if (/^\/cancel(?:@[a-zA-Z0-9_]+)?$/i.test(trimmed)) {
+            this.pendingGroupManagePrompts.delete(key)
+            const bound = await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId)
+            if (bound?.type === 1 && pending.panelMessageId) {
+                const card = await this.buildGroupPanelCard(bound)
+                await deliverRichCard(ctx, card, {edit: true, messageId: pending.panelMessageId, threadId})
+            }
+            return true
+        }
+        if (trimmed.startsWith('/')) {
+            this.pendingGroupManagePrompts.delete(key)
+            return false
+        }
+        this.pendingGroupManagePrompts.delete(key)
+        const outcome = await this.executeGroupManageAction(pending.kind, pending.roomWxId, trimmed)
+        const bound = await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId)
+        if (bound?.type === 1 && isEditableRoomWxId(bound.wxId)) {
+            const banner = outcome.ok && outcome.statusLine
+                ? outcome.statusLine
+                : `❌ 操作失败：${FormatUtils.escapeHtml(outcome.errorMessage || '未知错误')}`
+            const card = await this.buildGroupPanelCard(bound, banner, outcome.ok ? outcome.overrides : undefined)
+            await deliverRichCard(ctx, card, {
+                edit: Boolean(pending.panelMessageId),
+                messageId: pending.panelMessageId,
+                threadId,
+            })
+        } else if (outcome.ok && outcome.statusLine) {
+            await deliverRichCard(ctx, {html: outcome.statusLine}, {threadId})
+        } else {
+            await ctx.reply(`❌ 操作失败：${FormatUtils.escapeHtml(outcome.errorMessage || '未知错误')}`, {
+                ...(threadId ? {message_thread_id: threadId} : {}),
                 parse_mode: 'HTML',
             })
         }
+        return true
     }
 
     private followPromptKey(ctx: Context): string {

@@ -144,6 +144,7 @@ test('TelegramBotClient handles owner-only inline_query and executes via_bot @me
       '../util/TelegramTopicUtils': require('../dist/util/TelegramTopicUtils'),
       '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
       '../util/TelegramRichCard': require('../dist/util/TelegramRichCard'),
+      '../service/WechatVoiceButton': {voiceClickHandler: () => noop},
       '../util/FormatUtils': require('../dist/util/FormatUtils'),
       '../util/SafeError': {safeErrorDetails: e => String(e)},
       '../service/TelegramGroupMentionService': require('../dist/service/TelegramGroupMentionService'),
@@ -274,4 +275,176 @@ test('TelegramBotClient handles owner-only inline_query and executes via_bot @me
   assert.equal(forwarded.length, 1, 'inline group management messages must never be forwarded to WeChat')
   assert.equal(savedBindings.at(-1).alias, '核心研发群')
   assert.equal(savedBindings.at(-1).name, '后端核心群')
+})
+
+test('TelegramBotClient /group unified rich-text panel supports inline @ shortcut and in-place remark/name/nick editing', async () => {
+  const noop = () => undefined
+  const forwarded = []
+  const manageCalls = []
+  const savedBindings = []
+  const apiCalls = []
+
+  const roomBinding = {id: 12, chatId: -10012, wxId: '12@chatroom', name: '研发群', alias: '旧备注', type: 1, isReceive: true, isForwardOthers: true}
+  const friendBinding = {id: 15, chatId: -10015, wxId: 'wxid_alice', name: 'Alice', alias: '阿丽', type: 0, isReceive: true, isForwardOthers: true}
+  const wxClient = {
+    hasReady: true,
+    hasLogin: true,
+    wxInfo: {wxid: 'wxid_me'},
+    sendMessage: async m => {forwarded.push(m); return true},
+    client: {Room: {find: async () => null}},
+  }
+  const telegram = {
+    callApi: async (method, payload) => {
+      apiCalls.push({method, payload})
+      return {message_id: payload.message_id || 900}
+    },
+  }
+
+  const richCardExports = {}
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist/util/TelegramRichCard.js'), 'utf8'), {
+    exports: richCardExports, console, Buffer, process,
+    require: name => ({
+      './TelegramPresentation': {telegramDisplay: {allows: () => true}},
+      './TelegramArticleMessage': require('../dist/util/TelegramArticleMessage'),
+      './DirectoryPageDelivery': require('../dist/util/DirectoryPageDelivery'),
+    }[name] || require(name)),
+  })
+
+  const exports = {}
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist/client/TelegramBotClient.js'), 'utf8'), {
+    exports, console, Buffer, process, setTimeout, clearTimeout, setInterval, clearInterval, URL,
+    require: name => ({
+      telegraf: {Markup},
+      'telegraf/filters': {message: kind => `message:${kind}`},
+      '../base/BaseClient': {AbstractClient: class {static getSpyClient(k) {return k === 'wxClient' ? wxClient : k === 'botClient' ? {client: {telegram}} : undefined}}},
+      '../util/TelegramTopicUtils': require('../dist/util/TelegramTopicUtils'),
+      '../util/TelegramPresentation': {telegramDisplay: {allows: () => true}},
+      '../util/TelegramRichCard': richCardExports,
+      '../service/WechatVoiceButton': {voiceClickHandler: () => noop},
+      '../util/FormatUtils': require('../dist/util/FormatUtils'),
+      '../util/SafeError': {safeErrorDetails: e => String(e)},
+      '../service/TelegramGroupMentionService': require('../dist/service/TelegramGroupMentionService'),
+      '../service/TelegramInlineService': require('../dist/service/TelegramInlineService'),
+      '../service/TelegramCommandHelper': {setCommand: noop, setSimpleCommandHandler: noop},
+      '../service/WechatGroupManageService': {
+        GroupManageError,
+        isEditableRoomWxId,
+        setWechatGroupRemark: async (roomWxId, raw) => {manageCalls.push(['remark', roomWxId, raw]); return {roomWxId, remark: raw === '-' ? '' : raw}},
+        setWechatGroupName: async (roomWxId, raw) => {manageCalls.push(['name', roomWxId, raw]); return {roomWxId, name: raw}},
+        setWechatGroupSelfNickname: async (roomWxId, raw) => {manageCalls.push(['nick', roomWxId, raw]); return {roomWxId, nickname: raw === '-' ? '' : raw}},
+      },
+      '../service/WechatFriendRemarkService': require('../dist/service/WechatFriendRemarkService'),
+      '../repository/WxRoomRepository': {WxRoomRepository: {getInstance: () => ({getAll: async () => []})}},
+      '../webui/mentions': {
+        createGroupMentionService: () => ({
+          members: async () => [{wxId: 'wxid_me', name: 'Me', nickname: 'Me', displayName: '群主昵称', hasAvatar: false}],
+        }),
+      },
+      '../webui/message-events': {messageEvents: {publish: noop}},
+      '../i18n': {getInstance: () => ({t: k => k, getLanguage: () => 'zh-CN'})},
+    }[name] || {}),
+  })
+
+  const client = Object.create(exports.TelegramBotClient.prototype)
+  Object.assign(client, {
+    i18n: {t: k => k, getLanguage: () => 'zh-CN'},
+    logger: {info: noop, warn: noop, error: noop, debug: noop},
+    configurationService: {getConfig: async () => ({chatId: 777})},
+    bindGroupService: {
+      getAll: async () => [roomBinding, friendBinding],
+      getByWxId: async id => (id === '12@chatroom' ? roomBinding : undefined),
+      resolveTelegram: async chatId => (chatId === -10012 ? roomBinding : chatId === -10015 ? friendBinding : undefined),
+      createOrUpdate: async b => {savedBindings.push({...b})},
+      isManagedForum: async () => false,
+    },
+    resolveFriendDisplayName: async () => 'Alice',
+    client: {telegram},
+  })
+
+  const messageHandlers = new Map()
+  const actionHandlers = []
+  const bot = {
+    on: (ev, fn) => messageHandlers.set(ev, fn),
+    action: (pattern, fn) => actionHandlers.push({pattern, fn}),
+  }
+  client.onMessage(bot)
+  client.onBotAction(bot)
+  const gmAction = actionHandlers.find(h => typeof h.pattern?.test === 'function' && h.pattern.test('gm:remark'))
+  assert.ok(gmAction, 'gm:* callback handler must be registered')
+
+  // 1. /group renders native rich_message panel with inline @ button & gm:* buttons
+  await client.handleGroupPanelCommand({
+    chat: {id: -10012, type: 'supergroup'},
+    message: {message_id: 10},
+    telegram,
+    reply: async () => ({message_id: 11}),
+  }, '')
+  assert.equal(apiCalls[0].method, 'sendRichMessage')
+  assert.match(apiCalls[0].payload.rich_message.html, /旧备注 · 微信群管理/)
+  assert.match(apiCalls[0].payload.rich_message.html, /群主昵称/)
+  const kb = apiCalls[0].payload.reply_markup.inline_keyboard
+  assert.equal(kb[0][0].switch_inline_query_current_chat, '#12 ')
+  assert.deepEqual(Array.from(kb[1], b => b.callback_data), ['gm:remark', 'gm:name'])
+  assert.deepEqual(Array.from(kb[2], b => b.callback_data), ['gm:nick', 'gm:refresh'])
+
+  // 2. Click gm:remark -> edits same card in-place with cancel button; gm:cancel restores panel
+  const cbAnswers = []
+  await gmAction.fn({
+    chat: {id: -10012, type: 'supergroup'},
+    match: ['gm:remark', 'remark'],
+    callbackQuery: {message: {message_id: 900, chat: {id: -10012}}},
+    telegram,
+    answerCbQuery: async text => cbAnswers.push(text),
+  })
+  assert.equal(apiCalls[1].method, 'editMessageText')
+  assert.equal(apiCalls[1].payload.message_id, 900)
+  assert.match(apiCalls[1].payload.rich_message.html, /修改群备注/)
+  assert.equal(apiCalls[1].payload.reply_markup.inline_keyboard[0][0].callback_data, 'gm:cancel')
+
+  await gmAction.fn({
+    chat: {id: -10012, type: 'supergroup'},
+    match: ['gm:cancel', 'cancel'],
+    callbackQuery: {message: {message_id: 900, chat: {id: -10012}}},
+    telegram,
+    answerCbQuery: async text => cbAnswers.push(text),
+  })
+  assert.equal(apiCalls[2].method, 'editMessageText')
+  assert.match(apiCalls[2].payload.rich_message.html, /微信群管理/)
+
+  // 3. Click gm:name and send plain text -> calls SetChatRoomName, updates panel in-place, never forwards to WeChat
+  await gmAction.fn({
+    chat: {id: -10012, type: 'supergroup'},
+    match: ['gm:name', 'name'],
+    callbackQuery: {message: {message_id: 900, chat: {id: -10012}}},
+    telegram,
+    answerCbQuery: async text => cbAnswers.push(text),
+  })
+  await messageHandlers.get('message:text')({
+    from: {id: 777},
+    chat: {id: -10012, type: 'supergroup'},
+    botInfo: {id: 100},
+    telegram,
+    message: {message_id: 905, text: '新核心群名'},
+    reply: async () => ({message_id: 906}),
+  })
+  assert.deepEqual(manageCalls, [['name', '12@chatroom', '新核心群名']])
+  assert.equal(forwarded.length, 0, 'group manage prompt reply must never forward to WeChat')
+  assert.equal(savedBindings.at(-1).name, '新核心群名')
+  const updatedPanelCall = apiCalls.at(-1)
+  assert.equal(updatedPanelCall.method, 'editMessageText')
+  assert.equal(updatedPanelCall.payload.message_id, 900)
+  assert.match(updatedPanelCall.payload.rich_message.html, /群实际名称已更新为/)
+  assert.match(updatedPanelCall.payload.rich_message.html, /新核心群名/)
+
+  // 4. /group in a 1-on-1 friend chat shows rich friend remark card
+  await client.handleGroupPanelCommand({
+    chat: {id: -10015, type: 'supergroup'},
+    message: {message_id: 20},
+    telegram,
+    reply: async () => ({message_id: 21}),
+  }, '')
+  const friendCard = apiCalls.at(-1)
+  assert.equal(friendCard.method, 'sendRichMessage')
+  assert.match(friendCard.payload.rich_message.html, /Alice · 好友管理/)
+  assert.match(friendCard.payload.reply_markup.inline_keyboard[0][0].callback_data, /^rmk:/)
 })
