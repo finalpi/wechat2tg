@@ -1,0 +1,277 @@
+/* eslint-disable @typescript-eslint/no-var-requires */
+const {test} = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const vm = require('node:vm')
+const {Markup} = require('telegraf')
+
+const {
+  isEditableRoomWxId,
+  setWechatGroupRemark,
+  setWechatGroupName,
+  setWechatGroupSelfNickname,
+  GroupManageError,
+} = require('../dist/service/WechatGroupManageService')
+
+const {
+  parseInlineQuery,
+  resolveInlineTargetRooms,
+  buildGroupManageInlineResults,
+  buildMentionInlineResults,
+  buildInlineGroupShortcuts,
+  extractInlineActionFromMessage,
+} = require('../dist/service/TelegramInlineService')
+
+test('WechatGroupManageService validates room wxid and calls SetChatRoomRemarks / SetChatRoomName / SetNickname', async () => {
+  assert.equal(isEditableRoomWxId('48375430841@chatroom'), true)
+  assert.equal(isEditableRoomWxId('wxid_friend'), false)
+  assert.equal(isEditableRoomWxId('gh_official'), false)
+
+  const calls = []
+  const ok = async body => {
+    calls.push(body)
+    return {data: {Success: true, Code: 0, Data: {OplogRet: {Ret: [0]}}}}
+  }
+  const deps = {
+    getWxid: async () => 'wxid_me',
+    setChatRoomRemarks: ok,
+    setChatRoomName: ok,
+    setNickname: ok,
+  }
+
+  assert.deepEqual(await setWechatGroupRemark('100@chatroom', '核心研发群', deps), {roomWxId: '100@chatroom', remark: '核心研发群'})
+  assert.deepEqual(await setWechatGroupRemark('100@chatroom', '-', deps), {roomWxId: '100@chatroom', remark: ''})
+  assert.deepEqual(await setWechatGroupName('100@chatroom', '后端技术群', deps), {roomWxId: '100@chatroom', name: '后端技术群'})
+  assert.deepEqual(await setWechatGroupSelfNickname('100@chatroom', '老王', deps), {roomWxId: '100@chatroom', nickname: '老王'})
+  assert.deepEqual(await setWechatGroupSelfNickname('100@chatroom', 'clear', deps), {roomWxId: '100@chatroom', nickname: ''})
+
+  assert.deepEqual(calls, [
+    {Wxid: 'wxid_me', QID: '100@chatroom', Content: '核心研发群'},
+    {Wxid: 'wxid_me', QID: '100@chatroom', Content: ''},
+    {Wxid: 'wxid_me', QID: '100@chatroom', Content: '后端技术群'},
+    {Wxid: 'wxid_me', QID: '100@chatroom', Content: '老王'},
+    {Wxid: 'wxid_me', QID: '100@chatroom', Content: ''},
+  ])
+
+  await assert.rejects(() => setWechatGroupName('100@chatroom', '   ', deps), GroupManageError)
+  await assert.rejects(() => setWechatGroupRemark('wxid_friend', '测试', deps), GroupManageError)
+  await assert.rejects(
+    () => setWechatGroupName('100@chatroom', '失败测试', {
+      getWxid: async () => 'wxid_me',
+      setChatRoomName: async () => ({data: {Success: false, Code: -1, Message: '无权限修改群名称'}}),
+    }),
+    /无权限修改群名称/,
+  )
+})
+
+test('TelegramInlineService parses #groupRef queries, builds mention/manage cards, and round-trips via_bot entities', () => {
+  assert.deepEqual(parseInlineQuery('#12 张 帮我看下'), {kind: 'mention', groupRef: '12', rawText: '张 帮我看下'})
+  assert.deepEqual(parseInlineQuery('#12 备注 核心群'), {kind: 'group_remark', groupRef: '12', value: '核心群'})
+  assert.deepEqual(parseInlineQuery('#12 群名 新群聊'), {kind: 'group_name', groupRef: '12', value: '新群聊'})
+  assert.deepEqual(parseInlineQuery('#12 群昵称 小明'), {kind: 'group_nick', groupRef: '12', value: '小明'})
+  assert.deepEqual(parseInlineQuery('备注 -'), {kind: 'group_remark', groupRef: undefined, value: '-'})
+  assert.deepEqual(parseInlineQuery('all 下午开会'), {kind: 'mention', groupRef: undefined, rawText: 'all 下午开会'})
+
+  const rooms = [
+    {id: 10, chatId: -10010, wxId: '10@chatroom', name: '产品群', alias: ''},
+    {id: 12, chatId: -10012, wxId: '12@chatroom', name: '研发群', alias: '核心研发'},
+  ]
+  assert.deepEqual(resolveInlineTargetRooms(rooms, '12').map(r => r.wxId), ['12@chatroom'])
+  assert.deepEqual(resolveInlineTargetRooms(rooms, undefined, -10012).map(r => r.wxId), ['12@chatroom', '10@chatroom'])
+
+  const shortcuts = buildInlineGroupShortcuts(12, '12@chatroom')
+  assert.equal(shortcuts[0][0].switch_inline_query_current_chat, '#12 ')
+  assert.equal(shortcuts[0][1].switch_inline_query_current_chat, '#12 备注 ')
+  assert.equal(shortcuts[1][0].switch_inline_query_current_chat, '#12 群名 ')
+  assert.equal(shortcuts[1][1].switch_inline_query_current_chat, '#12 群昵称 ')
+
+  // Mention card with attached body & round-trip entity extraction
+  const members = [
+    {wxId: 'wxid_z1', name: '张伟', nickname: '阿伟', displayName: '张伟', hasAvatar: false},
+    {wxId: 'wxid_ls', name: '李四', nickname: '李四', displayName: '李四', hasAvatar: false},
+  ]
+  const mentionResults = buildMentionInlineResults([{room: rooms[1], members}], '张 帮我看下', 'wxid_me', true)
+  assert.equal(mentionResults.length, 1)
+  assert.equal(mentionResults[0].title, '@张伟 帮我看下')
+  const mentionHref = mentionResults[0].input_message_content.message_text.match(/href="([^"]+)"/)[1]
+  assert.deepEqual(
+    extractInlineActionFromMessage({text: '@张伟 帮我看下', entities: [{type: 'text_link', url: mentionHref}]}),
+    {kind: 'mention', targetWxId: 'wxid_z1', roomWxId: '12@chatroom', text: '@张伟 帮我看下'},
+  )
+
+  // Group remark card & round-trip entity extraction
+  const remarkResults = buildGroupManageInlineResults('group_remark', [rooms[1]], '新备注名称', '12')
+  assert.equal(remarkResults.length, 1)
+  assert.match(remarkResults[0].title, /修改「核心研发」群备注 → 新备注名称/)
+  const remarkHref = remarkResults[0].input_message_content.message_text.match(/href="([^"]+)"/)[1]
+  assert.deepEqual(
+    extractInlineActionFromMessage({text: '✏️ 修改「核心研发」群备注 → 新备注名称', entities: [{type: 'text_link', url: remarkHref}]}),
+    {kind: 'group_remark', roomWxId: '12@chatroom', value: '新备注名称'},
+  )
+})
+
+test('TelegramBotClient handles owner-only inline_query and executes via_bot @mention & group remark/name actions without forwarding', async () => {
+  const noop = () => undefined
+  const forwarded = []
+  const manageCalls = []
+  const savedBindings = []
+  const answered = []
+  const sent = []
+
+  const roomBinding = {id: 12, chatId: -10012, wxId: '12@chatroom', name: '研发群', alias: '', type: 1, isReceive: true, isForwardOthers: true}
+  const wxClient = {
+    hasReady: true,
+    hasLogin: true,
+    wxInfo: {wxid: 'wxid_me'},
+    sendMessage: async m => {forwarded.push(m); return true},
+    client: {Room: {find: async () => null}},
+  }
+  const telegram = new Proxy({}, {
+    get: (_, method) => async (...args) => {
+      sent.push({method, args})
+      return {message_id: 900}
+    },
+  })
+
+  const exports = {}
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist/client/TelegramBotClient.js'), 'utf8'), {
+    exports, console, Buffer, process, setTimeout, clearTimeout, setInterval, clearInterval, URL,
+    require: name => ({
+      telegraf: {Markup},
+      'telegraf/filters': {message: kind => `message:${kind}`},
+      '../base/BaseClient': {AbstractClient: class {static getSpyClient(k) {return k === 'wxClient' ? wxClient : k === 'botClient' ? {client: {telegram}} : undefined}}},
+      '../util/TelegramTopicUtils': require('../dist/util/TelegramTopicUtils'),
+      '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
+      '../util/TelegramRichCard': require('../dist/util/TelegramRichCard'),
+      '../util/FormatUtils': require('../dist/util/FormatUtils'),
+      '../util/SafeError': {safeErrorDetails: e => String(e)},
+      '../service/TelegramGroupMentionService': require('../dist/service/TelegramGroupMentionService'),
+      '../service/TelegramInlineService': require('../dist/service/TelegramInlineService'),
+      '../service/WechatGroupManageService': {
+        GroupManageError,
+        isEditableRoomWxId,
+        setWechatGroupRemark: async (roomWxId, raw) => {manageCalls.push(['remark', roomWxId, raw]); return {roomWxId, remark: raw === '-' ? '' : raw}},
+        setWechatGroupName: async (roomWxId, raw) => {manageCalls.push(['name', roomWxId, raw]); return {roomWxId, name: raw}},
+        setWechatGroupSelfNickname: async (roomWxId, raw) => {manageCalls.push(['nick', roomWxId, raw]); return {roomWxId, nickname: raw}},
+      },
+      '../service/WechatFriendRemarkService': require('../dist/service/WechatFriendRemarkService'),
+      '../webui/mentions': {
+        createGroupMentionService: () => ({
+          members: async () => [{wxId: 'wxid_z1', name: '张伟', nickname: '阿伟', displayName: '张伟', hasAvatar: false}],
+        }),
+      },
+      '../webui/message-events': {messageEvents: {publish: noop}},
+      '../i18n': {getInstance: () => ({t: k => k, getLanguage: () => 'zh-CN'})},
+    }[name] || {}),
+  })
+
+  const client = Object.create(exports.TelegramBotClient.prototype)
+  Object.assign(client, {
+    i18n: {t: k => k, getLanguage: () => 'zh-CN'},
+    logger: {info: noop, warn: noop, error: noop, debug: noop},
+    configurationService: {getConfig: async () => ({chatId: 777})},
+    bindGroupService: {
+      getAll: async () => [roomBinding],
+      getByWxId: async id => (id === '12@chatroom' ? roomBinding : undefined),
+      resolveTelegram: async chatId => (chatId === -10012 ? roomBinding : undefined),
+      createOrUpdate: async b => {savedBindings.push({...b})},
+      isManagedForum: async () => false,
+    },
+    client: {telegram},
+  })
+
+  const handlers = new Map()
+  const bot = {
+    on: (ev, fn) => handlers.set(ev, fn),
+    action: noop,
+  }
+  client.onMessage(bot)
+
+  // 1. Non-owner inline_query returns empty results (no data leak)
+  await handlers.get('inline_query')({
+    from: {id: 999},
+    inlineQuery: {query: '#12 张'},
+    answerInlineQuery: async (results, opts) => {answered.push({results, opts})},
+  })
+  assert.equal(answered[0].results.length, 0)
+  assert.equal(answered[0].opts.is_personal, true)
+
+  // 2. Owner inline_query for #12 张 帮我看下 returns exact member card
+  await handlers.get('inline_query')({
+    from: {id: 777},
+    inlineQuery: {query: '#12 张 帮我看下'},
+    answerInlineQuery: async (results, opts) => {answered.push({results, opts})},
+  })
+  assert.equal(answered[1].results.length, 1)
+  assert.equal(answered[1].results[0].title, '@张伟 帮我看下')
+  const mentionUrl = answered[1].results[0].input_message_content.message_text.match(/href="([^"]+)"/)[1]
+
+  // 3. Owner via_bot inline @ message sends real WeChat mention with At=wxid_z1 and no duplicate forwarding
+  await handlers.get('message:text')({
+    from: {id: 777},
+    chat: {id: -10012, type: 'supergroup'},
+    botInfo: {id: 100},
+    telegram,
+    message: {
+      message_id: 501,
+      text: '@张伟 帮我看下',
+      via_bot: {id: 100},
+      entities: [{type: 'text_link', url: mentionUrl}],
+    },
+    reply: async text => sent.push({method: 'reply', args: [text]}),
+  })
+  assert.equal(forwarded.length, 1)
+  assert.equal(forwarded[0].content, '@张伟 帮我看下')
+  assert.equal(forwarded[0].param.at, 'wxid_z1')
+  assert.equal(forwarded[0].param.mentionReactionMessageId, 501)
+
+  // 4. Owner inline_query for group remark & group name -> via_bot executes API and never forwards to WeChat
+  await handlers.get('inline_query')({
+    from: {id: 777},
+    inlineQuery: {query: '#12 备注 核心研发群'},
+    answerInlineQuery: async results => {answered.push({results})},
+  })
+  const remarkUrl = answered[2].results[0].input_message_content.message_text.match(/href="([^"]+)"/)[1]
+  await handlers.get('message:text')({
+    from: {id: 777},
+    chat: {id: -10012, type: 'supergroup'},
+    botInfo: {id: 100},
+    telegram,
+    message: {
+      message_id: 502,
+      text: '✏️ 修改「研发群」群备注 → 核心研发群',
+      via_bot: {id: 100},
+      entities: [{type: 'text_link', url: remarkUrl}],
+    },
+    reply: async text => sent.push({method: 'reply', args: [text]}),
+  })
+
+  await handlers.get('inline_query')({
+    from: {id: 777},
+    inlineQuery: {query: '#12 群名 后端核心群'},
+    answerInlineQuery: async results => {answered.push({results})},
+  })
+  const nameUrl = answered[3].results[0].input_message_content.message_text.match(/href="([^"]+)"/)[1]
+  await handlers.get('message:text')({
+    from: {id: 777},
+    chat: {id: -10012, type: 'supergroup'},
+    botInfo: {id: 100},
+    telegram,
+    message: {
+      message_id: 503,
+      text: '🏷 修改「核心研发群」群实际名称 → 后端核心群',
+      via_bot: {id: 100},
+      entities: [{type: 'text_link', url: nameUrl}],
+    },
+    reply: async text => sent.push({method: 'reply', args: [text]}),
+  })
+
+  assert.deepEqual(manageCalls, [
+    ['remark', '12@chatroom', '核心研发群'],
+    ['name', '12@chatroom', '后端核心群'],
+  ])
+  assert.equal(forwarded.length, 1, 'inline group management messages must never be forwarded to WeChat')
+  assert.equal(savedBindings.at(-1).alias, '核心研发群')
+  assert.equal(savedBindings.at(-1).name, '后端核心群')
+})

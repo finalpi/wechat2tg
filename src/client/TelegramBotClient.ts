@@ -113,6 +113,23 @@ import {
     memberSelectableList,
     resolveDirectGroupMentions,
 } from '../service/TelegramGroupMentionService'
+import {
+    GroupManageError,
+    isEditableRoomWxId,
+    setWechatGroupName,
+    setWechatGroupRemark,
+    setWechatGroupSelfNickname,
+} from '../service/WechatGroupManageService'
+import {
+    buildGroupManageInlineResults,
+    buildInlineGroupShortcuts,
+    buildMentionInlineResults,
+    extractInlineActionFromMessage,
+    inlineRoomPrefix,
+    parseInlineQuery,
+    resolveInlineTargetRooms,
+    type InlineBoundRoom,
+} from '../service/TelegramInlineService'
 import {ensureDefaultBotAvatar} from '../service/TelegramBotAvatar'
 import {handleTransferCallback} from '../service/TransferTelegram'
 import {installStickerCollection,STICKER_COLLECTION_UPDATES} from '../service/StickerCollectionTelegram'
@@ -1870,10 +1887,13 @@ export class TelegramBotClient extends AbstractClient {
         expiresAt: number
     }>
 
+    private lastActiveGroupChatId?: number
+
     private pendingAtPickers?: Map<string, {
         chatId: number
         threadId?: number
         wxId: string
+        bindGroupId?: number
         query: string
         members: GroupMember[]
         selected: Set<string>
@@ -1947,9 +1967,16 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     onMessage(bot: Telegraf) {
+        bot.on('inline_query', async ctx => {
+            await this.handleInlineQuery(ctx)
+        })
+
         bot.on(message('text'), async ctx => {
             // 识别文本类型
             const rawText = ctx.message.text
+            if (await this.consumeInlineActionMessage(ctx)) {
+                return
+            }
             if (await this.consumePendingAtPrompt(ctx, rawText)) {
                 return
             }
@@ -1966,6 +1993,9 @@ export class TelegramBotClient extends AbstractClient {
             const messageId = ctx.message.message_id
             const chatId = ctx.chat.id
             const exist = await this.bindGroupService.resolveTelegram(chatId, this.currentThread(ctx))
+            if (exist?.type === 1 && exist.wxId?.endsWith('@chatroom')) {
+                this.lastActiveGroupChatId = chatId
+            }
             // 处理等待用户输入的指令
             if (await this.dealWithCommand(ctx, rawText)) {
                 return
@@ -3310,6 +3340,8 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private buildAtPickerCard(ticketId: string, state: {
+        wxId?: string
+        bindGroupId?: number
         query: string
         members: GroupMember[]
         selected: Set<string>
@@ -3344,6 +3376,15 @@ export class TelegramBotClient extends AbstractClient {
             rows.push(nav)
         }
 
+        const inlinePrefix = inlineRoomPrefix(state.bindGroupId, state.wxId)
+        if (inlinePrefix) {
+            rows.push([
+                {text: '⚡ Inline 快捷 @', switch_inline_query_current_chat: `${inlinePrefix} `},
+                {text: '✏️ 改群备注', switch_inline_query_current_chat: `${inlinePrefix} 备注 `},
+                {text: '🏷 改群名称', switch_inline_query_current_chat: `${inlinePrefix} 群名 `},
+            ])
+        }
+
         const selectedCount = state.selected.size
         rows.push([
             Markup.button.callback(selectedCount > 0 ? `✍️ 下一步（已选 ${selectedCount} 人）` : '✍️ 选好了，输入消息', `atg:${ticketId}`),
@@ -3365,7 +3406,7 @@ export class TelegramBotClient extends AbstractClient {
         }
     }
 
-    private async openAtPicker(ctx: Context, wxId: string, members: GroupMember[], query: string, replyOpts: any) {
+    private async openAtPicker(ctx: Context, wxId: string, members: GroupMember[], query: string, replyOpts: any, bindGroupId?: number) {
         this.pendingAtPickers ??= new Map()
         this.prunePendingAtState()
         const ticketId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`
@@ -3373,6 +3414,7 @@ export class TelegramBotClient extends AbstractClient {
             chatId: ctx.chat.id,
             threadId: this.currentThread(ctx),
             wxId,
+            bindGroupId,
             query,
             members,
             selected: new Set<string>(),
@@ -3539,7 +3581,7 @@ export class TelegramBotClient extends AbstractClient {
         }
 
         if (!rawArgs) {
-            await this.openAtPicker(ctx, bound.wxId, selectable, '', replyOpts)
+            await this.openAtPicker(ctx, bound.wxId, selectable, '', replyOpts, bound.id)
             return
         }
 
@@ -3574,7 +3616,7 @@ export class TelegramBotClient extends AbstractClient {
                 })
                 return
             }
-            await this.openAtPicker(ctx, bound.wxId, filtered, token, replyOpts)
+            await this.openAtPicker(ctx, bound.wxId, filtered, token, replyOpts, bound.id)
             return
         }
 
@@ -3921,8 +3963,26 @@ export class TelegramBotClient extends AbstractClient {
         let remarkInput = rawArgs.trim()
 
         if (bound) {
+            if (bound.type === 1 && isEditableRoomWxId(bound.wxId)) {
+                if (remarkInput) {
+                    await this.applyGroupManageAction(ctx, 'group_remark', bound.wxId, remarkInput)
+                } else {
+                    const prefix = inlineRoomPrefix(bound.id, bound.wxId)
+                    const shortcuts = buildInlineGroupShortcuts(bound.id, bound.wxId)
+                    const title = FormatUtils.escapeHtml(bound.alias || bound.name || bound.wxId)
+                    await deliverRichCard(ctx, {
+                        html: [
+                            `<b>${title} · 群快捷操作</b>`,
+                            `点下方按钮即可在输入框自动带入当前群标识 <code>${FormatUtils.escapeHtml(prefix)}</code>，通过 Inline 模式快速 @ 成员或修改群备注 / 群实际名称 / 群昵称。`,
+                            `<i>也可直接发送 <code>/remark 新群备注</code>（传 <code>-</code> 清空）。</i>`,
+                        ].join('\n\n'),
+                        reply_markup: {inline_keyboard: shortcuts},
+                    }, {threadId})
+                }
+                return
+            }
             if (bound.type === 1 || !isEditableFriendWxId(bound.wxId)) {
-                await ctx.reply('仅支持修改普通微信好友的备注（不支持微信群或公众号）。', replyOpts)
+                await ctx.reply('仅支持修改普通微信好友的备注（不支持公众号）。', replyOpts)
                 return
             }
             targetWxId = bound.wxId
@@ -4166,6 +4226,204 @@ export class TelegramBotClient extends AbstractClient {
             const msg = e instanceof GroupNicknameError ? e.message : String(e?.message || e)
             this.logger.warn('修改群内昵称失败:', safeErrorDetails(e))
             await ctx.reply(`修改群内昵称失败：${FormatUtils.escapeHtml(msg)}`, {
+                ...replyOpts,
+                parse_mode: 'HTML',
+            })
+        }
+    }
+
+    private async handleInlineQuery(ctx: Context): Promise<void> {
+        const answer = (results: any[]) => ctx.answerInlineQuery(results, {cache_time: 0, is_personal: true}).catch(() => undefined)
+        try {
+            const ownerId = (await this.configurationService.getConfig())?.chatId
+            if (!ownerId || ctx.from?.id !== ownerId) {
+                await answer([])
+                return
+            }
+            const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined
+            if (!wxClient?.hasLogin) {
+                await answer([{
+                    type: 'article',
+                    id: 'wx-offline',
+                    title: '⚠️ 微信尚未登录',
+                    description: '请先在机器人私聊中发送 /login 登录微信',
+                    input_message_content: {
+                        message_text: '请先发送 /login 登录微信。',
+                        parse_mode: 'HTML',
+                        link_preview_options: {is_disabled: true},
+                    },
+                }])
+                return
+            }
+
+            const allBindings = await this.bindGroupService.getAll()
+            const rooms: InlineBoundRoom[] = (allBindings || [])
+                .filter(b => b && b.type === 1 && typeof b.wxId === 'string' && b.wxId.endsWith('@chatroom'))
+                .map(b => ({id: b.id, chatId: b.chatId, wxId: b.wxId, name: b.name || b.wxId, alias: b.alias || ''}))
+
+            const rawQuery = String((ctx as any).inlineQuery?.query ?? '')
+            const parsed = parseInlineQuery(rawQuery)
+            const targets = resolveInlineTargetRooms(rooms, parsed.groupRef, this.lastActiveGroupChatId)
+
+            if (parsed.kind === 'group_remark' || parsed.kind === 'group_name' || parsed.kind === 'group_nick') {
+                await answer(buildGroupManageInlineResults(parsed.kind, targets, parsed.value, parsed.groupRef))
+                return
+            }
+
+            if (!targets.length) {
+                await answer([{
+                    type: 'article',
+                    id: 'no-bound-rooms',
+                    title: parsed.groupRef ? `未找到匹配「#${parsed.groupRef}」的微信群` : '暂无已绑定的微信群',
+                    description: '请先绑定微信群后再使用 Inline @ 群成员',
+                    input_message_content: {
+                        message_text: '暂无匹配的已绑定微信群。',
+                        parse_mode: 'HTML',
+                        link_preview_options: {is_disabled: true},
+                    },
+                }])
+                return
+            }
+
+            const lockedSingleRoom = Boolean(parsed.groupRef && targets.length === 1)
+            const roomSlice = targets.slice(0, lockedSingleRoom ? 1 : 3)
+            const entries = await Promise.all(roomSlice.map(async room => {
+                const members = await this.getDirectoryMembers().members(room.wxId).catch(() => [] as GroupMember[])
+                return {room, members}
+            }))
+            const selfWxId = wxClient.wxInfo?.wxid || ''
+            await answer(buildMentionInlineResults(entries, parsed.rawText, selfWxId, lockedSingleRoom))
+        } catch (error) {
+            this.logger?.warn('Inline query failed:', safeErrorDetails(error))
+            await answer([])
+        }
+    }
+
+    private async consumeInlineActionMessage(ctx: Context): Promise<boolean> {
+        const msg = ctx.message as any
+        if (!msg?.via_bot) return false
+        if (ctx.botInfo?.id && msg.via_bot.id !== ctx.botInfo.id) return false
+        const action = extractInlineActionFromMessage(msg)
+        if (!action) return false
+
+        const ownerId = (await this.configurationService.getConfig())?.chatId
+        if (!ownerId || ctx.from?.id !== ownerId) {
+            return true
+        }
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined
+        if (!wxClient?.hasLogin) {
+            await ctx.reply(this.i18n.t('login.please_login_wx'), replyOpts)
+            return true
+        }
+
+        const bound = ctx.chat?.type?.includes('group')
+            ? await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId)
+            : undefined
+
+        if (action.kind === 'mention') {
+            if (!isMentionableWechatGroup(bound)) {
+                await ctx.reply('⚠️ 请在已绑定的微信群聊中使用 Inline @。', replyOpts)
+                return true
+            }
+            if (action.roomWxId && action.roomWxId !== bound.wxId) {
+                await ctx.reply('⚠️ 该 @ 目标不属于当前绑定的微信群，已取消发送。', replyOpts)
+                return true
+            }
+            this.lastActiveGroupChatId = ctx.chat.id
+            this.dispatchWechatMentionMessage(
+                ctx.chat.id,
+                threadId,
+                bound.wxId,
+                Number(msg.message_id || 0),
+                action.text,
+                action.targetWxId,
+            )
+            return true
+        }
+
+        if (bound && isEditableRoomWxId(bound.wxId) && action.roomWxId !== bound.wxId) {
+            await ctx.reply('⚠️ 该修改目标不属于当前绑定的微信群，已取消操作。', replyOpts)
+            return true
+        }
+        const targetRoomWxId = action.roomWxId || (bound?.type === 1 ? bound.wxId : '')
+        if (!isEditableRoomWxId(targetRoomWxId)) {
+            await ctx.reply('⚠️ 未找到有效的目标微信群。', replyOpts)
+            return true
+        }
+        await this.applyGroupManageAction(ctx, action.kind, targetRoomWxId, action.value)
+        return true
+    }
+
+    private async applyGroupManageAction(
+        ctx: Context,
+        kind: 'group_remark' | 'group_name' | 'group_nick',
+        roomWxId: string,
+        rawValue: string,
+    ): Promise<void> {
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        try {
+            let statusLine = ''
+            let newRemark: string | undefined
+            let newName: string | undefined
+            if (kind === 'group_remark') {
+                const res = await setWechatGroupRemark(roomWxId, rawValue)
+                newRemark = res.remark
+                statusLine = res.remark
+                    ? `✅ 群备注已更新为：<b>${FormatUtils.escapeHtml(res.remark)}</b>`
+                    : '✅ 已清空群备注'
+            } else if (kind === 'group_name') {
+                const res = await setWechatGroupName(roomWxId, rawValue)
+                newName = res.name
+                statusLine = `✅ 群实际名称已更新为：<b>${FormatUtils.escapeHtml(res.name)}</b>`
+            } else {
+                const res = await setWechatGroupSelfNickname(roomWxId, rawValue)
+                statusLine = res.nickname
+                    ? `✅ 我在本群的昵称已更新为：<b>${FormatUtils.escapeHtml(res.nickname)}</b>`
+                    : '✅ 已清空我在本群的昵称'
+            }
+
+            let groupSynced = false
+            if (kind === 'group_remark' || kind === 'group_name') {
+                const wxClient = TelegramBotClient.getSpyClient('wxClient')
+                try {
+                    const wxRoom = await wxClient?.client?.Room?.find?.({id: roomWxId})
+                    if (wxRoom?.sync) await wxRoom.sync().catch(() => undefined)
+                } catch {
+                    // Best-effort puppet room sync.
+                }
+                try {
+                    const bindItem = await this.bindGroupService.getByWxId(roomWxId)
+                    if (bindItem && bindItem.type === 1 && !bindItem.threadId && !await this.bindGroupService.isManagedForum(bindItem.chatId)) {
+                        if (newRemark !== undefined) bindItem.alias = newRemark
+                        if (newName !== undefined) bindItem.name = newName
+                        const userMtpClient = TelegramBotClient.getSpyClient('userMTPClient')?.client
+                        if (userMtpClient) {
+                            const telegramGroupOperateService = new TelegramGroupOperateService(this.bindGroupService, userMtpClient)
+                            await telegramGroupOperateService.updateGroup(bindItem)
+                            groupSynced = true
+                        } else {
+                            await this.bindGroupService.createOrUpdate(bindItem)
+                        }
+                    }
+                } catch (syncErr) {
+                    this.logger?.warn('修改群信息后同步 Telegram 群名称失败:', safeErrorDetails(syncErr))
+                }
+                try {
+                    messageEvents.publish({type: 'contacts'})
+                } catch {
+                    // Ignore if WebUI event bus is unavailable.
+                }
+            }
+
+            const syncNote = groupSynced ? '\n已同步更新绑定的 Telegram 群名称。' : ''
+            await deliverRichCard(ctx, {html: `${statusLine}${syncNote}`}, {threadId})
+        } catch (e: any) {
+            const msg = e instanceof GroupManageError ? e.message : String(e?.message || e)
+            this.logger?.warn('修改微信群信息失败:', safeErrorDetails(e))
+            await ctx.reply(`❌ 操作失败：${FormatUtils.escapeHtml(msg)}`, {
                 ...replyOpts,
                 parse_mode: 'HTML',
             })
