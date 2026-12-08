@@ -71,6 +71,26 @@ export function normalizeGroupNameInput(raw: string): string {
     return trimmed
 }
 
+async function invokeGroupApi(
+    call: (body: {Wxid: string; QID: string; Content: string}) => Promise<{data: any}>,
+    body: {Wxid: string; QID: string; Content: string},
+    endpointPath: string,
+): Promise<{data: any}> {
+    try {
+        return await call(body)
+    } catch (err: any) {
+        const msg = String(err?.message || '')
+        const status = Number(err?.response?.status || 0)
+        if (status === 404 || (err instanceof SyntaxError && /Unexpected token ['"]?</i.test(msg))) {
+            throw new GroupManageError(
+                'endpointUnsupported',
+                `当前 wx2tg-server 服务端未提供 ${endpointPath} 接口（404），请等待服务端支持或在微信客户端修改`,
+            )
+        }
+        throw err
+    }
+}
+
 /** Set or clear group remark (visible only to self). Pass `-` or `clear` to clear. */
 export async function setWechatGroupRemark(
     roomWxId: string,
@@ -84,7 +104,7 @@ export async function setWechatGroupRemark(
     const remark = normalizeGroupClearableInput(rawRemark, MAX_ROOM_REMARK_LENGTH, '群备注')
     const wxid = await (deps.getWxid ?? resolveDefaultWxid)()
     const call = deps.setChatRoomRemarks ?? (body => groupApi.SetChatRoomRemarks(body as any))
-    const res = await call({Wxid: wxid, QID: qid, Content: remark})
+    const res = await invokeGroupApi(call, {Wxid: wxid, QID: qid, Content: remark}, '/Group/SetChatRoomRemarks')
     assertGroupApiSuccess(res?.data, '修改群备注失败', 'setRemarkFailed')
     return {roomWxId: qid, remark}
 }
@@ -102,7 +122,7 @@ export async function setWechatGroupName(
     const name = normalizeGroupNameInput(rawName)
     const wxid = await (deps.getWxid ?? resolveDefaultWxid)()
     const call = deps.setChatRoomName ?? (body => groupApi.SetChatRoomName(body as any))
-    const res = await call({Wxid: wxid, QID: qid, Content: name})
+    const res = await invokeGroupApi(call, {Wxid: wxid, QID: qid, Content: name}, '/Group/SetChatRoomName')
     assertGroupApiSuccess(res?.data, '修改群实际名称失败', 'setNameFailed')
     return {roomWxId: qid, name}
 }
@@ -120,7 +140,7 @@ export async function setWechatGroupSelfNickname(
     const nickname = normalizeGroupClearableInput(rawNickname, MAX_ROOM_NICKNAME_LENGTH, '群昵称')
     const wxid = await (deps.getWxid ?? resolveDefaultWxid)()
     const call = deps.setNickname ?? (body => groupApi.SetNickname(body as any))
-    const res = await call({Wxid: wxid, QID: qid, Content: nickname})
+    const res = await invokeGroupApi(call, {Wxid: wxid, QID: qid, Content: nickname}, '/Group/SetNickname')
     assertGroupApiSuccess(res?.data, '修改我在本群的昵称失败', 'setNicknameFailed')
     return {roomWxId: qid, nickname}
 }

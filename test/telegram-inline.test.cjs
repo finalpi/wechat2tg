@@ -63,6 +63,13 @@ test('WechatGroupManageService validates room wxid and calls SetChatRoomRemarks 
     }),
     /无权限修改群名称/,
   )
+  await assert.rejects(
+    () => setWechatGroupSelfNickname('100@chatroom', '测试', {
+      getWxid: async () => 'wxid_me',
+      setNickname: async () => {throw new SyntaxError('Unexpected token \'<\', "\n<!DOCTYPE "... is not valid JSON')},
+    }),
+    /未提供 \/Group\/SetNickname 接口/,
+  )
 })
 
 test('TelegramInlineService parses #groupRef queries, builds mention/manage cards, and round-trips via_bot entities', () => {
@@ -381,11 +388,10 @@ test('TelegramBotClient /group unified rich-text panel supports inline @ shortcu
   }, '')
   assert.equal(apiCalls[0].method, 'sendRichMessage')
   assert.match(apiCalls[0].payload.rich_message.html, /旧备注 · 微信群管理/)
-  assert.match(apiCalls[0].payload.rich_message.html, /群主昵称/)
   const kb = apiCalls[0].payload.reply_markup.inline_keyboard
   assert.equal(kb[0][0].switch_inline_query_current_chat, '#12 ')
   assert.deepEqual(Array.from(kb[1], b => b.callback_data), ['gm:remark', 'gm:name'])
-  assert.deepEqual(Array.from(kb[2], b => b.callback_data), ['gm:nick', 'gm:refresh'])
+  assert.deepEqual(Array.from(kb[2], b => b.callback_data), ['gm:refresh'])
 
   // 2. Click gm:remark -> edits same card in-place with cancel button; gm:cancel restores panel
   const cbAnswers = []

@@ -4523,20 +4523,6 @@ export class TelegramBotClient extends AbstractClient {
         } catch {
             // Fall back to binding metadata.
         }
-        let myNick = overrides?.myNick !== undefined ? overrides.myNick : ''
-        if (overrides?.myNick === undefined) {
-            try {
-                const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined
-                const selfWxId = wxClient?.wxInfo?.wxid || ''
-                if (selfWxId) {
-                    const members = await this.getDirectoryMembers().members(roomWxId).catch(() => [] as GroupMember[])
-                    const me = members.find(m => m.wxId === selfWxId)
-                    myNick = String(me?.displayName || '').trim()
-                }
-            } catch {
-                // Best-effort own group nickname lookup.
-            }
-        }
 
         const displayTitle = remark || actualName || roomWxId
         const prefix = inlineRoomPrefix(binding.id, roomWxId)
@@ -4549,7 +4535,6 @@ export class TelegramBotClient extends AbstractClient {
         sections.push([
             `群实际名称：<code>${FormatUtils.escapeHtml(actualName || '未命名群聊')}</code>`,
             `群备注：<code>${FormatUtils.escapeHtml(remark || '未设置')}</code>`,
-            `我的群昵称：<code>${FormatUtils.escapeHtml(myNick || '默认微信昵称')}</code>`,
             `微信群 ID：<code>${FormatUtils.escapeHtml(roomWxId)}</code>`,
         ].join('\n'))
         sections.push('<i>点下方按钮可直接修改，或点「⚡ 快捷 @ 群成员」带当前群参数选人；可将此卡片置顶随时使用。</i>')
@@ -4563,7 +4548,6 @@ export class TelegramBotClient extends AbstractClient {
             {text: '🏷 改群实际名称', callback_data: 'gm:name'},
         ])
         rows.push([
-            {text: '🪪 改我的群昵称', callback_data: 'gm:nick'},
             {text: '🔄 刷新信息', callback_data: 'gm:refresh'},
         ])
         return {

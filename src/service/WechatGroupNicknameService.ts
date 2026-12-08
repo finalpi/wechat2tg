@@ -59,11 +59,24 @@ export async function setWechatGroupNickname(
     const nickname = normalizeGroupNicknameInput(rawNickname)
     const wxid = await (deps.getWxid ?? resolveDefaultWxid)()
     const callSetNickname = deps.setNickname ?? (body => groupApi.SetNickname(body as any))
-    const res = await callSetNickname({
-        Wxid: wxid,
-        QID: target,
-        Content: nickname,
-    })
+    let res: {data: any}
+    try {
+        res = await callSetNickname({
+            Wxid: wxid,
+            QID: target,
+            Content: nickname,
+        })
+    } catch (err: any) {
+        const msg = String(err?.message || '')
+        const status = Number(err?.response?.status || 0)
+        if (status === 404 || (err instanceof SyntaxError && /Unexpected token ['"]?</i.test(msg))) {
+            throw new GroupNicknameError(
+                'endpointUnsupported',
+                '当前 wx2tg-server 服务端未提供 /Group/SetNickname 接口（404），请等待服务端支持或在微信客户端修改',
+            )
+        }
+        throw err
+    }
     const payload = res?.data
     const oplogRets = payload?.Data?.OplogRet?.Ret
     const firstOplogRet = Array.isArray(oplogRets) ? Number(oplogRets[0]) : undefined
