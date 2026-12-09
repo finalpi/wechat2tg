@@ -73,6 +73,13 @@ export class Configuration {
     })
     autoArchive: boolean
 
+    // 全量 Forum Topics 话题聚合模式：off（独立群）| categorized（好友/群聊/公众号 3 群）| unified（单一总群）
+    @Column({
+        type: 'text',
+        default: 'off'
+    })
+    forumTopicsMode: 'off' | 'categorized' | 'unified'
+
     // 公众号消息仅接收通知消息
     @Column({
         default: false

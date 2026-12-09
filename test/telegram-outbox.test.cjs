@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs'),os = require('node:os'),path = require('node:path')
 const {TelegramOutbox} = require('../dist/repository/TelegramOutbox')
 const {MessageBufferService} = require('../dist/util/MessageBufferService')
-const {telegramDeliveryUncertain,telegramRetryable} = require('../dist/webui/delivery')
+const {telegramDeliveryUncertain,telegramPermanentFailure,telegramRetryable} = require('../dist/webui/delivery')
 const account = 'synthetic-bot:synthetic-wechat'
 const message = (id,extra = {})=>({id,chatId:-100,threadId:77,wxId:'peer',conversationWxId:'peer',senderId:'peer',sender:'Name',content:'private synthetic body',type:0,...extra})
 const logger = {info:()=>undefined,warn:()=>undefined,error:()=>undefined}
@@ -194,4 +194,33 @@ test('429 minimum delay is respected and generic timeouts are not classified as 
   assert.equal((await store.row(key)).nextAt,1120000)
   now += 119999;await settle(worker);assert.equal(calls,1)
   now++;await settle(worker);assert.equal(calls,2)
+})
+
+test('permanent 403 and terminal 400 errors stop retrying immediately even when maxRetries is 0 (infinite)', async t=>{
+  assert.equal(telegramPermanentFailure({response:{error_code:403,description:'Forbidden: bot is not a member of the group chat'}}),true)
+  assert.equal(telegramPermanentFailure({response:{error_code:400,description:'Bad Request: chat not found'}}),true)
+  assert.equal(telegramPermanentFailure({response:{error_code:400,description:'Bad Request: have no rights to send a message'}}),true)
+  assert.equal(telegramPermanentFailure({response:{error_code:400,description:'Bad Request: message is not modified'}}),false)
+  assert.equal(telegramPermanentFailure({response:{error_code:429,description:'Too Many Requests'}}),false)
+  assert.equal(telegramPermanentFailure({code:'ECONNRESET'}),false)
+
+  let now = 1000000,calls = 0
+  const store = new TelegramOutbox(fixture(t))
+  const worker = new MessageBufferService(store,{maxRetries:0,retryDelay:10,intervalMs:0,now:()=>now,logger,notify:()=>undefined})
+  try {
+    worker.configure(()=>account,async(_row,key)=>{
+      await worker.beginAttempt(key)
+      calls++
+      return {success:false,permanentFailure:true}
+    })
+    const key = await worker.addMessage(message('kicked-chat',{chatId:-5438273947}))
+    await settle(worker)
+    assert.equal(calls,1)
+    assert.equal((await store.row(key)).state,'failed')
+    assert.equal((await store.row(key)).nextAt,0)
+    now += 86400000;await settle(worker)
+    assert.equal(calls,1)
+  } finally {
+    await worker.destroy()
+  }
 })

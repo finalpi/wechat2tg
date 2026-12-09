@@ -117,6 +117,7 @@ function telegramFixture(t,options = {}) {
   vm.runInNewContext(fs.readFileSync(require.resolve('../dist/service/StickerCollectionTelegram'),'utf8'),{exports,require(name) {
     if(name === './StickerCollectionMedia')return {prepareCollectedSticker:(_telegram,input)=>f.api.prepare(input)}
     if(name === './StickerCollection')return {StickerCollection,stickerMedia}
+    if(name === '../util/TelegramTopicUtils')return require('../dist/util/TelegramTopicUtils')
     return require(name)
   },Date,Error})
   const bot = {botInfo,telegram:{async callApi(method,payload) {

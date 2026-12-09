@@ -160,6 +160,7 @@ function forwardingFixture() {
       })}}
       if (name === '../webui/message-visibility') return {isControlMessage: () => false}
       if (name === '../service/WechatFriendRemarkService') return require('../dist/service/WechatFriendRemarkService')
+      if (name === '../service/ChatForumService') return {ChatForumService: {getInstance: () => ({isEnabled: async () => false, isManagedForum: async () => false})}}
       if (name === '../util/EmojiUtils') return {EmojiConverter: class {convert(value) {return value}}}
       if (name === 'wx2tg-puppet') return {Message: {Type: {Text: 1, Quote:49}, getXmlToJson:require('wx2tg-puppet').Message.getXmlToJson}}
       return {}

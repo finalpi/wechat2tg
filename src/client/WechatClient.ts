@@ -48,6 +48,7 @@ import {getWechatCallStatus, formatWechatCallStatus} from '../util/WechatCallSta
 import {isSameTelegramDestination} from '../util/TelegramTopicUtils'
 import {WechatAccountClassificationService} from '../service/WechatAccountClassificationService'
 import {detectWechatSelfMention, linkWechatSelfMentionsHtml} from '../util/WechatSelfMention'
+import {ChatForumService} from '../service/ChatForumService'
 import {createGroupMemberNameResolver} from '../service/GroupMemberNameService'
 import {createGroupMentionService} from '../webui/mentions'
 import {solitaireJoins} from '../service/SolitaireService'
@@ -304,12 +305,12 @@ export class WeChatClient extends AbstractClient {
         if (config.syncWechat) {
             setTimeout(async () => {
                 try {
-                    const allBind = await this.bindGroupService.getAll()
+                    const allBind = await this.bindGroupService.getAllBindings()
                     for (const bindGroup of allBind) {
                         // Space completed updates apart; equal-delay timers otherwise launch one burst.
                         await new Promise(resolve => setTimeout(resolve, 500))
                         try {
-                            await this.updateGroupByChatId(bindGroup.chatId)
+                            await this.updateBindingMetadata(bindGroup)
                         } catch (error) {
                             this.logger.warn('Startup group metadata update failed:', error?.message)
                         }
@@ -660,11 +661,19 @@ export class WeChatClient extends AbstractClient {
         if (!wxId) {
             wxId = msg.fromId
         }
-        if (wxId.includes('@app') && !(config.OFFICIAL_ACCOUNT_TOPICS_ENABLED && official !== false)) {
-            // Preserve legacy service-notice aggregation only outside official topic mode.
+        const fullForumEnabled = await ChatForumService.getInstance().isEnabled().catch(() => false)
+        if (wxId.includes('@app') && !((config.OFFICIAL_ACCOUNT_TOPICS_ENABLED || fullForumEnabled) && official !== false)) {
+            // Preserve legacy service-notice aggregation only outside topic modes.
             wxId = 'app'
         }
-        let bindGroup = await this.bindGroupService.resolveWechat(wxId, alias || contact?.name() || wxId)
+        const preferredName = room
+            ? (room.remark || room.name || wxId)
+            : (alias || contact?.name() || wxId)
+        let bindGroup = await this.bindGroupService.resolveWechat(wxId, preferredName, {
+            type: room ? 1 : 0,
+            official,
+            alias: room ? (room.remark || undefined) : (alias !== contact?.name() ? alias || undefined : undefined),
+        })
         if (!bindGroup && !config.AUTO_CREATE_GROUPS) {
             this.logger.debug(`跳过未绑定微信会话，自动建群已关闭: wxId=${wxId}`)
             return
@@ -740,7 +749,7 @@ export class WeChatClient extends AbstractClient {
             return
         }
         // 身份
-        const identityKind = messageIdentityKind(wxId, official === true, bindGroup.threadId)
+        const identityKind = messageIdentityKind(wxId, official, bindGroup.threadId, bindGroup.forumCategory)
         const identityType = messageIdentityTemplate(config, identityKind)
         const usable = (value: unknown) => typeof value === 'string' && value.trim() ? value : ''
         const rawSenderName = usable(fromContact?.name()) || (isSelf ? usable(this._wxInfo?.nickName) || '我' : '')
@@ -1206,33 +1215,38 @@ export class WeChatClient extends AbstractClient {
         }
     }
 
+    private async updateBindingMetadata(bindItem: BindGroup) {
+        if (!bindItem) return
+        const telegramGroupOperateService = new TelegramGroupOperateService(this.bindGroupService, WeChatClient.getSpyClient('userMTPClient').client)
+        if (bindItem.type === 0) {
+            const wxContact = await WeChatClient.getSpyClient('wxClient').client.Contact.find({id: bindItem.wxId})
+            if (wxContact) {
+                await wxContact.sync()
+                bindItem.name = wxContact.name()
+                bindItem.avatarLink = await wxContact.avatar()
+                const alias = await wxContact.alias()
+                if (alias !== bindItem.name) {
+                    bindItem.alias = alias
+                }
+                await telegramGroupOperateService.updateGroup(bindItem)
+            }
+        } else {
+            const wxRoom = await WeChatClient.getSpyClient('wxClient').client.Room.find({id: bindItem.wxId})
+            if (wxRoom) {
+                await wxRoom.sync()
+                bindItem.name = wxRoom.name
+                bindItem.alias = wxRoom.remark
+                const avatar = await wxRoom.avatar()
+                bindItem.avatarLink = avatar.url
+                await telegramGroupOperateService.updateGroup(bindItem)
+            }
+        }
+    }
+
     private async updateGroupByChatId(chatId: number) {
         const bindItem = await this.bindGroupService.getByChatId(chatId)
         if (bindItem) {
-            const telegramGroupOperateService = new TelegramGroupOperateService(this.bindGroupService, WeChatClient.getSpyClient('userMTPClient').client)
-            if (bindItem.type === 0) {
-                const wxContact = await WeChatClient.getSpyClient('wxClient').client.Contact.find({id: bindItem.wxId})
-                if (wxContact) {
-                    await wxContact.sync()
-                    bindItem.name = wxContact.name()
-                    bindItem.avatarLink = await wxContact.avatar()
-                    const alias = await wxContact.alias()
-                    if (alias !== bindItem.name) {
-                        bindItem.alias = alias
-                    }
-                    await telegramGroupOperateService.updateGroup(bindItem)
-                }
-            } else {
-                const wxRoom = await WeChatClient.getSpyClient('wxClient').client.Room.find({id: bindItem.wxId})
-                if (wxRoom) {
-                    await wxRoom.sync()
-                    bindItem.name = wxRoom.name
-                    bindItem.alias = wxRoom.remark
-                    const avatar = await wxRoom.avatar()
-                    bindItem.avatarLink = avatar.url
-                    await telegramGroupOperateService.updateGroup(bindItem)
-                }
-            }
+            await this.updateBindingMetadata(bindItem)
         }
     }
 

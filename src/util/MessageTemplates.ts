@@ -31,10 +31,17 @@ export interface MessageIdentity {
     self?: boolean
 }
 
-export function messageIdentityKind(wxId: string, official = false, threadId?: number): MessageIdentityKind {
+export function messageIdentityKind(
+    wxId: string,
+    official?: boolean,
+    threadId?: number,
+    forumCategory?: 'contact' | 'room' | 'official' | 'unified',
+): MessageIdentityKind {
     if (wxId.endsWith('@chatroom')) return 'room'
     if (wxId.endsWith('@openim')) return 'contact'
-    return wxId === 'app' || official || threadId ? 'official' : 'contact'
+    if (wxId === 'app' || official === true || forumCategory === 'official') return 'official'
+    if (official === false || forumCategory === 'contact') return 'contact'
+    return threadId ? 'official' : 'contact'
 }
 
 /** All send paths use the same configured prefix; names are plain, untrusted text. */

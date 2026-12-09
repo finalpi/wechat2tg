@@ -9,8 +9,8 @@ const sections = {
     bind: ['user', 'room', 'official', 'sync'],
     relay: ['message', 'forward', 'revoke', 'location'],
     social: ['add', 'group', 'remark', 'nick', 'at', 'follow', 'getqr', 'ai', 'solitaire', 'join', 'moments', 'savemoments'],
-    settings: ['start', 'login', 'relogin', 'settings', 'display', 'help'],
-    removal: ['unbind', 'quit', 'logout'],
+    settings: ['start', 'login', 'relogin', 'settings', 'forum', 'display', 'help'],
+    removal: ['unbind', 'quit', 'orphans', 'logout'],
 }
 
 export default class TgCommandHelper {

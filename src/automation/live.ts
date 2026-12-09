@@ -3,6 +3,7 @@ import {AppDataSource,getGeWeChatDataSource} from '../data-sourse'
 import {AbstractClient} from '../base/BaseClient'
 import {BindGroup} from '../entity/BindGroup'
 import {OfficialAccountTopic} from '../entity/OfficialAccountTopic'
+import {ChatTopic} from '../entity/ChatTopic'
 import {WxRoom} from '../entity/WxRoom'
 import {sendSolitaireCreate,sendSolitaireJoin,solitaireCreateBody,solitaireJoinBody} from '../service/SolitaireService'
 import type {MessageCenterAdapter} from '../webui/messages'
@@ -25,11 +26,14 @@ export function createAutomationAdapter(messages:MessageCenterAdapter):Automatio
                 for(const room of rooms)out.push({source:'wechat',accountId,groupId:room.chatroomId,name:room.remark || room.nickName || room.chatroomId})
                 const bindings = await AppDataSource.getRepository(BindGroup).find()
                 for(const binding of bindings)if(binding.wxId?.endsWith('@chatroom'))out.push({source:'wechat',accountId,groupId:binding.wxId,name:binding.alias || binding.name || binding.wxId})
+                const chatTopics = await AppDataSource.getRepository(ChatTopic).find().catch(() => [] as ChatTopic[])
+                for(const topic of chatTopics)if(topic.wxId?.endsWith('@chatroom'))out.push({source:'wechat',accountId,groupId:topic.wxId,name:topic.alias || topic.name || topic.wxId})
             }
             const telegramId = String(bot()?.client?.botInfo?.id || '')
             if(bot()?.hasLogin && telegramId) {
                 for(const binding of await AppDataSource.getRepository(BindGroup).find())if(binding.chatId < 0)out.push({source:'telegram',accountId:telegramId,groupId:String(binding.chatId),name:binding.alias || binding.name || String(binding.chatId)})
                 for(const topic of await AppDataSource.getRepository(OfficialAccountTopic).find())if(topic.status === 'ready' && topic.threadId)out.push({source:'telegram',accountId:telegramId,groupId:String(topic.chatId),topicId:String(topic.threadId),name:topic.name + ' · 话题'})
+                for(const topic of await AppDataSource.getRepository(ChatTopic).find().catch(() => [] as ChatTopic[]))if(topic.status === 'ready' && topic.threadId)out.push({source:'telegram',accountId:telegramId,groupId:String(topic.chatId),topicId:String(topic.threadId),name:(topic.alias || topic.name) + ' · 话题'})
             }
             return [...new Map(out.map(scope=>[scopeKey(scope),scope])).values()].slice(0,2000)
         },

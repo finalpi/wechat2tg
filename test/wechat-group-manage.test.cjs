@@ -112,6 +112,9 @@ test('TelegramBotClient /group rich panel supports in-place remark/name/nick edi
       '../util/SafeError': {safeErrorDetails: e => String(e)},
       '../service/TelegramGroupMentionService': require('../dist/service/TelegramGroupMentionService'),
       '../service/TelegramCommandHelper': {setCommand: noop, setSimpleCommandHandler: noop},
+      '../service/ChatForumService': {ChatForumService: {getInstance: () => ({getMode: async () => 'off', isEnabled: async () => false, isManagedForum: async () => false})}, isForumTopicsMode: v => ['off', 'categorized', 'unified'].includes(v)},
+      '../service/ForumMigrationService': {ForumMigrationService: {getInstance: () => ({getProgress: () => ({running: false}), isRunning: () => false})}},
+      '../service/TelegramAutoArchiveService': {TelegramAutoArchiveService: {triggerActiveSweep: noop}},
       '../service/WechatGroupManageService': {
         GroupManageError,
         isEditableRoomWxId,
@@ -142,7 +145,9 @@ test('TelegramBotClient /group rich panel supports in-place remark/name/nick edi
     configurationService: {getConfig: async () => ({chatId: 777})},
     bindGroupService: {
       getAll: async () => [roomBinding, friendBinding],
+      getAllBindings: async () => [roomBinding, friendBinding],
       getByWxId: async id => (id === '12@chatroom' ? roomBinding : undefined),
+      getBindingByWxId: async id => (id === '12@chatroom' ? roomBinding : undefined),
       resolveTelegram: async chatId => (chatId === -10012 ? roomBinding : chatId === -10015 ? friendBinding : undefined),
       createOrUpdate: async b => {savedBindings.push({...b})},
       isManagedForum: async () => false,
@@ -233,7 +238,7 @@ test('TelegramBotClient /group rich panel supports in-place remark/name/nick edi
   })
   const atPickerKb = apiCalls.at(-1).payload.reply_markup.inline_keyboard
   assert.equal(atPickerKb[0][0].text, '@所有人')
-  assert.equal(atPickerKb[atPickerKb.length - 1][0].text, '➡️ 下一步')
+  assert.equal(atPickerKb[atPickerKb.length - 1][0].text, '下一步')
   const memberBtn0 = atPickerKb[1][0].callback_data
   const memberBtn1 = atPickerKb[1][1].callback_data
   await toggleAction.fn({
@@ -245,7 +250,7 @@ test('TelegramBotClient /group rich panel supports in-place remark/name/nick edi
   })
   const afterFirstToggleKb = apiCalls.at(-1).payload.reply_markup.inline_keyboard
   assert.equal(afterFirstToggleKb[1][0].text, '✓ 张伟')
-  assert.equal(afterFirstToggleKb[afterFirstToggleKb.length - 1][0].text, '➡️ 下一步（已选 1 人）')
+  assert.equal(afterFirstToggleKb[afterFirstToggleKb.length - 1][0].text, '下一步（已选 1 人）')
   await toggleAction.fn({
     chat: {id: -10012, type: 'supergroup'},
     match: memberBtn1.match(/^atm:([a-z0-9]+):(\d+)$/),

@@ -10,6 +10,7 @@ import {FormatUtils} from '../util/FormatUtils'
 import {config} from '../config'
 import {FileUtils} from '../util/FileUtils'
 import {TelegramChatFolderService} from './TelegramChatFolderService'
+import {ChatForumService} from './ChatForumService'
 
 interface GroupMetadataState {
     queue: Promise<void>
@@ -40,6 +41,20 @@ export class TelegramGroupOperateService {
 
     // Metadata is optional: serialize requests, but never sleep/retry through a FloodWait.
     public async updateGroup(contactOrRoom: BindGroup): Promise<void> {
+        if (contactOrRoom.threadId && contactOrRoom.threadId > 1) {
+            const alias = contactOrRoom.type === 0 && contactOrRoom.alias === contactOrRoom.name ? '' : contactOrRoom.alias
+            const title = contactOrRoom.type === 0
+                ? FormatUtils.transformTitleStr(config.CREATE_CONTACT_NAME, alias, contactOrRoom.name, '') || contactOrRoom.name || '未命名'
+                : FormatUtils.transformTitleStr(config.CREATE_ROOM_NAME, alias, '', contactOrRoom.name) || contactOrRoom.name || '未命名群聊'
+            await ChatForumService.getInstance().updateTopicMetadata(contactOrRoom.chatId, contactOrRoom.threadId, {
+                name: contactOrRoom.name,
+                alias: contactOrRoom.alias ?? undefined,
+                avatarLink: contactOrRoom.avatarLink ?? undefined,
+                type: contactOrRoom.type,
+                syncTelegramTitle: title,
+            })
+            return
+        }
         if (!this.client) return
         let state = TelegramGroupOperateService.metadataStates.get(this.client)
         if (!state) {
@@ -308,7 +323,11 @@ export class TelegramGroupOperateService {
         }
     }
 
-    async quitChat(chatId: any): Promise<void> {
+    async quitChat(chatId: any, threadId?: number): Promise<void> {
+        if (threadId && threadId > 1 && await this.bindGroupService.isManagedForum(Number(chatId))) {
+            await this.bindGroupService.deleteAndUnbindTopic(Number(chatId), threadId)
+            return
+        }
         const id: any = 0 - chatId
         await this.client?.invoke(
             new Api.messages.DeleteChat({

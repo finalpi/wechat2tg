@@ -52,6 +52,7 @@ function fixture(customEmojiEnabled = false) {
       : {chatId: id, wxId: 'wxid_legacy', isForwardOthers: true},
     resolveWechat: async () => ({...binding}),
     getByWxId: async id => id === binding.wxId ? {...binding} : undefined,
+    getBindingByWxId: async id => id === binding.wxId ? {...binding} : undefined,
     createOrUpdate: async value => saved.push({...value}),
     removeByChatIdOrWxId: async () => {throw Error('must not unbind forum')},
   }
@@ -136,6 +137,8 @@ function fixture(customEmojiEnabled = false) {
     '../util/TelegramRichCard': require('../dist/util/TelegramRichCard'),
     '../util/TelegramRichBlocks': require('../dist/util/TelegramRichBlocks'),
     '../service/TelegramAutoArchiveService': {TelegramAutoArchiveService: {triggerActiveSweep: () => undefined}},
+    '../service/ChatForumService': {ChatForumService: {getInstance: () => ({getMode: async () => 'off', isEnabled: async () => false, isManagedForum: async () => false, listForums: async () => [], listTopics: async () => [], getManagedForumChatIds: async () => [], recoverMissingThread: async () => false, reopenClosedTopic: async () => false})}, isForumTopicsMode: v => ['off', 'categorized', 'unified'].includes(v)},
+    '../service/ForumMigrationService': {ForumMigrationService: {getInstance: () => ({getProgress: () => ({running: false, cancelled: false, totalGroups: 0, completedGroups: 0, skippedGroups: 0, failedGroups: 0, copiedMessages: 0, skippedMessages: 0, archivedLegacyGroups: 0}), isRunning: () => false, cancel: () => false, migrateAll: async () => ({})})}},
     '../util/TelegramVideoCover': require('../dist/util/TelegramVideoCover'),
     '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
     entities: require('entities'),
@@ -219,6 +222,7 @@ function userFixture() {
     }})}},
     'telegram': {Api: {...Api, PeerUser}}, 'telegram/Helpers': {returnBigInt: value => value},
     '../util/WechatLocation': locationUtils,
+    '../service/TelegramAutoArchiveService': {TelegramAutoArchiveService: {forClient: () => ({start: noop, stop: noop})}},
     'telegram/events': {NewMessage}, 'telegram/events/DeletedMessage': {DeletedMessage},
   })
   const client = Object.create(UserMTProtoClient.prototype)
@@ -564,6 +568,8 @@ test('formatted custom-emoji HTML splits at 4096 in order with first ID and raw 
     '../util/TelegramRichCard': require('../dist/util/TelegramRichCard'),
     '../util/TelegramRichBlocks': require('../dist/util/TelegramRichBlocks'),
     '../service/TelegramAutoArchiveService': {TelegramAutoArchiveService: {triggerActiveSweep: () => undefined}},
+    '../service/ChatForumService': {ChatForumService: {getInstance: () => ({getMode: async () => 'off', isEnabled: async () => false, isManagedForum: async () => false, listForums: async () => [], listTopics: async () => [], getManagedForumChatIds: async () => [], recoverMissingThread: async () => false, reopenClosedTopic: async () => false})}, isForumTopicsMode: v => ['off', 'categorized', 'unified'].includes(v)},
+    '../service/ForumMigrationService': {ForumMigrationService: {getInstance: () => ({getProgress: () => ({running: false, cancelled: false, totalGroups: 0, completedGroups: 0, skippedGroups: 0, failedGroups: 0, copiedMessages: 0, skippedMessages: 0, archivedLegacyGroups: 0}), isRunning: () => false, cancel: () => false, migrateAll: async () => ({})})}},
     '../util/TelegramVideoCover': require('../dist/util/TelegramVideoCover'),
     '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
     entities: require('entities'),
@@ -952,15 +958,17 @@ test('wch callback updates photo preview card with progress bar and replaces it 
   await f.action('wch:wx-ch-1', f.ctx(77, {message_id: 920, photo: [{file_id: 'p1'}]}))
   const captionEdits = f.sent.filter(s => s.method === 'editMessageCaption').map(s => s.args[3])
   assert(captionEdits.some(c => c.includes('正在获取视频号链接')))
-  const mediaEdit = f.sent.find(s => s.method === 'editMessageMedia')
+  const mediaEdit = f.sent.find(s => s.method === 'editMessageMedia' || (s.method === 'callApi' && s.args[0] === 'editMessageMedia'))
   assert(mediaEdit, 'expected in-place editMessageMedia')
-  assert.equal(mediaEdit.args[1], 920)
-  assert.equal(mediaEdit.args[3].type, 'video')
-  assert.equal(mediaEdit.args[3].supports_streaming, true)
-  assert.equal(mediaEdit.args[3].width, 720)
-  assert.equal(mediaEdit.args[3].height, 1280)
-  assert.equal(mediaEdit.args[3].duration, 27)
-  assert.equal(mediaEdit.args[3].media.filename, 'channels-15061030384696432870.mp4')
+  const editMsgId = mediaEdit.method === 'callApi' ? mediaEdit.args[1].message_id : mediaEdit.args[1]
+  const editMedia = mediaEdit.method === 'callApi' ? mediaEdit.args[1].media : mediaEdit.args[3]
+  assert.equal(editMsgId, 920)
+  assert.equal(editMedia.type, 'video')
+  assert.equal(editMedia.supports_streaming, true)
+  assert.equal(editMedia.width, 720)
+  assert.equal(editMedia.height, 1280)
+  assert.equal(editMedia.duration, 27)
+  assert.equal(editMedia.media.filename, 'channels-15061030384696432870.mp4')
 })
 
 test('retry preserves stored destination after feature disable and forbidden send never retargets', async () => {
@@ -1030,8 +1038,14 @@ test('Telegram /follow prompts for QR photo/link, intercepts next photo without 
   // 3. Clicking confirm button follows the official account
   await f.action(confirmBtn.callback_data, f.ctx(77, {message_id: 900}))
   assert.deepEqual(sentActions, ['follow:v3_demo@stranger'])
-  const edited = f.sent.find(s => s.method === 'editMessageText' && s.args[1] === 900)
-  assert(edited && edited.args[3].includes('已关注公众号') && edited.args[3].includes('gh_demo12345678'))
+  const edited = f.sent.find(s =>
+    (s.method === 'editMessageText' && (s.args[1] === 900 || String(s.args[1] || '').includes('已关注公众号'))) ||
+    (s.method === 'callApi' && (s.args[0] === 'editRichMessage' || s.args[0] === 'editMessageText') && s.args[1]?.message_id === 900)
+  )
+  const editedText = !edited ? ''
+    : edited.method === 'callApi' ? (edited.args[1]?.rich_message?.html || edited.args[1]?.text || '')
+    : String(edited.args[3] ?? edited.args[1] ?? '')
+  assert(edited && editedText.includes('已关注公众号') && editedText.includes('gh_demo12345678'))
 
   // 4. Direct /follow <url> parses immediately
   const directCtx = f.ctx(77, {})

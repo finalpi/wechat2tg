@@ -1,0 +1,432 @@
+import {randomBytes} from 'node:crypto'
+import {config} from '../config'
+import {ChatForum, type ForumCategory} from '../entity/ChatForum'
+import {ChatTopic, type TopicMigrationStatus} from '../entity/ChatTopic'
+import {ConfigurationService} from './ConfigurationService'
+import {OfficialAccountForumService} from './OfficialAccountForumService'
+import {
+    type ChatForumStorage,
+    type ChatForumTelegram,
+    type ChatForumTopicUpdates,
+    GramJsChatForumTelegram,
+    TypeOrmChatForumStorage,
+} from './ChatForumAdapters'
+
+export type ForumTopicsMode = 'off' | 'categorized' | 'unified'
+
+export function isForumTopicsMode(value: unknown): value is ForumTopicsMode {
+    return value === 'off' || value === 'categorized' || value === 'unified'
+}
+
+export interface ChatForumDestination {
+    wxId: string
+    chatId: number
+    threadId: number
+    name: string
+    alias?: string
+    avatarLink?: string
+    type: number
+    isReceive: boolean
+    isForwardOthers: boolean
+    forumCategory: ForumCategory
+}
+
+export type ChatForumRoute =
+    | {kind: 'legacy'}
+    | {kind: 'blocked'; reason: string}
+    | {kind: 'topic'; binding: ChatForumDestination}
+
+export interface ProvisionTopicOptions {
+    type: number
+    official?: boolean
+    alias?: string
+    avatarLink?: string
+    isReceive?: boolean
+    isForwardOthers?: boolean
+    autoCreate?: boolean
+    migratedFromChatId?: number | null
+}
+
+const FORUM_META: Record<ForumCategory, {title: string; about: string}> = {
+    contact: {title: 'WeChat Contacts', about: 'WeChat personal contact topics'},
+    room: {title: 'WeChat Groups', about: 'WeChat group chat topics'},
+    official: {title: 'WeChat Official Accounts', about: 'WeChat official-account topics'},
+    unified: {title: 'WeChat', about: 'All WeChat conversations as Telegram topics'},
+}
+
+export class ChatForumService {
+    private static instance: ChatForumService
+    private readonly forumPromises = new Map<ForumCategory, Promise<number>>()
+    private readonly topicPromises = new Map<string, Promise<ChatForumDestination>>()
+
+    static getInstance(): ChatForumService {
+        if (!this.instance) {
+            this.instance = new ChatForumService(
+                new TypeOrmChatForumStorage(),
+                new GramJsChatForumTelegram(),
+                async () => {
+                    if (config.FORUM_TOPICS_MODE && isForumTopicsMode(config.FORUM_TOPICS_MODE)) {
+                        return config.FORUM_TOPICS_MODE
+                    }
+                    try {
+                        const cfg = await ConfigurationService.getInstance().getConfig()
+                        if (isForumTopicsMode(cfg?.forumTopicsMode)) return cfg.forumTopicsMode
+                    } catch {
+                        // Fall through to off before DataSource init.
+                    }
+                    return 'off'
+                },
+                async () => OfficialAccountForumService.getInstance().getForumChatId().catch(() => undefined),
+                async wxId => (await import('./WechatAccountClassificationService')).WechatAccountClassificationService.getInstance().isOfficialAccount(wxId),
+            )
+        }
+        return this.instance
+    }
+
+    constructor(
+        private readonly storage: ChatForumStorage,
+        private readonly telegram: ChatForumTelegram,
+        private readonly readMode: () => Promise<ForumTopicsMode>,
+        private readonly readOfficialForumChatId: () => Promise<number | undefined> = async () => undefined,
+        private readonly classifyOfficial: (wxId: string) => Promise<boolean | undefined> = async () => undefined,
+    ) {}
+
+    async getMode(): Promise<ForumTopicsMode> {
+        const mode = await this.readMode()
+        return isForumTopicsMode(mode) ? mode : 'off'
+    }
+
+    async isEnabled(): Promise<boolean> {
+        return (await this.getMode()) !== 'off'
+    }
+
+    resolveCategory(mode: ForumTopicsMode, wxId: string, type: number, official?: boolean): ForumCategory | undefined {
+        if (mode === 'off') return undefined
+        if (mode === 'unified') return 'unified'
+        if (type === 1 || wxId.endsWith('@chatroom')) return 'room'
+        if (wxId === 'app' || official === true) return 'official'
+        return 'contact'
+    }
+
+    async getManagedForumChatIds(): Promise<number[]> {
+        const forums = await this.storage.listForums()
+        const ids = new Set<number>()
+        for (const f of forums) {
+            if (typeof f.chatId === 'number' && Number.isSafeInteger(f.chatId) && f.chatId < 0) {
+                ids.add(f.chatId)
+            }
+        }
+        return [...ids]
+    }
+
+    async isManagedForum(chatId: number): Promise<boolean> {
+        if (!Number.isSafeInteger(chatId) || chatId >= 0) return false
+        const forums = await this.storage.listForums()
+        return forums.some(f => f.chatId === chatId)
+    }
+
+    async listForums(): Promise<ChatForum[]> {
+        return this.storage.listForums()
+    }
+
+    async listTopics(): Promise<ChatTopic[]> {
+        return this.storage.listTopics()
+    }
+
+    async getTopic(wxId: string): Promise<ChatTopic | undefined> {
+        return this.storage.getTopic(wxId)
+    }
+
+    async getBindingByWxId(wxId: string): Promise<ChatForumDestination | undefined> {
+        const topic = await this.storage.getTopic(wxId)
+        if (!topic || topic.status !== 'ready' || !topic.threadId) return undefined
+        return this.toDestination(topic)
+    }
+
+    async getAllBindings(): Promise<ChatForumDestination[]> {
+        const topics = await this.storage.listTopics()
+        return topics
+            .filter(t => t.status === 'ready' && typeof t.threadId === 'number' && t.threadId > 1)
+            .map(t => this.toDestination(t))
+    }
+
+    async forTelegram(chatId: number, threadId?: number): Promise<ChatForumRoute> {
+        if (!Number.isSafeInteger(chatId) || chatId >= 0) return {kind: 'legacy'}
+        const forums = await this.storage.listForums()
+        const forum = forums.find(f => f.chatId === chatId)
+        if (!forum) return {kind: 'legacy'}
+        if (!threadId || threadId === 1) {
+            return {kind: 'blocked', reason: 'General or missing topic'}
+        }
+        if (forum.creationStatus !== 'ready') {
+            return {kind: 'blocked', reason: 'Forum provisioning is incomplete'}
+        }
+        const topic = await this.storage.getTopicByThread(chatId, threadId)
+        if (!topic || topic.status !== 'ready') {
+            return {kind: 'blocked', reason: 'Unknown forum topic'}
+        }
+        return {kind: 'topic', binding: this.toDestination(topic)}
+    }
+
+    async forWechat(
+        wxId: string,
+        name: string,
+        options: ProvisionTopicOptions,
+    ): Promise<ChatForumDestination | undefined> {
+        if (!wxId) return undefined
+        const existing = await this.storage.getTopic(wxId)
+        if (existing?.status === 'ready' && existing.threadId) {
+            return this.toDestination(existing)
+        }
+        const mode = await this.getMode()
+        if (mode === 'off') return undefined
+        if (options.autoCreate === false) return undefined
+
+        let isOfficial = options.official
+        if (mode === 'categorized' && isOfficial === undefined && options.type !== 1 && !wxId.endsWith('@chatroom') && !wxId.endsWith('@openim') && wxId !== 'app') {
+            isOfficial = await this.classifyOfficial(wxId).catch(() => undefined)
+        }
+        const category = this.resolveCategory(mode, wxId, options.type, isOfficial)
+        if (!category) return undefined
+
+        const pending = this.topicPromises.get(wxId)
+        if (pending) return pending
+        const work = this.provisionTopic(category, wxId, name?.trim() || wxId, options)
+        this.topicPromises.set(wxId, work)
+        try {
+            return await work
+        } finally {
+            this.topicPromises.delete(wxId)
+        }
+    }
+
+    async ensureForum(category: ForumCategory): Promise<number> {
+        const existing = await this.storage.getForum(category)
+        if (existing?.creationStatus === 'ready' && existing.chatId) {
+            return existing.chatId
+        }
+        const pending = this.forumPromises.get(category)
+        if (pending) return pending
+        const work = this.provisionForum(category)
+        this.forumPromises.set(category, work)
+        try {
+            return await work
+        } finally {
+            this.forumPromises.delete(category)
+        }
+    }
+
+    async updateTopicMetadata(
+        chatId: number,
+        threadId: number,
+        updates: ChatForumTopicUpdates & {syncTelegramTitle?: string},
+    ): Promise<boolean> {
+        const topic = await this.storage.getTopicByThread(chatId, threadId)
+        if (!topic) return false
+        const {syncTelegramTitle, ...dbUpdates} = updates
+        await this.storage.updateTopicByThread(chatId, threadId, dbUpdates)
+        if (syncTelegramTitle && syncTelegramTitle.trim()) {
+            await this.telegram.editTopicTitle(chatId, threadId, syncTelegramTitle.trim()).catch(() => false)
+        }
+        return true
+    }
+
+    async updateTopicTitleByWxId(wxId: string, newTitle: string, updates: ChatForumTopicUpdates = {}): Promise<boolean> {
+        const topic = await this.storage.getTopic(wxId)
+        if (!topic || topic.status !== 'ready' || !topic.threadId) return false
+        await this.storage.updateTopicByWxId(wxId, {...updates, name: updates.name ?? newTitle})
+        if (newTitle.trim()) {
+            await this.telegram.editTopicTitle(topic.chatId, topic.threadId, newTitle.trim()).catch(() => false)
+        }
+        return true
+    }
+
+    async unbindTopic(chatId: number, threadId: number): Promise<boolean> {
+        const existing = await this.storage.getTopicByThread(chatId, threadId)
+        if (!existing) return false
+        await this.storage.deleteTopicByThread(chatId, threadId)
+        return true
+    }
+
+    async deleteAndUnbindTopic(chatId: number, threadId: number): Promise<boolean> {
+        const existing = await this.storage.getTopicByThread(chatId, threadId)
+        if (!existing) return false
+        await this.telegram.deleteOrCloseTopic(chatId, threadId).catch(() => false)
+        await this.storage.deleteTopicByThread(chatId, threadId)
+        return true
+    }
+
+    async rebindTopic(
+        chatId: number,
+        threadId: number,
+        target: {wxId: string; name: string; alias?: string; avatarLink?: string; type: number},
+    ): Promise<ChatForumDestination | undefined> {
+        const forums = await this.storage.listForums()
+        const forum = forums.find(f => f.chatId === chatId && f.creationStatus === 'ready')
+        if (!forum || !Number.isSafeInteger(threadId) || threadId <= 1) return undefined
+
+        const prevAtThread = await this.storage.getTopicByThread(chatId, threadId)
+        const prevForWx = await this.storage.getTopic(target.wxId)
+        const isReceive = prevAtThread?.isReceive ?? prevForWx?.isReceive ?? true
+        const isForwardOthers = prevAtThread?.isForwardOthers ?? prevForWx?.isForwardOthers ?? false
+
+        if (prevAtThread && prevAtThread.wxId !== target.wxId) {
+            await this.storage.deleteTopicByThread(chatId, threadId)
+        }
+        if (prevForWx) {
+            await this.storage.deleteTopicByWxId(target.wxId)
+        }
+
+        const fresh = Object.assign(new ChatTopic(), {
+            wxId: target.wxId,
+            category: forum.category,
+            chatId,
+            threadId,
+            type: target.type,
+            name: target.name,
+            alias: target.alias ?? null,
+            avatarLink: target.avatarLink ?? null,
+            status: 'ready' as const,
+            randomId: this.nextRandomId(),
+            isReceive,
+            isForwardOthers,
+            migratedFromChatId: null,
+            migratedLastMsgId: 0,
+            migrationStatus: 'none' as TopicMigrationStatus,
+        })
+        await this.storage.insertTopic(fresh)
+        await this.telegram.editTopicTitle(chatId, threadId, target.name).catch(() => false)
+        return this.toDestination(fresh)
+    }
+
+    async recoverMissingThread(chatId: number, threadId: number): Promise<boolean> {
+        return this.unbindTopic(chatId, threadId)
+    }
+
+    async reopenClosedTopic(chatId: number, threadId: number): Promise<boolean> {
+        return this.telegram.reopenTopic(chatId, threadId)
+    }
+
+    async updateMigrationCheckpoint(
+        wxId: string,
+        patch: {migratedFromChatId?: number | null; migratedLastMsgId?: number; migrationStatus?: TopicMigrationStatus},
+    ): Promise<void> {
+        await this.storage.updateTopicByWxId(wxId, patch)
+    }
+
+    async archiveLegacyChat(chatId: number): Promise<boolean> {
+        return this.telegram.archiveChat(chatId)
+    }
+
+    private async provisionForum(category: ForumCategory): Promise<number> {
+        const meta = FORUM_META[category]
+        let forum = await this.storage.getForum(category)
+        if (!forum) {
+            // Reuse existing OfficialAccountForum if already created so we never create a duplicate.
+            if (category === 'official') {
+                const existingOfficialId = await this.readOfficialForumChatId()
+                if (existingOfficialId && Number.isSafeInteger(existingOfficialId) && existingOfficialId < 0) {
+                    const adopted = Object.assign(new ChatForum(), {
+                        category,
+                        chatId: existingOfficialId,
+                        title: meta.title,
+                        creationStatus: 'provisioning' as const,
+                    })
+                    await this.storage.insertForum(adopted)
+                    forum = await this.storage.getForum(category)
+                }
+            }
+        }
+        if (!forum) {
+            await this.telegram.checkReady()
+            const inserted = await this.storage.insertForum(Object.assign(new ChatForum(), {
+                category,
+                chatId: null,
+                title: meta.title,
+                creationStatus: 'creating' as const,
+            }))
+            forum = await this.storage.getForum(category)
+            if (!forum) throw new Error(`Failed to persist chat_forum state for ${category}`)
+            if (inserted) {
+                const chatId = await this.telegram.createForum(meta.title, meta.about)
+                forum.chatId = chatId
+                forum.creationStatus = 'provisioning'
+                await this.storage.saveForum(forum)
+            }
+        }
+        if (!forum.chatId) {
+            await this.telegram.checkReady()
+            const chatId = await this.telegram.createForum(meta.title, meta.about)
+            forum.chatId = chatId
+            forum.creationStatus = 'provisioning'
+            await this.storage.saveForum(forum)
+        }
+        if (forum.creationStatus !== 'ready') {
+            await this.telegram.ensureForumReady(forum.chatId)
+            forum.creationStatus = 'ready'
+            await this.storage.saveForum(forum)
+        }
+        return forum.chatId
+    }
+
+    private async provisionTopic(
+        category: ForumCategory,
+        wxId: string,
+        name: string,
+        options: ProvisionTopicOptions,
+    ): Promise<ChatForumDestination> {
+        const chatId = await this.ensureForum(category)
+        let topic = await this.storage.getTopic(wxId)
+        if (topic?.status === 'ready' && topic.threadId) {
+            return this.toDestination(topic)
+        }
+        if (!topic) {
+            const created = Object.assign(new ChatTopic(), {
+                wxId,
+                category,
+                chatId,
+                threadId: null,
+                type: options.type,
+                name,
+                alias: options.alias ?? null,
+                avatarLink: options.avatarLink ?? null,
+                status: 'creating' as const,
+                randomId: this.nextRandomId(),
+                isReceive: options.isReceive ?? true,
+                isForwardOthers: options.isForwardOthers ?? false,
+                migratedFromChatId: options.migratedFromChatId ?? null,
+                migratedLastMsgId: 0,
+                migrationStatus: 'none' as TopicMigrationStatus,
+            })
+            await this.storage.insertTopic(created)
+            topic = await this.storage.getTopic(wxId)
+            if (!topic) throw new Error(`Failed to persist chat_topic row for ${wxId}`)
+        }
+        if (topic.status !== 'ready' || !topic.threadId) {
+            const threadId = await this.telegram.createTopic(topic.chatId, topic.name || name, topic.randomId)
+            await this.storage.finishTopic(wxId, threadId)
+            topic.threadId = threadId
+            topic.status = 'ready'
+        }
+        return this.toDestination(topic)
+    }
+
+    private nextRandomId(): string {
+        return randomBytes(8).readBigInt64BE().toString()
+    }
+
+    private toDestination(topic: ChatTopic): ChatForumDestination {
+        return {
+            wxId: topic.wxId,
+            chatId: topic.chatId,
+            threadId: topic.threadId!,
+            name: topic.name,
+            alias: topic.alias ?? undefined,
+            avatarLink: topic.avatarLink ?? undefined,
+            type: topic.type,
+            isReceive: topic.isReceive,
+            isForwardOthers: topic.isForwardOthers,
+            forumCategory: topic.category,
+        }
+    }
+}

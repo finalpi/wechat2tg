@@ -65,7 +65,7 @@ for(const missingEmojiEntities of [false,true]){
     assert.equal(registrations.length,1)
     assert.equal(message.redPacket.coverUrl,'https://wx.gtimg.com/unopened.png')
     assert.equal(message.content,'🧧 <b>恭喜发财，大吉大利</b>','only the blessing, with no instructions or extra notice')
-    const keyboard = {inline_keyboard:[[{text:'🧧 拆红包',callback_data:`rpo:${token}`,style:'success'}]]}
+    const keyboard = {inline_keyboard:[[{text:'🧧 拆红包',callback_data:`rpo:${token}`,style:'danger'}]]}
     const sender = new TelegramBotApiMessageSender(bot)
     const result = await sender.sendFile(message.chatId,{buff:Buffer.from('synthetic-photo-bytes'),filename:'packet.jpg',fileType:'photo',caption:missingEmojiEntities ? alias : message.content},
       {...message.param,message_thread_id:message.threadId,parse_mode:'HTML'})

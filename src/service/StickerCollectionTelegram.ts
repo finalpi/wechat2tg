@@ -3,6 +3,7 @@ import {Telegraf} from 'telegraf'
 import {StickerCollection,stickerMedia} from './StickerCollection'
 import {prepareCollectedSticker} from './StickerCollectionMedia'
 import type {HistoricalSticker} from './StickerCollectionHistory'
+import {getRealReplyToMessage} from '../util/TelegramTopicUtils'
 
 const missingReactionMedia = '无法从这条消息读取原表情，请回复原消息发送 /collect。'
 
@@ -45,7 +46,7 @@ export function installStickerCollection(bot:Telegraf,options:{
         const reaction = ctx.update['message_reaction'] as any
         const text = ctx.message?.['text']?.trim() || ''
         const command = /^\/collect(?:@([a-zA-Z0-9_]+))?$/.exec(text)
-        const target = ctx.message?.['reply_to_message']
+        const target = getRealReplyToMessage(ctx.message)
         const requested = (text === '收藏' && Boolean(target)) || text === '/收藏表情' || Boolean(command && (!command[1] || command[1].toLowerCase() === ctx.botInfo.username.toLowerCase()))
         if(!reaction && !requested) {
             if(stickerMedia(ctx.message) && ctx.from?.id === await options.owner())remember(ctx.message)

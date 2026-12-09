@@ -7,6 +7,7 @@ import {safeInteger} from './SafeInteger'
 export class BindGroup {
     // Runtime-only destination context; forum mappings live in their own table.
     threadId?: number
+    forumCategory?: 'contact' | 'room' | 'official' | 'unified'
 
     @PrimaryGeneratedColumn()
     id: number

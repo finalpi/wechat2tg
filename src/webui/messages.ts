@@ -28,6 +28,7 @@ import {loadArticleCover} from '../util/ArticleCover'
 import {downloadWechatMedia} from '../util/WechatFileDownload'
 import {setWechatFileNotice} from '../util/WechatFileNotice'
 import {OfficialAccountTopic} from '../entity/OfficialAccountTopic'
+import {ChatTopic} from '../entity/ChatTopic'
 import {conversationMessages, originalTelegramMessage, telegramConversationRecents} from './telegram-history'
 import {isSameTelegramDestination} from '../util/TelegramTopicUtils'
 import {formatMessageIdentity, formatMessageQuote, formatMessageText, messageIdentityTemplate, messageIdentityKind, templateUsesMemberName} from '../util/MessageTemplates'
@@ -277,7 +278,7 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                 const self = (client() as any)?.wxInfo
                 const ownName = self?.nickName || (language === 'en-US' ? 'Me' : '我')
                 const room = row.wxId.endsWith('@chatroom')
-                const kind = messageIdentityKind(row.wxId, isOfficialAccountVerifyFlag(directory?.verifyFlag) === true, binding.threadId)
+                const kind = messageIdentityKind(row.wxId, isOfficialAccountVerifyFlag(directory?.verifyFlag), binding.threadId, binding.forumCategory)
                 const roomInfo = room && getGeWeChatDataSource().isInitialized
                     ? await getGeWeChatDataSource().getRepository(WxRoom).findOneBy({chatroomId:row.wxId}) : null
                 const topic = roomInfo?.nickName || binding.name || ''
@@ -308,7 +309,11 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                 }
                 const detail = row.type === 'quote' ? await detailsFor(row) : row.details ? JSON.parse(row.details) : {}
                 if(detail.replyTo){
-                    const original = await AppDataSource.getRepository(Message).findOneBy({wxMsgId:detail.replyTo.remoteId,chatId:binding.chatId})
+                    const original = await AppDataSource.getRepository(Message).findOneBy({
+                        wxMsgId: detail.replyTo.remoteId,
+                        chatId: binding.chatId,
+                        ...(binding.threadId === undefined ? {} : {threadId: binding.threadId}),
+                    })
                     if(original?.tgBotMsgId > 0 && isSameTelegramDestination(original, binding.chatId, binding.threadId))message.param = {reply_id:original.tgBotMsgId}
                     else {
                         const quotedIdentity = await identityFor(detail.replyTo.senderId || '',detail.replyTo.name || '')
@@ -408,10 +413,15 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
             }
         }
         const bindings = await AppDataSource.getRepository(BindGroup).find()
-        const topics = await AppDataSource.getRepository(OfficialAccountTopic).find()
+        const officialTopics = await AppDataSource.getRepository(OfficialAccountTopic).find()
+        const chatTopics = await AppDataSource.getRepository(ChatTopic).find().catch(() => [] as ChatTopic[])
+        const allTopics = [
+            ...officialTopics.map(t => ({wxId:t.wxId,name:t.name || t.wxId,nickname:t.name || '',kind:t.wxId.endsWith('@chatroom') ? 'group' as const : 'contact' as const,hasAvatar:false})),
+            ...chatTopics.map(t => ({wxId:t.wxId,name:t.alias || t.name || t.wxId,nickname:t.name || '',kind:t.wxId.endsWith('@chatroom') || t.type === 1 ? 'group' as const : 'contact' as const,hasAvatar:Boolean(t.avatarLink)})),
+        ]
         const directory = cachedDirectory(contacts,
             bindings.map(b => ({wxId:b.wxId,name:b.alias || b.name || b.wxId,nickname:b.name || '',kind:b.wxId.endsWith('@chatroom') || b.type === 1 ? 'group' : 'contact',hasAvatar:Boolean(b.avatarLink)})),
-            topics.map(t => ({wxId:t.wxId,name:t.name || t.wxId,nickname:t.name || '',kind:t.wxId.endsWith('@chatroom') ? 'group' : 'contact',hasAvatar:false})), query)
+            allTopics, query)
         await reconcile()
         const legacy = await telegramConversationRecents(AppDataSource)
         const recent = new Map(legacy.map(r=>[r.wxId,{...r,body:'',type:'text'}]))
@@ -434,6 +444,8 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
         }
         const binding = await AppDataSource.getRepository(BindGroup).findOneBy({wxId})
         if (!binding) {
+            const chatTopic = await AppDataSource.getRepository(ChatTopic).findOneBy({wxId}).catch(() => null)
+            if (chatTopic) return {wxId, kind: wxId.endsWith('@chatroom') || chatTopic.type === 1 ? 'group' : 'contact'}
             if (await AppDataSource.getRepository(OfficialAccountTopic).findOneBy({wxId})) return {wxId, kind: 'contact'}
             throw new MessageCenterError('recipientMissing', 404)
         }

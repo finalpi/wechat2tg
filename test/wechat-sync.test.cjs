@@ -308,6 +308,9 @@ test('TelegramBotClient /sync command syncs group + members in group chat, perso
       '../util/SafeError': {safeErrorDetails: e => String(e)},
       '../service/TelegramGroupMentionService': require('../dist/service/TelegramGroupMentionService'),
       '../service/TelegramCommandHelper': {setCommand: noop, setSimpleCommandHandler: noop},
+      '../service/ChatForumService': {ChatForumService: {getInstance: () => ({getMode: async () => 'off', isEnabled: async () => false, isManagedForum: async () => false})}, isForumTopicsMode: v => ['off', 'categorized', 'unified'].includes(v)},
+      '../service/ForumMigrationService': {ForumMigrationService: {getInstance: () => ({getProgress: () => ({running: false}), isRunning: () => false})}},
+      '../service/TelegramAutoArchiveService': {TelegramAutoArchiveService: {triggerActiveSweep: noop}},
       '../service/WechatGroupManageService': require('../dist/service/WechatGroupManageService'),
       '../service/WechatFriendRemarkService': require('../dist/service/WechatFriendRemarkService'),
       '../service/WechatSyncService': {
@@ -355,6 +358,8 @@ test('TelegramBotClient /sync command syncs group + members in group chat, perso
     configurationService: {getConfig: async () => ({chatId: 777})},
     bindGroupService: {
       getAll: async () => [roomBinding, friendBinding],
+      getAllBindings: async () => [roomBinding, friendBinding],
+      getBindingByWxId: async id => (id === '12@chatroom' ? roomBinding : id === 'wxid_alice' ? friendBinding : undefined),
       resolveTelegram: async chatId => (chatId === -10012 ? roomBinding : chatId === -10015 ? friendBinding : undefined),
       createOrUpdate: async b => {savedBindings.push({...b})},
       isManagedForum: async () => false,

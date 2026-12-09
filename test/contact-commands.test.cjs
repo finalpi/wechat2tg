@@ -109,6 +109,8 @@ function fixture({contacts = [], rooms = [], members = [], loggedIn = true, topi
     '../repository/WxRoomRepository': {WxRoomRepository: {getInstance: () => repository('room', rooms)}},
     '../entity/BindGroup': {BindGroup: class {}},
     '../service/TelegramAutoArchiveService': {TelegramAutoArchiveService: {triggerActiveSweep: () => undefined}},
+    '../service/ChatForumService': {ChatForumService: {getInstance: () => ({getMode: async () => 'off', isEnabled: async () => false, isManagedForum: async () => false, listForums: async () => [], listTopics: async () => [], getManagedForumChatIds: async () => [], recoverMissingThread: async () => false, reopenClosedTopic: async () => false})}, isForumTopicsMode: v => ['off', 'categorized', 'unified'].includes(v)},
+    '../service/ForumMigrationService': {ForumMigrationService: {getInstance: () => ({getProgress: () => ({running: false, cancelled: false, totalGroups: 0, completedGroups: 0, skippedGroups: 0, failedGroups: 0, copiedMessages: 0, skippedMessages: 0, archivedLegacyGroups: 0}), isRunning: () => false, cancel: () => false, migrateAll: async () => ({})})}},
     '../service/TelegramGroupOperateService': {TelegramGroupOperateService: class {
       async createGroup(group) {
         creations.push(group)

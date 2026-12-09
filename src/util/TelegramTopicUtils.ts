@@ -6,6 +6,33 @@ export function getTelegramThreadId(message: any): number | undefined {
     return Number.isSafeInteger(value) && value > 0 ? value : undefined
 }
 
+/**
+ * In Telegram Bot API, every message sent inside a Forum Topic carries a synthetic
+ * `reply_to_message` pointing to the topic's `forum_topic_created` service message
+ * (`message_id === message_thread_id`). Return `undefined` for those synthetic
+ * topic-anchor replies so reply-gated commands (/revoke, /at, 收藏) behave identically
+ * inside Forum Topics and standalone groups.
+ */
+export function getRealReplyToMessage(message: any): any | undefined {
+    const reply = message?.reply_to_message
+    if (!reply || typeof reply !== 'object') return undefined
+    if (
+        'forum_topic_created' in reply
+        || 'forum_topic_edited' in reply
+        || 'forum_topic_closed' in reply
+        || 'forum_topic_reopened' in reply
+        || 'general_forum_topic_hidden' in reply
+        || 'general_forum_topic_unhidden' in reply
+    ) {
+        return undefined
+    }
+    const threadId = getTelegramThreadId(message)
+    if (threadId && message?.is_topic_message && reply.message_id === threadId) {
+        return undefined
+    }
+    return reply
+}
+
 export function isSameTelegramDestination(
     message: {chatId: number; threadId?: number | null} | undefined,
     chatId: number,

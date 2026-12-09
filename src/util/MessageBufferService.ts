@@ -9,6 +9,7 @@ export interface MessageRetryResult {
     retryAfterMs?:number
     retryable?:boolean
     deliveryUncertain?:boolean
+    permanentFailure?:boolean
     skipRetry?:boolean
     deferred?:boolean
 }
@@ -130,7 +131,7 @@ export class MessageBufferService {
         }
         const attempts = row.attempts + (result.deferred ? 0 : 1)
         const uncertain = result.deliveryUncertain || result.skipRetry
-        const retry = result.deferred || result.retryable || this.maxRetries === 0 || attempts <= this.maxRetries
+        const retry = !result.permanentFailure && (result.deferred || result.retryable || this.maxRetries === 0 || attempts <= this.maxRetries)
         const state = uncertain ? 'unknown' : result.success ? 'sent' : retry ? 'queued' : 'failed'
         const backoff = Math.min(this.retryDelay * 2 ** Math.min(attempts - 1,20),300000)
         const delay = Math.max(backoff,Number.isFinite(result.retryAfterMs) ? result.retryAfterMs || 0 : 0)

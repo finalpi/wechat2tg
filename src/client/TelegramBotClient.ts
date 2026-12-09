@@ -49,6 +49,10 @@ import * as path from 'node:path'
 import TgCommandHelper from '../service/TelegramCommandHelper'
 import {TelegramGroupOperateService} from '../service/TelegramGroupOperateService'
 import {TelegramAutoArchiveService} from '../service/TelegramAutoArchiveService'
+import {TelegramOrphanGroupService} from '../service/TelegramOrphanGroupService'
+import {TelegramOrphanCommandHandler} from '../service/TelegramOrphanCommandHandler'
+import {ChatForumService, isForumTopicsMode, type ForumTopicsMode} from '../service/ChatForumService'
+import {ForumMigrationService, type MigrationProgress} from '../service/ForumMigrationService'
 import {WxContactRepository} from '../repository/WxContactRepository'
 import {DirectoryKind, DirectoryPager, DirectoryScope, DirectoryState} from '../util/DirectoryPager'
 import {createGroupMentionService, type GroupMember} from '../webui/mentions'
@@ -83,10 +87,10 @@ import {TelegramIngressEmojiHistory} from '../util/TelegramIngressEmojiHistory'
 import {AiReplyService} from '../service/AiReplyService'
 import {CustomFile} from 'telegram/client/uploads'
 import {WebMessageStore} from '../webui/message-store'
-import {telegramDeliveryUncertain, telegramRetryable} from '../webui/delivery'
+import {telegramDeliveryUncertain, telegramPermanentFailure, telegramRetryable} from '../webui/delivery'
 import {Api, errors as TelegramErrors} from 'telegram'
 import {generateRandomBytes, readBigIntFromBuffer, sleep as telegramSleep} from 'telegram/Helpers'
-import {getTelegramThreadId, isSameTelegramDestination} from '../util/TelegramTopicUtils'
+import {getRealReplyToMessage, getTelegramThreadId, isSameTelegramDestination} from '../util/TelegramTopicUtils'
 import {WechatAccountClassificationService} from '../service/WechatAccountClassificationService'
 import {createGroupMemberNameResolver} from '../service/GroupMemberNameService'
 import {sendSolitaireCreate, sendSolitaireJoin, solitaireCreateBody, solitaireJoinBody, solitaireJoins} from '../service/SolitaireService'
@@ -178,6 +182,7 @@ interface TelegramSendAttempt {
     retryAfterMs?: number
     deliveryUncertain: boolean
     retryable?: boolean
+    permanentFailure?: boolean
     deferred?: boolean
     outboxId?: string
     accepted?: boolean
@@ -372,7 +377,7 @@ export class TelegramBotClient extends AbstractClient {
                 || !result.success && attempt.accepted && !attempt.checkpointed)
             this.activeWebUISync.delete(item.message.id)
             if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(item.message.id,deliveryUncertain ? 'unknown' : result.success ? 'synced' : 'failed').catch(() => undefined)
-            result = {...result, retryAfterMs, deliveryUncertain, retryable:attempt.retryable || result.retryable, deferred:attempt.deferred || result.deferred}
+            result = {...result, retryAfterMs, deliveryUncertain, retryable:attempt.retryable || result.retryable, permanentFailure:attempt.permanentFailure || result.permanentFailure, deferred:attempt.deferred || result.deferred}
             // Unknown is not success. The durable worker retains it for review,
             // while confirmed pre-connect failures remain eligible for recovery.
             if(item.webui && result.success && !deliveryUncertain)await this.messageBufferService.externallySent?.(item.message,item.account).catch(()=>undefined)
@@ -521,6 +526,7 @@ export class TelegramBotClient extends AbstractClient {
             return result
         } catch (error) {
             if(attempt && telegramRetryable(error))attempt.retryable = true
+            if(attempt && telegramPermanentFailure(error))attempt.permanentFailure = true
             this.recordTelegramRetryAfter(error)
             if(telegramDeliveryUncertain(error))this.currentDeliveryUncertain = true
             throw error
@@ -1186,6 +1192,23 @@ export class TelegramBotClient extends AbstractClient {
         throw new Error('Method not implemented.')
     }
 
+    private orphanCommandHandler?: TelegramOrphanCommandHandler
+    private getOrphanCommandHandler(): TelegramOrphanCommandHandler {
+        return this.orphanCommandHandler ??= new TelegramOrphanCommandHandler({
+            getOwnerId: async () => {
+                const cfg = await this.configurationService.getConfig()
+                const id = Number(cfg?.chatId)
+                return Number.isSafeInteger(id) && id > 0 ? id : undefined
+            },
+            getService: () => {
+                const userClient = TelegramBotClient.getSpyClient('userMTPClient')
+                if (!userClient?.hasLogin || !userClient?.client) return undefined
+                return TelegramOrphanGroupService.forClient(userClient.client)
+            },
+            pleaseLoginUserBotText: () => this.i18n.t('login.please_login_user_bot'),
+        })
+    }
+
     private static instance = undefined
     private configurationService = ConfigurationService.getInstance()
     private bindGroupService: BindGroupService
@@ -1314,6 +1337,17 @@ export class TelegramBotClient extends AbstractClient {
                 const config = await this.configurationService.getConfig()
                 if (config.chatId > 0) message.chatId = config.chatId
             }
+            else if (e.response.error_code === 400 && message.threadId && message.threadId > 1) {
+                const desc = String(e.response.description || '')
+                if (/message thread not found|TOPIC_DELETED/i.test(desc)) {
+                    const recovered = await ChatForumService.getInstance().recoverMissingThread(message.chatId, message.threadId).catch(() => false)
+                    if (recovered) {
+                        this.logger.warn(`检测到已删除的话题 (${message.chatId}/${message.threadId})，已解绑并在下次消息自动重建`)
+                    }
+                } else if (/TOPIC_CLOSED/i.test(desc)) {
+                    await ChatForumService.getInstance().reopenClosedTopic(message.chatId, message.threadId).catch(() => false)
+                }
+            }
             // Telegram Too Many Requests
             else if (e.response.error_code === 429) {
                 const retryAfter = this.recordTelegramRetryAfter(e)
@@ -1340,17 +1374,27 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private async blockForumMutation(ctx: Context, directoryMarkup?: Parameters<typeof replyDirectoryText>[2]): Promise<boolean> {
-        if (!await this.bindGroupService.isManagedForum(ctx.chat?.id)) return false
+        const chatId = ctx.chat?.id
+        if (!chatId || !await this.bindGroupService.isManagedForum(chatId)) return false
+        const threadId = this.currentThread(ctx)
+        const isChatForum = await ChatForumService.getInstance().isManagedForum(chatId).catch(() => false)
+        if (isChatForum) {
+            if (threadId && threadId > 1) return false
+            const text = '请在具体话题内执行此命令，不要在 General 总话题操作。'
+            if (directoryMarkup) await replyDirectoryText(ctx, text, directoryMarkup)
+            else await ctx.reply(text, {message_thread_id: threadId})
+            return true
+        }
         const text = '公众号话题群不支持整群解绑、重绑、更新或退出。请在私聊中使用 /official。'
         if (directoryMarkup) await replyDirectoryText(ctx, text, directoryMarkup)
-        else await ctx.reply(text, {message_thread_id: this.currentThread(ctx)})
+        else await ctx.reply(text, {message_thread_id: threadId})
         return true
     }
 
     private async restoreLocationCard(ctx: Context): Promise<void> {
         const {chatId: owner} = await this.configurationService.getConfig()
         if(!ctx.from?.id || ctx.from.id !== Number(owner))return
-        const reply = ctx.message?.['reply_to_message']
+        const reply = getRealReplyToMessage(ctx.message)
         // In a non-forum supergroup a reply may have a message_thread_id even
         // though the original card (and its archived receipt) has no topic.
         const isForum = 'is_forum' in ctx.chat && ctx.chat.is_forum
@@ -1395,7 +1439,7 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private async ingressReply(ctx: Context): Promise<{replyMessageId: number} | undefined> {
-        const replyId = ctx.message?.['reply_to_message']?.message_id
+        const replyId = getRealReplyToMessage(ctx.message)?.message_id
         if (!replyId) return undefined
         const stored = await this.messageService.getByBotMsgId(ctx.chat.id, replyId, this.currentThread(ctx))
         return this.belongsToContext(stored, ctx) ? {replyMessageId: replyId} : undefined
@@ -1654,6 +1698,14 @@ export class TelegramBotClient extends AbstractClient {
                 await deliverRichCard(ctx, card, {edit: true})
             }
             ctx.answerCbQuery().catch(() => undefined)
+        })
+
+        bot.action(/^fm:/, async ctx => {
+            await this.handleForumCallback(ctx, ctx.match.input)
+        })
+
+        bot.action(/^orp:/, async ctx => {
+            await this.getOrphanCommandHandler().handleCallback(ctx, ctx.match.input)
         })
 
         bot.action(/^st:/, async ctx => {
@@ -2074,7 +2126,7 @@ export class TelegramBotClient extends AbstractClient {
             if (isMentionableWechatGroup(exist)) {
                 const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient
                 const selfWxId = wxClient?.wxInfo?.wxid || ''
-                const replyToId = Number((ctx.message as any)?.reply_to_message?.message_id || 0)
+                const replyToId = Number(getRealReplyToMessage(ctx.message)?.message_id || 0)
                 const replyMention = replyToId > 0 ? extractReplyMentionBody(text) : {isReplyMention: false, body: ''}
                 if (replyMention.isReplyMention) {
                     const storedReply = await this.messageService.getByBotMsgId(chatId, replyToId, threadId)
@@ -2893,6 +2945,21 @@ export class TelegramBotClient extends AbstractClient {
             }
             const name = isRoom ? item.name : item.name()
             if (ctx.chat?.type.includes('group')) {
+                const threadId = this.currentThread(ctx)
+                if (threadId && threadId > 1 && await ChatForumService.getInstance().isManagedForum(ctx.chat.id).catch(() => false)) {
+                    const alias = isRoom ? (item.remark || undefined) : (await item.alias().catch(() => undefined))
+                    const avatar = await item.avatar().catch(() => undefined)
+                    const avatarLink = isRoom ? avatar?.url : (typeof avatar === 'string' ? avatar : undefined)
+                    const rebound = await this.bindGroupService.rebindTopic(ctx.chat.id, threadId, {
+                        wxId,
+                        name,
+                        alias: alias && alias !== name ? alias : undefined,
+                        avatarLink,
+                        type: isRoom ? 1 : 0,
+                    })
+                    await reply(rebound ? this.i18n.t('binding.success') : this.i18n.t('pagination.selection_unavailable'))
+                    return
+                }
                 await this.bindGroupService.removeByChatIdOrWxId(ctx.chat.id, wxId)
                 const group = new BindGroup()
                 group.chatId = ctx.chat.id
@@ -2908,17 +2975,33 @@ export class TelegramBotClient extends AbstractClient {
                 await reply(this.i18n.t('binding.success'))
                 return
             }
-            if (!isRoom) {
+            const fullForumEnabled = await ChatForumService.getInstance().isEnabled().catch(() => false)
+            if (!isRoom || fullForumEnabled) {
                 let topic: BindGroup | undefined
                 try {
-                    topic = await this.bindGroupService.resolveWechat(wxId, name)
+                    const alias = isRoom ? (item.remark || undefined) : (await item.alias().catch(() => undefined))
+                    topic = await this.bindGroupService.resolveWechat(wxId, alias || name, {
+                        type: isRoom ? 1 : 0,
+                        alias: alias && alias !== name ? alias : undefined,
+                        autoCreate: true,
+                    })
                 } catch (error) {
                     this.logger?.warn('Contact destination is not ready', error?.code || error?.name)
                     await reply(this.i18n.t('official.destination_unavailable'))
                     return
                 }
                 if (topic?.threadId) {
-                    await reply('https://t.me/c/' + String(topic.chatId).replace(/^-100/, '') + '/' + topic.threadId)
+                    const topicUrl = 'https://t.me/c/' + String(topic.chatId).replace(/^-100/, '') + '/' + topic.threadId
+                    if (fullForumEnabled) {
+                        await replyDirectoryText(ctx, this.i18n.t('group.create_success'), {
+                            inline_keyboard: [
+                                [{text: this.i18n.t('group.open'), url: topicUrl, style: 'primary'}],
+                                [back],
+                            ],
+                        } as any)
+                    } else {
+                        await reply(topicUrl)
+                    }
                     return
                 }
             }
@@ -3085,11 +3168,25 @@ export class TelegramBotClient extends AbstractClient {
 
         bot.command('quit', async ctx => {
             if (await this.blockForumMutation(ctx)) return
+            const threadId = this.currentThread(ctx)
+            if (threadId && threadId > 1 && await ChatForumService.getInstance().isManagedForum(ctx.chat.id).catch(() => false)) {
+                await this.bindGroupService.deleteAndUnbindTopic(ctx.chat.id, threadId)
+                return
+            }
             if (!TelegramBotClient.getSpyClient('userMTPClient').hasLogin) {
                 return ctx.reply(this.i18n.t('login.please_login_user_bot'))
             }
             const telegramGroupOperateService = new TelegramGroupOperateService(this.bindGroupService, TelegramBotClient.getSpyClient('userMTPClient').client)
-            telegramGroupOperateService.quitChat(ctx.chat.id)
+            telegramGroupOperateService.quitChat(ctx.chat.id, threadId)
+        })
+
+        bot.command('orphans', async ctx => {
+            await this.getOrphanCommandHandler().handleCommand(ctx)
+        })
+
+        bot.command('forum', async ctx => {
+            const card = await this.renderForumModeCard()
+            await deliverRichCard(ctx, card, {ephemeral: true})
         })
 
         bot.command('display', async ctx => {
@@ -3113,6 +3210,12 @@ export class TelegramBotClient extends AbstractClient {
         bot.command('unbind', async (ctx) => {
             if (await this.blockForumMutation(ctx)) return
             if (ctx.chat && ctx.chat.type.includes('group')) {
+                const threadId = this.currentThread(ctx)
+                if (threadId && threadId > 1 && await ChatForumService.getInstance().isManagedForum(ctx.chat.id).catch(() => false)) {
+                    const unbound = await this.bindGroupService.unbindTopic(ctx.chat.id, threadId)
+                    await ctx.reply(unbound ? this.i18n.t('unbind.success') : this.i18n.t('message.not_bound'), {message_thread_id: threadId})
+                    return
+                }
                 await this.bindGroupService.removeByChatIdOrWxId(ctx.chat.id, undefined)
                 ctx.reply(this.i18n.t('unbind.success'))
             } else {
@@ -3315,7 +3418,7 @@ export class TelegramBotClient extends AbstractClient {
         bot.command('location',ctx=>this.restoreLocationCard(ctx))
 
         bot.command('revoke', async ctx => {
-            const replyMessageId = ctx.update.message['reply_to_message']?.message_id
+            const replyMessageId = getRealReplyToMessage(ctx.update.message)?.message_id
             if (!replyMessageId) {
                 return ctx.reply(this.i18n.t('revoke.reply_required'))
             }
@@ -3646,7 +3749,7 @@ export class TelegramBotClient extends AbstractClient {
         }
 
         const selfWxId = wxClient.wxInfo?.wxid || ''
-        const replyToId = Number((ctx.message as any)?.reply_to_message?.message_id || 0)
+        const replyToId = Number(getRealReplyToMessage(ctx.message)?.message_id || 0)
         if (replyToId > 0) {
             const storedReply = await this.messageService.getByBotMsgId(ctx.chat.id, replyToId, threadId)
             const targetWxId = String(storedReply?.wxSenderId || '').trim()
@@ -4085,7 +4188,7 @@ export class TelegramBotClient extends AbstractClient {
             // Fall through to binding or wxId.
         }
         try {
-            const bind = await this.bindGroupService.getByWxId(wxId)
+            const bind = await this.bindGroupService.getBindingByWxId(wxId)
             if (bind?.alias || bind?.name) {
                 return String(bind.alias || bind.name)
             }
@@ -4218,19 +4321,23 @@ export class TelegramBotClient extends AbstractClient {
                 // Ignore if WebUI event bus is unavailable.
             }
             try {
-                const bindItem = await this.bindGroupService.getByWxId(targetWxId)
-                if (bindItem && bindItem.type === 0 && !bindItem.threadId && !await this.bindGroupService.isManagedForum(bindItem.chatId)) {
+                const bindItem = await this.bindGroupService.getBindingByWxId(targetWxId)
+                if (bindItem && bindItem.type === 0) {
                     bindItem.alias = result.remark
                     if (syncedNickName) {
                         bindItem.name = syncedNickName
                     }
-                    const userMtpClient = TelegramBotClient.getSpyClient('userMTPClient')?.client
-                    if (userMtpClient) {
-                        const telegramGroupOperateService = new TelegramGroupOperateService(this.bindGroupService, userMtpClient)
-                        await telegramGroupOperateService.updateGroup(bindItem)
-                        groupSynced = true
-                    } else {
-                        await this.bindGroupService.createOrUpdate(bindItem)
+                    const isChatForumTopic = Boolean(bindItem.threadId && await ChatForumService.getInstance().isManagedForum(bindItem.chatId).catch(() => false))
+                    const canSyncLegacy = !bindItem.threadId && !await this.bindGroupService.isManagedForum(bindItem.chatId)
+                    if (isChatForumTopic || canSyncLegacy) {
+                        const userMtpClient = TelegramBotClient.getSpyClient('userMTPClient')?.client
+                        if (isChatForumTopic || userMtpClient) {
+                            const telegramGroupOperateService = new TelegramGroupOperateService(this.bindGroupService, userMtpClient)
+                            await telegramGroupOperateService.updateGroup(bindItem)
+                            groupSynced = true
+                        } else {
+                            await this.bindGroupService.createOrUpdate(bindItem)
+                        }
                     }
                 }
             } catch (syncErr) {
@@ -4269,7 +4376,7 @@ export class TelegramBotClient extends AbstractClient {
 
     private async resolveGroupDisplayName(chatRoomId: string): Promise<string> {
         try {
-            const bound = await this.bindGroupService.getByWxId(chatRoomId)
+            const bound = await this.bindGroupService.getBindingByWxId(chatRoomId)
             const name = String(bound?.name || bound?.alias || '').trim()
             if (name) return name
         } catch {
@@ -4442,13 +4549,14 @@ export class TelegramBotClient extends AbstractClient {
                     // Best-effort puppet room sync.
                 }
                 try {
-                    const bindItem = await this.bindGroupService.getByWxId(roomWxId)
+                    const bindItem = await this.bindGroupService.getBindingByWxId(roomWxId)
                     if (bindItem && bindItem.type === 1) {
                         if (newRemark !== undefined) bindItem.alias = newRemark
                         if (newName !== undefined) bindItem.name = newName
+                        const isChatForumTopic = Boolean(bindItem.threadId && await ChatForumService.getInstance().isManagedForum(bindItem.chatId).catch(() => false))
                         const canSyncTgGroup = !bindItem.threadId && !await this.bindGroupService.isManagedForum(bindItem.chatId)
                         const userMtpClient = canSyncTgGroup ? TelegramBotClient.getSpyClient('userMTPClient')?.client : undefined
-                        if (userMtpClient) {
+                        if (isChatForumTopic || userMtpClient) {
                             const telegramGroupOperateService = new TelegramGroupOperateService(this.bindGroupService, userMtpClient)
                             await telegramGroupOperateService.updateGroup(bindItem)
                             groupSynced = true
@@ -4937,9 +5045,10 @@ export class TelegramBotClient extends AbstractClient {
         if (updated.name) bindItem.name = updated.name
         if (updated.alias !== undefined) bindItem.alias = updated.alias
         if (updated.avatarLink) bindItem.avatarLink = updated.avatarLink
+        const isChatForumTopic = Boolean(bindItem.threadId && await ChatForumService.getInstance().isManagedForum(bindItem.chatId).catch(() => false))
         const canSyncTgGroup = !bindItem.threadId && !await this.bindGroupService.isManagedForum(bindItem.chatId)
         const userMtpClient = canSyncTgGroup ? TelegramBotClient.getSpyClient('userMTPClient')?.client : undefined
-        if (userMtpClient) {
+        if (isChatForumTopic || userMtpClient) {
             try {
                 const telegramGroupOperateService = new TelegramGroupOperateService(this.bindGroupService, userMtpClient)
                 await telegramGroupOperateService.updateGroup(bindItem)
@@ -5060,7 +5169,7 @@ export class TelegramBotClient extends AbstractClient {
         }, {threadId})
         const editOpts = {edit: Boolean(progress.messageId), messageId: progress.messageId, threadId}
         try {
-            const allBindings = await this.bindGroupService.getAll().catch(() => [] as BindGroup[])
+            const allBindings = await this.bindGroupService.getAllBindings().catch(() => [] as BindGroup[])
             const extraRoomWxIds = allBindings.filter(b => b?.type === 1 && b.wxId?.endsWith('@chatroom')).map(b => b.wxId)
             const extraContactWxIds = allBindings.filter(b => b?.type === 0 && b.wxId).map(b => b.wxId)
 
@@ -5068,7 +5177,7 @@ export class TelegramBotClient extends AbstractClient {
             // Clear cached member lists so /at and /members immediately use fresh member data.
             this.directoryMembers = undefined
 
-            // Best-effort refresh of bound Telegram groups from freshly synced DB metadata.
+            // Best-effort refresh of bound Telegram groups & Forum Topics from freshly synced DB metadata.
             let tgGroupsSynced = 0
             try {
                 const storedRooms = await WxRoomRepository.getInstance().getAll().catch(() => [])
@@ -5076,8 +5185,9 @@ export class TelegramBotClient extends AbstractClient {
                 const storedContacts = await WxContactRepository.getInstance().getAll().catch(() => [])
                 const contactMap = new Map(storedContacts.map(c => [c.userName, c] as const))
                 for (const bindItem of allBindings) {
-                    if (!bindItem?.wxId || bindItem.threadId) continue
-                    if (await this.bindGroupService.isManagedForum(bindItem.chatId)) continue
+                    if (!bindItem?.wxId) continue
+                    const isChatForumTopic = Boolean(bindItem.threadId && await ChatForumService.getInstance().isManagedForum(bindItem.chatId).catch(() => false))
+                    if (!isChatForumTopic && (bindItem.threadId || await this.bindGroupService.isManagedForum(bindItem.chatId))) continue
                     if (bindItem.type === 1) {
                         const r = roomMap.get(bindItem.wxId)
                         if (r && await this.syncTelegramBindingMetadata(bindItem, {
@@ -5263,10 +5373,166 @@ export class TelegramBotClient extends AbstractClient {
         return (await this.renderSettingsCard()).reply_markup
     }
 
+    private async renderForumModeCard(progress?: MigrationProgress) {
+        const forumSvc = ChatForumService.getInstance()
+        const mode = await forumSvc.getMode()
+        const envLocked = Boolean(config.FORUM_TOPICS_MODE)
+        const [forums, topics, legacyGroups] = await Promise.all([
+            forumSvc.listForums().catch(() => []),
+            forumSvc.listTopics().catch(() => []),
+            this.bindGroupService.getAll().catch(() => [] as BindGroup[]),
+        ])
+        const managedIds = await this.bindGroupService.getManagedForumChatIds().catch(() => new Set<number>())
+        const legacyCount = legacyGroups.filter(g => g?.chatId < 0 && !managedIds.has(g.chatId)).length
+        const readyForums = forums.filter(f => f.creationStatus === 'ready' && f.chatId)
+        const readyTopics = topics.filter(t => t.status === 'ready' && t.threadId)
+        const migratedTopics = readyTopics.filter(t => t.migrationStatus === 'done')
+        const activeProgress = progress ?? ForumMigrationService.getInstance().getProgress()
+
+        const modeLabel: Record<ForumTopicsMode, string> = {
+            off: '关闭（独立群模式）',
+            categorized: '分类 3 大群（好友 / 群聊 / 公众号）',
+            unified: '单一总群（全部收入 1 个群）',
+        }
+        const rows: RichTableRow[] = [
+            {label: '当前模式', value: modeLabel[mode]},
+            {label: '话题总群', value: `${readyForums.length} 个 · 已建 ${readyTopics.length} 个话题`},
+            {label: '旧独立群', value: `${legacyCount} 个（已迁移 ${migratedTopics.length} 个）`},
+        ]
+        if (activeProgress.running) {
+            rows.push({
+                label: '迁移进度',
+                value: `${activeProgress.completedGroups}/${activeProgress.totalGroups} 群 · 已复制 ${activeProgress.copiedMessages} 条${activeProgress.currentGroupName ? ` · ${activeProgress.currentGroupName}` : ''}`,
+            })
+        } else if (activeProgress.copiedMessages > 0 || activeProgress.completedGroups > 0 || activeProgress.cancelled) {
+            rows.push({
+                label: '上次迁移',
+                value: `${activeProgress.cancelled ? '已暂停' : '已完成'} · ${activeProgress.completedGroups}/${activeProgress.totalGroups} 群 · 复制 ${activeProgress.copiedMessages} 条${activeProgress.skippedMessages ? ` · 跳过 ${activeProgress.skippedMessages} 条` : ''}${activeProgress.archivedLegacyGroups ? ` · 归档 ${activeProgress.archivedLegacyGroups} 群` : ''}`,
+            })
+        }
+
+        const footer = envLocked
+            ? '当前由环境变量 FORUM_TOPICS_MODE 锁定；迁移会安全复制旧群消息到新话题，绝不删除旧群。'
+            : '切换模式立即生效；迁移会静音复制旧群消息并重映射引用/撤回关系，支持中断续传。'
+        const richHtml = buildRichTableCardHtml(rows, {
+            title: '话题聚合模式（Forum Topics）',
+            subtitle: mode === 'off' ? '未开启' : '运行中',
+            footer,
+        })
+        const html = [
+            '<b>话题聚合模式（Forum Topics）</b>',
+            ...rows.map(r => `${FormatUtils.escapeHtml(r.label)}：${FormatUtils.escapeHtml(r.value)}`),
+            FormatUtils.escapeHtml(footer),
+        ].join('\n')
+
+        const keyboard: Array<Array<{text: string; callback_data: string; style?: 'primary' | 'success' | 'danger'}>> = []
+        if (!envLocked && !activeProgress.running) {
+            keyboard.push([
+                {text: `${mode === 'off' ? '✓ ' : ''}关闭`, callback_data: 'fm:mode:off'},
+                {text: `${mode === 'categorized' ? '✓ ' : ''}分类 3 大群`, callback_data: 'fm:mode:categorized'},
+                {text: `${mode === 'unified' ? '✓ ' : ''}单一总群`, callback_data: 'fm:mode:unified'},
+            ])
+        }
+        if (activeProgress.running) {
+            keyboard.push([
+                {text: '刷新进度', callback_data: 'fm:refresh'},
+                {text: '暂停迁移', callback_data: 'fm:cancel', style: 'danger'},
+            ])
+        } else if (mode !== 'off' && legacyCount > 0) {
+            keyboard.push([
+                {text: '迁移旧群与聊天记录', callback_data: 'fm:migrate', style: 'primary'},
+                {text: '迁移并归档旧群', callback_data: 'fm:migrate_archive'},
+            ])
+            keyboard.push([
+                {text: '刷新状态', callback_data: 'fm:refresh'},
+                {text: '完成', callback_data: 'fm:close'},
+            ])
+        } else {
+            keyboard.push([
+                {text: '刷新状态', callback_data: 'fm:refresh'},
+                {text: '完成', callback_data: 'fm:close', style: 'primary'},
+            ])
+        }
+
+        return {html, richHtml, reply_markup: {inline_keyboard: keyboard}}
+    }
+
+    private async handleForumCallback(ctx: Context, data: string): Promise<void> {
+        const cfg = await this.configurationService.getConfig()
+        if (!ctx.from?.id || Number(cfg?.chatId) !== ctx.from.id) {
+            await ctx.answerCbQuery('仅机器人主人可操作。', {show_alert: true}).catch(() => undefined)
+            return
+        }
+        const action = data.slice(3)
+        if (action === 'close') {
+            await dismissRichCard(ctx)
+            await ctx.answerCbQuery().catch(() => undefined)
+            return
+        }
+        if (action === 'refresh') {
+            const card = await this.renderForumModeCard()
+            await deliverRichCard(ctx, card, {edit: true}).catch(() => undefined)
+            await ctx.answerCbQuery('已刷新').catch(() => undefined)
+            return
+        }
+        if (action === 'cancel') {
+            ForumMigrationService.getInstance().cancel()
+            const card = await this.renderForumModeCard()
+            await deliverRichCard(ctx, card, {edit: true}).catch(() => undefined)
+            await ctx.answerCbQuery('正在暂停迁移，已保留断点进度').catch(() => undefined)
+            return
+        }
+        if (action.startsWith('mode:')) {
+            const nextMode = action.slice(5)
+            if (!isForumTopicsMode(nextMode)) {
+                await ctx.answerCbQuery('无效模式').catch(() => undefined)
+                return
+            }
+            if (config.FORUM_TOPICS_MODE) {
+                await ctx.answerCbQuery('当前由环境变量 FORUM_TOPICS_MODE 锁定', {show_alert: true}).catch(() => undefined)
+                return
+            }
+            cfg.forumTopicsMode = nextMode
+            await this.configurationService.saveConfig(cfg)
+            const card = await this.renderForumModeCard()
+            await deliverRichCard(ctx, card, {edit: true}).catch(() => undefined)
+            await ctx.answerCbQuery(`已切换为 ${nextMode}`).catch(() => undefined)
+            return
+        }
+        if (action === 'migrate' || action === 'migrate_archive') {
+            const migration = ForumMigrationService.getInstance()
+            if (migration.isRunning()) {
+                await ctx.answerCbQuery('迁移正在进行中').catch(() => undefined)
+                return
+            }
+            if (!await ChatForumService.getInstance().isEnabled()) {
+                await ctx.answerCbQuery('请先选择「分类 3 大群」或「单一总群」', {show_alert: true}).catch(() => undefined)
+                return
+            }
+            await ctx.answerCbQuery('开始后台迁移旧群记录…').catch(() => undefined)
+            let lastEditAt = 0
+            const updateCard = async (p: MigrationProgress, force = false) => {
+                const now = Date.now()
+                if (!force && now - lastEditAt < 2500) return
+                lastEditAt = now
+                const card = await this.renderForumModeCard(p)
+                await deliverRichCard(ctx, card, {edit: true}).catch(() => undefined)
+            }
+            void migration.migrateAll({
+                archiveLegacy: action === 'migrate_archive',
+                onProgress: p => updateCard(p, !p.running),
+            }).catch(async err => {
+                this.logger?.warn('Forum history migration failed:', safeErrorDetails(err))
+                const card = await this.renderForumModeCard()
+                await deliverRichCard(ctx, card, {edit: true}).catch(() => undefined)
+            })
+        }
+    }
+
     private async handleAiCommand(ctx: Context) {
         if (await this.bindGroupService.isManagedForum(ctx.chat?.id)
             && !await this.bindGroupService.resolveTelegram(ctx.chat.id, this.currentThread(ctx))) {
-            await ctx.reply('请在有效的公众号话题中使用 /ai。', {message_thread_id: this.currentThread(ctx)})
+            await ctx.reply('请在已绑定的话题中使用 /ai。', {message_thread_id: this.currentThread(ctx)})
             return
         }
         const text = ctx.text || ''
@@ -5972,10 +6238,19 @@ export class TelegramBotClient extends AbstractClient {
         const msgJson = WxMessage.getXmlToJson(storedMessage.source_text)
         const recordJson = WxMessage.getXmlToJson(msgJson.msg.appmsg.recorditem)
         const wxId = storedMessage.conversationWxId || storedMessage.toWxid
-        const binding = wxId ? await this.bindGroupService.getByWxId(wxId) : undefined
-        const official = wxId && !wxId.endsWith('@chatroom') && !storedMessage.threadId
-            ? await WechatAccountClassificationService.getInstance().isOfficialAccount(wxId) : false
-        const kind = wxId ? messageIdentityKind(wxId, official === true, storedMessage.threadId) : 'room'
+        const binding = wxId
+            ? (typeof this.bindGroupService.getBindingByWxId === 'function'
+                ? await this.bindGroupService.getBindingByWxId(wxId)
+                : await this.bindGroupService.getByWxId(wxId))
+            : undefined
+        const official = binding?.forumCategory === 'official'
+            ? true
+            : binding?.forumCategory && binding.forumCategory !== 'unified'
+                ? false
+                : wxId && !wxId.endsWith('@chatroom')
+                    ? ((await WechatAccountClassificationService.getInstance().isOfficialAccount(wxId)) || (!binding?.forumCategory && Boolean(storedMessage.threadId)))
+                    : false
+        const kind = wxId ? messageIdentityKind(wxId, official, storedMessage.threadId, binding?.forumCategory) : 'room'
         return getChatHistory(recordJson, {type: () => storedMessage.source_type, text: () => storedMessage.source_text}, WxMessage.Type, WxMessage.getXmlToJson, '', {kind,topic:binding?.name || ''})
     }
 
