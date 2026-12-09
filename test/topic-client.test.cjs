@@ -110,7 +110,6 @@ function fixture(customEmojiEnabled = false) {
     '../service/WechatFriendRemarkService': friendRemarkDep,
     '../service/TelegramGroupMentionService': groupMentionReal,
     '../service/WechatGroupManageService': require('../dist/service/WechatGroupManageService'),
-    '../service/TelegramInlineService': require('../dist/service/TelegramInlineService'),
     '../webui/mentions': {
       createGroupMentionService: () => ({
         members: async () => [...groupMembers],
