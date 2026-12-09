@@ -1,6 +1,8 @@
+import {friendApi} from 'wx2tg-puppet/dist/api/FriendApi'
 import {groupApi} from 'wx2tg-puppet/dist/api/GroupApi'
 import {msgApi} from 'wx2tg-puppet/dist/api/MsgApi'
 import {ResponseMsg} from 'wx2tg-puppet/dist/core/Message'
+import {contactService as wxContactService} from 'wx2tg-puppet/dist/services/contact.service'
 import {allowedAvatarURL} from '../util/AvatarURL'
 
 export interface Mentions {memberIds?:string[];all?:boolean;inline?:boolean}
@@ -27,6 +29,67 @@ export function parseGroupMembers(data:any):GroupMember[]{
     }
     return [...members.values()]
 }
+const usableMemberName = (value: string, wxId: string) => {
+    const trimmed = clean(value)
+    return trimmed && trimmed !== 'no name' && trimmed !== wxId ? trimmed : ''
+}
+async function enrichMissingMemberNames(self: string, roomWxId: string, list: GroupMember[], previous?: GroupMember[]) {
+    const missing = list.filter(m => !usableMemberName(m.displayName, m.wxId) && !usableMemberName(m.nickname, m.wxId))
+    if (!missing.length) return
+    const prevById = new Map((previous || []).map(m => [m.wxId, m]))
+    const stillMissing: GroupMember[] = []
+    for (const m of missing) {
+        const prev = prevById.get(m.wxId)
+        const prevName = prev ? (usableMemberName(prev.displayName, m.wxId) || usableMemberName(prev.nickname, m.wxId) || usableMemberName(prev.name, m.wxId)) : ''
+        if (prevName) {
+            m.nickname = prev?.nickname || prevName
+            m.displayName = prev?.displayName || m.displayName
+            m.name = m.displayName || m.nickname
+            if (!m.avatarUrl && prev?.avatarUrl) { m.avatarUrl = prev.avatarUrl; m.hasAvatar = true }
+            continue
+        }
+        const stored = await wxContactService.getByUserName(m.wxId).catch(() => null)
+        const storedNick = stored ? usableMemberName(stored.nickName, m.wxId) : ''
+        if (storedNick) {
+            m.nickname = storedNick
+            m.name = m.displayName || storedNick
+            const storedAvatar = [stored?.smallHeadImgUrl, stored?.bigHeadImgUrl].find(v => typeof v === 'string' && allowedAvatarURL(v))
+            if (!m.avatarUrl && storedAvatar) { m.avatarUrl = storedAvatar; m.hasAvatar = true }
+            continue
+        }
+        stillMissing.push(m)
+    }
+    if (!stillMissing.length || !self) return
+    // Fetch remaining unnamed members (typically WeCom @openim) in one batched GetContractDetail call.
+    const batch = stillMissing.slice(0, 20)
+    const detailRes = await friendApi.GetContractDetail({
+        Wxid: self,
+        Towxids: batch.map(m => m.wxId).join(','),
+        ChatRoom: roomWxId,
+    } as any).catch(() => null)
+    const data = detailRes?.data?.Data
+    if (!data) return
+    const resolvedById = new Map<string, {nick: string; avatar?: string}>()
+    for (const raw of (Array.isArray(data.ContactList) ? data.ContactList : [])) {
+        const id = clean(raw?.UserName)
+        const nick = usableMemberName(clean(raw?.NickName), id)
+        const avatar = [raw?.SmallHeadImgUrl, raw?.BigHeadImgUrl].find(v => typeof v === 'string' && allowedAvatarURL(v))
+        if (id && nick) resolvedById.set(id, {nick, avatar})
+    }
+    for (const raw of (Array.isArray(data.OpenIMContactList) ? data.OpenIMContactList : [])) {
+        const id = clean(raw?.tpUserName || raw?.UserName)
+        const nick = usableMemberName(clean(raw?.nickname), id)
+        const avatar = [raw?.smallHeadimg, raw?.bigHeadimg].find(v => typeof v === 'string' && allowedAvatarURL(v))
+        if (id && nick && !resolvedById.has(id)) resolvedById.set(id, {nick, avatar})
+    }
+    for (const m of batch) {
+        const hit = resolvedById.get(m.wxId)
+        if (!hit) continue
+        m.nickname = hit.nick
+        m.name = m.displayName || hit.nick
+        if (!m.avatarUrl && hit.avatar) { m.avatarUrl = hit.avatar; m.hasAvatar = true }
+    }
+}
 export function createGroupMentionService(getSelf:()=>string){
     const cache = new Map<string,{at:number,members:GroupMember[]}>(),pending = new Map<string,Promise<GroupMember[]>>()
     const members = async(wxId:string,refresh = false)=>{
@@ -40,6 +103,7 @@ export function createGroupMentionService(getSelf:()=>string){
                 const result = await groupApi.GetChatRoomMemberDetail({QID:wxId,Wxid:self})
                 if(result.data.Code !== 0)throw error('groupMembersUnavailable',503)
                 const list = parseGroupMembers(result.data.Data)
+                await enrichMissingMemberNames(self, wxId, list, cached?.members)
                 if(cache.size >= 100)cache.delete(cache.keys().next().value)
                 cache.set(key,{at:Date.now(),members:list});return list
             }catch(e){throw error(e?.code === 'wechatOffline' ? 'wechatOffline' : 'groupMembersUnavailable',503)}

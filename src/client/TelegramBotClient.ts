@@ -5012,9 +5012,12 @@ export class TelegramBotClient extends AbstractClient {
                     await deliverRichCard(ctx, {html: '<b>❌ 同步失败</b>\n\n未能从微信接口获取到该联系人的最新资料。'}, editOpts)
                     return
                 }
+                const resolvedNick = contact.nickName && contact.nickName !== 'no name' && contact.nickName !== bound.wxId
+                    ? contact.nickName
+                    : (bound.name || contact.nickName)
                 const tgSynced = await this.syncTelegramBindingMetadata(bound, {
-                    name: contact.nickName,
-                    alias: contact.remark !== contact.nickName ? contact.remark : '',
+                    name: resolvedNick,
+                    alias: contact.remark && contact.remark !== resolvedNick ? contact.remark : (bound.wxId.endsWith('@openim') ? bound.alias : ''),
                     avatarLink: contact.bigHeadImgUrl || contact.smallHeadImgUrl,
                 })
                 try { messageEvents.publish({type: 'contacts'}) } catch { /* ignore */ }

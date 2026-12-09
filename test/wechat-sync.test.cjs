@@ -136,6 +136,135 @@ test('WechatSyncService syncs personal contacts, room metadata, and all room mem
   assert.equal(cRes.synced[0].remark, '阿丽')
 })
 
+test('WechatSyncService preserves existing @openim profile on degraded responses and parses OpenIMContactList', async () => {
+  const openImId = '25984981846857729@openim'
+  const storedContacts = new Map([
+    [openImId, {
+      userName: openImId,
+      nickName: '熊子涵',
+      remark: '同事备注',
+      smallHeadImgUrl: 'https://wework.qpic.cn/avatar/140',
+      bigHeadImgUrl: 'https://wework.qpic.cn/avatar/0',
+    }],
+  ])
+
+  // Case A: GetChatRoomMemberDetail & GetContractDetail both return blank NickName for @openim ->
+  // must NEVER overwrite stored nickName/remark/avatar with "no name" or raw @openim ID!
+  const degradedDeps = {
+    getWxid: async () => 'wxid_me',
+    getContractDetail: async () => ({
+      data: {
+        Success: true,
+        Code: 0,
+        Data: {
+          ContactList: [{UserName: {string: openImId}, NickName: {string: ''}, Remark: {string: ''}}],
+        },
+      },
+    }),
+    getChatRoomInfo: async ({QID}) => ({
+      data: {
+        Success: true,
+        Code: 0,
+        Data: {
+          ContactList: [{
+            UserName: {string: QID},
+            NickName: {string: '企微测试群'},
+            NewChatroomData: {ChatRoomMember: [{UserName: openImId}]},
+          }],
+        },
+      },
+    }),
+    getChatRoomMemberDetail: async () => ({
+      data: {
+        Success: true,
+        Code: 0,
+        Data: {
+          NewChatroomData: {
+            ChatRoomMember: [{UserName: openImId, NickName: '', DisplayName: ''}],
+          },
+        },
+      },
+    }),
+    upsertContact: async (userName, data) => {storedContacts.set(userName, data); return data},
+    getStoredContact: async userName => storedContacts.get(userName) || null,
+    upsertRoom: async (_id, data) => data,
+  }
+
+  const single = await syncSingleWechatRoom('48375430841@chatroom', degradedDeps)
+  assert.equal(storedContacts.get(openImId).nickName, '熊子涵')
+  assert.equal(storedContacts.get(openImId).remark, '同事备注')
+  assert.equal(storedContacts.get(openImId).smallHeadImgUrl, 'https://wework.qpic.cn/avatar/140')
+  assert.equal(single.members.members[0].name, '熊子涵')
+
+  // Case B: ContactList omits @openim, but OpenIMContactList carries the real nickname/avatar
+  storedContacts.clear()
+  const openImOnlyDeps = {
+    ...degradedDeps,
+    getContractDetail: async () => ({
+      data: {
+        Success: true,
+        Code: 0,
+        Data: {
+          ContactList: [],
+          OpenIMContactList: [{
+            tpUserName: openImId,
+            nickname: '熊子涵',
+            remark: '企微好友',
+            smallHeadimg: 'https://wework.qpic.cn/wwpic3az/a/140',
+            bigHeadimg: 'https://wework.qpic.cn/wwpic3az/a/0',
+            nicknamePyinit: 'XZH',
+            nicknameQuanpin: 'xiongzihan',
+            sex: 1,
+          }],
+        },
+      },
+    }),
+  }
+  const cRes = await syncWechatContacts([openImId], {}, openImOnlyDeps)
+  assert.equal(cRes.synced.length, 1)
+  assert.equal(cRes.synced[0].nickName, '熊子涵')
+  assert.equal(storedContacts.get(openImId).nickName, '熊子涵')
+  assert.equal(storedContacts.get(openImId).remark, '企微好友')
+})
+
+test('createGroupMentionService enriches unnamed @openim members from cache/OpenIMContactList instead of exposing raw ID', async t => {
+  const {groupApi} = require('wx2tg-puppet/dist/api/GroupApi')
+  const {friendApi} = require('wx2tg-puppet/dist/api/FriendApi')
+  const {contactService} = require('wx2tg-puppet/dist/services/contact.service')
+  const {createGroupMentionService} = require('../dist/webui/mentions')
+  const openImId = '25984981846857729@openim'
+
+  t.mock.method(contactService, 'getByUserName', async () => null)
+  t.mock.method(groupApi, 'GetChatRoomMemberDetail', async () => ({
+    data: {
+      Code: 0,
+      Data: {
+        NewChatroomData: {
+          ChatRoomMember: [
+            {UserName: 'wxid_a', NickName: 'Hayek', DisplayName: 'leat_b'},
+            {UserName: openImId, NickName: '', DisplayName: ''},
+          ],
+        },
+      },
+    },
+  }))
+  t.mock.method(friendApi, 'GetContractDetail', async () => ({
+    data: {
+      Code: 0,
+      Data: {
+        ContactList: [],
+        OpenIMContactList: [{tpUserName: openImId, nickname: '熊子涵', smallHeadimg: 'https://wework.qpic.cn/a/140'}],
+      },
+    },
+  }))
+
+  const svc = createGroupMentionService(() => 'wxid_me')
+  const members = await svc.members('48375430841@chatroom', true)
+  const openIm = members.find(m => m.wxId === openImId)
+  assert.equal(openIm.name, '熊子涵')
+  assert.equal(openIm.nickname, '熊子涵')
+})
+
 test('TelegramBotClient /sync command syncs group + members in group chat, personal contact in 1-on-1 chat, and full directory in private chat', async () => {
   const noop = () => undefined
   const apiCalls = []

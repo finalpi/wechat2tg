@@ -83,6 +83,21 @@ function readWxString(value: any): string {
     return ''
 }
 
+function isUsableContactName(name: unknown, userName: string): boolean {
+    const trimmed = String(name ?? '').trim()
+    return Boolean(trimmed && trimmed !== 'no name' && trimmed !== userName)
+}
+
+function buildOpenImDetailMap(payload: any): Map<string, any> {
+    const map = new Map<string, any>()
+    const openImList = Array.isArray(payload?.Data?.OpenIMContactList) ? payload.Data.OpenIMContactList : []
+    for (const item of openImList) {
+        const id = String(item?.tpUserName || readWxString(item?.UserName) || '').trim()
+        if (id) map.set(id, item)
+    }
+    return map
+}
+
 async function resolveDefaultWxid(): Promise<string> {
     const cfg = await wxConfigService.get()
     const wxid = String(cfg?.wxid || '').trim()
@@ -112,16 +127,32 @@ async function runWithConcurrency<T>(items: T[], concurrency: number, worker: (i
     }))
 }
 
-function buildContactEntityFromDetail(raw: any): {userName: string; entity: Record<string, any>; summary: SyncedContactRecord} | null {
-    const userName = readWxString(raw?.UserName).trim()
+function buildContactEntityFromDetail(
+    raw: any,
+    openImRaw?: any,
+    existing?: any,
+): {userName: string; entity: Record<string, any>; summary: SyncedContactRecord} | null {
+    const userName = (readWxString(raw?.UserName) || String(openImRaw?.tpUserName || '')).trim()
     if (!userName || userName.endsWith('@chatroom')) return null
     const verifyFlag = normalizeContactVerifyFlag(raw?.VerifyFlag)
     const metadata = decodeOfficialAccountMetadata(raw?.CustomizedInfo?.ExternalInfo, verifyFlag)
-    const nickName = readWxString(raw?.NickName) || 'no name'
-    const remark = readWxString(raw?.Remark)
-    const alias = String(raw?.Alias ?? '')
-    const smallHeadImgUrl = String(raw?.SmallHeadImgUrl ?? '')
-    const bigHeadImgUrl = String(raw?.BigHeadImgUrl ?? '')
+    const rawNickName = (readWxString(raw?.NickName) || readWxString(openImRaw?.nickname)).trim()
+    const existingNick = String(existing?.nickName || '').trim()
+    const nickName = isUsableContactName(rawNickName, userName)
+        ? rawNickName
+        : isUsableContactName(existingNick, userName)
+            ? existingNick
+            : (rawNickName || existingNick || 'no name')
+    const rawRemark = readWxString(raw?.Remark) || readWxString(openImRaw?.remark)
+    const degradedOpenIm = userName.endsWith('@openim') && !isUsableContactName(rawNickName, userName)
+    const remark = rawRemark || (degradedOpenIm && typeof existing?.remark === 'string' ? existing.remark : '')
+    const alias = String(raw?.Alias ?? '') || (degradedOpenIm ? String(existing?.alias ?? '') : '')
+    const smallHeadImgUrl = String(raw?.SmallHeadImgUrl || openImRaw?.smallHeadimg || existing?.smallHeadImgUrl || '')
+    const bigHeadImgUrl = String(raw?.BigHeadImgUrl || openImRaw?.bigHeadimg || existing?.bigHeadImgUrl || '')
+    const pyInitial = readWxString(raw?.Pyinitial) || readWxString(openImRaw?.nicknamePyinit) || String(existing?.pyInitial ?? '')
+    const quanPin = readWxString(raw?.QuanPin) || readWxString(openImRaw?.nicknameQuanpin) || String(existing?.quanPin ?? '')
+    const remarkPyInitial = readWxString(raw?.RemarkPyinitial) || readWxString(openImRaw?.remarkPyinit) || (degradedOpenIm ? String(existing?.remarkPyInitial ?? '') : '')
+    const remarkQuanPin = readWxString(raw?.RemarkQuanPin) || readWxString(openImRaw?.remarkQuanpin) || (degradedOpenIm ? String(existing?.remarkQuanPin ?? '') : '')
 
     const entity: Record<string, any> = {
         userName,
@@ -129,20 +160,20 @@ function buildContactEntityFromDetail(raw: any): {userName: string; entity: Reco
         ...(metadata.serviceType === undefined ? {} : {serviceType: metadata.serviceType}),
         ...(metadata.officialMenu === undefined ? {} : {officialMenu: JSON.stringify(metadata.officialMenu)}),
         nickName,
-        pyInitial: readWxString(raw?.Pyinitial),
-        quanPin: readWxString(raw?.QuanPin),
-        sex: raw?.Sex ?? null,
+        pyInitial,
+        quanPin,
+        sex: raw?.Sex ?? openImRaw?.sex ?? existing?.sex ?? null,
         remark,
-        remarkPyInitial: readWxString(raw?.RemarkPyinitial),
-        remarkQuanPin: readWxString(raw?.RemarkQuanPin),
-        signature: String(raw?.Signature ?? ''),
+        remarkPyInitial,
+        remarkQuanPin,
+        signature: String(raw?.Signature ?? (degradedOpenIm ? existing?.signature ?? '' : '')),
         alias,
-        snsBgImg: String(raw?.SnsUserInfo?.SnsBgimgId ?? ''),
-        country: String(raw?.Country ?? ''),
+        snsBgImg: String(raw?.SnsUserInfo?.SnsBgimgId ?? (degradedOpenIm ? existing?.snsBgImg ?? '' : '')),
+        country: String(raw?.Country ?? (degradedOpenIm ? existing?.country ?? '' : '')),
         bigHeadImgUrl,
         smallHeadImgUrl,
-        province: String(raw?.Province ?? ''),
-        city: String(raw?.City ?? ''),
+        province: String(raw?.Province ?? (degradedOpenIm ? existing?.province ?? '' : '')),
+        city: String(raw?.City ?? (degradedOpenIm ? existing?.city ?? '' : '')),
     }
     return {
         userName,
@@ -171,6 +202,7 @@ export async function syncWechatContacts(
     const wxid = await (deps.getWxid ?? resolveDefaultWxid)()
     const callDetail = deps.getContractDetail ?? (body => friendApi.GetContractDetail(body as any))
     const upsertContact = deps.upsertContact ?? ((u, d) => wxContactService.upsertByUsername(u, d))
+    const getStoredContact = deps.getStoredContact ?? (u => wxContactService.getByUserName(u))
     const chatRoom = String(options.chatRoomId || '').trim()
 
     const syncedMap = new Map<string, SyncedContactRecord>()
@@ -190,10 +222,23 @@ export async function syncWechatContacts(
                 return
             }
             const list = Array.isArray(payload?.Data?.ContactList) ? payload.Data.ContactList : []
+            const openImMap = buildOpenImDetailMap(payload)
             const returnedIds = new Set<string>()
-            for (const raw of list) {
-                const parsed = buildContactEntityFromDetail(raw)
-                if (!parsed) continue
+            const processEntry = async (raw: any, openImRaw?: any) => {
+                const candidateId = (readWxString(raw?.UserName) || String(openImRaw?.tpUserName || '')).trim()
+                if (!candidateId || candidateId.endsWith('@chatroom')) return
+                const rawNick = (readWxString(raw?.NickName) || readWxString(openImRaw?.nickname)).trim()
+                const rawHead = String(raw?.SmallHeadImgUrl || openImRaw?.smallHeadimg || '')
+                const needExisting = candidateId.endsWith('@openim') || !isUsableContactName(rawNick, candidateId) || !rawHead
+                const existing = needExisting ? await getStoredContact(candidateId).catch(() => null) : null
+                const parsed = buildContactEntityFromDetail(raw, openImRaw, existing)
+                if (!parsed) return
+                // If an API entry returned completely empty/unusable name and we have no existing good record,
+                // let room-member fallback handle it rather than storing "no name".
+                if (!isUsableContactName(parsed.summary.nickName, parsed.userName)) {
+                    failedSet.add(parsed.userName)
+                    return
+                }
                 try {
                     await upsertContact(parsed.userName, parsed.entity)
                     syncedMap.set(parsed.userName, parsed.summary)
@@ -201,6 +246,16 @@ export async function syncWechatContacts(
                 } catch {
                     failedSet.add(parsed.userName)
                 }
+            }
+            for (const raw of list) {
+                const uid = readWxString(raw?.UserName).trim()
+                const openImRaw = uid ? openImMap.get(uid) : undefined
+                if (uid) openImMap.delete(uid)
+                await processEntry(raw, openImRaw)
+            }
+            // Also process any OpenIMContactList items omitted from ContactList.
+            for (const [, openImRaw] of openImMap) {
+                await processEntry(null, openImRaw)
             }
             for (const id of batch) {
                 if (!returnedIds.has(id)) failedSet.add(id)
@@ -320,7 +375,8 @@ export async function syncWechatRoomMembers(
         {chatRoomId: qid, concurrency: options.concurrency ?? DEFAULT_CONCURRENCY},
         deps,
     )
-    const syncedSet = new Set(detailResult.synced.map(c => c.userName))
+    const syncedById = new Map(detailResult.synced.map(c => [c.userName, c]))
+    const syncedSet = new Set(syncedById.keys())
     for (const id of syncedSet) skipSet?.add(id)
 
     let fallbackSynced = 0
@@ -334,18 +390,46 @@ export async function syncWechatRoomMembers(
         }
         try {
             const existing = await getStoredContact(failedId).catch(() => null)
-            const nickName = m.nickname || m.displayName || m.name || existing?.nickName || failedId
+            const candidateFromMember = [m.nickname, m.displayName, m.name !== failedId ? m.name : '']
+                .find(v => isUsableContactName(v, failedId)) || ''
+            const existingNick = isUsableContactName(existing?.nickName, failedId) ? String(existing.nickName).trim() : ''
+            const nickName = candidateFromMember || existingNick || failedId
+            // Never overwrite an existing valid contact record with a raw wxid/openim ID.
+            if (!isUsableContactName(nickName, failedId) && existing) {
+                fallbackSynced++
+                skipSet?.add(failedId)
+                continue
+            }
+            const avatar = m.avatarUrl || existing?.smallHeadImgUrl || existing?.bigHeadImgUrl || ''
             const fallbackEntity: Record<string, any> = {
                 userName: failedId,
                 nickName,
                 ...(existing?.remark !== undefined ? {remark: existing.remark} : {}),
-                ...(m.avatarUrl ? {smallHeadImgUrl: m.avatarUrl, bigHeadImgUrl: m.avatarUrl} : {}),
+                ...(avatar ? {smallHeadImgUrl: avatar, bigHeadImgUrl: m.avatarUrl || existing?.bigHeadImgUrl || avatar} : {}),
             }
             await upsertContact(failedId, fallbackEntity)
+            if (isUsableContactName(nickName, failedId) && !isUsableContactName(m.name, failedId)) {
+                m.nickname = m.nickname || nickName
+                m.name = m.displayName || m.nickname
+            }
             fallbackSynced++
             skipSet?.add(failedId)
         } catch {
             fallbackFailed++
+        }
+    }
+
+    // Enrich returned members array with freshly synced contact nicknames when GetChatRoomMemberDetail omitted them
+    for (const m of members) {
+        if (isUsableContactName(m.name, m.wxId)) continue
+        const detail = syncedById.get(m.wxId)
+        if (detail && isUsableContactName(detail.nickName, m.wxId)) {
+            m.nickname = detail.nickName
+            m.name = m.displayName || detail.nickName
+            if (!m.avatarUrl && (detail.smallHeadImgUrl || detail.bigHeadImgUrl)) {
+                m.avatarUrl = detail.smallHeadImgUrl || detail.bigHeadImgUrl
+                m.hasAvatar = true
+            }
         }
     }
 
