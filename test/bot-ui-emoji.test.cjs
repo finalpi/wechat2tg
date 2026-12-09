@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-var-requires */
 const {test} = require('node:test')
 const assert = require('node:assert/strict')
+const {Telegraf, Telegram} = require('telegraf')
 const {
   isBotUiEmojiEnabled,
   setBotUiEmojiEnabled,
@@ -9,6 +10,7 @@ const {
   stripBotUiEmojis,
   formatBotUiButtonText,
   installBotUiEmojiInterceptor,
+  installBotUiEmojiOnTelegraf,
 } = require('../dist/util/BotUiEmoji')
 const {telegramCallbackButtons} = require('../dist/util/TelegramKeyboard')
 const {setWechatFileNotice} = require('../dist/util/WechatFileNotice')
@@ -170,6 +172,76 @@ test('WechatFileNotice, TransferMessage, and telegramCallbackButtons honor botUi
     assert.equal(fileMsg2.content.startsWith('📄 <b>spec.pdf</b>'), true)
     assert.equal(telegramCallbackButtons(fileMsg2.param.inline_keyboard)[0].text, '📥 下载文件')
   } finally {
+    setBotUiEmojiEnabled(true)
+  }
+})
+
+test('installBotUiEmojiOnTelegraf intercepts per-update ctx.telegram created by Telegraf.handleUpdate', async () => {
+  const originalCallApi = Telegram.prototype.callApi
+  const captured = []
+  Telegram.prototype.callApi = async function stubCallApi(method, payload) {
+    captured.push({method, payload})
+    return {message_id: captured.length}
+  }
+  try {
+    const bot = new Telegraf('test-token')
+    bot.botInfo = {id: 999, is_bot: true, first_name: 'wx2tg', username: 'wx2tg_test_bot'}
+    installBotUiEmojiOnTelegraf(bot)
+    // Idempotent second call must not register duplicate middleware
+    installBotUiEmojiOnTelegraf(bot)
+
+    let seenDistinctTelegram = false
+    bot.command('info', async ctx => {
+      seenDistinctTelegram = ctx.telegram !== bot.telegram
+      await ctx.telegram.callApi('sendRichMessage', {
+        chat_id: ctx.chat.id,
+        rich_message: {
+          blocks: [
+            {type: 'details', summary: '🖼 头像', blocks: []},
+            {type: 'paragraph', text: [{type: 'button', button: {text: '🔥张三', callback_data: 'dl:t1:s:0', style: 'link'}}]},
+          ],
+        },
+        reply_markup: {inline_keyboard: [[{text: '🔁 兼容模式', callback_data: 'dl:t1:c'}]]},
+      })
+      await ctx.reply('✅ 已完成', {
+        reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'atx:1'}]]},
+      })
+    })
+
+    const update = id => ({
+      update_id: id,
+      message: {
+        message_id: id,
+        date: Math.floor(Date.now() / 1000),
+        chat: {id: -1001234, type: 'supergroup', title: 'Test'},
+        from: {id: 42, is_bot: false, first_name: 'Owner'},
+        text: '/info',
+        entities: [{offset: 0, length: 5, type: 'bot_command'}],
+      },
+    })
+
+    setBotUiEmojiEnabled(false)
+    await bot.handleUpdate(update(1))
+    assert.equal(seenDistinctTelegram, true, 'Telegraf constructs a fresh ctx.telegram per update')
+    assert.equal(captured.length, 2)
+    assert.equal(captured[0].method, 'sendRichMessage')
+    assert.equal(captured[0].payload.rich_message.blocks[0].summary, '头像')
+    assert.equal(captured[0].payload.rich_message.blocks[1].text[0].button.text, '🔥张三')
+    assert.equal(captured[0].payload.reply_markup.inline_keyboard[0][0].text, '兼容模式')
+    assert.equal(captured[1].method, 'sendMessage')
+    assert.equal(captured[1].payload.text, '已完成')
+    assert.equal(captured[1].payload.reply_markup.inline_keyboard[0][0].text, '取消')
+
+    // Toggling back on at runtime immediately restores emojis on subsequent updates
+    setBotUiEmojiEnabled(true)
+    await bot.handleUpdate(update(2))
+    assert.equal(captured.length, 4)
+    assert.equal(captured[2].payload.rich_message.blocks[0].summary, '🖼 头像')
+    assert.equal(captured[2].payload.reply_markup.inline_keyboard[0][0].text, '🔁 兼容模式')
+    assert.equal(captured[3].payload.text, '✅ 已完成')
+    assert.equal(captured[3].payload.reply_markup.inline_keyboard[0][0].text, '❌ 取消')
+  } finally {
+    Telegram.prototype.callApi = originalCallApi
     setBotUiEmojiEnabled(true)
   }
 })

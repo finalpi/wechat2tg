@@ -578,16 +578,17 @@ export class WeChatClient extends AbstractClient {
         await this.waitForLogin()
         if(isControlMessage(String(msg.type()),String(msg._xml || msg.text() || '')))return
         if(process.env.WEBUI_ENABLED !== 'false' && await WebMessageStore.getInstance().isManagedEcho(msg))return
-        const payRedPacket = msg.type() === WxMessage.Type.Unknown
+        const payRedPacket = (!msg.type() || msg.type() === WxMessage.Type.Unknown)
             ? readPayMsgRedPacket(String(msg._xml || msg.text() || ''))
             : undefined
+        const effectiveMsgId = payRedPacket?.msgSvrId || msg.newMsgId
         if(msg.type() === WxMessage.Type.File)this.logger.debug('收到微信文件消息（隐藏附件凭据）')
         else if(msg.type() === WxMessage.Type.RedPacket || payRedPacket || /<wcpayinfo\b/i.test(String(msg._xml || '')))this.logger.debug('收到微信支付消息（隐藏支付载荷）')
         else this.logger.debug(`收到微信消息: type=${msg.type()}, msgId=${msg.newMsgId}, toId=${msg.toId}, text=${msg.text()?.substring(0, 100)}, xml=${msg._xml}`)
 
         // TODO: 只处理新消息，丢弃历史消息（未来可以增加选项更好的保存聊天记录）
         if (msg.date() < this.startTime) {
-            if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(msg.newMsgId),'excluded')
+            if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(effectiveMsgId),'excluded')
             return
         }
         // A native outgoing receipt can confirm an earlier claim even when
@@ -595,7 +596,6 @@ export class WeChatClient extends AbstractClient {
         if(msg.type() === WxMessage.Type.Transfer && msg.self() && this._wxInfo?.wxid && msg.fromId === this._wxInfo.wxid)
             await observeTransferReceipt(String(msg._xml || ''),this._wxInfo.wxid,msg.toId)
         // 过滤重复消息
-        const effectiveMsgId = payRedPacket?.msgSvrId || msg.newMsgId
         const oldMsg = await this.messageService.getByWxMsgId(effectiveMsgId)
         if (oldMsg) {
             return
@@ -613,6 +613,9 @@ export class WeChatClient extends AbstractClient {
             if (!room && (wxId.endsWith('@chatroom') || wxId.endsWith('@im.chatroom'))) {
                 const found = await this.client?.Room?.find?.({id: wxId}).catch(() => undefined)
                 room = found || ({chatroomId: wxId, name: wxId, remark: '', avatar: async () => ({url: ''})} as any)
+            } else if (!room && wxId) {
+                const targetContact = await this.client?.Contact?.find?.({id: wxId}).catch(() => undefined)
+                if (targetContact) contact = targetContact
             }
         }
         if (isSelf) {
@@ -621,7 +624,7 @@ export class WeChatClient extends AbstractClient {
             const isOwnSolitaire = msg.type() === WxMessage.Type.Solitaire
             const isOwnNewFriendNotice = !room && isNewFriendAddedNotice(String(msg.text() || msg._text || ''))
             if (!configuration.selfMessage && !isOwnSolitaire && !isOwnNewFriendNotice) {
-                if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(msg.newMsgId),'excluded')
+                if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(effectiveMsgId),'excluded')
                 return
             }
             if (!payRedPacket) contact = await msg.to()
@@ -636,19 +639,19 @@ export class WeChatClient extends AbstractClient {
             wxId = contact?._wxid || (isSelf ? msg.toId : msg.fromId)
         }
         if (wxId === 'filehelper') {
-            if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(msg.newMsgId),'excluded')
+            if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(effectiveMsgId),'excluded')
             return
         }
         const official = room ? false : await WechatAccountClassificationService.getInstance().isOfficialAccount(wxId || msg.fromId, contact?.verifyFlag)
         if (official !== false && !configuration.receivePublicAccount) {
-            if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(msg.newMsgId),'excluded')
+            if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(effectiveMsgId),'excluded')
             return
         }
         // 公众号仅接收通知消息模式
         if (official === true && configuration.onlyReceiveOfficialNotify) {
             const sourceText = msg.text()
             if (sourceText && !sourceText.includes('<notify_msg')) {
-                if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(msg.newMsgId),'excluded')
+                if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(effectiveMsgId),'excluded')
                 return
             }
         }
@@ -732,14 +735,14 @@ export class WeChatClient extends AbstractClient {
         }
         // 屏蔽消息
         if (!bindGroup.isReceive) {
-            if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(msg.newMsgId),'excluded')
+            if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().setTelegramStatus(String(effectiveMsgId),'excluded')
             return
         }
         // 身份
         const identityKind = messageIdentityKind(wxId, official === true, bindGroup.threadId)
         const identityType = messageIdentityTemplate(config, identityKind)
         const usable = (value: unknown) => typeof value === 'string' && value.trim() ? value : ''
-        const rawSenderName = usable(fromContact?.name()) || (msg.self() ? usable(this._wxInfo?.nickName) || '我' : '')
+        const rawSenderName = usable(fromContact?.name()) || (isSelf ? usable(this._wxInfo?.nickName) || '我' : '')
         const fallbackSenderId = fromContact?._wxid || msg.fromId
         let resolvedMemberName = rawSenderName
         if (room && (templateUsesMemberName(identityType) || templateUsesMemberName(config.MESSAGE_DISPLAY))) {

@@ -3,6 +3,7 @@ import {AsyncLocalStorage} from 'node:async_hooks'
 let botUiEmojiEnabled = true
 const rawWechatContentStorage = new AsyncLocalStorage<boolean>()
 const WRAPPED_TELEGRAM = Symbol('botUiEmojiWrapped')
+const WRAPPED_TELEGRAF = Symbol('botUiEmojiTelegrafWrapped')
 
 /**
  * Runtime-dynamic flag controlling whether Telegram Bot UI messages, cards,
@@ -166,6 +167,13 @@ function transformRichNode(node: unknown, stripPlainText: boolean): unknown {
             changed = true
         }
     }
+    if ('summary' in record) {
+        const nextSummary = transformRichNode(record.summary, stripPlainText)
+        if (nextSummary !== record.summary) {
+            out.summary = nextSummary
+            changed = true
+        }
+    }
     if (Array.isArray(record.blocks)) {
         const nextBlocks = record.blocks.map(b => transformRichNode(b, stripPlainText))
         out.blocks = nextBlocks
@@ -248,4 +256,23 @@ export function installBotUiEmojiInterceptor(telegram: {callApi?: (...args: any[
         return originalCallApi(method, transformed, ...rest)
     }
     ;(telegram as any)[WRAPPED_TELEGRAM] = true
+}
+
+/**
+ * Install the Bot UI emoji interceptor on both `bot.telegram` (proactive sends)
+ * and every per-update `ctx.telegram` instance created by Telegraf's `handleUpdate`.
+ */
+export function installBotUiEmojiOnTelegraf(bot: {
+    telegram?: {callApi?: (...args: any[]) => any}
+    use?: (middleware: (ctx: any, next: () => Promise<void>) => any) => any
+} | undefined): void {
+    if (!bot) return
+    installBotUiEmojiInterceptor(bot.telegram)
+    if (typeof bot.use === 'function' && !(bot as any)[WRAPPED_TELEGRAF]) {
+        ;(bot as any)[WRAPPED_TELEGRAF] = true
+        bot.use((ctx, next) => {
+            installBotUiEmojiInterceptor(ctx?.telegram)
+            return next()
+        })
+    }
 }

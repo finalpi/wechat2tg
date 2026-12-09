@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {isControlMessage,isNoiseMessage} from './message-visibility'
 import {getWechatCallStatus} from '../util/WechatCallStatus'
+import {readPayMsgRedPacket} from '../util/WechatRedPacket'
 import {cleanMediaBody} from './message-body'
 import {quoteReplyText} from './quote-reply'
 import {createMessageEvents,MessageChange} from './message-events'
@@ -268,19 +269,23 @@ export class WebMessageStore {
             return
         }
         const callStatus = getWechatCallStatus(msg._xml || msg.text())
-        const type = callStatus ? 'voip' : String(msg.type() || 'unknown')
+        const payRedPacket = (!msg.type() || msg.type() === 'unknown')
+            ? readPayMsgRedPacket(String(msg._xml || msg.text() || ''))
+            : undefined
+        const type = callStatus ? 'voip' : payRedPacket ? 'red_packet' : String(msg.type() || 'unknown')
         if(isNoiseMessage(type,String(msg.text() || ''),String(msg._xml || msg.text() || '')))return
-        const outgoing = msg.self()
+        const outgoing = msg.self() || Boolean(payRedPacket?.fromUserName && payRedPacket.fromUserName === msg.fromId)
         const room = await msg.room()
         const sender = await msg.from()
         const contact = outgoing ? await msg.to() : sender
         const rawRoom = [msg.fromId,msg.toId].find(id=>typeof id === 'string' && id.endsWith('@chatroom'))
-        const wxId = room?.chatroomId || rawRoom || contact?._wxid || (outgoing ? msg.toId : msg.fromId)
-        if (!wxId || !msg.newMsgId || ['undefined','null','0'].includes(String(msg.newMsgId))) return
+        const wxId = payRedPacket?.toUserName || room?.chatroomId || rawRoom || contact?._wxid || (outgoing ? msg.toId : msg.fromId)
+        const remoteId = payRedPacket?.msgSvrId || String(msg.newMsgId)
+        if (!wxId || !remoteId || ['undefined','null','0'].includes(remoteId)) return
         const waiting = outgoing ? [...(this.pendingSends.get(wxId) || [])] : []
         if(waiting.length)await Promise.all(waiting.map(send=>send.promise))
         if(outgoing){
-            const managed = await this.byRemoteId(wxId,String(msg.newMsgId))
+            const managed = await this.byRemoteId(wxId,remoteId)
             if(managed?.requestId){
                 // A native echo may contain a numeric MsgId missing from the
                 // HTTP receipt (some SDK media responses use a local UUID).
@@ -294,16 +299,25 @@ export class WebMessageStore {
                 }
                 return
             }
-            if(this.managedReceipts.has(`${wxId}:${msg.newMsgId}`))return
+            if(this.managedReceipts.has(`${wxId}:${remoteId}`))return
         }
         const body = callStatus || (type === 'quote' ? quoteReplyText(msg._xml || msg.text()) ?? String(msg.text() ?? '')
             : ['text', '1', 'solitaire'].includes(type.toLowerCase()) ? String(msg.text() || '') : '')
-        const codes = {image:3,voice:34,video:43,emoji:47,file:49,link:49,contact:42,location:48,text:1,quote:49,solitaire:49,voip:callStatus ? 50 : 10002}
+        const codes = {image:3,voice:34,video:43,emoji:47,file:49,link:49,contact:42,location:48,text:1,quote:49,solitaire:49,red_packet:49,voip:callStatus ? 50 : 10002}
         const createdAt = Number(msg._createTime ?? msg.date()) || Math.floor(Date.now() / 1000)
-        const source = JSON.stringify({MsgId:String(msg._msgId || 0),FromUserName:msg.fromId,ToUserName:msg.toId,NewMsgId:msg.newMsgId,CreateTime:createdAt,MsgType:codes[type] || 0,Content:msg._xml || msg.text(),xml:msg._xml})
+        const source = JSON.stringify({
+            MsgId:String(msg._msgId || 0),
+            FromUserName:payRedPacket?.fromUserName || msg.fromId,
+            ToUserName:payRedPacket?.toUserName || msg.toId,
+            NewMsgId:remoteId,
+            CreateTime:createdAt,
+            MsgType:codes[type] || 0,
+            Content:payRedPacket ? payRedPacket.xml : (msg._xml || msg.text()),
+            xml:payRedPacket ? payRedPacket.xml : msg._xml,
+        })
         // Without an exact native ID, preserve independent phone messages and
         // leave an unresolved Telegram send unknown instead of guessing a pair.
-        await this.insert({wxId,remoteId:String(msg.newMsgId),senderId:sender?._wxid || msg.fromId,senderName:sender?.name?.() || '',body,direction:outgoing ? 'outgoing' : 'incoming',type,status:outgoing ? 'submitted' : 'received',timestamp:createdAt,telegramStatus:!callStatus && ['unknown','file_start','add_friend','voip','new_monment_timeline','real_time_location'].includes(type) ? 'excluded' : 'pending',telegramTracked:1,source:source.length <= 524288 ? source : null})
+        await this.insert({wxId,remoteId,senderId:payRedPacket?.fromUserName || sender?._wxid || msg.fromId,senderName:sender?.name?.() || '',body,direction:outgoing ? 'outgoing' : 'incoming',type,status:outgoing ? 'submitted' : 'received',timestamp:createdAt,telegramStatus:!callStatus && ['unknown','file_start','add_friend','voip','new_monment_timeline','real_time_location'].includes(type) ? 'excluded' : 'pending',telegramTracked:1,source:source.length <= 524288 ? source : null})
     }
     async byId(id:number) {return (await this.all('SELECT * FROM inbox WHERE id=?',[id]))[0]}
     async claimSync(id:number) {

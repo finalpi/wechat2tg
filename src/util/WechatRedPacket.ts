@@ -1,6 +1,7 @@
 import {DomUtils,parseDocument} from 'htmlparser2'
 import {XMLValidator} from 'fast-xml-parser'
 import {redPacketCoverURL} from './RedPacketCover'
+import {botUiPrefix} from './BotUiEmoji'
 
 export interface WechatRedPacket {title:string;coverUrl:string;openedCoverUrl:string;bubbleCoverUrl:string;xml:string;sendId:string;claimable:boolean}
 export interface PayMsgRedPacket {xml:string;fromUserName:string;toUserName:string;msgSvrId:string;packet:WechatRedPacket}
@@ -91,7 +92,7 @@ export function readWechatRedPacket(source:unknown,outgoing = false):WechatRedPa
  * not reclassified just because it mentions a red packet. */
 export function wechatRedPacketNotice(type:string,text:string):string|undefined {
     if(type === 'red_packet' || type === 'unknown' && text.trim() === '收到红包，请在手机上查看'){
-        return '🧧 收到红包，请在微信客户端查看。'
+        return `${botUiPrefix('🧧 ')}收到红包，请在微信客户端查看。`
     }
     return undefined
 }

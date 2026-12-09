@@ -2,7 +2,7 @@
 const {test} = require('node:test'), assert = require('node:assert/strict')
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), http = require('node:http')
 const {once} = require('node:events')
-const {readWechatRedPacket} = require('../dist/util/WechatRedPacket')
+const {readWechatRedPacket,readPayMsgRedPacket} = require('../dist/util/WechatRedPacket')
 const {redPacketCoverURL} = require('../dist/util/RedPacketCover')
 const {createArticleCoverLoader,articleCoverURL} = require('../dist/util/ArticleCover')
 const {RedPacketService,redPacketOutcome,requestRedPacketOpen} = require('../dist/service/RedPacketService')
@@ -351,4 +351,88 @@ test('HTTP routes require owner authentication and explicit confirmation, never 
   t.after(async()=>{demo.closeAllConnections();await new Promise(resolve=>demo.close(resolve))})
   assert.equal((await fetch(`http://127.0.0.1:${demo.address().port}/api/messages/1/red-packet`,{method:'POST',headers,body:JSON.stringify({confirm:true,confirmation:preview.confirmation})})).status,403)
   assert.equal(f.calls.length,1)
+})
+
+test('self-sent PayMsgType=14 group red packets with undefined puppet msg.type() are recorded and forwarded', async t => {
+  const {WebMessageStore} = require('../dist/webui/message-store')
+  const {WeChatClient} = require('../dist/client/WechatClient')
+  const payXml = `<sysmsg type="paymsg"><paymsg><PayMsgType>14</PayMsgType><fromusername>wxid_self</fromusername><tousername>48375430841@chatroom</tousername><msgsvrid>1821562028926661746</msgsvrid><appmsgcontent>${encodeURIComponent(xml())}</appmsgcontent></paymsg></sysmsg>`
+  const parsed = readPayMsgRedPacket(payXml)
+  assert.equal(parsed.fromUserName, 'wxid_self')
+  assert.equal(parsed.toUserName, '48375430841@chatroom')
+  assert.equal(parsed.msgSvrId, '1821562028926661746')
+  assert.equal(parsed.packet.sendId, id)
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paymsg-store-test-'))
+  const store = new WebMessageStore(path.join(dir, 'webui.db'))
+  t.after(async () => {
+    await store.close()
+    fs.rmSync(dir, {recursive: true, force: true})
+  })
+
+  const makeMsg = () => ({
+    type: () => undefined,
+    text: () => payXml,
+    _xml: payXml,
+    fromId: 'wxid_self',
+    toId: 'wxid_self',
+    newMsgId: '7358525092902096444',
+    _msgId: 123456,
+    _createTime: Math.floor(Date.now() / 1000),
+    date: () => new Date(),
+    self: () => true,
+    room: async () => undefined,
+    from: async () => ({_wxid: 'wxid_self', _alias: '', name: () => 'Me', alias: async () => ''}),
+    to: async () => ({_wxid: 'wxid_self', _alias: '', name: () => 'Me', alias: async () => ''}),
+  })
+
+  await store.observe(makeMsg())
+  const stored = await store.byRemoteId('48375430841@chatroom', '1821562028926661746')
+  assert.ok(stored, 'PayMsgType=14 red packet is stored under target chatroom and msgsvrid')
+  assert.equal(stored.type, 'red_packet')
+  assert.equal(stored.direction, 'outgoing')
+  assert.equal(stored.telegramStatus, 'pending')
+  assert.equal(readWechatRedPacket(stored.source, true)?.sendId, id)
+
+  const sentMessages = []
+  const origGetSpyClient = WeChatClient.getSpyClient
+  const origWebUiEnabled = process.env.WEBUI_ENABLED
+  process.env.WEBUI_ENABLED = 'false'
+  WeChatClient.getSpyClient = () => ({
+    sendMessage: async param => {
+      sentMessages.push(param)
+    },
+  })
+  t.after(() => {
+    WeChatClient.getSpyClient = origGetSpyClient
+    if (origWebUiEnabled === undefined) delete process.env.WEBUI_ENABLED
+    else process.env.WEBUI_ENABLED = origWebUiEnabled
+  })
+
+  const fakeClient = Object.create(WeChatClient.prototype)
+  fakeClient.waitForLogin = async () => {}
+  fakeClient.logger = {debug() {}, info() {}, warn() {}, error() {}}
+  fakeClient.startTime = new Date(Date.now() - 60_000)
+  fakeClient._wxInfo = {wxid: 'wxid_self', nickName: 'Me'}
+  fakeClient.messageService = {getByWxMsgId: async () => undefined}
+  fakeClient.configurationService = {
+    getConfig: async () => ({selfMessage: true, receivePublicAccount: false, onlyReceiveOfficialNotify: false}),
+  }
+  fakeClient.bindGroupService = {
+    resolveWechat: async wxId => ({wxId, chatId: -100999, threadId: undefined, isReceive: true}),
+  }
+  fakeClient.client = {
+    Room: {
+      find: async ({id: roomId}) => ({chatroomId: roomId, name: '测试群', remark: '', avatar: async () => ({url: ''})}),
+    },
+  }
+  fakeClient.groupMemberName = async (_roomId, _wxid, fallback) => fallback
+
+  await fakeClient.onMessage(makeMsg())
+  assert.equal(sentMessages.length, 1)
+  assert.equal(sentMessages[0].id, '1821562028926661746')
+  assert.equal(sentMessages[0].wxId, '48375430841@chatroom')
+  assert.equal(sentMessages[0].toWxid, '48375430841@chatroom')
+  assert.equal(sentMessages[0].source_type, 'red_packet')
+  assert.match(sentMessages[0].content, /祝福 &lt;&amp;&gt;/)
 })

@@ -36,7 +36,7 @@ import {
 } from '../util/TelegramRichCard'
 import {buildRichLocationCardHtml, buildRichTableCardHtml, type RichTableRow} from '../util/TelegramRichBlocks'
 import {buildWechatWidgetForMessage, trySendTelegramWidget} from '../util/TelegramWidget'
-import {installBotUiEmojiInterceptor, runWithRawWechatContent, setBotUiEmojiEnabled} from '../util/BotUiEmoji'
+import {installBotUiEmojiOnTelegraf, runWithRawWechatContent, setBotUiEmojiEnabled} from '../util/BotUiEmoji'
 import {TelegramEmojiProbe} from '../util/TelegramEmojiProbe'
 import {handleTelegramDisplayCommand} from '../util/TelegramDisplayCommand'
 import {Message} from '../entity/Message'
@@ -216,7 +216,7 @@ export class TelegramBotClient extends AbstractClient {
         this.chatId = configuration.chatId
         setBotUiEmojiEnabled(configuration.botUiEmoji !== false)
         const bot: Telegraf = this.client
-        installBotUiEmojiInterceptor(bot.telegram)
+        installBotUiEmojiOnTelegraf(bot)
         bot.catch((err, ctx) => {
             this.logger.error('Telegram Bot 处理更新时发生错误:', safeErrorDetails(err), {
                 updateType: ctx?.updateType,
@@ -1308,7 +1308,7 @@ export class TelegramBotClient extends AbstractClient {
         } else {
             this.client = new Telegraf(config.BOT_TOKEN)
         }
-        installBotUiEmojiInterceptor(this.client.telegram)
+        installBotUiEmojiOnTelegraf(this.client)
         this.hasReady = true
         telegramDisplay.prepareEmoji = chatId=>this.prepareTelegramEmoji(chatId)
         // 加载配置
