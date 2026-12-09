@@ -80,6 +80,12 @@ export class Configuration {
     })
     forumTopicsMode: 'off' | 'categorized' | 'unified'
 
+    // 是否已完成首次初始化向导（新用户引导，老用户无感跳过）
+    @Column({
+        default: false
+    })
+    onboardingCompleted: boolean
+
     // 公众号消息仅接收通知消息
     @Column({
         default: false

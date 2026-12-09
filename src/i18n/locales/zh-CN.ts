@@ -2,7 +2,7 @@ const zhCN = {
   'login.welcome': '请输入 /login 登录，或输入 /help 查看帮助。\n请注意：执行 /login 后你就是该机器人的所有者。',
   'login.already_logged_in': '已登录，请勿重复登录。如实际已掉线无法发消息，请发送 /relogin 重连，或发送 /login force 强制重新扫码。',
   'login.relogin_fallback_qr': '二次登录失败，正在清理旧会话并重新获取登录二维码…',
-  'login.success': 'Telegram 客户端登录成功！',
+  'login.success': '✅ Telegram 账号登录成功！正在为你准备微信登录二维码…',
   'login.failed': '登录失败',
   'login.group_not_allowed': '该命令无法在群组中使用',
   'login.please_login_wx': '请先登录微信',

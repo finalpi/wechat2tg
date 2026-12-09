@@ -292,9 +292,14 @@ export class WeChatClient extends AbstractClient {
         loginEvent('login-succeeded', {source: 'bridge'})
         // Notifications and binding maintenance are not prerequisites for receiving messages.
         const config = await this.configurationService.getConfig()
-        const tgBotClient: Telegraf = WeChatClient.getSpyClient('botClient').client
+        const botSpy = WeChatClient.getSpyClient('botClient') as any
+        const tgBotClient: Telegraf = botSpy.client
         const i18n = I18n.getInstance()
-        void tgBotClient.telegram.sendMessage(config.chatId, i18n.t('wechat.login_success')).catch(() => loginEvent('login-notification-failed', {source: 'bridge'}))
+        if (typeof botSpy?.notifyWechatLoginSuccess === 'function') {
+            void botSpy.notifyWechatLoginSuccess(config.chatId).catch(() => loginEvent('login-notification-failed', {source: 'bridge'}))
+        } else {
+            void tgBotClient.telegram.sendMessage(config.chatId, i18n.t('wechat.login_success')).catch(() => loginEvent('login-notification-failed', {source: 'bridge'}))
+        }
         if (this.scanMsgId) {
             void tgBotClient.telegram.deleteMessage(config.chatId, this.scanMsgId).catch(() => loginEvent('qr-delete-failed', {source: 'bridge'}))
             this.scanMsgId = undefined

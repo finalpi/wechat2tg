@@ -53,6 +53,7 @@ import {TelegramOrphanGroupService} from '../service/TelegramOrphanGroupService'
 import {TelegramOrphanCommandHandler} from '../service/TelegramOrphanCommandHandler'
 import {BlacklistService, inferBlacklistType} from '../service/BlacklistService'
 import {TelegramBlacklistCommandHandler, type BlacklistCandidate} from '../service/TelegramBlacklistCommandHandler'
+import {TelegramOnboardingHandler} from '../service/TelegramOnboardingHandler'
 import {ChatForumService, isForumTopicsMode, type ForumTopicsMode} from '../service/ChatForumService'
 import {ForumMigrationService, type MigrationProgress} from '../service/ForumMigrationService'
 import {WxContactRepository} from '../repository/WxContactRepository'
@@ -1212,6 +1213,83 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private blacklistCommandHandler?: TelegramBlacklistCommandHandler
+    private onboardingHandler?: TelegramOnboardingHandler
+    private getOnboardingHandler(): TelegramOnboardingHandler {
+        return this.onboardingHandler ??= new TelegramOnboardingHandler({
+            getConfig: () => this.configurationService.getConfig(),
+            saveConfig: async cfg => {
+                await this.configurationService.saveConfig(cfg)
+                if (cfg.autoArchive) TelegramAutoArchiveService.triggerActiveSweep()
+                return cfg
+            },
+            isEnvModeLocked: () => Boolean(config.FORUM_TOPICS_MODE),
+            getEffectiveForumMode: () => ChatForumService.getInstance().getMode().catch(() => 'off' as const),
+            getLoginStatus: () => ({
+                tgUserLoggedIn: Boolean(TelegramBotClient.getSpyClient('userMTPClient')?.hasLogin),
+                wxLoggedIn: Boolean(TelegramBotClient.getSpyClient('wxClient')?.hasLogin),
+            }),
+            getStats: async () => {
+                const [bindings, topics, bl] = await Promise.all([
+                    typeof this.bindGroupService.getAllBindings === 'function'
+                        ? this.bindGroupService.getAllBindings().catch(() => [])
+                        : this.bindGroupService.getAll().catch(() => []),
+                    ChatForumService.getInstance().listTopics().catch(() => []),
+                    BlacklistService?.getInstance?.()?.list({syncMuted: false, pageSize: 1}).catch(() => ({counts: {total: 0}})) ?? Promise.resolve({counts: {total: 0}}),
+                ])
+                return {
+                    bindingsCount: bindings.length,
+                    topicsCount: topics.filter(t => t.status === 'ready' && t.threadId).length,
+                    blacklistCount: bl?.counts?.total || 0,
+                }
+            },
+            configureMiniAppMenu: chatId => this.configureMiniAppMenu(chatId),
+            setLanguage: lang => {
+                this.i18n.setLanguage(lang)
+                if (this.client) TgCommandHelper.setCommand(this.client)
+            },
+            onOwnerBound: chatId => {
+                this.chatId = chatId
+            },
+            startTgUserLogin: () => {
+                this.loginUserClient()
+            },
+            startWechatLogin: () => {
+                this.loginWechatClient()
+            },
+            openSubPanel: async (ctx, panel) => {
+                if (panel === 'forum') {
+                    const card = await this.renderForumModeCard()
+                    await deliverRichCard(ctx, card, {edit: true})
+                } else if (panel === 'settings') {
+                    const card = await this.renderSettingsCard()
+                    await deliverRichCard(ctx, card, {edit: true})
+                } else if (panel === 'blacklist') {
+                    await this.getBlacklistCommandHandler().handleCommand(ctx, '')
+                } else if (panel === 'help') {
+                    try {
+                        await ctx.reply(TgCommandHelper.helpHtml(), {parse_mode: 'HTML'})
+                    } catch {
+                        await ctx.reply(TgCommandHelper.helpText())
+                    }
+                }
+            },
+        })
+    }
+
+    public async notifyWechatLoginSuccess(chatId: number): Promise<void> {
+        if (!chatId || !this.client?.telegram) return
+        if (typeof TelegramOnboardingHandler === 'function') {
+            try {
+                const card = await this.getOnboardingHandler().renderWechatLoginReadyCard()
+                const delivered = await deliverRichCard({
+                    chat: {id: chatId, type: 'private'},
+                    telegram: this.client.telegram,
+                } as unknown as Context, card, {chatId})
+                if (delivered.ok) return
+            } catch { /* fall back to plain notice */ }
+        }
+        await this.client.telegram.sendMessage(chatId, this.i18n.t('wechat.login_success'))
+    }
     private getBlacklistCommandHandler(): TelegramBlacklistCommandHandler {
         return this.blacklistCommandHandler ??= new TelegramBlacklistCommandHandler({
             getOwnerId: async () => {
@@ -1808,6 +1886,10 @@ export class TelegramBotClient extends AbstractClient {
 
         bot.action(/^bl:/, async ctx => {
             await this.getBlacklistCommandHandler().handleCallback(ctx, ctx.match.input)
+        })
+
+        bot.action(/^ob:/, async ctx => {
+            await this.getOnboardingHandler().handleCallback(ctx, ctx.match.input)
         })
 
         bot.action(/^st:/, async ctx => {
@@ -3155,6 +3237,10 @@ export class TelegramBotClient extends AbstractClient {
         TgCommandHelper.setSimpleCommandHandler(bot)
 
         bot.start(async ctx => {
+            if (typeof TelegramOnboardingHandler === 'function') {
+                await this.getOnboardingHandler().handleStart(ctx)
+                return
+            }
             await ctx.reply(this.i18n.t('login.welcome'), Markup.removeKeyboard())
             const settings = await this.configurationService.getConfig()
             if (ctx.chat?.type === 'private' && ctx.from?.id === settings.chatId) await this.configureMiniAppMenu(settings.chatId)
