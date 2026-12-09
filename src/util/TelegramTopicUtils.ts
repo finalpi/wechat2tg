@@ -40,3 +40,28 @@ export function isSameTelegramDestination(
 ): boolean {
     return !!message && message.chatId === chatId && (message.threadId ?? undefined) === threadId
 }
+
+/**
+ * Build a clickable Telegram deep link (`https://t.me/c/<internalId>/<msgId>`)
+ * for supergroups / forum supergroups (chatId <= -1000000000000).
+ * Basic legacy groups have no stable `t.me/c/` link, so return `undefined`.
+ */
+export function buildTelegramChatLink(
+    chatId: number | null | undefined,
+    messageId?: number | null,
+    threadId?: number | null,
+): string | undefined {
+    if (typeof chatId !== 'number' || !Number.isSafeInteger(chatId) || chatId > -1000000000000) {
+        return undefined
+    }
+    const internalId = String(Math.abs(chatId) - 1000000000000)
+    if (!internalId || internalId === '0') return undefined
+    const safeThread = typeof threadId === 'number' && Number.isSafeInteger(threadId) && threadId > 1 ? threadId : undefined
+    const safeMsg = typeof messageId === 'number' && Number.isSafeInteger(messageId) && messageId > 0
+        ? messageId
+        : (safeThread ?? 1)
+    if (safeThread && safeMsg !== safeThread) {
+        return `https://t.me/c/${internalId}/${safeMsg}?thread=${safeThread}`
+    }
+    return `https://t.me/c/${internalId}/${safeMsg}`
+}

@@ -17,6 +17,8 @@ export interface ChatForumTopicUpdates {
     isForwardOthers?: boolean
     migratedFromChatId?: number | null
     migratedLastMsgId?: number
+    topicLastSyncedMsgId?: number
+    legacyAnchorMsgId?: number | null
     migrationStatus?: TopicMigrationStatus
 }
 
@@ -43,8 +45,12 @@ export interface ChatForumTelegram {
     createTopic(chatId: number, name: string, randomId: string): Promise<number>
     editTopicTitle(chatId: number, threadId: number, name: string): Promise<boolean>
     deleteOrCloseTopic(chatId: number, threadId: number): Promise<boolean>
+    closeTopic?(chatId: number, threadId: number): Promise<boolean>
     reopenTopic(chatId: number, threadId: number): Promise<boolean>
     archiveChat(chatId: number): Promise<boolean>
+    unarchiveChat?(chatId: number): Promise<boolean>
+    listMessageIds?(chatId: number, options?: {afterMsgId?: number; threadId?: number; maxMessages?: number}): Promise<number[] | undefined>
+    getLatestMessageId?(chatId: number, threadId?: number): Promise<number | undefined>
 }
 
 export class TypeOrmChatForumStorage implements ChatForumStorage {
@@ -327,6 +333,121 @@ export class GramJsChatForumTelegram implements ChatForumTelegram {
             return true
         } catch {
             return false
+        }
+    }
+
+    async unarchiveChat(chatId: number): Promise<boolean> {
+        try {
+            const user = AbstractClient.getSpyClient('userMTPClient')?.client as TelegramClient | undefined
+            if (!user) return false
+            const peer = await user.getInputEntity(returnBigInt(chatId))
+            await user.invoke(new Api.folders.EditPeerFolders({
+                folderPeers: [new Api.InputFolderPeer({peer, folderId: 0})],
+            }))
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    async closeTopic(chatId: number, threadId: number): Promise<boolean> {
+        if (!Number.isSafeInteger(threadId) || threadId <= 1) return false
+        const bot = AbstractClient.getSpyClient('botClient')?.client?.telegram
+        if (bot && typeof bot.callApi === 'function') {
+            try {
+                await (bot.callApi as (m: string, p: Record<string, unknown>) => Promise<unknown>)('closeForumTopic', {
+                    chat_id: chatId,
+                    message_thread_id: threadId,
+                })
+                return true
+            } catch (error: any) {
+                if (/TOPIC_NOT_MODIFIED/i.test(String(error?.response?.description || ''))) return true
+            }
+        }
+        try {
+            const user = AbstractClient.getSpyClient('userMTPClient')?.client as TelegramClient | undefined
+            if (!user) return false
+            const channel = await this.channel(user, chatId)
+            await user.invoke(new Api.channels.EditForumTopic({channel, topicId: threadId, closed: true}))
+            return true
+        } catch (error: any) {
+            if (/TOPIC_NOT_MODIFIED/i.test(String(error?.errorMessage || error?.message || ''))) return true
+            return false
+        }
+    }
+
+    async listMessageIds(
+        chatId: number,
+        options: {afterMsgId?: number; threadId?: number; maxMessages?: number} = {},
+    ): Promise<number[] | undefined> {
+        const userWrapper = AbstractClient.getSpyClient('userMTPClient')
+        const user = userWrapper?.hasLogin ? (userWrapper.client as TelegramClient | undefined) : undefined
+        if (!user) return undefined
+        const afterMsgId = Math.max(0, Number(options.afterMsgId || 0))
+        const threadId = typeof options.threadId === 'number' && Number.isSafeInteger(options.threadId) && options.threadId > 1
+            ? options.threadId
+            : undefined
+        const maxMessages = Math.max(100, Math.min(20000, Number(options.maxMessages || 10000)))
+        try {
+            const peer = await user.getInputEntity(returnBigInt(chatId))
+            const collected: number[] = []
+            const seen = new Set<number>()
+            let offsetId = 0
+            while (collected.length < maxMessages) {
+                const batch: any[] = await user.getMessages(peer, {
+                    limit: 100,
+                    ...(offsetId > 0 ? {offsetId} : {}),
+                    ...(afterMsgId > 0 ? {minId: afterMsgId} : {}),
+                    ...(threadId ? {replyTo: threadId} : {}),
+                })
+                if (!Array.isArray(batch) || batch.length === 0) break
+                let minInBatch = Infinity
+                for (const msg of batch) {
+                    const id = Number(msg?.id || 0)
+                    if (!Number.isSafeInteger(id) || id <= 0) continue
+                    if (id < minInBatch) minInBatch = id
+                    if (id <= afterMsgId) continue
+                    if (threadId && id === threadId) continue
+                    if (msg instanceof Api.MessageService || msg?.className === 'MessageService' || msg?.action) continue
+                    if (!seen.has(id)) {
+                        seen.add(id)
+                        collected.push(id)
+                    }
+                }
+                if (!Number.isFinite(minInBatch) || minInBatch <= afterMsgId + 1 || batch.length < 100) break
+                if (offsetId > 0 && minInBatch >= offsetId) break
+                offsetId = minInBatch
+            }
+            collected.sort((a, b) => a - b)
+            return collected
+        } catch {
+            return undefined
+        }
+    }
+
+    async getLatestMessageId(chatId: number, threadId?: number): Promise<number | undefined> {
+        const userWrapper = AbstractClient.getSpyClient('userMTPClient')
+        const user = userWrapper?.hasLogin ? (userWrapper.client as TelegramClient | undefined) : undefined
+        if (!user) return undefined
+        const safeThread = typeof threadId === 'number' && Number.isSafeInteger(threadId) && threadId > 1 ? threadId : undefined
+        try {
+            const peer = await user.getInputEntity(returnBigInt(chatId))
+            const batch: any[] = await user.getMessages(peer, {
+                limit: 10,
+                ...(safeThread ? {replyTo: safeThread} : {}),
+            })
+            if (!Array.isArray(batch)) return undefined
+            for (const msg of batch) {
+                const id = Number(msg?.id || 0)
+                if (!Number.isSafeInteger(id) || id <= 0) continue
+                if (safeThread && id === safeThread) continue
+                if (msg instanceof Api.MessageService || msg?.className === 'MessageService' || msg?.action) continue
+                return id
+            }
+            const firstId = Number(batch[0]?.id || 0)
+            return Number.isSafeInteger(firstId) && firstId > 0 ? firstId : undefined
+        } catch {
+            return undefined
         }
     }
 }

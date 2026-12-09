@@ -92,7 +92,7 @@ import {WebMessageStore} from '../webui/message-store'
 import {telegramDeliveryUncertain, telegramPermanentFailure, telegramRetryable} from '../webui/delivery'
 import {Api, errors as TelegramErrors} from 'telegram'
 import {generateRandomBytes, readBigIntFromBuffer, sleep as telegramSleep} from 'telegram/Helpers'
-import {getRealReplyToMessage, getTelegramThreadId, isSameTelegramDestination} from '../util/TelegramTopicUtils'
+import {buildTelegramChatLink, getRealReplyToMessage, getTelegramThreadId, isSameTelegramDestination} from '../util/TelegramTopicUtils'
 import {WechatAccountClassificationService} from '../service/WechatAccountClassificationService'
 import {createGroupMemberNameResolver} from '../service/GroupMemberNameService'
 import {sendSolitaireCreate, sendSolitaireJoin, solitaireCreateBody, solitaireJoinBody, solitaireJoins} from '../service/SolitaireService'
@@ -3290,8 +3290,15 @@ export class TelegramBotClient extends AbstractClient {
         })
 
         bot.command('forum', async ctx => {
-            const card = await this.renderForumModeCard()
-            await deliverRichCard(ctx, card, {ephemeral: true})
+            await this.handleForumCommand(ctx)
+        })
+
+        bot.command('popout', async ctx => {
+            await this.handlePopOutCommand(ctx)
+        })
+
+        bot.command('fold', async ctx => {
+            await this.handleFoldCommand(ctx)
         })
 
         bot.command('display', async ctx => {
@@ -5492,7 +5499,9 @@ export class TelegramBotClient extends AbstractClient {
             this.bindGroupService.getAll().catch(() => [] as BindGroup[]),
         ])
         const managedIds = await this.bindGroupService.getManagedForumChatIds().catch(() => new Set<number>())
-        const legacyCount = legacyGroups.filter(g => g?.chatId < 0 && !managedIds.has(g.chatId)).length
+        const eligibleLegacy = legacyGroups.filter(g => g?.chatId < 0 && !managedIds.has(g.chatId))
+        const legacyCount = eligibleLegacy.length
+        const standaloneCount = eligibleLegacy.filter(g => g.preferStandalone).length
         const readyForums = forums.filter(f => f.creationStatus === 'ready' && f.chatId)
         const readyTopics = topics.filter(t => t.status === 'ready' && t.threadId)
         const migratedTopics = readyTopics.filter(t => t.migrationStatus === 'done')
@@ -5506,14 +5515,19 @@ export class TelegramBotClient extends AbstractClient {
         const rows: RichTableRow[] = [
             {label: '当前模式', value: modeLabel[mode]},
             {label: '话题总群', value: `${readyForums.length} 个 · 已建 ${readyTopics.length} 个话题`},
-            {label: '旧独立群', value: `${legacyCount} 个（已迁移 ${migratedTopics.length} 个）`},
+            {label: '独立群组', value: `${legacyCount} 个（已迁移 ${migratedTopics.length} 个${standaloneCount > 0 ? ` · 共存独立群 ${standaloneCount} 个` : ''}）`},
         ]
         if (activeProgress.running) {
+            const dirLabel = activeProgress.direction === 'topic_to_group'
+                ? '话题→独立群'
+                : activeProgress.direction === 'archive_only'
+                    ? '归档旧群'
+                    : '旧群→话题'
             rows.push({
-                label: '迁移进度',
+                label: `${dirLabel}中`,
                 value: `${activeProgress.completedGroups}/${activeProgress.totalGroups} 群 · 已复制 ${activeProgress.copiedMessages} 条${activeProgress.currentGroupName ? ` · ${activeProgress.currentGroupName}` : ''}`,
             })
-        } else if (activeProgress.copiedMessages > 0 || activeProgress.completedGroups > 0 || activeProgress.cancelled) {
+        } else if (activeProgress.copiedMessages > 0 || activeProgress.completedGroups > 0 || activeProgress.cancelled || activeProgress.archivedLegacyGroups > 0) {
             rows.push({
                 label: '上次迁移',
                 value: `${activeProgress.cancelled ? '已暂停' : '已完成'} · ${activeProgress.completedGroups}/${activeProgress.totalGroups} 群 · 复制 ${activeProgress.copiedMessages} 条${activeProgress.skippedMessages ? ` · 跳过 ${activeProgress.skippedMessages} 条` : ''}${activeProgress.archivedLegacyGroups ? ` · 归档 ${activeProgress.archivedLegacyGroups} 群` : ''}`,
@@ -5521,8 +5535,8 @@ export class TelegramBotClient extends AbstractClient {
         }
 
         const footer = envLocked
-            ? '当前由环境变量 FORUM_TOPICS_MODE 锁定；迁移会安全复制旧群消息到新话题，绝不删除旧群。'
-            : '切换模式立即生效；迁移会静音复制旧群消息并重映射引用/撤回关系，支持中断续传。'
+            ? '当前由环境变量 FORUM_TOPICS_MODE 锁定；支持双向增量迁移与话题内 /popout、群内 /fold 共存切换。'
+            : '以 Telegram 实际历史为准支持双向零重复增量同步；话题内发 /popout 可提取独立群，独立群发 /fold 可收入话题。'
         const richHtml = buildRichTableCardHtml(rows, {
             title: '话题聚合模式（Forum Topics）',
             subtitle: mode === 'off' ? '未开启' : '运行中',
@@ -5534,7 +5548,7 @@ export class TelegramBotClient extends AbstractClient {
             FormatUtils.escapeHtml(footer),
         ].join('\n')
 
-        const keyboard: Array<Array<{text: string; callback_data: string; style?: 'primary' | 'success' | 'danger'}>> = []
+        const keyboard: Array<Array<{text: string; callback_data?: string; url?: string; style?: 'primary' | 'success' | 'danger'}>> = []
         if (!envLocked && !activeProgress.running) {
             keyboard.push([
                 {text: `${mode === 'off' ? '✓ ' : ''}关闭`, callback_data: 'fm:mode:off'},
@@ -5547,22 +5561,167 @@ export class TelegramBotClient extends AbstractClient {
                 {text: '刷新进度', callback_data: 'fm:refresh'},
                 {text: '暂停迁移', callback_data: 'fm:cancel', style: 'danger'},
             ])
-        } else if (mode !== 'off' && legacyCount > 0) {
-            keyboard.push([
-                {text: '迁移旧群与聊天记录', callback_data: 'fm:migrate', style: 'primary'},
-                {text: '迁移并归档旧群', callback_data: 'fm:migrate_archive'},
-            ])
-            keyboard.push([
-                {text: '刷新状态', callback_data: 'fm:refresh'},
-                {text: '完成', callback_data: 'fm:close'},
-            ])
         } else {
+            if (mode !== 'off' && legacyCount > 0) {
+                keyboard.push([
+                    {text: '旧群 → 话题（同步历史）', callback_data: 'fm:migrate', style: 'primary'},
+                    {text: '同步并归档旧群', callback_data: 'fm:migrate_archive'},
+                ])
+            }
+            const secondaryRow: Array<{text: string; callback_data: string; style?: 'primary' | 'success' | 'danger'}> = []
+            if (readyTopics.length > 0) {
+                secondaryRow.push({
+                    text: '话题 → 独立群（同步回群）',
+                    callback_data: 'fm:migrate_t2g',
+                    ...(mode === 'off' ? {style: 'primary' as const} : {}),
+                })
+            }
+            if (mode !== 'off' && legacyCount > 0) {
+                secondaryRow.push({text: '仅归档旧群（不复制）', callback_data: 'fm:archive_only'})
+            }
+            if (secondaryRow.length > 0) {
+                keyboard.push(secondaryRow)
+            }
             keyboard.push([
                 {text: '刷新状态', callback_data: 'fm:refresh'},
-                {text: '完成', callback_data: 'fm:close', style: 'primary'},
+                {text: '完成', callback_data: 'fm:close', ...(mode === 'off' && readyTopics.length === 0 ? {style: 'primary' as const} : {})},
             ])
         }
 
+        return {html, richHtml, reply_markup: {inline_keyboard: keyboard}}
+    }
+
+    private async handleForumCommand(ctx: Context): Promise<void> {
+        const chatId = Number(ctx.chat?.id || 0)
+        const threadId = this.currentThread(ctx)
+        if (ctx.chat && ctx.chat.type.includes('group')) {
+            const isChatForum = await ChatForumService.getInstance().isManagedForum(chatId).catch(() => false)
+            if (isChatForum && threadId && threadId > 1) {
+                const card = await this.renderTopicSwitchCard(chatId, threadId)
+                if (card) {
+                    await deliverRichCard(ctx, card, {threadId})
+                    return
+                }
+            } else if (!await this.bindGroupService.isManagedForum(chatId)) {
+                const card = await this.renderStandaloneSwitchCard(chatId)
+                if (card) {
+                    await deliverRichCard(ctx, card)
+                    return
+                }
+            }
+        }
+        const card = await this.renderForumModeCard()
+        await deliverRichCard(ctx, card, {ephemeral: true})
+    }
+
+    private async handlePopOutCommand(ctx: Context): Promise<void> {
+        const chatId = Number(ctx.chat?.id || 0)
+        const threadId = this.currentThread(ctx)
+        const isChatForum = await ChatForumService.getInstance().isManagedForum(chatId).catch(() => false)
+        if (!isChatForum || !threadId || threadId <= 1) {
+            await ctx.reply('请在话题群的具体话题内使用 /popout 将该会话提取为独立群；或在独立群内使用 /fold 收入话题。', threadId ? {message_thread_id: threadId} : undefined)
+            return
+        }
+        const card = await this.renderTopicSwitchCard(chatId, threadId)
+        if (!card) {
+            await ctx.reply('当前话题尚未绑定微信会话。', {message_thread_id: threadId})
+            return
+        }
+        await deliverRichCard(ctx, card, {threadId})
+    }
+
+    private async handleFoldCommand(ctx: Context): Promise<void> {
+        const chatId = Number(ctx.chat?.id || 0)
+        const threadId = this.currentThread(ctx)
+        if (!ctx.chat || !ctx.chat.type.includes('group') || await this.bindGroupService.isManagedForum(chatId)) {
+            await ctx.reply('请在已绑定的独立群内使用 /fold 将该群收进话题；或在话题内使用 /popout 提取为独立群。', threadId ? {message_thread_id: threadId} : undefined)
+            return
+        }
+        const card = await this.renderStandaloneSwitchCard(chatId)
+        if (!card) {
+            await ctx.reply('当前群尚未绑定微信会话。')
+            return
+        }
+        await deliverRichCard(ctx, card)
+    }
+
+    private async renderTopicSwitchCard(chatId: number, threadId: number) {
+        const binding = await this.bindGroupService.resolveTelegram(chatId, threadId)
+        if (!binding?.wxId) return undefined
+        const topic = await ChatForumService.getInstance().getTopic(binding.wxId).catch(() => undefined)
+        const legacy = await this.bindGroupService.getByWxId(binding.wxId).catch(() => undefined)
+        const hasLegacy = Boolean(legacy && Number.isSafeInteger(legacy.chatId) && legacy.chatId < 0)
+        const anchorMsgId = topic?.legacyAnchorMsgId || topic?.migratedLastMsgId || undefined
+        const legacyLink = hasLegacy ? buildTelegramChatLink(legacy!.chatId, anchorMsgId) : undefined
+        const displayName = String(binding.alias || binding.name || binding.wxId).trim()
+
+        const rows: RichTableRow[] = [
+            {label: '当前会话', value: displayName},
+            {label: '当前形态', value: legacy?.preferStandalone ? '共存独立群（话题已切换）' : '话题模式'},
+            {label: '原独立群', value: hasLegacy ? (legacyLink ? '已存在（可复用且支持直达）' : '已存在普通群（位于已归档列表，可复用）') : '未创建（提取时自动新建）'},
+            {label: '同步水位', value: topic?.migratedLastMsgId ? `原群已同步至 #${topic.migratedLastMsgId}` : (hasLegacy ? '未复制旧群历史（免存两份）' : '新会话')},
+        ]
+        const footer = hasLegacy
+            ? '提取为独立群会自动取消归档原群，仅把本话题新增消息增量同步回去（零重复）；也可直接跳去原归档群看历史。'
+            : '提取为独立群会新建专属私人群组并同步本话题 Telegram 历史，支持与全局话题模式共存。'
+        const richHtml = buildRichTableCardHtml(rows, {title: '话题 ↔ 独立群切换', subtitle: displayName, footer})
+        const html = [
+            '<b>话题 ↔ 独立群切换</b>',
+            ...rows.map(r => `${FormatUtils.escapeHtml(r.label)}：${FormatUtils.escapeHtml(r.value)}`),
+            FormatUtils.escapeHtml(footer),
+        ].join('\n')
+
+        const keyboard: Array<Array<{text: string; callback_data?: string; url?: string; style?: 'primary' | 'success' | 'danger'}>> = [
+            [{text: '提取为独立群（同步增量消息）', callback_data: 'fm:pop:sync', style: 'primary'}],
+        ]
+        if (hasLegacy) {
+            keyboard.push([
+                {text: '仅切回原群（不复制）', callback_data: 'fm:pop:link'},
+                {text: '拉取原群历史到此话题', callback_data: 'fm:pull:g2t'},
+            ])
+        }
+        if (legacyLink) {
+            keyboard.push([{text: '打开原归档群历史', url: legacyLink}])
+        }
+        keyboard.push([{text: '关闭', callback_data: 'fm:close'}])
+        return {html, richHtml, reply_markup: {inline_keyboard: keyboard}}
+    }
+
+    private async renderStandaloneSwitchCard(chatId: number) {
+        const group = await this.bindGroupService.getByChatId(chatId)
+        if (!group?.wxId) return undefined
+        const forumSvc = ChatForumService.getInstance()
+        const mode = await forumSvc.getMode().catch(() => 'off' as const)
+        const topic = await forumSvc.getTopic(group.wxId).catch(() => undefined)
+        const hasTopic = Boolean(topic && topic.status === 'ready' && topic.threadId && topic.threadId > 1)
+        const topicLink = hasTopic ? buildTelegramChatLink(topic!.chatId, topic!.threadId, topic!.threadId) : undefined
+        const displayName = String(group.alias || group.name || group.wxId).trim()
+
+        const rows: RichTableRow[] = [
+            {label: '当前会话', value: displayName},
+            {label: '当前形态', value: group.preferStandalone ? '共存独立群（话题模式例外）' : '独立群模式'},
+            {label: '全局话题模式', value: mode === 'off' ? '未开启（请先私聊 /forum 开启）' : mode === 'categorized' ? '分类 3 大群' : '单一总群'},
+            {label: '对应话题', value: hasTopic ? `已存在（#${topic!.threadId}）` : '尚未创建'},
+        ]
+        const footer = mode === 'off'
+            ? '先在 Bot 私聊发送 /forum 开启话题聚合模式后，即可将本群收进话题。'
+            : '收入话题时可选「同步增量历史」或「不复制历史（仅归档本群并留直达链接，免存两份）」。'
+        const richHtml = buildRichTableCardHtml(rows, {title: '独立群 ↔ 话题切换', subtitle: displayName, footer})
+        const html = [
+            '<b>独立群 ↔ 话题切换</b>',
+            ...rows.map(r => `${FormatUtils.escapeHtml(r.label)}：${FormatUtils.escapeHtml(r.value)}`),
+            FormatUtils.escapeHtml(footer),
+        ].join('\n')
+
+        const keyboard: Array<Array<{text: string; callback_data?: string; url?: string; style?: 'primary' | 'success' | 'danger'}>> = []
+        if (mode !== 'off') {
+            keyboard.push([{text: '收入话题并归档本群（同步增量）', callback_data: 'fm:fold:sync', style: 'primary'}])
+            keyboard.push([{text: '仅切入话题并归档（不复制历史）', callback_data: 'fm:fold:link'}])
+        }
+        if (topicLink) {
+            keyboard.push([{text: '打开对应话题', url: topicLink}])
+        }
+        keyboard.push([{text: '关闭', callback_data: 'fm:close'}])
         return {html, richHtml, reply_markup: {inline_keyboard: keyboard}}
     }
 
@@ -5608,17 +5767,22 @@ export class TelegramBotClient extends AbstractClient {
             await ctx.answerCbQuery(`已切换为 ${nextMode}`).catch(() => undefined)
             return
         }
-        if (action === 'migrate' || action === 'migrate_archive') {
+        if (action === 'migrate' || action === 'migrate_archive' || action === 'migrate_t2g' || action === 'archive_only') {
             const migration = ForumMigrationService.getInstance()
             if (migration.isRunning()) {
                 await ctx.answerCbQuery('迁移正在进行中').catch(() => undefined)
                 return
             }
-            if (!await ChatForumService.getInstance().isEnabled()) {
+            if ((action === 'migrate' || action === 'migrate_archive' || action === 'archive_only') && !await ChatForumService.getInstance().isEnabled()) {
                 await ctx.answerCbQuery('请先选择「分类 3 大群」或「单一总群」', {show_alert: true}).catch(() => undefined)
                 return
             }
-            await ctx.answerCbQuery('开始后台迁移旧群记录…').catch(() => undefined)
+            const toast = action === 'migrate_t2g'
+                ? '开始后台将话题增量同步回独立群…'
+                : action === 'archive_only'
+                    ? '开始归档旧独立群（不复制历史）…'
+                    : '开始后台迁移旧群记录…'
+            await ctx.answerCbQuery(toast).catch(() => undefined)
             let lastEditAt = 0
             const updateCard = async (p: MigrationProgress, force = false) => {
                 const now = Date.now()
@@ -5627,14 +5791,94 @@ export class TelegramBotClient extends AbstractClient {
                 const card = await this.renderForumModeCard(p)
                 await deliverRichCard(ctx, card, {edit: true}).catch(() => undefined)
             }
-            void migration.migrateAll({
-                archiveLegacy: action === 'migrate_archive',
-                onProgress: p => updateCard(p, !p.running),
-            }).catch(async err => {
+            const task = action === 'migrate_t2g'
+                ? migration.migrateAllTopicsToGroups({closeTopics: true, onProgress: p => updateCard(p, !p.running)})
+                : action === 'archive_only'
+                    ? migration.archiveLegacyGroupsOnly({onProgress: p => updateCard(p, !p.running)})
+                    : migration.migrateAll({archiveLegacy: action === 'migrate_archive', onProgress: p => updateCard(p, !p.running)})
+            void task.catch(async err => {
                 this.logger?.warn('Forum history migration failed:', safeErrorDetails(err))
                 const card = await this.renderForumModeCard()
                 await deliverRichCard(ctx, card, {edit: true}).catch(() => undefined)
             })
+            return
+        }
+        if (action === 'pop:sync' || action === 'pop:link' || action === 'pull:g2t') {
+            const chatId = Number(ctx.chat?.id || 0)
+            const threadId = this.currentThread(ctx)
+            const binding = threadId ? await this.bindGroupService.resolveTelegram(chatId, threadId) : undefined
+            if (!binding?.wxId || !threadId) {
+                await ctx.answerCbQuery('未找到当前话题绑定', {show_alert: true}).catch(() => undefined)
+                return
+            }
+            await ctx.answerCbQuery(action === 'pull:g2t' ? '正在拉取原群增量历史…' : '正在切换为独立群…').catch(() => undefined)
+            try {
+                if (action === 'pull:g2t') {
+                    const res = await ForumMigrationService.getInstance().pullLegacyHistoryToTopic(binding.wxId)
+                    const card = await this.renderTopicSwitchCard(chatId, threadId)
+                    if (card) {
+                        const note = `✅ 已同步原群增量消息 ${res.copiedMessages} 条${res.skippedMessages ? `（跳过 ${res.skippedMessages} 条）` : ''}\n\n`
+                        await deliverRichCard(ctx, {...card, html: `${note}${card.html}`}, {edit: true, threadId})
+                    }
+                    return
+                }
+                const res = await ForumMigrationService.getInstance().popOutTopicToStandalone(binding.wxId, {
+                    copyDelta: action === 'pop:sync',
+                    closeTopic: true,
+                    setPreferStandalone: true,
+                })
+                const lines = [
+                    `<b>已提取为独立群</b> · ${FormatUtils.escapeHtml(res.name)}`,
+                    res.reusedExisting
+                        ? `• 已复用原独立群${res.unarchived ? '（已自动移出归档）' : ''}`
+                        : '• 已新建专属独立群组',
+                    action === 'pop:sync'
+                        ? `• 已增量同步话题消息 ${res.copiedMessages} 条${res.skippedMessages ? `（跳过 ${res.skippedMessages} 条）` : ''}`
+                        : '• 仅切换路由，未重复复制历史消息',
+                    '• 后续新消息将直接进入该独立群（与全局话题模式共存），本话题已关闭',
+                ]
+                const kb: Array<Array<{text: string; callback_data?: string; url?: string}>> = []
+                if (res.groupLink) kb.push([{text: '打开独立群', url: res.groupLink}])
+                kb.push([{text: '关闭提示', callback_data: 'fm:close'}])
+                await deliverRichCard(ctx, {html: lines.join('\n'), reply_markup: {inline_keyboard: kb}}, {edit: true, threadId})
+            } catch (err: any) {
+                await deliverRichCard(ctx, {
+                    html: `❌ 操作失败：${FormatUtils.escapeHtml(String(err?.message || err))}`,
+                    reply_markup: {inline_keyboard: [[{text: '关闭', callback_data: 'fm:close'}]]},
+                }, {edit: true, threadId})
+            }
+            return
+        }
+        if (action === 'fold:sync' || action === 'fold:link') {
+            const chatId = Number(ctx.chat?.id || 0)
+            const group = await this.bindGroupService.getByChatId(chatId)
+            if (!group?.wxId) {
+                await ctx.answerCbQuery('未找到当前独立群绑定', {show_alert: true}).catch(() => undefined)
+                return
+            }
+            await ctx.answerCbQuery(action === 'fold:sync' ? '正在同步增量并收入话题…' : '正在切入话题并归档…').catch(() => undefined)
+            try {
+                const res = await ForumMigrationService.getInstance().foldGroupToTopic(group.wxId, {
+                    copyDelta: action === 'fold:sync',
+                    archiveGroup: true,
+                })
+                const lines = [
+                    `<b>已收入话题模式</b> · ${FormatUtils.escapeHtml(res.name)}`,
+                    action === 'fold:sync'
+                        ? `• 已增量同步本群消息 ${res.copiedMessages} 条${res.skippedMessages ? `（跳过 ${res.skippedMessages} 条）` : ''}`
+                        : '• 未复制旧历史，已在话题保留本归档群的直达链接',
+                    res.archivedGroup ? '• 本独立群已移入 Telegram 归档列表（历史完好保留）' : '• 后续新消息将进入对应话题',
+                ]
+                const kb: Array<Array<{text: string; callback_data?: string; url?: string}>> = []
+                if (res.topicLink) kb.push([{text: '打开对应话题', url: res.topicLink}])
+                kb.push([{text: '关闭提示', callback_data: 'fm:close'}])
+                await deliverRichCard(ctx, {html: lines.join('\n'), reply_markup: {inline_keyboard: kb}}, {edit: true})
+            } catch (err: any) {
+                await deliverRichCard(ctx, {
+                    html: `❌ 收入话题失败：${FormatUtils.escapeHtml(String(err?.message || err))}`,
+                    reply_markup: {inline_keyboard: [[{text: '关闭', callback_data: 'fm:close'}]]},
+                }, {edit: true})
+            }
         }
     }
 

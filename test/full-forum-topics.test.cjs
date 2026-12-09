@@ -531,3 +531,158 @@ test('TelegramBotClient /forum, fm: callbacks, topic /unbind & /quit, /revoke & 
     await client.dealException({response: {error_code: 400, description: 'Bad Request: TOPIC_CLOSED'}}, {chatId: forumChatId, threadId: topicId, id: 'm2'})
     assert.deepEqual(state.reopenedThreads, [[forumChatId, topicId]])
 })
+
+test('Bidirectional Telegram-history round-trip (Group -> Topic -> Group -> Topic), coexistence preferStandalone, zero-dup link-only mode, and brand-new topic pop-out', async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'forum-roundtrip-'))
+    const dbFile = path.join(dir, 'bot.db')
+    const ds = createBotDataSource(undefined, true, dbFile)
+    await ds.initialize()
+    t.after(async () => {
+        if (ds.isInitialized) await ds.destroy()
+        fs.rmSync(dir, {recursive: true, force: true})
+    })
+
+    const {buildTelegramChatLink} = require('../dist/util/TelegramTopicUtils')
+    assert.equal(buildTelegramChatLink(-1001234567890, 88), 'https://t.me/c/1234567890/88')
+    assert.equal(buildTelegramChatLink(-1001234567890, 99, 50), 'https://t.me/c/1234567890/99?thread=50')
+    assert.equal(buildTelegramChatLink(-555123, 88), undefined)
+
+    // Simulated live Telegram chat histories (bot incoming + user outgoing!)
+    const vipChatId = -1001000001111
+    const linkOnlyChatId = -1001000002222
+    const liveHistory = new Map([
+        [`${vipChatId}:0`, [10, 11, 12]], // includes user-sent msg 11 that may NOT be in SQLite!
+        [`${linkOnlyChatId}:0`, [50, 51, 52]],
+    ])
+    const unarchivedChats = []
+    const closedTopics = []
+    const createdStandaloneChats = []
+    let nextStandaloneChatId = -1003000001000
+
+    const tg = createFakeForumTelegram()
+    tg.unarchiveChat = async chatId => { unarchivedChats.push(chatId); return true }
+    tg.closeTopic = async (chatId, threadId) => { closedTopics.push([chatId, threadId]); return true }
+    tg.listMessageIds = async (chatId, opts = {}) => {
+        const key = `${chatId}:${opts.threadId || 0}`
+        const ids = liveHistory.get(key) || []
+        const after = opts.afterMsgId || 0
+        return ids.filter(id => id > after)
+    }
+    tg.getLatestMessageId = async (chatId, threadId) => {
+        const ids = liveHistory.get(`${chatId}:${threadId || 0}`) || []
+        return ids.length ? ids[ids.length - 1] : undefined
+    }
+
+    const storage = new TypeOrmChatForumStorage(() => ds)
+    const forumSvc = new ChatForumService(storage, tg, async () => 'categorized', async () => undefined)
+    const bgRepo = ds.getRepository(BindGroup)
+    const msgRepo = ds.getRepository(Message)
+
+    await bgRepo.save([
+        Object.assign(new BindGroup(), {wxId: 'wxid_vip', chatId: vipChatId, name: 'VIP好友', type: 0, isReceive: true, isForwardOthers: false}),
+        Object.assign(new BindGroup(), {wxId: 'wxid_link', chatId: linkOnlyChatId, name: '轻归档群', type: 0, isReceive: true, isForwardOthers: false}),
+    ])
+    await msgRepo.save([
+        Object.assign(new Message(), {chatId: vipChatId, tgBotMsgId: 10, wxMsgId: 'wx_10', conversationWxId: 'wxid_vip', type: 0, content: 'hi', sender: 'VIP', senderId: 'wxid_vip', toWxid: 'me'}),
+        Object.assign(new Message(), {chatId: vipChatId, tgBotMsgId: 12, wxMsgId: 'wx_12', conversationWxId: 'wxid_vip', type: 0, content: 'reply', sender: 'VIP', senderId: 'wxid_vip', toWxid: 'me'}),
+    ])
+
+    let nextCopiedId = 100
+    const copyLog = []
+    const migration = ForumMigrationService.fromDataSource(() => ds, {
+        listLegacyGroups: async () => bgRepo.find(),
+        getLegacyGroupByWxId: async wxId => (await bgRepo.findOneBy({wxId})) ?? undefined,
+        saveLegacyGroup: async g => bgRepo.save(g),
+        createStandaloneGroup: async topic => {
+            const chatId = --nextStandaloneChatId
+            createdStandaloneChats.push([topic.wxId, chatId])
+            liveHistory.set(`${chatId}:0`, [])
+            return bgRepo.save(Object.assign(new BindGroup(), {
+                wxId: topic.wxId, chatId, name: topic.name, type: topic.type,
+                isReceive: topic.isReceive, isForwardOthers: topic.isForwardOthers, preferStandalone: true,
+            }))
+        },
+        isManagedForum: async id => forumSvc.isManagedForum(id),
+        forumService: forumSvc,
+        paceMs: 0,
+        sleep: async () => undefined,
+        telegram: {
+            copyMessages: async (targetChatId, fromChatId, ids, threadId) => {
+                copyLog.push({fromChatId, targetChatId, threadId: threadId ?? null, ids: [...ids]})
+                const key = `${targetChatId}:${threadId || 0}`
+                const arr = liveHistory.get(key) || []
+                const out = ids.map(() => ++nextCopiedId)
+                arr.push(...out)
+                liveHistory.set(key, arr)
+                return out
+            },
+            copyMessage: async (targetChatId, fromChatId, id, threadId) => {
+                const key = `${targetChatId}:${threadId || 0}`
+                const arr = liveHistory.get(key) || []
+                const newId = ++nextCopiedId
+                arr.push(newId)
+                liveHistory.set(key, arr)
+                return newId
+            },
+        },
+    })
+
+    // 1. Fold VIP group -> Topic (copies live Telegram messages [10, 11, 12] including user msg 11!)
+    const fold1 = await migration.foldGroupToTopic('wxid_vip', {copyDelta: true, archiveGroup: true})
+    assert.equal(fold1.copiedMessages, 3)
+    assert.equal(fold1.archivedGroup, true)
+    assert.ok(fold1.topicLink && fold1.topicLink.includes('https://t.me/c/'))
+    const vipTopicKey = `${fold1.topicChatId}:${fold1.topicThreadId}`
+    // Live topic now contains [101, 102, 103] copied from VIP group; simulate 2 NEW topic messages [104, 105]
+    liveHistory.get(vipTopicKey).push(104, 105)
+    await msgRepo.save(Object.assign(new Message(), {
+        chatId: fold1.topicChatId, threadId: fold1.topicThreadId, tgBotMsgId: 105, wxMsgId: 'wx_105',
+        conversationWxId: 'wxid_vip', type: 0, content: 'topic new msg', sender: 'VIP', senderId: 'wxid_vip', toWxid: 'me',
+    }))
+
+    // 2. Pop-out VIP Topic -> Standalone Group:
+    //    MUST unarchive original vipChatId, copy ONLY delta [104, 105] (NEVER bounce 101..103 back!), set preferStandalone=true, close topic!
+    const pop1 = await migration.popOutTopicToStandalone('wxid_vip', {copyDelta: true, closeTopic: true, setPreferStandalone: true})
+    assert.equal(pop1.reusedExisting, true)
+    assert.equal(pop1.groupChatId, vipChatId)
+    assert.equal(pop1.unarchived, true)
+    assert.equal(pop1.copiedMessages, 2)
+    assert.equal(pop1.topicClosed, true)
+    assert.deepEqual(copyLog.at(-1).ids, [104, 105])
+    assert.equal(copyLog.at(-1).targetChatId, vipChatId)
+    assert.equal(copyLog.at(-1).threadId, null)
+    assert.equal((await bgRepo.findOneBy({wxId: 'wxid_vip'})).preferStandalone, true)
+    // Verify DB record for wx_105 was remapped back to standalone vipChatId with threadId=null!
+    const remapped105 = await msgRepo.findOneBy({wxMsgId: 'wx_105'})
+    assert.equal(remapped105.chatId, vipChatId)
+    assert.equal(remapped105.threadId, null)
+
+    // 3. Simulate 1 new message sent in VIP standalone group after pop-out (msg 200)
+    liveHistory.get(`${vipChatId}:0`).push(200)
+    // Fold VIP back into Topic -> MUST copy ONLY [200] (NEVER re-copy 10..12 or the copied 104..105!)
+    const fold2 = await migration.foldGroupToTopic('wxid_vip', {copyDelta: true, archiveGroup: true})
+    assert.equal(fold2.copiedMessages, 1)
+    assert.deepEqual(copyLog.at(-1).ids, [200])
+    assert.equal((await bgRepo.findOneBy({wxId: 'wxid_vip'})).preferStandalone, false)
+
+    // 4. Zero-duplication Link-Only Fold: copies 0 messages, saves anchor msgId 52 & builds deep link to archived supergroup!
+    const linkFold = await migration.foldGroupToTopic('wxid_link', {copyDelta: false, archiveGroup: true})
+    assert.equal(linkFold.copiedMessages, 0)
+    assert.equal(linkFold.archivedGroup, true)
+    assert.equal(linkFold.legacyLink, 'https://t.me/c/1000002222/52')
+
+    // 5. Brand-new topic (never had a standalone group) -> popOutTopicToStandalone creates a new standalone group & copies topic history!
+    const brandNew = await forumSvc.forWechat('wxid_fresh', '新好友', {type: 0, autoCreate: true})
+    liveHistory.set(`${brandNew.chatId}:${brandNew.threadId}`, [301, 302])
+    const freshPop = await migration.popOutTopicToStandalone('wxid_fresh', {copyDelta: true, closeTopic: true})
+    assert.equal(freshPop.reusedExisting, false)
+    assert.equal(freshPop.copiedMessages, 2)
+    assert.equal(createdStandaloneChats.length, 1)
+    assert.equal((await bgRepo.findOneBy({wxId: 'wxid_fresh'})).preferStandalone, true)
+
+    // 6. Batch migrateAllTopicsToGroups syncs remaining topics back cleanly
+    const batchBack = await migration.migrateAllTopicsToGroups({closeTopics: true})
+    assert.equal(batchBack.direction, 'topic_to_group')
+    assert.equal(batchBack.failedGroups, 0)
+    assert.equal(batchBack.completedGroups, 3)
+})

@@ -102,12 +102,23 @@ export class BindGroupService {
         return await this.bindGroupRepository.getByWxId(wxId)
     }
 
-    /** Unified lookup across ChatTopic (full Forum Topics) and legacy BindGroup. */
+    /** Unified lookup across ChatTopic (full Forum Topics) and legacy BindGroup, honoring coexistence preferStandalone. */
     async getBindingByWxId(wxId: string): Promise<BindGroup | undefined> {
         if (!wxId) return undefined
+        const legacy = await this.bindGroupRepository.getByWxId(wxId) ?? undefined
+        if (legacy?.preferStandalone) return legacy
+        const fullForumMode = await ChatForumService.getInstance().getMode().catch(() => 'off' as const)
+        if (fullForumMode === 'off' && legacy) return legacy
         const chatTopic = await ChatForumService.getInstance().getBindingByWxId(wxId).catch(() => undefined)
         if (chatTopic) return toBindGroup(chatTopic)
-        return await this.bindGroupRepository.getByWxId(wxId) ?? undefined
+        return legacy
+    }
+
+    async setPreferStandalone(wxId: string, preferStandalone: boolean): Promise<BindGroup | undefined> {
+        const legacy = await this.bindGroupRepository.getByWxId(wxId)
+        if (!legacy) return undefined
+        legacy.preferStandalone = preferStandalone
+        return await this.bindGroupRepository.createOrUpdate(legacy)
     }
 
     async getAll() {
@@ -116,6 +127,7 @@ export class BindGroupService {
 
     /** Unified list of all active bindings (forum topics + legacy standalone groups, deduplicated by wxId). */
     async getAllBindings(): Promise<BindGroup[]> {
+        const fullForumMode = await ChatForumService.getInstance().getMode().catch(() => 'off' as const)
         const [topics, legacy] = await Promise.all([
             ChatForumService.getInstance().getAllBindings().catch(() => [] as ChatForumDestination[]),
             this.bindGroupRepository.getAll(),
@@ -125,7 +137,11 @@ export class BindGroupService {
             if (item?.wxId) byWxId.set(item.wxId, item)
         }
         for (const topic of topics) {
-            if (topic?.wxId) byWxId.set(topic.wxId, toBindGroup(topic))
+            if (!topic?.wxId) continue
+            const existingLegacy = byWxId.get(topic.wxId)
+            if (existingLegacy?.preferStandalone) continue
+            if (fullForumMode === 'off' && existingLegacy) continue
+            byWxId.set(topic.wxId, toBindGroup(topic))
         }
         return [...byWxId.values()]
     }
@@ -139,6 +155,8 @@ export class BindGroupService {
         const chatForum = ChatForumService.getInstance()
         const fullForumMode = await chatForum.getMode().catch(() => 'off' as const)
         if (fullForumMode !== 'off') {
+            // Coexistence: chats explicitly popped out to standalone mode stay in their standalone group.
+            if (legacy?.preferStandalone) return legacy
             const isRoom = options.type === 1 || wxId.endsWith('@chatroom')
             const autoCreate = options.autoCreate ?? config.AUTO_CREATE_GROUPS
             if (!isRoom && wxId !== 'app') {

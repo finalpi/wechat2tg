@@ -307,15 +307,52 @@ export class ChatForumService {
         return this.telegram.reopenTopic(chatId, threadId)
     }
 
+    async closeTopic(chatId: number, threadId: number): Promise<boolean> {
+        if (typeof this.telegram.closeTopic === 'function') {
+            return this.telegram.closeTopic(chatId, threadId)
+        }
+        return false
+    }
+
     async updateMigrationCheckpoint(
         wxId: string,
-        patch: {migratedFromChatId?: number | null; migratedLastMsgId?: number; migrationStatus?: TopicMigrationStatus},
+        patch: {
+            migratedFromChatId?: number | null
+            migratedLastMsgId?: number
+            topicLastSyncedMsgId?: number
+            legacyAnchorMsgId?: number | null
+            migrationStatus?: TopicMigrationStatus
+        },
     ): Promise<void> {
         await this.storage.updateTopicByWxId(wxId, patch)
     }
 
     async archiveLegacyChat(chatId: number): Promise<boolean> {
         return this.telegram.archiveChat(chatId)
+    }
+
+    async unarchiveLegacyChat(chatId: number): Promise<boolean> {
+        if (typeof this.telegram.unarchiveChat === 'function') {
+            return this.telegram.unarchiveChat(chatId)
+        }
+        return false
+    }
+
+    async listTelegramMessageIds(
+        chatId: number,
+        options?: {afterMsgId?: number; threadId?: number; maxMessages?: number},
+    ): Promise<number[] | undefined> {
+        if (typeof this.telegram.listMessageIds === 'function') {
+            return this.telegram.listMessageIds(chatId, options)
+        }
+        return undefined
+    }
+
+    async getLatestTelegramMessageId(chatId: number, threadId?: number): Promise<number | undefined> {
+        if (typeof this.telegram.getLatestMessageId === 'function') {
+            return this.telegram.getLatestMessageId(chatId, threadId)
+        }
+        return undefined
     }
 
     private async provisionForum(category: ForumCategory): Promise<number> {

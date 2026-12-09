@@ -56,4 +56,11 @@ export class BindGroup {
         default: false
     })
     isForwardOthers: boolean
+
+    // 在全局开启全量话题模式时，是否显式保持为独立私人群组（共存模式）
+    @Column({
+        type: 'boolean',
+        default: false
+    })
+    preferStandalone: boolean = false
 }

@@ -52,6 +52,12 @@ export class ChatTopic {
     @Column({type: 'integer', default: 0})
     migratedLastMsgId = 0
 
+    @Column({type: 'integer', default: 0})
+    topicLastSyncedMsgId = 0
+
+    @Column({type: 'integer', nullable: true})
+    legacyAnchorMsgId: number | null = null
+
     @Column({type: 'text', default: 'none'})
     migrationStatus: TopicMigrationStatus = 'none'
 }
