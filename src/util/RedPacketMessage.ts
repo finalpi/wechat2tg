@@ -7,7 +7,8 @@ import {redPacketService,redPacketButtonText} from '../service/RedPacketService'
 /** Shared by live forwarding and manual WebUI sync. Registration never opens a packet. */
 export async function decorateRedPacketMessage(message:BaseMessage,source:string,accountId:string,outgoing = false) {
     const packet = readWechatRedPacket(source,outgoing)
-    message.content = `${botUiPrefix('🧧 ')}<b>${FormatUtils.escapeHtml(packet?.title || '微信红包')}</b>`
+    const note = packet?.wecomGroup ? '\n<i>企微群红包暂不支持代领，请在微信领取</i>' : ''
+    message.content = `${botUiPrefix('🧧 ')}<b>${FormatUtils.escapeHtml(packet?.title || '微信红包')}</b>${note}`
     message.source_type = 'red_packet'
     if(packet)message.source_text = packet.xml
     if(packet?.coverUrl)message.redPacket = {coverUrl:packet.coverUrl}

@@ -5,7 +5,7 @@ const {once} = require('node:events')
 const {readWechatRedPacket,readPayMsgRedPacket} = require('../dist/util/WechatRedPacket')
 const {redPacketCoverURL} = require('../dist/util/RedPacketCover')
 const {createArticleCoverLoader,articleCoverURL} = require('../dist/util/ArticleCover')
-const {RedPacketService,redPacketOutcome,requestRedPacketOpen} = require('../dist/service/RedPacketService')
+const {RedPacketService,redPacketOutcome,redPacketButtonText,requestRedPacketOpen} = require('../dist/service/RedPacketService')
 const {handleRedPacketCallback,redPacketTelegramDelay} = require('../dist/service/RedPacketTelegram')
 const {redPacketOwnedBy} = require('../dist/webui/red-packets')
 const id = '10000000000000000001'
@@ -435,4 +435,70 @@ test('self-sent PayMsgType=14 group red packets with undefined puppet msg.type()
   assert.equal(sentMessages[0].toWxid, '48375430841@chatroom')
   assert.equal(sentMessages[0].source_type, 'red_packet')
   assert.match(sentMessages[0].content, /祝福 &lt;&amp;&gt;/)
+})
+
+test('custom cover hosts snssvp/snssvppica are allowed, generic hb.png icon is skipped, and sceneid=1005 WeCom packets are non-claimable', () => {
+  assert.equal(
+    redPacketCoverURL('https://snssvp.video.qq.com/svid/abc123'),
+    'https://snssvp.video.qq.com/svid/abc123',
+  )
+  assert.equal(
+    redPacketCoverURL('https://snssvppica.video.qq.com/svid/abc456'),
+    'https://snssvppica.video.qq.com/svid/abc456',
+  )
+  const customOnSnssvp = readWechatRedPacket(xml('<recshowsourceurl>https://snssvp.video.qq.com/svid/cover</recshowsourceurl><iconurl>https://wx.gtimg.com/hongbao/1800/hb.png</iconurl>'))
+  assert.equal(customOnSnssvp.coverUrl, 'https://snssvp.video.qq.com/svid/cover')
+
+  const defaultOnlyIcon = readWechatRedPacket(xml('<iconurl>https://wx.gtimg.com/hongbao/1800/hb.png</iconurl><thumburl>https://wx.gtimg.com/hongbao/1800/hb.png</thumburl>'))
+  assert.equal(defaultOnlyIcon.coverUrl, '')
+
+  const wecomXml = `<msg><appmsg><type>2001</type><wcpayinfo><receivertitle>恭喜发财</receivertitle><sceneid>1005</sceneid><paymsgid>${id}</paymsgid><nativeurl><![CDATA[wxpay://c2cbizmessagehandler/hongbao/receivehongbao?msgtype=1&channelid=1&sendid=${id}&ver=2&sign=private]]></nativeurl></wcpayinfo></appmsg></msg>`
+  const wecomPacket = readWechatRedPacket(wecomXml)
+  assert.equal(wecomPacket.wecomGroup, true)
+  assert.equal(wecomPacket.claimable, false)
+})
+
+test('redPacketOutcome decodes cgiCmdid=3 pre-check status (empty, expired, alreadyReceived, rejected) instead of unknown', () => {
+  const encodeRet = obj => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64')
+  const emptyRes = redPacketOutcome({
+    status: 200,
+    data: {Code: -9, Success: false, Data: {cgiCmdid: 3, errorType: 0, retText: {buffer: encodeRet({retcode: 0, hbStatus: 4, receiveStatus: 0})}}},
+  }, id)
+  assert.deepEqual(emptyRes, {state: 'unavailable', canOpen: false, reason: 'empty'})
+  assert.equal(redPacketButtonText(emptyRes), '已领完')
+
+  const expiredRes = redPacketOutcome({
+    status: 200,
+    data: {Code: -9, Success: false, Data: {cgiCmdid: 3, errorType: 0, retText: {buffer: encodeRet({retcode: 0, hbStatus: 5, receiveStatus: 0})}}},
+  }, id)
+  assert.deepEqual(expiredRes, {state: 'unavailable', canOpen: false, reason: 'expired'})
+  assert.equal(redPacketButtonText(expiredRes), '已过期')
+
+  const alreadyRes = redPacketOutcome({
+    status: 200,
+    data: {Code: -9, Success: false, Data: {cgiCmdid: 3, errorType: 0, retText: {buffer: encodeRet({retcode: 0, hbStatus: 2, receiveStatus: 2})}}},
+  }, id)
+  assert.deepEqual(alreadyRes, {state: 'unavailable', canOpen: false, reason: 'alreadyReceived'})
+  assert.equal(redPacketButtonText(alreadyRes), '已领取')
+
+  const rejectedRes = redPacketOutcome({
+    status: 200,
+    data: {Code: -9, Success: false, Data: {cgiCmdid: 3, errorType: 268502318, retText: {buffer: encodeRet({retcode: 268502318, retmsg: '请求不成功'})}}},
+  }, id)
+  assert.deepEqual(rejectedRes, {state: 'unavailable', canOpen: false, reason: 'wechatRejected'})
+  assert.equal(redPacketButtonText(rejectedRes), '领取失败')
+
+  // Non-precheck ambiguous error (cgiCmdid=4 openwxhb) must stay unknown so we never mask a completed claim
+  const openUnknown = redPacketOutcome({
+    status: 200,
+    data: {Code: -9, Success: false, Data: {cgiCmdid: 4, errorType: 268502318}},
+  }, id)
+  assert.deepEqual(openUnknown, {state: 'unknown', canOpen: false})
+
+  // Base64-like receiveId is accepted on confirmed success
+  const b64Success = redPacketOutcome({
+    status: 200,
+    data: {Code: 0, Success: true, Data: {retcode: 0, sendId: id, receiveId: 'v2_abc+def/123==', amount: 88}},
+  }, id)
+  assert.deepEqual(b64Success, {state: 'received', canOpen: false, amountFen: 88})
 })

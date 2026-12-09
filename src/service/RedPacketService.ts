@@ -6,6 +6,7 @@ import axios from 'axios'
 import {readWechatRedPacket} from '../util/WechatRedPacket'
 import {BotStorePostgres} from '../BotStorePostgres'
 import {storeFile} from '../BotStoreSchema'
+import {LogUtils} from '../util/LogUtil'
 
 export type RedPacketState = 'ready'|'opening'|'received'|'unavailable'|'unknown'
 export interface RedPacketResult {state:RedPacketState;canOpen:boolean;amountFen?:number;reason?:string}
@@ -23,15 +24,52 @@ export async function requestRedPacketOpen(session:RedPacketSession,xml:string,c
     },{timeout:15000,maxRedirects:0,maxContentLength:262144,maxBodyLength:262144,responseType:'json',validateStatus:()=>true})
 }
 
+function decodeRetTextJson(data:any):Record<string, any>|undefined {
+    const raw = data?.retText?.buffer
+    if(typeof raw !== 'string' || !raw || raw.length > 24576)return undefined
+    try {
+        const parsed = JSON.parse(Buffer.from(raw,'base64').toString('utf8'))
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined
+    } catch {return undefined}
+}
+
+function classifyTerminalRedPacketStatus(obj:Record<string, any>|undefined):RedPacketResult|undefined {
+    if(!obj)return undefined
+    if(obj.hbStatus === 4)return {state:'unavailable',canOpen:false,reason:'empty'}
+    if(obj.hbStatus === 5)return {state:'unavailable',canOpen:false,reason:'expired'}
+    if(obj.receiveStatus === 2)return {state:'unavailable',canOpen:false,reason:'alreadyReceived'}
+    return undefined
+}
+
 /** The Go endpoint can return Code=0 with a zero-filled result after a decode failure.
  * An outer success flag alone is NOT evidence that money was received. */
 export function redPacketOutcome(response:{status:number;data:any},sendId:string):RedPacketResult {
     if([404,405].includes(response?.status))return {state:'unavailable',canOpen:false,reason:'routeUnavailable'}
     const body = response?.data, data = body?.Data
-    if(response?.status !== 200 || body?.Code !== 0 || body?.Success !== true || !data || typeof data !== 'object')return {state:'unknown',canOpen:false}
+    if(response?.status !== 200 || !data || typeof data !== 'object')return {state:'unknown',canOpen:false}
+    // cgiCmdid === 3 is TenPay receivewxhb (pre-check before openwxhb is called),
+    // so a definite non-open status or rejection there proves no claim occurred.
+    if(body?.Code !== 0 || body?.Success !== true){
+        if(data.cgiCmdid === 3){
+            const ret = decodeRetTextJson(data)
+            const terminal = classifyTerminalRedPacketStatus(ret)
+            if(terminal)return terminal
+            if((Number.isSafeInteger(ret?.retcode) && ret.retcode !== 0)
+                || (Number.isSafeInteger(data.errorType) && data.errorType !== 0)){
+                return {state:'unavailable',canOpen:false,reason:'wechatRejected'}
+            }
+        }
+        return {state:'unknown',canOpen:false}
+    }
     if(Number.isSafeInteger(data.retcode) && data.retcode !== 0)return {state:'unavailable',canOpen:false,reason:'wechatRejected'}
-    if(data.retcode === 0 && data.sendId === sendId && typeof data.receiveId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(data.receiveId)
-        && Number.isSafeInteger(data.amount) && data.amount > 0)return {state:'received',canOpen:false,amountFen:data.amount}
+    if(data.retcode === 0 && data.sendId === sendId){
+        if(typeof data.receiveId === 'string' && /^[a-zA-Z0-9_=.+/:-]{1,256}$/.test(data.receiveId)
+            && Number.isSafeInteger(data.amount) && data.amount > 0){
+            return {state:'received',canOpen:false,amountFen:data.amount}
+        }
+        const terminal = classifyTerminalRedPacketStatus(data)
+        if(terminal)return terminal
+    }
     return {state:'unknown',canOpen:false}
 }
 
@@ -41,7 +79,13 @@ export function redPacketButtonText(result:RedPacketResult):string {
     if(result.state === 'received')return Number.isSafeInteger(result.amountFen) && result.amountFen > 0
         ? `已领取 ¥${(result.amountFen / 100).toFixed(2)}` : '金额待核实'
     if(result.state === 'unknown')return '结果未知 · 请在微信核实'
-    if(result.state === 'unavailable')return result.reason === 'routeUnavailable' ? '领取失败 · 接口不可用' : '领取失败'
+    if(result.state === 'unavailable'){
+        if(result.reason === 'routeUnavailable')return '领取失败 · 接口不可用'
+        if(result.reason === 'empty')return '已领完'
+        if(result.reason === 'expired')return '已过期'
+        if(result.reason === 'alreadyReceived')return '已领取'
+        return '领取失败'
+    }
     return '🧧 拆红包'
 }
 
@@ -49,7 +93,13 @@ export function redPacketResultText(result:RedPacketResult):string {
     if(result.state === 'received')return `已确认领取 ¥${((result.amountFen || 0) / 100).toFixed(2)}`
     if(result.state === 'opening')return '正在处理，请勿重复打开。'
     if(result.state === 'unknown')return '领取结果未知，请到微信核实；不会重复请求。'
-    if(result.state === 'unavailable')return result.reason === 'routeUnavailable' ? '当前协议未提供可用的红包领取路由，请在微信打开。' : '微信未确认领取成功，红包可能已领完或过期，请在微信查看。'
+    if(result.state === 'unavailable'){
+        if(result.reason === 'routeUnavailable')return '当前协议未提供可用的红包领取路由，请在微信打开。'
+        if(result.reason === 'empty')return '手慢了，红包已派完。'
+        if(result.reason === 'expired')return '红包已过期。'
+        if(result.reason === 'alreadyReceived')return '该红包已领取，请在微信查看详情。'
+        return '微信未确认领取成功，红包可能已领完、过期或当前协议暂不支持该类型红包，请在微信查看。'
+    }
     return '打开红包将尝试领取到当前微信账号。'
 }
 
@@ -163,7 +213,15 @@ export class RedPacketService {
         try {
             const packet = readWechatRedPacket(row.xml)
             if(!packet?.claimable)throw redPacketError()
-            result = redPacketOutcome(await this.send(current,packet.xml,row.conversation),packet.sendId)
+            const response = await this.send(current,packet.xml,row.conversation)
+            result = redPacketOutcome(response,packet.sendId)
+            if(result.state !== 'received'){
+                const body = response?.data, data = body?.Data
+                const ret = decodeRetTextJson(data)
+                LogUtils.config().getLogger('RedPacket').warn(
+                    `红包领取未确认: state=${result.state}, reason=${result.reason || ''}, status=${response?.status ?? 'none'}, code=${body?.Code ?? 'none'}, cgiCmdid=${data?.cgiCmdid ?? 'none'}, errorType=${data?.errorType ?? 'none'}, retcode=${ret?.retcode ?? data?.retcode ?? 'none'}, hbStatus=${ret?.hbStatus ?? data?.hbStatus ?? 'none'}, receiveStatus=${ret?.receiveStatus ?? data?.receiveStatus ?? 'none'}`
+                )
+            }
         } catch { /* No raw payment XML, URLs, or transport error objects in logs/responses. */ }
         try {
             await this.run('UPDATE red_packets SET state=?,amount=?,reason=?,xml=NULL,updatedAt=? WHERE key=?',

@@ -3,7 +3,7 @@ import {XMLValidator} from 'fast-xml-parser'
 import {redPacketCoverURL} from './RedPacketCover'
 import {botUiPrefix} from './BotUiEmoji'
 
-export interface WechatRedPacket {title:string;coverUrl:string;openedCoverUrl:string;bubbleCoverUrl:string;xml:string;sendId:string;claimable:boolean}
+export interface WechatRedPacket {title:string;coverUrl:string;openedCoverUrl:string;bubbleCoverUrl:string;xml:string;sendId:string;claimable:boolean;wecomGroup?:boolean}
 export interface PayMsgRedPacket {xml:string;fromUserName:string;toUserName:string;msgSvrId:string;packet:WechatRedPacket}
 
 /**
@@ -65,25 +65,39 @@ export function readWechatRedPacket(source:unknown,outgoing = false):WechatRedPa
         // These are different surfaces, not interchangeable versions of a cover.
         // recshowsourceurl is the unopened envelope; detailshowsourceurl is the
         // opened detail artwork, and *c2cshowsourceurl are narrow chat-bubble banners.
+        // Skip WeChat's tiny 117x117 default icon (wx.gtimg.com/hongbao/*/hb.png)
+        // so ordinary red packets render as a clean card instead of a stretched square.
+        const isGenericDefaultIcon = (url:string) => {
+            try {
+                const parsed = new URL(url)
+                return parsed.hostname === 'wx.gtimg.com' && /^\/hongbao\/\d+\/hb\.png$/i.test(parsed.pathname)
+            } catch { return false }
+        }
         const coverUrl = [text(pay,'recshowsourceurl'),text(pay,'iconurl'),text(app,'thumburl')]
-            .map(redPacketCoverURL).find(Boolean) || ''
+            .map(redPacketCoverURL).find(url => Boolean(url) && !isGenericDefaultIcon(url)) || ''
         const openedCoverUrl = redPacketCoverURL(text(pay,'detailshowsourceurl'))
         const bubbleCoverUrl = redPacketCoverURL(text(pay,outgoing ? 'senderc2cshowsourceurl' : 'receiverc2cshowsourceurl'))
         const sendId = text(pay,'paymsgid')
+        const sceneId = text(pay,'sceneid')
         let claimable = false
+        let wecomGroup = false
         try {
             const native = new URL(text(pay,'nativeurl'))
-            claimable = /^[a-zA-Z0-9_-]{6,128}$/.test(sendId) && native.protocol === 'wxpay:'
+            const validNative = /^[a-zA-Z0-9_-]{6,128}$/.test(sendId) && native.protocol === 'wxpay:'
                 && native.hostname === 'c2cbizmessagehandler' && native.pathname === '/hongbao/receivehongbao'
                 && !native.username && !native.password && !native.port && native.searchParams.getAll('sendid').length === 1
                 && native.searchParams.get('sendid') === sendId
+            // WeCom-bridged group red packets (sceneid=1005 / ver=2 without sendusername)
+            // use a separate TenPay CGI that wx2tg-server's receivewxhb does not support.
+            wecomGroup = sceneId === '1005' || (native.searchParams.get('ver') === '2' && !native.searchParams.get('sendusername'))
+            claimable = validNative && !wecomGroup
         } catch { /* A displayable packet need not be safely claimable. */ }
         // Group payloads may have a sender prefix. Retain the exact msg XML,
         // without reserializing signed native URLs or forwarding that prefix.
         const messageXML = Number.isInteger(message.startIndex) && Number.isInteger(message.endIndex)
             ? xml.slice(message.startIndex,message.endIndex + 1) : xml
         if(XMLValidator.validate(messageXML) !== true)return undefined
-        return {title,coverUrl,openedCoverUrl,bubbleCoverUrl,xml:messageXML,sendId,claimable}
+        return {title,coverUrl,openedCoverUrl,bubbleCoverUrl,xml:messageXML,sendId,claimable,...(wecomGroup ? {wecomGroup:true} : {})}
     } catch {return undefined}
 }
 
