@@ -25,7 +25,7 @@ test('enterprise group members survive parsing and explicit mentions without all
   const service = createGroupMentionService(()=>'self')
   const resolved = await service.resolve('room@chatroom','正文',normalizeMentions({memberIds:['worker_123@openim']}))
   assert.equal(resolved.at,'worker_123@openim')
-  assert.equal(resolved.text,'@企微成员 正文')
+  assert.equal(resolved.text,'@企微成员\u2005正文')
   for(const id of ['notify@all','worker@openim,other','@openim','worker@openim@invalid','other@invalid','a b@openim']) {
     assert.throws(()=>normalizeMentions({memberIds:[id]}),error=>error.code === 'invalidMentions')
   }

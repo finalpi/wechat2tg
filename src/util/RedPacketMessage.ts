@@ -1,12 +1,13 @@
 import type BaseMessage from '../base/BaseMessage'
 import {FormatUtils} from './FormatUtils'
+import {botUiPrefix} from './BotUiEmoji'
 import {readWechatRedPacket} from './WechatRedPacket'
 import {redPacketService,redPacketButtonText} from '../service/RedPacketService'
 
 /** Shared by live forwarding and manual WebUI sync. Registration never opens a packet. */
 export async function decorateRedPacketMessage(message:BaseMessage,source:string,accountId:string,outgoing = false) {
     const packet = readWechatRedPacket(source,outgoing)
-    message.content = `🧧 <b>${FormatUtils.escapeHtml(packet?.title || '微信红包')}</b>`
+    message.content = `${botUiPrefix('🧧 ')}<b>${FormatUtils.escapeHtml(packet?.title || '微信红包')}</b>`
     message.source_type = 'red_packet'
     if(packet)message.source_text = packet.xml
     if(packet?.coverUrl)message.redPacket = {coverUrl:packet.coverUrl}

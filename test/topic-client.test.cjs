@@ -134,6 +134,10 @@ function fixture(customEmojiEnabled = false) {
     '../util/WechatCustomEmoji': emojiHtml,
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
     '../util/TelegramRichCard': require('../dist/util/TelegramRichCard'),
+    '../util/TelegramRichBlocks': require('../dist/util/TelegramRichBlocks'),
+    '../util/TelegramWidget': require('../dist/util/TelegramWidget'),
+    '../util/TelegramVideoCover': require('../dist/util/TelegramVideoCover'),
+    '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
     '../util/handleMsg': {getChatHistory: async (_record, _message, _types, _parser, _prefix, context) => {history.context = context; return history}},
     '../util/MessageTemplates': require('../dist/util/MessageTemplates'),
     '../service/WechatAccountClassificationService': {WechatAccountClassificationService:{getInstance:()=>({isOfficialAccount:async()=>false})}},
@@ -536,6 +540,10 @@ test('formatted custom-emoji HTML splits at 4096 in order with first ID and raw 
     '../util/WechatCustomEmoji': emojiHtml,
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
     '../util/TelegramRichCard': require('../dist/util/TelegramRichCard'),
+    '../util/TelegramRichBlocks': require('../dist/util/TelegramRichBlocks'),
+    '../util/TelegramWidget': require('../dist/util/TelegramWidget'),
+    '../util/TelegramVideoCover': require('../dist/util/TelegramVideoCover'),
+    '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
     '../util/TelegramKeyboard': require('../dist/util/TelegramKeyboard'),
     '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
     '../util/StickerConverterQueue': require('../dist/util/StickerConverterQueue'),
@@ -875,8 +883,8 @@ test('nested chat history chrw expansion and chrfw callback resolve multi-level 
   assert(richExpand, 'expected expanded nested chat history sendRichMessage call')
   const btnData = Array.from(richExpand.args[1].reply_markup.inline_keyboard.flat(), b => `${b.text}|${b.callback_data}`)
   assert.deepEqual(btnData, [
-    '下载文件 1|chrfw:wx-nested-1:1.2:1',
-    '下载表情 2|chrfw:wx-nested-1:1.2:2',
+    '📥 下载文件 1|chrfw:wx-nested-1:1.2:1',
+    '📥 下载表情 2|chrfw:wx-nested-1:1.2:2',
   ])
 
   // 2. Click download on level-2 nested file (nestedId = "1.2", attachmentId = "1")
@@ -1108,7 +1116,7 @@ test('WeChat group mentions support reply @, direct @name, ambiguity disambiguat
   f.messages.stored = {chatId: roomChatId, wxSenderId: 'wxid_ls', sender: '<b>李四</b>'}
   await f.text(f.ctx(0, {message_id: 301, text: '@ 收到，马上看', reply_to_message: {message_id: 100}}, roomChatId))
   assert.equal(f.forwarded.length, 1)
-  assert.equal(f.forwarded[0].content, '@李四 收到，马上看')
+  assert.equal(f.forwarded[0].content, '@李四\u2005收到，马上看')
   assert.equal(f.forwarded[0].param.at, 'wxid_ls')
   assert.equal(f.forwarded[0].param.mentionReactionMessageId, 301)
 
@@ -1121,21 +1129,24 @@ test('WeChat group mentions support reply @, direct @name, ambiguity disambiguat
   // 3. Direct "@李四 下午开会" resolves and sends real At immediately
   await f.text(f.ctx(0, {message_id: 303, text: '@李四 下午开会'}, roomChatId))
   assert.equal(f.forwarded.length, 3)
-  assert.equal(f.forwarded[2].content, '@李四 下午开会')
+  assert.equal(f.forwarded[2].content, '@李四\u2005下午开会')
   assert.equal(f.forwarded[2].param.at, 'wxid_ls')
   assert.equal(f.forwarded[2].param.mentionReactionMessageId, 303)
 
   // 4. Ambiguous "@张伟 帮忙看下" pauses and shows candidate buttons, then clicking picks exact wxid
   await f.text(f.ctx(0, {message_id: 304, text: '@张伟 帮忙看下'}, roomChatId))
   assert.equal(f.forwarded.length, 3, 'ambiguous mention must wait for user choice')
-  const disambigReply = f.sent.find(s => s.method === 'reply' && String(s.args[1]).includes('找到多位匹配'))
+  const disambigReply = f.sent.map(s => s.method === 'callApi' && (s.args[0] === 'sendRichMessage' || s.args[0] === 'sendMessage')
+    ? {text: s.args[1]?.text || s.args[1]?.rich_message?.html || '', markup: s.args[1]?.reply_markup}
+    : s.method === 'reply' ? {text: String(s.args[1] || ''), markup: s.args[2]?.reply_markup} : undefined)
+    .find(c => c && c.text.includes('找到多位匹配'))
   assert(disambigReply, 'expected disambiguation card')
-  const secondCandidateBtn = disambigReply.args[2].reply_markup.inline_keyboard[0][1]
+  const secondCandidateBtn = disambigReply.markup.inline_keyboard[0][1]
   assert.match(secondCandidateBtn.callback_data, /^atd:/)
   assert(secondCandidateBtn.text.includes('产品张伟'))
   await f.action(secondCandidateBtn.callback_data, f.ctx(0, {message_id: 900}, roomChatId))
   assert.equal(f.forwarded.length, 4)
-  assert.equal(f.forwarded[3].content, '@张伟 帮忙看下')
+  assert.equal(f.forwarded[3].content, '@张伟\u2005帮忙看下')
   assert.equal(f.forwarded[3].param.at, 'wxid_z2')
   assert.equal(f.forwarded[3].param.mentionReactionMessageId, 304)
 
@@ -1149,15 +1160,20 @@ test('WeChat group mentions support reply @, direct @name, ambiguity disambiguat
     .find(c => c && c.text.includes('选择要 @ 的群成员'))
   assert(pickerReply, 'expected /at picker panel')
   const kb = pickerReply.markup.inline_keyboard
+  assert.equal(kb[0][0].text, '@所有人')
+  assert.equal(kb[kb.length - 1][0].text, '➡️ 下一步')
   const memberBtn0 = kb[1][0].callback_data // wxid_ls
   const memberBtn1 = kb[1][1].callback_data // wxid_z1
   const confirmBtn = kb[kb.length - 1][0].callback_data
   await f.action(memberBtn0, f.ctx(0, {message_id: 900}, roomChatId))
   await f.action(memberBtn1, f.ctx(0, {message_id: 900}, roomChatId))
   await f.action(confirmBtn, f.ctx(0, {message_id: 900}, roomChatId))
+  // Confirm step must render a direct inline ❌ 取消 button underneath
+  const confirmEdit = f.sent.filter(s => s.method === 'callApi' && (s.args[0] === 'editMessageText' || s.args[0] === 'editEphemeralMessageText')).at(-1)
+  assert(confirmEdit && confirmEdit.args[1]?.reply_markup?.inline_keyboard?.[0]?.[0]?.text === '❌ 取消', 'expected inline cancel button after confirm')
   await f.text(f.ctx(0, {message_id: 306, text: '请大家看一下文档'}, roomChatId))
   assert.equal(f.forwarded.length, 5)
-  assert.equal(f.forwarded[4].content, '@李四 @张伟 请大家看一下文档')
+  assert.equal(f.forwarded[4].content, '@李四\u2005@张伟\u2005请大家看一下文档')
   assert.equal(f.forwarded[4].param.at, 'wxid_ls,wxid_z1')
   assert.equal(f.forwarded[4].param.mentionReactionMessageId, 306)
 })

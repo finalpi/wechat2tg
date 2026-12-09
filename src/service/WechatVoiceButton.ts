@@ -74,7 +74,7 @@ export function voiceClickHandler(deps:{
                     error?.message === 'voiceTranscriptionStopped' ? '等待识别结果超时或微信账号已切换' : '识别或发送结果失败，请检查连接后重试'
                 remember(key,reason,5000)
                 deps.warn(reason)
-                await updateButton('转写未完成 · 稍后点此重试').catch(()=>undefined)
+                await updateButton('🔄 转写未完成 · 点击重试').catch(()=>undefined)
             } finally {pending.delete(key)}
         }
         await answer('正在使用微信语音识别…')

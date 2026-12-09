@@ -26,7 +26,7 @@ export async function handleRedPacketCallback(ctx:Context,data:string,ownerId:nu
     pendingMessages.add(key)
     const existing = 'reply_markup' in message ? message.reply_markup?.inline_keyboard || [] : []
     const legacyOpen = match[1] === 'rp' && existing.some(row=>row.some(button=>'callback_data' in button
-        && button.callback_data === data && ['拆红包','打开红包'].includes(button.text)))
+        && button.callback_data === data && ['拆红包','打开红包','🧧 拆红包'].includes(button.text)))
     const retained = existing.map(row=>row.filter(button=>!('callback_data' in button)
         || !/^rp(?:o|s|c|x)?:/.test(button.callback_data))).filter(row=>row.length)
     let updateAttempted = false
@@ -47,14 +47,14 @@ export async function handleRedPacketCallback(ctx:Context,data:string,ownerId:nu
         if(match[1] === 'rpx'){
             token = await service.cancel(match[2],scope,destination)
             await ctx.answerCbQuery('已取消，不会领取。');acknowledged = true
-            if(token)await edit([{text:'拆红包',callback_data:`rpo:${token}`,style:'success'}])
+            if(token)await edit([{text:'🧧 拆红包',callback_data:`rpo:${token}`,style:'success'}])
             return
         }
         if(match[1] === 'rps' || match[1] === 'rp' && !legacyOpen){
             const result = await service.status(match[2],destination)
             await ctx.answerCbQuery(redPacketResultText(result),{show_alert:true});acknowledged = true
             token = match[2]
-            if(result.canOpen)await edit([{text:'拆红包',callback_data:`rpo:${token}`,style:'success'}])
+            if(result.canOpen)await edit([{text:'🧧 拆红包',callback_data:`rpo:${token}`,style:'success'}])
             else if(match[1] === 'rp' && result.state !== 'opening')await edit([{text:redPacketButtonText(result),callback_data:`rps:${token}`}])
             return
         }
@@ -89,7 +89,7 @@ export async function handleRedPacketCallback(ctx:Context,data:string,ownerId:nu
             try {
                 if(!destination || (await resolve(chatId,threadId))?.wxId !== destination.conversation)throw new Error('unavailable')
                 const state = await service.status(token,destination)
-                if(state.canOpen){text = '领取失败 · 重试';callback_data = `rpo:${token}`;style = 'primary'}
+                if(state.canOpen){text = '🔄 领取失败 · 重试';callback_data = `rpo:${token}`;style = 'primary'}
                 else text = redPacketButtonText(state)
             } catch { /* No automatic money retry or exposure of another account's result. */ }
             await edit([style ? {text,callback_data,style} : {text,callback_data}]).catch(()=>undefined)

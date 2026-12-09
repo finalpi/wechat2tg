@@ -3,6 +3,7 @@ import {Configuration} from '../entity/Configuration'
 import {AppDataSource} from '../data-sourse'
 import {Settings} from '../entity/Settings'
 import I18n from '../i18n'
+import {setBotUiEmojiEnabled} from '../util/BotUiEmoji'
 
 export class ConfigurationService {
     private configurationRepository = ConfigurationRepository.getInstance()
@@ -29,7 +30,9 @@ export class ConfigurationService {
     }
 
     async getConfig(): Promise<Configuration> {
-        return await this.configurationRepository.getOne()
+        const cfg = await this.configurationRepository.getOne()
+        setBotUiEmojiEnabled(cfg?.botUiEmoji !== false)
+        return cfg
     }
 
     async getSetting() {
@@ -61,6 +64,9 @@ export class ConfigurationService {
         // 语音转文字
         this.setBooleanOptions(settingMap, 'autoTranscript', config.autoTranscript, this.i18n.t('settings.auto_transcript'))
 
+        // Bot 界面与按钮展示 Emoji（运行时动态生效）
+        this.setBooleanOptions(settingMap, 'botUiEmoji', config.botUiEmoji !== false, this.i18n.t('settings.bot_ui_emoji'))
+
         return settingMap
     }
 
@@ -76,6 +82,8 @@ export class ConfigurationService {
     }
 
     async saveConfig(config: Configuration) {
-        return this.configurationRepository.updateConfig(config)
+        const saved = await this.configurationRepository.updateConfig(config)
+        setBotUiEmojiEnabled(saved?.botUiEmoji !== false)
+        return saved
     }
 }

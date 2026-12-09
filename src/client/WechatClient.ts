@@ -188,7 +188,7 @@ export class WeChatClient extends AbstractClient {
                 const types = {text:1,image:3,voice:34,video:43,emoji:47,file:49,link:49,quote:49,chat_histroy:49,location:48,contact:42}
                 source = quoteXML(body,{id:quoteMsg.id || 0,remoteId:String(quoteMsg.wxMsgId),wxId:binding.wxId,senderId:quoteMsg.wxSenderId || binding.wxId,name:String(quoteMsg.sender || quoteMsg.wxSenderId || '').replace(/<[^>]*>/g,''),type:Number(quoteMsg.source_type) || types[quoteMsg.source_type] || 1,preview:String(quoteMsg.content || '').slice(0,500),content:String(quoteMsg.source_text || quoteMsg.content || '')})
             }else if(!explicitAt && binding.type !== 0 && body.startsWith('@all')){
-                body = '@所有人 ' + body.replace('@all','');source = body
+                body = '@所有人\u2005' + body.replace('@all','').trimStart();source = body
             }
             if(journal)release = await this.recordTelegramJournal(()=>journal.attempt(entry,{body,quote:reference,wireType,appType,source}),()=>undefined)
             attempted = true
@@ -196,6 +196,7 @@ export class WeChatClient extends AbstractClient {
             if (explicitAt) {
                 const mentionSvc = createGroupMentionService(() => this._wxInfo?.wxid || '')
                 result = await mentionSvc.send(binding.wxId, body, explicitAt)
+                this.logger.debug(`群 @ 消息已发送: to=${binding.wxId}, at=${explicitAt}, newMsgId=${result?.newMsgId || ''}`)
             } else if (reference) {
                 result = await sendQuote(binding.wxId,this._wxInfo?.wxid || '',source)
             } else if (binding.type !== 0 && String(message.content).startsWith('@all')) {
@@ -965,7 +966,7 @@ export class WeChatClient extends AbstractClient {
                     messageParam.param = {
                         ...messageParam.param,
                         inline_keyboard: [{
-                            text: '重试下载',
+                            text: '🔄 重试下载',
                             callback_data: `wmr:${messageParam.id}`,
                             style: 'primary',
                         }]
@@ -1063,7 +1064,7 @@ export class WeChatClient extends AbstractClient {
                     messageParam.param = {
                         ...messageParam.param,
                         inline_keyboard: [{
-                            text: '▶ 解析视频',
+                            text: '▶️ 解析视频',
                             callback_data: `wch:${messageParam.id}`,
                             style: 'primary',
                         }],
@@ -1094,7 +1095,7 @@ export class WeChatClient extends AbstractClient {
                         messageParam.param = {
                             ...messageParam.param,
                             inline_keyboard: [{
-                                text: '▶ 解析视频',
+                                text: '▶️ 解析视频',
                                 callback_data: `wch:${messageParam.id}`,
                                 style: 'primary',
                             }],

@@ -106,6 +106,7 @@ test('TelegramBotClient /group rich panel supports in-place remark/name/nick edi
       '../util/TelegramTopicUtils': require('../dist/util/TelegramTopicUtils'),
       '../util/TelegramPresentation': {telegramDisplay: {allows: () => true}},
       '../util/TelegramRichCard': richCardExports,
+      '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
       '../service/WechatVoiceButton': {voiceClickHandler: () => noop},
       '../util/FormatUtils': require('../dist/util/FormatUtils'),
       '../util/SafeError': {safeErrorDetails: e => String(e)},
@@ -231,6 +232,8 @@ test('TelegramBotClient /group rich panel supports in-place remark/name/nick edi
     answerCbQuery: async () => undefined,
   })
   const atPickerKb = apiCalls.at(-1).payload.reply_markup.inline_keyboard
+  assert.equal(atPickerKb[0][0].text, '@所有人')
+  assert.equal(atPickerKb[atPickerKb.length - 1][0].text, '➡️ 下一步')
   const memberBtn0 = atPickerKb[1][0].callback_data
   const memberBtn1 = atPickerKb[1][1].callback_data
   await toggleAction.fn({
@@ -240,6 +243,9 @@ test('TelegramBotClient /group rich panel supports in-place remark/name/nick edi
     telegram,
     answerCbQuery: async () => undefined,
   })
+  const afterFirstToggleKb = apiCalls.at(-1).payload.reply_markup.inline_keyboard
+  assert.equal(afterFirstToggleKb[1][0].text, '✓ 张伟')
+  assert.equal(afterFirstToggleKb[afterFirstToggleKb.length - 1][0].text, '➡️ 下一步（已选 1 人）')
   await toggleAction.fn({
     chat: {id: -10012, type: 'supergroup'},
     match: memberBtn1.match(/^atm:([a-z0-9]+):(\d+)$/),
@@ -256,8 +262,39 @@ test('TelegramBotClient /group rich panel supports in-place remark/name/nick edi
     reply: async () => ({message_id: 908}),
   })
   assert.equal(forwarded.length, 1)
-  assert.equal(forwarded[0].content, '@张伟 @李四 明天上午开会')
+  assert.equal(forwarded[0].content, '@张伟\u2005@李四\u2005明天上午开会')
   assert.equal(forwarded[0].param.at, 'wxid_z1,wxid_ls')
+
+  // 4b. Clicking @所有人 shows inline ❌ 取消 button and clicking it clears pendingAtPrompts
+  await gmAction.fn({
+    chat: {id: -10012, type: 'supergroup'},
+    match: ['gm:at', 'at'],
+    callbackQuery: {message: {message_id: 900, chat: {id: -10012}}},
+    telegram,
+    answerCbQuery: async () => undefined,
+  })
+  const selectAllCb = apiCalls.at(-1).payload.reply_markup.inline_keyboard[0][0].callback_data
+  const selectAllAction = actionHandlers.find(a => typeof a.pattern?.test === 'function' && a.pattern.test(selectAllCb))
+  await selectAllAction.fn({
+    chat: {id: -10012, type: 'supergroup'},
+    match: selectAllCb.match(/^ata:/),
+    callbackQuery: {message: {message_id: 900, chat: {id: -10012}}},
+    telegram,
+    answerCbQuery: async () => undefined,
+  })
+  const afterSelectAll = apiCalls.at(-1).payload
+  const cancelBtn = afterSelectAll.reply_markup?.inline_keyboard?.[0]?.[0]
+  assert.equal(cancelBtn?.text, '❌ 取消')
+  assert.match(cancelBtn?.callback_data || '', /^atx:/)
+  const cancelAction = actionHandlers.find(a => typeof a.pattern?.test === 'function' && a.pattern.test(cancelBtn.callback_data))
+  await cancelAction.fn({
+    chat: {id: -10012, type: 'supergroup'},
+    match: cancelBtn.callback_data.match(/^atx:/),
+    callbackQuery: {message: {message_id: 900, chat: {id: -10012}}},
+    telegram,
+    answerCbQuery: async () => undefined,
+  })
+  assert.equal(client.pendingAtPrompts.size, 0)
 
   // 5. /group in a 1-on-1 friend chat shows rich friend remark card
   await client.handleGroupPanelCommand({

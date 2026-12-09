@@ -36,26 +36,26 @@ test('resolveDirectGroupMentions handles exact names with spaces, unique prefix,
   const r1 = resolveDirectGroupMentions('@Alice (产品) 请看需求', sampleMembers, 'wxid_self')
   assert.equal(r1.status, 'resolved')
   assert.equal(r1.at, 'wxid_alice')
-  assert.equal(r1.text, '@Alice (产品) 请看需求')
+  assert.equal(r1.text, '@Alice (产品)\u2005请看需求')
 
   // Unique prefix + punctuation boundary
   const r2 = resolveDirectGroupMentions('@李，下午三点开会', sampleMembers, 'wxid_self')
   assert.equal(r2.status, 'resolved')
   assert.equal(r2.at, 'wxid_ls')
-  assert.equal(r2.text, '@李四光 ，下午三点开会')
+  assert.equal(r2.text, '@李四光\u2005，下午三点开会')
 
   // Multiple mentions + quoted name
   const r3 = resolveDirectGroupMentions('@"Alice (产品)" @李四 一起评审', sampleMembers, 'wxid_self')
   assert.equal(r3.status, 'resolved')
   assert.equal(r3.at, 'wxid_alice,wxid_ls')
-  assert.equal(r3.text, '@Alice (产品) @李四光 一起评审')
+  assert.equal(r3.text, '@Alice (产品)\u2005@李四光\u2005一起评审')
 
   // @all -> notify@all
   const rAll = resolveDirectGroupMentions('@all 明天放假', sampleMembers, 'wxid_self')
   assert.equal(rAll.status, 'resolved')
   assert.equal(rAll.all, true)
   assert.equal(rAll.at, 'notify@all')
-  assert.equal(rAll.text, '@所有人 明天放假')
+  assert.equal(rAll.text, '@所有人\u2005明天放假')
 
   // Email address and unknown @token are left alone
   assert.equal(resolveDirectGroupMentions('联系我 dev@example.com', sampleMembers, 'wxid_self').status, 'none')
@@ -79,7 +79,7 @@ test('resolveDirectGroupMentions reports ambiguity for duplicate names and resol
   )
   assert.equal(resolved.status, 'resolved')
   assert.equal(resolved.at, 'wxid_z2')
-  assert.equal(resolved.text, '@张伟 下午开会')
+  assert.equal(resolved.text, '@张伟\u2005下午开会')
 })
 
 test('buildWechatMentionPayload and filterGroupMembers format payloads cleanly', () => {
@@ -88,9 +88,9 @@ test('buildWechatMentionPayload and filterGroupMembers format payloads cleanly',
 
   const p1 = buildWechatMentionPayload(sampleMembers, ['wxid_alice', 'wxid_ls'], false, '请确认')
   assert.equal(p1.at, 'wxid_alice,wxid_ls')
-  assert.equal(p1.text, '@Alice (产品) @李四光 请确认')
+  assert.equal(p1.text, '@Alice (产品)\u2005@李四光\u2005请确认')
 
   const pAll = buildWechatMentionPayload(sampleMembers, [], true, '周末愉快')
   assert.equal(pAll.at, 'notify@all')
-  assert.equal(pAll.text, '@所有人 周末愉快')
+  assert.equal(pAll.text, '@所有人\u2005周末愉快')
 })

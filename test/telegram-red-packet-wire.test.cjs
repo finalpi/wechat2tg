@@ -47,6 +47,7 @@ for(const missingEmojiEntities of [false,true]){
       '../config':{config:{WECHAT_CUSTOM_EMOJI_ENABLED:missingEmojiEntities}},
       '../util/TelegramKeyboard':require('../dist/util/TelegramKeyboard'),
       '../util/TelegramMedia':require('../dist/util/TelegramMedia'),
+      '../util/TelegramVideoCover':require('../dist/util/TelegramVideoCover'),
       '../util/MessageTemplates':require('../dist/util/MessageTemplates'),
       '../util/TelegramPresentation':require('./helpers/telegram-presentation')({policy}),
       'abort-controller':require('abort-controller'),
@@ -54,6 +55,7 @@ for(const missingEmojiEntities of [false,true]){
     const token = '0123456789abcdef0123456789abcdef',registrations = []
     const {decorateRedPacketMessage} = load('util/RedPacketMessage.js',{
       './FormatUtils':{FormatUtils:{escapeHtml:value=>value}},
+      './BotUiEmoji':require('../dist/util/BotUiEmoji'),
       './WechatRedPacket':require('../dist/util/WechatRedPacket'),
       '../service/RedPacketService':{redPacketButtonText:require('../dist/service/RedPacketService').redPacketButtonText,redPacketService:()=>({register:async input=>{registrations.push(input);return {token,canOpen:true,state:'ready'}}})},
     })
@@ -62,8 +64,8 @@ for(const missingEmojiEntities of [false,true]){
     await decorateRedPacketMessage(message,source,'synthetic-self',true)
     assert.equal(registrations.length,1)
     assert.equal(message.redPacket.coverUrl,'https://wx.gtimg.com/unopened.png')
-    assert.equal(message.content,'恭喜发财，大吉大利','only the blessing, with no instructions or extra notice')
-    const keyboard = {inline_keyboard:[[{text:'拆红包',callback_data:`rpo:${token}`}]]}
+    assert.equal(message.content,'🧧 <b>恭喜发财，大吉大利</b>','only the blessing, with no instructions or extra notice')
+    const keyboard = {inline_keyboard:[[{text:'🧧 拆红包',callback_data:`rpo:${token}`,style:'success'}]]}
     const sender = new TelegramBotApiMessageSender(bot)
     const result = await sender.sendFile(message.chatId,{buff:Buffer.from('synthetic-photo-bytes'),filename:'packet.jpg',fileType:'photo',caption:missingEmojiEntities ? alias : message.content},
       {...message.param,message_thread_id:message.threadId,parse_mode:'HTML'})

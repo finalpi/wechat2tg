@@ -280,7 +280,7 @@ test('interrupted waits stop safely; failed result edits and timeouts never repe
   await handleRedPacketCallback(g.ctx,`rpo:${blocked.entry.token}`,123,packetBinding,blocked.service,async()=>{throw Error('wait interrupted')})
   assert.equal(blocked.calls.length,0);assert.equal((await blocked.service.status(blocked.entry.token)).state,'ready')
   const retry = g.edits.at(-1).inline_keyboard.at(-1)[0]
-  assert.equal(retry.text,'领取失败 · 重试');assert.equal(retry.callback_data,`rpo:${blocked.entry.token}`)
+  assert.equal(retry.text,'🔄 领取失败 · 重试');assert.equal(retry.callback_data,`rpo:${blocked.entry.token}`)
   await handleRedPacketCallback(g.ctx,retry.callback_data,123,packetBinding,blocked.service,noWait)
   assert.equal(blocked.calls.length,1);assert.equal(g.edits.at(-1).inline_keyboard.at(-1)[0].text,'已领取 ¥1.23')
   const f = await fixture(t,async()=>{throw Error('ambiguous timeout')}),h = telegramFixture(f.entry.token)

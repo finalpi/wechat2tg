@@ -9,6 +9,7 @@ import {formatTelegramTimeHtml} from '../util/TelegramTime'
 import {momentsScope as scope,syncMoments} from './MomentsSync'
 import type {MomentsCheckpoint} from './MomentsSync'
 import {getTelegramThreadId} from '../util/TelegramTopicUtils'
+import {runWithRawWechatContent} from '../util/BotUiEmoji'
 
 type Button = {text:string;callback_data:string;style?:'primary'|'success'|'danger'}
 type DisplayedMessage = {messageId:number;kind:'text'|'photo'|'rich';extraIds?:number[]}
@@ -187,6 +188,9 @@ export class MomentsTelegram {
         let richSent = false
         const richAllowedForPost = this.deps.rich?.allowed(chatId) ?? true
         const richAllowedForText = this.deps.rich?.allowed(chatId) === true
+        const runDelivery = <T>(fn: () => Promise<T>): Promise<T> =>
+            typeof content !== 'string' ? runWithRawWechatContent(fn) : fn()
+        return runDelivery(async () => {
         if((typeof content !== 'string' && richAllowedForPost) || (typeof content === 'string' && richAllowedForText)) {
             const richMarkup = {inline_keyboard:keys(token,{rich:true}).filter(row=>row.length)}
             const isRichTextOnly = typeof content === 'string' || content.images.length === 0
@@ -350,13 +354,14 @@ export class MomentsTelegram {
         }
         this.saveTicket(token,session,to.destination,screen,displayed)
         return displayed ?? {messageId:0,kind:'text'}
+        })
     }
     private button(key:string,action:string,text:string,style?:'primary'|'success'|'danger'):Button {return style ? {text,callback_data:`mom:${key}:${action}`,style} : {text,callback_data:`mom:${key}:${action}`}}
     private photoPagerRow(key:string,photoCount:number,photoIndex:number,rich:boolean):Button[] {
         if(rich || photoCount <= 1)return []
         const row:Button[] = []
         if(photoIndex > 0)row.push(this.button(key,'pprev','◀ 上一张'))
-        row.push(this.button(key,'noop',`🖼 ${photoIndex + 1}/${photoCount}`))
+        row.push(this.button(key,'noop',`${photoIndex + 1}/${photoCount}`))
         if(photoIndex + 1 < photoCount)row.push(this.button(key,'pnext','下一张 ▶'))
         return row
     }

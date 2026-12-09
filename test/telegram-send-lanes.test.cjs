@@ -44,6 +44,7 @@ function loadClient({getTranscript = async () => '转写文本', provider = 'aut
       },
     })}},
     '../message/MessageSender': {MessageSender: class {}},
+    '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
     './WechatClient': {WechatClient: class {}},
   }
   const exports = {}

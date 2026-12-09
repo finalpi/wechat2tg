@@ -26,7 +26,7 @@ export function transferButtonText(result:TransferResult) {
     if(result.state === 'unknown')return '结果待核实 · 请在微信查看'
     if(result.state === 'unavailable')return '接收失败 · 请在微信查看'
     if(result.state === 'accepting')return '正在接收 · 请勿重复操作'
-    return `接收转账 ¥${(result.amountFen / 100).toFixed(2)}`
+    return `✅ 接收转账 ¥${(result.amountFen / 100).toFixed(2)}`
 }
 
 /** A distinct durable journal: registering/forwarding a card never moves money.

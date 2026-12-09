@@ -66,8 +66,9 @@ function transport(kind, failure, enabled = false, displayOptions = {}) {
       '../util/WechatCustomEmoji': emojiHtml,
       '../util/TelegramPresentation': presentation,
       '../util/MessageTemplates': require('../dist/util/MessageTemplates'),
-      '../util/TelegramKeyboard': load('util/TelegramKeyboard.ts'),
+      '../util/TelegramKeyboard': load('util/TelegramKeyboard.ts', {'./BotUiEmoji': require('../dist/util/BotUiEmoji')}),
       '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
+      '../util/TelegramVideoCover': require('../dist/util/TelegramVideoCover'),
       'abort-controller': AbortController,
     })
     sender = new TelegramBotApiMessageSender({telegram: Object.fromEntries(
@@ -80,7 +81,7 @@ function transport(kind, failure, enabled = false, displayOptions = {}) {
       '../util/WechatCustomEmoji': emojiHtml,
       '../util/TelegramPresentation': presentation,
       '../util/MessageTemplates': require('../dist/util/MessageTemplates'),
-      '../util/TelegramKeyboard': load('util/TelegramKeyboard.ts'),
+      '../util/TelegramKeyboard': load('util/TelegramKeyboard.ts', {'./BotUiEmoji': require('../dist/util/BotUiEmoji')}),
       '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
       'telegram/client/uploads': {CustomFile: class {
         constructor(name, size, filePath, buffer) {Object.assign(this, {name, size, filePath, buffer})}
@@ -317,7 +318,7 @@ for(const kind of ['bot','gram']){
 }
 
 test('callback normalization accepts legacy queries but excludes non-string and oversized UTF-8 data',()=>{
-  const {telegramCallbackButtons} = load('util/TelegramKeyboard.ts')
+  const {telegramCallbackButtons} = load('util/TelegramKeyboard.ts', {'./BotUiEmoji': require('../dist/util/BotUiEmoji')})
   const valid = {text:'拆红包',callback_data:'rp:packet'}
   assert.deepEqual(plain(telegramCallbackButtons([[{text:'拆红包',query:'rp:packet'}],null,{},
     {text:' ',callback_data:'x'},{text:'bad',callback_data:{}},{text:'big',callback_data:'红包'.repeat(11)}])),[valid])

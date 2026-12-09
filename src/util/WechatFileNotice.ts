@@ -1,6 +1,7 @@
 import {XMLParser} from 'fast-xml-parser'
 import type BaseMessage from '../base/BaseMessage'
 import {FormatUtils} from './FormatUtils'
+import {botUiPrefix} from './BotUiEmoji'
 
 const parser = new XMLParser({parseTagValue:false})
 
@@ -24,6 +25,6 @@ export function setWechatFileNotice(message:BaseMessage,source:string):void {
     message.type = 0
     message.source_text = xml
     message.source_type = 'file'
-    message.content = `📄 <b>${FormatUtils.escapeHtml(title)}</b>\n大小：<code>${size}</code>`
+    message.content = `${botUiPrefix('📄 ')}<b>${FormatUtils.escapeHtml(title)}</b>\n大小：<code>${size}</code>`
     message.param = {...message.param,inline_keyboard:[{text:'📥 下载文件',callback_data:`wfd:${message.id}`,style:'primary'}]}
 }

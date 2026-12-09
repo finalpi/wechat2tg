@@ -36,6 +36,7 @@ import {
 } from '../util/TelegramRichCard'
 import {buildRichLocationCardHtml, buildRichTableCardHtml, type RichTableRow} from '../util/TelegramRichBlocks'
 import {buildWechatWidgetForMessage, trySendTelegramWidget} from '../util/TelegramWidget'
+import {installBotUiEmojiInterceptor, runWithRawWechatContent, setBotUiEmojiEnabled} from '../util/BotUiEmoji'
 import {TelegramEmojiProbe} from '../util/TelegramEmojiProbe'
 import {handleTelegramDisplayCommand} from '../util/TelegramDisplayCommand'
 import {Message} from '../entity/Message'
@@ -213,7 +214,9 @@ export class TelegramBotClient extends AbstractClient {
         this.startTime = new Date()
         const configuration = await this.configurationService.getConfig()
         this.chatId = configuration.chatId
+        setBotUiEmojiEnabled(configuration.botUiEmoji !== false)
         const bot: Telegraf = this.client
+        installBotUiEmojiInterceptor(bot.telegram)
         bot.catch((err, ctx) => {
             this.logger.error('Telegram Bot 处理更新时发生错误:', safeErrorDetails(err), {
                 updateType: ctx?.updateType,
@@ -654,9 +657,9 @@ export class TelegramBotClient extends AbstractClient {
             const fileSize = message.file.fileSize ?? message.file.file.length
             const fileCaption = message.file.caption ?? message.sender
             const shouldUseTelegramApiForLargeFile = ['document', 'video', 'audio'].includes(message.file.sendType) && (Boolean(message.file.filePath) || fileSize > TELEGRAM_BOT_API_UPLOAD_LIMIT)
-            const msgRes = shouldUseTelegramApiForLargeFile
-                ? await this.sendLargeDocumentViaTelegramApi(message)
-                : await this.sendTelegramRequest(message.chatId, () => this.messageSender.sendFile(message.chatId, {
+            const msgRes = await runWithRawWechatContent(() => shouldUseTelegramApiForLargeFile
+                ? this.sendLargeDocumentViaTelegramApi(message)
+                : this.sendTelegramRequest(message.chatId, () => this.messageSender.sendFile(message.chatId, {
                     buff: message.file.file,
                     filename: message.file.fileName,
                     fileType: message.file.sendType,
@@ -672,7 +675,7 @@ export class TelegramBotClient extends AbstractClient {
                     message_thread_id: message.threadId,
                     reply_id: message.param?.reply_id,
                     ...(inlineKeyboard?.length ? {inline_keyboard: inlineKeyboard} : {})
-                }))
+                })))
 
             if (message.file.cleanupAfterSend && message.file.filePath) {
                 await fs.promises.unlink(message.file.filePath).catch(() => undefined)
@@ -706,7 +709,7 @@ export class TelegramBotClient extends AbstractClient {
             const text = await SpeechService.getInstance().getTranscript(message.file.file)
             if (!text) return
             const caption = splitTelegramHtml(`${message.sender}\n${FormatUtils.escapeHtml(text)}`,1024)[0]
-            await this.sendTelegramRequest(message.chatId, () => this.messageSender.editAudio(message.chatId, messageId, caption,button ? {inline_keyboard:[button]} : undefined))
+            await runWithRawWechatContent(() => this.sendTelegramRequest(message.chatId, () => this.messageSender.editAudio(message.chatId, messageId, caption,button ? {inline_keyboard:[button]} : undefined)))
         } catch {
             // Do not log audio, transcript text, or Axios errors containing private request bodies.
             this.logger.warn('腾讯云自动转写或字幕更新失败，保留原语音')
@@ -817,7 +820,7 @@ export class TelegramBotClient extends AbstractClient {
             )
             const bot = TelegramBotClient.getSpyClient('botClient').client as Telegraf
             const text = `上传状态未知\n${fileName}\n请先检查 Telegram 是否已收到；如果未收到，再手动重试`
-            const markup = {inline_keyboard:[[{text:'重试下载',callback_data:`wmr:${message.id}`,style:'primary'}]]} as any
+            const markup = {inline_keyboard:[[{text:'🔄 重试下载',callback_data:`wmr:${message.id}`,style:'primary'}]]} as any
             await this.sendTelegramRequest<unknown>(message.chatId,()=>noticeId
                 ? bot.telegram.editMessageText(message.chatId,noticeId,undefined,text,{reply_markup:markup})
                 : bot.telegram.sendMessage(message.chatId,text,{message_thread_id:message.threadId,reply_markup:markup})
@@ -1141,7 +1144,7 @@ export class TelegramBotClient extends AbstractClient {
                 parse_mode: 'HTML',
                 show_caption_above_media: true,
                 reply_markup: {
-                    inline_keyboard: [[{text: '添加为好友', callback_data: `af:${message.businessCardId}`, style: 'success'}]]
+                    inline_keyboard: [[{text: '➕ 添加为好友', callback_data: `af:${message.businessCardId}`, style: 'success'}]]
                 },
             } as any),()=>true,'botApi',(sent,caption)=>client.telegram.editMessageCaption(message.chatId,sent.message_id,undefined,caption,{parse_mode:'HTML',show_caption_above_media:true} as any)))
 
@@ -1305,12 +1308,14 @@ export class TelegramBotClient extends AbstractClient {
         } else {
             this.client = new Telegraf(config.BOT_TOKEN)
         }
+        installBotUiEmojiInterceptor(this.client.telegram)
         this.hasReady = true
         telegramDisplay.prepareEmoji = chatId=>this.prepareTelegramEmoji(chatId)
         // 加载配置
         this.configurationService.getConfig().then(config => {
             this.chatId = config.chatId
             this.config = config
+            setBotUiEmojiEnabled(config.botUiEmoji !== false)
             // 设置语言
             if (config.language) {
                 this.i18n.setLanguage(config.language)
@@ -2117,7 +2122,7 @@ export class TelegramBotClient extends AbstractClient {
                     const matched = members.find(m => m.wxId === targetWxId)
                     const fallbackName = String(storedReply?.sender || '').replace(/<[^>]*>/g, '').replace(/[：:]\s*$/, '').trim()
                     const displayName = matched?.name || fallbackName || targetWxId
-                    message.content = replyMention.body ? `@${displayName} ${replyMention.body}` : `@${displayName}`
+                    message.content = replyMention.body ? `@${displayName}\u2005${replyMention.body}` : `@${displayName}\u2005`
                     message.param = {at: targetWxId, mentionReactionMessageId: messageId}
                     TelegramBotClient.getSpyClient('wxClient').sendMessage(message)
                     return
@@ -3445,14 +3450,14 @@ export class TelegramBotClient extends AbstractClient {
         const dups = this.duplicateMentionNames(state.members)
         const rows: any[][] = []
 
-        rows.push([{text: '📢 @所有人', callback_data: `ata:${ticketId}`, style: 'primary'}])
+        rows.push([{text: '@所有人', callback_data: `ata:${ticketId}`, style: 'primary'}])
 
         for (let i = 0; i < slice.length; i += 2) {
             const row: any[] = []
             for (const member of slice.slice(i, i + 2)) {
                 const idx = state.members.indexOf(member)
                 const checked = state.selected.has(member.wxId)
-                const text = `${checked ? '✅ ' : ''}${this.formatMentionMemberLabel(member, dups)}`
+                const text = `${checked ? '✓ ' : ''}${this.formatMentionMemberLabel(member, dups)}`
                 row.push(Markup.button.callback(text, `atm:${ticketId}:${idx}`))
             }
             rows.push(row)
@@ -3468,7 +3473,7 @@ export class TelegramBotClient extends AbstractClient {
 
         const selectedCount = state.selected.size
         rows.push([
-            {text: selectedCount > 0 ? `✍️ 下一步（已选 ${selectedCount} 人）` : '✍️ 选好了，输入消息', callback_data: `atg:${ticketId}`, style: selectedCount > 0 ? 'success' : 'primary'},
+            {text: selectedCount > 0 ? `➡️ 下一步（已选 ${selectedCount} 人）` : '➡️ 下一步', callback_data: `atg:${ticketId}`, style: selectedCount > 0 ? 'success' : 'primary'},
             {text: '❌ 取消', callback_data: `atx:${ticketId}`, style: 'danger'},
         ])
 
@@ -3655,17 +3660,23 @@ export class TelegramBotClient extends AbstractClient {
                 const fallbackName = String(storedReply?.sender || '').replace(/<[^>]*>/g, '').replace(/[：:]\s*$/, '').trim()
                 const displayName = matched?.name || fallbackName || targetWxId
                 if (rawArgs) {
-                    const content = `@${displayName} ${rawArgs}`
+                    const content = `@${displayName}\u2005${rawArgs}`
                     this.dispatchWechatMentionMessage(ctx.chat.id, threadId, bound.wxId, (ctx.message as any)?.message_id || 0, content, targetWxId)
                     return
                 }
                 this.pendingAtPrompts ??= new Map()
                 this.prunePendingAtState()
                 const targetMember: GroupMember = matched || {wxId: targetWxId, name: displayName, nickname: displayName, displayName, hasAvatar: false}
-                const sent = await ctx.reply(
-                    `已选择 <b>@${FormatUtils.escapeHtml(displayName)}</b>，请直接发送消息内容（发送 <code>/cancel</code> 取消）。`,
-                    {...replyOpts, parse_mode: 'HTML'},
-                )
+                const ticketId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`
+                const delivered = await deliverRichCard(ctx, {
+                    html: `已选择 <b>@${FormatUtils.escapeHtml(displayName)}</b>，请直接发送消息内容。`,
+                    reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: `atx:${ticketId}`, style: 'danger'}]]},
+                }, {threadId, ephemeral: true})
+                const panelRef: CardMessageRef | undefined = delivered.ephemeral && delivered.messageId && ctx.from?.id
+                    ? {chatId: ctx.chat.id, ephemeralMessageId: delivered.messageId, ephemeralUserId: ctx.from.id}
+                    : delivered.messageId
+                        ? {chatId: ctx.chat.id, messageId: delivered.messageId}
+                        : undefined
                 this.pendingAtPrompts.set(this.followPromptKey(ctx), {
                     chatId: ctx.chat.id,
                     threadId,
@@ -3674,7 +3685,9 @@ export class TelegramBotClient extends AbstractClient {
                     selectedWxIds: [targetWxId],
                     all: false,
                     displayLabels: [`@${displayName}`],
-                    panelMessageId: sent?.message_id,
+                    panelMessageId: panelRef?.messageId,
+                    panelRef,
+                    ticketId,
                     expiresAt: Date.now() + 10 * 60 * 1000,
                 })
                 return
@@ -3705,10 +3718,16 @@ export class TelegramBotClient extends AbstractClient {
             if (token.toLowerCase() === 'all' || token === '所有人') {
                 this.pendingAtPrompts ??= new Map()
                 this.prunePendingAtState()
-                const sent = await ctx.reply(
-                    '📢 已选择 <b>@所有人</b>，请直接发送消息内容（发送 <code>/cancel</code> 取消）。',
-                    {...replyOpts, parse_mode: 'HTML'},
-                )
+                const ticketId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`
+                const delivered = await deliverRichCard(ctx, {
+                    html: '已选择 <b>@所有人</b>，请直接发送消息内容。',
+                    reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: `atx:${ticketId}`, style: 'danger'}]]},
+                }, {threadId, ephemeral: true})
+                const panelRef: CardMessageRef | undefined = delivered.ephemeral && delivered.messageId && ctx.from?.id
+                    ? {chatId: ctx.chat.id, ephemeralMessageId: delivered.messageId, ephemeralUserId: ctx.from.id}
+                    : delivered.messageId
+                        ? {chatId: ctx.chat.id, messageId: delivered.messageId}
+                        : undefined
                 this.pendingAtPrompts.set(this.followPromptKey(ctx), {
                     chatId: ctx.chat.id,
                     threadId,
@@ -3717,7 +3736,9 @@ export class TelegramBotClient extends AbstractClient {
                     selectedWxIds: [],
                     all: true,
                     displayLabels: ['@所有人'],
-                    panelMessageId: sent?.message_id,
+                    panelMessageId: panelRef?.messageId,
+                    panelRef,
+                    ticketId,
                     expiresAt: Date.now() + 10 * 60 * 1000,
                 })
                 return
@@ -3739,7 +3760,7 @@ export class TelegramBotClient extends AbstractClient {
         const cmdMsgId = Number((ctx.message as any)?.message_id || 0)
 
         if (targetToken.toLowerCase() === 'all' || targetToken === '所有人') {
-            this.dispatchWechatMentionMessage(ctx.chat.id, threadId, bound.wxId, cmdMsgId, `@所有人 ${bodyText}`, 'notify@all')
+            this.dispatchWechatMentionMessage(ctx.chat.id, threadId, bound.wxId, cmdMsgId, `@所有人\u2005${bodyText}`, 'notify@all')
             return
         }
 
@@ -3915,10 +3936,12 @@ export class TelegramBotClient extends AbstractClient {
             displayLabels: ['@所有人'],
             panelMessageId,
             panelRef,
+            ticketId,
             expiresAt: Date.now() + 10 * 60 * 1000,
         })
         await deliverRichCard(ctx, {
-            html: '📢 已选择 <b>@所有人</b>，请直接发送消息内容（发送 <code>/cancel</code> 取消）。',
+            html: '已选择 <b>@所有人</b>，请直接发送消息内容。',
+            reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: `atx:${ticketId}`, style: 'danger'}]]},
         }, {edit: true})
         await ctx.answerCbQuery('请输入消息内容').catch(() => undefined)
     }
@@ -3952,10 +3975,12 @@ export class TelegramBotClient extends AbstractClient {
             displayLabels: chosenLabels,
             panelMessageId,
             panelRef,
+            ticketId,
             expiresAt: Date.now() + 10 * 60 * 1000,
         })
         await deliverRichCard(ctx, {
-            html: `已选择 <b>${FormatUtils.escapeHtml(chosenLabels.join(' '))}</b>，请直接发送消息内容（发送 <code>/cancel</code> 取消）。`,
+            html: `已选择 <b>${FormatUtils.escapeHtml(chosenLabels.join(' '))}</b>，请直接发送消息内容。`,
+            reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: `atx:${ticketId}`, style: 'danger'}]]},
         }, {edit: true})
         await ctx.answerCbQuery('请输入消息内容').catch(() => undefined)
     }
@@ -5136,7 +5161,9 @@ export class TelegramBotClient extends AbstractClient {
             richHtml,
             reply_markup: {
                 inline_keyboard: [[{
-                    text: en ? `Switch to ${nextStatus}` : `切换为${nextStatus}`,
+                    text: en
+                        ? `${isReceive ? '🔕' : '🔔'} Switch to ${nextStatus}`
+                        : `${isReceive ? '🔕' : '🔔'} 切换为${nextStatus}`,
                     callback_data: 'message',
                     style: isReceive ? 'danger' : 'success',
                 }]]
@@ -5160,7 +5187,9 @@ export class TelegramBotClient extends AbstractClient {
             richHtml,
             reply_markup: {
                 inline_keyboard: [[{
-                    text: en ? `Switch to ${nextStatus}` : `切换为${nextStatus}`,
+                    text: en
+                        ? `${isForwardOthers ? '🚫' : '➡️'} Switch to ${nextStatus}`
+                        : `${isForwardOthers ? '🚫' : '➡️'} 切换为${nextStatus}`,
                     callback_data: 'forward',
                     style: isForwardOthers ? 'danger' : 'success',
                 }]]
@@ -5729,7 +5758,7 @@ export class TelegramBotClient extends AbstractClient {
             const chunkStartedAt = Date.now()
             try {
                 const noticeId = i === 0 && message.param?.telegramUploadNoticeMessageId
-                const sent = await this.sendTelegramRequest(targetChatId, async () => {
+                const sent = await runWithRawWechatContent(() => this.sendTelegramRequest(targetChatId, async () => {
                     if(noticeId){
                         try {
                             const preview = resolveSenderLinkPreview(chunks[i])
@@ -5744,7 +5773,7 @@ export class TelegramBotClient extends AbstractClient {
                         }
                     }
                     return this.messageSender.sendText(targetChatId,chunks[i],option)
-                })
+                }))
                 if (i === 0) newMsg = sent
                 if(progress){
                     try {
@@ -5823,14 +5852,14 @@ export class TelegramBotClient extends AbstractClient {
 
     private buildNestedChatHistoryKeyboard(tgBotMsgId: string | number, nestedChatHistories: {id: string, title: string}[]) {
         return nestedChatHistories.map((record, index) => [{
-            text: nestedChatHistories.length === 1 ? '展开聊天记录' : `展开聊天记录 ${index + 1}`,
+            text: nestedChatHistories.length === 1 ? '📂 展开聊天记录' : `📂 展开聊天记录 ${index + 1}`,
             callback_data: `chr:${tgBotMsgId}:${record.id}`
         }])
     }
 
     private buildNestedChatHistoryKeyboardByWxMsgId(wxMsgId: string, nestedChatHistories: {id: string, title: string}[]) {
         return nestedChatHistories.map((record, index) => ({
-            text: nestedChatHistories.length === 1 ? '展开聊天记录' : `展开聊天记录 ${index + 1}`,
+            text: nestedChatHistories.length === 1 ? '📂 展开聊天记录' : `📂 展开聊天记录 ${index + 1}`,
             callback_data: `chrw:${wxMsgId}:${record.id}`
         }))
     }
@@ -5856,10 +5885,10 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private getAttachmentButtonText(attachment: ChatHistoryAttachment) {
-        if (attachment.type === 'image') return '下载图片'
-        if (attachment.type === 'video') return '下载视频'
-        if (attachment.type === 'emoji') return '下载表情'
-        return '下载文件'
+        if (attachment.type === 'image') return '📥 下载图片'
+        if (attachment.type === 'video') return '📥 下载视频'
+        if (attachment.type === 'emoji') return '📥 下载表情'
+        return '📥 下载文件'
     }
 
     private async sendRichRecord(stored:Message,path:string,layout:RecordLayout,attachments:ChatHistoryAttachment[],children:NestedChatHistory[],replyId?:number,wrap = (html:string)=>html):Promise<{message_id:number}|undefined> {

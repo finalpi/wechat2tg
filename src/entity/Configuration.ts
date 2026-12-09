@@ -61,6 +61,12 @@ export class Configuration {
     })
     autoTranscript: boolean
 
+    // Bot 界面与按钮是否展示 Emoji（运行时动态生效）
+    @Column({
+        default: true
+    })
+    botUiEmoji: boolean
+
     // 公众号消息仅接收通知消息
     @Column({
         default: false

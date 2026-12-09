@@ -42,7 +42,7 @@ export function redPacketButtonText(result:RedPacketResult):string {
         ? `已领取 ¥${(result.amountFen / 100).toFixed(2)}` : '金额待核实'
     if(result.state === 'unknown')return '结果未知 · 请在微信核实'
     if(result.state === 'unavailable')return result.reason === 'routeUnavailable' ? '领取失败 · 接口不可用' : '领取失败'
-    return '拆红包'
+    return '🧧 拆红包'
 }
 
 export function redPacketResultText(result:RedPacketResult):string {

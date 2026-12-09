@@ -28,6 +28,7 @@ export type DirectMentionResolution =
 
 const MAX_MENTIONS = 20
 const MAX_AMBIGUOUS_CANDIDATES = 12
+export const WECHAT_MENTION_SEPARATOR = '\u2005'
 
 const BOUNDARY_BEFORE_AT = /[\s，。！？、；：（）()【】\[\]<>《》,;:!?"'“”‘’]/
 const DELIMITER_AFTER_NAME = /[\s，。！？、；：,;:!?）)\]】》"'“”‘’]/
@@ -300,15 +301,18 @@ export function resolveDirectGroupMentions(
 
     if (matches.length === 0) return {status: 'none'}
 
-    // Rebuild message text, inserting a trailing space after `@name` when adjacent to non-whitespace so WeChat renders the mention cleanly.
+    // Rebuild message text with WeChat's native U+2005 mention delimiter after each `@name`.
+    // Consume one immediately following horizontal space so we don't produce double spacing.
     let out = ''
     let cursor = 0
     for (const m of matches) {
         out += text.slice(cursor, m.start)
-        const nextChar = text[m.end]
-        const needsSpace = Boolean(nextChar && !/\s/.test(nextChar))
-        out += m.replacement + (needsSpace ? ' ' : '')
-        cursor = m.end
+        out += m.replacement + WECHAT_MENTION_SEPARATOR
+        let nextCursor = m.end
+        if (nextCursor < text.length && (text[nextCursor] === ' ' || text[nextCursor] === WECHAT_MENTION_SEPARATOR || text[nextCursor] === '\t')) {
+            nextCursor++
+        }
+        cursor = nextCursor
     }
     out += text.slice(cursor)
 
@@ -352,7 +356,7 @@ export function buildWechatMentionPayload(
     const cleanBody = String(body ?? '').trim()
     if (all) {
         return {
-            text: cleanBody ? `@所有人 ${cleanBody}` : '@所有人',
+            text: cleanBody ? `@所有人${WECHAT_MENTION_SEPARATOR}${cleanBody}` : `@所有人${WECHAT_MENTION_SEPARATOR}`,
             at: 'notify@all',
             displayLabels: ['@所有人'],
         }
@@ -369,9 +373,9 @@ export function buildWechatMentionPayload(
         }
     }
     const labels = chosen.map(m => `@${m.name}`)
-    const prefix = labels.join(' ')
+    const prefix = labels.map(label => `${label}${WECHAT_MENTION_SEPARATOR}`).join('')
     return {
-        text: cleanBody ? `${prefix} ${cleanBody}` : prefix,
+        text: cleanBody ? `${prefix}${cleanBody}` : prefix,
         at: chosen.map(m => m.wxId).join(','),
         displayLabels: labels,
     }

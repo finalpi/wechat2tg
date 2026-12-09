@@ -86,7 +86,7 @@ async function sendPagedList<T>(
     if (pageNo > 1) {
         buttons.push(
             Markup.button.callback(
-                '上一页',
+                '◀ 上一页',
                 `paging:${queryKey}:${pageNo - 1}:${pageSize}`
             )
         )
@@ -95,7 +95,7 @@ async function sendPagedList<T>(
     if (pageNo * pageSize < page.total) {
         buttons.push(
             Markup.button.callback(
-                '下一页',
+                '下一页 ▶',
                 `paging:${queryKey}:${pageNo + 1}:${pageSize}`
             )
         )

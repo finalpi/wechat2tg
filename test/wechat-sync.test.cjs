@@ -173,6 +173,7 @@ test('TelegramBotClient /sync command syncs group + members in group chat, perso
       '../util/TelegramTopicUtils': require('../dist/util/TelegramTopicUtils'),
       '../util/TelegramPresentation': {telegramDisplay: {allows: () => true}},
       '../util/TelegramRichCard': richCardExports,
+      '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
       '../service/WechatVoiceButton': {voiceClickHandler: () => noop},
       '../util/FormatUtils': require('../dist/util/FormatUtils'),
       '../util/SafeError': {safeErrorDetails: e => String(e)},

@@ -49,10 +49,10 @@ export function createGroupMentionService(getSelf:()=>string){
     }
     const resolve = async(wxId:string,text:string,input:Required<Mentions>)=>{
         if(!wxId.endsWith('@chatroom'))throw error('mentionsGroupOnly')
-        if(input.all)return {text:input.inline ? text : '@所有人 ' + text,mentions:{all:true,members:[],inline:input.inline},at:'notify@all'}
+        if(input.all)return {text:input.inline ? text : '@所有人\u2005' + text,mentions:{all:true,members:[],inline:input.inline},at:'notify@all'}
         const list = await members(wxId,true),selected = input.memberIds.map(id=>list.find(m=>m.wxId === id))
         if(selected.some(m=>!m))throw error('mentionMemberMissing')
-        const content = input.inline ? text : selected.map(m=>'@' + m.name).join(' ') + ' ' + text
+        const content = input.inline ? text : selected.map(m=>'@' + m.name + '\u2005').join('') + text
         if(content.length > 4000)throw error('mentionTextTooLong')
         return {text:content,mentions:{all:false,members:selected,inline:input.inline},at:input.memberIds.join(',')}
     }

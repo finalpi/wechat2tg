@@ -185,13 +185,16 @@ export function createWebUIServer(options: Options) {
         const runtime = options.runtime ? await options.runtime.read() : {}
         // Only editable preferences belong to the WebUI revision. Login/account
         // metadata (chatId, botId, etc.) can change without changing this form.
-        const preferences = Object.fromEntries(fields.filter(f => f.source === 'runtime').map(f =>
-            [f.key, f.type === 'boolean' ? runtime[f.key] === true || runtime[f.key] === 'true' : runtime[f.key] ?? '']))
+        const preferences = Object.fromEntries(fields.filter(f => f.source === 'runtime').map(f => {
+            const raw = runtime[f.key] === undefined ? f.defaultValue : runtime[f.key]
+            return [f.key, f.type === 'boolean' ? raw === true || raw === 'true' : raw ?? '']
+        }))
         const revision = digest(JSON.stringify({environment, runtime: preferences})).toString('hex')
         const values = {}
         const secrets = {}
         for (const f of fields) {
-            const value = (f.source === 'environment' ? environment : runtime)[f.key]
+            const raw = (f.source === 'environment' ? environment : runtime)[f.key]
+            const value = raw === undefined && f.source === 'runtime' ? f.defaultValue : raw
             if (f.type === 'password') {
                 values[f.key] = ''
                 secrets[f.key] = Boolean(value)

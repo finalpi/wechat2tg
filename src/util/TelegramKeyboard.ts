@@ -1,3 +1,5 @@
+import {formatBotUiButtonText} from './BotUiEmoji'
+
 export type TelegramButtonStyle = 'primary' | 'success' | 'danger'
 
 export interface TelegramCallbackButton {
@@ -30,6 +32,6 @@ export function telegramCallbackButtons(value:unknown):TelegramCallbackButton[] 
             && Buffer.byteLength(data,'utf8') > 0 && Buffer.byteLength(data,'utf8') <= 64)) {
             return []
         }
-        return [styledCallbackButton(button.text, data, button?.style)]
+        return [styledCallbackButton(formatBotUiButtonText(button.text, data), data, button?.style)]
     })
 }

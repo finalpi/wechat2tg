@@ -90,6 +90,7 @@ test('group transfer forwarding adds the receive button only for its intended re
   // Use the real decorator with a temporary journal, without starting either client.
   const dependencies = {
     './FormatUtils':require('../dist/util/FormatUtils'),
+    './BotUiEmoji':require('../dist/util/BotUiEmoji'),
     './WechatTransfer':require('../dist/util/WechatTransfer'),
     '../service/TransferService':{...require('../dist/service/TransferService'),transferService:()=>f.service},
   }
