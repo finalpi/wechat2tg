@@ -279,9 +279,19 @@ test('TelegramRichBlocks builds valid Bot API 10.1–10.5 table, tg-map, and nes
         {latitude: 31.2304, longitude: 121.4737, title: '人民广场', address: '上海市黄浦区人民大道'},
         {senderName: '张三', zoom: 16},
     )
-    assert.match(mapCard, /<tg-map lat="31\.2304" long="121\.4737" zoom="16"\/>/)
-    assert.match(mapCard, /<th>地点<\/th><td>人民广场<\/td>/)
-    assert.match(mapCard, /<th>地址<\/th><td>上海市黄浦区人民大道<\/td>/)
+    assert.equal(
+        mapCard,
+        '<p>张三</p>\n<h4><b>人民广场</b></h4>\n<footer>上海市黄浦区人民大道</footer>\n<tg-map lat="31.2304" long="121.4737" zoom="16"/>',
+    )
+    const directMapCard = buildRichLocationCardHtml(
+        {latitude: 28.69, longitude: 115.85, title: '沁悦荟·影视足道·SPA', address: '江西省南昌市红谷滩区卫东街道'},
+        {zoom: 16},
+    )
+    assert.equal(
+        directMapCard,
+        '<h4><b>沁悦荟·影视足道·SPA</b></h4>\n<footer>江西省南昌市红谷滩区卫东街道</footer>\n<tg-map lat="28.69" long="115.85" zoom="16"/>',
+    )
+    assert.doesNotMatch(directMapCard, /位置|<table|地点|坐标/)
     assert.equal(buildRichLocationCardHtml({latitude: 999, longitude: 0, title: '', address: ''}), undefined)
 
     const quote = buildRichExpandableQuoteHtml('<p>第一段</p>\n<hr/>\n<p>第二段</p>', '原作者')
@@ -378,8 +388,11 @@ test('TelegramWidget generates compact Bot API 10.4 HTML widgets, enforces priva
         assert.ok(check.compressedBytes < 2048, `expected compact zlib payload, got ${check.compressedBytes}`)
     }
     assert.match(rpHtml, /恭喜发财 &lt;2026&gt;/)
+    assert.doesNotMatch(rpHtml, /微信红包/)
     assert.match(tfHtml, /¥88\.88/)
+    assert.doesNotMatch(tfHtml, /微信转账/)
     assert.match(mpHtml, /--tg-theme-bg-color/)
+    assert.doesNotMatch(mpHtml, /微信小程序/)
 
     // Auto-build from WeChat XML
     const builtTransfer = buildWechatWidgetForMessage({

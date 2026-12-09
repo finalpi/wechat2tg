@@ -461,7 +461,7 @@ export class TelegramBotClient extends AbstractClient {
         const outboxId = this.telegramSendAttempt?.getStore()?.outboxId
         if (outboxId && await this.messageBufferService.hasTextCheckpoint(outboxId)) return undefined
         if (!message.chatId || message.chatId <= 0 || !telegramDisplay.allows('widget', message.chatId)) return undefined
-        const senderPlain = decodeHTML(String(message.memberName || message.sender || '').replace(/<[^>]*>/g, '')).trim()
+        const senderPlain = decodeHTML(String(message.sender || '').replace(/<[^>]*>/g, '')).trim()
         const widgetHtml = buildWechatWidgetForMessage({
             sourceType: message.source_type,
             sourceText: message.source_text,
@@ -1174,7 +1174,7 @@ export class TelegramBotClient extends AbstractClient {
             if(!location)throw new Error('wechatLocationInvalid')
             let msgRes: {message_id: number} | undefined
             if (telegramDisplay.allows('richMessage', message.chatId)) {
-                const senderName = (message.memberName || message.sender || '').trim()
+                const senderName = decodeHTML(String(message.sender || '').replace(/<[^>]*>/g, '')).trim()
                 const richHtml = buildRichLocationCardHtml(location, {senderName})
                 if (richHtml) {
                     try {
@@ -2997,7 +2997,17 @@ export class TelegramBotClient extends AbstractClient {
             if (ctx.chat?.type === 'private' && ctx.from?.id === settings.chatId) await this.configureMiniAppMenu(settings.chatId)
         })
 
-        bot.help(ctx => replyDirectoryDetail(ctx, {html: TgCommandHelper.helpHtml(), plain: TgCommandHelper.helpText()}))
+        bot.help(async ctx => {
+            const rawThread = (ctx.message as {message_thread_id?: unknown} | undefined)?.message_thread_id
+            const threadOpts = typeof rawThread === 'number' && Number.isSafeInteger(rawThread) && rawThread > 1
+                ? {message_thread_id: rawThread}
+                : {}
+            try {
+                await ctx.reply(TgCommandHelper.helpHtml(), {parse_mode: 'HTML', ...threadOpts})
+            } catch {
+                await ctx.reply(TgCommandHelper.helpText(), threadOpts)
+            }
+        })
 
         bot.command('login', async ctx => {
             if (ctx.chat && ctx.chat.type.includes('group')) {

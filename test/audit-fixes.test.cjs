@@ -31,9 +31,11 @@ test('FormatUtils preserves literal $ replacement patterns in body and names', (
   assert.equal(FormatUtils.transformTitleStr('#[alias_first]', 'Bob $& $$', 'Name', 'Topic'), 'Bob $& $$')
 })
 
-test('getMiniprogram HTML-escapes untrusted mini-program titles', async () => {
+test('getMiniprogram HTML-escapes untrusted mini-program titles without redundant type prefix', async () => {
   const html = await getMiniprogram({msg: {appmsg: {title: '优惠 <50%> & 满减'}}}, {type: () => 'mini_app', text: () => ''})
-  assert.equal(html, '[小程序]\n优惠 &lt;50%&gt; &amp; 满减')
+  assert.equal(html, '优惠 &lt;50%&gt; &amp; 满减')
+  const withApp = await getMiniprogram({msg: {appmsg: {sourcedisplayname: '某商城', title: '订单详情'}}}, {type: () => 'mini_app', text: () => ''})
+  assert.equal(withApp, '<b>某商城</b>\n订单详情')
 })
 
 test('TelegramPollingHealth does not emit immediate false stall after stop/restart gap', () => {

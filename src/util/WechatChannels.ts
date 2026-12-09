@@ -521,18 +521,14 @@ export function formatChannelsCaption(identity: string, meta: {
 
     const author = String(meta.nickname || '').trim()
     const dur = meta.isFallback ? formatDurationBadge(meta.durationSec) : ''
-    const tag = meta.isLive
-        ? '视频号直播'
-        : !meta.isVideo && !meta.isFallback
-            ? '视频号图文'
-            : dur
-                ? `视频号 · ${dur}`
-                : '视频号'
+    const badge = meta.isLive ? '直播' : dur
 
-    if (author) {
-        lines.push(`<b>${FormatUtils.escapeHtml(author)}</b> · <code>${tag}</code>`)
-    } else {
-        lines.push(`<code>${tag}</code>`)
+    if (author && badge) {
+        lines.push(`<b>${FormatUtils.escapeHtml(author)}</b> · <code>${badge}</code>`)
+    } else if (author) {
+        lines.push(`<b>${FormatUtils.escapeHtml(author)}</b>`)
+    } else if (badge) {
+        lines.push(`<code>${badge}</code>`)
     }
 
     const cleanDesc = normalizeDescription(meta.desc || '')

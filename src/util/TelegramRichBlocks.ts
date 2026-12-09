@@ -61,8 +61,8 @@ export interface RichLocationCardOptions {
 }
 
 /**
- * Build a Bot API 10.1+ `sendRichMessage` HTML card with an inline `<tg-map>`
- * combining sender identity, POI title, address, and coordinates in one bubble.
+ * Build a Bot API 10.1+ `sendRichMessage` HTML card with an inline `<tg-map>`:
+ * optional sender line (for groups), place title, address subtitle, and map below.
  */
 export function buildRichLocationCardHtml(location: WechatLocation, options: RichLocationCardOptions = {}): string | undefined {
     const {latitude, longitude} = location
@@ -70,24 +70,19 @@ export function buildRichLocationCardHtml(location: WechatLocation, options: Ric
         return undefined
     }
     const zoom = Math.max(0, Math.min(24, Math.round(options.zoom ?? 16)))
-    const title = (location.title || location.address || '位置分享').trim()
+    const title = (location.title || location.address || `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`).trim()
     const address = (location.address || '').trim()
     const sender = (options.senderName || '').trim()
 
     const blocks: string[] = []
-    const headTitle = sender
-        ? `<b>${FormatUtils.escapeHtml(sender)}</b> · <code>位置</code>`
-        : `📍 <b>${FormatUtils.escapeHtml(title)}</b>`
-    blocks.push(`<h4>${headTitle}</h4>`)
+    if (sender) {
+        blocks.push(`<p>${FormatUtils.escapeHtml(sender)}</p>`)
+    }
+    blocks.push(`<h4><b>${FormatUtils.escapeHtml(title)}</b></h4>`)
+    if (address && address !== title) {
+        blocks.push(`<footer>${FormatUtils.escapeHtml(address)}</footer>`)
+    }
     blocks.push(`<tg-map lat="${latitude}" long="${longitude}" zoom="${zoom}"/>`)
-
-    const detailRows: RichTableRow[] = []
-    if (sender && title) detailRows.push({label: '地点', value: title})
-    if (address && address !== title) detailRows.push({label: '地址', value: address})
-    detailRows.push({label: '坐标', value: `<code>${latitude.toFixed(6)}, ${longitude.toFixed(6)}</code>`, rawValueHtml: true})
-
-    const tableHtml = buildRichTableCardHtml(detailRows, {bordered: true, striped: false, compact: true})
-    if (tableHtml) blocks.push(tableHtml)
     return blocks.join('\n')
 }
 

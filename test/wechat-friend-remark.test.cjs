@@ -113,7 +113,8 @@ test('fetchFriendCardProfile merges live detail and avatar, and degrades cleanly
 
   const html = formatNewFriendCardHtml(full, '你已添加了新昵称，现在可以开始聊天了。')
   assert(html.includes('<b>项目伙伴</b>'))
-  assert(html.includes('新好友 · 男'))
+  assert(html.includes('<code>男</code>'))
+  assert(!html.includes('新好友'))
   assert(html.includes('昵称：新昵称'))
   assert(html.includes('微信号：<code>demo_wx_id</code>'))
   assert(html.includes('地区：广东 · 深圳'))

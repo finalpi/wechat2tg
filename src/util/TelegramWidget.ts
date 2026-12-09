@@ -60,8 +60,7 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,san
 <div class="t">
 <div class="i"><svg viewBox="0 0 32 32" width="24" height="24"><rect x="4" y="4" width="24" height="24" rx="5" fill="#f7c86a"/><path d="M4 12 Q16 20 28 12" fill="none" stroke="#d83c26" stroke-width="2"/><circle cx="16" cy="16" r="4" fill="#d83c26"/></svg></div>
 <div class="m"><div class="h">${title}</div><div class="s">${status}</div></div>
-</div>
-<div class="f"><span>微信红包</span>${sender ? `<span>${sender}</span>` : ''}</div>
+</div>${sender ? `\n<div class="f"><span>${sender}</span></div>` : ''}
 </div>`
 }
 
@@ -99,8 +98,7 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,san
 <div class="t">
 <div class="i"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10h10l-3-3"/><path d="M17 14H7l3 3"/></svg></div>
 <div class="m"><div class="a">${amount}</div><div class="s">${memo || label}</div></div>
-</div>
-<div class="f"><span>微信转账 · ${label}</span>${sender ? `<span>${sender}</span>` : ''}</div>
+</div>${(memo && label) || sender ? `\n<div class="f">${memo && label ? `<span>${label}</span>` : ''}${sender ? `<span>${sender}</span>` : ''}</div>` : ''}
 </div>`
 }
 
@@ -116,23 +114,21 @@ export interface MiniProgramWidgetInput {
  * Telegram's light/dark bubble palette via `--tg-theme-*` CSS variables.
  */
 export function buildMiniProgramWidgetHtml(input: MiniProgramWidgetInput): string {
-    const title = FormatUtils.escapeHtml((input.title || '微信小程序').trim().slice(0, 140))
-    const appName = FormatUtils.escapeHtml((input.appName || '小程序').trim().slice(0, 64))
+    const title = FormatUtils.escapeHtml((input.title || '').trim().slice(0, 140))
+    const appName = FormatUtils.escapeHtml((input.appName || '').trim().slice(0, 64))
     const desc = FormatUtils.escapeHtml((input.description || '').trim().slice(0, 160))
     const sender = FormatUtils.escapeHtml((input.sender || '').trim().slice(0, 64))
     return `<style>
 body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:var(--tg-theme-text-color,#1f2329)}
 .c{padding:12px 14px 10px;background:var(--tg-theme-bg-color,transparent)}
-.top{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tg-theme-hint-color,#8a8f99)}
+.top{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--tg-theme-hint-color,#8a8f99);margin-bottom:8px}
 .b{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:50%;background:var(--tg-theme-button-color,#3390ec);color:var(--tg-theme-button-text-color,#fff)}
-.h{margin-top:8px;font-size:15px;font-weight:600;line-height:1.35;word-break:break-word}
+.h{font-size:15px;font-weight:600;line-height:1.35;word-break:break-word}
 .d{margin-top:4px;font-size:13px;color:var(--tg-theme-subtitle-text-color,var(--tg-theme-hint-color,#6e747c));line-height:1.4;word-break:break-word}
 .f{margin-top:10px;padding-top:7px;border-top:1px solid var(--tg-theme-section-separator-color,rgba(128,128,128,.2));display:flex;justify-content:space-between;font-size:11px;color:var(--tg-theme-hint-color,#8a8f99)}
 </style>
-<div class="c">
-<div class="top"><span class="b"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 15a3 3 0 1 1 3-3v0a3 3 0 1 0 3 3"/></svg></span><span>${appName}</span></div>
-<div class="h">${title}</div>${desc ? `<div class="d">${desc}</div>` : ''}
-<div class="f"><span>微信小程序</span>${sender ? `<span>${sender}</span>` : ''}</div>
+<div class="c">${appName ? `\n<div class="top"><span class="b"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 15a3 3 0 1 1 3-3v0a3 3 0 1 0 3 3"/></svg></span><span>${appName}</span></div>` : ''}
+<div class="h">${title || appName}</div>${desc ? `<div class="d">${desc}</div>` : ''}${sender ? `\n<div class="f"><span>${sender}</span></div>` : ''}
 </div>`
 }
 

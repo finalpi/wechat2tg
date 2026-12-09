@@ -1,6 +1,7 @@
 import {friendApi} from 'wx2tg-puppet/dist/api/FriendApi'
 import {configService as wxConfigService} from 'wx2tg-puppet/dist/services/config.service'
 import {FormatUtils} from '../util/FormatUtils'
+import {botUiPrefix} from '../util/BotUiEmoji'
 import {FileUtils} from '../util/FileUtils'
 
 const MAX_REMARK_LENGTH = 100
@@ -171,11 +172,13 @@ export async function fetchFriendCardProfile(
 
 export function formatNewFriendCardHtml(profile: FriendCardProfile, noticeText?: string): string {
     const displayName = profile.remark || profile.nickName || profile.alias || profile.wxId || '新好友'
-    const sexTag = profile.sex === 1 ? ' · 男' : profile.sex === 2 ? ' · 女' : ''
-    const header = `<b>${FormatUtils.escapeHtml(displayName)}</b> · <code>新好友${sexTag}</code>`
+    const sexLabel = profile.sex === 1 ? '男' : profile.sex === 2 ? '女' : ''
+    const header = sexLabel
+        ? `<b>${FormatUtils.escapeHtml(displayName)}</b> · <code>${sexLabel}</code>`
+        : `<b>${FormatUtils.escapeHtml(displayName)}</b>`
     const subtitle = noticeText?.trim()
-        ? `✅ ${FormatUtils.escapeHtml(noticeText.trim())}`
-        : '✅ 已添加为好友，现在可以开始聊天了'
+        ? `${botUiPrefix('✅ ')}${FormatUtils.escapeHtml(noticeText.trim())}`
+        : `${botUiPrefix('✅ ')}已添加为好友，现在可以开始聊天了`
 
     const meta: string[] = []
     if (profile.remark && profile.nickName && profile.remark !== profile.nickName) {

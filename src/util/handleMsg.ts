@@ -101,15 +101,11 @@ export async function getChatHistory(
     try {
       const typeText = MessageTypeUtils.getTypeName(msg.type() + '')
       const typeLabel = `[${typeText}]`
-      const escapedTypeLabel = FormatUtils.escapeHtml(typeLabel)
+      const escapedTypeText = FormatUtils.escapeHtml(typeText)
       const rawTitle = String(recordJson.recordinfo?.title || '').trim()
       const escapedRawTitle = rawTitle ? FormatUtils.escapeHtml(rawTitle) : ''
-      const richTitle = escapedRawTitle
-        ? (rawTitle.includes(typeText) ? escapedRawTitle : `${escapedTypeLabel} ${escapedRawTitle}`)
-        : escapedTypeLabel
-      const compatTitle = escapedRawTitle && rawTitle !== typeLabel
-        ? `${escapedTypeLabel} ${escapedRawTitle}`
-        : escapedTypeLabel
+      const richTitle = escapedRawTitle || escapedTypeText
+      const compatTitle = escapedRawTitle || escapedTypeText
       // 获取条数
       const itemCount = FormatUtils.escapeHtml(String(recordJson.recordinfo.datalist.count ?? ''))
       const dataItems = normalizeDataItems(recordJson.recordinfo.datalist.dataitem)
@@ -170,7 +166,7 @@ export async function getChatHistory(
           const url = String(item.link || '')
           chatContent = /^https?:\/\//i.test(url) ? `<a href="${FormatUtils.escapeHtml(url)}">${linkTitle}</a>` : linkTitle
         } else if (isNestedChatHistory(item)) {
-          const nestedTitle = item.datatitle || typeLabel
+          const nestedTitle = String(item.datatitle || '').trim() || typeText
           if (depth < MAX_NESTED_HISTORY_DEPTH) {
             const nestedRecordJson = normalizeRecordJson(item.recordxml, xmlToJson)
             const nestedId = buildNestedId(idPrefix, index + 1)
@@ -184,7 +180,7 @@ export async function getChatHistory(
               attachments: nestedChatHistory.attachments
             })
           }
-          chatContent = `${escapedTypeLabel} ${FormatUtils.escapeHtml(String(nestedTitle))}`
+          chatContent = FormatUtils.escapeHtml(nestedTitle)
         } else if (dataType === 2) {
           const attachment = buildImageAttachment(item, index)
           if (attachment) {
@@ -482,14 +478,16 @@ export async function getMiniprogram(
   msg: { type: () => any; text: () => string }
 ): Promise<string> {
     try {
-      // 获取标题
-      const miniprogramTitle = FormatUtils.escapeHtml(String(msgJson.msg.appmsg.title ?? ''))
-
-      // 适配Telegram的HTML模式
-      const htmlText = `[${MessageTypeUtils.getTypeName(msg.type() + '')}]\n${miniprogramTitle}`
-
-      return htmlText
-
+      const appmsg = msgJson?.msg?.appmsg || {}
+      const appName = String(appmsg.sourcedisplayname ?? '').trim()
+      const title = String(appmsg.title ?? '').trim()
+      const des = String(appmsg.des ?? '').trim()
+      const lines: string[] = []
+      if (appName) lines.push(`<b>${FormatUtils.escapeHtml(appName)}</b>`)
+      if (title && title !== appName) lines.push(FormatUtils.escapeHtml(title))
+      if (des && des !== title && des !== appName) lines.push(`<i>${FormatUtils.escapeHtml(des)}</i>`)
+      if (lines.length) return lines.join('\n')
+      return `[${MessageTypeUtils.getTypeName(msg.type() + '')}]`
     } catch (error) {
       console.error('小程序信息处理出错:', error)
       return `[${MessageTypeUtils.getTypeName(msg.type() + '')}]`

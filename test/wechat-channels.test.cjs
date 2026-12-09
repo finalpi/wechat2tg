@@ -137,7 +137,7 @@ test('formatChannelsCaption produces clean, minimal HTML with expandable blockqu
     isVideo: true,
     isFallback: false,
   })
-  assert.equal(shortCaption, '<a href="https://wx.invalid">好友</a>\n<b>示例频道</b> · <code>视频号</code>\n一段简短的描述 &lt;测试&gt;')
+  assert.equal(shortCaption, '<a href="https://wx.invalid">好友</a>\n<b>示例频道</b>\n一段简短的描述 &lt;测试&gt;')
 
   const longDesc = '很长的视频描述'.repeat(30)
   const longCaption = formatChannelsCaption('', {
@@ -147,7 +147,7 @@ test('formatChannelsCaption produces clean, minimal HTML with expandable blockqu
     isVideo: true,
     isFallback: true,
   })
-  assert.match(longCaption, /^<b>示例频道<\/b> · <code>视频号 · 1:35<\/code>\n<blockquote expandable>/)
+  assert.match(longCaption, /^<b>示例频道<\/b> · <code>1:35<\/code>\n<blockquote expandable>/)
   assert.match(longCaption, /<\/blockquote>$/)
 
   const liveCaption = formatChannelsCaption('', {
@@ -155,9 +155,9 @@ test('formatChannelsCaption produces clean, minimal HTML with expandable blockqu
     desc: '开播啦',
     isLive: true,
   })
-  assert.equal(liveCaption, '<b>直播间</b> · <code>视频号直播</code>\n开播啦')
+  assert.equal(liveCaption, '<b>直播间</b> · <code>直播</code>\n开播啦')
 
-  const progressCaption = formatChannelsProgressCaption('<b>示例频道</b> · <code>视频号 · 0:27</code>\n精彩内容', {
+  const progressCaption = formatChannelsProgressCaption('<b>示例频道</b> · <code>0:27</code>\n精彩内容', {
     stageLabel: '正在下载并解密视频…',
     percent: 42,
     transferredBytes: 1024 * 1024,
@@ -180,5 +180,5 @@ test('buildWechatChannelsPreview builds photo preview card with resolve button w
   assert.ok(preview)
   assert.equal(preview.kind, 'photo')
   assert.equal(preview.canResolveVideo, true)
-  assert.equal(preview.caption, '<b>示例频道</b> · <code>视频号 · 0:27</code>\n测试简介')
+  assert.equal(preview.caption, '<b>示例频道</b> · <code>0:27</code>\n测试简介')
 })
