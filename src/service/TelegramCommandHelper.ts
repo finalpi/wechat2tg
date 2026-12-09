@@ -6,7 +6,7 @@ import I18n from '../i18n'
 // The Telegram menu and /help use the same order and localized descriptions.
 const sections = {
     lookup: ['info', 'contacts', 'members'],
-    bind: ['user', 'room', 'official', 'update'],
+    bind: ['user', 'room', 'official', 'sync'],
     relay: ['message', 'forward', 'revoke', 'location'],
     social: ['add', 'group', 'remark', 'nick', 'at', 'follow', 'getqr', 'ai', 'solitaire', 'join', 'moments', 'savemoments'],
     settings: ['start', 'login', 'relogin', 'settings', 'display', 'help'],

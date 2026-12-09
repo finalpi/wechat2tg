@@ -139,6 +139,7 @@ const zhCN = {
   'command.logout': '退出登录并清空缓存',
   'command.flogin': '登录文件传输助手接收文件消息',
   'command.update': '更新群组头像和名称',
+  'command.sync': '从微信接口同步联系人、群组及群成员最新信息',
   'command.add': '根据手机号添加好友，在后面加上你需要添加用户的手机号',
   'command.message': '设置是否接收微信 → Telegram 的消息',
   'command.forward': '设置是否将其他 Telegram 群成员的消息转发到微信',

@@ -110,6 +110,7 @@ function fixture(customEmojiEnabled = false) {
     '../service/WechatFriendRemarkService': friendRemarkDep,
     '../service/TelegramGroupMentionService': groupMentionReal,
     '../service/WechatGroupManageService': require('../dist/service/WechatGroupManageService'),
+    '../service/WechatSyncService': require('../dist/service/WechatSyncService'),
     '../webui/mentions': {
       createGroupMentionService: () => ({
         members: async () => [...groupMembers],
@@ -638,7 +639,7 @@ test('message/forward callbacks update only resolved topic and forum mutations a
   assert(f.saved.every(v => v.threadId === 77 && v.wxId === 'gh_news'))
   await f.action('forward', f.ctx(1))
   assert.equal(f.saved.length, 2)
-  for (const command of ['quit', 'unbind', 'update']) await f.commands.get(command)(f.ctx())
+  for (const command of ['quit', 'unbind', 'sync']) await f.commands.get(command)(f.ctx())
   assert.equal(f.sent.filter(s => s.method === 'reply' && s.args[1].includes('/official')).length, 3)
 })
 

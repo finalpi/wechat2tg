@@ -120,6 +120,12 @@ import {
     setWechatGroupRemark,
     setWechatGroupSelfNickname,
 } from '../service/WechatGroupManageService'
+import {
+    syncAllWechatDirectory,
+    syncSingleWechatRoom,
+    syncWechatContacts,
+    WechatSyncError,
+} from '../service/WechatSyncService'
 import {ensureDefaultBotAvatar} from '../service/TelegramBotAvatar'
 import {handleTransferCallback} from '../service/TransferTelegram'
 import {installStickerCollection,STICKER_COLLECTION_UPDATES} from '../service/StickerCollectionTelegram'
@@ -1888,6 +1894,8 @@ export class TelegramBotClient extends AbstractClient {
         expiresAt: number
     }>
 
+    private syncAllInProgress = false
+
     private pendingAtPickers?: Map<string, {
         chatId: number
         threadId?: number
@@ -3022,14 +3030,8 @@ export class TelegramBotClient extends AbstractClient {
             await this.handleAiCommand(ctx)
         })
 
-        bot.command('update', async (ctx) => {
-            if (await this.blockForumMutation(ctx)) return
-            if (ctx.chat && ctx.chat.type.includes('group')) {
-                await this.updateGroupByChatId(ctx.chat.id)
-                await ctx.reply(`✅ ${this.i18n.t('update.success')}`)
-            } else {
-                return ctx.reply(this.i18n.t('update.group_only'))
-            }
+        bot.command('sync', async (ctx) => {
+            await this.handleSyncCommand(ctx, String((ctx as any).payload || '').trim())
         })
 
         bot.command('unbind', async (ctx) => {
@@ -4542,7 +4544,25 @@ export class TelegramBotClient extends AbstractClient {
         }
         if (action === 'cancel' || action === 'refresh') {
             this.pendingGroupManagePrompts?.delete(key)
-            const card = await this.buildGroupPanelCard(bound, action === 'refresh' ? '<i>已刷新最新群信息</i>' : undefined)
+            let banner: string | undefined
+            let overrides: {actualName?: string; remark?: string; myNick?: string} | undefined
+            if (action === 'refresh') {
+                try {
+                    const synced = await syncSingleWechatRoom(bound.wxId)
+                    await this.getDirectoryMembers().members(bound.wxId, true).catch(() => undefined)
+                    if (synced.room) {
+                        bound.name = synced.room.nickName || bound.name
+                        bound.alias = synced.room.remark
+                        if (synced.room.smallHeadImgUrl) bound.avatarLink = synced.room.smallHeadImgUrl
+                        await this.bindGroupService.createOrUpdate(bound).catch(() => undefined)
+                        overrides = {actualName: synced.room.nickName, remark: synced.room.remark}
+                    }
+                    banner = `<i>已从微信同步最新群信息（群成员 ${synced.members.memberCount} 人）</i>`
+                } catch {
+                    banner = '<i>已刷新群信息</i>'
+                }
+            }
+            const card = await this.buildGroupPanelCard(bound, banner, overrides)
             await deliverRichCard(ctx, card, {edit: true, threadId})
             await ctx.answerCbQuery(action === 'refresh' ? '已刷新' : '已取消').catch(() => undefined)
             return
@@ -4805,6 +4825,191 @@ export class TelegramBotClient extends AbstractClient {
         }
     }
 
+    private async syncTelegramBindingMetadata(bindItem: BindGroup, updated: {name?: string; alias?: string; avatarLink?: string}): Promise<boolean> {
+        if (updated.name) bindItem.name = updated.name
+        if (updated.alias !== undefined) bindItem.alias = updated.alias
+        if (updated.avatarLink) bindItem.avatarLink = updated.avatarLink
+        const canSyncTgGroup = !bindItem.threadId && !await this.bindGroupService.isManagedForum(bindItem.chatId)
+        const userMtpClient = canSyncTgGroup ? TelegramBotClient.getSpyClient('userMTPClient')?.client : undefined
+        if (userMtpClient) {
+            try {
+                const telegramGroupOperateService = new TelegramGroupOperateService(this.bindGroupService, userMtpClient)
+                await telegramGroupOperateService.updateGroup(bindItem)
+                return true
+            } catch (err) {
+                this.logger?.warn('同步 Telegram 群头像/名称失败:', safeErrorDetails(err))
+            }
+        }
+        await this.bindGroupService.createOrUpdate(bindItem).catch(() => undefined)
+        return false
+    }
+
+    private async handleSyncCommand(ctx: Context, rawArgs: string): Promise<void> {
+        const threadId = this.currentThread(ctx)
+        const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+        const isGroupChat = Boolean(ctx.chat && ctx.chat.type.includes('group'))
+        const forceAll = /^all$/i.test(rawArgs.trim())
+
+        if (isGroupChat && !forceAll && await this.blockForumMutation(ctx)) return
+
+        const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined
+        if (!wxClient?.hasLogin) {
+            await ctx.reply(this.i18n.t('login.please_login_wx'), replyOpts)
+            return
+        }
+
+        // Group chat without "all": sync the bound WeChat room (+ all its members) or bound personal contact.
+        if (isGroupChat && !forceAll) {
+            const bound = await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId)
+            if (!bound?.wxId) {
+                await ctx.reply(this.i18n.t('message.not_bound'), replyOpts)
+                return
+            }
+            const progress = await deliverRichCard(ctx, {
+                html: bound.type === 1
+                    ? '<b>⏳ 正在同步微信群及全部群成员信息…</b>'
+                    : '<b>⏳ 正在同步微信联系人最新资料…</b>',
+            }, {threadId})
+            const editOpts = {edit: Boolean(progress.messageId), messageId: progress.messageId, threadId}
+            try {
+                if (bound.type === 1 && bound.wxId.endsWith('@chatroom')) {
+                    const res = await syncSingleWechatRoom(bound.wxId)
+                    await this.getDirectoryMembers().members(bound.wxId, true).catch(() => undefined)
+                    const tgSynced = res.room
+                        ? await this.syncTelegramBindingMetadata(bound, {
+                            name: res.room.nickName,
+                            alias: res.room.remark,
+                            avatarLink: res.room.smallHeadImgUrl,
+                        })
+                        : false
+                    try { messageEvents.publish({type: 'contacts'}) } catch { /* ignore */ }
+                    const actualName = res.room?.nickName || bound.name || bound.wxId
+                    const remark = res.room?.remark || ''
+                    const memberNote = res.members.contactsFailed > 0
+                        ? `共 ${res.members.memberCount} 人（已同步 ${res.members.contactsSynced} 人，失败 ${res.members.contactsFailed} 人）`
+                        : `共 ${res.members.memberCount} 人（已同步 ${res.members.contactsSynced} 人）`
+                    await deliverRichCard(ctx, {
+                        html: [
+                            '<b>✅ 微信群信息同步完成</b>',
+                            [
+                                `群实际名称：<code>${FormatUtils.escapeHtml(actualName)}</code>`,
+                                `群备注：<code>${FormatUtils.escapeHtml(remark || '未设置')}</code>`,
+                                `群成员资料：<code>${FormatUtils.escapeHtml(memberNote)}</code>`,
+                                `Telegram 群同步：<code>${tgSynced ? '已同步头像与群名' : '已更新本地绑定资料'}</code>`,
+                            ].join('\n'),
+                            '<i>提示：在机器人私聊发送 /sync 或群内发送 /sync all 可全量同步全部联系人、群组及所有群成员。</i>',
+                        ].join('\n\n'),
+                    }, editOpts)
+                    return
+                }
+
+                // Bound 1-on-1 contact / official account
+                const res = await syncWechatContacts([bound.wxId])
+                const contact = res.synced[0]
+                if (!contact) {
+                    await deliverRichCard(ctx, {html: '<b>❌ 同步失败</b>\n\n未能从微信接口获取到该联系人的最新资料。'}, editOpts)
+                    return
+                }
+                const tgSynced = await this.syncTelegramBindingMetadata(bound, {
+                    name: contact.nickName,
+                    alias: contact.remark !== contact.nickName ? contact.remark : '',
+                    avatarLink: contact.bigHeadImgUrl || contact.smallHeadImgUrl,
+                })
+                try { messageEvents.publish({type: 'contacts'}) } catch { /* ignore */ }
+                await deliverRichCard(ctx, {
+                    html: [
+                        '<b>✅ 微信联系人同步完成</b>',
+                        [
+                            `昵称：<code>${FormatUtils.escapeHtml(contact.nickName)}</code>`,
+                            `备注：<code>${FormatUtils.escapeHtml(contact.remark || '未设置')}</code>`,
+                            ...(contact.alias ? [`微信号：<code>${FormatUtils.escapeHtml(contact.alias)}</code>`] : []),
+                            `Telegram 群同步：<code>${tgSynced ? '已同步头像与群名' : '已更新本地绑定资料'}</code>`,
+                        ].join('\n'),
+                    ].join('\n\n'),
+                }, editOpts)
+            } catch (e: any) {
+                const reason = e instanceof WechatSyncError ? e.message : String(e?.message || e)
+                this.logger?.warn('同步微信资料失败:', safeErrorDetails(e))
+                await deliverRichCard(ctx, {html: `<b>❌ 同步失败</b>\n\n${FormatUtils.escapeHtml(reason)}`}, editOpts)
+            }
+            return
+        }
+
+        // Private chat (or "/sync all"): full sync of personal contacts, all rooms, and all room members!
+        if (this.syncAllInProgress) {
+            await ctx.reply('⏳ 微信资料全量同步正在进行中，请稍候完成。', replyOpts)
+            return
+        }
+        this.syncAllInProgress = true
+        const progress = await deliverRichCard(ctx, {
+            html: [
+                '<b>⏳ 正在全量同步微信资料…</b>',
+                '正在从微信接口同步：个人联系人、全部微信群以及群内所有成员信息，请稍候。',
+            ].join('\n\n'),
+        }, {threadId})
+        const editOpts = {edit: Boolean(progress.messageId), messageId: progress.messageId, threadId}
+        try {
+            const allBindings = await this.bindGroupService.getAll().catch(() => [] as BindGroup[])
+            const extraRoomWxIds = allBindings.filter(b => b?.type === 1 && b.wxId?.endsWith('@chatroom')).map(b => b.wxId)
+            const extraContactWxIds = allBindings.filter(b => b?.type === 0 && b.wxId).map(b => b.wxId)
+
+            const summary = await syncAllWechatDirectory({extraContactWxIds, extraRoomWxIds})
+            // Clear cached member lists so /at and /members immediately use fresh member data.
+            this.directoryMembers = undefined
+
+            // Best-effort refresh of bound Telegram groups from freshly synced DB metadata.
+            let tgGroupsSynced = 0
+            try {
+                const storedRooms = await WxRoomRepository.getInstance().getAll().catch(() => [])
+                const roomMap = new Map(storedRooms.map(r => [r.chatroomId, r] as const))
+                const storedContacts = await WxContactRepository.getInstance().getAll().catch(() => [])
+                const contactMap = new Map(storedContacts.map(c => [c.userName, c] as const))
+                for (const bindItem of allBindings) {
+                    if (!bindItem?.wxId || bindItem.threadId) continue
+                    if (await this.bindGroupService.isManagedForum(bindItem.chatId)) continue
+                    if (bindItem.type === 1) {
+                        const r = roomMap.get(bindItem.wxId)
+                        if (r && await this.syncTelegramBindingMetadata(bindItem, {
+                            name: r.nickName,
+                            alias: r.remark,
+                            avatarLink: r.smallHeadImgUrl,
+                        })) tgGroupsSynced++
+                    } else if (bindItem.type === 0) {
+                        const c = contactMap.get(bindItem.wxId)
+                        if (c && await this.syncTelegramBindingMetadata(bindItem, {
+                            name: c.nickName,
+                            alias: c.remark !== c.nickName ? c.remark : '',
+                            avatarLink: c.bigHeadImgUrl || c.smallHeadImgUrl,
+                        })) tgGroupsSynced++
+                    }
+                }
+            } catch (syncErr) {
+                this.logger?.warn('全量同步后刷新 Telegram 绑定群失败:', safeErrorDetails(syncErr))
+            }
+
+            try { messageEvents.publish({type: 'contacts'}) } catch { /* ignore */ }
+            const seconds = (summary.durationMs / 1000).toFixed(1)
+            await deliverRichCard(ctx, {
+                html: [
+                    '<b>✅ 微信资料全量同步完成</b>',
+                    [
+                        `个人联系人：<code>${summary.contactsSynced} / ${summary.contactsTotal}</code>${summary.contactsFailed ? `（失败 ${summary.contactsFailed}）` : ''}`,
+                        `微信群聊：<code>${summary.roomsSynced} / ${summary.roomsTotal}</code>${summary.roomsFailed ? `（失败 ${summary.roomsFailed}）` : ''}`,
+                        `群成员资料：<code>${summary.roomMembersSynced} / ${summary.roomMembersTotal}</code>${summary.roomMembersFailed ? `（失败 ${summary.roomMembersFailed}）` : ''}`,
+                        `Telegram 绑定群更新：<code>${tgGroupsSynced} 个</code>`,
+                        `耗时：<code>${seconds}s</code>`,
+                    ].join('\n'),
+                ].join('\n\n'),
+            }, editOpts)
+        } catch (e: any) {
+            const reason = e instanceof WechatSyncError ? e.message : String(e?.message || e)
+            this.logger?.warn('全量同步微信资料失败:', safeErrorDetails(e))
+            await deliverRichCard(ctx, {html: `<b>❌ 全量同步失败</b>\n\n${FormatUtils.escapeHtml(reason)}`}, editOpts)
+        } finally {
+            this.syncAllInProgress = false
+        }
+    }
+
     private async updateGroupByChatId(chatId: number) {
         if (await this.bindGroupService.isManagedForum(chatId)) return
         const bindItem = await this.bindGroupService.getByChatId(chatId)
@@ -4826,8 +5031,8 @@ export class TelegramBotClient extends AbstractClient {
                 const wxRoom = await TelegramBotClient.getSpyClient('wxClient').client.Room.find({id: bindItem.wxId})
                 if (wxRoom) {
                     await wxRoom.sync()
-                    bindItem.name = wxRoom.name
-                    bindItem.alias = wxRoom.remark
+                    bindItem.name = wxRoom.room?.nickName || wxRoom.name
+                    bindItem.alias = wxRoom.room?.remark ?? wxRoom.remark
                     const avatar = await wxRoom.avatar()
                     bindItem.avatarLink = avatar.url
                     await telegramGroupOperateService.updateGroup(bindItem)

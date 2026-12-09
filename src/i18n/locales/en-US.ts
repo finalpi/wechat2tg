@@ -139,6 +139,7 @@ const enUS = {
   'command.logout': 'Logout and clear cache',
   'command.flogin': 'Login file helper to receive file messages',
   'command.update': 'Update group avatar and name',
+  'command.sync': 'Sync WeChat contacts, groups, and group members from API',
   'command.add': 'Add friend by phone number, add the phone number after the command',
   'command.message': 'Set whether to forward WeChat messages to Telegram',
   'command.forward': 'Set whether to relay other Telegram group members to WeChat',
