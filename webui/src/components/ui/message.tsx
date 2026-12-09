@@ -34,7 +34,7 @@ function MessageAvatar({ className, position = "end", ...props }: React.Componen
     <div
       data-slot="message-avatar"
       className={cn(
-        "flex w-fit min-w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted",
+        "flex w-fit min-w-8 shrink-0 items-center justify-center overflow-hidden rounded-[6px] bg-muted",
         position === "start" ? "self-start" : "self-end group-has-data-[slot=message-footer]/message:-translate-y-8",
         className
       )}
@@ -62,7 +62,7 @@ function MessageHeader({ className, variant = "default", ...props }: React.Compo
       data-slot="message-header"
       className={cn(
         "flex max-w-full min-w-0 items-center",
-        variant === "sender" ? "mb-1 text-[13px] font-semibold leading-5 text-primary" : variant === "card" ? "text-sm font-semibold text-foreground" : "px-3 text-xs font-medium text-muted-foreground group-has-data-[variant=ghost]/message:px-0",
+        variant === "sender" ? "mb-1 px-0.5 text-[12px] font-normal leading-4 text-muted-foreground" : variant === "card" ? "text-sm font-semibold text-foreground" : "px-3 text-xs font-medium text-muted-foreground group-has-data-[variant=ghost]/message:px-0",
         className
       )}
       {...props}

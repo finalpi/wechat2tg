@@ -76,7 +76,7 @@ export function AvatarCacheProvider({token,children}:{token:string;children:Reac
   return <AvatarRefresh.Provider value={refresh}><AvatarCache.Provider value={cache}>{children}</AvatarCache.Provider></AvatarRefresh.Provider>
 }
 
-export const ContactAvatar = memo(function ContactAvatar({token, wxId, name, available, group = false, roomId}: {token: string; wxId: string; name: string; available?: boolean; group?: boolean;roomId?:string}) {
+export const ContactAvatar = memo(function ContactAvatar({token, wxId, name, available, group = false, roomId, className}: {token: string; wxId: string; name: string; available?: boolean; group?: boolean; roomId?: string; className?: string}) {
   const cache = useContext(AvatarCache)
   const [url, setUrl] = useState('')
   useEffect(() => {
@@ -123,8 +123,8 @@ export const ContactAvatar = memo(function ContactAvatar({token, wxId, name, ava
       }
     }
   }, [token, wxId, available, roomId, cache])
-  return <span role="img" aria-label={`${name || '联系人'}的头像`} className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-secondary text-sm font-medium text-secondary-foreground">
-    {url ? <img src={url} alt="" onError={()=>setUrl('')} className="size-full object-cover" /> : group ? <Users className="size-4" /> : Array.from(name || '?')[0]}
+  return <span role="img" aria-label={`${name || '联系人'}的头像`} className={`flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-[6px] bg-black/[0.06] dark:bg-white/[0.09] text-sm font-medium text-foreground/80 ${className || ''}`}>
+    {url ? <img src={url} alt="" onError={()=>setUrl('')} className="size-full object-cover" /> : group ? <Users className="size-4 text-muted-foreground" /> : Array.from(name || '?')[0]}
   </span>
 })
 
@@ -153,8 +153,8 @@ export const MessageBody = memo(function MessageBody({token, message, onLocate}:
   const quote = message.details?.replyTo
   const articles = message.details?.articles?.length ? message.details.articles : (message.details?.url || message.type==='link' && message.details?.title ? [message.details!] : [])
   return <div className="flex min-w-0 flex-col gap-2">
-    {quote && <Button variant="outline" size="sm" className="h-auto min-w-0 justify-start whitespace-normal py-2 text-left" onClick={() => onLocate(quote)}>
-      <span className="flex min-w-0 flex-col gap-1"><span>{quote.name || '引用消息'}</span><span className="line-clamp-2 break-words">{quote.preview || '查看原消息'}</span></span>
+    {quote && <Button variant="ghost" size="sm" className="h-auto min-w-0 justify-start whitespace-normal rounded-[4px] border-l-2 border-[#07C160] bg-black/[0.05] px-2.5 py-1.5 text-left text-xs hover:bg-black/[0.08] dark:bg-white/[0.08] dark:hover:bg-white/[0.12]" onClick={() => onLocate(quote)}>
+      <span className="flex min-w-0 flex-col gap-0.5"><span className="font-medium opacity-75">{quote.name || '引用消息'}</span><span className="line-clamp-2 break-words opacity-85">{quote.preview || '查看原消息'}</span></span>
     </Button>}
     {message.type === 'red_packet' && <RedPacket key={message.id} token={token} message={message} />}
     {message.body && message.type !== 'red_packet' && !message.transcript && !(message.type==='link' && articles.length) && <MessageText body={message.body} format={message.bodyFormat} />}

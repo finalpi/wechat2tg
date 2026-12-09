@@ -244,7 +244,7 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
     setError(''); setFile(candidate)
   }
 
-  return <div ref={composer} className="relative flex shrink-0 flex-col gap-2 border-t bg-background px-2 py-2 md:px-4">
+  return <div ref={composer} className="relative flex shrink-0 flex-col gap-2 border-t bg-[var(--wx-composer)] px-3 py-2.5 md:px-5 md:py-3">
     {showEmoji && <EmojiPicker onClose={() => {setShowEmoji(false); textarea.current?.focus()}} onPick={text => {insertText(text); setShowEmoji(false)}} />}
     {!online && <Alert><AlertDescription>{offlineReason || '微信未连接，暂时无法发送。'}</AlertDescription></Alert>}
     {quote && <div className="flex min-w-0 items-center gap-2">
@@ -307,7 +307,7 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
             if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {e.preventDefault(); void submit()}
           }} />
       </Field></FieldGroup>
-      <Button size="icon" className="size-11 shrink-0" aria-label={pending?'重试请求':'发送'} disabled={busy || Boolean(draft.inFlight) || !online || (!pending && !body.trim() && !file)} onClick={submit}>{busy ? <Spinner /> : <Send />}</Button>
+      <Button size="icon" className="size-11 shrink-0 rounded-lg bg-[#07C160] text-white shadow-sm hover:bg-[#06AD56]" aria-label={pending?'重试请求':'发送'} disabled={busy || Boolean(draft.inFlight) || !online || (!pending && !body.trim() && !file)} onClick={submit}>{busy ? <Spinner /> : <Send />}</Button>
     </div>
     {body.length>3600 && <span className="text-right text-xs text-muted-foreground">{body.length}/4000</span>}
   </div>

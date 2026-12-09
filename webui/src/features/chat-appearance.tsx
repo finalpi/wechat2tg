@@ -23,11 +23,11 @@ export function ChatAppearance({preferences,onChange,error}:{preferences:ChatPre
             <p className="px-8 py-3 text-sm text-muted-foreground">{directoryCategories.find(c=>c.id===category)?.label}示例</p>
           </ContactDirectory>
         </div>
-        <div className="flex min-w-0 flex-col gap-5 p-4">
-          <p className="text-sm text-muted-foreground">效果预览 · 示例消息，不是真实聊天</p>
-          <Message><MessageContent><MessageHeader>小林</MessageHeader><Bubble variant="outline"><BubbleContent>让聊天回归聊天。</BubbleContent></Bubble></MessageContent></Message>
-          <Message align="end"><MessageContent><Bubble variant="sent" align="end"><BubbleContent>只留下头像、名字和消息。</BubbleContent></Bubble></MessageContent></Message>
-          <p className="text-xs text-muted-foreground">隐藏同时作用于聊天列表和通讯录。回复、同步、撤回等操作在悬停或键盘聚焦时出现；触屏可点击消息操作按钮。排序功能后续再加入。</p>
+        <div className="flex min-w-0 flex-col gap-4 bg-[var(--wx-canvas)] p-4">
+          <p className="text-xs text-muted-foreground">微信风格气泡预览 · 示例消息，不是真实聊天</p>
+          <Message data-layout="conversation" data-group-first="true" data-align="start"><MessageContent className="gap-0"><MessageHeader variant="sender">小林</MessageHeader><Bubble variant="received" layout="chat"><BubbleContent layout="conversation">让聊天回归聊天。</BubbleContent></Bubble></MessageContent></Message>
+          <Message align="end" data-layout="conversation" data-group-first="true" data-align="end"><MessageContent className="gap-0"><Bubble variant="sent" layout="chat" align="end"><BubbleContent layout="conversation">只留下头像、名字和清爽的微信绿气泡。</BubbleContent></Bubble></MessageContent></Message>
+          <p className="text-xs text-muted-foreground">隐藏同时作用于聊天列表和通讯录。回复、同步、撤回等操作在悬停或键盘聚焦时出现；触屏可点击消息操作按钮。</p>
         </div>
       </div>
       <Button variant="outline" className="self-start" disabled={!preferences.hiddenCategories.length} onClick={()=>onChange({hiddenCategories:[]})}>显示全部分类</Button>

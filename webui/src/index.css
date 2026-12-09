@@ -2,37 +2,72 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Keep routine controls quiet without taking them away from touch or keyboard users. */
+/* WeChat 4.0 inspired visual system + refined web aesthetics (Light & Dark). */
 @layer components {
-  .message-location-highlight { box-shadow: 0 0 0 4px hsl(var(--primary) / .16); }
+  .message-location-highlight {
+    box-shadow: 0 0 0 3px hsl(var(--primary) / .28);
+    border-radius: 8px;
+  }
+
   /* Group bounds are real layout boxes. No scroll listeners or floating clones:
      CSS sticky keeps one avatar beside only this sender's contiguous run. */
   .message-run { content-visibility: visible; contain-intrinsic-size: none; }
-  .chat-message-group { @apply flex-row items-stretch gap-2; }
-  .chat-avatar-rail { @apply flex w-9 shrink-0 flex-col justify-end; }
-  .chat-sticky-avatar { position: sticky; bottom: 8px; top: 8px; align-self: flex-start; }
-  .chat-group-messages { @apply flex min-w-0 flex-1 flex-col gap-1; }
+  .chat-message-group { @apply flex-row items-stretch gap-2.5; }
+  .chat-avatar-rail { @apply flex w-9 shrink-0 flex-col justify-start; }
+  .chat-sticky-avatar { position: sticky; top: 8px; bottom: 8px; align-self: flex-start; }
+  .chat-group-messages { @apply flex min-w-0 flex-1 flex-col gap-1.5; }
   .chat-group-messages > [data-slot="message-scroller-item"] { content-visibility: visible; contain-intrinsic-size: none; }
-  [data-layout="conversation"][data-group-first="false"][data-align="start"] .chat-bubble { border-top-left-radius: 6px; }
-  [data-layout="conversation"][data-group-last="false"][data-align="start"] .chat-bubble { border-bottom-left-radius: 6px; }
-  [data-layout="conversation"][data-group-first="false"][data-align="end"] .chat-bubble { border-top-right-radius: 6px; }
-  [data-layout="conversation"][data-group-last="false"][data-align="end"] .chat-bubble { border-bottom-right-radius: 6px; }
-  .chat-bubble [data-slot="message-footer"] { @apply mt-1 gap-x-1 text-[10px] font-normal leading-4; }
+
+  /* Authentic WeChat bubble geometry + crisp directional speech tail on first message of a run */
+  .chat-bubble {
+    position: relative;
+    box-shadow: 0 1px 1.5px rgba(0, 0, 0, 0.035);
+    transition: background-color 140ms ease;
+  }
+  .dark .chat-bubble {
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  }
+  [data-layout="conversation"][data-group-first="true"][data-align="start"] .chat-bubble::before {
+    content: '';
+    position: absolute;
+    left: -5px;
+    top: 12px;
+    width: 9px;
+    height: 9px;
+    transform: rotate(45deg);
+    background: var(--wx-bubble-received);
+    border-left: 1px solid var(--wx-bubble-border);
+    border-bottom: 1px solid var(--wx-bubble-border);
+    border-bottom-left-radius: 2px;
+    pointer-events: none;
+  }
+  [data-layout="conversation"][data-group-first="true"][data-align="end"] .chat-bubble::before {
+    content: '';
+    position: absolute;
+    right: -5px;
+    top: 12px;
+    width: 9px;
+    height: 9px;
+    transform: rotate(45deg);
+    background: var(--wx-bubble-sent);
+    border-top-right-radius: 2px;
+    pointer-events: none;
+  }
+  .chat-bubble [data-slot="message-footer"] {
+    @apply mt-1 gap-x-1.5 text-[10.5px] font-normal leading-4 opacity-70;
+  }
   .chat-bubble [data-slot="message-footer"] time { @apply ml-auto tabular-nums; }
   .chat-bubble .message-actions-toggle { @apply size-5; }
   .chat-bubble .message-actions-toggle svg { @apply size-3; }
   .message-actions { @apply flex min-w-0 max-w-full flex-wrap items-center gap-1; }
-  .message-actions-content { @apply hidden min-w-0 max-w-full flex-wrap items-center gap-2; }
+  .message-actions-content { @apply hidden min-w-0 max-w-full flex-wrap items-center gap-1.5; }
   .message-actions[data-open="true"] .message-actions-content { @apply flex; }
+
   @media (hover: hover) and (pointer: fine) {
     .message-actions .message-actions-toggle { display: none; }
     .message-actions-content {
-      /* Normal footer flow: reserve space so hover never covers the bubble or
-         moves the reading position. Opacity keeps keyboard access intact. */
       display: flex; opacity: 0; pointer-events: none; transition: opacity 120ms ease;
     }
-    /* Compact bubbles expose an ellipsis on hover/focus; opening it is explicit
-       and uses normal flow, rather than reserving a wide toolbar on every line. */
     .chat-bubble .message-actions .message-actions-toggle { display: inline-flex; opacity: 0; }
     .chat-bubble .message-actions-content { display: none; }
     .chat-bubble .message-actions[data-open="true"] .message-actions-content { display: flex; opacity: 1; pointer-events: auto; }
@@ -44,54 +79,102 @@
       pointer-events: auto;
     }
   }
+
+  /* Subtle macOS / WeChat style scrollbars */
+  .wx-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(128, 128, 128, 0.25) transparent;
+  }
+  .wx-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+  .wx-scroll::-webkit-scrollbar-track { background: transparent; }
+  .wx-scroll::-webkit-scrollbar-thumb {
+    background-color: rgba(128, 128, 128, 0.24);
+    border-radius: 9999px;
+  }
+  .wx-scroll::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(128, 128, 128, 0.42);
+  }
 }
 
 @layer base {
   :root {
     --background: 0 0% 100%;
-    --foreground: 240 10% 3.9%;
+    --foreground: 220 14% 11%;
     --card: 0 0% 100%;
-    --card-foreground: 240 10% 3.9%;
+    --card-foreground: 220 14% 11%;
     --popover: 0 0% 100%;
-    --popover-foreground: 240 10% 3.9%;
-    --primary: 243 75% 59%;
+    --popover-foreground: 220 14% 11%;
+    --primary: 148 93% 39%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 240 4.8% 95.9%;
-    --secondary-foreground: 240 5.9% 10%;
-    --muted: 240 4.8% 95.9%;
-    --muted-foreground: 240 3.8% 46.1%;
-    --accent: 240 4.8% 95.9%;
-    --accent-foreground: 240 5.9% 10%;
-    --destructive: 0 84.2% 60.2%;
-    --destructive-foreground: 0 0% 98%;
-    --border: 240 5.9% 90%;
-    --input: 240 5.9% 90%;
-    --ring: 243 75% 59%;
+    --secondary: 0 0% 95%;
+    --secondary-foreground: 220 12% 16%;
+    --muted: 0 0% 95.5%;
+    --muted-foreground: 220 7% 48%;
+    --accent: 0 0% 92.5%;
+    --accent-foreground: 220 14% 11%;
+    --destructive: 0 84% 58%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 0 0% 89.5%;
+    --input: 0 0% 89.5%;
+    --ring: 148 93% 39%;
     --radius: 0.5rem;
+
+    /* WeChat Desktop 4.0 surface palette */
+    --wx-rail: #2e2e2e;
+    --wx-sidebar: #f7f7f7;
+    --wx-sidebar-hover: #eaeaea;
+    --wx-sidebar-active: #dedede;
+    --wx-canvas: #f5f5f5;
+    --wx-header: #f5f5f5;
+    --wx-composer: #f5f5f5;
+    --wx-bubble-sent: #95ec69;
+    --wx-bubble-sent-ink: #111111;
+    --wx-bubble-received: #ffffff;
+    --wx-bubble-received-ink: #111111;
+    --wx-bubble-border: rgba(0, 0, 0, 0.055);
   }
+
   .dark {
-    --background: 240 10% 3.9%;
-    --foreground: 0 0% 98%;
-    --card: 240 10% 3.9%;
-    --card-foreground: 0 0% 98%;
-    --popover: 240 10% 3.9%;
-    --popover-foreground: 0 0% 98%;
-    --primary: 234 89% 74%;
-    --primary-foreground: 240 5.9% 10%;
-    --secondary: 240 3.7% 15.9%;
-    --secondary-foreground: 0 0% 98%;
-    --muted: 240 3.7% 15.9%;
-    --muted-foreground: 240 5% 64.9%;
-    --accent: 240 3.7% 15.9%;
-    --accent-foreground: 0 0% 98%;
-    --destructive: 0 62.8% 30.6%;
+    --background: 0 0% 7%;
+    --foreground: 0 0% 93%;
+    --card: 0 0% 11%;
+    --card-foreground: 0 0% 93%;
+    --popover: 0 0% 12%;
+    --popover-foreground: 0 0% 93%;
+    --primary: 148 76% 42%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 0 0% 16%;
+    --secondary-foreground: 0 0% 93%;
+    --muted: 0 0% 15%;
+    --muted-foreground: 0 0% 60%;
+    --accent: 0 0% 18%;
+    --accent-foreground: 0 0% 95%;
+    --destructive: 0 65% 45%;
     --destructive-foreground: 0 0% 98%;
-    --border: 240 3.7% 15.9%;
-    --input: 240 3.7% 15.9%;
-    --ring: 234 89% 74%;
+    --border: 0 0% 18%;
+    --input: 0 0% 20%;
+    --ring: 148 76% 42%;
+
+    /* WeChat Dark surface palette */
+    --wx-rail: #141414;
+    --wx-sidebar: #191919;
+    --wx-sidebar-hover: #222222;
+    --wx-sidebar-active: #2c2c2c;
+    --wx-canvas: #111111;
+    --wx-header: #161616;
+    --wx-composer: #161616;
+    --wx-bubble-sent: #286a43;
+    --wx-bubble-sent-ink: #f2f4f3;
+    --wx-bubble-received: #262626;
+    --wx-bubble-received-ink: #ebebeb;
+    --wx-bubble-border: rgba(255, 255, 255, 0.06);
   }
+
   * { @apply border-border; }
-  body { @apply bg-background text-foreground; }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+  }
   .workspace-shell {
     position: fixed;
     top: var(--workspace-top, 0px);
