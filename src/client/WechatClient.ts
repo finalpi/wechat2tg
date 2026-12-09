@@ -668,7 +668,7 @@ export class WeChatClient extends AbstractClient {
             wxId = msg.fromId
         }
         const fullForumEnabled = await ChatForumService.getInstance().isEnabled().catch(() => false)
-        if (wxId.includes('@app') && !((config.OFFICIAL_ACCOUNT_TOPICS_ENABLED || fullForumEnabled) && official !== false)) {
+        if (wxId.includes('@app') && !(fullForumEnabled && official !== false)) {
             // Preserve legacy service-notice aggregation only outside topic modes.
             wxId = 'app'
         }

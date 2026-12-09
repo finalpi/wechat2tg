@@ -38,6 +38,12 @@ export interface ChatForumStorage {
     deleteTopicByWxId(wxId: string): Promise<void>
 }
 
+export interface TelegramHistoryEntry {
+    id: number
+    /** Original Unix send timestamp in seconds (0 if unknown). */
+    date: number
+}
+
 export interface ChatForumTelegram {
     checkReady(): Promise<void>
     createForum(title: string, about: string): Promise<number>
@@ -49,6 +55,7 @@ export interface ChatForumTelegram {
     reopenTopic(chatId: number, threadId: number): Promise<boolean>
     archiveChat(chatId: number): Promise<boolean>
     unarchiveChat?(chatId: number): Promise<boolean>
+    listMessages?(chatId: number, options?: {afterMsgId?: number; threadId?: number; maxMessages?: number}): Promise<TelegramHistoryEntry[] | undefined>
     listMessageIds?(chatId: number, options?: {afterMsgId?: number; threadId?: number; maxMessages?: number}): Promise<number[] | undefined>
     getLatestMessageId?(chatId: number, threadId?: number): Promise<number | undefined>
 }
@@ -376,10 +383,10 @@ export class GramJsChatForumTelegram implements ChatForumTelegram {
         }
     }
 
-    async listMessageIds(
+    async listMessages(
         chatId: number,
         options: {afterMsgId?: number; threadId?: number; maxMessages?: number} = {},
-    ): Promise<number[] | undefined> {
+    ): Promise<TelegramHistoryEntry[] | undefined> {
         const userWrapper = AbstractClient.getSpyClient('userMTPClient')
         const user = userWrapper?.hasLogin ? (userWrapper.client as TelegramClient | undefined) : undefined
         if (!user) return undefined
@@ -387,15 +394,16 @@ export class GramJsChatForumTelegram implements ChatForumTelegram {
         const threadId = typeof options.threadId === 'number' && Number.isSafeInteger(options.threadId) && options.threadId > 1
             ? options.threadId
             : undefined
-        const maxMessages = Math.max(100, Math.min(20000, Number(options.maxMessages || 10000)))
+        const maxMessages = Math.max(1, Math.min(2000, Number(options.maxMessages || 200)))
         try {
             const peer = await user.getInputEntity(returnBigInt(chatId))
-            const collected: number[] = []
+            const collected: TelegramHistoryEntry[] = []
             const seen = new Set<number>()
             let offsetId = 0
             while (collected.length < maxMessages) {
+                const batchLimit = Math.min(100, Math.max(20, maxMessages - collected.length + 10))
                 const batch: any[] = await user.getMessages(peer, {
-                    limit: 100,
+                    limit: batchLimit,
                     ...(offsetId > 0 ? {offsetId} : {}),
                     ...(afterMsgId > 0 ? {minId: afterMsgId} : {}),
                     ...(threadId ? {replyTo: threadId} : {}),
@@ -411,18 +419,31 @@ export class GramJsChatForumTelegram implements ChatForumTelegram {
                     if (msg instanceof Api.MessageService || msg?.className === 'MessageService' || msg?.action) continue
                     if (!seen.has(id)) {
                         seen.add(id)
-                        collected.push(id)
+                        const rawDate = Number(msg?.date || 0)
+                        collected.push({
+                            id,
+                            date: Number.isFinite(rawDate) && rawDate > 0 ? rawDate : 0,
+                        })
+                        if (collected.length >= maxMessages) break
                     }
                 }
-                if (!Number.isFinite(minInBatch) || minInBatch <= afterMsgId + 1 || batch.length < 100) break
+                if (!Number.isFinite(minInBatch) || minInBatch <= afterMsgId + 1 || batch.length < batchLimit) break
                 if (offsetId > 0 && minInBatch >= offsetId) break
                 offsetId = minInBatch
             }
-            collected.sort((a, b) => a - b)
+            collected.sort((a, b) => a.id - b.id)
             return collected
         } catch {
             return undefined
         }
+    }
+
+    async listMessageIds(
+        chatId: number,
+        options: {afterMsgId?: number; threadId?: number; maxMessages?: number} = {},
+    ): Promise<number[] | undefined> {
+        const entries = await this.listMessages(chatId, options)
+        return entries ? entries.map(e => e.id) : undefined
     }
 
     async getLatestMessageId(chatId: number, threadId?: number): Promise<number | undefined> {

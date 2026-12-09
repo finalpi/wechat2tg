@@ -686,3 +686,80 @@ test('Bidirectional Telegram-history round-trip (Group -> Topic -> Group -> Topi
     assert.equal(batchBack.failedGroups, 0)
     assert.equal(batchBack.completedGroups, 3)
 })
+
+test('Safe anti-flood migration caps to recent 50 messages, splits time clusters, emits original send-time dividers, and uses forwardMessages', async t => {
+    const {
+        DEFAULT_MIGRATION_LIMIT,
+        formatTimeClusterHeader,
+        groupEntriesByTimeWindow,
+    } = require('../dist/service/ForumMigrationService')
+    assert.equal(DEFAULT_MIGRATION_LIMIT, 50)
+
+    const t1 = Math.floor(new Date('2026-12-08T10:00:00+08:00').getTime() / 1000)
+    const t2 = Math.floor(new Date('2026-12-08T10:15:00+08:00').getTime() / 1000)
+    const t3 = Math.floor(new Date('2026-12-09T09:00:00+08:00').getTime() / 1000)
+
+    const clusters = groupEntriesByTimeWindow([
+        {id: 1, date: t1},
+        {id: 2, date: t2},
+        {id: 3, date: t3},
+    ])
+    assert.equal(clusters.length, 2)
+    assert.deepEqual(clusters[0].map(c => c.id), [1, 2])
+    assert.deepEqual(clusters[1].map(c => c.id), [3])
+    assert.match(formatTimeClusterHeader(clusters[0]), /<i>🕒 2026-12-08 \d\d:\d\d ~ \d\d:\d\d<\/i>/)
+    assert.match(formatTimeClusterHeader(clusters[1]), /<i>🕒 2026-12-09 \d\d:\d\d<\/i>/)
+
+    // End-to-end test: 80 unsynced messages in a group -> capped to most recent 50,
+    // emits silent time dividers, prefers forwardMessages, and advances watermark past dividers!
+    const {ds} = await createTempDb(t)
+    const bigChatId = -1001000009999
+    const eightyEntries = Array.from({length: 80}, (_, idx) => ({
+        id: idx + 1,
+        date: idx < 40 ? t1 + idx * 10 : t3 + (idx - 40) * 10,
+    }))
+    const tg = createFakeForumTelegram()
+    tg.listMessages = async (_chatId, opts = {}) => {
+        const after = opts.afterMsgId || 0
+        return eightyEntries.filter(e => e.id > after)
+    }
+    const forumSvc = new ChatForumService(new TypeOrmChatForumStorage(() => ds), tg, async () => 'unified', async () => undefined)
+    const bgRepo = ds.getRepository(BindGroup)
+    await bgRepo.save(Object.assign(new BindGroup(), {
+        wxId: 'wxid_big', chatId: bigChatId, name: '大历史群', type: 1, isReceive: true, isForwardOthers: false,
+    }))
+
+    const dividers = []
+    const forwards = []
+    let nextId = 5000
+    const migration = ForumMigrationService.fromDataSource(() => ds, {
+        listLegacyGroups: async () => bgRepo.find(),
+        getLegacyGroupByWxId: async wxId => (await bgRepo.findOneBy({wxId})) ?? undefined,
+        saveLegacyGroup: async g => bgRepo.save(g),
+        isManagedForum: async id => forumSvc.isManagedForum(id),
+        forumService: forumSvc,
+        paceMs: 0,
+        sleep: async () => undefined,
+        telegram: {
+            sendTimeDivider: async (_target, html) => { dividers.push(html); return ++nextId },
+            forwardMessages: async (_target, _from, ids) => { forwards.push([...ids]); return ids.map(() => ++nextId) },
+            forwardMessage: async () => ++nextId,
+            copyMessages: async () => { throw new Error('should prefer forwardMessages') },
+            copyMessage: async () => ++nextId,
+        },
+    })
+
+    const res = await migration.foldGroupToTopic('wxid_big', {copyDelta: true, archiveGroup: true})
+    assert.equal(res.copiedMessages, 50)
+    // Must take the MOST RECENT 50 messages (31..80), never 1..50!
+    assert.equal(forwards[0][0], 31)
+    assert.equal(forwards.at(-1).at(-1), 80)
+    // Must emit time dividers for both 2026-12-08 (31..40) and 2026-12-09 (41..80)!
+    assert.ok(dividers.length >= 2)
+    assert.ok(dividers.some(d => d.includes('2026-12-08')))
+    assert.ok(dividers.some(d => d.includes('2026-12-09')))
+    // Verify topic watermark >= latest forwarded/divider ID so dividers NEVER bounce back!
+    const topic = await forumSvc.getTopic('wxid_big')
+    assert.equal(topic.migratedLastMsgId, 80)
+    assert.equal(topic.topicLastSyncedMsgId, nextId)
+})

@@ -5621,8 +5621,8 @@ export class TelegramBotClient extends AbstractClient {
         }
 
         const footer = envLocked
-            ? '当前由环境变量 FORUM_TOPICS_MODE 锁定；支持双向增量迁移与话题内 /popout、群内 /fold 共存切换。'
-            : '以 Telegram 实际历史为准支持双向零重复增量同步；话题内发 /popout 可提取独立群，独立群发 /fold 可收入话题。'
+            ? '当前由环境变量 FORUM_TOPICS_MODE 锁定；为防 TG 群频控，批量推荐「仅归档旧群」，同步默认仅搬运最近 50 条并附带原发送时间。'
+            : '为防 TG 群频控（~20条/分），批量推荐零复制「仅归档旧群」并保留直达链接；同步默认仅搬运最近 50 条并附带原发送时间。'
         const richHtml = buildRichTableCardHtml(rows, {
             title: '话题聚合模式（Forum Topics）',
             subtitle: mode === 'off' ? '未开启' : '运行中',
@@ -5637,8 +5637,8 @@ export class TelegramBotClient extends AbstractClient {
         const keyboard: Array<Array<{text: string; callback_data?: string; url?: string; style?: 'primary' | 'success' | 'danger'}>> = []
         if (!envLocked && !activeProgress.running) {
             keyboard.push([
-                {text: `${mode === 'off' ? '✓ ' : ''}关闭`, callback_data: 'fm:mode:off'},
-                {text: `${mode === 'categorized' ? '✓ ' : ''}分类 3 大群`, callback_data: 'fm:mode:categorized'},
+                {text: `${mode === 'off' ? '✓ ' : ''}独立群`, callback_data: 'fm:mode:off'},
+                {text: `${mode === 'categorized' ? '✓ ' : ''}分类 3 群`, callback_data: 'fm:mode:categorized'},
                 {text: `${mode === 'unified' ? '✓ ' : ''}单一总群`, callback_data: 'fm:mode:unified'},
             ])
         }
@@ -5650,23 +5650,21 @@ export class TelegramBotClient extends AbstractClient {
         } else {
             if (mode !== 'off' && legacyCount > 0) {
                 keyboard.push([
-                    {text: '旧群 → 话题（同步历史）', callback_data: 'fm:migrate', style: 'primary'},
-                    {text: '同步并归档旧群', callback_data: 'fm:migrate_archive'},
+                    {text: '仅归档旧群（零风控推荐）', callback_data: 'fm:archive_only', style: 'primary'},
+                ])
+                keyboard.push([
+                    {text: '同步最近50条 → 话题', callback_data: 'fm:migrate'},
+                    {text: '同步50条并归档', callback_data: 'fm:migrate_archive'},
                 ])
             }
-            const secondaryRow: Array<{text: string; callback_data: string; style?: 'primary' | 'success' | 'danger'}> = []
             if (readyTopics.length > 0) {
-                secondaryRow.push({
-                    text: '话题 → 独立群（同步回群）',
-                    callback_data: 'fm:migrate_t2g',
-                    ...(mode === 'off' ? {style: 'primary' as const} : {}),
-                })
-            }
-            if (mode !== 'off' && legacyCount > 0) {
-                secondaryRow.push({text: '仅归档旧群（不复制）', callback_data: 'fm:archive_only'})
-            }
-            if (secondaryRow.length > 0) {
-                keyboard.push(secondaryRow)
+                keyboard.push([
+                    {
+                        text: '同步最近50条 → 独立群',
+                        callback_data: 'fm:migrate_t2g',
+                        ...(mode === 'off' ? {style: 'primary' as const} : {}),
+                    },
+                ])
             }
             keyboard.push([
                 {text: '刷新状态', callback_data: 'fm:refresh'},
@@ -5748,8 +5746,8 @@ export class TelegramBotClient extends AbstractClient {
             {label: '同步水位', value: topic?.migratedLastMsgId ? `原群已同步至 #${topic.migratedLastMsgId}` : (hasLegacy ? '未复制旧群历史（免存两份）' : '新会话')},
         ]
         const footer = hasLegacy
-            ? '提取为独立群会自动取消归档原群，仅把本话题新增消息增量同步回去（零重复）；也可直接跳去原归档群看历史。'
-            : '提取为独立群会新建专属私人群组并同步本话题 Telegram 历史，支持与全局话题模式共存。'
+            ? '提取为独立群会自动取消归档原群，同步默认仅搬运最近 50 条新增消息并附带原发送时间（防频控、零重复）；也可零复制直接切回。'
+            : '提取为独立群会新建专属私人群组并同步本话题最近 50 条消息（附带原发送时间），与全局话题模式共存。'
         const richHtml = buildRichTableCardHtml(rows, {title: '话题 ↔ 独立群切换', subtitle: displayName, footer})
         const html = [
             '<b>话题 ↔ 独立群切换</b>',
@@ -5758,12 +5756,12 @@ export class TelegramBotClient extends AbstractClient {
         ].join('\n')
 
         const keyboard: Array<Array<{text: string; callback_data?: string; url?: string; style?: 'primary' | 'success' | 'danger'}>> = [
-            [{text: '提取为独立群（同步增量消息）', callback_data: 'fm:pop:sync', style: 'primary'}],
+            [{text: '提取为独立群（同步最近50条·带时间）', callback_data: 'fm:pop:sync', style: 'primary'}],
         ]
         if (hasLegacy) {
             keyboard.push([
-                {text: '仅切回原群（不复制）', callback_data: 'fm:pop:link'},
-                {text: '拉取原群历史到此话题', callback_data: 'fm:pull:g2t'},
+                {text: '仅切回原群（零复制）', callback_data: 'fm:pop:link'},
+                {text: '拉取原群最近50条', callback_data: 'fm:pull:g2t'},
             ])
         }
         if (legacyLink) {
@@ -5791,7 +5789,7 @@ export class TelegramBotClient extends AbstractClient {
         ]
         const footer = mode === 'off'
             ? '先在 Bot 私聊发送 /forum 开启话题聚合模式后，即可将本群收进话题。'
-            : '收入话题时可选「同步增量历史」或「不复制历史（仅归档本群并留直达链接，免存两份）」。'
+            : '推荐「零复制仅归档」（防频控、原群保留直达链接）；如需带上下文，可选「同步最近 50 条并附带原发送时间」。'
         const richHtml = buildRichTableCardHtml(rows, {title: '独立群 ↔ 话题切换', subtitle: displayName, footer})
         const html = [
             '<b>独立群 ↔ 话题切换</b>',
@@ -5801,8 +5799,8 @@ export class TelegramBotClient extends AbstractClient {
 
         const keyboard: Array<Array<{text: string; callback_data?: string; url?: string; style?: 'primary' | 'success' | 'danger'}>> = []
         if (mode !== 'off') {
-            keyboard.push([{text: '收入话题并归档本群（同步增量）', callback_data: 'fm:fold:sync', style: 'primary'}])
-            keyboard.push([{text: '仅切入话题并归档（不复制历史）', callback_data: 'fm:fold:link'}])
+            keyboard.push([{text: '仅切入话题并归档（零复制推荐）', callback_data: 'fm:fold:link', style: 'primary'}])
+            keyboard.push([{text: '收入话题并同步最近50条（带时间）', callback_data: 'fm:fold:sync'}])
         }
         if (topicLink) {
             keyboard.push([{text: '打开对应话题', url: topicLink}])

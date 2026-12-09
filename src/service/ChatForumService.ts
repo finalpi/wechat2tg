@@ -8,6 +8,7 @@ import {
     type ChatForumStorage,
     type ChatForumTelegram,
     type ChatForumTopicUpdates,
+    type TelegramHistoryEntry,
     GramJsChatForumTelegram,
     TypeOrmChatForumStorage,
 } from './ChatForumAdapters'
@@ -338,12 +339,30 @@ export class ChatForumService {
         return false
     }
 
+    async listTelegramMessages(
+        chatId: number,
+        options?: {afterMsgId?: number; threadId?: number; maxMessages?: number},
+    ): Promise<TelegramHistoryEntry[] | undefined> {
+        if (typeof this.telegram.listMessages === 'function') {
+            return this.telegram.listMessages(chatId, options)
+        }
+        if (typeof this.telegram.listMessageIds === 'function') {
+            const ids = await this.telegram.listMessageIds(chatId, options)
+            return ids ? ids.map(id => ({id, date: 0})) : undefined
+        }
+        return undefined
+    }
+
     async listTelegramMessageIds(
         chatId: number,
         options?: {afterMsgId?: number; threadId?: number; maxMessages?: number},
     ): Promise<number[] | undefined> {
         if (typeof this.telegram.listMessageIds === 'function') {
             return this.telegram.listMessageIds(chatId, options)
+        }
+        if (typeof this.telegram.listMessages === 'function') {
+            const entries = await this.telegram.listMessages(chatId, options)
+            return entries ? entries.map(e => e.id) : undefined
         }
         return undefined
     }

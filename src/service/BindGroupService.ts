@@ -159,14 +159,6 @@ export class BindGroupService {
             if (legacy?.preferStandalone) return legacy
             const isRoom = options.type === 1 || wxId.endsWith('@chatroom')
             const autoCreate = options.autoCreate ?? config.AUTO_CREATE_GROUPS
-            if (!isRoom && wxId !== 'app') {
-                const existingOfficial = await OfficialAccountForumService.getInstance()
-                    .forWechat(wxId, name, legacy ? {isReceive: legacy.isReceive, isForwardOthers: legacy.isForwardOthers} : undefined)
-                    .catch(() => undefined)
-                if (existingOfficial) {
-                    return Object.assign(new BindGroup(), existingOfficial, {forumCategory: 'official' as const})
-                }
-            }
             const topic = await chatForum.forWechat(wxId, name, {
                 type: isRoom ? 1 : 0,
                 official: options.official,
@@ -180,20 +172,8 @@ export class BindGroupService {
             return legacy
         }
 
-        // Legacy standalone mode (with optional Official Account Topics).
-        // These are group/synthetic destinations, not contacts requiring VerifyFlag.
-        if (wxId.endsWith('@chatroom') || wxId === 'app') return legacy
-        try {
-            const topic = await OfficialAccountForumService.getInstance().forWechat(wxId, name, legacy ? {
-                isReceive: legacy.isReceive, isForwardOthers: legacy.isForwardOthers
-            } : undefined)
-            return topic ? Object.assign(new BindGroup(), topic, {forumCategory: 'official' as const}) : legacy
-        } catch (error: any) {
-            // Unknown is not personal. Preserve an explicitly existing destination while
-            // metadata is unavailable, but never create a new group or guess a topic.
-            if (error?.code === 'contactClassificationUnavailable' && legacy) return legacy
-            throw error
-        }
+        // Standalone group mode: contacts, groups, and official accounts all follow standalone groups.
+        return legacy
     }
 
     async resolveTelegram(chatId: number, threadId?: number): Promise<BindGroup | undefined> {
