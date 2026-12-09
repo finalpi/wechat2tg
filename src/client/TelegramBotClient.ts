@@ -321,6 +321,7 @@ export class TelegramBotClient extends AbstractClient {
         this.telegramMessageQueue.push(item)
         // Media stays ordered without holding up later text in the same chat.
         const chat = item.message.chatId ?? 0
+        if (chat) this.recordGroupActivity(chat)
         const kind = item.message.type === 1 || item.message.redPacket?.coverUrl || item.message.articles?.some(article=>article.coverUrl) ? 'media' : item.message.type === 6 ? 'recall' : 'message'
         const chatKey = `${chat}:${kind}`
         // A recall must follow earlier deliveries, but must not hold later text.
@@ -1716,8 +1717,8 @@ export class TelegramBotClient extends AbstractClient {
             }
         })
 
-        bot.action(/^gm:(remark|name|nick|refresh|cancel)$/, async ctx => {
-            await this.handleGroupPanelCallback(ctx, ctx.match[1] as 'remark' | 'name' | 'nick' | 'refresh' | 'cancel')
+        bot.action(/^gm:(at|remark|name|nick|refresh|cancel)$/, async ctx => {
+            await this.handleGroupPanelCallback(ctx, ctx.match[1] as 'at' | 'remark' | 'name' | 'nick' | 'refresh' | 'cancel')
         })
 
         bot.action(/^atpc$/, async ctx => {
@@ -1921,7 +1922,43 @@ export class TelegramBotClient extends AbstractClient {
 
     private lastActiveGroupChatId?: number
 
+    private recentGroupActivity?: Map<number, number>
+
+    private recentGroupActivityHydrated = false
+
     private inlineQuerySeq = 0
+
+    private recordGroupActivity(chatId?: number, timestamp = Date.now()) {
+        if (typeof chatId !== 'number' || !Number.isSafeInteger(chatId) || chatId === 0) return
+        this.lastActiveGroupChatId = chatId
+        this.recentGroupActivity ??= new Map()
+        const prev = this.recentGroupActivity.get(chatId) ?? 0
+        if (timestamp >= prev) {
+            this.recentGroupActivity.set(chatId, timestamp)
+        }
+        while (this.recentGroupActivity.size > 200) {
+            const oldest = this.recentGroupActivity.keys().next().value
+            if (oldest === undefined) break
+            this.recentGroupActivity.delete(oldest)
+        }
+    }
+
+    private async ensureRecentGroupActivity(): Promise<Map<number, number>> {
+        this.recentGroupActivity ??= new Map()
+        if (!this.recentGroupActivityHydrated) {
+            this.recentGroupActivityHydrated = true
+            try {
+                const latest = await MessageService.getInstance().listLatestActivityByChat()
+                for (const [chatId, ts] of latest) {
+                    const prev = this.recentGroupActivity.get(chatId) ?? 0
+                    if (ts > prev) this.recentGroupActivity.set(chatId, ts)
+                }
+            } catch {
+                // Best-effort DB hydration; live activity map still tracks ongoing chats.
+            }
+        }
+        return this.recentGroupActivity
+    }
 
     private pendingAtPickers?: Map<string, {
         chatId: number
@@ -1959,6 +1996,7 @@ export class TelegramBotClient extends AbstractClient {
         all: boolean
         displayLabels: string[]
         panelMessageId?: number
+        ticketId?: string
         expiresAt: number
     }>
 
@@ -2032,7 +2070,7 @@ export class TelegramBotClient extends AbstractClient {
             const chatId = ctx.chat.id
             const exist = await this.bindGroupService.resolveTelegram(chatId, this.currentThread(ctx))
             if (exist?.type === 1 && exist.wxId?.endsWith('@chatroom')) {
-                this.lastActiveGroupChatId = chatId
+                this.recordGroupActivity(chatId)
             }
             // 处理等待用户输入的指令
             if (await this.dealWithCommand(ctx, rawText)) {
@@ -3436,18 +3474,29 @@ export class TelegramBotClient extends AbstractClient {
             ? `<b>选择要 @ 的群成员</b>（筛选：<code>${FormatUtils.escapeHtml(state.query)}</code>，共 ${state.members.length} 人）`
             : `<b>选择要 @ 的群成员</b>（共 ${state.members.length} 人，支持多选）`
         const selectedLine = chosenNames.length
-            ? `\n已选：<code>${FormatUtils.escapeHtml(chosenNames.join(' '))}</code>`
-            : '\n点击成员勾选后，点「✍️ 选好了，输入消息」发送内容。'
+            ? `\n已选：<code>${FormatUtils.escapeHtml(chosenNames.join(' '))}</code>\n<i>直接发送消息内容即可（可继续点选更多人，发送 /cancel 取消）。</i>`
+            : '\n<i>点选 1 位或多位成员后，直接发送消息内容即可（无需点确认）。</i>'
         return {
             html: `${header}${selectedLine}`,
             reply_markup: {inline_keyboard: rows},
         }
     }
 
-    private async openAtPicker(ctx: Context, wxId: string, members: GroupMember[], query: string, replyOpts: any, bindGroupId?: number) {
+    private async openAtPicker(
+        ctx: Context,
+        wxId: string,
+        members: GroupMember[],
+        query: string,
+        _replyOpts: any,
+        bindGroupId?: number,
+        options?: {preselectedWxIds?: string[]; editMessageId?: number},
+    ) {
         this.pendingAtPickers ??= new Map()
         this.prunePendingAtState()
         const ticketId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`
+        const preselected = new Set<string>(
+            (options?.preselectedWxIds || []).filter(id => members.some(m => m.wxId === id)).slice(0, 20),
+        )
         const state = {
             chatId: ctx.chat.id,
             threadId: this.currentThread(ctx),
@@ -3455,13 +3504,33 @@ export class TelegramBotClient extends AbstractClient {
             bindGroupId,
             query,
             members,
-            selected: new Set<string>(),
+            selected: preselected,
             page: 0,
             expiresAt: Date.now() + 10 * 60 * 1000,
         }
         this.pendingAtPickers.set(ticketId, state)
         const card = this.buildAtPickerCard(ticketId, state)
-        await deliverRichCard(ctx, card, {threadId: state.threadId})
+        const delivered = await deliverRichCard(ctx, card, {
+            threadId: state.threadId,
+            ...(options?.editMessageId ? {edit: true, messageId: options.editMessageId} : {}),
+        })
+        if (preselected.size > 0) {
+            const chosenLabels = members.filter(m => preselected.has(m.wxId)).map(m => `@${m.name}`)
+            this.pendingAtPrompts ??= new Map()
+            this.pendingAtPrompts.set(this.followPromptKey(ctx), {
+                chatId: state.chatId,
+                threadId: state.threadId,
+                wxId: state.wxId,
+                members: state.members,
+                selectedWxIds: [...preselected],
+                all: false,
+                displayLabels: chosenLabels,
+                panelMessageId: delivered.messageId ?? options?.editMessageId,
+                ticketId,
+                expiresAt: state.expiresAt,
+            })
+        }
+        return {ticketId, messageId: delivered.messageId ?? options?.editMessageId}
     }
 
     private buildAtDisambiguationCard(ticketId: string, token: string, candidates: GroupMember[]) {
@@ -3563,6 +3632,7 @@ export class TelegramBotClient extends AbstractClient {
             await ctx.reply('请在已绑定的微信群聊中使用 /at。', replyOpts)
             return
         }
+        this.recordGroupActivity(ctx.chat.id)
 
         const selfWxId = wxClient.wxInfo?.wxid || ''
         const replyToId = Number((ctx.message as any)?.reply_to_message?.message_id || 0)
@@ -3714,8 +3784,13 @@ export class TelegramBotClient extends AbstractClient {
 
         if (/^\/cancel(?:@[a-zA-Z0-9_]+)?$/i.test(trimmed)) {
             this.pendingAtPrompts.delete(key)
+            if (pending.ticketId) this.pendingAtPickers?.delete(pending.ticketId)
             if (pending.panelMessageId) {
-                await ctx.telegram.editMessageText(pending.chatId, pending.panelMessageId, undefined, '已取消 @ 群成员。').catch(() => undefined)
+                await deliverRichCard(ctx, {html: '已取消 @ 群成员。'}, {
+                    edit: true,
+                    messageId: pending.panelMessageId,
+                    threadId,
+                }).catch(() => undefined)
             } else {
                 await ctx.reply('已取消 @ 群成员。', replyOpts)
             }
@@ -3723,10 +3798,12 @@ export class TelegramBotClient extends AbstractClient {
         }
         if (trimmed.startsWith('/')) {
             this.pendingAtPrompts.delete(key)
+            if (pending.ticketId) this.pendingAtPickers?.delete(pending.ticketId)
             return false
         }
 
         this.pendingAtPrompts.delete(key)
+        if (pending.ticketId) this.pendingAtPickers?.delete(pending.ticketId)
         const entities = 'entities' in ctx.message && Array.isArray((ctx.message as any).entities) ? (ctx.message as any).entities : undefined
         const restored = await this.restoreIncomingEmoji(rawText, entities, ctx as any)
         const payload = buildWechatMentionPayload(pending.members, pending.selectedWxIds, pending.all, restored)
@@ -3735,7 +3812,11 @@ export class TelegramBotClient extends AbstractClient {
         if (pending.panelMessageId) {
             const preview = restored.trim().slice(0, 80)
             const summary = `✅ 已发送给 <b>${FormatUtils.escapeHtml(payload.displayLabels.join(' '))}</b>${preview ? `：${FormatUtils.escapeHtml(preview)}` : ''}`
-            await ctx.telegram.editMessageText(pending.chatId, pending.panelMessageId, undefined, summary, {parse_mode: 'HTML'}).catch(() => undefined)
+            await deliverRichCard(ctx, {html: summary}, {
+                edit: true,
+                messageId: pending.panelMessageId,
+                threadId,
+            }).catch(() => undefined)
         }
         return true
     }
@@ -3762,9 +3843,36 @@ export class TelegramBotClient extends AbstractClient {
             state.selected.add(member.wxId)
         }
         state.expiresAt = Date.now() + 10 * 60 * 1000
+        const key = this.followPromptKey(ctx)
+        const panelMessageId = Number((ctx.callbackQuery as any)?.message?.message_id || 0) || undefined
+        if (state.selected.size > 0) {
+            const chosenLabels = state.members
+                .filter(m => state.selected.has(m.wxId))
+                .map(m => `@${m.name}`)
+            this.pendingAtPrompts ??= new Map()
+            this.pendingAtPrompts.set(key, {
+                chatId: state.chatId,
+                threadId: state.threadId,
+                wxId: state.wxId,
+                members: state.members,
+                selectedWxIds: [...state.selected],
+                all: false,
+                displayLabels: chosenLabels,
+                panelMessageId,
+                ticketId,
+                expiresAt: state.expiresAt,
+            })
+        } else {
+            const existing = this.pendingAtPrompts?.get(key)
+            if (existing?.ticketId === ticketId) {
+                this.pendingAtPrompts?.delete(key)
+            }
+        }
         const card = this.buildAtPickerCard(ticketId, state)
         await deliverRichCard(ctx, card, {edit: true})
-        await ctx.answerCbQuery().catch(() => undefined)
+        await ctx.answerCbQuery(
+            state.selected.size > 0 ? `已选 ${state.selected.size} 人，直接发消息即可` : '已取消选择',
+        ).catch(() => undefined)
     }
 
     private async handleAtPickerPage(ctx: Context, ticketId: string, page: number) {
@@ -3848,7 +3956,11 @@ export class TelegramBotClient extends AbstractClient {
     private async handleAtCancel(ctx: Context, ticketId: string) {
         this.pendingAtPickers?.delete(ticketId)
         this.pendingAtDisambiguations?.delete(ticketId)
-        await ctx.editMessageText('已取消 @ 群成员。').catch(() => undefined)
+        const key = this.followPromptKey(ctx)
+        if (this.pendingAtPrompts?.get(key)?.ticketId === ticketId) {
+            this.pendingAtPrompts.delete(key)
+        }
+        await deliverRichCard(ctx, {html: '已取消 @ 群成员。'}, {edit: true}).catch(() => undefined)
         await ctx.answerCbQuery('已取消').catch(() => undefined)
     }
 
@@ -4322,13 +4434,15 @@ export class TelegramBotClient extends AbstractClient {
 
             const allBindings = await this.bindGroupService.getAll()
             if (isStale()) return
+            const recentActivity = await this.ensureRecentGroupActivity()
+            if (isStale()) return
             const rooms: InlineBoundRoom[] = (allBindings || [])
                 .filter(b => b && b.type === 1 && typeof b.wxId === 'string' && b.wxId.endsWith('@chatroom'))
                 .map(b => ({id: b.id, chatId: b.chatId, wxId: b.wxId, name: b.name || b.wxId, alias: b.alias || ''}))
 
-            // Bare "#" immediately lists bound rooms with zero WeChat API round-trips so users can pick a #id quickly.
+            // Bare "#" immediately lists bound rooms sorted by most recent chat activity (zero WeChat API round-trips).
             if (rawQuery.trim() === '#') {
-                const ordered = resolveInlineTargetRooms(rooms, undefined, this.lastActiveGroupChatId)
+                const ordered = resolveInlineTargetRooms(rooms, undefined, recentActivity)
                 await answer(ordered.length ? buildRoomListInlineResults(ordered) : [{
                     type: 'article',
                     id: 'no-bound-rooms',
@@ -4344,7 +4458,7 @@ export class TelegramBotClient extends AbstractClient {
             }
 
             const parsed = parseInlineQuery(rawQuery)
-            const targets = resolveInlineTargetRooms(rooms, parsed.groupRef, this.lastActiveGroupChatId)
+            const targets = resolveInlineTargetRooms(rooms, parsed.groupRef, recentActivity)
 
             if (parsed.kind === 'group_remark' || parsed.kind === 'group_name' || parsed.kind === 'group_nick') {
                 await answer(buildGroupManageInlineResults(parsed.kind, targets, parsed.value, parsed.groupRef), targets.length)
@@ -4367,10 +4481,10 @@ export class TelegramBotClient extends AbstractClient {
             }
 
             const lockedSingleRoom = Boolean(parsed.groupRef && targets.length === 1)
-            const activeRoomFirst = !parsed.groupRef && !parsed.rawText
-                && this.lastActiveGroupChatId !== undefined
-                && targets[0]?.chatId === this.lastActiveGroupChatId
-            let roomSlice = lockedSingleRoom || activeRoomFirst
+            const hasTopRecentRoom = !parsed.groupRef && !parsed.rawText
+                && targets[0] !== undefined
+                && ((recentActivity.get(targets[0].chatId) ?? 0) > 0 || targets[0].chatId === this.lastActiveGroupChatId)
+            let roomSlice = lockedSingleRoom || hasTopRecentRoom
                 ? targets.slice(0, 1)
                 : targets.slice(0, 3)
             let effectiveQuery = parsed.rawText
@@ -4438,11 +4552,13 @@ export class TelegramBotClient extends AbstractClient {
                 await ctx.reply('⚠️ 该 @ 目标不属于当前绑定的微信群，已取消发送。', replyOpts)
                 return true
             }
-            this.lastActiveGroupChatId = ctx.chat.id
+            this.recordGroupActivity(ctx.chat.id)
             const promptKey = this.followPromptKey(ctx)
 
             // If user already typed message text in inline query (`@bot #12 张 帮我看下`), send immediately.
             if (action.body) {
+                const oldPrompt = this.pendingAtPrompts?.get(promptKey)
+                if (oldPrompt?.ticketId) this.pendingAtPickers?.delete(oldPrompt.ticketId)
                 this.pendingAtPrompts?.delete(promptKey)
                 this.dispatchWechatMentionMessage(
                     ctx.chat.id,
@@ -4455,12 +4571,16 @@ export class TelegramBotClient extends AbstractClient {
                 return true
             }
 
-            // User picked a member without message body yet -> stage in pendingAtPrompts and wait for text!
+            // Clean up the empty intermediate via_bot @name bubble (best effort).
+            const viaMsgId = Number(msg.message_id || 0)
+            if (viaMsgId > 0 && typeof ctx.telegram?.deleteMessage === 'function') {
+                await ctx.telegram.deleteMessage(ctx.chat.id, viaMsgId).catch(() => undefined)
+            }
+
             this.pendingAtPrompts ??= new Map()
             this.prunePendingAtState()
             const isAll = action.targetWxId === 'notify@all'
             const cleanName = action.mentionLabel.replace(/^@/, '').trim() || (isAll ? '所有人' : action.targetWxId)
-            const label = isAll ? '@所有人' : `@${cleanName}`
             const targetMember: GroupMember = {
                 wxId: action.targetWxId,
                 name: cleanName,
@@ -4468,83 +4588,46 @@ export class TelegramBotClient extends AbstractClient {
                 displayName: cleanName,
                 hasAvatar: false,
             }
-
             const existing = this.pendingAtPrompts.get(promptKey)
-            let members: GroupMember[]
-            let selectedWxIds: string[]
-            let all: boolean
-            let displayLabels: string[]
-            let panelMessageId: number | undefined
 
-            if (existing && existing.wxId === bound.wxId) {
-                panelMessageId = existing.panelMessageId
-                if (isAll) {
-                    members = existing.members
-                    selectedWxIds = []
-                    all = true
-                    displayLabels = ['@所有人']
-                } else {
-                    members = existing.members.some(m => m.wxId === targetMember.wxId)
-                        ? existing.members
-                        : [...existing.members, targetMember]
-                    selectedWxIds = existing.selectedWxIds.includes(action.targetWxId)
-                        ? existing.selectedWxIds
-                        : [...existing.selectedWxIds, action.targetWxId]
-                    all = false
-                    displayLabels = existing.all
-                        ? [label]
-                        : (existing.displayLabels.includes(label) ? existing.displayLabels : [...existing.displayLabels, label])
-                }
-            } else {
-                members = isAll ? [] : [targetMember]
-                selectedWxIds = isAll ? [] : [action.targetWxId]
-                all = isAll
-                displayLabels = [label]
-            }
-
-            const prefix = inlineRoomPrefix(bound.id, bound.wxId)
-            const promptMarkup = {
-                inline_keyboard: [[
-                    ...(prefix && !all ? [{text: '➕ 继续 @ 其他人', switch_inline_query_current_chat: `${prefix} `}] : []),
-                    {text: '❌ 取消', callback_data: 'atpc'},
-                ]],
-            }
-            const promptHtml = `已选择 <b>${FormatUtils.escapeHtml(displayLabels.join(' '))}</b>，请直接发送消息内容（发送 <code>/cancel</code> 取消）。`
-
-            // Clean up the empty intermediate via_bot @name bubble (best effort).
-            const viaMsgId = Number(msg.message_id || 0)
-            if (viaMsgId > 0 && typeof ctx.telegram?.deleteMessage === 'function') {
-                await ctx.telegram.deleteMessage(ctx.chat.id, viaMsgId).catch(() => undefined)
-            }
-
-            let edited = false
-            if (panelMessageId && typeof ctx.telegram?.editMessageText === 'function') {
-                edited = await ctx.telegram.editMessageText(
-                    ctx.chat.id,
-                    panelMessageId,
-                    undefined,
-                    promptHtml,
-                    {parse_mode: 'HTML', reply_markup: promptMarkup},
-                ).then(() => true).catch(() => false)
-            }
-            if (!edited) {
-                const sent = await ctx.reply(promptHtml, {
-                    ...replyOpts,
-                    parse_mode: 'HTML',
-                    reply_markup: promptMarkup,
+            // For individual members, open/update the 1-tap multi-select picker already armed for direct text send!
+            if (!isAll) {
+                const selfWxId = wxClient.wxInfo?.wxid || ''
+                const fetched = await this.getDirectoryMembers().members(bound.wxId).catch(() => [] as GroupMember[])
+                const selectable = memberSelectableList(fetched, selfWxId)
+                const mergedMembers = selectable.some(m => m.wxId === targetMember.wxId)
+                    ? selectable
+                    : [targetMember, ...selectable]
+                const prevSelected = existing && existing.wxId === bound.wxId && !existing.all
+                    ? existing.selectedWxIds
+                    : []
+                const preselectedWxIds = [...new Set([...prevSelected, action.targetWxId])]
+                if (existing?.ticketId) this.pendingAtPickers?.delete(existing.ticketId)
+                await this.openAtPicker(ctx, bound.wxId, mergedMembers, '', replyOpts, bound.id, {
+                    preselectedWxIds,
+                    editMessageId: existing && existing.wxId === bound.wxId ? existing.panelMessageId : undefined,
                 })
-                panelMessageId = (sent as any)?.message_id
+                return true
             }
 
+            // @所有人 -> immediately arm and wait for text
+            if (existing?.ticketId) this.pendingAtPickers?.delete(existing.ticketId)
+            const promptMarkup = {inline_keyboard: [[{text: '❌ 取消', callback_data: 'atpc'}]]}
+            const promptHtml = '📢 已选择 <b>@所有人</b>，请直接发送消息内容（发送 <code>/cancel</code> 取消）。'
+            const delivered = await deliverRichCard(ctx, {html: promptHtml, reply_markup: promptMarkup}, {
+                edit: Boolean(existing?.panelMessageId && existing.wxId === bound.wxId),
+                messageId: existing && existing.wxId === bound.wxId ? existing.panelMessageId : undefined,
+                threadId,
+            })
             this.pendingAtPrompts.set(promptKey, {
                 chatId: ctx.chat.id,
                 threadId,
                 wxId: bound.wxId,
-                members,
-                selectedWxIds,
-                all,
-                displayLabels,
-                panelMessageId,
+                members: [],
+                selectedWxIds: [],
+                all: true,
+                displayLabels: ['@所有人'],
+                panelMessageId: delivered.messageId ?? (existing && existing.wxId === bound.wxId ? existing.panelMessageId : undefined),
                 expiresAt: Date.now() + 10 * 60 * 1000,
             })
             return true
@@ -4692,6 +4775,21 @@ export class TelegramBotClient extends AbstractClient {
             // Fall back to binding metadata.
         }
 
+        let myNick = overrides?.myNick !== undefined ? overrides.myNick : ''
+        if (overrides?.myNick === undefined) {
+            try {
+                const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined
+                const selfWxId = wxClient?.wxInfo?.wxid || ''
+                if (selfWxId) {
+                    const members = await this.getDirectoryMembers().members(roomWxId).catch(() => [] as GroupMember[])
+                    const me = members.find(m => m.wxId === selfWxId)
+                    myNick = String(me?.displayName || '').trim()
+                }
+            } catch {
+                // Best-effort own group nickname lookup.
+            }
+        }
+
         const displayTitle = remark || actualName || roomWxId
         const prefix = inlineRoomPrefix(binding.id, roomWxId)
         const sections: string[] = [
@@ -4703,19 +4801,22 @@ export class TelegramBotClient extends AbstractClient {
         sections.push([
             `群实际名称：<code>${FormatUtils.escapeHtml(actualName || '未命名群聊')}</code>`,
             `群备注：<code>${FormatUtils.escapeHtml(remark || '未设置')}</code>`,
+            `我的群昵称：<code>${FormatUtils.escapeHtml(myNick || '默认微信昵称')}</code>`,
             `微信群 ID：<code>${FormatUtils.escapeHtml(roomWxId)}</code>`,
         ].join('\n'))
-        sections.push('<i>点下方按钮可直接修改，或点「⚡ 快捷 @ 群成员」带当前群参数选人；可将此卡片置顶随时使用。</i>')
+        sections.push('<i>点「👥 点选 @」可多选成员后直接打字发送；也可直接改群备注/群名/群昵称，置顶本卡片随时使用。</i>')
 
         const rows: Array<Array<Record<string, unknown>>> = []
-        if (prefix) {
-            rows.push([{text: '⚡ 快捷 @ 群成员', switch_inline_query_current_chat: `${prefix} `}])
-        }
+        rows.push([
+            {text: '👥 点选 @ 群成员', callback_data: 'gm:at'},
+            ...(prefix ? [{text: '⚡ Inline @', switch_inline_query_current_chat: `${prefix} `}] : []),
+        ])
         rows.push([
             {text: '✏️ 改群备注', callback_data: 'gm:remark'},
             {text: '🏷 改群实际名称', callback_data: 'gm:name'},
         ])
         rows.push([
+            {text: '🪪 改我的群昵称', callback_data: 'gm:nick'},
             {text: '🔄 刷新信息', callback_data: 'gm:refresh'},
         ])
         return {
@@ -4757,7 +4858,7 @@ export class TelegramBotClient extends AbstractClient {
             await ctx.reply('当前聊天不支持群管理面板（请在已绑定的微信群中使用）。', replyOpts)
             return
         }
-        this.lastActiveGroupChatId = ctx.chat.id
+        this.recordGroupActivity(ctx.chat.id)
 
         // Optional direct shorthand: /group name <新群名> | /group remark <新备注> | /group nick <新昵称>
         const args = rawArgs.trim()
@@ -4787,10 +4888,11 @@ export class TelegramBotClient extends AbstractClient {
 
     private async handleGroupPanelCallback(
         ctx: Context,
-        action: 'remark' | 'name' | 'nick' | 'refresh' | 'cancel',
+        action: 'at' | 'remark' | 'name' | 'nick' | 'refresh' | 'cancel',
     ): Promise<void> {
         const threadId = this.currentThread(ctx)
-        if (!TelegramBotClient.getSpyClient('wxClient')?.hasLogin) {
+        const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined
+        if (!wxClient?.hasLogin) {
             await ctx.answerCbQuery(this.i18n.t('login.please_login_wx'), {show_alert: true}).catch(() => undefined)
             return
         }
@@ -4799,8 +4901,27 @@ export class TelegramBotClient extends AbstractClient {
             await ctx.answerCbQuery('当前聊天未绑定微信群', {show_alert: true}).catch(() => undefined)
             return
         }
-        this.lastActiveGroupChatId = ctx.chat.id
+        this.recordGroupActivity(ctx.chat.id)
         const key = this.followPromptKey(ctx)
+        if (action === 'at') {
+            this.pendingGroupManagePrompts?.delete(key)
+            const selfWxId = wxClient.wxInfo?.wxid || ''
+            let members: GroupMember[]
+            try {
+                members = await this.getDirectoryMembers().members(bound.wxId)
+            } catch {
+                await ctx.answerCbQuery('获取群成员失败，请稍后重试', {show_alert: true}).catch(() => undefined)
+                return
+            }
+            const selectable = memberSelectableList(members, selfWxId)
+            if (selectable.length === 0) {
+                await ctx.answerCbQuery('当前群没有其他可 @ 的成员', {show_alert: true}).catch(() => undefined)
+                return
+            }
+            await this.openAtPicker(ctx, bound.wxId, selectable, '', threadId ? {message_thread_id: threadId} : {}, bound.id)
+            await ctx.answerCbQuery('点选成员后直接发消息即可').catch(() => undefined)
+            return
+        }
         if (action === 'cancel' || action === 'refresh') {
             this.pendingGroupManagePrompts?.delete(key)
             const card = await this.buildGroupPanelCard(bound, action === 'refresh' ? '<i>已刷新最新群信息</i>' : undefined)

@@ -86,6 +86,15 @@ test('TelegramInlineService parses #groupRef queries, builds mention/manage card
   ]
   assert.deepEqual(resolveInlineTargetRooms(rooms, '12').map(r => r.wxId), ['12@chatroom'])
   assert.deepEqual(resolveInlineTargetRooms(rooms, undefined, -10012).map(r => r.wxId), ['12@chatroom', '10@chatroom'])
+  // Map of chatId -> timestamp sorts strictly by most recent chat activity descending
+  assert.deepEqual(
+    resolveInlineTargetRooms(rooms, undefined, new Map([[-10010, 2000], [-10012, 1000]])).map(r => r.wxId),
+    ['10@chatroom', '12@chatroom'],
+  )
+  assert.deepEqual(
+    resolveInlineTargetRooms(rooms, undefined, new Map([[-10010, 1000], [-10012, 5000]])).map(r => r.wxId),
+    ['12@chatroom', '10@chatroom'],
+  )
 
   const shortcuts = buildInlineGroupShortcuts(12, '12@chatroom')
   assert.equal(shortcuts[0][0].switch_inline_query_current_chat, '#12 ')
@@ -174,7 +183,10 @@ test('TelegramBotClient handles owner-only inline_query and executes via_bot @me
       '../service/WechatFriendRemarkService': require('../dist/service/WechatFriendRemarkService'),
       '../webui/mentions': {
         createGroupMentionService: () => ({
-          members: async () => [{wxId: 'wxid_z1', name: '张伟', nickname: '阿伟', displayName: '张伟', hasAvatar: false}],
+          members: async () => [
+            {wxId: 'wxid_z1', name: '张伟', nickname: '阿伟', displayName: '张伟', hasAvatar: false},
+            {wxId: 'wxid_ls', name: '李四', nickname: '李四', displayName: '李四', hasAvatar: false},
+          ],
         }),
       },
       '../webui/message-events': {messageEvents: {publish: noop}},
@@ -301,7 +313,13 @@ test('TelegramBotClient handles owner-only inline_query and executes via_bot @me
   })
   assert.match(answered.at(-1).results[0].title, /^#12 /)
 
-  // 6. Bare inline @ selection (without body) waits for follow-up text, supports accumulating multiple @s, then sends combined message
+  // 6. Bare inline @ selection opens 1-tap multi-select picker already armed; tapping another member & sending text works with ZERO Confirm tap!
+  const actionHandlers = []
+  bot.action = (pattern, fn) => actionHandlers.push({pattern, fn})
+  client.onBotAction(bot)
+  const toggleAction = actionHandlers.find(h => typeof h.pattern?.test === 'function' && h.pattern.test('atm:t1:0'))
+  assert.ok(toggleAction, 'atm:* toggle handler must be registered')
+
   await client.handleInlineQuery({
     from: {id: 777},
     inlineQuery: {query: '#12'},
@@ -322,25 +340,24 @@ test('TelegramBotClient handles owner-only inline_query and executes via_bot @me
     reply: async (text, opts) => {sent.push({method: 'reply', args: [text, opts]}); return {message_id: 910}},
   })
   assert.equal(forwarded.length, 1, 'bare inline @ must not immediately send empty mention to WeChat')
-  assert.match(sent.at(-1).args[0], /已选择 <b>@张伟<\/b>，请直接发送消息内容/)
+  const pickerSend = sent.findLast(s => s.method === 'callApi' && (s.args[0] === 'sendMessage' || s.args[0] === 'sendRichMessage'))
+  assert.ok(pickerSend, 'bare inline @ should open multi-select picker card')
+  const pickerMarkup = pickerSend.args[1].reply_markup.inline_keyboard
+  const liSiBtn = pickerMarkup.flat().find(b => String(b.text || '').includes('李四'))
+  assert.ok(liSiBtn, 'other group member should be 1-tap clickable directly on the picker card')
 
-  // Picking a second person before typing accumulates into multi-mention
-  await handlers.get('message:text')({
-    from: {id: 777},
+  // 1-tap 李四 right on the card -> immediately armed with @张伟 @李四 (no Confirm button click!)
+  const matchToggle = liSiBtn.callback_data.match(/^atm:([a-z0-9]+):(\d+)$/)
+  await toggleAction.fn({
     chat: {id: -10012, type: 'supergroup'},
-    botInfo: {id: 100},
+    match: matchToggle,
+    callbackQuery: {message: {message_id: 900, chat: {id: -10012}}},
     telegram,
-    message: {
-      message_id: 511,
-      text: '@李四',
-      via_bot: {id: 100},
-      entities: [{type: 'text_link', offset: 0, length: 3, url: 'https://wx.invalid/at?u=wxid_ls&r=12%40chatroom'}],
-    },
-    reply: async (text, opts) => {sent.push({method: 'reply', args: [text, opts]}); return {message_id: 911}},
+    answerCbQuery: async () => undefined,
   })
-  assert.equal(forwarded.length, 1, 'second bare inline @ must also wait for message body')
+  assert.equal(forwarded.length, 1, 'toggling second member must still wait for message text')
 
-  // Now send the actual message body -> sends combined @张伟 @李四 message with both At wxIds
+  // Directly type and send message body (zero Confirm tap!) -> sends combined @张伟 @李四 with both At wxIds
   client.restoreIncomingEmoji = async t => t
   await handlers.get('message:text')({
     from: {id: 777},
@@ -462,10 +479,12 @@ test('TelegramBotClient /group unified rich-text panel supports inline @ shortcu
   }, '')
   assert.equal(apiCalls[0].method, 'sendRichMessage')
   assert.match(apiCalls[0].payload.rich_message.html, /旧备注 · 微信群管理/)
+  assert.match(apiCalls[0].payload.rich_message.html, /群主昵称/)
   const kb = apiCalls[0].payload.reply_markup.inline_keyboard
-  assert.equal(kb[0][0].switch_inline_query_current_chat, '#12 ')
+  assert.equal(kb[0][0].callback_data, 'gm:at')
+  assert.equal(kb[0][1].switch_inline_query_current_chat, '#12 ')
   assert.deepEqual(Array.from(kb[1], b => b.callback_data), ['gm:remark', 'gm:name'])
-  assert.deepEqual(Array.from(kb[2], b => b.callback_data), ['gm:refresh'])
+  assert.deepEqual(Array.from(kb[2], b => b.callback_data), ['gm:nick', 'gm:refresh'])
 
   // 2. Click gm:remark -> edits same card in-place with cancel button; gm:cancel restores panel
   const cbAnswers = []

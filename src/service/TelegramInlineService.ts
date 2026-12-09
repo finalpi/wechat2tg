@@ -30,6 +30,9 @@ export interface InlineArticleResult {
     title: string
     description?: string
     thumbnail_url?: string
+    reply_markup?: {
+        inline_keyboard: Array<Array<Record<string, unknown>>>
+    }
     input_message_content: {
         message_text: string
         parse_mode: 'HTML'
@@ -62,9 +65,14 @@ export function buildRoomListInlineResults(rooms: InlineBoundRoom[]): InlineArti
             type: 'article',
             id: shortResultId(`roomlist:${room.wxId}`),
             title,
-            description: `继续输入 ${prefix} 选人 @，或 ${prefix} 备注/群名 修改群信息`,
+            description: `按最近聊天排序 · 输入 ${prefix} 选人 @，或点击后一键进入`,
+            reply_markup: {
+                inline_keyboard: [[
+                    {text: '⚡ 进入该群 @ 成员', switch_inline_query_current_chat: `${prefix} `},
+                ]],
+            },
             input_message_content: {
-                message_text: `请继续在输入框输入：<code>${FormatUtils.escapeHtml(prefix)} </code>`,
+                message_text: `<b>${FormatUtils.escapeHtml(roomDisplayTitle(room))}</b>（<code>${FormatUtils.escapeHtml(prefix)}</code>）`,
                 parse_mode: 'HTML',
                 link_preview_options: {is_disabled: true},
             },
@@ -112,10 +120,30 @@ export function parseInlineQuery(rawQuery: string): ParsedInlineQuery {
     return {kind: 'mention', groupRef, rawText: rest}
 }
 
+function sortRoomsByRecentActivity(
+    rooms: InlineBoundRoom[],
+    recentActivity?: Map<number, number> | number,
+): InlineBoundRoom[] {
+    const scoreOf = (chatId: number): number => {
+        if (recentActivity instanceof Map) {
+            return recentActivity.get(chatId) ?? recentActivity.get(Number(chatId)) ?? 0
+        }
+        if (typeof recentActivity === 'number') {
+            return Number(chatId) === recentActivity ? 1 : 0
+        }
+        return 0
+    }
+    return [...rooms].sort((a, b) => {
+        const diff = scoreOf(b.chatId) - scoreOf(a.chatId)
+        if (diff !== 0) return diff
+        return roomDisplayTitle(a).localeCompare(roomDisplayTitle(b), 'zh-CN')
+    })
+}
+
 export function resolveInlineTargetRooms(
     rooms: InlineBoundRoom[],
     groupRef?: string,
-    recentChatId?: number,
+    recentActivity?: Map<number, number> | number,
 ): InlineBoundRoom[] {
     const valid = rooms.filter(r => r && typeof r.wxId === 'string' && r.wxId.endsWith('@chatroom'))
     if (groupRef) {
@@ -124,20 +152,15 @@ export function resolveInlineTargetRooms(
             || r.wxId === groupRef
             || String(r.chatId) === groupRef,
         )
-        if (exact.length > 0) return exact
+        if (exact.length > 0) return sortRoomsByRecentActivity(exact, recentActivity)
         const q = groupRef.toLowerCase()
-        return valid.filter(r =>
+        const fuzzy = valid.filter(r =>
             roomDisplayTitle(r).toLowerCase().includes(q)
             || String(r.name || '').toLowerCase().includes(q),
         )
+        return sortRoomsByRecentActivity(fuzzy, recentActivity)
     }
-    return [...valid].sort((a, b) => {
-        if (recentChatId !== undefined) {
-            if (a.chatId === recentChatId && b.chatId !== recentChatId) return -1
-            if (b.chatId === recentChatId && a.chatId !== recentChatId) return 1
-        }
-        return roomDisplayTitle(a).localeCompare(roomDisplayTitle(b), 'zh-CN')
-    })
+    return sortRoomsByRecentActivity(valid, recentActivity)
 }
 
 export function buildGroupManageInlineResults(

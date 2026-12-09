@@ -82,9 +82,12 @@ async function invokeGroupApi(
         const msg = String(err?.message || '')
         const status = Number(err?.response?.status || 0)
         if (status === 404 || (err instanceof SyntaxError && /Unexpected token ['"]?</i.test(msg))) {
+            const upgradeHint = endpointPath === '/Group/SetNickname'
+                ? '（请升级 wx2tg-server 镜像至 v6.0.42+）'
+                : '（请升级 wx2tg-server 或在微信客户端修改）'
             throw new GroupManageError(
                 'endpointUnsupported',
-                `当前 wx2tg-server 服务端未提供 ${endpointPath} 接口（404），请等待服务端支持或在微信客户端修改`,
+                `当前 wx2tg-server 服务端未提供 ${endpointPath} 接口（404）${upgradeHint}`,
             )
         }
         throw err

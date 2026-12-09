@@ -72,7 +72,7 @@ export async function setWechatGroupNickname(
         if (status === 404 || (err instanceof SyntaxError && /Unexpected token ['"]?</i.test(msg))) {
             throw new GroupNicknameError(
                 'endpointUnsupported',
-                '当前 wx2tg-server 服务端未提供 /Group/SetNickname 接口（404），请等待服务端支持或在微信客户端修改',
+                '当前 wx2tg-server 服务端未提供 /Group/SetNickname 接口（404），请升级 wx2tg-server 镜像至 v6.0.42+',
             )
         }
         throw err

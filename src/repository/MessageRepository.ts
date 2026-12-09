@@ -55,6 +55,24 @@ export class MessageRepository {
         })
     }
 
+    async listLatestActivityByChat(): Promise<Map<number, number>> {
+        const rows = await this.repository
+            .createQueryBuilder('m')
+            .select('m.chatId', 'chatId')
+            .addSelect('MAX(m.createTime)', 'latest')
+            .where('m.chatId IS NOT NULL')
+            .groupBy('m.chatId')
+            .getRawMany<{chatId: string | number; latest: string | number | null}>()
+        const map = new Map<number, number>()
+        for (const row of rows) {
+            const chatId = Number(row.chatId)
+            const rawTs = Number(row.latest || 0)
+            if (!Number.isSafeInteger(chatId) || !Number.isFinite(rawTs) || rawTs <= 0) continue
+            map.set(chatId, rawTs < 1e12 ? rawTs * 1000 : rawTs)
+        }
+        return map
+    }
+
     // 删除指定时间之前的旧消息
     async deleteOldMessages(beforeTimestamp: number) {
         const result = await this.repository

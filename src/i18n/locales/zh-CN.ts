@@ -166,7 +166,7 @@ const zhCN = {
   'command.members': '查看微信群成员（只读）',
   'command.getqr': '获取我的二维码名片',
   'command.follow': '扫码关注公众号',
-  'command.group': '群管理面板（快捷 @、改群备注/群实际名称）',
+  'command.group': '群管理面板（点选/快捷 @、改群备注/群名/群昵称）',
   'command.remark': '修改当前好友备注（传 - 清空）',
   'command.nick': '修改我在当前微信群的昵称（传 - 清空）',
   'command.at': '在微信群聊中 @ 群成员或 @所有人',
