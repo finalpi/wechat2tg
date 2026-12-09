@@ -53,7 +53,7 @@ test('auto observes a bot owned by someone else, preserves manual switches and d
   const f = presentation({policy,fallback:'links'}),sent = []
   await f.sendTelegramHtml(200,'[微笑]',true,4096,async text=>{sent.push(text);return message([entity])})
   assert.equal(policy.emoji.snapshot(200).state,'supported');assert.equal(policy.ownerPremium(),false)
-  assert.equal(policy.allows('richMessage',200),false,'emoji evidence does not enable unrelated rich layouts')
+  assert.equal(policy.allows('richMessage',200),true,'non-Premium richMessage does not depend on owner Premium membership')
   await f.sendTelegramHtml(201,'[微笑]',true,4096,async text=>{sent.push(text);return message()})
   assert.equal(sent.length,2,'accepted plain fallback is never sent again')
   assert.equal(policy.emoji.snapshot(201).state,'unsupported')

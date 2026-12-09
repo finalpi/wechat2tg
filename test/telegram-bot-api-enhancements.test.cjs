@@ -297,7 +297,7 @@ test('deliverRichCard sends Bot API 10.2 ephemeral group cards, edits via editEp
         telegram: {
             callApi: async (method, payload) => {
                 calls.push({method, payload})
-                if (method === 'sendMessage') return {ephemeral_message_id: 55}
+                if (method === 'sendRichMessage' || method === 'sendMessage') return {ephemeral_message_id: 55}
                 return true
             },
         },
@@ -306,7 +306,7 @@ test('deliverRichCard sends Bot API 10.2 ephemeral group cards, edits via editEp
     assert.equal(sent.ok, true)
     assert.equal(sent.ephemeral, true)
     assert.equal(sent.messageId, 55)
-    assert.equal(calls[0].method, 'sendMessage')
+    assert.equal(calls[0].method, 'sendRichMessage')
     assert.deepEqual(calls[0].payload.ephemeral_message_parameters, {receiver_user_id: 777})
 
     // Editing an ephemeral callback message uses editEphemeralMessageText
