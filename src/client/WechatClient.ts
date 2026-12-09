@@ -47,6 +47,7 @@ import {buildWechatChannelsPreview} from '../util/WechatChannels'
 import {getWechatCallStatus, formatWechatCallStatus} from '../util/WechatCallStatus'
 import {isSameTelegramDestination} from '../util/TelegramTopicUtils'
 import {WechatAccountClassificationService} from '../service/WechatAccountClassificationService'
+import {detectWechatSelfMention, linkWechatSelfMentionsHtml} from '../util/WechatSelfMention'
 import {createGroupMemberNameResolver} from '../service/GroupMemberNameService'
 import {createGroupMentionService} from '../webui/mentions'
 import {solitaireJoins} from '../service/SolitaireService'
@@ -830,19 +831,7 @@ export class WeChatClient extends AbstractClient {
                 messageParam.content = FormatUtils.escapeHtml(rawText)
                 // emoji 转换
                 messageParam.content = emojiConverter.convert(messageParam.content, configuration, config.WECHAT_CUSTOM_EMOJI_ENABLED)
-                if (await msg.mentionSelf()) {
-                    // 如果自己被 @ 了
-                    const tgId = configuration.chatId
-                    if (this._wxInfo) {
-                        const escapedNick = FormatUtils.escapeHtml(String(this._wxInfo.nickName || ''))
-                        if (escapedNick) {
-                            messageParam.content = messageParam.content.replaceAll(`@${escapedNick}`,
-                                () => `<a href="tg://user?id=${tgId}">@${escapedNick}</a>`)
-                        }
-                        messageParam.content = messageParam.content.replaceAll('@所有人',
-                            () => `<a href="tg://user?id=${tgId}">@所有人</a>`)
-                    }
-                }
+                messageParam.content = await this.linkSelfMentionsIfNeeded(messageParam.content, msg, room, configuration.chatId)
                 WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 break
             }
@@ -864,6 +853,7 @@ export class WeChatClient extends AbstractClient {
                     messageParam.content = FormatUtils.escapeHtml(rawQuoteBody)
                     // emoji 转换
                     messageParam.content = emojiConverter.convert(messageParam.content, configuration, config.WECHAT_CUSTOM_EMOJI_ENABLED)
+                    messageParam.content = await this.linkSelfMentionsIfNeeded(messageParam.content, msg, room, configuration.chatId)
 
                     if (referMsg?.tgBotMsgId > 0 && isSameTelegramDestination(referMsg, bindGroup.chatId, bindGroup.threadId)) {
                         messageParam.param = {
@@ -1139,6 +1129,44 @@ export class WeChatClient extends AbstractClient {
                 break
             }
         }
+    }
+
+    private async linkSelfMentionsIfNeeded(
+        html: string,
+        msg: any,
+        room: any,
+        tgId?: number | string,
+    ): Promise<string> {
+        if (!room || !tgId || !html) return html
+        const selfWxId = String(this._wxInfo?.wxid || '').trim()
+        const msgSource = String(msg?.msg?.MsgSource || '')
+        let puppetMentionSelf = false
+        if (!msgSource && typeof msg?.mentionSelf === 'function') {
+            puppetMentionSelf = Boolean(await msg.mentionSelf().catch(() => false))
+        }
+        const detection = detectWechatSelfMention({msgSource, selfWxId, puppetMentionSelf})
+        if (!detection.mentionedSelf && !detection.mentionedAll) return html
+
+        const selfNames: string[] = []
+        const globalNick = String(this._wxInfo?.nickName || '').trim()
+        if (detection.mentionedSelf && room.chatroomId && selfWxId) {
+            try {
+                this.groupMemberName ??= createGroupMemberNameResolver(() => this._wxInfo?.wxid || '')
+                const groupNick = await this.groupMemberName(room.chatroomId, selfWxId, globalNick)
+                if (groupNick) selfNames.push(groupNick)
+            } catch {
+                // Fall back to global nickName / positional atuserlist resolution.
+            }
+        }
+        if (globalNick) selfNames.push(globalNick)
+
+        return linkWechatSelfMentionsHtml(html, {
+            tgUserId: tgId,
+            selfNames,
+            mentionedSelf: detection.mentionedSelf,
+            mentionedAll: detection.mentionedAll,
+            selfIndex: detection.selfIndex,
+        })
     }
 
     private async populateNewFriendCardMessage(messageParam: BaseMessage, wxId: string, contact: any, rawNotice: string) {
