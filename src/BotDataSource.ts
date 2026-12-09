@@ -6,10 +6,11 @@ import {OfficialAccountForum} from './entity/OfficialAccountForum'
 import {OfficialAccountTopic} from './entity/OfficialAccountTopic'
 import {ChatForum} from './entity/ChatForum'
 import {ChatTopic} from './entity/ChatTopic'
+import {Blacklist} from './entity/Blacklist'
 import {APP_DATABASE,botPostgresOptions} from './DatabaseOptions'
 import {safeInteger} from './entity/SafeInteger'
 
-const entities = [Configuration,BindGroup,Message,OfficialAccountForum,OfficialAccountTopic,ChatForum,ChatTopic]
+const entities = [Configuration,BindGroup,Message,OfficialAccountForum,OfficialAccountTopic,ChatForum,ChatTopic,Blacklist]
 
 class BotDataSource extends DataSource {
     protected async buildMetadatas() {

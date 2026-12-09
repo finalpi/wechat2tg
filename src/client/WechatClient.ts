@@ -7,6 +7,7 @@ import QRCode from 'qrcode'
 import {config} from '../config'
 import {TelegramGroupOperateService} from '../service/TelegramGroupOperateService'
 import {BindGroupService} from '../service/BindGroupService'
+import {BlacklistService} from '../service/BlacklistService'
 import {UserMTProtoClient} from './UserMTProtoClient'
 import {BindGroup} from '../entity/BindGroup'
 import {FormatUtils} from '../util/FormatUtils'
@@ -665,6 +666,12 @@ export class WeChatClient extends AbstractClient {
         if (wxId.includes('@app') && !((config.OFFICIAL_ACCOUNT_TOPICS_ENABLED || fullForumEnabled) && official !== false)) {
             // Preserve legacy service-notice aggregation only outside topic modes.
             wxId = 'app'
+        }
+        // 黑名单拦截：在自动建群/建话题前直接跳过，避免无用建群
+        const blacklisted = await BlacklistService?.getInstance?.()?.isBlocked(wxId).catch(() => false)
+        if (blacklisted) {
+            if (process.env.WEBUI_ENABLED !== 'false') await WebMessageStore.getInstance().setTelegramStatus(String(effectiveMsgId), 'excluded')
+            return
         }
         const preferredName = room
             ? (room.remark || room.name || wxId)

@@ -156,6 +156,7 @@ const zhCN = {
   'command.sync': '从微信接口同步联系人、群组及群成员最新信息',
   'command.add': '根据手机号添加好友，在后面加上你需要添加用户的手机号',
   'command.message': '设置是否接收微信 → Telegram 的消息',
+  'command.blacklist': '黑名单管理（增删改查屏蔽列表，含群内已屏蔽会话）',
   'command.forward': '设置是否将其他 Telegram 群成员的消息转发到微信',
   'command.location': '回复旧位置卡片，恢复可转发的地点',
   'command.revoke': '撤回消息',

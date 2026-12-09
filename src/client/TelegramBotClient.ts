@@ -51,6 +51,8 @@ import {TelegramGroupOperateService} from '../service/TelegramGroupOperateServic
 import {TelegramAutoArchiveService} from '../service/TelegramAutoArchiveService'
 import {TelegramOrphanGroupService} from '../service/TelegramOrphanGroupService'
 import {TelegramOrphanCommandHandler} from '../service/TelegramOrphanCommandHandler'
+import {BlacklistService, inferBlacklistType} from '../service/BlacklistService'
+import {TelegramBlacklistCommandHandler, type BlacklistCandidate} from '../service/TelegramBlacklistCommandHandler'
 import {ChatForumService, isForumTopicsMode, type ForumTopicsMode} from '../service/ChatForumService'
 import {ForumMigrationService, type MigrationProgress} from '../service/ForumMigrationService'
 import {WxContactRepository} from '../repository/WxContactRepository'
@@ -1209,6 +1211,94 @@ export class TelegramBotClient extends AbstractClient {
         })
     }
 
+    private blacklistCommandHandler?: TelegramBlacklistCommandHandler
+    private getBlacklistCommandHandler(): TelegramBlacklistCommandHandler {
+        return this.blacklistCommandHandler ??= new TelegramBlacklistCommandHandler({
+            getOwnerId: async () => {
+                const cfg = await this.configurationService.getConfig()
+                const id = Number(cfg?.chatId)
+                return Number.isSafeInteger(id) && id > 0 ? id : undefined
+            },
+            getService: () => BlacklistService.getInstance(),
+            resolveCurrentBinding: async (chatId, threadId) => {
+                const b = await this.bindGroupService.resolveTelegram(chatId, threadId)
+                if (!b) return undefined
+                return {
+                    wxId: b.wxId,
+                    name: b.name,
+                    alias: b.alias,
+                    type: b.type,
+                    isReceive: b.isReceive,
+                    threadId: b.threadId,
+                    forumCategory: b.forumCategory,
+                }
+            },
+            getBindingStatus: async wxId => {
+                const b = typeof this.bindGroupService.getBindingByWxId === 'function'
+                    ? await this.bindGroupService.getBindingByWxId(wxId)
+                    : await this.bindGroupService.getByWxId(wxId)
+                if (!b) return 'none'
+                return b.threadId ? 'topic' : 'group'
+            },
+            searchDirectoryCandidates: async (query, category = 'all') => {
+                const q = String(query || '').trim().toLowerCase()
+                const byWxId = new Map<string, BlacklistCandidate & {searchText: string; rank: number}>()
+                const put = (wxId: string, name: string, type: number, searchExtra: string, boundRank: number) => {
+                    const id = String(wxId || '').trim()
+                    if (!id) return
+                    if (category === 'room' && type !== 1) return
+                    if (category === 'contact' && type !== 0) return
+                    if (category === 'official' && type !== 2) return
+                    const display = String(name || id).trim()
+                    const hay = `${display} ${searchExtra} ${id}`.toLowerCase()
+                    if (q && !hay.includes(q)) return
+                    let rank = boundRank
+                    if (q) {
+                        if (id.toLowerCase() === q || display.toLowerCase() === q) rank += 100
+                        else if (display.toLowerCase().startsWith(q)) rank += 50
+                    }
+                    const prev = byWxId.get(id)
+                    if (!prev || rank > prev.rank || (prev.name === id && display !== id)) {
+                        byWxId.set(id, {wxId: id, name: display, type, searchText: hay, rank})
+                    }
+                }
+                const allBindings = typeof this.bindGroupService.getAllBindings === 'function'
+                    ? await this.bindGroupService.getAllBindings().catch(() => [])
+                    : await this.bindGroupService.getAll().catch(() => [])
+                for (const b of allBindings || []) {
+                    if (!b?.wxId) continue
+                    const t = inferBlacklistType(b.wxId, b.type, {forumCategory: b.forumCategory})
+                    put(b.wxId, b.alias || b.name || b.wxId, t, `${b.name || ''} ${b.alias || ''}`, 20)
+                }
+                try {
+                    const rooms = await WxRoomRepository.getInstance().getAll()
+                    for (const r of rooms || []) {
+                        const id = String((r as any)?.chatroomId || '').trim()
+                        if (!id) continue
+                        const display = String((r as any)?.remark || (r as any)?.nickName || id).trim()
+                        put(id, display, 1, `${(r as any)?.nickName || ''} ${(r as any)?.remark || ''}`, 10)
+                    }
+                } catch { /* ignore */ }
+                try {
+                    const contacts = await WxContactRepository.getInstance().getAll()
+                    for (const c of contacts || []) {
+                        const id = String((c as any)?.userName || '').trim()
+                        if (!id || id.endsWith('@chatroom')) continue
+                        const vf = Number((c as any)?.verifyFlag || 0)
+                        const isOfficial = id.startsWith('gh_') || ((vf & 8) !== 0 && !id.endsWith('@openim'))
+                        const t = inferBlacklistType(id, isOfficial ? 2 : 0, {official: isOfficial})
+                        const display = String((c as any)?.remark || (c as any)?.nickName || (c as any)?.alias || id).trim()
+                        put(id, display, t, `${(c as any)?.nickName || ''} ${(c as any)?.remark || ''} ${(c as any)?.alias || ''}`, 5)
+                    }
+                } catch { /* ignore */ }
+                return [...byWxId.values()]
+                    .sort((a, b) => (b.rank - a.rank) || a.name.localeCompare(b.name, 'zh-CN'))
+                    .slice(0, 60)
+                    .map(({wxId, name, type}) => ({wxId, name, type}))
+            },
+        })
+    }
+
     private static instance = undefined
     private configurationService = ConfigurationService.getInstance()
     private bindGroupService: BindGroupService
@@ -1683,6 +1773,14 @@ export class TelegramBotClient extends AbstractClient {
             if (bindGroup) {
                 bindGroup.isReceive = !bindGroup.isReceive
                 await this.bindGroupService.createOrUpdate(bindGroup)
+                await BlacklistService?.getInstance?.()?.syncReceiveState({
+                    wxId: bindGroup.wxId,
+                    name: bindGroup.name,
+                    alias: bindGroup.alias,
+                    type: bindGroup.type,
+                    isReceive: bindGroup.isReceive,
+                    forumCategory: bindGroup.forumCategory,
+                }).catch(() => undefined)
                 const card = this.renderReceiveStatusCard(bindGroup.isReceive)
                 await deliverRichCard(ctx, card, {edit: true})
             }
@@ -1706,6 +1804,10 @@ export class TelegramBotClient extends AbstractClient {
 
         bot.action(/^orp:/, async ctx => {
             await this.getOrphanCommandHandler().handleCallback(ctx, ctx.match.input)
+        })
+
+        bot.action(/^bl:/, async ctx => {
+            await this.getBlacklistCommandHandler().handleCallback(ctx, ctx.match.input)
         })
 
         bot.action(/^st:/, async ctx => {
@@ -2075,6 +2177,9 @@ export class TelegramBotClient extends AbstractClient {
         bot.on(message('text'), async ctx => {
             // 识别文本类型
             const rawText = ctx.message.text
+            if (typeof TelegramBlacklistCommandHandler === 'function' && await this.getBlacklistCommandHandler().consumePendingText(ctx, rawText)) {
+                return
+            }
             if (await this.consumePendingGroupManagePrompt(ctx, rawText)) {
                 return
             }
@@ -3235,6 +3340,10 @@ export class TelegramBotClient extends AbstractClient {
             } else {
                 return ctx.reply(this.i18n.t('message.group_only'))
             }
+        })
+
+        bot.command('blacklist', async (ctx) => {
+            await this.getBlacklistCommandHandler().handleCommand(ctx, (ctx as any).payload)
         })
 
         bot.command('forward', async (ctx) => {

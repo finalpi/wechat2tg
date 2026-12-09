@@ -156,6 +156,7 @@ const enUS = {
   'command.sync': 'Sync WeChat contacts, groups, and group members from API',
   'command.add': 'Add friend by phone number, add the phone number after the command',
   'command.message': 'Set whether to forward WeChat messages to Telegram',
+  'command.blacklist': 'Manage blacklist (add/edit/remove/search blocked chats)',
   'command.forward': 'Set whether to relay other Telegram group members to WeChat',
   'command.location': 'Reply to a location card to restore a forwardable venue',
   'command.revoke': 'Revoke message',

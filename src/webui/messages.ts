@@ -11,6 +11,7 @@ import {Message as WxMessage, isOfficialAccountVerifyFlag, parseStoredOfficialMe
 import {cachedDirectory, CachedContact, contactIndexLetter, compareCategoryContacts, matchesContactKind} from './contact-directory'
 import {TelegramGroupOperateService} from '../service/TelegramGroupOperateService'
 import {BindGroupService} from '../service/BindGroupService'
+import {BlacklistService} from '../service/BlacklistService'
 import {ConfigurationService} from '../service/ConfigurationService'
 import {config} from '../config'
 import BaseMessage from '../base/BaseMessage'
@@ -256,6 +257,8 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
         if(!await store.claimSync(id))throw new MessageCenterError('telegramQueued',409)
         const operation = (async()=>{
             try {
+                const isBlacklisted = await BlacklistService?.getInstance?.()?.isBlocked(row.wxId).catch(() => false)
+                if (isBlacklisted) throw new MessageCenterError('messageExcluded', 409)
                 const bindings = BindGroupService.getInstance()
                 const legacy = await bindings.getByWxId(row.wxId)
                 const directory = getGeWeChatDataSource().isInitialized
