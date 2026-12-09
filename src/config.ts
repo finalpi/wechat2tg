@@ -52,6 +52,8 @@ export const config = {
     // 消息缓冲区过期时间（毫秒），超过此时间的消息将被清理
     MESSAGE_BUFFER_EXPIRE_TIME: parseInt(process.env.MESSAGE_BUFFER_EXPIRE_TIME || '300000'),
 
+    // 自动归档超过指定天数无新消息的微信绑定群（需在 /settings 或 WebUI 开启自动归档开关）
+    AUTO_ARCHIVE_DAYS: Math.max(1, parseInt(process.env.AUTO_ARCHIVE_DAYS || '7', 10) || 7),
     // 自动删除旧消息配置
     // 是否启用自动删除数据库中的旧消息
     AUTO_DELETE_OLD_MESSAGES: process.env.AUTO_DELETE_OLD_MESSAGES === 'true' ? true : false,

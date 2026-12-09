@@ -48,6 +48,7 @@ import {sanitizeStickerUniqueId, StickerConverterQueue} from '../util/StickerCon
 import * as path from 'node:path'
 import TgCommandHelper from '../service/TelegramCommandHelper'
 import {TelegramGroupOperateService} from '../service/TelegramGroupOperateService'
+import {TelegramAutoArchiveService} from '../service/TelegramAutoArchiveService'
 import {WxContactRepository} from '../repository/WxContactRepository'
 import {DirectoryKind, DirectoryPager, DirectoryScope, DirectoryState} from '../util/DirectoryPager'
 import {createGroupMentionService, type GroupMember} from '../webui/mentions'
@@ -1665,6 +1666,9 @@ export class TelegramBotClient extends AbstractClient {
             const config = await this.configurationService.getConfig()
             config[booleanKey] = !config[booleanKey]
             await this.configurationService.saveConfig(config)
+            if (booleanKey === 'autoArchive' && config.autoArchive) {
+                TelegramAutoArchiveService.triggerActiveSweep()
+            }
             const card = await this.renderSettingsCard()
             await deliverRichCard(ctx, card, {edit: true}).catch(() => undefined)
             ctx.answerCbQuery().catch(() => undefined)
@@ -5230,15 +5234,24 @@ export class TelegramBotClient extends AbstractClient {
             const mark = setting.value ? '✓ ' : '○ '
             return {text: `${mark}${shortLabel}`, callback_data: `st:${key}`}
         })
-        cells.push({
+        const langBtn = {
             text: `${this.i18n.t('settings.language')} · ${currentLang === 'zh-CN' ? '中文' : 'English'}`,
             callback_data: 'lang:switch',
-        })
-        const inline_keyboard: Array<Array<{text: string; callback_data: string; style?: 'primary' | 'success' | 'danger'}>> = []
-        for (let i = 0; i < cells.length; i += 2) {
-            inline_keyboard.push(cells.slice(i, i + 2))
         }
-        inline_keyboard.push([{text: this.i18n.t('settings.done'), callback_data: 'st:close', style: 'primary'}])
+        const doneBtn = {text: this.i18n.t('settings.done'), callback_data: 'st:close', style: 'primary' as const}
+        const inline_keyboard: Array<Array<{text: string; callback_data: string; style?: 'primary' | 'success' | 'danger'}>> = []
+        if (cells.length % 2 === 0) {
+            for (let i = 0; i < cells.length; i += 2) {
+                inline_keyboard.push(cells.slice(i, i + 2))
+            }
+            inline_keyboard.push([langBtn, doneBtn])
+        } else {
+            cells.push(langBtn)
+            for (let i = 0; i < cells.length; i += 2) {
+                inline_keyboard.push(cells.slice(i, i + 2))
+            }
+            inline_keyboard.push([doneBtn])
+        }
         return {
             html: `<b>${FormatUtils.escapeHtml(title)}</b>\n${FormatUtils.escapeHtml(summary)}`,
             richHtml: `<h4><b>${FormatUtils.escapeHtml(title)}</b></h4>\n<footer>${FormatUtils.escapeHtml(summary)}</footer>`,

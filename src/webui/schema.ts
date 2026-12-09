@@ -54,6 +54,7 @@ export const fields: Field[] = [
     runtime('forward', 'deleteAvatarNotices', '自动删除联系人头像更换通知', '微信群绑定的头像通知自动清理。此开关控制联系人头像通知，默认关闭，保存后生效。'),
     runtime('forward', 'deleteTitleNotices', '自动删除名称更改通知', '删除程序更改 Telegram 群名称产生的系统消息。默认关闭，保存后生效。'),
     field('forward', 'botUiEmoji', 'Bot 界面展示 Emoji', '控制 Bot 发出的提示文案与交互按钮是否展示 Emoji，关闭后所有 Bot 发出的位置均不展示 Emoji，保存后立即生效。', 'boolean', {source: 'runtime', defaultValue: true}),
+    runtime('forward', 'autoArchive', '7 天无消息自动归档', '将超过 7 天无新消息的微信绑定群自动移入 Telegram 归档（跳过已置顶群与公众号话题群；在 WeChat 文件夹中仍可见）。默认关闭，保存后生效。'),
     field('forward', 'language', '机器人语言', '机器人语言。', 'select', {source: 'runtime', options: ['zh-CN', 'en-US']}),
     field('templates', 'CONTACT_MESSAGE_GROUP', '私聊消息前缀', '微信好友发到对应 TG 群/话题时的前缀，支持 HTML 与 #[…] 占位符；留空则不显示前缀。', 'textarea'),
     field('templates', 'ROOM_MESSAGE_GROUP', '群聊消息前缀', '微信群成员发到对应 TG 群/话题时的前缀，支持 HTML 与 #[…] 占位符；默认按微信规则（备注 > 群昵称 > 微信昵称），留空则不显示前缀。', 'textarea'),

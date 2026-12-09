@@ -67,6 +67,9 @@ export class ConfigurationService {
         // Bot 界面与按钮展示 Emoji（运行时动态生效）
         this.setBooleanOptions(settingMap, 'botUiEmoji', config.botUiEmoji !== false, this.i18n.t('settings.bot_ui_emoji'))
 
+        // 7 天无消息自动归档（默认关闭，运行时动态生效）
+        this.setBooleanOptions(settingMap, 'autoArchive', Boolean(config.autoArchive), this.i18n.t('settings.auto_archive'))
+
         return settingMap
     }
 

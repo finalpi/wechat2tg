@@ -22,6 +22,7 @@ import path from 'node:path'
 import {hasWechatPackFallback,inspectTelegramTextForWechat} from '../util/TelegramTextUtils'
 import {getTelegramThreadId} from '../util/TelegramTopicUtils'
 import {TelegramChatFolderService} from '../service/TelegramChatFolderService'
+import {TelegramAutoArchiveService} from '../service/TelegramAutoArchiveService'
 import {telegramLocationFields} from '../util/WechatLocation'
 
 export class UserMTProtoClient extends AbstractClient {
@@ -48,6 +49,9 @@ export class UserMTProtoClient extends AbstractClient {
         void Promise.resolve(this.listenMessage()).catch(err => {
             console.error('UserMTProtoClient listenMessage failed:', err)
         })
+        if (this.client) {
+            TelegramAutoArchiveService.forClient(this.client).start()
+        }
     }
 
     async login(authParams: authMethods.UserAuthParams | authMethods.BotAuthParams): Promise<boolean> {

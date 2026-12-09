@@ -108,6 +108,7 @@ function fixture({contacts = [], rooms = [], members = [], loggedIn = true, topi
     '../repository/WxContactRepository': {WxContactRepository: {getInstance: () => repository('contact', contacts)}},
     '../repository/WxRoomRepository': {WxRoomRepository: {getInstance: () => repository('room', rooms)}},
     '../entity/BindGroup': {BindGroup: class {}},
+    '../service/TelegramAutoArchiveService': {TelegramAutoArchiveService: {triggerActiveSweep: () => undefined}},
     '../service/TelegramGroupOperateService': {TelegramGroupOperateService: class {
       async createGroup(group) {
         creations.push(group)

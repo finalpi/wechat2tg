@@ -67,6 +67,12 @@ export class Configuration {
     })
     botUiEmoji: boolean
 
+    // 超过 7 天无新消息自动归档微信绑定群（默认关闭，运行时生效）
+    @Column({
+        default: false
+    })
+    autoArchive: boolean
+
     // 公众号消息仅接收通知消息
     @Column({
         default: false

@@ -47,6 +47,7 @@ function fixture({binding, legacy, autoCreate = false, routeError, rowPatch = {}
     '../entity/BindGroup': {BindGroup: class {}},
     '../service/BindGroupService': {BindGroupService: {getInstance: () => bindings}},
     '../service/ConfigurationService': {ConfigurationService: {getInstance: () => ({getConfig: async () => ({language: 'zh-CN'})})}},
+    '../service/TelegramAutoArchiveService': {TelegramAutoArchiveService: {triggerActiveSweep: () => undefined}},
     '../service/TelegramGroupOperateService': {TelegramGroupOperateService: class {
       async createGroup(value) {created.push(value); return {...value, chatId: -200, isReceive: true}}
     }},
