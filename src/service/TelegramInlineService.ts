@@ -54,6 +54,24 @@ export function inlineRoomPrefix(bindGroupId?: number, roomWxId?: string): strin
     return roomWxId ? `#${roomWxId}` : ''
 }
 
+export function buildRoomListInlineResults(rooms: InlineBoundRoom[]): InlineArticleResult[] {
+    return rooms.slice(0, MAX_INLINE_RESULTS).map(room => {
+        const prefix = inlineRoomPrefix(room.id, room.wxId)
+        const title = `${prefix} ${roomDisplayTitle(room)}`.trim()
+        return {
+            type: 'article',
+            id: shortResultId(`roomlist:${room.wxId}`),
+            title,
+            description: `继续输入 ${prefix} 选人 @，或 ${prefix} 备注/群名 修改群信息`,
+            input_message_content: {
+                message_text: `请继续在输入框输入：<code>${FormatUtils.escapeHtml(prefix)} </code>`,
+                parse_mode: 'HTML',
+                link_preview_options: {is_disabled: true},
+            },
+        }
+    })
+}
+
 export function buildInlineGroupShortcuts(bindGroupId?: number, roomWxId?: string): Array<Array<{text: string; switch_inline_query_current_chat: string}>> {
     const prefix = inlineRoomPrefix(bindGroupId, roomWxId)
     if (!prefix) return []
@@ -302,7 +320,7 @@ export function buildMentionInlineResults(
                     link_preview_options: {is_disabled: true},
                 },
             }
-            if (member.avatarUrl && /^https?:\/\//i.test(member.avatarUrl)) {
+            if (member.avatarUrl && /^https:\/\//i.test(member.avatarUrl)) {
                 item.thumbnail_url = member.avatarUrl
             }
             results.push(item)

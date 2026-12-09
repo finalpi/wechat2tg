@@ -205,7 +205,9 @@ test('TelegramBotClient handles owner-only inline_query and executes via_bot @me
   client.onMessage(bot)
 
   // 1. Non-owner inline_query returns empty results (no data leak)
-  await handlers.get('inline_query')({
+  assert.ok(handlers.has('inline_query'), 'inline_query handler must be registered')
+  client.inlineQuerySeq = 0
+  await client.handleInlineQuery({
     from: {id: 999},
     inlineQuery: {query: '#12 张'},
     answerInlineQuery: async (results, opts) => {answered.push({results, opts})},
@@ -214,7 +216,7 @@ test('TelegramBotClient handles owner-only inline_query and executes via_bot @me
   assert.equal(answered[0].opts.is_personal, true)
 
   // 2. Owner inline_query for #12 张 帮我看下 returns exact member card
-  await handlers.get('inline_query')({
+  await client.handleInlineQuery({
     from: {id: 777},
     inlineQuery: {query: '#12 张 帮我看下'},
     answerInlineQuery: async (results, opts) => {answered.push({results, opts})},
@@ -243,7 +245,7 @@ test('TelegramBotClient handles owner-only inline_query and executes via_bot @me
   assert.equal(forwarded[0].param.mentionReactionMessageId, 501)
 
   // 4. Owner inline_query for group remark & group name -> via_bot executes API and never forwards to WeChat
-  await handlers.get('inline_query')({
+  await client.handleInlineQuery({
     from: {id: 777},
     inlineQuery: {query: '#12 备注 核心研发群'},
     answerInlineQuery: async results => {answered.push({results})},
@@ -263,7 +265,7 @@ test('TelegramBotClient handles owner-only inline_query and executes via_bot @me
     reply: async text => sent.push({method: 'reply', args: [text]}),
   })
 
-  await handlers.get('inline_query')({
+  await client.handleInlineQuery({
     from: {id: 777},
     inlineQuery: {query: '#12 群名 后端核心群'},
     answerInlineQuery: async results => {answered.push({results})},
@@ -291,8 +293,16 @@ test('TelegramBotClient handles owner-only inline_query and executes via_bot @me
   assert.equal(savedBindings.at(-1).alias, '核心研发群')
   assert.equal(savedBindings.at(-1).name, '后端核心群')
 
-  // 5. Bare inline @ selection (without body) waits for follow-up text, supports accumulating multiple @s, then sends combined message
-  await handlers.get('inline_query')({
+  // 5. Bare "#" lists bound rooms immediately without fetching WeChat members
+  await client.handleInlineQuery({
+    from: {id: 777},
+    inlineQuery: {query: '#'},
+    answerInlineQuery: async results => {answered.push({results})},
+  })
+  assert.match(answered.at(-1).results[0].title, /^#12 /)
+
+  // 6. Bare inline @ selection (without body) waits for follow-up text, supports accumulating multiple @s, then sends combined message
+  await client.handleInlineQuery({
     from: {id: 777},
     inlineQuery: {query: '#12'},
     answerInlineQuery: async results => {answered.push({results})},

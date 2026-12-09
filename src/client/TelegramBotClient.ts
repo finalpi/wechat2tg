@@ -124,6 +124,7 @@ import {
     buildGroupManageInlineResults,
     buildInlineGroupShortcuts,
     buildMentionInlineResults,
+    buildRoomListInlineResults,
     extractInlineActionFromMessage,
     inlineRoomPrefix,
     parseInlineQuery,
@@ -1920,6 +1921,8 @@ export class TelegramBotClient extends AbstractClient {
 
     private lastActiveGroupChatId?: number
 
+    private inlineQuerySeq = 0
+
     private pendingAtPickers?: Map<string, {
         chatId: number
         threadId?: number
@@ -1998,8 +2001,9 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     onMessage(bot: Telegraf) {
-        bot.on('inline_query', async ctx => {
-            await this.handleInlineQuery(ctx)
+        bot.on('inline_query', ctx => {
+            // Dispatch asynchronously so rapid keystrokes never stall Telegraf's sequential polling loop.
+            void this.handleInlineQuery(ctx)
         })
 
         bot.on(message('text'), async ctx => {
@@ -4267,11 +4271,37 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private async handleInlineQuery(ctx: Context): Promise<void> {
-        const answer = (results: any[]) => ctx.answerInlineQuery(results, {cache_time: 0, is_personal: true}).catch(() => undefined)
+        const startedAt = Date.now()
+        const seq = ++this.inlineQuerySeq
+        const isStale = () => seq !== this.inlineQuerySeq
+        const rawQuery = String((ctx as any).inlineQuery?.query ?? '')
+        const answer = async (results: any[], roomCount = 0) => {
+            if (isStale()) return
+            const opts = {cache_time: 0, is_personal: true}
+            try {
+                await ctx.answerInlineQuery(results, opts)
+                this.logger?.info(`Inline query answered: query="${rawQuery.slice(0, 32)}" rooms=${roomCount} results=${results.length} ms=${Date.now() - startedAt}`)
+            } catch (err) {
+                this.logger?.warn('Inline answerInlineQuery failed:', safeErrorDetails(err))
+                if (results.some(r => r && typeof r === 'object' && 'thumbnail_url' in r)) {
+                    const stripped = results.map(r => {
+                        if (!r || typeof r !== 'object' || !('thumbnail_url' in r)) return r
+                        const {thumbnail_url: _drop, ...rest} = r
+                        return rest
+                    })
+                    try {
+                        await ctx.answerInlineQuery(stripped, opts)
+                        this.logger?.info(`Inline query answered (no-thumb fallback): query="${rawQuery.slice(0, 32)}" results=${stripped.length} ms=${Date.now() - startedAt}`)
+                    } catch (retryErr) {
+                        this.logger?.warn('Inline answerInlineQuery fallback also failed:', safeErrorDetails(retryErr))
+                    }
+                }
+            }
+        }
         try {
             const ownerId = (await this.configurationService.getConfig())?.chatId
             if (!ownerId || ctx.from?.id !== ownerId) {
-                await answer([])
+                await ctx.answerInlineQuery([], {cache_time: 0, is_personal: true}).catch(() => undefined)
                 return
             }
             const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined
@@ -4291,16 +4321,33 @@ export class TelegramBotClient extends AbstractClient {
             }
 
             const allBindings = await this.bindGroupService.getAll()
+            if (isStale()) return
             const rooms: InlineBoundRoom[] = (allBindings || [])
                 .filter(b => b && b.type === 1 && typeof b.wxId === 'string' && b.wxId.endsWith('@chatroom'))
                 .map(b => ({id: b.id, chatId: b.chatId, wxId: b.wxId, name: b.name || b.wxId, alias: b.alias || ''}))
 
-            const rawQuery = String((ctx as any).inlineQuery?.query ?? '')
+            // Bare "#" immediately lists bound rooms with zero WeChat API round-trips so users can pick a #id quickly.
+            if (rawQuery.trim() === '#') {
+                const ordered = resolveInlineTargetRooms(rooms, undefined, this.lastActiveGroupChatId)
+                await answer(ordered.length ? buildRoomListInlineResults(ordered) : [{
+                    type: 'article',
+                    id: 'no-bound-rooms',
+                    title: '暂无已绑定的微信群',
+                    description: '请先绑定微信群后再使用 Inline @ 群成员',
+                    input_message_content: {
+                        message_text: '暂无已绑定的微信群。',
+                        parse_mode: 'HTML',
+                        link_preview_options: {is_disabled: true},
+                    },
+                }], ordered.length)
+                return
+            }
+
             const parsed = parseInlineQuery(rawQuery)
             const targets = resolveInlineTargetRooms(rooms, parsed.groupRef, this.lastActiveGroupChatId)
 
             if (parsed.kind === 'group_remark' || parsed.kind === 'group_name' || parsed.kind === 'group_nick') {
-                await answer(buildGroupManageInlineResults(parsed.kind, targets, parsed.value, parsed.groupRef))
+                await answer(buildGroupManageInlineResults(parsed.kind, targets, parsed.value, parsed.groupRef), targets.length)
                 return
             }
 
@@ -4320,7 +4367,12 @@ export class TelegramBotClient extends AbstractClient {
             }
 
             const lockedSingleRoom = Boolean(parsed.groupRef && targets.length === 1)
-            let roomSlice = targets.slice(0, lockedSingleRoom ? 1 : (parsed.rawText ? 8 : 3))
+            const activeRoomFirst = !parsed.groupRef && !parsed.rawText
+                && this.lastActiveGroupChatId !== undefined
+                && targets[0]?.chatId === this.lastActiveGroupChatId
+            let roomSlice = lockedSingleRoom || activeRoomFirst
+                ? targets.slice(0, 1)
+                : targets.slice(0, 3)
             let effectiveQuery = parsed.rawText
             // Also allow typing "<group name keyword> [member keyword] [body]" without '#' to filter by group directly in Inline Mode.
             if (!parsed.groupRef && parsed.rawText) {
@@ -4342,8 +4394,12 @@ export class TelegramBotClient extends AbstractClient {
                 const members = await this.getDirectoryMembers().members(room.wxId).catch(() => [] as GroupMember[])
                 return {room, members}
             }))
+            if (isStale()) return
             const selfWxId = wxClient.wxInfo?.wxid || ''
-            await answer(buildMentionInlineResults(entries, effectiveQuery, selfWxId, lockedSingleRoom || roomSlice.length === 1))
+            await answer(
+                buildMentionInlineResults(entries, effectiveQuery, selfWxId, lockedSingleRoom || roomSlice.length === 1),
+                roomSlice.length,
+            )
         } catch (error) {
             this.logger?.warn('Inline query failed:', safeErrorDetails(error))
             await answer([])
@@ -4701,6 +4757,7 @@ export class TelegramBotClient extends AbstractClient {
             await ctx.reply('当前聊天不支持群管理面板（请在已绑定的微信群中使用）。', replyOpts)
             return
         }
+        this.lastActiveGroupChatId = ctx.chat.id
 
         // Optional direct shorthand: /group name <新群名> | /group remark <新备注> | /group nick <新昵称>
         const args = rawArgs.trim()
@@ -4742,6 +4799,7 @@ export class TelegramBotClient extends AbstractClient {
             await ctx.answerCbQuery('当前聊天未绑定微信群', {show_alert: true}).catch(() => undefined)
             return
         }
+        this.lastActiveGroupChatId = ctx.chat.id
         const key = this.followPromptKey(ctx)
         if (action === 'cancel' || action === 'refresh') {
             this.pendingGroupManagePrompts?.delete(key)
