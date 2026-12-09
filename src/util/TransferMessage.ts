@@ -24,6 +24,10 @@ export async function decorateTransferMessage(message:BaseMessage,source:string,
     try {
         const result = await transferService().register(source,account,{chatId:message.chatId,threadId:message.threadId,conversation},envelope)
         message.param = {...message.param,inline_keyboard:[...(message.param?.inline_keyboard || []),
-            {text:transferButtonText(result),callback_data:`${result.canAccept ? 'tfo' : 'tfs'}:${result.token}`}]}
+            {
+                text:transferButtonText(result),
+                callback_data:`${result.canAccept ? 'tfo' : 'tfs'}:${result.token}`,
+                ...(result.canAccept ? {style:'success' as const} : {}),
+            }]}
     } catch { /* Still forward the notification without a financial action. */ }
 }

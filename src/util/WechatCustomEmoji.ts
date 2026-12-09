@@ -3,7 +3,7 @@ import {decodeHTML} from 'entities'
 import {WECHAT_CUSTOM_EMOJI, WECHAT_EMOJI_IMAGE_NAMES} from './WechatCustomEmojiData'
 
 const CUSTOM_EMOJI_BUDGET = 100
-const PROTECTED_TAGS = new Set(['a', 'code', 'pre', 'tg-emoji', 'script', 'style'])
+const PROTECTED_TAGS = new Set(['a', 'code', 'pre', 'tg-emoji', 'tg-time', 'script', 'style'])
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'])
 
 type HtmlToken = {kind: 'text' | 'open' | 'close' | 'markup'; raw: string; name?: string}
@@ -147,8 +147,9 @@ function splitTokens(tokens: HtmlToken[]): SplitToken[] {
     const result: SplitToken[] = []
     for (let index = 0; index < tokens.length; index++) {
         const token = tokens[index]
-        if (token.kind === 'open' && token.name === 'tg-emoji') {
-            // The complete fallback (including ZWJ/VS/modifiers) is indivisible.
+        if (token.kind === 'open' && (token.name === 'tg-emoji' || token.name === 'tg-time')) {
+            // The complete fallback (including ZWJ/VS/modifiers or timestamp text) is indivisible.
+            const tagName = token.name
             let depth = 1
             let raw = token.raw
             let length = 0
@@ -156,7 +157,7 @@ function splitTokens(tokens: HtmlToken[]): SplitToken[] {
                 const child = tokens[++index]
                 raw += child.raw
                 if (child.kind === 'text') length += decodeHTML(child.raw).length
-                if (child.name === 'tg-emoji') depth += child.kind === 'open' ? 1 : -1
+                if (child.name === tagName) depth += child.kind === 'open' ? 1 : -1
             }
             result.push({kind: 'text', raw, length})
         } else if (token.kind === 'text') {

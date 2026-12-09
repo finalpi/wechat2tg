@@ -52,7 +52,7 @@ export type DirectoryCallbackContext = {
 export type DirectoryDeliveryResult = 'sent' | 'edited' | 'unchanged' | 'failed';
 
 export type DirectoryDetailAvatar = {image: Buffer; label: string};
-export type DirectoryDetailContent = {html: string; plain: string};
+export type DirectoryDetailContent = {html: string; plain: string; richHtml?: string};
 type RichPayload = {chat_id: number; rich_message: DirectoryRichMessage | string; reply_markup?: DirectoryMarkup; profile_avatar?: {source: Buffer; filename: string}};
 type DirectoryApiPayloads = {
     sendRichMessage: RichPayload & {message_thread_id?: number};
@@ -344,7 +344,7 @@ export async function replyDirectoryDetail(
     if (raw && !compatibility) {
         const photoId = avatar ? 'profile_avatar' : undefined
         const richObj: Record<string, unknown> = {
-            html: htmlToRichHtml(detail.html, photoId),
+            html: detail.richHtml ?? htmlToRichHtml(detail.html, photoId),
             ...(avatar ? {media: [{id: 'profile_avatar', media: {type: 'photo', media: 'attach://profile_avatar'}}]} : {}),
             skip_entity_detection: true,
         }

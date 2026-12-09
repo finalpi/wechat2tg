@@ -2,6 +2,7 @@ import sharp from 'sharp'
 import {axiosInstance} from 'wx2tg-puppet/dist/utils/axiosInstance'
 import type {ChatHistoryAttachment,RecordLayout} from './handleMsg'
 import {downloadRecordEmojiBuffer} from './RecordEmoji'
+import {formatTelegramTimeHtml} from './TelegramTime'
 
 const MiB = 1024 * 1024
 
@@ -68,12 +69,14 @@ function renderStructuredRecord(layout: RecordLayout, ids: Set<string>): string 
 
     for (const row of layout.rows) {
         const embeddedImage = Boolean(row.imageId && ids.has(row.imageId))
+        const dayHtml = row.day ? (row.unix ? formatTelegramTimeHtml(row.unix, row.day, 'd') : row.day) : ''
+        const timePill = row.time ? (row.unix ? formatTelegramTimeHtml(row.unix, row.time, 't') : `<code>${row.time}</code>`) : ''
         if (layout.multiDays && row.day && row.day !== currentDay) {
             flushLines()
             flushPhotos()
             pushDivider()
             currentDay = row.day
-            bodyBlocks.push(`<footer>${row.day}</footer>`)
+            bodyBlocks.push(`<footer>${dayHtml}</footer>`)
             justInsertedDay = true
         } else if (row.turnBreak) {
             flushLines()
@@ -87,11 +90,11 @@ function renderStructuredRecord(layout: RecordLayout, ids: Set<string>): string 
 
         if (row.turnBreak && row.speakerHtml) {
             const dotPrefix = row.speakerDot ? `${row.speakerDot} ` : ''
-            pendingLines.push(row.time ? `${dotPrefix}${row.speakerHtml}  <code>${row.time}</code>` : `${dotPrefix}${row.speakerHtml}`)
-        } else if (!row.turnBreak && row.showTime && row.time && !row.customFormatted) {
-            pendingLines.push(`<code>${row.time}</code>`)
-        } else if (row.turnBreak && !row.speakerHtml && row.time && !row.customFormatted) {
-            pendingLines.push(`<code>${row.time}</code>`)
+            pendingLines.push(timePill ? `${dotPrefix}${row.speakerHtml}  ${timePill}` : `${dotPrefix}${row.speakerHtml}`)
+        } else if (!row.turnBreak && row.showTime && timePill && !row.customFormatted) {
+            pendingLines.push(timePill)
+        } else if (row.turnBreak && !row.speakerHtml && timePill && !row.customFormatted) {
+            pendingLines.push(timePill)
         }
 
         justInsertedDay = false
@@ -105,7 +108,7 @@ function renderStructuredRecord(layout: RecordLayout, ids: Set<string>): string 
         flushPhotos()
         const rawBody = (row.bodyHtml ?? row.html).replace(/<\/?blockquote\b[^>]*>/gi, '').replace(/\n/g, '<br>')
         if (row.customFormatted) {
-            pendingLines.push(row.time ? `${rawBody}  <code>${row.time}</code>` : rawBody)
+            pendingLines.push(timePill ? `${rawBody}  ${timePill}` : rawBody)
         } else {
             pendingLines.push(rawBody)
         }
@@ -170,6 +173,7 @@ export async function prepareRecordMessage(layout:RecordLayout,attachments:ChatH
     }
     const plain = html.replace(/<tg-button type="disabled" style="primary">([^<>]*)<\/tg-button>/g,'<strong>$1</strong>')
         .replace(/<strong style="color:#[0-9a-f]{6}">/g,'<strong>') // Already queued dev.3–6 records.
+        .replace(/<tg-time\b[^>]*>([^<>]*)<\/tg-time>/g,'$1')
     return {payload:payloadFor(html),unstyled:plain !== html ? payloadFor(plain) : undefined,
         remaining:attachments.filter(a=>!inline.has(a.id)),multipart:media.length > 0}
 }

@@ -4,7 +4,7 @@ const clock = (()=>{
     try{return new Intl.DateTimeFormat('sv-SE',{...clockOptions,timeZone:process.env.TZ || 'Asia/Shanghai'})}
     catch{return new Intl.DateTimeFormat('sv-SE',{...clockOptions,timeZone:'Asia/Shanghai'})}
 })()
-export function recordTime(...candidates:unknown[]):{day:string;time:string} {
+export function recordTime(...candidates:unknown[]):{day:string;time:string;unix?:number} {
     for(const value of candidates){
         const raw = String(value ?? '').trim().replace(/&#(?:x0*20|0*32);/gi,' ')
         let stamp:number
@@ -19,7 +19,8 @@ export function recordTime(...candidates:unknown[]):{day:string;time:string} {
         }
         if(Number.isFinite(stamp)){
             const [day,time] = clock.format(stamp).split(' ')
-            return {day:day.replaceAll('-','/'),time}
+            const unix = Math.floor(stamp / 1000)
+            return {day:day.replaceAll('-','/'),time,...(unix > 0 ? {unix} : {})}
         }
     }
     return {day:'',time:''}

@@ -29,7 +29,11 @@ export async function handleTransferCallback(ctx:Context,data:string,owner:numbe
         }
         const existing = 'reply_markup' in message ? message.reply_markup?.inline_keyboard || [] : []
         const retained = existing.map(row=>row.filter(button=>!('callback_data' in button) || !/^tf[os]:/.test(button.callback_data))).filter(row=>row.length)
-        const inline_keyboard = [...retained,[{text:transferButtonText(result),callback_data:`${result.canAccept ? 'tfo' : 'tfs'}:${match[2]}`}]]
+        const inline_keyboard = [...retained,[{
+            text:transferButtonText(result),
+            callback_data:`${result.canAccept ? 'tfo' : 'tfs'}:${match[2]}`,
+            ...(result.canAccept ? {style:'success' as const} : {}),
+        }]]
         if(JSON.stringify(existing) !== JSON.stringify(inline_keyboard))await ctx.editMessageReplyMarkup({inline_keyboard})
     } catch {
         if(!acknowledged)await ctx.answerCbQuery('转账信息或会话已失效，请在微信核实。',{show_alert:true}).catch(()=>undefined)

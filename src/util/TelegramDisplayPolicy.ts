@@ -5,7 +5,7 @@ import {TelegramEmojiCapability, EmojiTransport} from './TelegramEmojiCapability
 import type {SettingsDatabase} from '../webui/settings-db'
 
 export type TelegramDisplayMode = 'auto' | 'compatible' | 'enhanced'
-export type DisplayFeature = 'customEmoji' | 'richMessage'
+export type DisplayFeature = 'customEmoji' | 'richMessage' | 'ephemeral' | 'widget'
 export const isDisplayMode = (value:unknown):value is TelegramDisplayMode => typeof value === 'string' && ['auto','compatible','enhanced'].includes(value)
 const validId = (value:unknown):value is number => typeof value === 'number' && Number.isSafeInteger(value) && value !== 0
 const PREMIUM_TTL = 24 * 60 * 60 * 1000
@@ -79,6 +79,7 @@ export class TelegramDisplayPolicy {
         // Auto attempts the real message when capability is unknown. The separate
         // custom-emoji switch and explicit compatible overrides remain authoritative.
         if(feature === 'customEmoji')return this.emoji.snapshot(chatId,transport).state !== 'unsupported'
+        if(feature === 'ephemeral' || feature === 'widget')return true
         return this.mode(chatId) === 'enhanced' || this.ownerPremium() === true
     }
     reject(feature:DisplayFeature,chatId?:number|string,transport:EmojiTransport = 'botApi'):void {

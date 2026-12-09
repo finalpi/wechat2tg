@@ -94,6 +94,8 @@ function fixture({contacts = [], rooms = [], members = [], loggedIn = true, topi
     '../service/WechatAccountClassificationService': {WechatAccountClassificationService: {getInstance: () => classification}},
     '../util/DirectoryPager': pagerModule,
     '../util/DirectoryPageDelivery': deliveryModule,
+    '../util/TelegramRichBlocks': require('../dist/util/TelegramRichBlocks'),
+    '../util/TelegramWidget': require('../dist/util/TelegramWidget'),
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
     '../util/AvatarURL': require('../dist/util/AvatarURL'),
     '../util/DirectoryAvatar': {createDirectoryAvatar: async url => {

@@ -42,6 +42,7 @@ import {withNativeWechatReceipt} from '../webui/wechat-receipt'
 import {sendWechatLocation} from '../util/WechatLocation'
 import {sendWechatLargeFile, shouldUseWechatLargeFileUpload} from '../util/WechatLargeFile'
 import {tryDownloadWechatTpMedia, type TpMediaKind} from '../util/WechatTpMedia'
+import {extractVideoFrameCover, extractWechatVideoMeta} from '../util/TelegramVideoCover'
 import {buildWechatChannelsPreview} from '../util/WechatChannels'
 import {getWechatCallStatus, formatWechatCallStatus} from '../util/WechatCallStatus'
 import {isSameTelegramDestination} from '../util/TelegramTopicUtils'
@@ -536,8 +537,8 @@ export class WeChatClient extends AbstractClient {
                 return tgBotClient.telegram.sendMessage(config.chatId, body, {
                     parse_mode: 'HTML',
                     reply_markup: {
-                        inline_keyboard: [[Markup.button.callback(i18n.t('wechat.accept'), `fr:${friendship.formId}`)]]
-                    }
+                        inline_keyboard: [[{text: i18n.t('wechat.accept'), callback_data: `fr:${friendship.formId}`, style: 'success'}]]
+                    } as any
                 })
             }).catch(err => this.logger.error('发送好友申请通知失败:', err))
         })
@@ -802,8 +803,8 @@ export class WeChatClient extends AbstractClient {
                         messageParam.param = {
                             ...(messageParam.param || {}),
                             inline_keyboard: [
-                                {text: i18n.t('solitaire.join_button'), callback_data: `sl:${token}`},
-                                {text: i18n.t('solitaire.custom_button'), callback_data: `slc:${token}`},
+                                {text: i18n.t('solitaire.join_button'), callback_data: `sl:${token}`, style: 'success'},
+                                {text: i18n.t('solitaire.custom_button'), callback_data: `slc:${token}`, style: 'primary'},
                             ],
                         }
                     } catch (e) {
@@ -965,17 +966,32 @@ export class WeChatClient extends AbstractClient {
                         ...messageParam.param,
                         inline_keyboard: [{
                             text: '重试下载',
-                            callback_data: `wmr:${messageParam.id}`
+                            callback_data: `wmr:${messageParam.id}`,
+                            style: 'primary',
                         }]
                     }
                     WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                     return
                 }
                 messageParam.type = 1
+                const sendType = this.wxFileType2TgFileType(msg.type().toString())
+                let videoExtras: {width?: number; height?: number; duration?: number; thumbnail?: Buffer; cover?: Buffer; supportsStreaming?: boolean} = {}
+                if (sendType === 'video') {
+                    const meta = extractWechatVideoMeta(msg, msg._xml || msg.text())
+                    const cover = meta.cover || await extractVideoFrameCover(fileBuff)
+                    videoExtras = {
+                        ...(meta.width ? {width: meta.width} : {}),
+                        ...(meta.height ? {height: meta.height} : {}),
+                        ...(meta.duration ? {duration: meta.duration} : {}),
+                        ...(cover ? {thumbnail: cover, cover} : {}),
+                        supportsStreaming: true,
+                    }
+                }
                 messageParam.file = {
                     fileName: filebox.name,
                     file: fileBuff,
-                    sendType: this.wxFileType2TgFileType(msg.type().toString())
+                    sendType,
+                    ...videoExtras,
                 }
                 WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 break
@@ -1049,6 +1065,7 @@ export class WeChatClient extends AbstractClient {
                         inline_keyboard: [{
                             text: '▶ 解析视频',
                             callback_data: `wch:${messageParam.id}`,
+                            style: 'primary',
                         }],
                     }
                 }
@@ -1079,6 +1096,7 @@ export class WeChatClient extends AbstractClient {
                             inline_keyboard: [{
                                 text: '▶ 解析视频',
                                 callback_data: `wch:${messageParam.id}`,
+                                style: 'primary',
                             }],
                         }
                     }
@@ -1134,6 +1152,7 @@ export class WeChatClient extends AbstractClient {
                 inline_keyboard: [{
                     text: '✏️ 修改备注',
                     callback_data: remarkCb,
+                    style: 'primary',
                 }],
             }
         }

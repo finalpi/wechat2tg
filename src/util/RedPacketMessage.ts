@@ -14,7 +14,11 @@ export async function decorateRedPacketMessage(message:BaseMessage,source:string
         try {
             const entry = await redPacketService().register({accountId,conversation:message.conversationWxId || message.wxId,
                 remoteId:message.id,source:packet.xml,chatId:message.chatId,threadId:message.threadId})
-            message.param = {...message.param,inline_keyboard:[...(message.param?.inline_keyboard || []),{text:redPacketButtonText(entry),callback_data:`${entry.canOpen ? 'rpo' : 'rps'}:${entry.token}`}]}
+            message.param = {...message.param,inline_keyboard:[...(message.param?.inline_keyboard || []),{
+                text:redPacketButtonText(entry),
+                callback_data:`${entry.canOpen ? 'rpo' : 'rps'}:${entry.token}`,
+                ...(entry.canOpen ? {style:'success' as const} : {}),
+            }]}
         } catch { /* A missing authorization/journal only removes the action, never the notification. */ }
     }
 }

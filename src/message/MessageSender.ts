@@ -1,5 +1,6 @@
 import {TelegramBotClient} from '../client/TelegramBotClient'
 import {ChatAction} from 'telegraf/types'
+import type {TelegramButtonStyle} from '../util/TelegramKeyboard'
 
 export abstract class MessageSender {
     abstract sendText(chatId: string | number, text: string, option?: Option): Promise<SendResult>
@@ -13,6 +14,7 @@ export abstract class MessageSender {
         height?: number,
         duration?: number,
         thumbnail?: Buffer,
+        cover?: Buffer,
         supportsStreaming?: boolean,
     }, option?: Option): Promise<SendResult>
 
@@ -47,6 +49,7 @@ interface InlineKeyboard {
     text: string,
     query?: string,
     callback_data?: string,
+    style?: TelegramButtonStyle,
 }
 
 export interface SendResult {

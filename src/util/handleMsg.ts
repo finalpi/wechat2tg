@@ -1,6 +1,7 @@
 import { MessageTypeUtils } from './MessageTypeUtils'
 import {config} from '../config'
 import {recordTime} from './RecordTime'
+import {formatTelegramTimeHtml} from './TelegramTime'
 import {FormatUtils} from './FormatUtils'
 import {formatMessageIdentity, formatMessageText, MessageIdentityKind, messageIdentityTemplate, resolveMessageTemplates} from './MessageTemplates'
 
@@ -9,6 +10,7 @@ export interface RecordLayoutRow {
   imageId?: string
   day?: string
   time?: string
+  unix?: number
   speakerHtml?: string
   speakerDot?: string
   bodyHtml?: string
@@ -210,7 +212,7 @@ export async function getChatHistory(
         } else {
           chatContent = `[${dataTypeName || '不明'}]`
         }
-        const {day, time} = times[index]
+        const {day, time, unix} = times[index]
         const name = String(item.sourcename || '')
         // A forwarded record's sender belongs to the original conversation. Use its
         // saved display name, not the current recipient's remark/group membership.
@@ -222,10 +224,12 @@ export async function getChatHistory(
         const sameTurn = standard && Boolean(key) && sameDay && key === speakerKeys[index - 1] && name === dataItems[index - 1].sourcename
         const turnBreak = !sameTurn
         const timeChanged = Boolean(time) && (turnBreak || time !== prevTime)
+        const timePill = time ? (unix ? formatTelegramTimeHtml(unix, time, 't') : `<code>${time}</code>`) : ''
+        const dayLabel = day ? (unix ? formatTelegramTimeHtml(unix, day, 'd') : day) : ''
 
         if (multiDays && day && day !== lastShownDay) {
           if (index > 0) compatLines.push('')
-          compatLines.push(`<i>── ${day} ──</i>`)
+          compatLines.push(`<i>── ${dayLabel} ──</i>`)
           lastShownDay = day
           justInsertedDay = true
         }
@@ -233,31 +237,32 @@ export async function getChatHistory(
         const visualAttachmentId = String(index + 1)
         const hasInlineVisual = dataType === 2 || (dataType === 37 && attachments.some(a => a.id === visualAttachmentId))
         const imageFields = hasInlineVisual ? {imageId: visualAttachmentId, isImageOnly: true} : {}
+        const unixField = unix ? {unix} : {}
         if (standard) {
           const speakerHtml = name ? formatRecordSpeaker(config, identity) : ''
           const speakerDot = speakerMap.size > 1 && key ? SPEAKER_DOTS[speakerMap.get(key)!.index % SPEAKER_DOTS.length] : undefined
           if (turnBreak) {
             if (index > 0 && !justInsertedDay) compatLines.push('')
-            const speakerLine = speakerHtml ? (time ? `${speakerHtml}  <code>${time}</code>` : speakerHtml) : (time ? `<code>${time}</code>` : '')
+            const speakerLine = speakerHtml ? (timePill ? `${speakerHtml}  ${timePill}` : speakerHtml) : timePill
             const entry = [speakerLine, chatContent].filter(Boolean).join('\n')
             compatLines.push(entry)
-            layout.rows.push({html: entry, ...imageFields, day, time, speakerHtml, ...(speakerDot ? {speakerDot} : {}), bodyHtml: chatContent, turnBreak: true, showTime: Boolean(time)})
+            layout.rows.push({html: entry, ...imageFields, day, time, ...unixField, speakerHtml, ...(speakerDot ? {speakerDot} : {}), bodyHtml: chatContent, turnBreak: true, showTime: Boolean(time)})
           } else {
-            const entry = timeChanged ? `<code>${time}</code>\n${chatContent}` : chatContent
+            const entry = timeChanged ? `${timePill}\n${chatContent}` : chatContent
             compatLines.push(entry)
-            layout.rows.push({html: entry, ...imageFields, day, time, speakerHtml, ...(speakerDot ? {speakerDot} : {}), bodyHtml: chatContent, turnBreak: false, showTime: timeChanged})
+            layout.rows.push({html: entry, ...imageFields, day, time, ...unixField, speakerHtml, ...(speakerDot ? {speakerDot} : {}), bodyHtml: chatContent, turnBreak: false, showTime: timeChanged})
           }
         } else if (bodyOnly) {
           const showT = Boolean(time) && (!sameDay || time !== prevTime || index === 0)
-          const entry = showT ? `<code>${time}</code>\n${chatContent}` : chatContent
+          const entry = showT ? `${timePill}\n${chatContent}` : chatContent
           compatLines.push(entry)
-          layout.rows.push({html: entry, ...imageFields, day, time, bodyHtml: chatContent, turnBreak: !sameDay || index === 0, showTime: showT})
+          layout.rows.push({html: entry, ...imageFields, day, time, ...unixField, bodyHtml: chatContent, turnBreak: !sameDay || index === 0, showTime: showT})
         } else {
           if (index > 0 && !justInsertedDay) compatLines.push('')
           const formatted = formatMessageText(config, identity, chatContent)
-          const entry = time ? `${formatted}  <code>${time}</code>` : formatted
+          const entry = timePill ? `${formatted}  ${timePill}` : formatted
           compatLines.push(entry)
-          layout.rows.push({html: entry, ...imageFields, day, time, bodyHtml: formatted, turnBreak: true, showTime: Boolean(time), customFormatted: true})
+          layout.rows.push({html: entry, ...imageFields, day, time, ...unixField, bodyHtml: formatted, turnBreak: true, showTime: Boolean(time), customFormatted: true})
         }
         justInsertedDay = false
         prevTime = time

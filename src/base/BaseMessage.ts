@@ -32,6 +32,7 @@ export default interface BaseMessage {
         height?: number,
         duration?: number,
         thumbnail?: Buffer,
+        cover?: Buffer,
         supportsStreaming?: boolean,
         cleanupAfterSend?: boolean,
         onUploadProgress?: (uploaded: number, total: number) => void,

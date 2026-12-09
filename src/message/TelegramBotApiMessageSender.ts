@@ -5,6 +5,7 @@ import {sendTelegramHtml} from '../util/TelegramPresentation'
 import {resolveSenderLinkPreview} from '../util/MessageTemplates'
 import {telegramCallbackButtons} from '../util/TelegramKeyboard'
 import {prepareTelegramMedia} from '../util/TelegramMedia'
+import {prepareVideoCoverAssets} from '../util/TelegramVideoCover'
 import AbortController from 'abort-controller'
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore
@@ -128,13 +129,18 @@ export class TelegramBotApiMessageSender extends MessageSender {
         height?: number,
         duration?: number,
         thumbnail?: Buffer,
+        cover?: Buffer,
         supportsStreaming?: boolean,
     }, option?: Option): Promise<SendResult> {
+        const coverAssets = file.fileType === 'video'
+            ? await prepareVideoCoverAssets(file.cover ?? file.thumbnail)
+            : {}
         const videoMeta = {
             width: file.width,
             height: file.height,
             duration: file.duration,
-            thumbnail: file.thumbnail,
+            thumbnail: coverAssets.thumbnail,
+            cover: coverAssets.cover,
             supportsStreaming: file.supportsStreaming,
         }
         file = await prepareTelegramMedia(file)
@@ -188,6 +194,7 @@ export class TelegramBotApiMessageSender extends MessageSender {
                 ...(videoMeta.duration ? {duration: Math.round(videoMeta.duration)} : {}),
                 ...(videoMeta.supportsStreaming ? {supports_streaming: true} : {}),
                 ...(videoMeta.thumbnail?.length ? {thumbnail: {source: videoMeta.thumbnail, filename: 'thumb.jpg'}} : {}),
+                ...(videoMeta.cover?.length ? {cover: {source: videoMeta.cover, filename: 'cover.jpg'}} : {}),
             } : {}
             const send = (caption:string|undefined)=>this.sender.telegram.callApi(`send${file.fileType.charAt(0).toUpperCase()}${file.fileType.slice(1)}` as any, {
                 chat_id: chatId,

@@ -30,7 +30,7 @@ export async function handleRedPacketCallback(ctx:Context,data:string,ownerId:nu
     const retained = existing.map(row=>row.filter(button=>!('callback_data' in button)
         || !/^rp(?:o|s|c|x)?:/.test(button.callback_data))).filter(row=>row.length)
     let updateAttempted = false
-    const edit = async(buttons:Array<{text:string;callback_data:string}>)=>{
+    const edit = async(buttons:Array<{text:string;callback_data:string;style?:'primary'|'success'|'danger'}>)=>{
         const inline_keyboard = [...retained,buttons]
         if(updateAttempted || JSON.stringify(existing) === JSON.stringify(inline_keyboard))return
         updateAttempted = true
@@ -47,14 +47,14 @@ export async function handleRedPacketCallback(ctx:Context,data:string,ownerId:nu
         if(match[1] === 'rpx'){
             token = await service.cancel(match[2],scope,destination)
             await ctx.answerCbQuery('已取消，不会领取。');acknowledged = true
-            if(token)await edit([{text:'拆红包',callback_data:`rpo:${token}`}])
+            if(token)await edit([{text:'拆红包',callback_data:`rpo:${token}`,style:'success'}])
             return
         }
         if(match[1] === 'rps' || match[1] === 'rp' && !legacyOpen){
             const result = await service.status(match[2],destination)
             await ctx.answerCbQuery(redPacketResultText(result),{show_alert:true});acknowledged = true
             token = match[2]
-            if(result.canOpen)await edit([{text:'拆红包',callback_data:`rpo:${token}`}])
+            if(result.canOpen)await edit([{text:'拆红包',callback_data:`rpo:${token}`,style:'success'}])
             else if(match[1] === 'rp' && result.state !== 'opening')await edit([{text:redPacketButtonText(result),callback_data:`rps:${token}`}])
             return
         }
@@ -85,14 +85,14 @@ export async function handleRedPacketCallback(ctx:Context,data:string,ownerId:nu
         else if(token && !updateAttempted){
             // Retry is offered only when the private journal confirms no request
             // was dispatched and the current account/binding still authorizes it.
-            let text = '领取失败 · 会话已失效',callback_data = `rps:${token}`
+            let text = '领取失败 · 会话已失效',callback_data = `rps:${token}`,style:'primary'|'success'|'danger'|undefined
             try {
                 if(!destination || (await resolve(chatId,threadId))?.wxId !== destination.conversation)throw new Error('unavailable')
                 const state = await service.status(token,destination)
-                if(state.canOpen){text = '领取失败 · 重试';callback_data = `rpo:${token}`}
+                if(state.canOpen){text = '领取失败 · 重试';callback_data = `rpo:${token}`;style = 'primary'}
                 else text = redPacketButtonText(state)
             } catch { /* No automatic money retry or exposure of another account's result. */ }
-            await edit([{text,callback_data}]).catch(()=>undefined)
+            await edit([style ? {text,callback_data,style} : {text,callback_data}]).catch(()=>undefined)
         }
         else if(!token)await edit([{text:'已失效',callback_data:`rpx:${match[2]}`}]).catch(()=>undefined)
         // A Telegram UI failure must never repeat the money-affecting operation.

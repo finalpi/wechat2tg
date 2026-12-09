@@ -5,11 +5,12 @@ import {downloadMomentPhotos,fetchMomentsPage,momentsContactId,MomentsReadError}
 import type {Moment,MomentsSession} from './WechatMoments'
 import {articleMessageRejected} from '../util/TelegramArticleMessage'
 import {htmlToRichHtml} from '../util/TelegramRichCard'
+import {formatTelegramTimeHtml} from '../util/TelegramTime'
 import {momentsScope as scope,syncMoments} from './MomentsSync'
 import type {MomentsCheckpoint} from './MomentsSync'
 import {getTelegramThreadId} from '../util/TelegramTopicUtils'
 
-type Button = {text:string;callback_data:string}
+type Button = {text:string;callback_data:string;style?:'primary'|'success'|'danger'}
 type DisplayedMessage = {messageId:number;kind:'text'|'photo'|'rich';extraIds?:number[]}
 type Online = {
     kind:'online'
@@ -82,6 +83,11 @@ const postMetaLine = (view:PostView)=>{
     const progress = progressLabel(view.progress)
     return progress ? `${postDate(view.post)} · 第 ${progress} 条` : postDate(view.post)
 }
+const postMetaLineHtml = (view:PostView)=>{
+    const dateHtml = formatTelegramTimeHtml(view.post.time,postDate(view.post),'dt')
+    const progress = progressLabel(view.progress)
+    return progress ? `${dateHtml} · 第 ${progress} 条` : dateHtml
+}
 const postStats = (view:PostView,sent:number,singlePhotoIndex?:number)=>{
     const {post,expected} = view
     let photoPart = ''
@@ -104,7 +110,7 @@ function truncateHtmlEscaped(escaped:string,budget:number):string {
 }
 
 export function momentHtml(view:PostView,sent:number,maxLength = 4096,singlePhotoIndex?:number):string {
-    const header = `<b>${escape(postTitle(view))}</b>\n<i>${postMetaLine(view)}</i>`
+    const header = `<b>${escape(postTitle(view))}</b>\n<i>${postMetaLineHtml(view)}</i>`
     const notes = postNotes(view).map(note=>`\n<i>${escape(note)}</i>`).join('')
     const footer = `\n\n${postStats(view,sent,singlePhotoIndex)}${notes}`
     if(!view.post.text)return `${header}${footer}`
@@ -345,7 +351,7 @@ export class MomentsTelegram {
         this.saveTicket(token,session,to.destination,screen,displayed)
         return displayed ?? {messageId:0,kind:'text'}
     }
-    private button(key:string,action:string,text:string):Button {return {text,callback_data:`mom:${key}:${action}`}}
+    private button(key:string,action:string,text:string,style?:'primary'|'success'|'danger'):Button {return style ? {text,callback_data:`mom:${key}:${action}`,style} : {text,callback_data:`mom:${key}:${action}`}}
     private photoPagerRow(key:string,photoCount:number,photoIndex:number,rich:boolean):Button[] {
         if(rich || photoCount <= 1)return []
         const row:Button[] = []
@@ -475,10 +481,10 @@ export class MomentsTelegram {
         const id = scope(session),enabled = await this.store().enabled(id,contact.id),count = await this.store().count(id,contact.id)
         const html = `<b>${escape(label(contact))} · 朋友圈保存</b>\n\n每日同步：<b>${enabled ? '已开启' : '已关闭'}</b>\n本地归档：<b>${count}</b> 条\n\n<i>每天最多检查一次。关闭不会删除已有内容。</i>`
         return this.show(to,session,{kind:'settings',contact},html,key=>[
-            [this.button(key,'saveall','💾 立即保存当前可见的全部动态')],
-            [this.button(key,enabled ? 'off' : 'on',enabled ? '⏹ 停止每日同步' : '▶️ 开启每日同步')],
+            [this.button(key,'saveall','💾 立即保存当前可见的全部动态','primary')],
+            [this.button(key,enabled ? 'off' : 'on',enabled ? '⏹ 停止每日同步' : '▶️ 开启每日同步',enabled ? 'danger' : 'success')],
             [this.button(key,'archive','📦 本地归档'),this.button(key,'online','🌐 线上朋友圈')],
-            count ? [this.button(key,'clear','🗑 清空此人归档…')] : [],
+            count ? [this.button(key,'clear','🗑 清空此人归档…','danger')] : [],
         ],previous)
     }
     async command(ctx:Context,save = false) {
@@ -562,7 +568,7 @@ export class MomentsTelegram {
             if(this.jobs.has(this.jobKey(session,contact)))throw new Error('朋友圈正在归档，请完成后再清空。')
             return Boolean(await this.show(to,session,{kind:'confirm',contact},
                 `确定删除 <b>${escape(label(contact))}</b> 的本地归档？不会影响微信里的朋友圈，也不会删除已发送到 Telegram 的消息。`,
-                key=>[[this.button(key,'delete','🗑 确认清空归档'),this.button(key,'settings','❌ 取消')]],previous))
+                key=>[[this.button(key,'delete','🗑 确认清空归档','danger'),this.button(key,'settings','❌ 取消')]],previous))
         }
         if(screen.kind === 'confirm' && action === 'delete') {
             if(this.jobs.has(this.jobKey(session,contact)))throw new Error('朋友圈正在归档，请完成后再清空。')
@@ -591,7 +597,7 @@ export class MomentsTelegram {
             const result = `新增 ${done.saved} 条（累计归档 ${totalArchived} 条）${done.missingPhotos ? `；${done.missingPhotos} 张图片未能保存` : ''}。`
             const summary:Screen = done.complete ? screen : {kind:'resume',contact,checkpoint:done.checkpoint}
             await this.show(to,session,summary,`<b>${escape(label(contact))} · ${done.complete ? '保存完成' : '保存已暂停'}</b>\n${result}${done.tip ? `\n<i>${escape(done.tip)}</i>` : ''}`,
-                id=>[done.complete ? [] : [this.button(id,'resume','▶️ 继续保存')],
+                id=>[done.complete ? [] : [this.button(id,'resume','▶️ 继续保存','primary')],
                     [this.button(id,'archive','📦 本地归档'),this.button(id,'settings','⚙️ 保存设置')]],statusMessage)
         })().catch(error=>this.report(to,error)).finally(()=>this.jobs.delete(key)).catch(()=>undefined)
         return true

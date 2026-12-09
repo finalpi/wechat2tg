@@ -74,13 +74,16 @@ test('record times tolerate escaped separators, Unix seconds/millis and absent t
   const result = await render([item({sourcetime:'2026-11-13&#x20;9:10:11'}),item({sourcetime:seconds,sourcename:'B'}),
     item({sourcetime:'',srcMsgCreateTime:seconds * 1000}),item({sourcetime:undefined,datadesc:'still present'})])
   assert.match(result.layout.rows[0].html,/09:10/)
-  assert.equal(result.layout.rows[1].html.match(/<code>(.*?)<\/code>/)[1],result.layout.rows[2].html.match(/<code>(.*?)<\/code>/)[1])
-  assert.equal(result.layout.rows.length,4);assert.doesNotMatch(result.layout.rows[3].html,/undefined|NaN|<code>/)
+  const timeText = html => (html.match(/<tg-time\b[^>]*>(.*?)<\/tg-time>/) || html.match(/<code>(.*?)<\/code>/))[1]
+  assert.equal(timeText(result.layout.rows[1].html), timeText(result.layout.rows[2].html))
+  assert.equal(result.layout.rows[1].unix, seconds)
+  assert.equal(result.layout.rows[2].unix, seconds)
+  assert.equal(result.layout.rows.length,4);assert.doesNotMatch(result.layout.rows[3].html,/undefined|NaN|<code>|<tg-time/)
   assert.match(result.layout.rows[0].html,/^<b>原作者<\/b> {2}<code>09:10<\/code>/)
   assert.equal(result.layout.rows[0].speakerDot,'🔵')
-  assert.match(result.layout.rows[1].html,/^<b>B<\/b> {2}<code>/)
+  assert.match(result.layout.rows[1].html,/^<b>B<\/b> {2}<tg-time unix="1794532211" format="t">/)
   assert.equal(result.layout.rows[1].speakerDot,'🟢')
-  assert.match(result.layout.rows[2].html,/^<b>原作者<\/b> {2}<code>/)
+  assert.match(result.layout.rows[2].html,/^<b>原作者<\/b> {2}<tg-time unix="1794532211" format="t">/)
   assert.equal(result.layout.rows[2].speakerDot,'🔵')
   // A missing date is a grouping boundary: do not silently merge records across an unknown day.
   assert.match(result.layout.rows[3].html,/^<b>原作者<\/b>\nstill present$/)
