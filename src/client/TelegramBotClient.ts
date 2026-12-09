@@ -1719,6 +1719,18 @@ export class TelegramBotClient extends AbstractClient {
             await this.handleGroupPanelCallback(ctx, ctx.match[1] as 'remark' | 'name' | 'nick' | 'refresh' | 'cancel')
         })
 
+        bot.action(/^atpc$/, async ctx => {
+            const key = this.followPromptKey(ctx)
+            const pending = this.pendingAtPrompts?.get(key)
+            this.pendingAtPrompts?.delete(key)
+            if (pending) {
+                await ctx.editMessageText('已取消 @ 群成员。').catch(() => undefined)
+                await ctx.answerCbQuery('已取消').catch(() => undefined)
+            } else {
+                await ctx.answerCbQuery('已过期或已取消').catch(() => undefined)
+            }
+        })
+
         bot.action(/^rmk:/, async ctx => {
             const wxId = ctx.match.input.slice(4).trim()
             const threadId = this.currentThread(ctx)
@@ -4371,14 +4383,114 @@ export class TelegramBotClient extends AbstractClient {
                 return true
             }
             this.lastActiveGroupChatId = ctx.chat.id
-            this.dispatchWechatMentionMessage(
-                ctx.chat.id,
+            const promptKey = this.followPromptKey(ctx)
+
+            // If user already typed message text in inline query (`@bot #12 张 帮我看下`), send immediately.
+            if (action.body) {
+                this.pendingAtPrompts?.delete(promptKey)
+                this.dispatchWechatMentionMessage(
+                    ctx.chat.id,
+                    threadId,
+                    bound.wxId,
+                    Number(msg.message_id || 0),
+                    action.text,
+                    action.targetWxId,
+                )
+                return true
+            }
+
+            // User picked a member without message body yet -> stage in pendingAtPrompts and wait for text!
+            this.pendingAtPrompts ??= new Map()
+            this.prunePendingAtState()
+            const isAll = action.targetWxId === 'notify@all'
+            const cleanName = action.mentionLabel.replace(/^@/, '').trim() || (isAll ? '所有人' : action.targetWxId)
+            const label = isAll ? '@所有人' : `@${cleanName}`
+            const targetMember: GroupMember = {
+                wxId: action.targetWxId,
+                name: cleanName,
+                nickname: cleanName,
+                displayName: cleanName,
+                hasAvatar: false,
+            }
+
+            const existing = this.pendingAtPrompts.get(promptKey)
+            let members: GroupMember[]
+            let selectedWxIds: string[]
+            let all: boolean
+            let displayLabels: string[]
+            let panelMessageId: number | undefined
+
+            if (existing && existing.wxId === bound.wxId) {
+                panelMessageId = existing.panelMessageId
+                if (isAll) {
+                    members = existing.members
+                    selectedWxIds = []
+                    all = true
+                    displayLabels = ['@所有人']
+                } else {
+                    members = existing.members.some(m => m.wxId === targetMember.wxId)
+                        ? existing.members
+                        : [...existing.members, targetMember]
+                    selectedWxIds = existing.selectedWxIds.includes(action.targetWxId)
+                        ? existing.selectedWxIds
+                        : [...existing.selectedWxIds, action.targetWxId]
+                    all = false
+                    displayLabels = existing.all
+                        ? [label]
+                        : (existing.displayLabels.includes(label) ? existing.displayLabels : [...existing.displayLabels, label])
+                }
+            } else {
+                members = isAll ? [] : [targetMember]
+                selectedWxIds = isAll ? [] : [action.targetWxId]
+                all = isAll
+                displayLabels = [label]
+            }
+
+            const prefix = inlineRoomPrefix(bound.id, bound.wxId)
+            const promptMarkup = {
+                inline_keyboard: [[
+                    ...(prefix && !all ? [{text: '➕ 继续 @ 其他人', switch_inline_query_current_chat: `${prefix} `}] : []),
+                    {text: '❌ 取消', callback_data: 'atpc'},
+                ]],
+            }
+            const promptHtml = `已选择 <b>${FormatUtils.escapeHtml(displayLabels.join(' '))}</b>，请直接发送消息内容（发送 <code>/cancel</code> 取消）。`
+
+            // Clean up the empty intermediate via_bot @name bubble (best effort).
+            const viaMsgId = Number(msg.message_id || 0)
+            if (viaMsgId > 0 && typeof ctx.telegram?.deleteMessage === 'function') {
+                await ctx.telegram.deleteMessage(ctx.chat.id, viaMsgId).catch(() => undefined)
+            }
+
+            let edited = false
+            if (panelMessageId && typeof ctx.telegram?.editMessageText === 'function') {
+                edited = await ctx.telegram.editMessageText(
+                    ctx.chat.id,
+                    panelMessageId,
+                    undefined,
+                    promptHtml,
+                    {parse_mode: 'HTML', reply_markup: promptMarkup},
+                ).then(() => true).catch(() => false)
+            }
+            if (!edited) {
+                const sent = await ctx.reply(promptHtml, {
+                    ...replyOpts,
+                    parse_mode: 'HTML',
+                    reply_markup: promptMarkup,
+                })
+                panelMessageId = (sent as any)?.message_id
+            }
+
+            this.pendingAtPrompts.set(promptKey, {
+                chatId: ctx.chat.id,
                 threadId,
-                bound.wxId,
-                Number(msg.message_id || 0),
-                action.text,
-                action.targetWxId,
-            )
+                wxId: bound.wxId,
+                members,
+                selectedWxIds,
+                all,
+                displayLabels,
+                panelMessageId,
+                expiresAt: Date.now() + 10 * 60 * 1000,
+            })
             return true
         }
 

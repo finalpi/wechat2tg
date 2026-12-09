@@ -104,7 +104,15 @@ test('TelegramInlineService parses #groupRef queries, builds mention/manage card
   const mentionHref = mentionResults[0].input_message_content.message_text.match(/href="([^"]+)"/)[1]
   assert.deepEqual(
     extractInlineActionFromMessage({text: '@张伟 帮我看下', entities: [{type: 'text_link', url: mentionHref}]}),
-    {kind: 'mention', targetWxId: 'wxid_z1', roomWxId: '12@chatroom', text: '@张伟 帮我看下'},
+    {kind: 'mention', targetWxId: 'wxid_z1', roomWxId: '12@chatroom', text: '@张伟 帮我看下', mentionLabel: '@张伟', body: '帮我看下'},
+  )
+
+  // Bare @mention without body sets body="" so bot waits for message text
+  const bareMentionResults = buildMentionInlineResults([{room: rooms[1], members}], '', 'wxid_me', true)
+  const bareHref = bareMentionResults.find(r => r.title === '@张伟').input_message_content.message_text.match(/href="([^"]+)"/)[1]
+  assert.deepEqual(
+    extractInlineActionFromMessage({text: '@张伟', entities: [{type: 'text_link', offset: 0, length: 3, url: bareHref}]}),
+    {kind: 'mention', targetWxId: 'wxid_z1', roomWxId: '12@chatroom', text: '@张伟', mentionLabel: '@张伟', body: ''},
   )
 
   // Group remark card & round-trip entity extraction
@@ -282,6 +290,62 @@ test('TelegramBotClient handles owner-only inline_query and executes via_bot @me
   assert.equal(forwarded.length, 1, 'inline group management messages must never be forwarded to WeChat')
   assert.equal(savedBindings.at(-1).alias, '核心研发群')
   assert.equal(savedBindings.at(-1).name, '后端核心群')
+
+  // 5. Bare inline @ selection (without body) waits for follow-up text, supports accumulating multiple @s, then sends combined message
+  await handlers.get('inline_query')({
+    from: {id: 777},
+    inlineQuery: {query: '#12'},
+    answerInlineQuery: async results => {answered.push({results})},
+  })
+  const bareZhangUrl = answered.at(-1).results.find(r => r.title === '@张伟').input_message_content.message_text.match(/href="([^"]+)"/)[1]
+  await handlers.get('message:text')({
+    from: {id: 777},
+    chat: {id: -10012, type: 'supergroup'},
+    botInfo: {id: 100},
+    telegram,
+    message: {
+      message_id: 510,
+      text: '@张伟',
+      via_bot: {id: 100},
+      entities: [{type: 'text_link', offset: 0, length: 3, url: bareZhangUrl}],
+    },
+    reply: async (text, opts) => {sent.push({method: 'reply', args: [text, opts]}); return {message_id: 910}},
+  })
+  assert.equal(forwarded.length, 1, 'bare inline @ must not immediately send empty mention to WeChat')
+  assert.match(sent.at(-1).args[0], /已选择 <b>@张伟<\/b>，请直接发送消息内容/)
+
+  // Picking a second person before typing accumulates into multi-mention
+  await handlers.get('message:text')({
+    from: {id: 777},
+    chat: {id: -10012, type: 'supergroup'},
+    botInfo: {id: 100},
+    telegram,
+    message: {
+      message_id: 511,
+      text: '@李四',
+      via_bot: {id: 100},
+      entities: [{type: 'text_link', offset: 0, length: 3, url: 'https://wx.invalid/at?u=wxid_ls&r=12%40chatroom'}],
+    },
+    reply: async (text, opts) => {sent.push({method: 'reply', args: [text, opts]}); return {message_id: 911}},
+  })
+  assert.equal(forwarded.length, 1, 'second bare inline @ must also wait for message body')
+
+  // Now send the actual message body -> sends combined @张伟 @李四 message with both At wxIds
+  client.restoreIncomingEmoji = async t => t
+  await handlers.get('message:text')({
+    from: {id: 777},
+    chat: {id: -10012, type: 'supergroup'},
+    botInfo: {id: 100},
+    telegram,
+    message: {
+      message_id: 512,
+      text: '明天上午 10 点开会',
+    },
+    reply: async text => sent.push({method: 'reply', args: [text]}),
+  })
+  assert.equal(forwarded.length, 2)
+  assert.equal(forwarded[1].content, '@张伟 @李四 明天上午 10 点开会')
+  assert.equal(forwarded[1].param.at, 'wxid_z1,wxid_ls')
 })
 
 test('TelegramBotClient /group unified rich-text panel supports inline @ shortcut and in-place remark/name/nick editing', async () => {

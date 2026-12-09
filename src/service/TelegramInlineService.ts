@@ -19,7 +19,7 @@ export type ParsedInlineQuery =
     | {kind: 'mention'; groupRef?: string; rawText: string}
 
 export type ExtractedInlineAction =
-    | {kind: 'mention'; targetWxId: string; roomWxId: string; text: string}
+    | {kind: 'mention'; targetWxId: string; roomWxId: string; text: string; mentionLabel: string; body: string}
     | {kind: 'group_remark'; roomWxId: string; value: string}
     | {kind: 'group_name'; roomWxId: string; value: string}
     | {kind: 'group_nick'; roomWxId: string; value: string}
@@ -234,13 +234,15 @@ export function buildMentionInlineResults(
 
     const pushAllOption = (room: InlineBoundRoom, msgBody: string) => {
         const roomTitle = roomDisplayTitle(room)
-        const url = `${SENDER_LINK_URL}/at?u=notify%40all&r=${encodeURIComponent(room.wxId)}`
+        const url = `${SENDER_LINK_URL}/at?u=notify%40all&r=${encodeURIComponent(room.wxId)}${msgBody ? '&s=1' : ''}`
         const preview = msgBody ? `@所有人 ${msgBody}` : '@所有人'
         results.push({
             type: 'article',
             id: shortResultId(`all:${room.wxId}:${msgBody}`),
             title: `📢 ${preview}`,
-            description: lockedSingleRoom ? '通知当前群内所有人' : `${roomTitle} · 通知群内所有人`,
+            description: msgBody
+                ? (lockedSingleRoom ? '直接发送并通知所有人' : `${roomTitle} · 直接发送并通知所有人`)
+                : (lockedSingleRoom ? '选择后直接发送消息内容即可（也可加空格直接写正文）' : `${roomTitle} · 选择后输入消息内容`),
             input_message_content: {
                 message_text: `<a href="${url}">@所有人</a>${msgBody ? ` ${FormatUtils.escapeHtml(msgBody)}` : ''}`,
                 parse_mode: 'HTML',
@@ -282,12 +284,12 @@ export function buildMentionInlineResults(
             seen.add(dedupeKey)
 
             const display = member.name || member.displayName || member.nickname || member.wxId
-            const url = `${SENDER_LINK_URL}/at?u=${encodeURIComponent(member.wxId)}&r=${encodeURIComponent(room.wxId)}`
+            const url = `${SENDER_LINK_URL}/at?u=${encodeURIComponent(member.wxId)}&r=${encodeURIComponent(room.wxId)}${attachedBody ? '&s=1' : ''}`
             const title = attachedBody ? `@${display} ${attachedBody}` : `@${display}`
             const descParts: string[] = []
             if (!lockedSingleRoom) descParts.push(roomTitle)
             if (member.nickname && member.nickname !== display) descParts.push(`昵称：${member.nickname}`)
-            descParts.push(member.wxId)
+            descParts.push(attachedBody ? '点击直接发送' : '点击后直接发消息内容')
 
             const item: InlineArticleResult = {
                 type: 'article',
@@ -342,7 +344,7 @@ export function buildMentionInlineResults(
 
 export function extractInlineActionFromMessage(msg: {
     text?: string
-    entities?: Array<{type?: string; url?: string}>
+    entities?: Array<{type?: string; url?: string; offset?: number; length?: number}>
 }): ExtractedInlineAction | undefined {
     const entities = Array.isArray(msg?.entities) ? msg.entities : []
     for (const entity of entities) {
@@ -354,11 +356,27 @@ export function extractInlineActionFromMessage(msg: {
                 const targetWxId = parsed.searchParams.get('u')?.trim() || ''
                 const roomWxId = parsed.searchParams.get('r')?.trim() || ''
                 if (!targetWxId) continue
+                const fullText = String(msg.text || '').trim()
+                let mentionLabel = ''
+                let body = ''
+                if (typeof entity.offset === 'number' && typeof entity.length === 'number' && entity.length > 0) {
+                    mentionLabel = fullText.slice(entity.offset, entity.offset + entity.length).trim()
+                    body = fullText.slice(entity.offset + entity.length).trim()
+                } else if (parsed.searchParams.get('s') === '1') {
+                    const m = fullText.match(/^(@\S+)\s+([\s\S]+)$/)
+                    mentionLabel = m ? m[1] : fullText
+                    body = m ? m[2].trim() : fullText
+                } else {
+                    mentionLabel = fullText
+                    body = ''
+                }
                 return {
                     kind: 'mention',
                     targetWxId,
                     roomWxId,
-                    text: String(msg.text || '').trim(),
+                    text: fullText,
+                    mentionLabel,
+                    body,
                 }
             }
             if (parsed.pathname === '/inline') {
