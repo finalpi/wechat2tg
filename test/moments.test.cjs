@@ -161,10 +161,11 @@ test('ret 207 lets the owner browse every returned post in the bound topic witho
     const payload = f.native.at(-1).payload
     assert.equal(payload.chat_id,-10)
     assert.equal(payload.message_thread_id,42)
-    assert.ok(JSON.parse(payload.rich_message).blocks.some(block=>block.text === `样例动态 ${id}\n[旺柴]`))
+    assert.match(JSON.parse(payload.rich_message).html,new RegExp(`样例动态 ${id}<br>\\[旺柴\\]`))
     const next = payload.reply_markup.inline_keyboard.flat().find(button=>button.callback_data.endsWith(':next'))
     if(id < 4) {
-      assert.equal(next.text,'下一条 ▶')
+      assert.equal(next.text,'下一条 ›')
+      assert.equal(next.style,'primary')
       await f.controller.callback(f.groupCallback,next.callback_data.split(':')[1],'next')
     } else assert.equal(next,undefined)
   }
@@ -212,7 +213,8 @@ test('Telegraf sends native rich Moments in the bound topic with JSON text or mu
   const json = JSON.parse(sent[0].body)
   assert.equal(json.chat_id,-10)
   assert.equal(json.message_thread_id,42)
-  assert.equal(json.rich_message.blocks[0].text.type,'bold')
+  assert.match(json.rich_message.html,/^<h4><b>/)
+  assert.match(json.rich_message.html,/<tg-time\b/)
   const multipart = sent[1]
   const boundary = /boundary=([^;]+)/.exec(multipart.type)[1]
   const fields = Object.fromEntries(multipart.body.split(`--${boundary}`).flatMap(part=>{
@@ -222,8 +224,9 @@ test('Telegraf sends native rich Moments in the bound topic with JSON text or mu
   assert.equal(fields.chat_id,'-10')
   assert.equal(fields.message_thread_id,'42')
   assert.equal(fields.protect_content,'true')
-  const collage = JSON.parse(fields.rich_message).blocks.find(block=>block.type === 'collage')
-  assert.deepEqual(collage.blocks.map(block=>block.photo.media),['attach://moment_0','attach://moment_1'])
+  const richParsed = JSON.parse(fields.rich_message)
+  assert.match(richParsed.html,/<tg-collage><img src="tg:\/\/photo\?id=moment_0"\/><img src="tg:\/\/photo\?id=moment_1"\/><\/tg-collage>/)
+  assert.deepEqual(richParsed.media.map(item=>item.media.media),['attach://moment_0','attach://moment_1'])
   assert.equal(fields.moment_0,'one')
   assert.equal(fields.moment_1,'two')
   assert.ok(JSON.parse(fields.reply_markup).inline_keyboard.length)
@@ -240,10 +243,11 @@ test('native rich Moments embeds images and falls back only after a definite rej
   assert.equal(payload.protect_content,true)
   assert.equal(payload.chat_id,-10)
   assert.equal(payload.message_thread_id,42)
-  const {blocks,skip_entity_detection:skip} = JSON.parse(payload.rich_message)
+  const {html:richHtml,media:richMedia,skip_entity_detection:skip} = JSON.parse(payload.rich_message)
   assert.equal(skip,true)
-  assert.equal(blocks[0].text.type,'bold')
-  assert.equal(blocks.find(block=>block.type === 'collage').blocks[0].photo.media,'attach://moment_0')
+  assert.match(richHtml,/^<h4><b>/)
+  assert.match(richHtml,/<tg-collage><img src="tg:\/\/photo\?id=moment_0"\/>/)
+  assert.equal(richMedia[0].media.media,'attach://moment_0')
   assert.equal(payload.moment_0.source.toString(),'one')
   assert.ok(payload.reply_markup.inline_keyboard.flat().some(button=>/:next$/.test(button.callback_data)))
   const unsupported = telegramFixture(a.archive,{rich:true,richError:{response:{error_code:404,description:'Not Found'}}})

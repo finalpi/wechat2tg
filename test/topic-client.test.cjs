@@ -135,7 +135,6 @@ function fixture(customEmojiEnabled = false) {
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
     '../util/TelegramRichCard': require('../dist/util/TelegramRichCard'),
     '../util/TelegramRichBlocks': require('../dist/util/TelegramRichBlocks'),
-    '../util/TelegramWidget': require('../dist/util/TelegramWidget'),
     '../util/TelegramVideoCover': require('../dist/util/TelegramVideoCover'),
     '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
     entities: require('entities'),
@@ -563,7 +562,6 @@ test('formatted custom-emoji HTML splits at 4096 in order with first ID and raw 
     '../util/TelegramPresentation': require('./helpers/telegram-presentation')(),
     '../util/TelegramRichCard': require('../dist/util/TelegramRichCard'),
     '../util/TelegramRichBlocks': require('../dist/util/TelegramRichBlocks'),
-    '../util/TelegramWidget': require('../dist/util/TelegramWidget'),
     '../util/TelegramVideoCover': require('../dist/util/TelegramVideoCover'),
     '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
     entities: require('entities'),
@@ -1184,7 +1182,9 @@ test('WeChat group mentions support reply @, direct @name, ambiguity disambiguat
   assert(pickerReply, 'expected /at picker panel')
   const kb = pickerReply.markup.inline_keyboard
   assert.equal(kb[0][0].text, '@所有人')
-  assert.equal(kb[kb.length - 1][0].text, '➡️ 下一步')
+  assert.equal(kb[0][0].style, undefined)
+  assert.equal(kb[kb.length - 1][0].text, '下一步')
+  assert.equal(kb[kb.length - 1][0].style, undefined)
   const memberBtn0 = kb[1][0].callback_data // wxid_ls
   const memberBtn1 = kb[1][1].callback_data // wxid_z1
   const confirmBtn = kb[kb.length - 1][0].callback_data

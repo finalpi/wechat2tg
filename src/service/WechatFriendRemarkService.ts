@@ -174,7 +174,7 @@ export function formatNewFriendCardHtml(profile: FriendCardProfile, noticeText?:
     const displayName = profile.remark || profile.nickName || profile.alias || profile.wxId || '新好友'
     const sexLabel = profile.sex === 1 ? '男' : profile.sex === 2 ? '女' : ''
     const header = sexLabel
-        ? `<b>${FormatUtils.escapeHtml(displayName)}</b> · <code>${sexLabel}</code>`
+        ? `<b>${FormatUtils.escapeHtml(displayName)}</b> · ${sexLabel}`
         : `<b>${FormatUtils.escapeHtml(displayName)}</b>`
     const subtitle = noticeText?.trim()
         ? `${botUiPrefix('✅ ')}${FormatUtils.escapeHtml(noticeText.trim())}`
@@ -192,7 +192,7 @@ export function formatNewFriendCardHtml(profile: FriendCardProfile, noticeText?:
         meta.push(`地区：${FormatUtils.escapeHtml(profile.region)}`)
     }
     if (profile.signature) {
-        meta.push(`签名：<i>${FormatUtils.escapeHtml(profile.signature.slice(0, 140))}</i>`)
+        meta.push(`签名：${FormatUtils.escapeHtml(profile.signature.slice(0, 140))}`)
     }
 
     const lines = [header, subtitle]

@@ -38,7 +38,13 @@ function renderStructuredRecord(layout: RecordLayout, ids: Set<string>): string 
     const blocks: string[] = []
     const title = layout.title || layout.header
     if (title) blocks.push(`<h4>${title.replace(/\n/g, '<br>')}</h4>`)
-    if (layout.meta) blocks.push(`<footer>${layout.meta}</footer>`)
+    const singleDayRow = !layout.multiDays ? layout.rows.find(r => r.day) : undefined
+    const singleDayHtml = singleDayRow?.day
+        ? (singleDayRow.unix ? formatTelegramTimeHtml(singleDayRow.unix, singleDayRow.day, 'd') : singleDayRow.day)
+        : ''
+    const headerMeta = [layout.meta, singleDayHtml && !(layout.meta || '').includes(singleDayRow!.day!) ? singleDayHtml : '']
+        .filter(Boolean).join(' · ')
+    if (headerMeta) blocks.push(`<footer>${headerMeta}</footer>`)
     blocks.push('<hr/>')
 
     const bodyBlocks: string[] = []
@@ -89,8 +95,7 @@ function renderStructuredRecord(layout: RecordLayout, ids: Set<string>): string 
         }
 
         if (row.turnBreak && row.speakerHtml) {
-            const dotPrefix = row.speakerDot ? `${row.speakerDot} ` : ''
-            pendingLines.push(timePill ? `${dotPrefix}${row.speakerHtml}  ${timePill}` : `${dotPrefix}${row.speakerHtml}`)
+            pendingLines.push(timePill ? `${row.speakerHtml}  ${timePill}` : row.speakerHtml)
         } else if (!row.turnBreak && row.showTime && timePill && !row.customFormatted) {
             pendingLines.push(timePill)
         } else if (row.turnBreak && !row.speakerHtml && timePill && !row.customFormatted) {

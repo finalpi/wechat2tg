@@ -52,7 +52,7 @@ export type DirectoryCallbackContext = {
 export type DirectoryDeliveryResult = 'sent' | 'edited' | 'unchanged' | 'failed';
 
 export type DirectoryDetailAvatar = {image: Buffer; label: string};
-export type DirectoryDetailContent = {html: string; plain: string; richHtml?: string};
+export type DirectoryDetailContent = {html: string; plain: string; richHtml?: string; richAvatar?: Buffer};
 type RichPayload = {chat_id: number; rich_message: DirectoryRichMessage | string; reply_markup?: DirectoryMarkup; profile_avatar?: {source: Buffer; filename: string}};
 type DirectoryApiPayloads = {
     sendRichMessage: RichPayload & {message_thread_id?: number};
@@ -342,14 +342,15 @@ export async function replyDirectoryDetail(
     const callbackMessageId = ctx.callbackQuery?.message?.message_id
     const hasEditableCallback = Boolean(raw && callbackMessageId && Number.isSafeInteger(callbackMessageId) && callbackMessageId > 0)
     if (raw && !compatibility) {
-        const photoId = avatar ? 'profile_avatar' : undefined
+        const richMedia = detail.richAvatar ?? avatar
+        const photoId = richMedia ? 'profile_avatar' : undefined
         const richObj: Record<string, unknown> = {
             html: detail.richHtml ?? htmlToRichHtml(detail.html, photoId),
-            ...(avatar ? {media: [{id: 'profile_avatar', media: {type: 'photo', media: 'attach://profile_avatar'}}]} : {}),
+            ...(richMedia ? {media: [{id: 'profile_avatar', media: {type: 'photo', media: 'attach://profile_avatar'}}]} : {}),
             skip_entity_detection: true,
         }
-        const richField = avatar ? JSON.stringify(richObj) : richObj
-        let editingRich = Boolean(hasEditableCallback && !avatar)
+        const richField = richMedia ? JSON.stringify(richObj) : richObj
+        let editingRich = Boolean(hasEditableCallback && !richMedia)
         for (let attempt = 0; attempt < 2; attempt++) {
             try {
                 if (editingRich && callbackMessageId) {
@@ -363,7 +364,7 @@ export async function replyDirectoryDetail(
                     await (ctx.telegram!.callApi as (m: string, p: Record<string, unknown>) => Promise<unknown>)('sendRichMessage', {
                         chat_id: chatId,
                         rich_message: richField,
-                        ...(avatar ? {profile_avatar: {source: avatar, filename: 'profile-avatar.jpg'}} : {}),
+                        ...(richMedia ? {profile_avatar: {source: richMedia, filename: 'profile-avatar.jpg'}} : {}),
                         ...(reply_markup ? {reply_markup} : {}),
                         ...topic,
                     })
@@ -379,7 +380,7 @@ export async function replyDirectoryDetail(
                         continue
                     }
                 }
-                const avatarRejected = avatar && rejection?.code === 400
+                const avatarRejected = richMedia && rejection?.code === 400
                     && /wrong file identifier\/HTTP URL specified|IMAGE_PROCESS_FAILED|PHOTO_INVALID|can't parse (?:input media|file)|failed to (?:process|decode) (?:image|photo)/i.test(rejection.description)
                 if (!richRejected(error) && !avatarRejected) break
                 if (richRejected(error)) onRichRejected?.()

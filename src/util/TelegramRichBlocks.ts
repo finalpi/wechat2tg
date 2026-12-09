@@ -1,5 +1,4 @@
 import {FormatUtils} from './FormatUtils'
-import type {WechatLocation} from './WechatLocation'
 
 export interface RichTableRow {
     label: string
@@ -21,7 +20,7 @@ export interface RichTableCardOptions {
 
 /**
  * Build a Bot API 10.1+ `sendRichMessage` HTML card with a native `<table>`.
- * Cleanly structures key-value detail cards (status, profile, toggle cards).
+ * Cleanly structures multi-attribute detail cards (contact/group profiles, status sheets).
  */
 export function buildRichTableCardHtml(rows: RichTableRow[], options: RichTableCardOptions = {}): string {
     const blocks: string[] = []
@@ -29,14 +28,17 @@ export function buildRichTableCardHtml(rows: RichTableRow[], options: RichTableC
         blocks.push(`<img src="tg://photo?id=${FormatUtils.escapeHtml(options.photoId)}"/>`)
     }
     if (options.title) {
-        const sub = options.subtitle ? ` · <code>${FormatUtils.escapeHtml(options.subtitle)}</code>` : ''
-        blocks.push(`<h4><b>${FormatUtils.escapeHtml(options.title)}</b>${sub}</h4>`)
+        blocks.push(`<h4><b>${FormatUtils.escapeHtml(options.title)}</b></h4>`)
+    }
+    if (options.subtitle) {
+        blocks.push(`<footer>${FormatUtils.escapeHtml(options.subtitle)}</footer>`)
     }
     const validRows = rows.filter(row => row.label && row.value !== undefined && row.value !== '')
     if (validRows.length) {
+        const useStriped = options.striped ?? validRows.length >= 3
         const attrs = [
             options.bordered !== false ? 'bordered' : '',
-            options.striped !== false ? 'striped' : '',
+            useStriped ? 'striped' : '',
             options.compact !== false ? 'compact' : '',
         ].filter(Boolean).join(' ')
         const caption = options.caption ? `<caption>${FormatUtils.escapeHtml(options.caption)}</caption>` : ''
@@ -53,36 +55,30 @@ export function buildRichTableCardHtml(rows: RichTableRow[], options: RichTableC
     return blocks.join('\n')
 }
 
-export interface RichLocationCardOptions {
-    /** Escaped sender/identity header (plain text; will be escaped). */
-    senderName?: string
-    /** Zoom level 0-24 (default 16). */
-    zoom?: number
+export interface RichStatusCardOptions {
+    title: string
+    subtitle?: string
+    statusLabel: string
+    statusValue: string
+    note?: string
 }
 
 /**
- * Build a Bot API 10.1+ `sendRichMessage` HTML card with an inline `<tg-map>`:
- * optional sender line (for groups), place title, address subtitle, and map below.
+ * Build a lightweight Bot API 10.1+ `sendRichMessage` card for single-state
+ * toggles (e.g. /message, /forward) without heavy table borders.
  */
-export function buildRichLocationCardHtml(location: WechatLocation, options: RichLocationCardOptions = {}): string | undefined {
-    const {latitude, longitude} = location
-    if (!Number.isFinite(latitude) || Math.abs(latitude) > 90 || !Number.isFinite(longitude) || Math.abs(longitude) > 180) {
-        return undefined
+export function buildRichStatusCardHtml(options: RichStatusCardOptions): string {
+    const blocks: string[] = [
+        `<h4><b>${FormatUtils.escapeHtml(options.title)}</b></h4>`,
+    ]
+    if (options.subtitle) {
+        blocks.push(`<footer>${FormatUtils.escapeHtml(options.subtitle)}</footer>`)
     }
-    const zoom = Math.max(0, Math.min(24, Math.round(options.zoom ?? 16)))
-    const title = (location.title || location.address || `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`).trim()
-    const address = (location.address || '').trim()
-    const sender = (options.senderName || '').trim()
-
-    const blocks: string[] = []
-    if (sender) {
-        blocks.push(`<p>${FormatUtils.escapeHtml(sender)}</p>`)
+    blocks.push('<hr/>')
+    blocks.push(`<p>${FormatUtils.escapeHtml(options.statusLabel)}：<b>${FormatUtils.escapeHtml(options.statusValue)}</b></p>`)
+    if (options.note) {
+        blocks.push(`<footer>${FormatUtils.escapeHtml(options.note)}</footer>`)
     }
-    blocks.push(`<h4><b>${FormatUtils.escapeHtml(title)}</b></h4>`)
-    if (address && address !== title) {
-        blocks.push(`<footer>${FormatUtils.escapeHtml(address)}</footer>`)
-    }
-    blocks.push(`<tg-map lat="${latitude}" long="${longitude}" zoom="${zoom}"/>`)
     return blocks.join('\n')
 }
 

@@ -5,7 +5,7 @@ const http = require('node:http')
 const {once} = require('node:events')
 const sharp = require('sharp')
 const {Telegram} = require('telegraf')
-const {renderDirectoryAvatar,createDirectoryAvatar,DETAIL_AVATAR_SIZE} = require('../dist/util/DirectoryAvatar')
+const {renderDirectoryAvatar,renderDirectoryProfileBanner,createDirectoryAvatar,DETAIL_AVATAR_SIZE,DETAIL_BANNER_WIDTH,DETAIL_BANNER_HEIGHT} = require('../dist/util/DirectoryAvatar')
 const {replyDirectoryDetail} = require('../dist/util/DirectoryPageDelivery')
 
 const redAvatar = ()=>sharp({create:{width:96,height:96,channels:4,background:'#ff0000'}}).png().toBuffer()
@@ -28,7 +28,21 @@ test('profile renderer rejects invalid or oversized images and non-allowlisted a
   await assert.rejects(renderDirectoryAvatar(Buffer.from('not an image')))
   const oversized = await sharp({create:{width:2001,height:2000,channels:3,background:'red'}}).png().toBuffer()
   await assert.rejects(renderDirectoryAvatar(oversized),/pixel limit/i)
+  await assert.rejects(renderDirectoryProfileBanner(Buffer.from('not an image')))
   await assert.rejects(createDirectoryAvatar('http://127.0.0.1/private'),error=>error.code === 'avatarUnavailable')
+})
+
+test('rich profile header banner renders 3:1 (720x240) harmonized circular avatar banner', async () => {
+  const banner = await renderDirectoryProfileBanner(await redAvatar())
+  const {data,info} = await sharp(banner).ensureAlpha().raw().toBuffer({resolveWithObject:true})
+  assert.equal(info.width,DETAIL_BANNER_WIDTH)
+  assert.equal(info.height,DETAIL_BANNER_HEIGHT)
+  const pixel = (x,y)=>Array.from(data.subarray((y * info.width + x) * 4,(y * info.width + x) * 4 + 4))
+  // Center is the sharp red portrait; corners are softened/lightened backdrop.
+  const [cr,cg,cb] = pixel(Math.floor(DETAIL_BANNER_WIDTH / 2),Math.floor(DETAIL_BANNER_HEIGHT / 2))
+  assert(cr > 210 && cg < 50 && cb < 50, `expected red portrait center, got (${cr},${cg},${cb})`)
+  const [br,bg,bb] = pixel(10,10)
+  assert(br > 180 && bg > 120 && bb > 120, `expected lightened pastel backdrop at corner, got (${br},${bg},${bb})`)
 })
 
 test('actual Telegraf sends contact detail card via sendPhoto with HTML caption and inline keyboard', {timeout:10000}, async t => {

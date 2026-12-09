@@ -807,8 +807,8 @@ export class WeChatClient extends AbstractClient {
                         messageParam.param = {
                             ...(messageParam.param || {}),
                             inline_keyboard: [
-                                {text: i18n.t('solitaire.join_button'), callback_data: `sl:${token}`, style: 'success'},
-                                {text: i18n.t('solitaire.custom_button'), callback_data: `slc:${token}`, style: 'primary'},
+                                {text: i18n.t('solitaire.join_button'), callback_data: `sl:${token}`, style: 'primary'},
+                                {text: i18n.t('solitaire.custom_button'), callback_data: `slc:${token}`},
                             ],
                         }
                     } catch (e) {

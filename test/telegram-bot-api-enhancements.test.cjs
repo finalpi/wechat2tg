@@ -48,7 +48,7 @@ const loadBotApiSender = () => {
 const TelegramBotApiMessageSender = loadBotApiSender()
 const {
     buildRichExpandableQuoteHtml,
-    buildRichLocationCardHtml,
+    buildRichStatusCardHtml,
     buildRichTableCardHtml,
 } = require('../dist/util/TelegramRichBlocks')
 const {
@@ -58,14 +58,6 @@ const {
     extractCardMessageRef,
 } = require('../dist/util/TelegramRichCard')
 const {telegramDisplay} = require('../dist/util/TelegramPresentation')
-const {
-    buildMiniProgramWidgetHtml,
-    buildRedPacketWidgetHtml,
-    buildTransferWidgetHtml,
-    buildWechatWidgetForMessage,
-    trySendTelegramWidget,
-    validateTelegramWidgetHtml,
-} = require('../dist/util/TelegramWidget')
 
 test('TelegramKeyboard preserves valid Bot API 9.4 button styles and drops invalid ones', () => {
     assert.equal(normalizeTelegramButtonStyle('primary'), 'primary')
@@ -260,8 +252,8 @@ test('TelegramVideoCover extracts WeChat ImgBuf + XML meta and wires Bot API 8.3
     assert.match(editReq.body, /name="video_thumb"; filename="thumb\.jpg"/)
 })
 
-test('TelegramRichBlocks builds valid Bot API 10.1–10.5 table, tg-map, and nested expandable quote HTML', () => {
-    const table = buildRichTableCardHtml(
+test('TelegramRichBlocks builds valid Bot API 10.1–10.5 table, status card, and nested expandable quote HTML', () => {
+    const table2 = buildRichTableCardHtml(
         [
             {label: '昵称', value: '张三 <Test>'},
             {label: '微信号', value: '<code>wxid_demo</code>', rawValueHtml: true},
@@ -269,30 +261,30 @@ test('TelegramRichBlocks builds valid Bot API 10.1–10.5 table, tg-map, and nes
         ],
         {title: '联系人详情', subtitle: '企微', photoId: 'profile_avatar', footer: '来自微信'},
     )
-    assert.match(table, /^<img src="tg:\/\/photo\?id=profile_avatar"\/>/)
-    assert.match(table, /<h4><b>联系人详情<\/b> · <code>企微<\/code><\/h4>/)
-    assert.match(table, /<table bordered striped compact><tr><th>昵称<\/th><td>张三 &lt;Test&gt;<\/td><\/tr><tr><th>微信号<\/th><td><code>wxid_demo<\/code><\/td><\/tr><\/table>/)
-    assert.doesNotMatch(table, /空项/)
-    assert.match(table, /<footer>来自微信<\/footer>$/)
+    assert.match(table2, /^<img src="tg:\/\/photo\?id=profile_avatar"\/>/)
+    assert.match(table2, /<h4><b>联系人详情<\/b><\/h4>\n<footer>企微<\/footer>/)
+    assert.doesNotMatch(table2, /<h4>[^\n]*<code>/)
+    assert.match(table2, /<table bordered compact><tr><th>昵称<\/th><td>张三 &lt;Test&gt;<\/td><\/tr><tr><th>微信号<\/th><td><code>wxid_demo<\/code><\/td><\/tr><\/table>/)
+    assert.doesNotMatch(table2, /空项/)
+    assert.match(table2, /<footer>来自微信<\/footer>$/)
 
-    const mapCard = buildRichLocationCardHtml(
-        {latitude: 31.2304, longitude: 121.4737, title: '人民广场', address: '上海市黄浦区人民大道'},
-        {senderName: '张三', zoom: 16},
-    )
+    const table3 = buildRichTableCardHtml([
+        {label: '微信号', value: 'wx1'},
+        {label: '备注', value: '测试'},
+        {label: '地区', value: '深圳'},
+    ])
+    assert.match(table3, /<table bordered striped compact>/)
+
+    const status = buildRichStatusCardHtml({
+        title: '群消息接收设置',
+        statusLabel: '当前状态',
+        statusValue: '接收消息',
+        note: '关闭后将暂停同步',
+    })
     assert.equal(
-        mapCard,
-        '<p>张三</p>\n<h4><b>人民广场</b></h4>\n<footer>上海市黄浦区人民大道</footer>\n<tg-map lat="31.2304" long="121.4737" zoom="16"/>',
+        status,
+        '<h4><b>群消息接收设置</b></h4>\n<hr/>\n<p>当前状态：<b>接收消息</b></p>\n<footer>关闭后将暂停同步</footer>',
     )
-    const directMapCard = buildRichLocationCardHtml(
-        {latitude: 28.69, longitude: 115.85, title: '沁悦荟·影视足道·SPA', address: '江西省南昌市红谷滩区卫东街道'},
-        {zoom: 16},
-    )
-    assert.equal(
-        directMapCard,
-        '<h4><b>沁悦荟·影视足道·SPA</b></h4>\n<footer>江西省南昌市红谷滩区卫东街道</footer>\n<tg-map lat="28.69" long="115.85" zoom="16"/>',
-    )
-    assert.doesNotMatch(directMapCard, /位置|<table|地点|坐标/)
-    assert.equal(buildRichLocationCardHtml({latitude: 999, longitude: 0, title: '', address: ''}), undefined)
 
     const quote = buildRichExpandableQuoteHtml('<p>第一段</p>\n<hr/>\n<p>第二段</p>', '原作者')
     assert.match(quote, /^<blockquote expandable>\n<p>第一段<\/p>[\s\S]*<cite>原作者<\/cite>\n<\/blockquote>$/)
@@ -375,65 +367,4 @@ test('deliverRichCard sends Bot API 10.2 ephemeral group cards, edits via editEp
     assert.equal(res.messageId, 88)
     assert.equal(fallbackCalls.length, 2)
     assert.equal(telegramDisplay.allows('ephemeral', -100999888), false)
-})
-
-test('TelegramWidget generates compact Bot API 10.4 HTML widgets, enforces private-chat guard, and falls back on rejection', async () => {
-    const rpHtml = buildRedPacketWidgetHtml({title: '恭喜发财 <2026>', sender: '好友A', statusText: '点击下方按钮拆开'})
-    const tfHtml = buildTransferWidgetHtml({amountText: '¥88.88', label: '待收款', memo: '晚饭 AA', sender: '好友B', received: false})
-    const mpHtml = buildMiniProgramWidgetHtml({title: '查看订单详情', appName: '某商城', description: '包裹已签收', sender: '好友C'})
-
-    for (const html of [rpHtml, tfHtml, mpHtml]) {
-        const check = validateTelegramWidgetHtml(html)
-        assert.equal(check.ok, true, `widget failed size check: raw=${check.rawBytes} zlib=${check.compressedBytes}`)
-        assert.ok(check.compressedBytes < 2048, `expected compact zlib payload, got ${check.compressedBytes}`)
-    }
-    assert.match(rpHtml, /恭喜发财 &lt;2026&gt;/)
-    assert.doesNotMatch(rpHtml, /微信红包/)
-    assert.match(tfHtml, /¥88\.88/)
-    assert.doesNotMatch(tfHtml, /微信转账/)
-    assert.match(mpHtml, /--tg-theme-bg-color/)
-    assert.doesNotMatch(mpHtml, /微信小程序/)
-
-    // Auto-build from WeChat XML
-    const builtTransfer = buildWechatWidgetForMessage({
-        sourceType: 'transfer',
-        sourceText: '<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>1</paysubtype><feedesc>￥12.50</feedesc><pay_memo>咖啡</pay_memo><transferid>100</transferid><transcationid>200</transcationid></wcpayinfo></appmsg></msg>',
-        sender: '同事',
-    })
-    assert.ok(builtTransfer && builtTransfer.includes('¥12.50'))
-
-    // Group chat (chatId < 0) must skip sendWidget in production
-    let groupCalled = false
-    const groupRes = await trySendTelegramWidget(async () => { groupCalled = true; return {message_id: 1} }, {
-        chatId: -100555,
-        html: tfHtml,
-    })
-    assert.equal(groupRes, undefined)
-    assert.equal(groupCalled, false)
-
-    // Private chat (chatId > 0) sends sendWidget with styled inline button
-    const calls = []
-    const okRes = await trySendTelegramWidget(async (method, payload) => {
-        calls.push({method, payload})
-        return {message_id: 321}
-    }, {
-        chatId: 123456,
-        html: tfHtml,
-        inlineKeyboard: [{text: '接收转账', callback_data: 'tfo:abc', style: 'success'}],
-    })
-    assert.deepEqual(okRes, {message_id: 321})
-    assert.equal(calls[0].method, 'sendWidget')
-    assert.equal(calls[0].payload.reply_markup.inline_keyboard[0][0].style, 'success')
-
-    // Rejection caches widget unsupported and returns undefined for clean fallback
-    const rejRes = await trySendTelegramWidget(async () => {
-        const err = new Error('Not Found')
-        err.response = {error_code: 404, description: 'Not Found'}
-        throw err
-    }, {
-        chatId: 654321,
-        html: rpHtml,
-    })
-    assert.equal(rejRes, undefined)
-    assert.equal(telegramDisplay.allows('widget', 654321), false)
 })

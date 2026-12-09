@@ -34,8 +34,7 @@ import {
     editCardByRef,
     extractCardMessageRef,
 } from '../util/TelegramRichCard'
-import {buildRichTableCardHtml, type RichTableRow} from '../util/TelegramRichBlocks'
-import {buildWechatWidgetForMessage, trySendTelegramWidget} from '../util/TelegramWidget'
+import {buildRichStatusCardHtml, buildRichTableCardHtml, type RichTableRow} from '../util/TelegramRichBlocks'
 import {installBotUiEmojiOnTelegraf, runWithRawWechatContent, setBotUiEmojiEnabled} from '../util/BotUiEmoji'
 import {TelegramEmojiProbe} from '../util/TelegramEmojiProbe'
 import {handleTelegramDisplayCommand} from '../util/TelegramDisplayCommand'
@@ -52,7 +51,7 @@ import {TelegramGroupOperateService} from '../service/TelegramGroupOperateServic
 import {WxContactRepository} from '../repository/WxContactRepository'
 import {DirectoryKind, DirectoryPager, DirectoryScope, DirectoryState} from '../util/DirectoryPager'
 import {createGroupMentionService, type GroupMember} from '../webui/mentions'
-import {createDirectoryAvatar} from '../util/DirectoryAvatar'
+import {createDirectoryAvatar, createDirectoryAvatars} from '../util/DirectoryAvatar'
 import {allowedAvatarURL} from '../util/AvatarURL'
 import {answerDirectoryCallback, deleteDirectoryMessage, deliverDirectoryPage, isRichDirectoryMessage} from '../util/DirectoryPageDelivery'
 import {BindGroup} from '../entity/BindGroup'
@@ -402,10 +401,6 @@ export class TelegramBotClient extends AbstractClient {
                 const result = await this.sendRedPacketMessage(message)
                 if(result !== undefined)return {success:result}
             }
-            if(message.chatId > 0){
-                const widgetResult = await this.sendWidgetMessageIfEligible(message)
-                if(widgetResult !== undefined)return {success:widgetResult}
-            }
             if(message.articles?.length){
                 const result = await this.sendArticleMessage(message)
                 if(result !== undefined)return {success:result}
@@ -453,37 +448,6 @@ export class TelegramBotClient extends AbstractClient {
         const id = Number(sent?.message_id)
         if(!Number.isSafeInteger(id) || id <= 0){this.currentDeliveryUncertain = true;return false}
         stored.tgBotMsgId = id
-        await this.messageService.createOrUpdate(stored)
-        return true
-    }
-
-    private async sendWidgetMessageIfEligible(message: BaseMessage): Promise<boolean | undefined> {
-        const outboxId = this.telegramSendAttempt?.getStore()?.outboxId
-        if (outboxId && await this.messageBufferService.hasTextCheckpoint(outboxId)) return undefined
-        if (!message.chatId || message.chatId <= 0 || !telegramDisplay.allows('widget', message.chatId)) return undefined
-        const senderPlain = decodeHTML(String(message.sender || '').replace(/<[^>]*>/g, '')).trim()
-        const widgetHtml = buildWechatWidgetForMessage({
-            sourceType: message.source_type,
-            sourceText: message.source_text,
-            sender: senderPlain,
-            hasRedPacketCover: Boolean(message.redPacket?.coverUrl),
-        })
-        if (!widgetHtml) return undefined
-        const stored = this.createMessageEntity(message)
-        await this.messageService.createOrUpdate(stored)
-        const callApi = this.client.telegram.callApi as unknown as (method: string, payload: Record<string, unknown>) => Promise<unknown>
-        const sent = await this.sendTelegramRequest(message.chatId, () => trySendTelegramWidget(
-            (method, payload) => callApi.call(this.client.telegram, method, payload),
-            {
-                chatId: message.chatId,
-                threadId: message.threadId,
-                html: widgetHtml,
-                replyId: message.param?.reply_id,
-                inlineKeyboard: message.param?.inline_keyboard,
-            },
-        ))
-        if (!sent) return undefined
-        stored.tgBotMsgId = sent.message_id
         await this.messageService.createOrUpdate(stored)
         return true
     }
@@ -1521,8 +1485,8 @@ export class TelegramBotClient extends AbstractClient {
             await deliverRichCard(ctx, {
                 html,
                 reply_markup: {inline_keyboard: [[
-                    {text: this.i18n.t('solitaire.join_button'), callback_data: `sl:${joinToken}`, style: 'success'},
-                    {text: this.i18n.t('solitaire.custom_button'), callback_data: `slc:${customToken}`, style: 'primary'},
+                    {text: this.i18n.t('solitaire.join_button'), callback_data: `sl:${joinToken}`, style: 'primary'},
+                    {text: this.i18n.t('solitaire.custom_button'), callback_data: `slc:${customToken}`},
                 ]]},
             }, {threadId})
         } catch (error) {
@@ -1647,7 +1611,7 @@ export class TelegramBotClient extends AbstractClient {
                         [
                             {text: '⌫ 删除', callback_data: 'num-100', style: 'danger'},
                             {text: '0', callback_data: 'num-0'},
-                            {text: '✅ 提交', callback_data: 'num-#', style: 'success'},
+                            {text: '✅ 提交', callback_data: 'num-#', style: 'primary'},
                         ]
                     ]
                 }
@@ -1693,11 +1657,17 @@ export class TelegramBotClient extends AbstractClient {
 
         bot.action(/^st:/, async ctx => {
             const booleanKey = ctx.match.input.split(':')[1]
+            if (booleanKey === 'close') {
+                await dismissRichCard(ctx)
+                await ctx.answerCbQuery().catch(() => undefined)
+                return
+            }
             const config = await this.configurationService.getConfig()
             config[booleanKey] = !config[booleanKey]
             await this.configurationService.saveConfig(config)
-            await ctx.editMessageReplyMarkup(await this.getSettingButton()).catch(() => undefined)
-            ctx.answerCbQuery()
+            const card = await this.renderSettingsCard()
+            await deliverRichCard(ctx, card, {edit: true}).catch(() => undefined)
+            ctx.answerCbQuery().catch(() => undefined)
         })
 
         // 处理语言切换
@@ -1710,8 +1680,8 @@ export class TelegramBotClient extends AbstractClient {
             // 设置i18n当前语言
             this.i18n.setLanguage(config.language)
             // 同时更新标题与按钮
-            const title = `<b>${FormatUtils.escapeHtml(this.i18n.t('settings.title').replace(/[：:]\s*$/, ''))}</b>`
-            await deliverRichCard(ctx, {html: title, reply_markup: await this.getSettingButton()}, {edit: true})
+            const card = await this.renderSettingsCard()
+            await deliverRichCard(ctx, card, {edit: true})
             // 更新设置
             TgCommandHelper.setCommand(bot)
             // 发送语言已切换的提示
@@ -2831,7 +2801,7 @@ export class TelegramBotClient extends AbstractClient {
                 tableRows.push({label, value: `<code>${escaped}</code>`, rawValueHtml: true})
             } else if (options.quote) {
                 htmlFields.push(`${FormatUtils.escapeHtml(label)}：<i>${escaped}</i>`)
-                tableRows.push({label, value: `<i>${escaped}</i>`, rawValueHtml: true})
+                tableRows.push({label, value})
             } else {
                 htmlFields.push(`${FormatUtils.escapeHtml(label)}：${escaped}`)
                 tableRows.push({label, value})
@@ -2860,9 +2830,15 @@ export class TelegramBotClient extends AbstractClient {
         const avatarUrl = [contact?.bigHeadImgUrl, member?.avatarUrl, contact?.smallHeadImgUrl]
             .find(url => typeof url === 'string' && allowedAvatarURL(url))
         let avatar: Buffer | undefined
+        let richAvatar: Buffer | undefined
         if (avatarUrl) {
-            try {avatar = await createDirectoryAvatar(avatarUrl)}
-            catch { /* Missing photos must not hide the person's name and profile. */ }
+            try {
+                const pair = typeof createDirectoryAvatars === 'function'
+                    ? await createDirectoryAvatars(avatarUrl)
+                    : {photo: await createDirectoryAvatar(avatarUrl), banner: undefined}
+                avatar = pair.photo
+                richAvatar = pair.banner
+            } catch { /* Missing photos must not hide the person's name and profile. */ }
         }
         // Avatar generation may involve a network read. Recheck account/scope
         // before publishing any profile data after that asynchronous boundary.
@@ -2875,11 +2851,11 @@ export class TelegramBotClient extends AbstractClient {
         const richHtml = buildRichTableCardHtml(tableRows, {
             title,
             subtitle: isWecom ? this.i18n.t('directory.wecom') : undefined,
-            photoId: avatar ? 'profile_avatar' : undefined,
+            photoId: (richAvatar ?? avatar) ? 'profile_avatar' : undefined,
         })
         await replyDirectoryDetail(
             ctx,
-            {html: htmlSections.join('\n\n'), plain: plainSections.join('\n\n'), richHtml},
+            {html: htmlSections.join('\n\n'), plain: plainSections.join('\n\n'), richHtml, ...(richAvatar ? {richAvatar} : {})},
             markup,
             avatar,
         )
@@ -3118,8 +3094,8 @@ export class TelegramBotClient extends AbstractClient {
         })
 
         bot.command('settings', async ctx => {
-            const title = `<b>${FormatUtils.escapeHtml(this.i18n.t('settings.title').replace(/[：:]\s*$/, ''))}</b>`
-            await deliverRichCard(ctx, {html: title, reply_markup: await this.getSettingButton()})
+            const card = await this.renderSettingsCard()
+            await deliverRichCard(ctx, card, {ephemeral: true})
         })
 
         bot.command('ai', async ctx => {
@@ -3455,7 +3431,7 @@ export class TelegramBotClient extends AbstractClient {
         const dups = this.duplicateMentionNames(state.members)
         const rows: any[][] = []
 
-        rows.push([{text: '@所有人', callback_data: `ata:${ticketId}`, style: 'primary'}])
+        rows.push([{text: '@所有人', callback_data: `ata:${ticketId}`}])
 
         for (let i = 0; i < slice.length; i += 2) {
             const row: any[] = []
@@ -3470,29 +3446,44 @@ export class TelegramBotClient extends AbstractClient {
 
         if (totalPages > 1) {
             const nav: any[] = []
-            if (page > 0) nav.push(Markup.button.callback('◀ 上一页', `atp:${ticketId}:${page - 1}`))
+            if (page > 0) nav.push(Markup.button.callback('‹ 上一页', `atp:${ticketId}:${page - 1}`))
             nav.push(Markup.button.callback(`${page + 1} / ${totalPages}`, `atp:${ticketId}:${page}`))
-            if (page < totalPages - 1) nav.push(Markup.button.callback('下一页 ▶', `atp:${ticketId}:${page + 1}`))
+            if (page < totalPages - 1) nav.push(Markup.button.callback('下一页 ›', `atp:${ticketId}:${page + 1}`))
             rows.push(nav)
         }
 
         const selectedCount = state.selected.size
         rows.push([
-            {text: selectedCount > 0 ? `➡️ 下一步（已选 ${selectedCount} 人）` : '➡️ 下一步', callback_data: `atg:${ticketId}`, style: selectedCount > 0 ? 'success' : 'primary'},
+            selectedCount > 0
+                ? {text: `下一步（已选 ${selectedCount} 人）`, callback_data: `atg:${ticketId}`, style: 'primary'}
+                : {text: '下一步', callback_data: `atg:${ticketId}`},
             {text: '❌ 取消', callback_data: `atx:${ticketId}`, style: 'danger'},
         ])
 
         const chosenNames = state.members
             .filter(m => state.selected.has(m.wxId))
             .map(m => `@${m.name}`)
-        const header = state.query
-            ? `<b>选择要 @ 的群成员</b>（筛选：<code>${FormatUtils.escapeHtml(state.query)}</code>，共 ${state.members.length} 人）`
-            : `<b>选择要 @ 的群成员</b>（共 ${state.members.length} 人，支持多选）`
+        const metaText = state.query
+            ? `筛选：${state.query} · 共 ${state.members.length} 人`
+            : `共 ${state.members.length} 人 · 支持多选`
+        const header = `<b>选择要 @ 的群成员</b>（${FormatUtils.escapeHtml(metaText)}）`
         const selectedLine = chosenNames.length
-            ? `\n已选：<code>${FormatUtils.escapeHtml(chosenNames.join(' '))}</code>\n<i>直接发送消息内容即可（可继续点选更多人，发送 /cancel 取消）。</i>`
-            : '\n<i>点选 1 位或多位成员后，直接发送消息内容即可（无需点确认）。</i>'
+            ? `\n已选 ${chosenNames.length} 人：<b>${FormatUtils.escapeHtml(chosenNames.join('、'))}</b>\n直接发消息即可发出，或点下方按钮继续（发送 /cancel 取消）。`
+            : '\n点选 1 位或多位成员后，直接发送消息内容即可。'
+        const richBlocks = [
+            '<h4><b>选择要 @ 的群成员</b></h4>',
+            `<footer>${FormatUtils.escapeHtml(metaText)}</footer>`,
+            '<hr/>',
+            ...(chosenNames.length
+                ? [
+                    `<p>已选 ${chosenNames.length} 人：<b>${FormatUtils.escapeHtml(chosenNames.join('、'))}</b></p>`,
+                    '<footer>直接发消息即可发出，或点下方按钮继续</footer>',
+                ]
+                : ['<footer>点选 1 位或多位成员后，直接发送消息内容即可</footer>']),
+        ]
         return {
             html: `${header}${selectedLine}`,
+            richHtml: richBlocks.join('\n'),
             reply_markup: {inline_keyboard: rows},
         }
     }
@@ -4870,20 +4861,26 @@ export class TelegramBotClient extends AbstractClient {
                 expiresAt: Date.now() + 10 * 60 * 1000,
             })
 
+            const officialTitle = resolved.nickName || '未命名公众号'
             const lines = [
-                `<b>${FormatUtils.escapeHtml(resolved.nickName || '未命名公众号')}</b> · <code>公众号</code>`,
+                `<b>${FormatUtils.escapeHtml(officialTitle)}</b> · 公众号`,
             ]
             if (resolved.signature) {
                 lines.push(FormatUtils.escapeHtml(resolved.signature.slice(0, 200)))
             }
             const caption = lines.join('\n')
+            const richHtml = [
+                `<h4><b>${FormatUtils.escapeHtml(officialTitle)}</b></h4>`,
+                '<footer>公众号</footer>',
+                ...(resolved.signature ? ['<hr/>', `<p>${FormatUtils.escapeHtml(resolved.signature.slice(0, 200))}</p>`] : []),
+            ].join('\n')
             const keyboard = {
                 inline_keyboard: [[
-                    {text: '✅ 确认关注', callback_data: `wof:${ticketId}`, style: 'success'},
+                    {text: '✅ 确认关注', callback_data: `wof:${ticketId}`, style: 'primary'},
                     {text: '❌ 取消', callback_data: `wofc:${ticketId}`, style: 'danger'},
                 ]],
             }
-            await deliverRichCard(ctx, {html: caption, reply_markup: keyboard}, {threadId, ephemeral: true})
+            await deliverRichCard(ctx, {html: caption, richHtml, reply_markup: keyboard}, {threadId, ephemeral: true})
         } catch (error) {
             const msg = error instanceof OfficialFollowError
                 ? error.message
@@ -5157,14 +5154,20 @@ export class TelegramBotClient extends AbstractClient {
         const status = isReceive ? this.i18n.t('message.status_receiving') : this.i18n.t('message.status_blocking')
         const nextStatus = isReceive ? this.i18n.t('message.status_blocking') : this.i18n.t('message.status_receiving')
         const en = this.i18n.getLanguage() === 'en-US'
-        const richHtml = buildRichTableCardHtml(
-            [{label: en ? 'Current' : '当前状态', value: `<code>${FormatUtils.escapeHtml(status)}</code>`, rawValueHtml: true}],
-            {title: this.i18n.t('message.status_prompt')},
-        )
+        const statusLabel = en ? 'Current' : '当前状态'
+        const note = en
+            ? (isReceive ? 'Disabling pauses WeChat messages from syncing into this group.' : 'Enabling resumes syncing new WeChat messages into this group.')
+            : (isReceive ? '关闭后将暂停把此微信群的新消息同步到本群。' : '开启后将恢复把此微信群的新消息同步到本群。')
+        const richHtml = buildRichStatusCardHtml({
+            title: this.i18n.t('message.status_prompt'),
+            statusLabel,
+            statusValue: status,
+            note,
+        })
         return {
             html: [
                 `<b>${FormatUtils.escapeHtml(this.i18n.t('message.status_prompt'))}</b>`,
-                `${en ? 'Current' : '当前状态'}：<code>${FormatUtils.escapeHtml(status)}</code>`,
+                `${statusLabel}：<b>${FormatUtils.escapeHtml(status)}</b>`,
             ].join('\n'),
             richHtml,
             reply_markup: {
@@ -5173,7 +5176,7 @@ export class TelegramBotClient extends AbstractClient {
                         ? `${isReceive ? '🔕' : '🔔'} Switch to ${nextStatus}`
                         : `${isReceive ? '🔕' : '🔔'} 切换为${nextStatus}`,
                     callback_data: 'message',
-                    style: isReceive ? 'danger' : 'success',
+                    style: isReceive ? 'danger' : 'primary',
                 }]]
             }
         }
@@ -5183,14 +5186,20 @@ export class TelegramBotClient extends AbstractClient {
         const status = isForwardOthers ? this.i18n.t('forward.status_on') : this.i18n.t('forward.status_off')
         const nextStatus = isForwardOthers ? this.i18n.t('forward.status_off') : this.i18n.t('forward.status_on')
         const en = this.i18n.getLanguage() === 'en-US'
-        const richHtml = buildRichTableCardHtml(
-            [{label: en ? 'Current' : '当前状态', value: `<code>${FormatUtils.escapeHtml(status)}</code>`, rawValueHtml: true}],
-            {title: this.i18n.t('forward.status_prompt')},
-        )
+        const statusLabel = en ? 'Current' : '当前状态'
+        const note = en
+            ? (isForwardOthers ? 'Messages from other Telegram members in this group are relayed to WeChat.' : 'Only your own messages in this group are relayed to WeChat.')
+            : (isForwardOthers ? '当前会转发本群其他 Telegram 成员的消息到微信。' : '当前仅转发你自己的消息到微信。')
+        const richHtml = buildRichStatusCardHtml({
+            title: this.i18n.t('forward.status_prompt'),
+            statusLabel,
+            statusValue: status,
+            note,
+        })
         return {
             html: [
                 `<b>${FormatUtils.escapeHtml(this.i18n.t('forward.status_prompt'))}</b>`,
-                `${en ? 'Current' : '当前状态'}：<code>${FormatUtils.escapeHtml(status)}</code>`,
+                `${statusLabel}：<b>${FormatUtils.escapeHtml(status)}</b>`,
             ].join('\n'),
             richHtml,
             reply_markup: {
@@ -5199,30 +5208,46 @@ export class TelegramBotClient extends AbstractClient {
                         ? `${isForwardOthers ? '🚫' : '➡️'} Switch to ${nextStatus}`
                         : `${isForwardOthers ? '🚫' : '➡️'} 切换为${nextStatus}`,
                     callback_data: 'forward',
-                    style: isForwardOthers ? 'danger' : 'success',
+                    style: isForwardOthers ? 'danger' : 'primary',
                 }]]
             }
         }
     }
 
-    private async getSettingButton() {
+    private async renderSettingsCard() {
         const settings = await this.configurationService.getSetting()
-        const inline_keyboard = []
-        const keys = settings.keys()
-        for (const key of keys) {
-            inline_keyboard.push([Markup.button.callback(`${settings.get(key).description} · ${settings.get(key).options.get(settings.get(key).value)}`, `st:${key}`)])
-        }
-
-        // 添加语言切换按钮
         const config = await this.configurationService.getConfig()
+        const entries = Array.from(settings.entries())
+        const enabled = entries.filter(([, setting]) => Boolean(setting.value)).length
+        const total = entries.length
+        const title = this.i18n.t('settings.title').replace(/[：:]\s*$/, '')
+        const summary = this.i18n.t('settings.summary', {enabled: String(enabled), total: String(total)})
         const currentLang = config.language || 'zh-CN'
-        inline_keyboard.push([
-            Markup.button.callback(`${this.i18n.t('settings.language')} · ${currentLang === 'zh-CN' ? '中文' : 'English'}`, 'lang:switch')
-        ])
-
-        return {
-            inline_keyboard: inline_keyboard,
+        const cells: Array<{text: string; callback_data: string; style?: 'primary' | 'success' | 'danger'}> = entries.map(([key, setting]) => {
+            const shortKey = `settings.short.${key}`
+            const translated = this.i18n.t(shortKey)
+            const shortLabel = translated && translated !== shortKey ? translated : setting.description
+            const mark = setting.value ? '✓ ' : '○ '
+            return {text: `${mark}${shortLabel}`, callback_data: `st:${key}`}
+        })
+        cells.push({
+            text: `${this.i18n.t('settings.language')} · ${currentLang === 'zh-CN' ? '中文' : 'English'}`,
+            callback_data: 'lang:switch',
+        })
+        const inline_keyboard: Array<Array<{text: string; callback_data: string; style?: 'primary' | 'success' | 'danger'}>> = []
+        for (let i = 0; i < cells.length; i += 2) {
+            inline_keyboard.push(cells.slice(i, i + 2))
         }
+        inline_keyboard.push([{text: this.i18n.t('settings.done'), callback_data: 'st:close', style: 'primary'}])
+        return {
+            html: `<b>${FormatUtils.escapeHtml(title)}</b>\n${FormatUtils.escapeHtml(summary)}`,
+            richHtml: `<h4><b>${FormatUtils.escapeHtml(title)}</b></h4>\n<footer>${FormatUtils.escapeHtml(summary)}</footer>`,
+            reply_markup: {inline_keyboard},
+        }
+    }
+
+    private async getSettingButton() {
+        return (await this.renderSettingsCard()).reply_markup
     }
 
     private async handleAiCommand(ctx: Context) {
@@ -5559,7 +5584,7 @@ export class TelegramBotClient extends AbstractClient {
                                 [
                                     {text: '⌫ 删除', callback_data: 'num-100', style: 'danger'},
                                     {text: '0', callback_data: 'num-0'},
-                                    {text: '✅ 提交', callback_data: 'num-#', style: 'success'},
+                                    {text: '✅ 提交', callback_data: 'num-#', style: 'primary'},
                                 ]
                             ]
                         }

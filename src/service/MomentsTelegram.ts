@@ -111,8 +111,8 @@ function truncateHtmlEscaped(escaped:string,budget:number):string {
 }
 
 export function momentHtml(view:PostView,sent:number,maxLength = 4096,singlePhotoIndex?:number):string {
-    const header = `<b>${escape(postTitle(view))}</b>\n<i>${postMetaLineHtml(view)}</i>`
-    const notes = postNotes(view).map(note=>`\n<i>${escape(note)}</i>`).join('')
+    const header = `<b>${escape(postTitle(view))}</b>\n${postMetaLineHtml(view)}`
+    const notes = postNotes(view).map(note=>`\n${escape(note)}`).join('')
     const footer = `\n\n${postStats(view,sent,singlePhotoIndex)}${notes}`
     if(!view.post.text)return `${header}${footer}`
     const wrapper = '\n\n<blockquote></blockquote>'
@@ -123,21 +123,28 @@ export function momentHtml(view:PostView,sent:number,maxLength = 4096,singlePhot
 
 export function momentRichPayload(view:PostView):Record<string,unknown> {
     const attachments:Record<string,unknown> = {}
-    const pictures = view.images.map((source,index)=>{
-        const name = `moment_${index}`
-        attachments[name] = {source,filename:`moment-${index + 1}.jpg`}
-        return {type:'photo',photo:{type:'photo',media:`attach://${name}`}}
+    const media:Array<{id:string;media:{type:'photo';media:string}}> = []
+    const photoTags:string[] = []
+    view.images.forEach((source,index)=>{
+        const id = `moment_${index}`
+        attachments[id] = {source,filename:`moment-${index + 1}.jpg`}
+        media.push({id,media:{type:'photo',media:`attach://${id}`}})
+        photoTags.push(`<img src="tg://photo?id=${id}"/>`)
     })
-    const blocks:unknown[] = [{type:'paragraph',text:{type:'bold',text:postTitle(view)}},
-        {type:'paragraph',text:postMetaLine(view)}]
-    if(view.post.text)blocks.push({type:'paragraph',text:view.post.text})
-    if(pictures.length)blocks.push(pictures.length === 1 ? pictures[0] : {type:'collage',blocks:pictures})
-    blocks.push({type:'paragraph',text:postStats(view,pictures.length)})
-    for(const note of postNotes(view))blocks.push({type:'paragraph',text:note})
-    const rich = {blocks,skip_entity_detection:true}
+    const blocks:string[] = [
+        `<h4><b>${escape(postTitle(view))}</b></h4>`,
+        `<footer>${postMetaLineHtml(view)}</footer>`,
+        '<hr/>',
+    ]
+    if(view.post.text)blocks.push(`<p>${escape(view.post.text).replace(/\n/g,'<br>')}</p>`)
+    if(photoTags.length === 1)blocks.push(photoTags[0])
+    else if(photoTags.length > 1)blocks.push(`<tg-collage>${photoTags.join('')}</tg-collage>`)
+    blocks.push(`<footer>${escape(postStats(view,photoTags.length))}</footer>`)
+    for(const note of postNotes(view))blocks.push(`<footer>${escape(note)}</footer>`)
+    const rich = {html:blocks.join('\n'),...(media.length ? {media} : {}),skip_entity_detection:true}
     // Telegraf needs an explicit JSON field for multipart requests. Text-only
     // requests are JSON and can pass the rich message as an object.
-    return {...attachments,rich_message:pictures.length ? JSON.stringify(rich) : rich}
+    return {...attachments,rich_message:media.length ? JSON.stringify(rich) : rich}
 }
 
 export class MomentsTelegram {
@@ -360,18 +367,18 @@ export class MomentsTelegram {
     private photoPagerRow(key:string,photoCount:number,photoIndex:number,rich:boolean):Button[] {
         if(rich || photoCount <= 1)return []
         const row:Button[] = []
-        if(photoIndex > 0)row.push(this.button(key,'pprev','◀ 上一张'))
+        if(photoIndex > 0)row.push(this.button(key,'pprev','‹ 上一张'))
         row.push(this.button(key,'noop',`${photoIndex + 1}/${photoCount}`))
-        if(photoIndex + 1 < photoCount)row.push(this.button(key,'pnext','下一张 ▶'))
+        if(photoIndex + 1 < photoCount)row.push(this.button(key,'pnext','下一张 ›'))
         return row
     }
     private postPagerRow(key:string,index:number,total:number,hasMore:boolean):Button[] {
         if(total <= 1 && !hasMore)return []
         const row:Button[] = []
-        if(index > 0)row.push(this.button(key,'prev','◀ 上一条'))
+        if(index > 0)row.push(this.button(key,'prev','‹ 上一条'))
         row.push(this.button(key,'noop',`${index + 1}/${total}${hasMore ? '+' : ''}`))
-        if(index + 1 < total)row.push(this.button(key,'next','下一条 ▶'))
-        else if(hasMore)row.push(this.button(key,'next','加载更多 ▶'))
+        if(index + 1 < total)row.push(this.button(key,'next','下一条 ›','primary'))
+        else if(hasMore)row.push(this.button(key,'next','加载更多 ›','primary'))
         return row
     }
     private async photos(to:Delivery,images:Buffer[]):Promise<{count:number;ids:number[]}> {
@@ -487,7 +494,7 @@ export class MomentsTelegram {
         const html = `<b>${escape(label(contact))} · 朋友圈保存</b>\n\n每日同步：<b>${enabled ? '已开启' : '已关闭'}</b>\n本地归档：<b>${count}</b> 条\n\n<i>每天最多检查一次。关闭不会删除已有内容。</i>`
         return this.show(to,session,{kind:'settings',contact},html,key=>[
             [this.button(key,'saveall','💾 立即保存当前可见的全部动态','primary')],
-            [this.button(key,enabled ? 'off' : 'on',enabled ? '⏹ 停止每日同步' : '▶️ 开启每日同步',enabled ? 'danger' : 'success')],
+            [this.button(key,enabled ? 'off' : 'on',enabled ? '⏹ 停止每日同步' : '▶️ 开启每日同步',enabled ? 'danger' : 'primary')],
             [this.button(key,'archive','📦 本地归档'),this.button(key,'online','🌐 线上朋友圈')],
             count ? [this.button(key,'clear','🗑 清空此人归档…','danger')] : [],
         ],previous)

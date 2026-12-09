@@ -47,14 +47,14 @@ export async function handleRedPacketCallback(ctx:Context,data:string,ownerId:nu
         if(match[1] === 'rpx'){
             token = await service.cancel(match[2],scope,destination)
             await ctx.answerCbQuery('已取消，不会领取。');acknowledged = true
-            if(token)await edit([{text:'🧧 拆红包',callback_data:`rpo:${token}`,style:'success'}])
+            if(token)await edit([{text:'🧧 拆红包',callback_data:`rpo:${token}`,style:'danger'}])
             return
         }
         if(match[1] === 'rps' || match[1] === 'rp' && !legacyOpen){
             const result = await service.status(match[2],destination)
             await ctx.answerCbQuery(redPacketResultText(result),{show_alert:true});acknowledged = true
             token = match[2]
-            if(result.canOpen)await edit([{text:'🧧 拆红包',callback_data:`rpo:${token}`,style:'success'}])
+            if(result.canOpen)await edit([{text:'🧧 拆红包',callback_data:`rpo:${token}`,style:'danger'}])
             else if(match[1] === 'rp' && result.state !== 'opening')await edit([{text:redPacketButtonText(result),callback_data:`rps:${token}`}])
             return
         }

@@ -5,15 +5,15 @@ import {TelegramEmojiCapability, EmojiTransport} from './TelegramEmojiCapability
 import type {SettingsDatabase} from '../webui/settings-db'
 
 export type TelegramDisplayMode = 'auto' | 'compatible' | 'enhanced'
-export type DisplayFeature = 'customEmoji' | 'richMessage' | 'ephemeral' | 'widget'
+export type DisplayFeature = 'customEmoji' | 'richMessage' | 'ephemeral'
 export const isDisplayMode = (value:unknown):value is TelegramDisplayMode => typeof value === 'string' && ['auto','compatible','enhanced'].includes(value)
 const validId = (value:unknown):value is number => typeof value === 'number' && Number.isSafeInteger(value) && value !== 0
 const PREMIUM_TTL = 24 * 60 * 60 * 1000
 const REJECTION_TTL = 6 * 60 * 60 * 1000
 interface Preferences {global?:TelegramDisplayMode;chats:Record<string,TelegramDisplayMode>}
 
-/** Emoji capability is learned from real delivery; rich layouts, ephemeral
- * prompts, and widgets do not require Premium and fall back on API rejection.
+/** Emoji capability is learned from real delivery; rich layouts and ephemeral
+ * prompts do not require Premium and fall back on API rejection.
  * Preferences and expiring emoji evidence are isolated by BOTH bot and owner. */
 export class TelegramDisplayPolicy {
     prepareEmoji?: (chatId:number|string)=>Promise<boolean>
@@ -78,7 +78,7 @@ export class TelegramDisplayPolicy {
         if(!this.canAttempt(feature,chatId))return false
         // Auto attempts custom emoji by delivery/probe evidence (which reflects
         // Premium/Fragment/group sticker-set eligibility). Non-Premium features
-        // (richMessage, ephemeral, widget) run automatically outside compatible
+        // (richMessage, ephemeral) run automatically outside compatible
         // mode and fall back cleanly when rejected.
         if(feature === 'customEmoji')return this.emoji.snapshot(chatId,transport).state !== 'unsupported'
         return true
