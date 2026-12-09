@@ -138,6 +138,7 @@ function fixture(customEmojiEnabled = false) {
     '../util/TelegramWidget': require('../dist/util/TelegramWidget'),
     '../util/TelegramVideoCover': require('../dist/util/TelegramVideoCover'),
     '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
+    entities: require('entities'),
     '../util/handleMsg': {getChatHistory: async (_record, _message, _types, _parser, _prefix, context) => {history.context = context; return history}},
     '../util/MessageTemplates': require('../dist/util/MessageTemplates'),
     '../service/WechatAccountClassificationService': {WechatAccountClassificationService:{getInstance:()=>({isOfficialAccount:async()=>false})}},
@@ -355,6 +356,27 @@ test('WeChat venue metadata survives Telegram forwarding into a different bindin
   const venue = f.sent.find(s => s.method === 'sendVenue')
   assert.deepEqual(venue.args.slice(0,5),[chatId,0,-2.5,'测试地点','测试地址'])
   assert.equal(venue.args[5].message_thread_id,77)
+  assert.deepEqual(venue.args[5].reply_markup, {
+    inline_keyboard: [[
+      {text: '📋 复制地名', copy_text: {text: '测试地点'}},
+      {text: '📋 复制地址', copy_text: {text: '测试地址'}},
+    ]],
+  })
+  // Group chat prefixes sender in venue title while copy button still copies the pure place name
+  await f.client.sendLocationMessage({
+    ...outbound(5),
+    wxId: '48375430841@chatroom',
+    sender: '<b>香蕉皮</b>',
+    source_text: '<msg><location x="28.69" y="115.85" poiname="沁悦荟" label="江西省南昌市红谷滩区" /></msg>',
+  }, {})
+  const groupVenue = f.sent.filter(s => s.method === 'sendVenue').at(-1)
+  assert.deepEqual(groupVenue.args.slice(0,5), [chatId, 28.69, 115.85, '香蕉皮 · 沁悦荟', '江西省南昌市红谷滩区'])
+  assert.deepEqual(groupVenue.args[5].reply_markup, {
+    inline_keyboard: [[
+      {text: '📋 复制地名', copy_text: {text: '沁悦荟'}},
+      {text: '📋 复制地址', copy_text: {text: '江西省南昌市红谷滩区'}},
+    ]],
+  })
   const location = {latitude:venue.args[1],longitude:venue.args[2]}
   const incoming = {venue:{location,title:venue.args[3],address:venue.args[4]},forward_origin:{type:'user'}}
   await f.location(f.ctx(undefined,{...incoming,message_thread_id:undefined},-55))
@@ -544,6 +566,7 @@ test('formatted custom-emoji HTML splits at 4096 in order with first ID and raw 
     '../util/TelegramWidget': require('../dist/util/TelegramWidget'),
     '../util/TelegramVideoCover': require('../dist/util/TelegramVideoCover'),
     '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
+    entities: require('entities'),
     '../util/TelegramKeyboard': require('../dist/util/TelegramKeyboard'),
     '../util/TelegramMedia': require('../dist/util/TelegramMedia'),
     '../util/StickerConverterQueue': require('../dist/util/StickerConverterQueue'),

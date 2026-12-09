@@ -34,7 +34,7 @@ import {
     editCardByRef,
     extractCardMessageRef,
 } from '../util/TelegramRichCard'
-import {buildRichLocationCardHtml, buildRichTableCardHtml, type RichTableRow} from '../util/TelegramRichBlocks'
+import {buildRichTableCardHtml, type RichTableRow} from '../util/TelegramRichBlocks'
 import {buildWechatWidgetForMessage, trySendTelegramWidget} from '../util/TelegramWidget'
 import {installBotUiEmojiOnTelegraf, runWithRawWechatContent, setBotUiEmojiEnabled} from '../util/BotUiEmoji'
 import {TelegramEmojiProbe} from '../util/TelegramEmojiProbe'
@@ -142,7 +142,7 @@ import {handleTransferCallback} from '../service/TransferTelegram'
 import {installStickerCollection,STICKER_COLLECTION_UPDATES} from '../service/StickerCollectionTelegram'
 import {findHistoricalSticker} from '../service/StickerCollectionHistory'
 import {installMomentsTelegram} from '../service/MomentsTelegram'
-import {readWechatLocation,telegramLocationFields,type WechatLocation} from '../util/WechatLocation'
+import {buildLocationCopyKeyboard,readWechatLocation,telegramLocationFields,type WechatLocation} from '../util/WechatLocation'
 
 interface LargeFileProgressEditor {
     update(text: string, force?: boolean, inlineKeyboard?: Array<{ text: string, callback_data: string }>): Promise<void>
@@ -1157,14 +1157,28 @@ export class TelegramBotClient extends AbstractClient {
         }
     }
 
-    private sendTelegramLocationCard(telegram: Telegraf['telegram'], chatId: number, threadId: number | undefined, location: WechatLocation) {
+    private sendTelegramLocationCard(
+        telegram: Telegraf['telegram'],
+        chatId: number,
+        threadId: number | undefined,
+        location: WechatLocation,
+        extra?: {senderName?: string; replyId?: number},
+    ) {
         const {latitude, longitude, address} = location
-        const title = location.title || address
-        const options = {message_thread_id: threadId}
-        // Put the name in the venue itself, not in a keyboard that forwarding drops.
-        return this.sendTelegramRequest(chatId, () => title
-            ? telegram.sendVenue(chatId, latitude, longitude, title, address || title, options)
-            : telegram.sendLocation(chatId, latitude, longitude, options))
+        const baseTitle = location.title || address
+        const senderPrefix = (extra?.senderName || '').trim()
+        const displayTitle = baseTitle ? (senderPrefix ? `${senderPrefix} · ${baseTitle}` : baseTitle) : ''
+        const reply_markup = buildLocationCopyKeyboard(location)
+        const options = {
+            message_thread_id: threadId,
+            ...(extra?.replyId ? {reply_parameters: {message_id: extra.replyId}} : {}),
+            ...(reply_markup ? {reply_markup} : {}),
+        }
+        // Native sendVenue keeps Telegram Desktop's compact map card width while
+        // preserving venue metadata on forward; copy_text buttons enable 1-tap copy.
+        return this.sendTelegramRequest(chatId, () => displayTitle
+            ? telegram.sendVenue(chatId, latitude, longitude, displayTitle, address || baseTitle, options as any)
+            : telegram.sendLocation(chatId, latitude, longitude, options as any))
     }
 
     private async sendLocationMessage(message: BaseMessage, messageEntity: Message): Promise<boolean> {
@@ -1172,31 +1186,12 @@ export class TelegramBotClient extends AbstractClient {
             const telegram = (TelegramBotClient.getSpyClient('botClient').client as Telegraf).telegram
             const location = readWechatLocation(message.source_text)
             if(!location)throw new Error('wechatLocationInvalid')
-            let msgRes: {message_id: number} | undefined
-            if (telegramDisplay.allows('richMessage', message.chatId)) {
-                const senderName = decodeHTML(String(message.sender || '').replace(/<[^>]*>/g, '')).trim()
-                const richHtml = buildRichLocationCardHtml(location, {senderName})
-                if (richHtml) {
-                    try {
-                        const callApi = telegram.callApi as unknown as (method: string, payload: Record<string, unknown>) => Promise<{message_id: number}>
-                        msgRes = await this.sendTelegramRequest(message.chatId, () => callApi.call(telegram, 'sendRichMessage', {
-                            chat_id: message.chatId,
-                            ...(message.threadId !== undefined ? {message_thread_id: message.threadId} : {}),
-                            ...(message.param?.reply_id ? {reply_parameters: {message_id: message.param.reply_id}} : {}),
-                            rich_message: {html: richHtml, skip_entity_detection: true},
-                        }))
-                    } catch (error) {
-                        if (articleMessageRejected(error) && !this.currentDeliveryUncertain) {
-                            telegramDisplay.reject('richMessage', message.chatId)
-                        } else {
-                            throw error
-                        }
-                    }
-                }
-            }
-            if (!msgRes) {
-                msgRes = await this.sendTelegramLocationCard(telegram,message.chatId,message.threadId,location)
-            }
+            const isGroup = Boolean(message.wxId && (message.wxId.endsWith('@chatroom') || message.wxId.endsWith('@im.chatroom')))
+            const senderName = isGroup ? decodeHTML(String(message.sender || '').replace(/<[^>]*>/g, '')).trim() : ''
+            const msgRes = await this.sendTelegramLocationCard(telegram, message.chatId, message.threadId, location, {
+                senderName,
+                replyId: message.param?.reply_id,
+            })
 
             messageEntity.tgBotMsgId = parseInt(msgRes.message_id + '')
             await this.messageService.createOrUpdate(messageEntity)

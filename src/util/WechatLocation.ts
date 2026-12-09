@@ -8,6 +8,34 @@ export interface WechatLocation {
     address: string
 }
 
+export interface LocationCopyButton {
+    text: string
+    copy_text: {text: string}
+}
+
+/**
+ * Build Telegram Bot API native `copy_text` inline buttons for a location card
+ * so the user can copy the place name and detailed address in one tap.
+ */
+export function buildLocationCopyKeyboard(location: WechatLocation): {inline_keyboard: LocationCopyButton[][]} | undefined {
+    const title = locationText(location.title).slice(0, 256)
+    const address = locationText(location.address).slice(0, 256)
+    const row: LocationCopyButton[] = []
+    if (title) {
+        row.push({text: '📋 复制地名', copy_text: {text: title}})
+    }
+    if (address && address !== title) {
+        row.push({text: '📋 复制地址', copy_text: {text: address}})
+    }
+    if (!row.length && validCoordinate(location.latitude, 90) && validCoordinate(location.longitude, 180)) {
+        row.push({
+            text: '📋 复制坐标',
+            copy_text: {text: `${location.latitude.toFixed(6)}, ${location.longitude.toFixed(6)}`},
+        })
+    }
+    return row.length ? {inline_keyboard: [row]} : undefined
+}
+
 function locationText(value: unknown): string {
     // eslint-disable-next-line no-control-regex -- XML attributes must not carry control characters.
     return typeof value === 'string' ? value.replace(/[\u0000-\u001f\ufffe\uffff]/g, ' ').trim() : ''

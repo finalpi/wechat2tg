@@ -48,6 +48,51 @@ test('location card titles fall back to address, then a location label with coor
   assert.equal(pinCard.isFromPoiList,undefined)
 })
 
+test('buildLocationCopyKeyboard builds one-tap copy_text buttons for title, address, and coordinate fallback', () => {
+  const both = locationUtils.buildLocationCopyKeyboard({
+    latitude: 28.69,
+    longitude: 115.85,
+    title: '沁悦荟·影视足道·SPA',
+    address: '江西省南昌市红谷滩区卫东街道丰和中大道166号',
+  })
+  assert.deepEqual(both, {
+    inline_keyboard: [[
+      {text: '📋 复制地名', copy_text: {text: '沁悦荟·影视足道·SPA'}},
+      {text: '📋 复制地址', copy_text: {text: '江西省南昌市红谷滩区卫东街道丰和中大道166号'}},
+    ]],
+  })
+
+  const same = locationUtils.buildLocationCopyKeyboard({
+    latitude: 28.69,
+    longitude: 115.85,
+    title: '测试路 12 号',
+    address: '测试路 12 号',
+  })
+  assert.deepEqual(same, {
+    inline_keyboard: [[{text: '📋 复制地名', copy_text: {text: '测试路 12 号'}}]],
+  })
+
+  const addrOnly = locationUtils.buildLocationCopyKeyboard({
+    latitude: 28.69,
+    longitude: 115.85,
+    title: '',
+    address: '测试路 12 号',
+  })
+  assert.deepEqual(addrOnly, {
+    inline_keyboard: [[{text: '📋 复制地址', copy_text: {text: '测试路 12 号'}}]],
+  })
+
+  const coordsOnly = locationUtils.buildLocationCopyKeyboard({
+    latitude: 28.69,
+    longitude: 115.85,
+    title: '',
+    address: '',
+  })
+  assert.deepEqual(coordsOnly, {
+    inline_keyboard: [[{text: '📋 复制坐标', copy_text: {text: '28.690000, 115.850000'}}]],
+  })
+})
+
 test('location uses native WeChat type 48, journals the receipt and does not resend an uncertain result', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(),'wechat-location-'))
   const store = new WebMessageStore(path.join(directory,'messages.db'))
