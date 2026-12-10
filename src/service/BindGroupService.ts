@@ -141,6 +141,7 @@ export class BindGroupService {
             const existingLegacy = byWxId.get(topic.wxId)
             if (existingLegacy?.preferStandalone) continue
             if (fullForumMode === 'off' && existingLegacy) continue
+            if (fullForumMode === 'official_only' && topic.forumCategory !== 'official' && existingLegacy) continue
             byWxId.set(topic.wxId, toBindGroup(topic))
         }
         return [...byWxId.values()]

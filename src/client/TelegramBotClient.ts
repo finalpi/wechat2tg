@@ -5888,7 +5888,8 @@ export class TelegramBotClient extends AbstractClient {
         const activeProgress = progress ?? ForumMigrationService.getInstance().getProgress()
 
         const modeLabel: Record<ForumTopicsMode, string> = {
-            off: '关闭（独立群模式）',
+            off: '关闭（独立群模式 · 默认）',
+            official_only: '仅公众号/服务号话题（好友与群聊保持独立群）',
             categorized: '分类 3 大群（好友 / 群聊 / 公众号）',
             unified: '单一总群（全部收入 1 个群）',
         }
@@ -5932,6 +5933,9 @@ export class TelegramBotClient extends AbstractClient {
         if (!envLocked && !activeProgress.running) {
             keyboard.push([
                 {text: `${mode === 'off' ? '✓ ' : ''}独立群`, callback_data: 'fm:mode:off'},
+                {text: `${mode === 'official_only' ? '✓ ' : ''}仅公众号话题`, callback_data: 'fm:mode:official_only'},
+            ])
+            keyboard.push([
                 {text: `${mode === 'categorized' ? '✓ ' : ''}分类 3 群`, callback_data: 'fm:mode:categorized'},
                 {text: `${mode === 'unified' ? '✓ ' : ''}单一总群`, callback_data: 'fm:mode:unified'},
             ])
@@ -6075,15 +6079,25 @@ export class TelegramBotClient extends AbstractClient {
         const topicLink = hasTopic ? buildTelegramChatLink(topic!.chatId, topic!.threadId, topic!.threadId) : undefined
         const displayName = String(group.alias || group.name || group.wxId).trim()
 
+        const modeText = mode === 'off'
+            ? '未开启（请先私聊 /forum 开启）'
+            : mode === 'official_only'
+                ? '仅公众号/服务号话题'
+                : mode === 'categorized'
+                    ? '分类 3 大群'
+                    : '单一总群'
+        const canFold = mode !== 'off' && (await forumSvc.isEligibleForCurrentMode(group.wxId, group.type).catch(() => mode !== 'official_only'))
         const rows: RichTableRow[] = [
             {label: '当前会话', value: displayName},
             {label: '当前形态', value: group.preferStandalone ? '共存独立群（话题模式例外）' : '独立群模式'},
-            {label: '全局话题模式', value: mode === 'off' ? '未开启（请先私聊 /forum 开启）' : mode === 'categorized' ? '分类 3 大群' : '单一总群'},
+            {label: '全局话题模式', value: modeText},
             {label: '对应话题', value: hasTopic ? `已存在（#${topic!.threadId}）` : '尚未创建'},
         ]
         const footer = mode === 'off'
             ? '先在 Bot 私聊发送 /forum 开启话题聚合模式后，即可将本群收进话题。'
-            : '推荐「零复制仅归档」（防频控、原群保留直达链接）；如需带上下文，可选「同步最近 50 条并附带原发送时间」。'
+            : !canFold
+                ? '当前为「仅公众号/服务号话题」模式，普通好友与群聊保持独立群；如需收进话题请先在私聊 /forum 切换为分类 3 群或单一总群。'
+                : '推荐「零复制仅归档」（防频控、原群保留直达链接）；如需带上下文，可选「同步最近 50 条并附带原发送时间」。'
         const richHtml = buildRichTableCardHtml(rows, {title: '独立群 ↔ 话题切换', subtitle: displayName, footer})
         const html = [
             '<b>独立群 ↔ 话题切换</b>',
@@ -6092,7 +6106,7 @@ export class TelegramBotClient extends AbstractClient {
         ].join('\n')
 
         const keyboard: Array<Array<{text: string; callback_data?: string; url?: string; style?: 'primary' | 'success' | 'danger'}>> = []
-        if (mode !== 'off') {
+        if (canFold) {
             keyboard.push([{text: '仅切入话题并归档（零复制推荐）', callback_data: 'fm:fold:link', style: 'primary'}])
             keyboard.push([{text: '收入话题并同步最近50条（带时间）', callback_data: 'fm:fold:sync'}])
         }
@@ -6152,7 +6166,7 @@ export class TelegramBotClient extends AbstractClient {
                 return
             }
             if ((action === 'migrate' || action === 'migrate_archive' || action === 'archive_only') && !await ChatForumService.getInstance().isEnabled()) {
-                await ctx.answerCbQuery('请先选择「分类 3 大群」或「单一总群」', {show_alert: true}).catch(() => undefined)
+                await ctx.answerCbQuery('请先选择「仅公众号话题」「分类 3 群」或「单一总群」', {show_alert: true}).catch(() => undefined)
                 return
             }
             const toast = action === 'migrate_t2g'

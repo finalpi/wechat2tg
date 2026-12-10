@@ -115,7 +115,7 @@ export interface ForumMigrationDeps {
         'isEnabled' | 'forWechat' | 'getTopic' | 'updateMigrationCheckpoint' | 'archiveLegacyChat'
     > & Partial<Pick<
         ChatForumService,
-        'listTopics' | 'reopenClosedTopic' | 'closeTopic' | 'unarchiveLegacyChat' | 'listTelegramMessages' | 'listTelegramMessageIds' | 'getLatestTelegramMessageId'
+        'getMode' | 'isEligibleForCurrentMode' | 'listTopics' | 'reopenClosedTopic' | 'closeTopic' | 'unarchiveLegacyChat' | 'listTelegramMessages' | 'listTelegramMessageIds' | 'getLatestTelegramMessageId'
     >>
     listMessagesForChat: (chatId: number, afterTgMsgId: number, threadId?: number) => Promise<LegacyMessageRow[]>
     remapCopiedMessage: (params: {
@@ -509,7 +509,7 @@ export class ForumMigrationService {
     } = {}): Promise<MigrationProgress> {
         if (this.status.running) return this.getProgress()
         if (!await this.deps.forumService.isEnabled()) {
-            throw new Error('请先开启全量话题聚合模式（分类 3 大群或单一总群）后再迁移历史记录。')
+            throw new Error('请先在 /forum 开启话题模式（仅公众号话题、分类 3 大群或单一总群）后再迁移历史记录。')
         }
 
         const allLegacy = await this.deps.listLegacyGroups()
@@ -518,6 +518,7 @@ export class ForumMigrationService {
             if (!group?.wxId || !Number.isSafeInteger(group.chatId) || group.chatId >= 0) continue
             if (group.preferStandalone) continue
             if (await this.deps.isManagedForum(group.chatId)) continue
+            if (this.deps.forumService.isEligibleForCurrentMode && !await this.deps.forumService.isEligibleForCurrentMode(group.wxId, group.type)) continue
             eligible.push(group)
         }
 
@@ -771,6 +772,7 @@ export class ForumMigrationService {
             if (!group?.wxId || !Number.isSafeInteger(group.chatId) || group.chatId >= 0) continue
             if (group.preferStandalone) continue
             if (await this.deps.isManagedForum(group.chatId)) continue
+            if (this.deps.forumService.isEligibleForCurrentMode && !await this.deps.forumService.isEligibleForCurrentMode(group.wxId, group.type)) continue
             eligible.push(group)
         }
 
@@ -967,11 +969,14 @@ export class ForumMigrationService {
         options: {copyDelta?: boolean; archiveGroup?: boolean; maxMessages?: number} = {},
     ): Promise<FoldToTopicResult> {
         if (!await this.deps.forumService.isEnabled()) {
-            throw new Error('请先在私聊 /forum 开启全量话题聚合模式（分类 3 群或单话题群）')
+            throw new Error('请先在私聊 /forum 开启话题聚合模式（仅公众号话题、分类 3 群或单一总群）')
         }
         const group = await this.findLegacyGroup(wxId)
         if (!group || !Number.isSafeInteger(group.chatId) || group.chatId >= 0) {
             throw new Error('未找到对应的独立群组绑定记录')
+        }
+        if (this.deps.forumService.isEligibleForCurrentMode && !await this.deps.forumService.isEligibleForCurrentMode(group.wxId, group.type)) {
+            throw new Error('当前为「仅公众号/服务号话题」模式，仅公众号可收入话题；如需收纳普通好友或群聊请先在 /forum 切换为分类 3 群或单一总群')
         }
 
         if (group.preferStandalone) {

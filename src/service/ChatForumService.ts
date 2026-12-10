@@ -13,10 +13,10 @@ import {
     TypeOrmChatForumStorage,
 } from './ChatForumAdapters'
 
-export type ForumTopicsMode = 'off' | 'categorized' | 'unified'
+export type ForumTopicsMode = 'off' | 'official_only' | 'categorized' | 'unified'
 
 export function isForumTopicsMode(value: unknown): value is ForumTopicsMode {
-    return value === 'off' || value === 'categorized' || value === 'unified'
+    return value === 'off' || value === 'official_only' || value === 'categorized' || value === 'unified'
 }
 
 export interface ChatForumDestination {
@@ -84,9 +84,14 @@ export class ChatForumService {
                     }
                     try {
                         const cfg = await ConfigurationService.getInstance().getConfig()
-                        if (isForumTopicsMode(cfg?.forumTopicsMode)) return cfg.forumTopicsMode
+                        if (isForumTopicsMode(cfg?.forumTopicsMode) && cfg.forumTopicsMode !== 'off') {
+                            return cfg.forumTopicsMode
+                        }
                     } catch {
-                        // Fall through to off before DataSource init.
+                        // Fall through to env fallback or off before DataSource init.
+                    }
+                    if (config.OFFICIAL_ACCOUNT_TOPICS_ENABLED) {
+                        return 'official_only'
                     }
                     return 'off'
                 },
@@ -114,9 +119,24 @@ export class ChatForumService {
         return (await this.getMode()) !== 'off'
     }
 
+    async isEligibleForCurrentMode(wxId: string, type: number, official?: boolean): Promise<boolean> {
+        const mode = await this.getMode()
+        if (mode === 'off') return false
+        let isOfficial = official
+        if (mode === 'official_only' && isOfficial === undefined && type !== 1 && !wxId.endsWith('@chatroom') && !wxId.endsWith('@openim') && wxId !== 'app') {
+            isOfficial = await this.classifyOfficial(wxId).catch(() => undefined)
+        }
+        return Boolean(this.resolveCategory(mode, wxId, type, isOfficial))
+    }
+
     resolveCategory(mode: ForumTopicsMode, wxId: string, type: number, official?: boolean): ForumCategory | undefined {
         if (mode === 'off') return undefined
         if (mode === 'unified') return 'unified'
+        if (mode === 'official_only') {
+            if (type === 1 || wxId.endsWith('@chatroom') || wxId.endsWith('@openim')) return undefined
+            if (wxId === 'app' || official === true) return 'official'
+            return undefined
+        }
         if (type === 1 || wxId.endsWith('@chatroom')) return 'room'
         if (wxId === 'app' || official === true) return 'official'
         return 'contact'
@@ -188,20 +208,23 @@ export class ChatForumService {
         options: ProvisionTopicOptions,
     ): Promise<ChatForumDestination | undefined> {
         if (!wxId) return undefined
-        const existing = await this.storage.getTopic(wxId)
-        if (existing?.status === 'ready' && existing.threadId) {
-            return this.toDestination(existing)
-        }
         const mode = await this.getMode()
         if (mode === 'off') return undefined
-        if (options.autoCreate === false) return undefined
 
         let isOfficial = options.official
-        if (mode === 'categorized' && isOfficial === undefined && options.type !== 1 && !wxId.endsWith('@chatroom') && !wxId.endsWith('@openim') && wxId !== 'app') {
+        if ((mode === 'categorized' || mode === 'official_only') && isOfficial === undefined && options.type !== 1 && !wxId.endsWith('@chatroom') && !wxId.endsWith('@openim') && wxId !== 'app') {
             isOfficial = await this.classifyOfficial(wxId).catch(() => undefined)
         }
         const category = this.resolveCategory(mode, wxId, options.type, isOfficial)
         if (!category) return undefined
+
+        const existing = await this.storage.getTopic(wxId)
+        if (existing?.status === 'ready' && existing.threadId) {
+            if (mode !== 'official_only' || existing.category === 'official') {
+                return this.toDestination(existing)
+            }
+        }
+        if (options.autoCreate === false) return undefined
 
         const pending = this.topicPromises.get(wxId)
         if (pending) return pending

@@ -423,7 +423,7 @@ test('TelegramBotClient /forum, fm: callbacks, topic /unbind & /quit, /revoke & 
         },
         '../service/ChatForumService': {
             ChatForumService: {getInstance: () => fakeForumSvc},
-            isForumTopicsMode: v => ['off', 'categorized', 'unified'].includes(v),
+            isForumTopicsMode: v => ['off', 'official_only', 'categorized', 'unified'].includes(v),
             isDeletedForumError: require('../dist/service/ChatForumService').isDeletedForumError,
         },
         '../service/ForumMigrationService': {
@@ -763,4 +763,67 @@ test('Safe anti-flood migration caps to recent 50 messages, splits time clusters
     const topic = await forumSvc.getTopic('wxid_big')
     assert.equal(topic.migratedLastMsgId, 80)
     assert.equal(topic.topicLastSyncedMsgId, nextId)
+})
+
+test('official_only mode routes only official/service accounts to topics and leaves friends/groups standalone', async t => {
+    const {ds} = await createTempDb(t)
+
+    const tg = createFakeForumTelegram()
+    const officialIds = new Set(['gh_news', 'gh_bank'])
+    let mode = 'official_only'
+    const forumSvc = new ChatForumService(
+        new TypeOrmChatForumStorage(() => ds),
+        tg,
+        async () => mode,
+        async () => undefined,
+        async wxId => officialIds.has(wxId),
+    )
+
+    // 1. Official & service accounts route to 'official' forum; friends, openim, rooms stay undefined (standalone)
+    assert.equal(forumSvc.resolveCategory('official_only', 'gh_news', 0, true), 'official')
+    assert.equal(forumSvc.resolveCategory('official_only', 'app', 0, undefined), 'official')
+    assert.equal(forumSvc.resolveCategory('official_only', 'wxid_alice', 0, false), undefined)
+    assert.equal(forumSvc.resolveCategory('official_only', '2233@openim', 0, false), undefined)
+    assert.equal(forumSvc.resolveCategory('official_only', '1122@chatroom', 1, false), undefined)
+
+    const officialDest = await forumSvc.forWechat('gh_news', '科技早报', {type: 0})
+    assert.equal(officialDest?.forumCategory, 'official')
+    const friendDest = await forumSvc.forWechat('wxid_alice', 'Alice', {type: 0})
+    assert.equal(friendDest, undefined)
+    const roomDest = await forumSvc.forWechat('1122@chatroom', '工作群', {type: 1})
+    assert.equal(roomDest, undefined)
+
+    // 2. Switching from categorized -> official_only must NOT trap existing friend/group topics in topic mode
+    mode = 'categorized'
+    const prevFriendTopic = await forumSvc.forWechat('wxid_alice', 'Alice', {type: 0, official: false})
+    assert.equal(prevFriendTopic?.forumCategory, 'contact')
+    mode = 'official_only'
+    assert.equal(await forumSvc.forWechat('wxid_alice', 'Alice', {type: 0, official: false}), undefined)
+
+    // 3. Batch archiveLegacyGroupsOnly in official_only mode archives ONLY official-account legacy groups, NEVER friends/rooms!
+    const bgRepo = ds.getRepository(BindGroup)
+    await bgRepo.save([
+        Object.assign(new BindGroup(), {wxId: 'gh_bank', chatId: -100701, name: '银行服务号', type: 0, isReceive: true, isForwardOthers: false}),
+        Object.assign(new BindGroup(), {wxId: 'wxid_alice', chatId: -100702, name: 'Alice', type: 0, isReceive: true, isForwardOthers: false}),
+        Object.assign(new BindGroup(), {wxId: '1122@chatroom', chatId: -100703, name: '工作群', type: 1, isReceive: true, isForwardOthers: false}),
+    ])
+    const migration = ForumMigrationService.fromDataSource(() => ds, {
+        listLegacyGroups: async () => bgRepo.find(),
+        getLegacyGroupByWxId: async wxId => (await bgRepo.findOneBy({wxId})) ?? undefined,
+        saveLegacyGroup: async g => bgRepo.save(g),
+        isManagedForum: async id => forumSvc.isManagedForum(id),
+        forumService: forumSvc,
+        paceMs: 0,
+        sleep: async () => undefined,
+    })
+    const archRes = await migration.archiveLegacyGroupsOnly()
+    assert.equal(archRes.totalGroups, 1)
+    assert.equal(archRes.archivedLegacyGroups, 1)
+    assert.deepEqual(tg.archivedChats, [-100701])
+
+    // 4. Attempting to fold a regular group in official_only mode is rejected cleanly
+    await assert.rejects(
+        () => migration.foldGroupToTopic('1122@chatroom', {copyDelta: false, archiveGroup: true}),
+        /仅公众号\/服务号话题/,
+    )
 })

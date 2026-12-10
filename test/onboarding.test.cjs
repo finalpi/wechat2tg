@@ -84,16 +84,17 @@ function createHarness(initial = {}) {
     return {handler, state, getCfg: () => cfg, makeCtx, lastHtml, lastButtons}
 }
 
-test('First-time user /start wizard guides mode choice, preferences, owner binding, and chained TG -> WeChat login', async () => {
+test('First-time user /start wizard skips topic mode prompt, guides preferences -> owner binding -> chained TG/WeChat login', async () => {
     const h = createHarness()
 
     // 1. /start in group chat is rejected politely
     await h.handler.handleStart(h.makeCtx({chatId: -1001, chatType: 'supergroup'}))
     assert.match(h.state.replies.at(-1), /私聊/)
 
-    // 2. Fresh user /start shows welcome card with 3-step checklist & primary CTA ob:start
+    // 2. Fresh user /start shows welcome card with 2-step checklist & primary CTA ob:start (no forced mode prompt)
     await h.handler.handleStart(h.makeCtx())
     assert.match(h.lastHtml(), /欢迎使用 WeChat2TG/)
+    assert.match(h.lastHtml(), /2 步完成初始化配置/)
     assert.ok(h.lastButtons().some(b => b.callback_data === 'ob:start' && b.style === 'primary'))
     assert.equal(h.getCfg().chatId, 0)
 
@@ -104,38 +105,33 @@ test('First-time user /start wizard guides mode choice, preferences, owner bindi
     await h.handler.handleCallback(h.makeCtx({isCallback: true}), 'ob:lang')
     assert.equal(h.getCfg().language, 'zh-CN')
 
-    // 4. Clicking ob:start binds owner chatId, configures MiniApp menu, and opens Step 1 (Mode choice)
+    // 4. Clicking ob:start binds owner chatId, configures MiniApp menu, and opens Step 1/2 (Preferences, NOT topic mode)
     await h.handler.handleCallback(h.makeCtx({isCallback: true}), 'ob:start')
     assert.equal(h.getCfg().chatId, 42)
     assert.deepEqual(h.state.ownerBound, [42])
     assert.deepEqual(h.state.miniAppConfigured, [42])
-    assert.match(h.lastHtml(), /选择聊天收纳模式/)
+    assert.match(h.lastHtml(), /常用偏好设置/)
+    assert.equal(h.getCfg().forumTopicsMode, 'off')
 
     // 5. Non-owner is blocked once owner is bound
     await h.handler.handleStart(h.makeCtx({chatId: 99, userId: 99}))
     assert.match(h.state.replies.at(-1), /已绑定管理员/)
 
-    // 6. Select categorized 3-forum mode in Step 1
-    await h.handler.handleCallback(h.makeCtx({isCallback: true}), 'ob:mode:categorized')
-    assert.equal(h.getCfg().forumTopicsMode, 'categorized')
-    assert.ok(h.lastButtons().some(b => b.callback_data === 'ob:mode:categorized' && b.text.startsWith('✓')))
-
-    // 7. Step 2: toggle preferences (enable 7-day auto-archive, disable official messages)
-    await h.handler.handleCallback(h.makeCtx({isCallback: true}), 'ob:step:2')
-    assert.match(h.lastHtml(), /常用偏好设置/)
+    // 6. Toggle preferences (enable 7-day auto-archive, disable official messages)
     await h.handler.handleCallback(h.makeCtx({isCallback: true}), 'ob:tog:autoArchive')
     await h.handler.handleCallback(h.makeCtx({isCallback: true}), 'ob:tog:receivePublicAccount')
     assert.equal(h.getCfg().autoArchive, true)
     assert.equal(h.getCfg().receivePublicAccount, false)
 
-    // 8. Step 3: shows TG User Bot login CTA first, then triggers login & marks onboardingCompleted
+    // 7. Step 2/2: shows TG User Bot login CTA first (no change-mode push), then triggers login & marks onboardingCompleted
     await h.handler.handleCallback(h.makeCtx({isCallback: true}), 'ob:step:3')
     assert.ok(h.lastButtons().some(b => b.callback_data === 'ob:login:tg' && b.style === 'primary'))
+    assert.ok(!h.lastButtons().some(b => b.callback_data === 'ob:step:1'))
     await h.handler.handleCallback(h.makeCtx({isCallback: true}), 'ob:login:tg')
     assert.equal(h.state.startedTgLogin, 1)
     assert.equal(h.getCfg().onboardingCompleted, true)
 
-    // 9. Once TG is logged in, Step 3 switches CTA to WeChat QR code
+    // 8. Once TG is logged in, Step 2/2 switches CTA to WeChat QR code
     h.state.tgUserLoggedIn = true
     await h.handler.handleCallback(h.makeCtx({isCallback: true}), 'ob:step:3')
     assert.ok(h.lastButtons().some(b => b.callback_data === 'ob:login:wx' && b.style === 'primary'))
@@ -143,34 +139,36 @@ test('First-time user /start wizard guides mode choice, preferences, owner bindi
     assert.equal(h.state.startedWxLogin, 1)
 })
 
-test('Returning users see Control Center dashboard on /start; fresh /login bypass still gets quick mode card after WeChat connects', async () => {
-    // 1. Fresh user bypassed /start via /login directly (onboardingCompleted=false, 0 bindings)
+test('Fresh and returning logins keep topic mode opt-in, support official_only label, and stay quiet on reconnect', async () => {
+    // 1. Fresh user after WeChat QR login does NOT get pushed to pick topic mode
     const fresh = createHarness({cfg: {chatId: 42, onboardingCompleted: false}, tgUserLoggedIn: true, wxLoggedIn: true})
-    const readyCard = await fresh.handler.renderWechatLoginReadyCard()
-    assert.match(readyCard.html, /首次使用可顺手选一下/)
-    assert.ok(readyCard.reply_markup.inline_keyboard.flat().some(b => b.callback_data === 'ob:quickmode:categorized'))
-
-    // Clicking quick mode saves mode, marks onboardingCompleted=true, and shows Control Center
-    await fresh.handler.handleCallback(fresh.makeCtx({isCallback: true}), 'ob:quickmode:categorized')
-    assert.equal(fresh.getCfg().forumTopicsMode, 'categorized')
+    const readyCard = await fresh.handler.renderWechatLoginReadyCard({interactive: true})
+    assert.match(readyCard.html, /微信客户端登录成功/)
+    assert.match(readyCard.html, /独立群模式/)
+    assert.ok(!readyCard.reply_markup.inline_keyboard.flat().some(b => b.callback_data?.startsWith('ob:quickmode:')))
     assert.equal(fresh.getCfg().onboardingCompleted, true)
-    assert.match(fresh.lastHtml(), /运行状态/)
+    assert.equal(fresh.getCfg().forumTopicsMode, 'off')
+
+    // Optional callback still accepts official_only cleanly
+    await fresh.handler.handleCallback(fresh.makeCtx({isCallback: true}), 'ob:mode:official_only')
+    assert.equal(fresh.getCfg().forumTopicsMode, 'official_only')
+    assert.match(fresh.lastHtml(), /仅公众号\/服务号话题/)
 
     // 2. Returning user with existing bindings gets concise WeChat connected card on interactive QR re-login
     const returning = createHarness({
-        cfg: {chatId: 42, onboardingCompleted: false, forumTopicsMode: 'unified'},
+        cfg: {chatId: 42, onboardingCompleted: true, forumTopicsMode: 'official_only'},
         tgUserLoggedIn: true,
         wxLoggedIn: true,
         stats: {bindingsCount: 12, topicsCount: 10, blacklistCount: 2},
     })
     const conciseCard = await returning.handler.renderWechatLoginReadyCard({interactive: true})
-    assert.match(conciseCard.html, /单一总群/)
+    assert.match(conciseCard.html, /仅公众号话题/)
     assert.ok(!conciseCard.reply_markup.inline_keyboard.flat().some(b => b.callback_data?.startsWith('ob:quickmode:')))
 
     // 3. Automatic restart/reconnect (interactive=false) sends a quiet 1-line status without button spam or mode suffix
     const reconnectCard = await returning.handler.renderWechatLoginReadyCard({interactive: false})
     assert.match(reconnectCard.html, /服务已重新上线/)
-    assert.doesNotMatch(reconnectCard.html, /单一总群/)
+    assert.doesNotMatch(reconnectCard.html, /仅公众号话题/)
     assert.equal(reconnectCard.reply_markup, undefined)
 
     await returning.handler.handleStart(returning.makeCtx())

@@ -73,12 +73,12 @@ export class Configuration {
     })
     autoArchive: boolean
 
-    // 全量 Forum Topics 话题聚合模式：off（独立群）| categorized（好友/群聊/公众号 3 群）| unified（单一总群）
+    // 话题聚合模式：off（独立群）| official_only（仅公众号/服务号话题）| categorized（好友/群聊/公众号 3 群）| unified（单一总群）
     @Column({
         type: 'text',
         default: 'off'
     })
-    forumTopicsMode: 'off' | 'categorized' | 'unified'
+    forumTopicsMode: 'off' | 'official_only' | 'categorized' | 'unified'
 
     // 是否已完成首次初始化向导（新用户引导，老用户无感跳过）
     @Column({

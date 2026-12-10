@@ -27,21 +27,25 @@ type InlineButton = {text: string; callback_data: string; style?: 'primary' | 's
 
 function modeDisplay(mode: ForumTopicsMode, en: boolean): string {
     if (en) {
-        if (mode === 'categorized') return '3 Categorized Forums (Recommended)'
+        if (mode === 'official_only') return 'Official Accounts Topics Only'
+        if (mode === 'categorized') return '3 Categorized Forums'
         if (mode === 'unified') return 'Single Unified Forum'
         return 'Standalone Private Groups'
     }
-    if (mode === 'categorized') return '分类 3 话题群（推荐）'
+    if (mode === 'official_only') return '仅公众号/服务号话题'
+    if (mode === 'categorized') return '分类 3 话题群'
     if (mode === 'unified') return '单一总群'
     return '独立私人群组'
 }
 
 function modeShort(mode: ForumTopicsMode, en: boolean): string {
     if (en) {
+        if (mode === 'official_only') return 'Official Topics'
         if (mode === 'categorized') return '3 Forums'
         if (mode === 'unified') return '1 Forum'
         return 'Groups'
     }
+    if (mode === 'official_only') return '仅公众号话题'
     if (mode === 'categorized') return '分类 3 群'
     if (mode === 'unified') return '单一总群'
     return '独立群模式'
@@ -103,15 +107,14 @@ export class TelegramOnboardingHandler {
     async renderWelcomeCard(cfg: Configuration) {
         const en = cfg.language === 'en-US'
         const status = this.host.getLoginStatus()
-        const mode = await this.host.getEffectiveForumMode()
         const ownerBound = Boolean(cfg.chatId && cfg.chatId > 0)
 
         const rows: RichTableRow[] = [
             {
-                label: en ? '1. Chat Layout' : '1. 收纳模式',
-                value: cfg.onboardingCompleted || ownerBound
-                    ? modeDisplay(mode, en)
-                    : (en ? 'Pick in Step 1 (Topics / Groups)' : '下一步可选（话题群 / 独立群）'),
+                label: en ? '1. Preferences' : '1. 常用偏好',
+                value: en
+                    ? `Official ${cfg.receivePublicAccount ? 'On' : 'Off'} · Voice ${cfg.autoTranscript ? 'On' : 'Off'} · Auto-Archive ${cfg.autoArchive ? 'On' : 'Off'}`
+                    : `公众号 ${cfg.receivePublicAccount ? '开' : '关'} · 语音转文字 ${cfg.autoTranscript ? '开' : '关'} · 7天归档 ${cfg.autoArchive ? '开' : '关'}`,
             },
             {
                 label: en ? '2. Telegram Account' : '2. Telegram 账号',
@@ -128,9 +131,9 @@ export class TelegramOnboardingHandler {
         ]
 
         const title = en ? 'Welcome to WeChat2TG' : '欢迎使用 WeChat2TG'
-        const subtitle = en ? '3-step guided setup' : '3 步完成初始化配置'
+        const subtitle = en ? '2-step quick setup' : '2 步完成初始化配置'
         const footer = ownerBound
-            ? (en ? 'Tap below to configure your preferred layout and finish signing in.' : '点击下方开始向导，先选好聊天收纳方式再登录，随时可重新调整。')
+            ? (en ? 'Default uses standalone private groups. Tap below to review preferences and sign in (custom topic modes are optional in /forum).' : '默认采用独立私人群组模式，点击下方调整常用偏好并登录账号（话题模式可随时按需在 /forum 自定义开启）。')
             : (en ? 'Starting setup binds you as the sole owner of this bot.' : '点击「开始初始化向导」即绑定你为本机器人管理员。')
 
         const richHtml = buildRichTableCardHtml(rows, {title, subtitle, footer})
@@ -194,12 +197,12 @@ export class TelegramOnboardingHandler {
 
         const keyboard: InlineButton[][] = [
             [
-                {text: en ? 'Forum & Migration' : '话题模式与迁移', callback_data: 'ob:open:forum', style: 'primary'},
-                {text: en ? 'Settings' : '程序设置', callback_data: 'ob:open:settings'},
+                {text: en ? 'Settings' : '程序设置', callback_data: 'ob:open:settings', style: 'primary'},
+                {text: en ? 'Topic Mode (Optional)' : '话题模式（可选）', callback_data: 'ob:open:forum'},
             ],
             [
                 {text: en ? 'Blacklist' : '黑名单管理', callback_data: 'ob:open:blacklist'},
-                {text: en ? 'Re-run Setup' : '重新运行引导', callback_data: 'ob:step:1'},
+                {text: en ? 'Re-run Setup' : '重新运行引导', callback_data: 'ob:step:2'},
             ],
             [{text: en ? 'Close' : '关闭', callback_data: 'ob:close'}],
         ]
@@ -213,20 +216,22 @@ export class TelegramOnboardingHandler {
 
         const lines = en
             ? [
-                '<b>Step 1 / 3 · Choose Chat Layout</b>',
+                '<b>Chat Layout Mode (Optional)</b>',
                 '',
-                '• <b>3 Categorized Forums (Recommended)</b> — Auto-organizes Contacts, Groups, and Official Accounts into 3 tidy forum supergroups. VIP chats can still pop out via /popout.',
+                '• <b>Standalone Private Groups (Default)</b> — Classic 1 Telegram group per WeChat chat (pairs nicely with 7-day auto-archive).',
+                '• <b>Official Accounts Topics Only</b> — Collects Official/Service Accounts into 1 topic forum while keeping friends and groups as standalone groups.',
+                '• <b>3 Categorized Forums</b> — Organizes Contacts, Groups, and Official Accounts into 3 forum supergroups.',
                 '• <b>Single Unified Forum</b> — Puts every WeChat conversation inside 1 "WeChat" forum.',
-                '• <b>Standalone Private Groups</b> — Classic 1 Telegram group per WeChat chat (pairs nicely with 7-day auto-archive).',
                 '',
                 `Current: <b>${FormatUtils.escapeHtml(modeDisplay(mode, true))}</b>${locked ? ' (locked by FORUM_TOPICS_MODE)' : ''}`,
             ]
             : [
-                '<b>第 1 / 3 步 · 选择聊天收纳模式</b>',
+                '<b>自定义收纳模式（可选）</b>',
                 '',
-                '• <b>分类 3 话题群（推荐）</b> — 自动建「联系人 / 微信群 / 公众号」3 个总群，侧边栏干净不刷屏；重要聊天随时可用 /popout 拎成独立群共存。',
-                '• <b>单一总群</b> — 所有好友、群聊、公众号全部收进 1 个「WeChat」话题群，极致精简。',
-                '• <b>独立私人群组</b> — 经典模式，每个微信会话建一个独立 TG 群（可配合 7 天自动归档）。',
+                '• <b>独立私人群组（默认）</b> — 每个微信会话建一个独立 TG 群（可配合 7 天自动归档，活跃时自动移出）。',
+                '• <b>仅公众号/服务号话题</b> — 仅把公众号与服务号收进 1 个话题群，好友和微信群继续保持独立群。',
+                '• <b>分类 3 话题群</b> — 按「联系人 / 微信群 / 公众号」收进 3 个话题群。',
+                '• <b>单一总群</b> — 所有好友、群聊、公众号全部收进 1 个「WeChat」话题群。',
                 '',
                 `当前已选：<b>${FormatUtils.escapeHtml(modeDisplay(mode, false))}</b>${locked ? '（由环境变量 FORUM_TOPICS_MODE 锁定）' : ''}`,
             ]
@@ -234,20 +239,12 @@ export class TelegramOnboardingHandler {
         const keyboard: InlineButton[][] = []
         if (!locked) {
             keyboard.push([
-                {
-                    text: `${mode === 'categorized' ? '✓ ' : ''}${en ? '3 Categorized Forums (Recommended)' : '分类 3 话题群（推荐）'}`,
-                    callback_data: 'ob:mode:categorized',
-                },
+                {text: `${mode === 'off' ? '✓ ' : ''}${en ? 'Standalone Groups' : '独立私人群组'}`, callback_data: 'ob:mode:off'},
+                {text: `${mode === 'official_only' ? '✓ ' : ''}${en ? 'Official Topics Only' : '仅公众号话题'}`, callback_data: 'ob:mode:official_only'},
             ])
             keyboard.push([
-                {
-                    text: `${mode === 'unified' ? '✓ ' : ''}${en ? 'Single Forum' : '单一总群'}`,
-                    callback_data: 'ob:mode:unified',
-                },
-                {
-                    text: `${mode === 'off' ? '✓ ' : ''}${en ? 'Standalone Groups' : '独立私人群组'}`,
-                    callback_data: 'ob:mode:off',
-                },
+                {text: `${mode === 'categorized' ? '✓ ' : ''}${en ? '3 Forums' : '分类 3 话题群'}`, callback_data: 'ob:mode:categorized'},
+                {text: `${mode === 'unified' ? '✓ ' : ''}${en ? 'Single Forum' : '单一总群'}`, callback_data: 'ob:mode:unified'},
             ])
         }
         keyboard.push([
@@ -269,12 +266,12 @@ export class TelegramOnboardingHandler {
 
         const lines = en
             ? [
-                '<b>Step 2 / 3 · Common Preferences</b>',
-                'Tap any toggle below to switch immediately. More options are always available in /settings.',
+                '<b>Step 1 / 2 · Common Preferences</b>',
+                'Tap any toggle below to switch immediately. More options (including optional topic modes via /forum) can be changed anytime.',
             ]
             : [
-                '<b>第 2 / 3 步 · 常用偏好设置</b>',
-                '点击下方开关即时生效，其余细节随时可发 /settings 调整。',
+                '<b>第 1 / 2 步 · 常用偏好设置</b>',
+                '点击下方开关即时生效；其余细节随时可发 /settings 调整（如需话题模式可在 /forum 自定义开启）。',
             ]
 
         const btn = (item: {key: OnboardingToggleKey; label: string; enabled: boolean}): InlineButton => ({
@@ -286,7 +283,7 @@ export class TelegramOnboardingHandler {
             [btn(items[0]), btn(items[1])],
             [btn(items[2]), btn(items[3])],
             [
-                {text: en ? '‹ Back' : '‹ 上一步', callback_data: 'ob:step:1'},
+                {text: en ? '‹ Back' : '‹ 返回首页', callback_data: 'ob:home'},
                 {text: en ? 'Next: Sign In ›' : '下一步：登录账号 ›', callback_data: 'ob:step:3', style: 'primary'},
             ],
         ]
@@ -296,10 +293,8 @@ export class TelegramOnboardingHandler {
     async renderStep3LoginCard(cfg: Configuration) {
         const en = cfg.language === 'en-US'
         const status = this.host.getLoginStatus()
-        const mode = await this.host.getEffectiveForumMode()
 
         const rows: RichTableRow[] = [
-            {label: en ? 'Selected Mode' : '已选收纳模式', value: modeDisplay(mode, en)},
             {
                 label: en ? 'Preferences' : '常用偏好',
                 value: en
@@ -316,7 +311,7 @@ export class TelegramOnboardingHandler {
             },
         ]
 
-        const title = en ? 'Step 3 / 3 · Connect Accounts' : '第 3 / 3 步 · 登录账号'
+        const title = en ? 'Step 2 / 2 · Connect Accounts' : '第 2 / 2 步 · 登录账号'
         const subtitle = status.tgUserLoggedIn && status.wxLoggedIn
             ? (en ? 'All connected' : '全部就绪')
             : !status.tgUserLoggedIn
@@ -346,8 +341,7 @@ export class TelegramOnboardingHandler {
             keyboard.push([{text: en ? 'Finish Setup' : '完成初始化', callback_data: 'ob:done', style: 'primary'}])
         }
         keyboard.push([
-            {text: en ? '‹ Change Mode' : '‹ 修改模式', callback_data: 'ob:step:1'},
-            {text: en ? 'Preferences' : '偏好设置', callback_data: 'ob:step:2'},
+            {text: en ? '‹ Preferences' : '‹ 返回偏好设置', callback_data: 'ob:step:2'},
         ])
 
         return {html, richHtml, reply_markup: {inline_keyboard: keyboard}}
@@ -355,8 +349,7 @@ export class TelegramOnboardingHandler {
 
     /**
      * Post-WeChat-login completion card:
-     * - Brand-new users (onboardingCompleted=false & 0 bindings): full 1-tap mode selection card.
-     * - Already-configured users after interactive QR re-login (interactive=true): concise welcome card with quick actions.
+     * - Interactive QR login (interactive=true): concise welcome card with quick actions (never forces topic mode choice).
      * - Automatic session reconnect on container restart (interactive=false): quiet 1-line status without repeating buttons.
      */
     async renderWechatLoginReadyCard(options: {interactive?: boolean} = {}) {
@@ -364,49 +357,17 @@ export class TelegramOnboardingHandler {
         const cfg = await this.host.getConfig()
         const en = cfg.language === 'en-US'
         const mode = await this.host.getEffectiveForumMode()
-        const stats = await this.host.getStats()
-        const locked = this.host.isEnvModeLocked()
-        const freshUnconfigured = !cfg.onboardingCompleted && stats.bindingsCount === 0 && stats.topicsCount === 0
-
-        if (freshUnconfigured && !locked) {
-            const lines = en
-                ? [
-                    '<b>WeChat Connected!</b>',
-                    'Pick how new WeChat chats should be organized in Telegram (you can change or migrate anytime via /forum):',
-                    '',
-                    `Current: <b>${FormatUtils.escapeHtml(modeDisplay(mode, true))}</b>`,
-                ]
-                : [
-                    '<b>微信客户端登录成功！</b>',
-                    '首次使用可顺手选一下新消息的收纳模式（随时可在 /forum 切换与双向迁移）：',
-                    '',
-                    `当前模式：<b>${FormatUtils.escapeHtml(modeDisplay(mode, false))}</b>`,
-                ]
-            const keyboard: InlineButton[][] = [
-                [
-                    {
-                        text: `${mode === 'categorized' ? '✓ ' : ''}${en ? '3 Forums (Rec.)' : '分类 3 话题群（推荐）'}`,
-                        callback_data: 'ob:quickmode:categorized',
-                        ...(mode === 'off' ? {style: 'primary' as const} : {}),
-                    },
-                ],
-                [
-                    {text: `${mode === 'unified' ? '✓ ' : ''}${en ? 'Single Forum' : '单一总群'}`, callback_data: 'ob:quickmode:unified'},
-                    {text: `${mode === 'off' ? '✓ ' : ''}${en ? 'Standalone Groups' : '独立私人群组'}`, callback_data: 'ob:quickmode:off'},
-                ],
-                [
-                    {text: en ? 'Settings' : '程序设置', callback_data: 'ob:open:settings'},
-                    {text: en ? 'Done' : '保持当前并关闭', callback_data: 'ob:done'},
-                ],
-            ]
-            return {html: lines.join('\n'), reply_markup: {inline_keyboard: keyboard}}
-        }
 
         if (!interactive) {
             const html = en
                 ? '🟢 <b>Service reconnected</b> · WeChat &amp; Telegram online'
                 : '🟢 <b>服务已重新上线</b> · 微信与 Telegram 已恢复连接'
             return {html}
+        }
+
+        if (!cfg.onboardingCompleted) {
+            cfg.onboardingCompleted = true
+            await this.host.saveConfig(cfg).catch(() => undefined)
         }
 
         const lines = en
@@ -420,8 +381,8 @@ export class TelegramOnboardingHandler {
             ]
         const keyboard: InlineButton[][] = [
             [
-                {text: en ? 'Forum & Migration' : '话题模式', callback_data: 'ob:open:forum'},
                 {text: en ? 'Settings' : '设置', callback_data: 'ob:open:settings'},
+                {text: en ? 'Topic Mode' : '话题模式', callback_data: 'ob:open:forum'},
                 {text: en ? 'Blacklist' : '黑名单', callback_data: 'ob:open:blacklist'},
             ],
         ]
@@ -446,9 +407,16 @@ export class TelegramOnboardingHandler {
 
         if (action === 'start') {
             await this.ensureOwnerBound(ctx, cfg)
-            const card = await this.renderStep1ModeCard(cfg)
+            const card = await this.renderStep2PreferencesCard(cfg)
             await deliverRichCard(ctx, card, {edit: true})
-            await ctx.answerCbQuery(en ? 'Setup started' : '已绑定管理员，请选择模式').catch(() => undefined)
+            await ctx.answerCbQuery(en ? 'Setup started' : '已绑定管理员，请确认常用偏好').catch(() => undefined)
+            return
+        }
+
+        if (action === 'home') {
+            const card = await this.renderWelcomeCard(cfg)
+            await deliverRichCard(ctx, card, {edit: true})
+            await ctx.answerCbQuery().catch(() => undefined)
             return
         }
 
@@ -493,7 +461,7 @@ export class TelegramOnboardingHandler {
         if (action.startsWith('mode:') || action.startsWith('quickmode:')) {
             const isQuick = action.startsWith('quickmode:')
             const nextMode = action.slice(isQuick ? 10 : 5) as ForumTopicsMode
-            if (!['off', 'categorized', 'unified'].includes(nextMode)) {
+            if (!['off', 'official_only', 'categorized', 'unified'].includes(nextMode)) {
                 await ctx.answerCbQuery('无效模式').catch(() => undefined)
                 return
             }
@@ -538,8 +506,8 @@ export class TelegramOnboardingHandler {
             await this.host.saveConfig(cfg)
             await deliverRichCard(ctx, {
                 html: en
-                    ? '<b>Step 3 / 3 · Signing in to Telegram…</b>\nFollow the prompt below to enter your phone number and verification code. Your WeChat login QR code will appear automatically once Telegram connects.'
-                    : '<b>第 3 / 3 步 · 正在启动 Telegram 账号登录…</b>\n请按下方提示依次输入手机号与验证码（若开启两步验证再输入密码）；登录成功后会自动弹出微信扫码二维码。',
+                    ? '<b>Step 2 / 2 · Signing in to Telegram…</b>\nFollow the prompt below to enter your phone number and verification code. Your WeChat login QR code will appear automatically once Telegram connects.'
+                    : '<b>第 2 / 2 步 · 正在启动 Telegram 账号登录…</b>\n请按下方提示依次输入手机号与验证码（若开启两步验证再输入密码）；登录成功后会自动弹出微信扫码二维码。',
                 reply_markup: {inline_keyboard: []},
             }, {edit: true})
             await ctx.answerCbQuery(en ? 'Starting Telegram login…' : '正在启动 Telegram 登录…').catch(() => undefined)
@@ -553,8 +521,8 @@ export class TelegramOnboardingHandler {
             await this.host.saveConfig(cfg)
             await deliverRichCard(ctx, {
                 html: en
-                    ? '<b>Step 3 / 3 · Fetching WeChat QR Code…</b>\nPlease open WeChat on your phone and scan the QR code that appears below.'
-                    : '<b>第 3 / 3 步 · 正在获取微信登录二维码…</b>\n请打开手机微信扫描下方即将发送的二维码确认登录。',
+                    ? '<b>Step 2 / 2 · Fetching WeChat QR Code…</b>\nPlease open WeChat on your phone and scan the QR code that appears below.'
+                    : '<b>第 2 / 2 步 · 正在获取微信登录二维码…</b>\n请打开手机微信扫描下方即将发送的二维码确认登录。',
                 reply_markup: {inline_keyboard: []},
             }, {edit: true})
             await ctx.answerCbQuery(en ? 'Fetching WeChat QR…' : '正在获取微信二维码…').catch(() => undefined)

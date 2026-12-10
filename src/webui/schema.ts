@@ -41,7 +41,7 @@ export const fields: Field[] = [
     field('connection', 'CALLBACK_API', '回调服务地址', '可选。'),
     field('connection', 'FILE_API', '文件服务地址', '可选。'),
     field('forward', 'AUTO_CREATE_GROUPS', '自动创建独立群', '未绑定会话自动建群。', 'boolean'),
-    field('forward', 'forumTopicsMode', '聊天收纳模式 (Forum Topics)', 'off：全部独立群；categorized：按联系人/微信群/公众号收进 3 个话题群；unified：全部收进 1 个话题总群。保存后立即生效，可在 Bot 发 /forum 切换与管理。', 'select', {source: 'runtime', options: ['off', 'categorized', 'unified'], defaultValue: 'off'}),
+    field('forward', 'forumTopicsMode', '聊天收纳模式 (Forum Topics)', 'off：全部独立群（默认）；official_only：仅公众号/服务号收进 1 个话题群（好友与微信群保持独立群）；categorized：按联系人/微信群/公众号收进 3 个话题群；unified：全部收进 1 个话题总群。保存后立即生效，可在 Bot 发 /forum 切换与管理。', 'select', {source: 'runtime', options: ['off', 'official_only', 'categorized', 'unified'], defaultValue: 'off'}),
     field('advanced', 'OFFICIAL_ACCOUNT_FORUM_CHAT_ID', '公众号论坛恢复 ID', '留空自动创建；仅恢复时填 -100… ID。'),
     runtime('forward', 'receivePublicAccount', '接收公众号消息', '接收公众号消息。'),
     runtime('forward', 'onlyReceiveOfficialNotify', '公众号仅接收通知', '仅接收公众号通知。'),
