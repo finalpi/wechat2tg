@@ -4,12 +4,13 @@ import {Api, TelegramClient as GramClient} from 'telegram'
 import {returnBigInt} from 'telegram/Helpers'
 import {config} from '../config'
 import {BindGroupService} from './BindGroupService'
+import {ChatForumService} from './ChatForumService'
 import {ConfigurationService} from './ConfigurationService'
 import {isBasicGroupChatId, parseTelegramFloodWaitSeconds, TelegramOrphanGroupService} from './TelegramOrphanGroupService'
 
 export const DEFAULT_AUTO_ARCHIVE_DAYS = 7
 const SECONDS_PER_DAY = 86400
-const INITIAL_DELAY_MS = 2 * 60 * 1000
+const INITIAL_DELAY_MS = 30 * 1000
 const SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000
 const ARCHIVE_BATCH_SIZE = 20
 const MAX_ARCHIVE_PER_SWEEP = 100
@@ -59,6 +60,8 @@ export interface AutoArchiveSweepResult {
     scanned: number
     archived: number
     archivedOrphans?: number
+    unarchived?: number
+    adoptedArchived?: number
 }
 
 function parseFloodWaitSeconds(error: unknown): number | undefined {
@@ -148,9 +151,12 @@ export function selectOrphanAutoArchivePreCandidates(
 export interface AutoArchiveDeps {
     isEnabled: () => Promise<boolean>
     getBoundChatIds: () => Promise<Set<number>>
+    getEligibleUnarchiveChatIds?: () => Promise<Set<number>>
     getManagedForumIds: () => Promise<Set<number>>
     listActiveDialogs: () => Promise<DialogActivitySnapshot[]>
+    listArchivedDialogs?: () => Promise<DialogActivitySnapshot[]>
     archivePeers: (peers: Api.TypeInputPeer[]) => Promise<void>
+    unarchivePeers?: (peers: Api.TypeInputPeer[]) => Promise<void>
     unarchiveChat?: (chatId: number) => Promise<boolean>
     loadTrackedAutoArchived?: () => Set<number>
     saveTrackedAutoArchived?: (chatIds: ReadonlySet<number>) => void
@@ -189,6 +195,36 @@ export class TelegramAutoArchiveService {
     static forClient(client: GramClient): TelegramAutoArchiveService {
         let instance = TelegramAutoArchiveService.instances.get(client)
         if (!instance) {
+            const mapDialogs = (rawDialogs: any[]): DialogActivitySnapshot[] => {
+                const snapshots: DialogActivitySnapshot[] = []
+                for (const d of rawDialogs) {
+                    const rawId = d.id !== undefined && d.id !== null ? Number(d.id.toString()) : NaN
+                    if (!Number.isSafeInteger(rawId)) continue
+                    const rawDate = Number(d.date ?? d.message?.date ?? 0)
+                    const folderId = typeof d.folderId === 'number' ? d.folderId : undefined
+                    const entity: any = d.entity
+                    const isBasicChat = Boolean(
+                        entity
+                        && entity.className === 'Chat'
+                        && !entity.deactivated
+                        && !entity.left
+                        && !entity.kicked
+                        && !entity.migratedTo,
+                    )
+                    const participantsCount = typeof entity?.participantsCount === 'number' ? entity.participantsCount : undefined
+                    snapshots.push({
+                        chatId: rawId,
+                        inputEntity: d.inputEntity,
+                        date: Number.isFinite(rawDate) ? rawDate : 0,
+                        archived: Boolean(d.archived) || folderId === 1,
+                        folderId,
+                        pinned: Boolean(d.pinned),
+                        isBasicChat,
+                        participantsCount,
+                    })
+                }
+                return snapshots
+            }
             instance = new TelegramAutoArchiveService({
                 isEnabled: async () => Boolean((await ConfigurationService.getInstance().getConfig())?.autoArchive),
                 getBoundChatIds: async () => {
@@ -200,41 +236,38 @@ export class TelegramAutoArchiveService {
                     }
                     return ids
                 },
-                getManagedForumIds: async () => BindGroupService.getInstance().getManagedForumChatIds(),
-                listActiveDialogs: async () => {
-                    const rawDialogs = await client.getDialogs({archived: false})
-                    const snapshots: DialogActivitySnapshot[] = []
-                    for (const d of rawDialogs) {
-                        const rawId = d.id !== undefined && d.id !== null ? Number(d.id.toString()) : NaN
-                        if (!Number.isSafeInteger(rawId)) continue
-                        const rawDate = Number(d.date ?? d.message?.date ?? 0)
-                        const folderId = typeof d.folderId === 'number' ? d.folderId : undefined
-                        const entity: any = d.entity
-                        const isBasicChat = Boolean(
-                            entity
-                            && entity.className === 'Chat'
-                            && !entity.deactivated
-                            && !entity.left
-                            && !entity.kicked
-                            && !entity.migratedTo,
-                        )
-                        const participantsCount = typeof entity?.participantsCount === 'number' ? entity.participantsCount : undefined
-                        snapshots.push({
-                            chatId: rawId,
-                            inputEntity: d.inputEntity,
-                            date: Number.isFinite(rawDate) ? rawDate : 0,
-                            archived: Boolean(d.archived) || folderId === 1,
-                            folderId,
-                            pinned: Boolean(d.pinned),
-                            isBasicChat,
-                            participantsCount,
-                        })
+                getEligibleUnarchiveChatIds: async () => {
+                    const [groups, forumMode, topics] = await Promise.all([
+                        BindGroupService.getInstance().getAll(),
+                        ChatForumService.getInstance().getMode().catch(() => 'off' as const),
+                        ChatForumService.getInstance().listTopics().catch(() => []),
+                    ])
+                    const topicWxIds = new Set(
+                        (topics || [])
+                            .filter(t => t?.status === 'ready' && typeof t.threadId === 'number' && t.threadId > 1)
+                            .map(t => t.wxId),
+                    )
+                    const ids = new Set<number>()
+                    for (const group of groups || []) {
+                        const chatId = Number(group?.chatId)
+                        if (!Number.isSafeInteger(chatId) || chatId >= 0) continue
+                        if (group.isReceive === false) continue
+                        if (forumMode !== 'off' && !group.preferStandalone && topicWxIds.has(group.wxId)) continue
+                        ids.add(chatId)
                     }
-                    return snapshots
+                    return ids
                 },
+                getManagedForumIds: async () => BindGroupService.getInstance().getManagedForumChatIds(),
+                listActiveDialogs: async () => mapDialogs(await client.getDialogs({archived: false})),
+                listArchivedDialogs: async () => mapDialogs(await client.getDialogs({archived: true})),
                 archivePeers: async peers => {
                     await client.invoke(new Api.folders.EditPeerFolders({
                         folderPeers: peers.map(peer => new Api.InputFolderPeer({peer, folderId: 1})),
+                    }))
+                },
+                unarchivePeers: async peers => {
+                    await client.invoke(new Api.folders.EditPeerFolders({
+                        folderPeers: peers.map(peer => new Api.InputFolderPeer({peer, folderId: 0})),
                     }))
                 },
                 unarchiveChat: async chatId => {
@@ -407,6 +440,63 @@ export class TelegramAutoArchiveService {
                     }
                 }
             }
+
+            // Reconcile archived bound chats (including chats archived before upgrade):
+            // - Recently active non-blacklisted standalone chats -> unarchive immediately.
+            // - Inactive non-blacklisted standalone chats -> adopt into trackedAutoArchived so
+            //   future live messages unarchive them instantly with zero overhead on active chats.
+            let unarchived = 0
+            let adoptedArchived = 0
+            if (this.deps.listArchivedDialogs) {
+                const eligibleUnarchiveIds = this.deps.getEligibleUnarchiveChatIds
+                    ? await this.deps.getEligibleUnarchiveChatIds()
+                    : boundChatIds
+                for (const id of [...tracked]) {
+                    if (!eligibleUnarchiveIds.has(id) || managedForumIds.has(id)) {
+                        tracked.delete(id)
+                        trackedChanged = true
+                    }
+                }
+                const archivedDialogs = await this.deps.listArchivedDialogs()
+                const days = Number.isFinite(inactiveDays) && inactiveDays >= 1 ? Math.floor(inactiveDays) : DEFAULT_AUTO_ARCHIVE_DAYS
+                const cutoffSec = nowSec - days * SECONDS_PER_DAY
+                const seenArchived = new Set<number>()
+                const toUnarchive: DialogActivitySnapshot[] = []
+                for (const dialog of archivedDialogs) {
+                    const id = dialog.chatId
+                    if (!Number.isSafeInteger(id) || id >= 0 || seenArchived.has(id)) continue
+                    seenArchived.add(id)
+                    if (!eligibleUnarchiveIds.has(id) || managedForumIds.has(id)) continue
+                    if (Number.isFinite(dialog.date) && dialog.date > cutoffSec) {
+                        toUnarchive.push(dialog)
+                    } else if (!tracked.has(id)) {
+                        tracked.add(id)
+                        trackedChanged = true
+                        adoptedArchived++
+                    }
+                }
+                const unarchiveBatchTargets = toUnarchive.slice(0, MAX_ARCHIVE_PER_SWEEP)
+                if (this.deps.unarchivePeers) {
+                    for (let i = 0; i < unarchiveBatchTargets.length; i += ARCHIVE_BATCH_SIZE) {
+                        const batch = unarchiveBatchTargets.slice(i, i + ARCHIVE_BATCH_SIZE)
+                        const peers = batch.map(c => c.inputEntity!).filter(Boolean)
+                        if (!peers.length) continue
+                        await this.deps.unarchivePeers(peers)
+                        unarchived += peers.length
+                        for (const item of batch) {
+                            if (tracked.delete(item.chatId)) trackedChanged = true
+                        }
+                    }
+                } else if (this.deps.unarchiveChat) {
+                    for (const item of unarchiveBatchTargets) {
+                        if (await this.deps.unarchiveChat(item.chatId)) {
+                            unarchived++
+                            if (tracked.delete(item.chatId)) trackedChanged = true
+                        }
+                    }
+                }
+            }
+
             if (trackedChanged) {
                 this.persistTrackedAutoArchived()
             }
@@ -414,9 +504,20 @@ export class TelegramAutoArchiveService {
                 const orphanNote = archivedOrphans > 0 ? `（含 ${archivedOrphans} 个未绑定双人孤儿群）` : ''
                 console.info(`[TelegramAutoArchiveService] 已自动归档 ${archived} 个超过 ${inactiveDays} 天无新消息的微信群${orphanNote}`)
             }
-            return archivedOrphans > 0
-                ? {status: 'done', scanned: dialogs.length, archived, archivedOrphans}
-                : {status: 'done', scanned: dialogs.length, archived}
+            if (unarchived > 0) {
+                console.info(`[TelegramAutoArchiveService] 检测到 ${unarchived} 个已归档微信群近 ${inactiveDays} 天恢复活跃，已自动移出归档`)
+            }
+            if (adoptedArchived > 0) {
+                console.info(`[TelegramAutoArchiveService] 已纳管 ${adoptedArchived} 个历史归档绑定群，后续有新消息时将自动移出归档`)
+            }
+            return {
+                status: 'done',
+                scanned: dialogs.length,
+                archived,
+                ...(archivedOrphans > 0 ? {archivedOrphans} : {}),
+                ...(unarchived > 0 ? {unarchived} : {}),
+                ...(adoptedArchived > 0 ? {adoptedArchived} : {}),
+            }
         } catch (error) {
             const waitSec = parseTelegramFloodWaitSeconds(error) || parseFloodWaitSeconds(error)
             if (waitSec) {

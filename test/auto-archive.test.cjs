@@ -118,3 +118,53 @@ test('sweep prunes chats that were already manually unarchived and preserves tra
     assert.deepEqual(unarchived, [-100111])
     assert.deepEqual([...tracked], [])
 })
+
+test('sweep adopts pre-existing archived bound chats, immediately unarchives recently active ones, and ignores blacklisted/unbound chats', async () => {
+    let tracked = new Set()
+    const unarchivedBatchPeers = []
+    const unarchivedSingle = []
+    const nowMs = 1_700_000_000_000
+    const nowSec = Math.floor(nowMs / 1000)
+
+    const service = new TelegramAutoArchiveService({
+        isEnabled: async () => true,
+        getBoundChatIds: async () => new Set([-10010, -10020, -10030]),
+        // -10030 is excluded (e.g. blacklisted or superseded by topic mode)
+        getEligibleUnarchiveChatIds: async () => new Set([-10010, -10020]),
+        getManagedForumIds: async () => new Set(),
+        listActiveDialogs: async () => [],
+        listArchivedDialogs: async () => [
+            // Recently active pre-upgrade archived bound chat -> must be unarchived immediately
+            {chatId: -10010, inputEntity: {id: -10010}, date: nowSec - 600, archived: true, pinned: false},
+            // Still inactive pre-upgrade archived bound chat -> must be adopted into tracked set
+            {chatId: -10020, inputEntity: {id: -10020}, date: nowSec - 10 * 86400, archived: true, pinned: false},
+            // Blacklisted/topic-superseded archived chat -> must NOT be unarchived or adopted even if active
+            {chatId: -10030, inputEntity: {id: -10030}, date: nowSec - 60, archived: true, pinned: false},
+            // Unbound non-WeChat archived chat -> must NEVER be touched
+            {chatId: -10099, inputEntity: {id: -10099}, date: nowSec - 60, archived: true, pinned: false},
+        ],
+        archivePeers: async () => undefined,
+        unarchivePeers: async peers => { unarchivedBatchPeers.push(...peers) },
+        unarchiveChat: async chatId => { unarchivedSingle.push(chatId); return true },
+        loadTrackedAutoArchived: () => new Set(tracked),
+        saveTrackedAutoArchived: ids => { tracked = new Set(ids) },
+        nowMs: () => nowMs,
+    })
+
+    const res = await service.sweep()
+    assert.equal(res.status, 'done')
+    assert.equal(res.unarchived, 1)
+    assert.equal(res.adoptedArchived, 1)
+    assert.deepEqual(unarchivedBatchPeers, [{id: -10010}])
+    assert.deepEqual([...tracked], [-10020])
+
+    // When adopted chat -10020 later becomes active, notify/unarchive fires immediately
+    assert.equal(await service.unarchiveIfAutoArchived(-10020), true)
+    assert.deepEqual(unarchivedSingle, [-10020])
+    assert.deepEqual([...tracked], [])
+
+    // Blacklisted -10030 and unbound -10099 still trigger zero calls
+    assert.equal(await service.unarchiveIfAutoArchived(-10030), false)
+    assert.equal(await service.unarchiveIfAutoArchived(-10099), false)
+    assert.equal(unarchivedSingle.length, 1)
+})
