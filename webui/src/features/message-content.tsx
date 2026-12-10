@@ -1,6 +1,5 @@
 import {Fragment, createContext, memo, useCallback, useContext, useEffect, useMemo, useState, type ReactNode} from 'react'
 import {Users} from 'lucide-react'
-import {Button} from '@/components/ui/button'
 import {messagesApi, type ChatMessage, type Transcript} from '@/lib/messages-api'
 import {ArticleCards} from './article-cards'
 import {MediaAttachment} from './media-attachment'
@@ -123,7 +122,7 @@ export const ContactAvatar = memo(function ContactAvatar({token, wxId, name, ava
       }
     }
   }, [token, wxId, available, roomId, cache])
-  return <span role="img" aria-label={`${name || '联系人'}的头像`} className={`flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-[6px] bg-black/[0.06] dark:bg-white/[0.09] text-sm font-medium text-foreground/80 ${className || ''}`}>
+  return <span role="img" aria-label={`${name || '联系人'}的头像`} className={`flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-[4px] bg-black/[0.06] dark:bg-white/[0.09] text-sm font-medium text-foreground/80 ${className || ''}`}>
     {url ? <img src={url} alt="" onError={()=>setUrl('')} className="size-full object-cover" /> : group ? <Users className="size-4 text-muted-foreground" /> : Array.from(name || '?')[0]}
   </span>
 })
@@ -148,14 +147,36 @@ function TranscriptView({token, messageId, transcript}: {token: string; messageI
   </details>
 }
 
-export const MessageBody = memo(function MessageBody({token, message, onLocate}: {token: string; message: ChatMessage; onLocate: (target: {id?: number; remoteId?: string}) => void}) {
+export function isFramelessMessage(message: ChatMessage): boolean {
+  const articles = message.details?.articles?.length ? message.details.articles : (message.details?.url || message.type === 'link' && message.details?.title ? [message.details!] : [])
+  if (articles.length > 0 || message.transcript || message.details?.attachmentUnavailable) return false
+  if (message.type === 'red_packet') return true
+  if (['image', 'emoji', 'video'].includes(message.type) && !message.body?.trim()) return true
+  return false
+}
+
+export function MessageQuoteChip({quote, onLocate}: {quote: NonNullable<ChatMessage['details']>['replyTo']; onLocate: (target: {id?: number; remoteId?: string}) => void}) {
+  if (!quote) return null
+  return (
+    <button
+      type="button"
+      onClick={() => onLocate(quote)}
+      className="flex max-w-full items-start gap-1.5 rounded-[4px] bg-black/[0.055] px-2.5 py-1.5 text-left text-[12px] leading-[1.4] text-muted-foreground transition-colors hover:bg-black/[0.09] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring dark:bg-white/[0.08] dark:hover:bg-white/[0.13]"
+    >
+      <span className="line-clamp-2 min-w-0 break-words">
+        {quote.name && <span className="font-medium text-foreground/75">{quote.name}：</span>}
+        <span>{quote.preview || '查看原消息'}</span>
+      </span>
+    </button>
+  )
+}
+
+export const MessageBody = memo(function MessageBody({token, message, onLocate, hideQuote = false}: {token: string; message: ChatMessage; onLocate: (target: {id?: number; remoteId?: string}) => void; hideQuote?: boolean}) {
   const mediaLabels: Record<string, string> = {image: '图片', emoji: '表情', video: '视频', voice: '语音', audio: '音频', file: '文件'}
-  const quote = message.details?.replyTo
+  const quote = hideQuote ? undefined : message.details?.replyTo
   const articles = message.details?.articles?.length ? message.details.articles : (message.details?.url || message.type==='link' && message.details?.title ? [message.details!] : [])
-  return <div className="flex min-w-0 flex-col gap-2">
-    {quote && <Button variant="ghost" size="sm" className="h-auto min-w-0 justify-start whitespace-normal rounded-[4px] border-l-2 border-[#07C160] bg-black/[0.05] px-2.5 py-1.5 text-left text-xs hover:bg-black/[0.08] dark:bg-white/[0.08] dark:hover:bg-white/[0.12]" onClick={() => onLocate(quote)}>
-      <span className="flex min-w-0 flex-col gap-0.5"><span className="font-medium opacity-75">{quote.name || '引用消息'}</span><span className="line-clamp-2 break-words opacity-85">{quote.preview || '查看原消息'}</span></span>
-    </Button>}
+  return <div className="flex min-w-0 flex-col gap-1.5">
+    {quote && <MessageQuoteChip quote={quote} onLocate={onLocate} />}
     {message.type === 'red_packet' && <RedPacket key={message.id} token={token} message={message} />}
     {message.body && message.type !== 'red_packet' && !message.transcript && !(message.type==='link' && articles.length) && <MessageText body={message.body} format={message.bodyFormat} />}
     {articles.length > 0 && <ArticleCards token={token} articles={articles} />}

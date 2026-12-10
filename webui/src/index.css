@@ -2,77 +2,81 @@
 @tailwind components;
 @tailwind utilities;
 
-/* WeChat 4.0 inspired visual system + refined web aesthetics (Light & Dark). */
+/* WeChat Desktop 4.0 authentic visual system (Light & Dark). */
 @layer components {
   .message-location-highlight {
     box-shadow: 0 0 0 3px hsl(var(--primary) / .28);
-    border-radius: 8px;
+    border-radius: 6px;
   }
 
-  /* Group bounds are real layout boxes. No scroll listeners or floating clones:
-     CSS sticky keeps one avatar beside only this sender's contiguous run. */
+  /* Group bounds are real layout boxes. CSS sticky keeps one avatar beside
+     only this sender's contiguous run; outgoing runs mirror the rail to the right. */
   .message-run { content-visibility: visible; contain-intrinsic-size: none; }
   .chat-message-group { @apply flex-row items-stretch gap-2.5; }
+  .chat-message-group[data-outgoing="true"] { @apply flex-row-reverse; }
   .chat-avatar-rail { @apply flex w-9 shrink-0 flex-col justify-start; }
   .chat-sticky-avatar { position: sticky; top: 8px; bottom: 8px; align-self: flex-start; }
   .chat-group-messages { @apply flex min-w-0 flex-1 flex-col gap-1.5; }
   .chat-group-messages > [data-slot="message-scroller-item"] { content-visibility: visible; contain-intrinsic-size: none; }
 
-  /* Authentic WeChat bubble geometry + crisp directional speech tail on first message of a run */
+  /* Authentic WeChat 4.0 bubble geometry + crisp directional speech tail */
   .chat-bubble {
     position: relative;
-    box-shadow: 0 1px 1.5px rgba(0, 0, 0, 0.035);
-    transition: background-color 140ms ease;
+    box-shadow: 0 0.5px 1px rgba(0, 0, 0, 0.04);
+    transition: background-color 120ms ease;
   }
   .dark .chat-bubble {
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
   }
-  [data-layout="conversation"][data-group-first="true"][data-align="start"] .chat-bubble::before {
+  [data-layout="conversation"]:not([data-frameless="true"])[data-group-first="true"][data-align="start"] .chat-bubble::before {
     content: '';
     position: absolute;
-    left: -5px;
-    top: 12px;
-    width: 9px;
-    height: 9px;
+    left: -4.5px;
+    top: 13px;
+    width: 8px;
+    height: 8px;
     transform: rotate(45deg);
     background: var(--wx-bubble-received);
     border-left: 1px solid var(--wx-bubble-border);
     border-bottom: 1px solid var(--wx-bubble-border);
-    border-bottom-left-radius: 2px;
+    border-bottom-left-radius: 1.5px;
     pointer-events: none;
+    transition: background-color 120ms ease;
   }
-  [data-layout="conversation"][data-group-first="true"][data-align="end"] .chat-bubble::before {
+  [data-layout="conversation"]:not([data-frameless="true"])[data-group-first="true"][data-align="start"] .chat-bubble:hover::before {
+    background: var(--wx-bubble-received-hover);
+  }
+  [data-layout="conversation"]:not([data-frameless="true"])[data-group-first="true"][data-align="end"] .chat-bubble::before {
     content: '';
     position: absolute;
-    right: -5px;
-    top: 12px;
-    width: 9px;
-    height: 9px;
+    right: -4.5px;
+    top: 13px;
+    width: 8px;
+    height: 8px;
     transform: rotate(45deg);
     background: var(--wx-bubble-sent);
-    border-top-right-radius: 2px;
+    border-top-right-radius: 1.5px;
     pointer-events: none;
+    transition: background-color 120ms ease;
   }
-  .chat-bubble [data-slot="message-footer"] {
-    @apply mt-1 gap-x-1.5 text-[10.5px] font-normal leading-4 opacity-70;
+  [data-layout="conversation"]:not([data-frameless="true"])[data-group-first="true"][data-align="end"] .chat-bubble:hover::before {
+    background: var(--wx-bubble-sent-hover);
   }
-  .chat-bubble [data-slot="message-footer"] time { @apply ml-auto tabular-nums; }
-  .chat-bubble .message-actions-toggle { @apply size-5; }
-  .chat-bubble .message-actions-toggle svg { @apply size-3; }
-  .message-actions { @apply flex min-w-0 max-w-full flex-wrap items-center gap-1; }
-  .message-actions-content { @apply hidden min-w-0 max-w-full flex-wrap items-center gap-1.5; }
+
+  /* External hover action bar beside each message bubble */
+  .message-actions { @apply flex min-w-0 max-w-full items-center gap-0.5; }
+  .message-actions-content { @apply hidden min-w-0 max-w-full items-center gap-0.5; }
   .message-actions[data-open="true"] .message-actions-content { @apply flex; }
+
+  .wx-hover-time { opacity: 0; transition: opacity 120ms ease; }
+  [data-slot="message"]:hover .wx-hover-time,
+  [data-slot="message"]:focus-within .wx-hover-time { opacity: 0.72; }
 
   @media (hover: hover) and (pointer: fine) {
     .message-actions .message-actions-toggle { display: none; }
     .message-actions-content {
       display: flex; opacity: 0; pointer-events: none; transition: opacity 120ms ease;
     }
-    .chat-bubble .message-actions .message-actions-toggle { display: inline-flex; opacity: 0; }
-    .chat-bubble .message-actions-content { display: none; }
-    .chat-bubble .message-actions[data-open="true"] .message-actions-content { display: flex; opacity: 1; pointer-events: auto; }
-    [data-slot="message"]:hover .chat-bubble .message-actions-toggle,
-    [data-slot="message"]:focus-within .chat-bubble .message-actions-toggle { opacity: 1; }
     [data-slot="message"]:hover .message-actions-content,
     [data-slot="message"]:focus-within .message-actions-content {
       opacity: 1;
@@ -123,15 +127,17 @@
     --wx-rail: #2e2e2e;
     --wx-sidebar: #f7f7f7;
     --wx-sidebar-hover: #eaeaea;
-    --wx-sidebar-active: #dedede;
+    --wx-sidebar-active: #dcdcdc;
     --wx-canvas: #f5f5f5;
     --wx-header: #f5f5f5;
     --wx-composer: #f5f5f5;
     --wx-bubble-sent: #95ec69;
+    --wx-bubble-sent-hover: #89df5e;
     --wx-bubble-sent-ink: #111111;
     --wx-bubble-received: #ffffff;
+    --wx-bubble-received-hover: #fbfbfb;
     --wx-bubble-received-ink: #111111;
-    --wx-bubble-border: rgba(0, 0, 0, 0.055);
+    --wx-bubble-border: rgba(0, 0, 0, 0.045);
   }
 
   .dark {
@@ -163,11 +169,13 @@
     --wx-canvas: #111111;
     --wx-header: #161616;
     --wx-composer: #161616;
-    --wx-bubble-sent: #286a43;
-    --wx-bubble-sent-ink: #f2f4f3;
-    --wx-bubble-received: #262626;
-    --wx-bubble-received-ink: #ebebeb;
-    --wx-bubble-border: rgba(255, 255, 255, 0.06);
+    --wx-bubble-sent: #2e8b57;
+    --wx-bubble-sent-hover: #297d4e;
+    --wx-bubble-sent-ink: #f4f7f5;
+    --wx-bubble-received: #2b2b2b;
+    --wx-bubble-received-hover: #323232;
+    --wx-bubble-received-ink: #ececec;
+    --wx-bubble-border: rgba(255, 255, 255, 0.055);
   }
 
   * { @apply border-border; }

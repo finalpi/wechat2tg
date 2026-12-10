@@ -3,7 +3,6 @@ import {createRequestId} from '@/lib/request-id'
 import {AtSign, Paperclip, Send, Smile, X} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Switch} from '@/components/ui/switch'
-import {Badge} from '@/components/ui/badge'
 import {Spinner} from '@/components/ui/spinner'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Field, FieldGroup, FieldLabel} from '@/components/ui/field'
@@ -63,9 +62,11 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
   const resizeInput = () => {
     const field=textarea.current?.element
     if(!field)return
-    field.style.height='44px'
-    const maximum=Math.min(160,Math.max(44,(window.visualViewport?.height || window.innerHeight)*0.25))
-    field.style.height=`${Math.min(maximum,Math.max(44,field.scrollHeight+2))}px`
+    const desktop = window.innerWidth >= 768
+    const minHeight = desktop ? 72 : 44
+    field.style.height=`${minHeight}px`
+    const maximum=Math.min(desktop ? 180 : 150,Math.max(minHeight,(window.visualViewport?.height || window.innerHeight)*0.26))
+    field.style.height=`${Math.min(maximum,Math.max(minHeight,field.scrollHeight+2))}px`
   }
   useLayoutEffect(resizeInput,[body])
   useEffect(()=>{
@@ -244,71 +245,120 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
     setError(''); setFile(candidate)
   }
 
-  return <div ref={composer} className="relative flex shrink-0 flex-col gap-2 border-t bg-[var(--wx-composer)] px-3 py-2.5 md:px-5 md:py-3">
+  const canSend = !(busy || Boolean(draft.inFlight) || !online || (!pending && !body.trim() && !file))
+
+  return <div ref={composer} className="relative flex shrink-0 flex-col border-t border-black/[0.07] bg-[var(--wx-composer)] px-3 pb-2.5 pt-1.5 dark:border-white/[0.08] md:px-5 md:pb-3 md:pt-2">
     {showEmoji && <EmojiPicker onClose={() => {setShowEmoji(false); textarea.current?.focus()}} onPick={text => {insertText(text); setShowEmoji(false)}} />}
-    {!online && <Alert><AlertDescription>{offlineReason || '微信未连接，暂时无法发送。'}</AlertDescription></Alert>}
-    {quote && <div className="flex min-w-0 items-center gap-2">
-      <Badge variant="secondary">引用</Badge><span className="min-w-0 flex-1 truncate text-sm">{quote.body || `[${quote.type}]`}</span>
-      <Button variant="ghost" size="icon" aria-label="取消引用" disabled={locked} onClick={onClearQuote}><X /></Button>
-    </div>}
-    {(all || selected.length > 0) && <div className="flex flex-wrap gap-2">
-      {all ? <Button size="sm" variant="secondary" disabled={locked} onClick={() => setAll(false)}>@所有人 <X /></Button>
-        : selected.map(member => <Button key={member.wxId} size="sm" variant="secondary" disabled={locked} onClick={() => setSelected(rows => rows.filter(row => row.wxId !== member.wxId))}>@{member.displayName || member.name} <X /></Button>)}
-    </div>}
-    {showMembers && <div className="absolute bottom-full left-2 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-xl md:left-4" aria-label="群成员候选">
-      <header className="flex items-center gap-2 border-b px-3 py-2"><span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{memberQuery ? `搜索“${memberQuery}”` : '选择要 @ 的成员'}</span><Button variant="ghost" size="icon" aria-label="关闭成员候选" onClick={closeMembers}><X /></Button></header>
-      <div id={listId} role="listbox" aria-label="群成员" aria-busy={membersBusy} className="min-h-0 overflow-y-auto overscroll-contain p-1">
+    {!online && <Alert className="mb-2"><AlertDescription>{offlineReason || '微信未连接，暂时无法发送。'}</AlertDescription></Alert>}
+    {showMembers && <div className="absolute bottom-full left-2 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1rem)] flex-col overflow-hidden rounded-lg border bg-popover text-popover-foreground shadow-xl md:left-5" aria-label="群成员候选">
+      <header className="flex items-center gap-2 border-b px-3 py-2"><span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{memberQuery ? `搜索“${memberQuery}”` : '选择要 @ 的成员'}</span><Button variant="ghost" size="icon" className="size-7" aria-label="关闭成员候选" onClick={closeMembers}><X className="size-3.5" /></Button></header>
+      <div id={listId} role="listbox" aria-label="群成员" aria-busy={membersBusy} className="wx-scroll min-h-0 overflow-y-auto overscroll-contain p-1">
         {memberOptions.map((member, index) => <button key={member.wxId} id={`${listId}-${index}`} type="button" role="option" aria-selected={activeMember === index}
           onPointerDown={event => event.preventDefault()} onMouseEnter={() => setActiveMember(index)} onClick={() => chooseMember(member)}
-          className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left outline-none ${activeMember === index ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60'}`}>
-          {member.wxId === 'notify@all' ? <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"><AtSign className="size-4" /></span>
-            : <ContactAvatar token={token} wxId={member.wxId} name={member.displayName || member.name} available={member.hasAvatar} roomId={contact.wxId} />}
-          <span className="min-w-0"><span className="block truncate text-sm">{member.displayName || member.name || member.wxId}</span><span className="block truncate text-xs text-muted-foreground">{member.wxId === 'notify@all' ? '提醒群内所有成员' : member.wxId}</span></span>
+          className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left outline-none ${activeMember === index ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60'}`}>
+          {member.wxId === 'notify@all' ? <span className="flex size-8 shrink-0 items-center justify-center rounded-[4px] bg-[#07C160]/12 text-[#07C160]"><AtSign className="size-4" /></span>
+            : <ContactAvatar token={token} wxId={member.wxId} name={member.displayName || member.name} available={member.hasAvatar} roomId={contact.wxId} className="size-8" />}
+          <span className="min-w-0"><span className="block truncate text-[13.5px]">{member.displayName || member.name || member.wxId}</span><span className="block truncate text-[11px] text-muted-foreground">{member.wxId === 'notify@all' ? '提醒群内所有成员' : member.wxId}</span></span>
         </button>)}
         {membersBusy && <div role="status" className="flex items-center gap-2 px-3 py-3 text-xs text-muted-foreground"><Spinner />搜索成员中…</div>}
         {memberError && <span role="alert" className="block p-3 text-sm text-destructive">{memberError}</span>}
         {!membersBusy && !memberError && !memberOptions.length && <span className="block p-3 text-sm text-muted-foreground">未找到群成员。</span>}
         {hasMoreMembers && <Button variant="ghost" size="sm" disabled={membersBusy} onPointerDown={event => event.preventDefault()} onClick={moreMembers}>更多成员</Button>}
       </div>
-      <p className="border-t px-3 py-2 text-xs text-muted-foreground">↑ ↓ 选择 · Enter 确认 · Esc 关闭</p>
+      <p className="border-t px-3 py-1.5 text-[11px] text-muted-foreground">↑ ↓ 选择 · Enter 确认 · Esc 关闭</p>
     </div>}
-    {file && <Attachment state={busy ? 'uploading' : 'idle'}>
-      <AttachmentMedia><Paperclip /></AttachmentMedia>
-      <AttachmentContent><AttachmentTitle>{file.name}</AttachmentTitle><AttachmentDescription>{(file.size / 1024 / 1024).toFixed(1)} MB</AttachmentDescription></AttachmentContent>
-      <AttachmentActions><Button variant="ghost" size="icon" aria-label="移除附件" disabled={locked} onClick={() => setFile(null)}><X /></Button></AttachmentActions>
-    </Attachment>}
-    {error && <Alert variant="destructive"><AlertDescription>{error}{pending && ' 重试会使用同一请求，不会重新提交已受理的部分。'}</AlertDescription></Alert>}
-    {file && <Field orientation="horizontal"><Switch id="send-as-voice" checked={voice} disabled={locked} onCheckedChange={setVoice} /><FieldLabel htmlFor="send-as-voice">语音</FieldLabel></Field>}
-    {pending && <Button variant="outline" size="sm" disabled={busy} onClick={() => {if (window.confirm('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？')) {attempt.current = null; draft.attempt = null; setPending(false); setError('')}}}>放弃重试</Button>}
-    <div className="flex items-end gap-1 md:gap-2">
+
+    {/* WeChat Desktop top toolbar row */}
+    <div className="mb-1 flex items-center gap-0.5">
       <input ref={input} type="file" className="hidden" aria-label="选择附件" onChange={e => {chooseFile(e.target.files?.[0]); e.target.value = ''}} />
-      <Button variant="ghost" size="icon" className="size-11 shrink-0" aria-label="附件" disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}><Paperclip /></Button>
-      <Button variant="ghost" size="icon" className="size-11 shrink-0" aria-label="微信表情" aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}><Smile /></Button>
-      <FieldGroup className="min-w-0 flex-1 gap-2"><Field>
-        <FieldLabel htmlFor="message-body" className="sr-only">消息内容</FieldLabel>
-        <MessageEditor ref={textarea} value={body} disabled={locked} group={contact.kind === 'group'} expanded={showMembers}
-          controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
-          onChange={changeBody}
-          onSelect={updateMentionQuery}
-          onCompositionStart={() => {composing.current = true; setShowMembers(false)}}
-          onCompositionEnd={() => {composing.current = false}}
-          onPaste={e => {const pasted = e.clipboardData.files[0]; if (pasted && !locked) {e.preventDefault(); chooseFile(pasted)}}}
-          onKeyDown={e => {
-            if (e.nativeEvent.isComposing || composing.current || e.keyCode === 229) return
-            if (showMembers) {
-              if (e.key === 'Escape') {e.preventDefault(); closeMembers(); return}
-              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {e.preventDefault(); setActiveMember(value => memberOptions.length ? (value + (e.key === 'ArrowDown' ? 1 : memberOptions.length - 1)) % memberOptions.length : 0); return}
-              if (e.key === 'Enter' || e.key === 'Tab') {
-                if (e.key === 'Tab' && !memberOptions[activeMember]) {closeMembers(); return}
-                e.preventDefault(); if (memberOptions[activeMember]) chooseMember(memberOptions[activeMember]); return
-              }
-            }
-            if (e.key === 'Escape' && showEmoji) {e.preventDefault(); setShowEmoji(false); return}
-            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {e.preventDefault(); void submit()}
-          }} />
-      </Field></FieldGroup>
-      <Button size="icon" className="size-11 shrink-0 rounded-lg bg-[#07C160] text-white shadow-sm hover:bg-[#06AD56]" aria-label={pending?'重试请求':'发送'} disabled={busy || Boolean(draft.inFlight) || !online || (!pending && !body.trim() && !file)} onClick={submit}>{busy ? <Spinner /> : <Send />}</Button>
+      <Button variant="ghost" size="icon" className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]" aria-label="微信表情" title="微信表情" aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}><Smile className="size-[19px]" /></Button>
+      <Button variant="ghost" size="icon" className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]" aria-label="附件" title="发送文件或图片" disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}><Paperclip className="size-[18px]" /></Button>
+      {contact.kind === 'group' && (
+        <Button variant="ghost" size="icon" className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]" aria-label="提及群成员" title="@ 群成员" disabled={locked || !online || Boolean(quote) || Boolean(file)} onClick={() => {setShowEmoji(false); insertText('@')}}><AtSign className="size-[18px]" /></Button>
+      )}
     </div>
-    {body.length>3600 && <span className="text-right text-xs text-muted-foreground">{body.length}/4000</span>}
+
+    {(all || selected.length > 0) && <div className="mb-1.5 flex flex-wrap gap-1.5">
+      {all ? <Button size="sm" variant="secondary" className="h-6 rounded px-2 text-xs" disabled={locked} onClick={() => setAll(false)}>@所有人 <X className="size-3" /></Button>
+        : selected.map(member => <Button key={member.wxId} size="sm" variant="secondary" className="h-6 rounded px-2 text-xs" disabled={locked} onClick={() => setSelected(rows => rows.filter(row => row.wxId !== member.wxId))}>@{member.displayName || member.name} <X className="size-3" /></Button>)}
+    </div>}
+    {file && <div className="mb-2 flex flex-col gap-1.5">
+      <Attachment state={busy ? 'uploading' : 'idle'}>
+        <AttachmentMedia><Paperclip /></AttachmentMedia>
+        <AttachmentContent><AttachmentTitle>{file.name}</AttachmentTitle><AttachmentDescription>{(file.size / 1024 / 1024).toFixed(1)} MB</AttachmentDescription></AttachmentContent>
+        <AttachmentActions><Button variant="ghost" size="icon" aria-label="移除附件" disabled={locked} onClick={() => setFile(null)}><X /></Button></AttachmentActions>
+      </Attachment>
+      <Field orientation="horizontal"><Switch id="send-as-voice" checked={voice} disabled={locked} onCheckedChange={setVoice} /><FieldLabel htmlFor="send-as-voice">语音</FieldLabel></Field>
+    </div>}
+    {error && <Alert variant="destructive" className="mb-2"><AlertDescription>{error}{pending && ' 重试会使用同一请求，不会重新提交已受理的部分。'}</AlertDescription></Alert>}
+    {pending && <Button variant="outline" size="sm" className="mb-2 self-start" disabled={busy} onClick={() => {if (window.confirm('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？')) {attempt.current = null; draft.attempt = null; setPending(false); setError('')}}}>放弃重试</Button>}
+
+    <FieldGroup className="min-w-0 gap-1"><Field>
+      <FieldLabel htmlFor="message-body" className="sr-only">消息内容</FieldLabel>
+      <MessageEditor ref={textarea} value={body} disabled={locked} group={contact.kind === 'group'} expanded={showMembers}
+        controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
+        onChange={changeBody}
+        onSelect={updateMentionQuery}
+        onCompositionStart={() => {composing.current = true; setShowMembers(false)}}
+        onCompositionEnd={() => {composing.current = false}}
+        onPaste={e => {const pasted = e.clipboardData.files[0]; if (pasted && !locked) {e.preventDefault(); chooseFile(pasted)}}}
+        onKeyDown={e => {
+          if (e.nativeEvent.isComposing || composing.current || e.keyCode === 229) return
+          if (showMembers) {
+            if (e.key === 'Escape') {e.preventDefault(); closeMembers(); return}
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {e.preventDefault(); setActiveMember(value => memberOptions.length ? (value + (e.key === 'ArrowDown' ? 1 : memberOptions.length - 1)) % memberOptions.length : 0); return}
+            if (e.key === 'Enter' || e.key === 'Tab') {
+              if (e.key === 'Tab' && !memberOptions[activeMember]) {closeMembers(); return}
+              e.preventDefault(); if (memberOptions[activeMember]) chooseMember(memberOptions[activeMember]); return
+            }
+          }
+          if (e.key === 'Escape' && showEmoji) {e.preventDefault(); setShowEmoji(false); return}
+          if (e.key === 'Enter') {
+            if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
+              e.preventDefault()
+              insertText('\n')
+              return
+            }
+            e.preventDefault()
+            void submit()
+          }
+        }} />
+    </Field></FieldGroup>
+
+    {/* Bottom bar: WeChat quote chip + Send(S) action */}
+    <div className="mt-1.5 flex items-center justify-between gap-2">
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        {quote ? (
+          <div className="flex min-w-0 max-w-full items-center gap-1.5 rounded-[4px] bg-black/[0.06] py-1 pl-2.5 pr-1 text-xs text-muted-foreground dark:bg-white/[0.08]">
+            <span className="min-w-0 truncate">
+              <span className="font-medium text-foreground/80">{quote.senderDisplayName || quote.senderName || '引用'}：</span>
+              {quote.body || `[${quote.type}]`}
+            </span>
+            <Button variant="ghost" size="icon" className="size-5 shrink-0 rounded-sm hover:bg-black/10 dark:hover:bg-white/10" aria-label="取消引用" disabled={locked} onClick={onClearQuote}><X className="size-3" /></Button>
+          </div>
+        ) : (
+          <span className="hidden text-[11px] text-muted-foreground/75 md:inline">Enter 发送 · Shift+Enter 换行</span>
+        )}
+        {body.length > 3600 && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{body.length}/4000</span>}
+      </div>
+      <Button
+        size="sm"
+        className={`h-8 shrink-0 rounded-[4px] px-4 text-[13px] font-medium transition-colors ${
+          canSend
+            ? 'bg-[#07C160] text-white shadow-none hover:bg-[#06AD56]'
+            : 'bg-black/[0.06] text-[#07C160]/55 hover:bg-black/[0.06] dark:bg-white/[0.08] dark:text-[#07C160]/50'
+        }`}
+        aria-label={pending ? '重试请求' : '发送'}
+        disabled={!canSend}
+        onClick={submit}
+      >
+        {busy ? <Spinner className="size-3.5" /> : (
+          <span className="inline-flex items-center">
+            <Send className="size-3.5 md:hidden" />
+            <span className="hidden md:inline">{pending ? '重试' : '发送(S)'}</span>
+          </span>
+        )}
+      </Button>
+    </div>
   </div>
 }

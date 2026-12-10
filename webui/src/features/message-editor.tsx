@@ -84,9 +84,9 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
     aria-autocomplete={props.group ? 'list' : undefined} aria-haspopup={props.group ? 'listbox' : undefined}
     aria-expanded={props.group ? props.expanded : undefined} aria-controls={props.controls} aria-activedescendant={props.activeDescendant}
     contentEditable={!props.disabled} suppressContentEditableWarning data-placeholder="输入消息…" data-empty={!props.value}
-    title="Ctrl / ⌘ + Enter 发送" spellCheck={false}
-    className={cn('relative min-h-11 w-full overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-input bg-transparent px-3 py-2 text-base leading-6 shadow-sm outline-none focus-visible:ring-1 focus-visible:ring-ring md:text-sm',
-      'before:pointer-events-none before:absolute before:text-muted-foreground data-[empty=true]:before:content-[attr(data-placeholder)]', props.disabled && 'cursor-not-allowed opacity-50')}
+    title="Enter 发送 · Shift + Enter 换行" spellCheck={false}
+    className={cn('wx-scroll relative min-h-[44px] md:min-h-[72px] w-full overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-transparent px-1 py-1 text-[15px] leading-[1.6] text-foreground outline-none md:text-[14.5px]',
+      'before:pointer-events-none before:absolute before:text-muted-foreground/70 data-[empty=true]:before:content-[attr(data-placeholder)]', props.disabled && 'cursor-not-allowed opacity-50')}
     onInput={changed}
     onKeyDown={props.onKeyDown}
     onCompositionStart={() => {composing.current = true; props.onCompositionStart()}}

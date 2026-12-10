@@ -34,7 +34,7 @@ export function ImagePreview({url, name, emoji = false, onError}: {url: string; 
   const reset = () => {setZoom(1); setRotation(0); setPan({x: 0, y: 0})}
   return <Dialog open={open} onOpenChange={value => {setOpen(value); if (value) reset()}}>
     <DialogTrigger asChild>
-      <button type="button" className="block w-fit max-w-full cursor-zoom-in overflow-hidden rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={`预览 ${name}`}>
+      <button type="button" className={cn('block w-fit max-w-full cursor-zoom-in overflow-hidden rounded-[6px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', !emoji && 'ring-1 ring-black/[0.06] dark:ring-white/[0.08]')} aria-label={`预览 ${name}`}>
         <img src={url} alt={name} onError={onError} onLoad={event => setSize({width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight})}
           className={cn('block h-auto max-h-80 max-w-full object-contain', emoji ? 'max-h-40 max-w-40' : 'max-w-[min(100%,24rem)]')} />
       </button>

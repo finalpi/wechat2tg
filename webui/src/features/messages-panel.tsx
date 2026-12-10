@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {ArrowDown, ArrowLeft, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Users, Settings, Sun, Moon, LogOut} from 'lucide-react'
+import {AlertCircle, ArrowDown, ArrowLeft, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Users, Settings, Sun, Moon, LogOut} from 'lucide-react'
 import {NotificationSettingsDialog} from './notification-settings'
 import {
   formatNotificationContent,
@@ -27,7 +27,8 @@ import {groupChatMessages} from '@/lib/message-groups'
 import {ChatMessageCard} from './chat-message-card'
 import {Marker, MarkerContent} from '@/components/ui/marker'
 import {MessageScrollerProvider, MessageScroller, MessageScrollerViewport, MessageScrollerContent, MessageScrollerItem, MessageScrollerButton, useMessageScroller} from '@/components/ui/message-scroller'
-import {ContactAvatar, MessageBody, useRefreshAvatars} from './message-content'
+import {ContactAvatar, MessageBody, MessageQuoteChip, isFramelessMessage, useRefreshAvatars} from './message-content'
+import {formatClock, formatConversationTime, formatMessageDividerTime, shouldShowTimeDivider} from '@/lib/wechat-time'
 import {MessageComposer, type ComposerDraft} from './message-composer'
 import {ContactDirectory,LetterContacts} from './contact-directory'
 import {OfficialAccountMenu} from './official-account-menu'
@@ -37,7 +38,7 @@ import {loadTelegramSDK} from '@/lib/telegram-mini-app'
 const sendLabels: Record<string, string> = {received: '已接收', sending: '发送中', submitted: '已提交微信', unknown: '结果未知', failed: '发送失败'}
 const syncLabels: Record<string, string> = {pending: '待同步', syncing: '同步中', synced: '已同步', failed: '同步失败', unknown: '同步未知', unverified: '待核实', excluded: '不参与同步'}
 const revokeLabels: Record<string, string> = {revoking: '撤回中', revoked: '已撤回', failed: '撤回失败', unknown: '撤回结果未知'}
-const time = (timestamp: number) => new Date(timestamp * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hour12:false})
+const time = formatClock
 
 function Placeholder({title, detail}: {title: string; detail?: string}) {
   return (
@@ -343,19 +344,18 @@ function Conversation({token, contact, online, draft, events, connection, onBack
   const messageGroups = useMemo(()=>groupChatMessages(rows,publication,contact.kind==='group'),[rows,publication,contact.kind])
 
   return <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-[var(--wx-canvas)]" aria-label={`与 ${contact.name} 的会话`}>
-    <header className="flex h-14 shrink-0 items-center gap-2.5 border-b bg-[var(--wx-header)] px-3 md:gap-3 md:px-5">
+    <header className="flex h-14 shrink-0 items-center gap-2 border-b border-black/[0.06] bg-[var(--wx-header)] px-3 dark:border-white/[0.07] md:gap-3 md:px-6">
       {focused && <div className="hidden md:block">{controls}</div>}
       <Button variant="ghost" size="icon" className="md:hidden" aria-label="返回会话列表" onClick={onBack}><ArrowLeft /></Button>
-      <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} group={contact.kind === 'group'} className="size-8" />
       <div className="min-w-0 flex-1">
-        <h2 className="truncate text-[15px] font-semibold tracking-tight" title={contact.name || contact.wxId}>{contact.name || contact.wxId}</h2>
+        <h2 className="truncate text-[16px] font-medium tracking-[-0.01em] text-foreground" title={contact.name || contact.wxId}>{contact.name || contact.wxId}</h2>
       </div>
       {connection !== 'connected' && <ConnectionBadge state={connection} className="md:hidden" />}
-      <Button variant="ghost" size="icon" aria-label="展开消息搜索" aria-expanded={showSearch || Boolean(query)} onClick={() => setShowSearch(value => !value)}><Search className="size-[18px]" /></Button>
-      <Button variant="ghost" size="icon" className="hidden md:inline-flex" aria-label={focused?'显示会话列表':'专注当前会话'} aria-pressed={focused} onClick={onFocus}>{focused?<PanelLeftOpen className="size-[18px]" />:<PanelLeftClose className="size-[18px]" />}</Button>
-      <Button variant="ghost" size="icon" aria-label="刷新消息" onClick={() => refreshHistory.current()}><RefreshCw className="size-[18px]" /></Button>
+      <Button variant="ghost" size="icon" className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]" aria-label="展开消息搜索" aria-expanded={showSearch || Boolean(query)} onClick={() => setShowSearch(value => !value)}><Search className="size-[17px]" /></Button>
+      <Button variant="ghost" size="icon" className="hidden size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08] md:inline-flex" aria-label={focused?'显示会话列表':'专注当前会话'} aria-pressed={focused} onClick={onFocus}>{focused?<PanelLeftOpen className="size-[17px]" />:<PanelLeftClose className="size-[17px]" />}</Button>
+      <Button variant="ghost" size="icon" className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]" aria-label="刷新消息" onClick={() => refreshHistory.current()}><RefreshCw className="size-[17px]" /></Button>
     </header>
-    <div className={cn('shrink-0 items-center gap-2 border-b bg-[var(--wx-header)] px-3 py-2 md:px-5', showSearch || query ? 'flex' : 'hidden')}>
+    <div className={cn('shrink-0 items-center gap-2 border-b bg-[var(--wx-header)] px-3 py-2 md:px-6', showSearch || query ? 'flex' : 'hidden')}>
       <Search className="size-4 shrink-0 text-muted-foreground" /><Input aria-label="搜索消息" placeholder="搜索此会话的消息" maxLength={100} value={query} onChange={e => setQuery(e.target.value)} className="h-8 bg-background/80" />
       {(located || query) && <Button variant="outline" size="sm" onClick={() => {setQuery(''); setReload(value => value + 1)}}>返回最新</Button>}
     </div>
@@ -363,18 +363,46 @@ function Conversation({token, contact, online, draft, events, connection, onBack
     {loading ? <div className="flex flex-1 items-center justify-center"><Spinner /></div> : !rows.length ? <Placeholder title={query ? '未找到消息' : '暂无消息'} detail="此处显示已保存的消息记录。" /> : (
       <MessageScrollerProvider key={`${contact.wxId}:${query}:${reload}`} defaultScrollPosition="end" autoScroll={!located && visible}>
         <MessageScroller className="flex-1 bg-[var(--wx-canvas)]">
-          <MessageScrollerViewport ref={messageViewport} className="wx-scroll [overflow-anchor:none]" aria-label="消息记录"><MessageScrollerContent className="mx-auto w-full max-w-4xl gap-4 px-3 py-4 md:gap-4 md:px-6 md:py-5">
-            {hasMore && <MessageScrollerItem messageId="load-older"><div className="flex justify-center"><Button variant="outline" size="sm" disabled={moreBusy} onClick={more}>{moreBusy && <Spinner />} 加载更早消息</Button></div></MessageScrollerItem>}
+          <MessageScrollerViewport ref={messageViewport} className="wx-scroll [overflow-anchor:none]" aria-label="消息记录"><MessageScrollerContent className="mx-auto w-full max-w-4xl gap-3.5 px-3 py-4 md:gap-4 md:px-6 md:py-5">
+            {hasMore && <MessageScrollerItem messageId="load-older"><div className="flex justify-center"><Button variant="ghost" size="sm" className="h-7 text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy} onClick={more}>{moreBusy && <Spinner className="size-3" />} 查看更早消息</Button></div></MessageScrollerItem>}
             {messageGroups.map((group,groupIndex)=>{
               const first = group.messages[0]
-              const groupOutgoing = first.direction==='outgoing'
-              const groupAvatar = !publication && !groupOutgoing
-              const newDay = groupIndex===0 || messageGroups[groupIndex-1].day!==group.day
+              const prevGroup = groupIndex > 0 ? messageGroups[groupIndex - 1] : undefined
+              const prevTimestamp = prevGroup?.messages[prevGroup.messages.length - 1]?.timestamp
+              const showGroupTime = shouldShowTimeDivider(prevTimestamp, first.timestamp)
+              const groupOutgoing = first.direction === 'outgoing'
+              const isNoticeGroup = group.messages.length === 1 && (['system', 'revoke_notice'].includes(first.type) || first.revokeStatus === 'revoked')
+
+              if (isNoticeGroup) {
+                return <MessageScrollerItem key={group.id} messageId={group.id} className="message-run">
+                  {showGroupTime && <Marker variant="separator" className="mb-3 mt-1"><MarkerContent>{formatMessageDividerTime(first.timestamp)}</MarkerContent></Marker>}
+                  <MessageScrollerItem messageId={String(first.id)}>
+                    <div className="flex justify-center py-0.5">
+                      <span data-message-card className="max-w-[85%] rounded-[4px] bg-black/[0.045] px-2.5 py-1 text-center text-[12px] leading-snug text-muted-foreground dark:bg-white/[0.07]">
+                        {first.revokeStatus === 'revoked'
+                          ? (first.body || (groupOutgoing ? '你撤回了一条消息' : '对方撤回了一条消息'))
+                          : (first.body || `[${first.type}]`)}
+                      </span>
+                    </div>
+                  </MessageScrollerItem>
+                </MessageScrollerItem>
+              }
+
+              const showAvatarRail = !publication
               return <MessageScrollerItem key={group.id} messageId={group.id} className="message-run">
-                {newDay && <Marker variant="separator" className="mb-4"><MarkerContent>{group.day}</MarkerContent></Marker>}
-                <MessageGroup className="chat-message-group flex-row gap-2" data-sender={first.senderId || ''} data-outgoing={groupOutgoing}>
-                  {groupAvatar && <div className="chat-avatar-rail"><div className="chat-sticky-avatar" data-slot="message-avatar">
-                    <ContactAvatar token={token} wxId={first.senderId || contact.wxId} name={first.senderDisplayName || first.senderName || contact.name} available={first.senderHasAvatar || contact.hasAvatar || (contact.kind==='group' && Boolean(first.senderId))} roomId={contact.kind==='group'?contact.wxId:undefined} />
+                {showGroupTime && <Marker variant="separator" className="mb-3 mt-1"><MarkerContent>{formatMessageDividerTime(first.timestamp)}</MarkerContent></Marker>}
+                <MessageGroup className="chat-message-group flex-row gap-2.5" data-sender={first.senderId || ''} data-outgoing={groupOutgoing}>
+                  {showAvatarRail && <div className="chat-avatar-rail"><div className="chat-sticky-avatar" data-slot="message-avatar">
+                    <ContactAvatar
+                      token={token}
+                      wxId={first.senderId || (!groupOutgoing ? contact.wxId : '')}
+                      name={groupOutgoing ? '我' : (first.senderDisplayName || first.senderName || contact.name)}
+                      available={groupOutgoing
+                        ? Boolean(first.senderId && first.senderHasAvatar)
+                        : (first.senderHasAvatar || contact.hasAvatar || (contact.kind === 'group' && Boolean(first.senderId)))}
+                      roomId={!groupOutgoing && contact.kind === 'group' ? contact.wxId : undefined}
+                      className={groupOutgoing && !first.senderHasAvatar ? 'bg-[#07C160]/18 font-semibold text-[#07C160]' : undefined}
+                    />
                   </div></div>}
                   <div className="chat-group-messages">
                   {group.messages.map((row,index)=>{
@@ -383,23 +411,58 @@ function Conversation({token, contact, online, draft, events, connection, onBack
               const canQuote = !revoked && ['received', 'submitted'].includes(row.status) && Boolean(row.remoteId)
               const canSync = row.telegramTracked && ['failed', 'unknown', 'unverified', 'pending'].includes(row.telegramStatus) && ['received', 'submitted'].includes(row.status)
               const canRevoke = row.canRevoke && (!row.revokeDeadline || row.revokeDeadline * 1000 > now + clockOffset.current)
+              const showInlineTime = index > 0 && shouldShowTimeDivider(group.messages[index - 1].timestamp, row.timestamp)
+              const frameless = !publication && isFramelessMessage(row)
+              const failedSend = outgoing && ['failed', 'unknown'].includes(row.status)
+              const failedSync = row.telegramTracked && ['failed', 'unknown'].includes(row.telegramStatus)
+              const asideControls = (
+                <>
+                  {outgoing && row.status === 'sending' && <Spinner className="size-3.5 text-muted-foreground" aria-label="发送中" />}
+                  {(failedSend || failedSync) && (
+                    <span
+                      title={failedSend ? (sendLabels[row.status] || row.status) : (syncLabels[row.telegramStatus] || row.telegramStatus)}
+                      className="inline-flex items-center text-[#FA5151]"
+                    >
+                      <AlertCircle className="size-4" />
+                    </span>
+                  )}
+                  {row.revokeStatus && revokeLabels[row.revokeStatus] && (
+                    <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">{revokeLabels[row.revokeStatus]}</Badge>
+                  )}
+                  <MessageActions>
+                    {canQuote && <Button variant="ghost" size="icon" className="size-6 rounded text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.09]" aria-label="引用回复" title="引用回复" onClick={() => setQuote(row)}><Reply className="size-3.5" /></Button>}
+                    {canRevoke && <Button variant="ghost" size="icon" className="size-6 rounded text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.09]" aria-label="撤回" title="撤回" disabled={busyIds.has(row.id)} onClick={() => action(row, 'revoke')}><Undo2 className="size-3.5" /></Button>}
+                    {canSync && <Button variant="ghost" size="icon" className="size-6 rounded text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.09]" aria-label="同步 Telegram" title="同步到 Telegram" disabled={busyIds.has(row.id)} onClick={() => action(row, 'sync')}><RefreshCw className="size-3.5" /></Button>}
+                  </MessageActions>
+                  <time dateTime={new Date(row.timestamp * 1000).toISOString()} className="wx-hover-time select-none text-[10.5px] tabular-nums text-muted-foreground">
+                    {time(row.timestamp)}
+                  </time>
+                </>
+              )
               return <MessageScrollerItem key={row.id} messageId={String(row.id)}>
-                <ChatMessageCard outgoing={outgoing} publication={!outgoing && publication} showAuthor={index===0 && contact.kind==='group'} first={index===0} last={index===group.messages.length-1}
+                {showInlineTime && <Marker variant="separator" className="my-2"><MarkerContent>{formatMessageDividerTime(row.timestamp)}</MarkerContent></Marker>}
+                <ChatMessageCard
+                  outgoing={outgoing}
+                  publication={!outgoing && publication}
+                  frameless={frameless}
+                  showAuthor={index===0 && contact.kind==='group'}
+                  first={index===0}
+                  last={index===group.messages.length-1}
                   author={outgoing?'我':row.senderDisplayName || row.senderName || row.senderId || contact.name}
                   avatar={<ContactAvatar token={token} wxId={row.senderId || (!outgoing?contact.wxId:'')} name={outgoing?'我':row.senderDisplayName || row.senderName || contact.name} available={row.senderHasAvatar || (!outgoing && contact.hasAvatar) || (contact.kind==='group' && Boolean(row.senderId))} roomId={contact.kind==='group'?contact.wxId:undefined} />}
-                  footer={<MessageFooter className="w-full flex-wrap justify-end gap-x-3 gap-y-2 px-0">
+                  quote={!publication && row.details?.replyTo ? <MessageQuoteChip quote={row.details.replyTo} onLocate={locate} /> : undefined}
+                  aside={!publication ? asideControls : undefined}
+                  footer={publication ? <MessageFooter className="w-full flex-wrap justify-end gap-x-3 gap-y-2 px-0">
                       <time dateTime={new Date(row.timestamp * 1000).toISOString()}>{time(row.timestamp)}</time>
-                      {outgoing && row.status !== 'submitted' && <span className={cn(['failed', 'unknown'].includes(row.status) && 'text-destructive')}>{sendLabels[row.status] || row.status}</span>}
-                      {row.revokeStatus && revokeLabels[row.revokeStatus] && <Badge variant="secondary">{revokeLabels[row.revokeStatus]}</Badge>}
                       {row.telegramTracked && ['failed','unknown'].includes(row.telegramStatus) && <span className="text-destructive">{syncLabels[row.telegramStatus]}</span>}
                       <MessageActions>
                       {row.telegramTracked && syncLabels[row.telegramStatus] && !['failed','unknown'].includes(row.telegramStatus) && <span>{syncLabels[row.telegramStatus]}</span>}
                       {canQuote && <Button variant="ghost" size="icon" className="size-6" aria-label="引用回复" onClick={() => setQuote(row)}><Reply /></Button>}
                       {canSync && <Button variant="ghost" size="sm" disabled={busyIds.has(row.id)} onClick={() => action(row, 'sync')}><RefreshCw /> 同步 Telegram</Button>}
-                      {canRevoke && <Button variant="ghost" size="sm" disabled={busyIds.has(row.id)} onClick={() => action(row, 'revoke')}><Undo2 /> 撤回</Button>}
                       </MessageActions>
-                    </MessageFooter>}>
-                  <MessageBody token={token} message={row} onLocate={locate} />
+                    </MessageFooter> : undefined}
+                >
+                  <MessageBody token={token} message={row} onLocate={locate} hideQuote={!publication} />
                 </ChatMessageCard>
               </MessageScrollerItem>
                   })}
@@ -829,7 +892,7 @@ export function MessagesPanel({
         aria-pressed={isSelected}
         aria-label={contact.name || contact.wxId}
         className={cn(
-          'h-auto w-full justify-start gap-3 whitespace-normal rounded-md px-3 py-2.5 text-left transition-colors',
+          'h-auto w-full justify-start gap-3 whitespace-normal rounded-none px-3 py-2.5 text-left transition-colors',
           isSelected
             ? 'bg-[var(--wx-sidebar-active)] hover:bg-[var(--wx-sidebar-active)]'
             : 'hover:bg-[var(--wx-sidebar-hover)]',
@@ -837,7 +900,7 @@ export function MessagesPanel({
         onClick={()=>selectContact(contact)}
       >
         <div className="relative shrink-0">
-          <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} group={contact.kind==='group'} className="size-10" />
+          <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} group={contact.kind==='group'} className="size-10 rounded-[4px]" />
           {unread > 0 && (
             <span
               aria-label={`${unread} 条未读消息`}
@@ -847,12 +910,12 @@ export function MessagesPanel({
             </span>
           )}
         </div>
-        <span className="flex min-w-0 flex-1 flex-col gap-1">
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex items-center justify-between gap-2">
-            <span className="truncate text-[14px] font-medium text-foreground">{contact.name || contact.wxId}</span>
-            {view==='chats' && contact.lastActivity>0 && <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{time(contact.lastActivity)}</span>}
+            <span className="truncate text-[14px] font-normal text-foreground">{contact.name || contact.wxId}</span>
+            {view==='chats' && contact.lastActivity>0 && <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground/80">{formatConversationTime(contact.lastActivity)}</span>}
           </span>
-          {view==='chats' && <span className="truncate text-[12px] text-muted-foreground">{contact.lastBody || contact.nickname || contact.wxId}</span>}
+          {view==='chats' && <span className="truncate text-[12px] text-muted-foreground/85">{contact.lastBody || contact.nickname || contact.wxId}</span>}
         </span>
       </Button>
     )
@@ -952,7 +1015,7 @@ export function MessagesPanel({
       </div>
       {(refreshing || refreshFeedback) && <Alert variant={refreshFeedback?.kind==='error'?'destructive':'default'} className="rounded-none border-x-0 py-2" role={refreshFeedback?.kind==='error'?'alert':'status'} aria-label="联系人刷新状态"><AlertDescription>{refreshing?'正在刷新列表与数量…':refreshFeedback?.message}</AlertDescription></Alert>}
       {error && <Alert variant="destructive" className="rounded-none border-x-0"><AlertDescription>{error}</AlertDescription></Alert>}
-      <div className="wx-scroll flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-1.5 py-1.5" aria-label="会话列表">
+      <div className="wx-scroll flex min-h-0 flex-1 flex-col overflow-y-auto py-0.5" aria-label="会话列表">
         {view==='directory'?<ContactDirectory category={category} onCategory={setCategory} counts={counts} searching={Boolean(query)} hiddenCategories={preferences.hiddenCategories}>{contactRows}</ContactDirectory>:contactRows}
       </div>
     </aside>

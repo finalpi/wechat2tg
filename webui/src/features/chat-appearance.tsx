@@ -23,11 +23,17 @@ export function ChatAppearance({preferences,onChange,error}:{preferences:ChatPre
             <p className="px-8 py-3 text-sm text-muted-foreground">{directoryCategories.find(c=>c.id===category)?.label}示例</p>
           </ContactDirectory>
         </div>
-        <div className="flex min-w-0 flex-col gap-4 bg-[var(--wx-canvas)] p-4">
-          <p className="text-xs text-muted-foreground">微信风格气泡预览 · 示例消息，不是真实聊天</p>
-          <Message data-layout="conversation" data-group-first="true" data-align="start"><MessageContent className="gap-0"><MessageHeader variant="sender">小林</MessageHeader><Bubble variant="received" layout="chat"><BubbleContent layout="conversation">让聊天回归聊天。</BubbleContent></Bubble></MessageContent></Message>
-          <Message align="end" data-layout="conversation" data-group-first="true" data-align="end"><MessageContent className="gap-0"><Bubble variant="sent" layout="chat" align="end"><BubbleContent layout="conversation">只留下头像、名字和清爽的微信绿气泡。</BubbleContent></Bubble></MessageContent></Message>
-          <p className="text-xs text-muted-foreground">隐藏同时作用于聊天列表和通讯录。回复、同步、撤回等操作在悬停或键盘聚焦时出现；触屏可点击消息操作按钮。</p>
+        <div className="flex min-w-0 flex-col gap-3.5 bg-[var(--wx-canvas)] p-4">
+          <p className="text-center text-[11px] text-muted-foreground">微信 4.0 风格气泡预览 · 10:25</p>
+          <div className="flex items-start gap-2.5">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-[4px] bg-black/[0.06] text-xs font-medium text-foreground/80 dark:bg-white/[0.1]">林</span>
+            <Message data-layout="conversation" data-group-first="true" data-align="start"><MessageContent className="gap-0"><MessageHeader variant="sender">小林</MessageHeader><Bubble variant="received" layout="chat"><BubbleContent layout="conversation">让聊天回归聊天，气泡里只留干净文字。</BubbleContent></Bubble></MessageContent></Message>
+          </div>
+          <div className="flex flex-row-reverse items-start gap-2.5">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-[4px] bg-[#07C160]/18 text-xs font-semibold text-[#07C160]">我</span>
+            <Message align="end" data-layout="conversation" data-group-first="true" data-align="end"><MessageContent className="gap-0"><Bubble variant="sent" layout="chat" align="end"><BubbleContent layout="conversation">回车即发，Shift+Enter 换行，双侧头像也齐了。</BubbleContent></Bubble></MessageContent></Message>
+          </div>
+          <p className="text-xs text-muted-foreground">隐藏同时作用于聊天列表和通讯录。引用回复、撤回、精确时间在悬停消息时出现在气泡外侧。</p>
         </div>
       </div>
       <Button variant="outline" className="self-start" disabled={!preferences.hiddenCategories.length} onClick={()=>onChange({hiddenCategories:[]})}>显示全部分类</Button>

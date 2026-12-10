@@ -57,7 +57,7 @@ function MarkerContent({ className, ...props }: React.ComponentProps<"span">) {
     <span
       data-slot="marker-content"
       className={cn(
-        "min-w-0 wrap-break-word group-data-[variant=separator]/marker:flex-none group-data-[variant=separator]/marker:rounded-[5px] group-data-[variant=separator]/marker:bg-black/[0.06] dark:group-data-[variant=separator]/marker:bg-white/[0.09] group-data-[variant=separator]/marker:px-2.5 group-data-[variant=separator]/marker:py-0.5 group-data-[variant=separator]/marker:text-[11px] group-data-[variant=separator]/marker:font-normal group-data-[variant=separator]/marker:text-center *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground",
+        "min-w-0 wrap-break-word group-data-[variant=separator]/marker:flex-none group-data-[variant=separator]/marker:rounded-[4px] group-data-[variant=separator]/marker:bg-black/[0.05] dark:group-data-[variant=separator]/marker:bg-white/[0.07] group-data-[variant=separator]/marker:px-2 group-data-[variant=separator]/marker:py-0.5 group-data-[variant=separator]/marker:text-[11px] group-data-[variant=separator]/marker:font-normal group-data-[variant=separator]/marker:tabular-nums group-data-[variant=separator]/marker:text-muted-foreground/85 group-data-[variant=separator]/marker:text-center *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground",
         className
       )}
       {...props}
