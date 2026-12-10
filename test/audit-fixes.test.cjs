@@ -9,7 +9,7 @@ const {once} = require('node:events')
 const {Readable} = require('node:stream')
 
 const {FormatUtils} = require('../dist/util/FormatUtils')
-const {getMiniprogram} = require('../dist/util/handleMsg')
+const {getMiniprogram, extractMiniProgramWebUrl} = require('../dist/util/handleMsg')
 const {installTelegramPollingHealth} = require('../dist/util/TelegramPollingHealth')
 const {prepareRecordMessage} = require('../dist/util/TelegramRecordMessage')
 const {SimpleMessageSendQueueHelper} = require('../dist/util/SimpleMessageSendQueueHelper')
@@ -36,6 +36,70 @@ test('getMiniprogram HTML-escapes untrusted mini-program titles without redundan
   assert.equal(html, '优惠 &lt;50%&gt; &amp; 满减')
   const withApp = await getMiniprogram({msg: {appmsg: {sourcedisplayname: '某商城', title: '订单详情'}}}, {type: () => 'mini_app', text: () => ''})
   assert.equal(withApp, '<b>某商城</b>\n订单详情')
+})
+
+test('extractMiniProgramWebUrl and getMiniprogram parse embedded H5 URLs while skipping placeholders, images, and native-only pages', async () => {
+  const luckinAppmsg = {
+    sourcedisplayname: 'luckincoffee瑞幸咖啡',
+    title: '我刚刚在luckin华兴文化广场店下单啦',
+    des: '取餐码我只告诉你',
+    url: 'https://mp.weixin.qq.com/mp/waerrpage?appid=wx123&type=upgrade',
+    weappinfo: {
+      pagepath: 'pages/webview/common.html?needMobile=0&redirect_h5=https%3A%2F%2Fm.lkcoffee.com%2FtakeMealCode%2Fshare%3ForderId%3D12345%26shareTitle%3D%25E6%2588%2591%25E5%2588%259A%25E5%2588%259A%26shareImg%3Dhttps%253A%252F%252Fs1.lkcoffee.com%252Fpic.png',
+    },
+  }
+  const luckinUrl = extractMiniProgramWebUrl(luckinAppmsg)
+  assert.equal(
+    luckinUrl,
+    'https://m.lkcoffee.com/takeMealCode/share?orderId=12345&shareTitle=%E6%88%91%E5%88%9A%E5%88%9A&shareImg=https%3A%2F%2Fs1.lkcoffee.com%2Fpic.png',
+  )
+  const luckinHtml = await getMiniprogram({msg: {appmsg: luckinAppmsg}}, {type: () => 'mini_app', text: () => ''})
+  assert.equal(
+    luckinHtml,
+    '<b>luckincoffee瑞幸咖啡</b>\n'
+      + '<a href="https://m.lkcoffee.com/takeMealCode/share?orderId=12345&amp;shareTitle=%E6%88%91%E5%88%9A%E5%88%9A&amp;shareImg=https%3A%2F%2Fs1.lkcoffee.com%2Fpic.png">'
+      + '我刚刚在luckin华兴文化广场店下单啦</a>\n<i>取餐码我只告诉你</i>',
+  )
+
+  // Tencent Docs (url param) and Caoliao QR (q param), plus double-escaped &amp;
+  assert.equal(
+    extractMiniProgramWebUrl({
+      weappinfo: {pagepath: 'pages/doc/index.html?scene=1&amp;url=https%3A%2F%2Fdocs.qq.com%2Fdoc%2FDabc123'},
+    }),
+    'https://docs.qq.com/doc/Dabc123',
+  )
+  assert.equal(
+    extractMiniProgramWebUrl({
+      weappinfo: {pagepath: 'pages/scan/index.html?q=https%3A%2F%2Fqr61.cn%2Fabc%2Fxyz'},
+    }),
+    'https://qr61.cn/abc/xyz',
+  )
+
+  // Double-encoded URL and webviewshared fallback
+  assert.equal(
+    extractMiniProgramWebUrl({
+      weappinfo: {pagepath: 'pages/web/index?target_url=https%253A%252F%252Fexample.com%252Forder%253Fid%253D9'},
+    }),
+    'https://example.com/order?id=9',
+  )
+  assert.equal(
+    extractMiniProgramWebUrl({
+      weappinfo: {pagepath: 'pages/home/home.html'},
+      webviewshared: {shareUrlOpen: 'https://example.com/shared-page'},
+    }),
+    'https://example.com/shared-page',
+  )
+
+  // Skips image params, standalone image paths, WeChat upgrade placeholder, private IPs, and pure-native pages
+  assert.equal(
+    extractMiniProgramWebUrl({
+      url: 'https://mp.weixin.qq.com/mp/waerrpage?appid=wx123&type=upgrade',
+      weappinfo: {
+        pagepath: 'pages/home/home.html?shareImg=https%3A%2F%2Fcdn.example.com%2Fbanner.jpg&poster=https%3A%2F%2Fcdn.example.com%2Fp.webp&other=https%3A%2F%2Fcdn.example.com%2Fa.png&local=http%3A%2F%2F127.0.0.1%2Fadmin',
+      },
+    }),
+    undefined,
+  )
 })
 
 test('TelegramPollingHealth does not emit immediate false stall after stop/restart gap', () => {

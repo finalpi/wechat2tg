@@ -12,7 +12,7 @@ const {
   installBotUiEmojiInterceptor,
   installBotUiEmojiOnTelegraf,
 } = require('../dist/util/BotUiEmoji')
-const {telegramCallbackButtons} = require('../dist/util/TelegramKeyboard')
+const {telegramCallbackButtons, telegramInlineButtons} = require('../dist/util/TelegramKeyboard')
 const {setWechatFileNotice} = require('../dist/util/WechatFileNotice')
 const {decorateTransferMessage} = require('../dist/util/TransferMessage')
 
@@ -171,6 +171,27 @@ test('WechatFileNotice, TransferMessage, and telegramCallbackButtons honor botUi
     setWechatFileNotice(fileMsg2, '<msg><appmsg><title>spec.pdf</title><appattach><totallen>2048</totallen></appattach></appmsg></msg>')
     assert.equal(fileMsg2.content.startsWith('📄 <b>spec.pdf</b>'), true)
     assert.equal(telegramCallbackButtons(fileMsg2.param.inline_keyboard)[0].text, '📥 下载文件')
+
+    // telegramInlineButtons preserves valid http(s) URL buttons, drops unsafe URLs, and honors botUiEmoji
+    const rawInline = [
+      {text: '🔗 打开页面', url: 'https://m.lkcoffee.com/takeMealCode/share?orderId=1', style: 'primary'},
+      {text: 'bad js', url: 'javascript:alert(1)'},
+      {text: 'bad cred', url: 'https://user:pass@example.com/'},
+      {text: '📥 下载文件', callback_data: 'wfd:99', style: 'primary'},
+    ]
+    assert.deepEqual(telegramInlineButtons(rawInline), [
+      {text: '🔗 打开页面', url: 'https://m.lkcoffee.com/takeMealCode/share?orderId=1', style: 'primary'},
+      {text: '📥 下载文件', callback_data: 'wfd:99', style: 'primary'},
+    ])
+    setBotUiEmojiEnabled(false)
+    assert.deepEqual(telegramInlineButtons(rawInline), [
+      {text: '打开页面', url: 'https://m.lkcoffee.com/takeMealCode/share?orderId=1', style: 'primary'},
+      {text: '下载文件', callback_data: 'wfd:99', style: 'primary'},
+    ])
+    // telegramCallbackButtons stays callback-only so MTProto sender never receives URL-only buttons
+    assert.deepEqual(telegramCallbackButtons(rawInline), [
+      {text: '下载文件', callback_data: 'wfd:99', style: 'primary'},
+    ])
   } finally {
     setBotUiEmojiEnabled(true)
   }

@@ -26,7 +26,7 @@ import {messageEvents} from '../webui/message-events'
 import {ConverterHelper} from '../util/FfmpegUtils'
 import {MessageTypeUtils} from '../util/MessageTypeUtils'
 import {EmojiConverter} from '../util/EmojiUtils'
-import {getChatHistory, getMiniprogram} from '../util/handleMsg'
+import {extractMiniProgramWebUrl, getChatHistory, getMiniprogram} from '../util/handleMsg'
 import {WeVideo} from 'wx2tg-puppet'
 import {FileBox} from 'file-box'
 import I18n from '../i18n'
@@ -1053,6 +1053,17 @@ export class WeChatClient extends AbstractClient {
                 msgJson = WxMessage.getXmlToJson(msg._xml)
                 const miniProgram = await getMiniprogram(msgJson, msg)
                 messageParam.content = miniProgram
+                const miniUrl = extractMiniProgramWebUrl(msgJson?.msg?.appmsg)
+                if (miniUrl) {
+                    messageParam.param = {
+                        ...messageParam.param,
+                        inline_keyboard: [{
+                            text: '🔗 打开页面',
+                            url: miniUrl,
+                            style: 'primary',
+                        }],
+                    }
+                }
                 WeChatClient.getSpyClient('botClient').sendMessage(messageParam)
                 break
             }

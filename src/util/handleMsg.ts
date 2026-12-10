@@ -472,6 +472,92 @@ function buildNestedId(parentId: string, index: number): string {
   return parentId ? `${parentId}.${index}` : `${index}`
 }
 
+const MINIAPP_PAGE_URL_KEYS = [
+  'redirect_h5', 'h5url', 'h5_url', 'weburl', 'web_url', 'url',
+  'targeturl', 'target_url', 'redirect_url', 'redirect', 'link',
+  'href', 'q', 'src', 'pageurl', 'page_url',
+]
+const MINIAPP_IMAGE_PARAM_RE = /^(?:share_?img|img|image|pic|icon|avatar|cover|thumb|logo|poster|bg)(?:_?url)?$/i
+const MINIAPP_IMAGE_PATH_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico)(?:_\.webp)?$/i
+const MINIAPP_PRIVATE_HOST_RE = /^(?:localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|0\.0\.0\.0|\[::1\]|\[?fe80:.*|\[?fc.*|\[?fd.*)$/i
+
+function normalizeMiniProgramWebUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  let candidate = raw.trim()
+  if (!candidate || candidate.length > 4096) return undefined
+  for (let i = 0; i < 2 && /^https?%3a/i.test(candidate); i++) {
+    try { candidate = decodeURIComponent(candidate) } catch { break }
+  }
+  if (!/^https?:\/\//i.test(candidate) || candidate.length > 2048 || /[\u0000-\u001f\u007f\s]/.test(candidate)) {
+    return undefined
+  }
+  try {
+    const parsed = new URL(candidate)
+    if (!['http:', 'https:'].includes(parsed.protocol)) return undefined
+    if (!parsed.hostname || !parsed.hostname.includes('.') || parsed.username || parsed.password) return undefined
+    if (MINIAPP_PRIVATE_HOST_RE.test(parsed.hostname)) return undefined
+    // Skip WeChat's generic upgrade placeholder URL
+    if (parsed.hostname === 'mp.weixin.qq.com' && parsed.pathname.startsWith('/mp/waerrpage')) return undefined
+    // Skip standalone image assets (e.g. shareImg)
+    if (MINIAPP_IMAGE_PATH_RE.test(parsed.pathname)) return undefined
+    return parsed.href
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Extract a directly openable public H5 URL embedded inside a WeChat mini-program
+ * payload (e.g. Luckin Coffee `redirect_h5`, Tencent Docs `url`, Caoliao QR `q`,
+ * or `<webviewshared>` / `<appmsg><url>`).
+ */
+export function extractMiniProgramWebUrl(appmsg: any): string | undefined {
+  if (!appmsg || typeof appmsg !== 'object') return undefined
+
+  // 1. Inspect <weappinfo><pagepath> query parameters (including hash query strings)
+  const pagepath = String(appmsg.weappinfo?.pagepath ?? '').replace(/&amp;/gi, '&').trim()
+  if (pagepath) {
+    const querySources: string[] = []
+    const qIdx = pagepath.indexOf('?')
+    if (qIdx >= 0) querySources.push(pagepath.slice(qIdx + 1))
+    const hashIdx = pagepath.indexOf('#')
+    if (hashIdx >= 0) {
+      const hashPart = pagepath.slice(hashIdx + 1)
+      const hqIdx = hashPart.indexOf('?')
+      if (hqIdx >= 0) querySources.push(hashPart.slice(hqIdx + 1))
+    }
+    const candidates = new Map<string, string>()
+    const fallbacks: string[] = []
+    for (const qs of querySources) {
+      const params = new URLSearchParams(qs)
+      for (const [key, value] of params.entries()) {
+        const lower = key.toLowerCase()
+        if (MINIAPP_IMAGE_PARAM_RE.test(lower)) continue
+        const normalized = normalizeMiniProgramWebUrl(value)
+        if (!normalized) continue
+        if (!candidates.has(lower)) candidates.set(lower, normalized)
+        fallbacks.push(normalized)
+      }
+    }
+    for (const preferred of MINIAPP_PAGE_URL_KEYS) {
+      const hit = candidates.get(preferred)
+      if (hit) return hit
+    }
+    if (fallbacks.length > 0) return fallbacks[0]
+  }
+
+  // 2. Fallback to <webviewshared> or non-placeholder <appmsg><url>
+  for (const field of [
+    appmsg.webviewshared?.shareUrlOpen,
+    appmsg.webviewshared?.shareUrlOriginal,
+    appmsg.url,
+  ]) {
+    const normalized = normalizeMiniProgramWebUrl(field)
+    if (normalized) return normalized
+  }
+  return undefined
+}
+
 // 处理小程序
 export async function getMiniprogram(
   msgJson: any,
@@ -482,9 +568,21 @@ export async function getMiniprogram(
       const appName = String(appmsg.sourcedisplayname ?? '').trim()
       const title = String(appmsg.title ?? '').trim()
       const des = String(appmsg.des ?? '').trim()
+      const webUrl = extractMiniProgramWebUrl(appmsg)
+      const escapedUrl = webUrl ? FormatUtils.escapeHtml(webUrl) : ''
       const lines: string[] = []
-      if (appName) lines.push(`<b>${FormatUtils.escapeHtml(appName)}</b>`)
-      if (title && title !== appName) lines.push(FormatUtils.escapeHtml(title))
+      if (appName) {
+        lines.push(!title && escapedUrl
+          ? `<b><a href="${escapedUrl}">${FormatUtils.escapeHtml(appName)}</a></b>`
+          : `<b>${FormatUtils.escapeHtml(appName)}</b>`)
+      }
+      if (title && title !== appName) {
+        lines.push(escapedUrl
+          ? `<a href="${escapedUrl}">${FormatUtils.escapeHtml(title)}</a>`
+          : FormatUtils.escapeHtml(title))
+      } else if (title && title === appName && escapedUrl && lines.length) {
+        lines[0] = `<b><a href="${escapedUrl}">${FormatUtils.escapeHtml(appName)}</a></b>`
+      }
       if (des && des !== title && des !== appName) lines.push(`<i>${FormatUtils.escapeHtml(des)}</i>`)
       if (lines.length) return lines.join('\n')
       return `[${MessageTypeUtils.getTypeName(msg.type() + '')}]`

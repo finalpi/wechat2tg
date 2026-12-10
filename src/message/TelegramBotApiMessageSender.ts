@@ -3,7 +3,7 @@ import {Telegraf, TelegramError} from 'telegraf'
 import {config} from '../config'
 import {sendTelegramHtml} from '../util/TelegramPresentation'
 import {resolveSenderLinkPreview} from '../util/MessageTemplates'
-import {telegramCallbackButtons} from '../util/TelegramKeyboard'
+import {telegramInlineButtons} from '../util/TelegramKeyboard'
 import {prepareTelegramMedia} from '../util/TelegramMedia'
 import {prepareVideoCoverAssets} from '../util/TelegramVideoCover'
 import AbortController from 'abort-controller'
@@ -30,7 +30,7 @@ export class TelegramBotApiMessageSender extends MessageSender {
             // 大于5mb采用document方式发送
             file.fileType = 'document'
         }
-        const buttons = telegramCallbackButtons(option?.inline_keyboard)
+        const buttons = telegramInlineButtons(option?.inline_keyboard)
         const extra = buttons.length ? {reply_markup:{inline_keyboard:[buttons]}} : {}
         return new Promise<SendResult>((resolve, reject) => {
             const send = (caption:string|undefined) => this.sender.telegram.editMessageMedia(chatId, parseInt(msgId + ''), undefined, {
@@ -50,7 +50,7 @@ export class TelegramBotApiMessageSender extends MessageSender {
 
     editAudio(chatId: string | number, msgId: string | number, caption: string, option?: Option): Promise<SendResult> {
         this.sendAction(Number(chatId), 'typing')
-        const buttons = telegramCallbackButtons(option?.inline_keyboard)
+        const buttons = telegramInlineButtons(option?.inline_keyboard)
         const extra = buttons.length ? {reply_markup:{inline_keyboard:[buttons]}} : {}
         return new Promise<SendResult>((resolve, reject) => {
             sendTelegramHtml(chatId,caption,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,
@@ -86,7 +86,7 @@ export class TelegramBotApiMessageSender extends MessageSender {
                 if (option.parse_mode) {
                     sendParam.parse_mode = option.parse_mode
                 }
-                const buttons = telegramCallbackButtons(option.inline_keyboard)
+                const buttons = telegramInlineButtons(option.inline_keyboard)
                 if (buttons.length) sendParam.reply_markup = {inline_keyboard: [buttons]}
             }
 
@@ -160,7 +160,7 @@ export class TelegramBotApiMessageSender extends MessageSender {
             }
         }
 
-        const buttons = telegramCallbackButtons(option?.inline_keyboard)
+        const buttons = telegramInlineButtons(option?.inline_keyboard)
         const replyMarkup = buttons.length ? {inline_keyboard:[buttons]} : undefined
         if(replyMarkup)sendParam.reply_markup = replyMarkup
         const originalFileType = file.fileType
