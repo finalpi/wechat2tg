@@ -34,5 +34,7 @@ export class WxRoomRepository {
         return this.WxRoomRepository.find()
     }
 
-
+    async deleteByChatroomId(chatroomId: string): Promise<void> {
+        await this.WxRoomRepository.delete({ chatroomId })
+    }
 }

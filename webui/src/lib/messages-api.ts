@@ -81,6 +81,18 @@ interface TelegramPollingStatus {
 export interface MessageStatus {available: boolean; wechatOnline: boolean; telegramOnline?: boolean; telegramPolling?:TelegramPollingStatus; directoryAvailable: boolean; demo?: boolean}
 export interface Member {wxId: string; name: string; nickname: string; displayName: string; hasAvatar: boolean}
 export interface MembersPage {members: Member[]; hasMore: boolean; offset: number; total: number}
+export interface RoomManagementInfo {
+  roomWxId: string
+  selfWxId: string
+  name: string
+  ownerWxId: string
+  isOwner: boolean
+  isAdmin: boolean
+  memberCount: number
+  announcement: string
+  announcementEditor: string
+  announcementPublishTime: number
+}
 export interface SendMessage {
   wxId: string
   body: string
@@ -108,6 +120,38 @@ export const messagesApi = {
     request<HistoryPage & {targetId: number; hasNewer: boolean}>(`/api/messages/locate?${query({wxId, ...(target.id ? {id: target.id} : {}), ...(target.remoteId ? {remoteId: target.remoteId} : {})})}`, token, {signal}),
   members: (token: string, wxId: string, q = '', offset = 0, refresh = false, signal?: AbortSignal) =>
     request<MembersPage>(`/api/groups/members?${query({wxId, q, offset, refresh})}`, token, {signal}),
+  groupInfo: (token: string, wxId: string, signal?: AbortSignal) =>
+    request<RoomManagementInfo>(`/api/groups/info?${query({wxId})}`, token, {signal}),
+  createGroup: (token: string, memberWxIds: string[], name = '') =>
+    request<{roomWxId: string; name: string; memberWxIds: string[]}>('/api/groups/create', token, {
+      method: 'POST',
+      body: JSON.stringify({memberWxIds, ...(name.trim() ? {name: name.trim()} : {})}),
+    }),
+  inviteGroupMembers: (token: string, wxId: string, memberWxIds: string[]) =>
+    request<{roomWxId: string; memberWxIds: string[]; mode: 'added' | 'invited'}>('/api/groups/invite', token, {
+      method: 'POST',
+      body: JSON.stringify({wxId, memberWxIds}),
+    }),
+  renameGroup: (token: string, wxId: string, name: string) =>
+    request<{roomWxId: string; name: string}>('/api/groups/name', token, {
+      method: 'PATCH',
+      body: JSON.stringify({wxId, name}),
+    }),
+  setGroupAnnouncement: (token: string, wxId: string, announcement: string) =>
+    request<{roomWxId: string; announcement: string}>('/api/groups/announcement', token, {
+      method: 'PATCH',
+      body: JSON.stringify({wxId, announcement}),
+    }),
+  quitGroup: (token: string, wxId: string) =>
+    request<{roomWxId: string}>('/api/groups/quit', token, {
+      method: 'POST',
+      body: JSON.stringify({wxId, confirm: true}),
+    }),
+  deleteFriend: (token: string, wxId: string) =>
+    request<{wxId: string}>('/api/contacts/delete', token, {
+      method: 'POST',
+      body: JSON.stringify({wxId, confirm: true}),
+    }),
   send: (token: string, body: SendMessage) => request<ChatMessage>('/api/messages', token, {method: 'POST', body: JSON.stringify(body)}),
   redPacket: (token:string,id:number) => request<RedPacketResult>(`/api/messages/${id}/red-packet`,token),
   openRedPacket: (token:string,id:number,confirmation:string) => request<RedPacketResult>(`/api/messages/${id}/red-packet`,token,{method:'POST',body:JSON.stringify({confirm:true,confirmation})}),
@@ -170,9 +214,18 @@ const errors: Record<string, string> = {
   messageNotSubmitted: '消息尚未发送成功。', requestConflict: '请求内容冲突，请刷新后重试。',
   groupMembersUnavailable: '无法获取群成员。', mentionMemberMissing: '群成员已变更，请重新选择。',
   quoteUnavailable: '此消息无法引用。', quoteTextOnly: '引用回复仅支持文字。', unauthorized: '访问令牌已失效，请重新登录。',
+  notRoomAdmin: '权限不足：仅群主或群管理员可以修改群名称和群公告。',
+  tooFewMembers: '选择的好友人数不足（创建群聊至少需要 2 位好友）。',
+  tooManyMembers: '单次最多选择 40 位好友。',
+  invalidMember: '包含不支持的联系人。',
+  invalidRoom: '当前不是有效的微信群聊。',
+  invalidFriend: '仅支持删除普通微信好友。',
+  emptyName: '群名称不能为空。',
+  tooLong: '输入内容超过长度限制。',
+  endpointUnsupported: '当前 wx2tg-server 协议服务端不支持此接口，请升级服务端镜像。',
 }
 export function messageError(error: unknown) {
-  if (error instanceof ApiError) return errors[error.code] || `操作失败（${error.code}）。`
+  if (error instanceof ApiError) return errors[error.code] || (error.message && error.message !== error.code ? error.message : `操作失败（${error.code}）。`)
   return error instanceof Error ? error.message : '操作失败，请重试。'
 }
 

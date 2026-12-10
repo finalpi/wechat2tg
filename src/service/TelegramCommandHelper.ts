@@ -8,7 +8,7 @@ const sections = {
     lookup: ['info', 'contacts', 'members'],
     bind: ['user', 'room', 'official', 'sync'],
     relay: ['message', 'blacklist', 'forward', 'revoke', 'location'],
-    social: ['add', 'group', 'remark', 'nick', 'at', 'follow', 'getqr', 'ai', 'solitaire', 'join', 'moments', 'savemoments'],
+    social: ['add', 'creategroup', 'group', 'invite', 'announce', 'quitgroup', 'remark', 'nick', 'at', 'follow', 'getqr', 'ai', 'solitaire', 'join', 'moments', 'savemoments'],
     settings: ['start', 'login', 'relogin', 'settings', 'forum', 'popout', 'fold', 'display', 'help'],
     removal: ['unbind', 'quit', 'orphans', 'logout'],
 }

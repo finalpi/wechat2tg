@@ -44,6 +44,10 @@ export class WxContactRepository {
         return this.WxContactRepository.find()
     }
 
+    async deleteByUserName(userName: string): Promise<void> {
+        await this.WxContactRepository.delete({ userName })
+    }
+
     /**
      * 分页查询
      * @param name 昵称或备注名

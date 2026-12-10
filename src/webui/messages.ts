@@ -41,6 +41,19 @@ import {loadRedPacketCover} from '../util/RedPacketCover'
 import {decorateRedPacketMessage} from '../util/RedPacketMessage'
 import {redPacketService} from '../service/RedPacketService'
 import {redPacketOwnedBy} from './red-packets'
+import {
+    createWechatGroup,
+    getWechatRoomManagementInfo,
+    GroupManageError,
+    inviteWechatGroupMembers,
+    quitWechatGroup,
+    setWechatGroupAnnouncement,
+    setWechatGroupName,
+} from '../service/WechatGroupManageService'
+import {deleteWechatFriend, FriendRemarkError} from '../service/WechatFriendRemarkService'
+import {syncSingleWechatRoom} from '../service/WechatSyncService'
+import {WxRoomRepository} from '../repository/WxRoomRepository'
+import {WxContactRepository} from '../repository/WxContactRepository'
 
 export interface MessageCenterAdapter {
     telegramDisplayStatus?():Promise<unknown>
@@ -69,9 +82,16 @@ export interface MessageCenterAdapter {
     redPacketStatus?(messageId:number):Promise<unknown>
     openRedPacket?(messageId:number,confirmation:string):Promise<unknown>
     transcriptAttachment?(messageId:number,path:string,id:string):Promise<MediaFile>
+    groupInfo?(wxId:string):Promise<unknown>
+    createGroup?(memberWxIds:string[],name?:string):Promise<unknown>
+    inviteGroupMembers?(wxId:string,memberWxIds:string[]):Promise<unknown>
+    renameGroup?(wxId:string,name:string):Promise<unknown>
+    setGroupAnnouncement?(wxId:string,announcement:string):Promise<unknown>
+    quitGroup?(wxId:string):Promise<unknown>
+    deleteFriend?(wxId:string):Promise<unknown>
 }
 export class MessageCenterError extends Error {
-    constructor(public code: string, public status = 400) {super(code)}
+    constructor(public code: string, public status = 400, message?: string) {super(message || code)}
 }
 
 function parsePrivateMessageJSON(value:string) {
@@ -810,5 +830,128 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
             accepting = operation.then(() => undefined, () => undefined)
             return operation.then(publicMessage)
         },
+        async groupInfo(wxId: string) {
+            if (!client()?.hasLogin) throw new MessageCenterError('wechatOffline', 503, '微信尚未登录')
+            try {
+                return await getWechatRoomManagementInfo(wxId, {
+                    getCachedOwner: async (id: string) => {
+                        const rooms = await WxRoomRepository.getInstance().getAll().catch(() => [])
+                        return rooms.find(r => r.chatroomId === id)?.chatRoomOwner || ''
+                    },
+                })
+            } catch (err: any) {
+                throw mapManageError(err)
+            }
+        },
+        async createGroup(memberWxIds: string[], name = '') {
+            if (!client()?.hasLogin) throw new MessageCenterError('wechatOffline', 503, '微信尚未登录')
+            try {
+                const res = await createWechatGroup(memberWxIds, name)
+                await syncSingleWechatRoom(res.roomWxId).catch(() => undefined)
+                messageEvents.publish({type: 'contacts'})
+                return res
+            } catch (err: any) {
+                throw mapManageError(err)
+            }
+        },
+        async inviteGroupMembers(wxId: string, memberWxIds: string[]) {
+            if (!client()?.hasLogin) throw new MessageCenterError('wechatOffline', 503, '微信尚未登录')
+            try {
+                const res = await inviteWechatGroupMembers(wxId, memberWxIds, {
+                    getCachedOwner: async (id: string) => {
+                        const rooms = await WxRoomRepository.getInstance().getAll().catch(() => [])
+                        return rooms.find(r => r.chatroomId === id)?.chatRoomOwner || ''
+                    },
+                })
+                await syncSingleWechatRoom(wxId).catch(() => undefined)
+                await mentionService.members(wxId, true).catch(() => undefined)
+                messageEvents.publish({type: 'contacts'})
+                return res
+            } catch (err: any) {
+                throw mapManageError(err)
+            }
+        },
+        async renameGroup(wxId: string, name: string) {
+            if (!client()?.hasLogin) throw new MessageCenterError('wechatOffline', 503, '微信尚未登录')
+            try {
+                const res = await setWechatGroupName(wxId, name, {
+                    getCachedOwner: async (id: string) => {
+                        const rooms = await WxRoomRepository.getInstance().getAll().catch(() => [])
+                        return rooms.find(r => r.chatroomId === id)?.chatRoomOwner || ''
+                    },
+                })
+                await syncSingleWechatRoom(wxId).catch(() => undefined)
+                try {
+                    const bindService = new BindGroupService()
+                    const bindItem = await bindService.getBindingByWxId(wxId)
+                    if (bindItem && bindItem.type === 1) {
+                        bindItem.name = res.name
+                        await bindService.createOrUpdate(bindItem)
+                    }
+                } catch { /* Best-effort binding title update. */ }
+                messageEvents.publish({type: 'contacts'})
+                return res
+            } catch (err: any) {
+                throw mapManageError(err)
+            }
+        },
+        async setGroupAnnouncement(wxId: string, announcement: string) {
+            if (!client()?.hasLogin) throw new MessageCenterError('wechatOffline', 503, '微信尚未登录')
+            try {
+                return await setWechatGroupAnnouncement(wxId, announcement, {
+                    getCachedOwner: async (id: string) => {
+                        const rooms = await WxRoomRepository.getInstance().getAll().catch(() => [])
+                        return rooms.find(r => r.chatroomId === id)?.chatRoomOwner || ''
+                    },
+                })
+            } catch (err: any) {
+                throw mapManageError(err)
+            }
+        },
+        async quitGroup(wxId: string) {
+            if (!client()?.hasLogin) throw new MessageCenterError('wechatOffline', 503, '微信尚未登录')
+            try {
+                const res = await quitWechatGroup(wxId)
+                await WxRoomRepository.getInstance().deleteByChatroomId(wxId).catch(() => undefined)
+                try {
+                    const bindService = new BindGroupService()
+                    const binding = await bindService.getBindingByWxId(wxId)
+                    if (binding) await bindService.removeByChatIdOrWxId(binding.chatId, wxId)
+                } catch { /* Best-effort binding cleanup. */ }
+                messageEvents.publish({type: 'contacts'})
+                return res
+            } catch (err: any) {
+                throw mapManageError(err)
+            }
+        },
+        async deleteFriend(wxId: string) {
+            if (!client()?.hasLogin) throw new MessageCenterError('wechatOffline', 503, '微信尚未登录')
+            try {
+                const res = await deleteWechatFriend(wxId)
+                await WxContactRepository.getInstance().deleteByUserName(wxId).catch(() => undefined)
+                try {
+                    const bindService = new BindGroupService()
+                    const binding = await bindService.getBindingByWxId(wxId)
+                    if (binding) await bindService.removeByChatIdOrWxId(binding.chatId, wxId)
+                } catch { /* Best-effort binding cleanup. */ }
+                messageEvents.publish({type: 'contacts'})
+                return res
+            } catch (err: any) {
+                throw mapManageError(err)
+            }
+        },
     }
+}
+
+function mapManageError(err: any): MessageCenterError {
+    if (err instanceof MessageCenterError) return err
+    if (err instanceof GroupManageError || err instanceof FriendRemarkError) {
+        const status = err.code === 'notRoomAdmin' ? 403
+            : err.code === 'wechatOffline' ? 503
+                : ['invalidRoom', 'invalidMember', 'invalidFriend', 'emptyName', 'tooLong', 'tooFewMembers', 'tooManyMembers'].includes(err.code) ? 400
+                    : err.code === 'endpointUnsupported' ? 501
+                        : 502
+        return new MessageCenterError(err.code, status, err.message)
+    }
+    return new MessageCenterError('manageFailed', 502, String(err?.message || '操作失败'))
 }

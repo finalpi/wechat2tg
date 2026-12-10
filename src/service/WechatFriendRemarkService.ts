@@ -31,6 +31,7 @@ export interface FriendCardProfile {
 export interface FriendRemarkDeps {
     getWxid?: () => Promise<string>
     setRemarks?: (body: {Wxid: string; ToWxid: string; Remarks: string}) => Promise<{data: any}>
+    deleteFriend?: (body: {Wxid: string; ToWxid: string}) => Promise<{data: any}>
     getContactDetail?: (body: {Wxid: string; Towxids: string; ChatRoom: string}) => Promise<{data: any}>
     downloadAvatar?: (url: string) => Promise<Buffer>
 }
@@ -87,6 +88,61 @@ export async function setWechatFriendRemark(
         throw new FriendRemarkError('setRemarksFailed', msg)
     }
     return {wxId: target, remark}
+}
+
+const NON_DELETABLE_SYSTEM_IDS = new Set([
+    'filehelper',
+    'weixin',
+    'fmessage',
+    'medianote',
+    'floatbottle',
+    'qmessage',
+    'qqmail',
+    'newsapp',
+    'mphelper',
+])
+
+export function isDeletableFriendWxId(wxId: string, selfWxId = ''): boolean {
+    const target = String(wxId || '').trim()
+    if (!isEditableFriendWxId(target)) return false
+    if (selfWxId && target === selfWxId) return false
+    if (NON_DELETABLE_SYSTEM_IDS.has(target)) return false
+    return true
+}
+
+/** Delete a WeChat friend (irreversible on WeChat). */
+export async function deleteWechatFriend(
+    toWxid: string,
+    deps: FriendRemarkDeps = {},
+): Promise<{wxId: string}> {
+    const target = String(toWxid || '').trim()
+    const wxid = await (deps.getWxid ?? resolveDefaultWxid)()
+    if (!isDeletableFriendWxId(target, wxid)) {
+        throw new FriendRemarkError('invalidFriend', '仅支持删除普通微信好友（不可删除自己、群聊、公众号或系统账号）')
+    }
+    const callDelete = deps.deleteFriend ?? (body => friendApi.Delete(body as any))
+    let res: {data: any}
+    try {
+        res = await callDelete({Wxid: wxid, ToWxid: target})
+    } catch (err: any) {
+        const msg = String(err?.message || '')
+        const status = Number(err?.response?.status || 0)
+        if (status === 404 || (err instanceof SyntaxError && /Unexpected token ['"]?</i.test(msg))) {
+            throw new FriendRemarkError('endpointUnsupported', '当前 wx2tg-server 服务端未提供 /Friend/Delete 接口（404）')
+        }
+        throw err
+    }
+    const payload = res?.data
+    const oplogRets = payload?.Data?.OplogRet?.Ret ?? payload?.Data?.Ret
+    const firstOplogRet = Array.isArray(oplogRets) ? Number(oplogRets[0]) : undefined
+    const baseRet = payload?.Data?.BaseResponse?.ret !== undefined ? Number(payload.Data.BaseResponse.ret) : undefined
+    const failedOplog = firstOplogRet !== undefined && Number.isFinite(firstOplogRet) && firstOplogRet !== 0
+    const failedBase = baseRet !== undefined && Number.isFinite(baseRet) && baseRet !== 0
+    if (!payload?.Success || Number(payload?.Code) !== 0 || failedOplog || failedBase) {
+        const msg = String(payload?.Message || '删除好友失败')
+        throw new FriendRemarkError('deleteFriendFailed', msg)
+    }
+    return {wxId: target}
 }
 
 export function isNewFriendAddedNotice(rawText: string): boolean {

@@ -132,12 +132,18 @@ import {
     resolveDirectGroupMentions,
 } from '../service/TelegramGroupMentionService'
 import {
+    assertWechatRoomAdmin,
+    getWechatRoomManagementInfo,
     GroupManageError,
     isEditableRoomWxId,
+    isInvitableMemberWxId,
+    quitWechatGroup,
+    setWechatGroupAnnouncement,
     setWechatGroupName,
     setWechatGroupRemark,
     setWechatGroupSelfNickname,
 } from '../service/WechatGroupManageService'
+import {TelegramGroupActionHandler} from '../service/TelegramGroupActionHandler'
 import {
     syncAllWechatDirectory,
     syncSingleWechatRoom,
@@ -1983,8 +1989,21 @@ export class TelegramBotClient extends AbstractClient {
             }
         })
 
-        bot.action(/^gm:(at|remark|name|nick|refresh|cancel)$/, async ctx => {
-            await this.handleGroupPanelCallback(ctx, ctx.match[1] as 'at' | 'remark' | 'name' | 'nick' | 'refresh' | 'cancel')
+        bot.action(/^gm:(at|remark|name|announce|nick|invite|quit|quit_confirm|refresh|cancel)$/, async ctx => {
+            await this.handleGroupPanelCallback(
+                ctx,
+                ctx.match[1] as 'at' | 'remark' | 'name' | 'announce' | 'nick' | 'invite' | 'quit' | 'quit_confirm' | 'refresh' | 'cancel',
+            )
+        })
+
+        bot.action(/^ga:(t|p|go|c|df|dfc|dfx):([a-z0-9]+)(?::(\d+))?$/, async ctx => {
+            await this.getGroupActionHandler().handleCallback(
+                ctx,
+                ctx.match[1],
+                ctx.match[2],
+                ctx.match[3],
+                this.currentThread(ctx),
+            )
         })
 
         bot.action(/^rmk:/, async ctx => {
@@ -2167,8 +2186,55 @@ export class TelegramBotClient extends AbstractClient {
         expiresAt: number
     }>
 
+    private groupActionHandler?: TelegramGroupActionHandler
+
+    private getGroupActionHandler(): TelegramGroupActionHandler {
+        return this.groupActionHandler ??= new TelegramGroupActionHandler({
+            isWechatLoggedIn: () => Boolean(TelegramBotClient.getSpyClient('wxClient')?.hasLogin),
+            getSelfWxId: () => String((TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined)?.wxInfo?.wxid || '').trim(),
+            listInvitableFriends: async (excludeWxIds = new Set<string>()) => {
+                const contacts = await WxContactRepository.getInstance().getAll().catch(() => [])
+                const seen = new Set<string>()
+                const result: Array<{wxId: string; name: string; searchText: string}> = []
+                for (const c of contacts) {
+                    const wxId = String(c?.userName || '').trim()
+                    if (!wxId || seen.has(wxId) || excludeWxIds.has(wxId)) continue
+                    if (!isInvitableMemberWxId(wxId)) continue
+                    const verifyFlag = Number((c as any)?.verifyFlag || 0)
+                    if ((verifyFlag & 8) !== 0) continue
+                    seen.add(wxId)
+                    const name = String(c?.remark || c?.nickName || c?.alias || wxId).trim()
+                    result.push({
+                        wxId,
+                        name,
+                        searchText: `${name} ${c?.nickName || ''} ${c?.remark || ''} ${c?.alias || ''} ${wxId}`.toLowerCase(),
+                    })
+                }
+                result.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))
+                return result
+            },
+            onGroupCreated: async (roomWxId: string) => {
+                await syncSingleWechatRoom(roomWxId).catch(() => undefined)
+                try {messageEvents.publish({type: 'contacts'})} catch { /* ignore */ }
+            },
+            onMembersInvited: async (roomWxId: string) => {
+                await syncSingleWechatRoom(roomWxId).catch(() => undefined)
+                await this.getDirectoryMembers().members(roomWxId, true).catch(() => undefined)
+                try {messageEvents.publish({type: 'contacts'})} catch { /* ignore */ }
+            },
+            onFriendDeleted: async (wxId: string) => {
+                await WxContactRepository.getInstance().deleteByUserName(wxId).catch(() => undefined)
+                const binding = await this.bindGroupService.getBindingByWxId(wxId).catch(() => undefined)
+                if (binding) {
+                    await this.bindGroupService.removeByChatIdOrWxId(binding.chatId, wxId).catch(() => undefined)
+                }
+                try {messageEvents.publish({type: 'contacts'})} catch { /* ignore */ }
+            },
+        })
+    }
+
     private pendingGroupManagePrompts?: Map<string, {
-        kind: 'group_remark' | 'group_name' | 'group_nick'
+        kind: 'group_remark' | 'group_name' | 'group_announce' | 'group_nick'
         roomWxId: string
         panelMessageId?: number
         expiresAt: number
@@ -3666,6 +3732,27 @@ export class TelegramBotClient extends AbstractClient {
             await this.handleGroupPanelCommand(ctx, String((ctx as any).payload || '').trim())
         })
 
+        bot.command('creategroup', async ctx => {
+            await this.getGroupActionHandler().openCreateGroupPicker(
+                ctx,
+                String((ctx as any).payload || '').trim(),
+                this.currentThread(ctx),
+            )
+        })
+
+        bot.command('invite', async ctx => {
+            await this.handleGroupPanelCommand(ctx, 'invite')
+        })
+
+        bot.command('announce', async ctx => {
+            const arg = String((ctx as any).payload || '').trim()
+            await this.handleGroupPanelCommand(ctx, arg ? `announce ${arg}` : 'announce')
+        })
+
+        bot.command('quitgroup', async ctx => {
+            await this.handleGroupPanelCommand(ctx, 'quit')
+        })
+
         bot.command('rename', async ctx => {
             const nameArg = String((ctx as any).payload || '').trim()
             await this.handleGroupPanelCommand(ctx, nameArg ? `name ${nameArg}` : '')
@@ -4709,20 +4796,27 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private async executeGroupManageAction(
-        kind: 'group_remark' | 'group_name' | 'group_nick',
+        kind: 'group_remark' | 'group_name' | 'group_announce' | 'group_nick',
         roomWxId: string,
         rawValue: string,
     ): Promise<{
         ok: boolean
         statusLine?: string
         errorMessage?: string
-        overrides?: {actualName?: string; remark?: string; myNick?: string}
+        overrides?: {actualName?: string; remark?: string; myNick?: string; announcement?: string}
     }> {
         try {
             let statusLine = ''
             let newRemark: string | undefined
             let newName: string | undefined
             let newNick: string | undefined
+            let newAnnouncement: string | undefined
+            const cachedOwnerDep = {
+                getCachedOwner: async (id: string) => {
+                    const rooms = await WxRoomRepository.getInstance().getAll().catch(() => [])
+                    return rooms.find(r => r.chatroomId === id)?.chatRoomOwner || ''
+                },
+            }
             if (kind === 'group_remark') {
                 const res = await setWechatGroupRemark(roomWxId, rawValue)
                 newRemark = res.remark
@@ -4730,9 +4824,15 @@ export class TelegramBotClient extends AbstractClient {
                     ? `✅ 群备注已更新为：<b>${FormatUtils.escapeHtml(res.remark)}</b>`
                     : '✅ 已清空群备注'
             } else if (kind === 'group_name') {
-                const res = await setWechatGroupName(roomWxId, rawValue)
+                const res = await setWechatGroupName(roomWxId, rawValue, cachedOwnerDep)
                 newName = res.name
                 statusLine = `✅ 群实际名称已更新为：<b>${FormatUtils.escapeHtml(res.name)}</b>`
+            } else if (kind === 'group_announce') {
+                const res = await setWechatGroupAnnouncement(roomWxId, rawValue, cachedOwnerDep)
+                newAnnouncement = res.announcement
+                statusLine = res.announcement
+                    ? `✅ 群公告已发布：<b>${FormatUtils.escapeHtml(res.announcement.slice(0, 120))}${res.announcement.length > 120 ? '…' : ''}</b>`
+                    : '✅ 已清空群公告'
             } else {
                 const res = await setWechatGroupSelfNickname(roomWxId, rawValue)
                 newNick = res.nickname
@@ -4784,6 +4884,7 @@ export class TelegramBotClient extends AbstractClient {
                     ...(newName !== undefined ? {actualName: newName} : {}),
                     ...(newRemark !== undefined ? {remark: newRemark} : {}),
                     ...(newNick !== undefined ? {myNick: newNick} : {}),
+                    ...(newAnnouncement !== undefined ? {announcement: newAnnouncement} : {}),
                 },
             }
         } catch (e: any) {
@@ -4808,19 +4909,31 @@ export class TelegramBotClient extends AbstractClient {
     private async buildGroupPanelCard(
         binding: BindGroup,
         statusBanner?: string,
-        overrides?: {actualName?: string; remark?: string; myNick?: string},
+        overrides?: {actualName?: string; remark?: string; myNick?: string; announcement?: string},
     ): Promise<{html: string; reply_markup: {inline_keyboard: Array<Array<Record<string, unknown>>>}}> {
         const roomWxId = binding.wxId
         let actualName = overrides?.actualName !== undefined ? overrides.actualName : String(binding.name || '').trim()
         let remark = overrides?.remark !== undefined ? overrides.remark : String(binding.alias || '').trim()
+        let cachedOwner = ''
         try {
             const rooms = await WxRoomRepository.getInstance().getAll()
             const stored = rooms.find(r => r.chatroomId === roomWxId)
             if (overrides?.actualName === undefined && stored?.nickName) actualName = stored.nickName
             if (overrides?.remark === undefined && stored?.remark !== undefined && !remark) remark = String(stored.remark || '').trim()
+            if (stored?.chatRoomOwner) cachedOwner = stored.chatRoomOwner
         } catch {
             // Fall back to binding metadata.
         }
+
+        const roomInfo = await getWechatRoomManagementInfo(roomWxId, {
+            getCachedOwner: async () => cachedOwner,
+        }).catch(() => null)
+        if (overrides?.actualName === undefined && roomInfo?.name) actualName = roomInfo.name
+        const isOwner = Boolean(roomInfo?.isOwner)
+        const isAdmin = Boolean(roomInfo?.isAdmin)
+        const announcement = overrides?.announcement !== undefined
+            ? overrides.announcement
+            : (roomInfo?.announcement || '')
 
         let myNick = overrides?.myNick !== undefined ? overrides.myNick : ''
         if (overrides?.myNick === undefined) {
@@ -4838,31 +4951,44 @@ export class TelegramBotClient extends AbstractClient {
         }
 
         const displayTitle = remark || actualName || roomWxId
+        const roleLabel = isOwner ? '群主' : isAdmin ? '群管理员' : '普通成员'
         const sections: string[] = [
             `<b>${FormatUtils.escapeHtml(displayTitle)} · 微信群管理</b>`,
         ]
         if (statusBanner) {
             sections.push(`<blockquote>${statusBanner}</blockquote>`)
         }
-        sections.push([
+        const metaLines = [
             `群实际名称：<code>${FormatUtils.escapeHtml(actualName || '未命名群聊')}</code>`,
             `群备注：<code>${FormatUtils.escapeHtml(remark || '未设置')}</code>`,
             `我的群昵称：<code>${FormatUtils.escapeHtml(myNick || '默认微信昵称')}</code>`,
+            `我的身份：<code>${roleLabel}</code>`,
+            ...(announcement ? [`群公告：${FormatUtils.escapeHtml(announcement.slice(0, 120))}${announcement.length > 120 ? '…' : ''}`] : []),
             `微信群 ID：<code>${FormatUtils.escapeHtml(roomWxId)}</code>`,
-        ].join('\n'))
-        sections.push('<i>点「👥 点选 @ 群成员」可多选成员后直接打字发送；也可直接改群备注/群名/群昵称，置顶本卡片随时使用。</i>')
+        ]
+        sections.push(metaLines.join('\n'))
+        sections.push(isAdmin
+            ? '<i>你是群主/管理员，可修改群名和群公告；所有成员均可 @ 成员、改群备注/群昵称或邀请好友进群。</i>'
+            : '<i>改群名和群公告仅限群主或群管理员操作；你仍可 @ 成员、改群备注/群昵称或邀请好友进群。</i>')
 
         const rows: Array<Array<Record<string, unknown>>> = []
         rows.push([
             {text: '👥 点选 @ 群成员', callback_data: 'gm:at'},
+            {text: '➕ 邀请好友进群', callback_data: 'gm:invite'},
         ])
         rows.push([
             {text: '✏️ 改群备注', callback_data: 'gm:remark'},
-            {text: '🏷 改群实际名称', callback_data: 'gm:name'},
-        ])
-        rows.push([
             {text: '🪪 改我的群昵称', callback_data: 'gm:nick'},
+        ])
+        if (isAdmin) {
+            rows.push([
+                {text: '🏷 改群实际名称', callback_data: 'gm:name'},
+                {text: '📢 改群公告', callback_data: 'gm:announce'},
+            ])
+        }
+        rows.push([
             {text: '🔄 刷新信息', callback_data: 'gm:refresh'},
+            {text: '🚪 退出群聊', callback_data: 'gm:quit', style: 'danger'},
         ])
         return {
             html: sections.join('\n\n'),
@@ -4879,13 +5005,23 @@ export class TelegramBotClient extends AbstractClient {
         }
         const bound = await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId)
         if (!bound?.wxId) {
-            await ctx.reply('请在已绑定的微信群或好友聊天中使用 /group。', replyOpts)
+            await ctx.reply('请在已绑定的微信群或好友聊天中使用 /group（创建新群请使用 /creategroup）。', replyOpts)
             return
         }
-        // In a 1-on-1 friend chat, show a clean rich remark card instead of failing.
+        // In a 1-on-1 friend chat, show a clean rich friend management card with remark & delete actions.
         if (bound.type === 0 && isEditableFriendWxId(bound.wxId)) {
             const displayName = await this.resolveFriendDisplayName(bound.wxId)
             const remarkCb = buildRemarkCallbackData(bound.wxId)
+            const deleteCb = this.getGroupActionHandler().createDeleteFriendCallback(
+                ctx.chat.id,
+                bound.wxId,
+                displayName,
+                threadId,
+                ctx.from?.id,
+            )
+            const actionRow: Array<Record<string, unknown>> = []
+            if (remarkCb) actionRow.push({text: '✏️ 修改好友备注', callback_data: remarkCb})
+            if (deleteCb) actionRow.push({text: '🗑 删除好友', callback_data: deleteCb, style: 'danger'})
             await deliverRichCard(ctx, {
                 html: [
                     `<b>${FormatUtils.escapeHtml(displayName)} · 好友管理</b>`,
@@ -4893,9 +5029,9 @@ export class TelegramBotClient extends AbstractClient {
                         `当前备注：<code>${FormatUtils.escapeHtml(bound.alias || '未设置')}</code>`,
                         `微信 ID：<code>${FormatUtils.escapeHtml(bound.wxId)}</code>`,
                     ].join('\n'),
-                    '<i>点击下方按钮可修改或清空好友备注。</i>',
+                    '<i>点击下方按钮可修改好友备注，或在二次确认后删除该微信好友。</i>',
                 ].join('\n\n'),
-                ...(remarkCb ? {reply_markup: {inline_keyboard: [[{text: '✏️ 修改好友备注', callback_data: remarkCb}]]}} : {}),
+                ...(actionRow.length ? {reply_markup: {inline_keyboard: [actionRow]}} : {}),
             }, {threadId})
             return
         }
@@ -4904,16 +5040,73 @@ export class TelegramBotClient extends AbstractClient {
             return
         }
 
-        // Optional direct shorthand: /group name <新群名> | /group remark <新备注> | /group nick <新昵称>
         const args = rawArgs.trim()
         if (args) {
-            const m = args.match(/^(remark|备注|name|群名|nick|群昵称)\s+([\s\S]+)$/i)
+            if (/^(invite|邀请)$/i.test(args)) {
+                const members = await this.getDirectoryMembers().members(bound.wxId).catch(() => [] as GroupMember[])
+                const existing = new Set(members.map(m => m.wxId))
+                await this.getGroupActionHandler().openInviteMemberPicker(
+                    ctx,
+                    bound.wxId,
+                    bound.alias || bound.name || bound.wxId,
+                    existing,
+                    threadId,
+                    false,
+                )
+                return
+            }
+            if (/^(quit|退群|退出)$/i.test(args)) {
+                const groupTitle = bound.alias || bound.name || bound.wxId
+                await deliverRichCard(ctx, {
+                    html: [
+                        '<b>⚠️ 确认退出微信群聊？</b>',
+                        `目标群聊：<b>${FormatUtils.escapeHtml(groupTitle)}</b>\n微信群 ID：<code>${FormatUtils.escapeHtml(bound.wxId)}</code>`,
+                        '<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>',
+                    ].join('\n\n'),
+                    reply_markup: {
+                        inline_keyboard: [[
+                            {text: '⚠️ 确认退出群聊', callback_data: 'gm:quit_confirm', style: 'danger'},
+                            {text: '取消', callback_data: 'gm:cancel'},
+                        ]],
+                    },
+                }, {threadId})
+                return
+            }
+            if (/^(announce|公告)$/i.test(args)) {
+                try {
+                    await assertWechatRoomAdmin(bound.wxId, '修改群公告')
+                } catch (e: any) {
+                    const msg = e instanceof GroupManageError ? e.message : String(e?.message || e)
+                    await ctx.reply(`❌ ${FormatUtils.escapeHtml(msg)}`, {...replyOpts, parse_mode: 'HTML'})
+                    return
+                }
+                const key = this.followPromptKey(ctx)
+                this.pendingGroupManagePrompts ??= new Map()
+                this.prunePendingGroupManagePrompts()
+                this.pendingGroupManagePrompts.set(key, {
+                    kind: 'group_announce',
+                    roomWxId: bound.wxId,
+                    expiresAt: Date.now() + 10 * 60 * 1000,
+                })
+                await deliverRichCard(ctx, {
+                    html: [
+                        '<b>📢 修改群公告</b>',
+                        '请直接发送新的群公告内容（发送 <code>-</code> 清空，仅群主/管理员可操作）。',
+                        `<i>目标群：${FormatUtils.escapeHtml(bound.alias || bound.name || bound.wxId)}</i>`,
+                    ].join('\n\n'),
+                    reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'gm:cancel'}]]},
+                }, {threadId})
+                return
+            }
+            const m = args.match(/^(remark|备注|name|群名|announce|公告|nick|群昵称)\s+([\s\S]+)$/i)
             if (m) {
                 const kw = m[1].toLowerCase()
                 const val = m[2].trim()
-                const kind: 'group_remark' | 'group_name' | 'group_nick' =
+                const kind: 'group_remark' | 'group_name' | 'group_announce' | 'group_nick' =
                     (kw === 'remark' || kw === '备注') ? 'group_remark'
-                        : (kw === 'name' || kw === '群名') ? 'group_name' : 'group_nick'
+                        : (kw === 'name' || kw === '群名') ? 'group_name'
+                            : (kw === 'announce' || kw === '公告') ? 'group_announce'
+                                : 'group_nick'
                 const outcome = await this.executeGroupManageAction(kind, bound.wxId, val)
                 if (outcome.ok && outcome.statusLine) {
                     const refreshed = await this.bindGroupService.resolveTelegram(ctx.chat.id, threadId) || bound
@@ -4932,7 +5125,7 @@ export class TelegramBotClient extends AbstractClient {
 
     private async handleGroupPanelCallback(
         ctx: Context,
-        action: 'at' | 'remark' | 'name' | 'nick' | 'refresh' | 'cancel',
+        action: 'at' | 'remark' | 'name' | 'announce' | 'nick' | 'invite' | 'quit' | 'quit_confirm' | 'refresh' | 'cancel',
     ): Promise<void> {
         const threadId = this.currentThread(ctx)
         const wxClient = TelegramBotClient.getSpyClient('wxClient') as WeChatClient | undefined
@@ -4965,6 +5158,66 @@ export class TelegramBotClient extends AbstractClient {
             await ctx.answerCbQuery('点选成员后直接发消息即可').catch(() => undefined)
             return
         }
+        if (action === 'invite') {
+            this.pendingGroupManagePrompts?.delete(key)
+            const members = await this.getDirectoryMembers().members(bound.wxId).catch(() => [] as GroupMember[])
+            const existing = new Set(members.map(m => m.wxId))
+            const opened = await this.getGroupActionHandler().openInviteMemberPicker(
+                ctx,
+                bound.wxId,
+                bound.alias || bound.name || bound.wxId,
+                existing,
+                threadId,
+                true,
+            )
+            if (opened) await ctx.answerCbQuery('请选择要邀请进群的好友').catch(() => undefined)
+            return
+        }
+        if (action === 'quit') {
+            this.pendingGroupManagePrompts?.delete(key)
+            const groupTitle = bound.alias || bound.name || bound.wxId
+            await deliverRichCard(ctx, {
+                html: [
+                    '<b>⚠️ 确认退出微信群聊？</b>',
+                    `目标群聊：<b>${FormatUtils.escapeHtml(groupTitle)}</b>\n微信群 ID：<code>${FormatUtils.escapeHtml(bound.wxId)}</code>`,
+                    '<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>',
+                ].join('\n\n'),
+                reply_markup: {
+                    inline_keyboard: [[
+                        {text: '⚠️ 确认退出群聊', callback_data: 'gm:quit_confirm', style: 'danger'},
+                        {text: '❌ 取消并返回', callback_data: 'gm:cancel'},
+                    ]],
+                },
+            }, {edit: true, threadId})
+            await ctx.answerCbQuery('请再次确认退出群聊').catch(() => undefined)
+            return
+        }
+        if (action === 'quit_confirm') {
+            this.pendingGroupManagePrompts?.delete(key)
+            await ctx.answerCbQuery('正在退出群聊…').catch(() => undefined)
+            try {
+                await quitWechatGroup(bound.wxId)
+                await WxRoomRepository.getInstance().deleteByChatroomId(bound.wxId).catch(() => undefined)
+                await this.bindGroupService.removeByChatIdOrWxId(bound.chatId, bound.wxId).catch(() => undefined)
+                try {messageEvents.publish({type: 'contacts'})} catch { /* ignore */ }
+                const groupTitle = bound.alias || bound.name || bound.wxId
+                await deliverRichCard(ctx, {
+                    html: [
+                        '<b>✅ 已退出微信群聊</b>',
+                        `群聊：<code>${FormatUtils.escapeHtml(groupTitle)}</code> (<code>${FormatUtils.escapeHtml(bound.wxId)}</code>)`,
+                        '<i>已清理本地群缓存并解除绑定，Telegram 历史消息未删除。</i>',
+                    ].join('\n\n'),
+                    reply_markup: {inline_keyboard: []},
+                }, {edit: true, threadId})
+            } catch (e: any) {
+                const msg = e instanceof GroupManageError ? e.message : String(e?.message || e)
+                await deliverRichCard(ctx, {
+                    html: `<b>❌ 退出群聊失败</b>\n\n${FormatUtils.escapeHtml(msg)}`,
+                    reply_markup: {inline_keyboard: [[{text: '返回群管理', callback_data: 'gm:cancel'}]]},
+                }, {edit: true, threadId})
+            }
+            return
+        }
         if (action === 'cancel' || action === 'refresh') {
             this.pendingGroupManagePrompts?.delete(key)
             let banner: string | undefined
@@ -4991,9 +5244,25 @@ export class TelegramBotClient extends AbstractClient {
             return
         }
 
+        if (action === 'name' || action === 'announce') {
+            try {
+                await assertWechatRoomAdmin(bound.wxId, action === 'name' ? '修改群名称' : '修改群公告', {
+                    getCachedOwner: async (id: string) => {
+                        const rooms = await WxRoomRepository.getInstance().getAll().catch(() => [])
+                        return rooms.find(r => r.chatroomId === id)?.chatRoomOwner || ''
+                    },
+                })
+            } catch (e: any) {
+                const msg = e instanceof GroupManageError ? e.message : String(e?.message || e)
+                await ctx.answerCbQuery(msg, {show_alert: true}).catch(() => undefined)
+                return
+            }
+        }
+
         const kindMap = {
             remark: {kind: 'group_remark' as const, title: '✏️ 修改群备注', hint: '请直接发送新的群备注（发送 <code>-</code> 清空，仅自己可见）。'},
-            name: {kind: 'group_name' as const, title: '🏷 修改群实际名称', hint: '请直接发送新的群实际名称（群内所有人可见）。'},
+            name: {kind: 'group_name' as const, title: '🏷 修改群实际名称', hint: '请直接发送新的群实际名称（群内所有人可见，仅群主/管理员可改）。'},
+            announce: {kind: 'group_announce' as const, title: '📢 修改群公告', hint: '请直接发送新的群公告内容（发送 <code>-</code> 清空，仅群主/管理员可改）。'},
             nick: {kind: 'group_nick' as const, title: '🪪 修改我的群昵称', hint: '请直接发送你在本群的新昵称（发送 <code>-</code> 恢复默认）。'},
         }[action]
 
@@ -5016,7 +5285,7 @@ export class TelegramBotClient extends AbstractClient {
             ].join('\n\n'),
             reply_markup: {inline_keyboard: [[{text: '❌ 取消并返回', callback_data: 'gm:cancel'}]]},
         }, {edit: true, threadId})
-        await ctx.answerCbQuery('请在输入框发送新名称').catch(() => undefined)
+        await ctx.answerCbQuery('请在输入框发送新内容').catch(() => undefined)
     }
 
     private async consumePendingGroupManagePrompt(ctx: Context, rawText: string): Promise<boolean> {

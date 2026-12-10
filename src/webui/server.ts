@@ -420,7 +420,9 @@ export function createWebUIServer(options: Options) {
         // A dev preview may simulate chat mutations, never configuration writes,
         // automation, AI requests, MCP access or calls to real external services.
         if (options.demo && (route.startsWith('/api/telegram/') || route.startsWith('/api/ai/') || route.startsWith('/api/automation')
-            || route.startsWith('/api/mcp/') || (route === '/api/config' || route?.startsWith('/api/config/')) && req.method !== 'GET')) {
+            || route.startsWith('/api/mcp/') || route === '/api/contacts/delete'
+            || ['/api/groups/create', '/api/groups/invite', '/api/groups/name', '/api/groups/announcement', '/api/groups/quit'].includes(route || '')
+            || (route === '/api/config' || route?.startsWith('/api/config/')) && req.method !== 'GET')) {
             return respond(res, 403, {error: 'demoReadOnly'})
         }
         try {
@@ -672,6 +674,75 @@ export function createWebUIServer(options: Options) {
                 if(!wxId.endsWith('@chatroom') || wxId.length > 256 || q.length > 100 || !/^\d{1,5}$/.test(offset) || Number(offset) > 10000 || !['true','false'].includes(refresh))return respond(res,400,{error:'invalidRequest'})
                 return respond(res,200,await options.messages.groupMembers(wxId,q,Number(offset),refresh === 'true'))
             }
+            if (route === '/api/groups/info') {
+                if (req.method !== 'GET') return respond(res, 405, {error: 'invalidRequest'})
+                if (!options.messages?.groupInfo) return respond(res, 503, {error: 'messagesUnavailable'})
+                const wxId = new URL(req.url, 'http://localhost').searchParams.get('wxId') || ''
+                if (!wxId.endsWith('@chatroom') || wxId.length > 128) return respond(res, 400, {error: 'invalidRequest'})
+                return respond(res, 200, await options.messages.groupInfo(wxId))
+            }
+            if (route === '/api/groups/create') {
+                if (req.method !== 'POST') return respond(res, 405, {error: 'invalidRequest'})
+                if (!options.messages?.createGroup) return respond(res, 503, {error: 'messagesUnavailable'})
+                const body = await readJsonBody(req, 16384, true)
+                if (!body || typeof body !== 'object' || !Array.isArray(body.memberWxIds)
+                    || body.memberWxIds.some((id: unknown) => typeof id !== 'string' || !id.trim() || id.length > 128)
+                    || (body.name !== undefined && (typeof body.name !== 'string' || body.name.length > 64))) {
+                    return respond(res, 400, {error: 'invalidRequest'})
+                }
+                return respond(res, 200, await options.messages.createGroup(body.memberWxIds, body.name || ''))
+            }
+            if (route === '/api/groups/invite') {
+                if (req.method !== 'POST') return respond(res, 405, {error: 'invalidRequest'})
+                if (!options.messages?.inviteGroupMembers) return respond(res, 503, {error: 'messagesUnavailable'})
+                const body = await readJsonBody(req, 16384, true)
+                if (!body || typeof body !== 'object' || typeof body.wxId !== 'string' || !body.wxId.endsWith('@chatroom') || body.wxId.length > 128
+                    || !Array.isArray(body.memberWxIds)
+                    || body.memberWxIds.some((id: unknown) => typeof id !== 'string' || !id.trim() || id.length > 128)) {
+                    return respond(res, 400, {error: 'invalidRequest'})
+                }
+                return respond(res, 200, await options.messages.inviteGroupMembers(body.wxId, body.memberWxIds))
+            }
+            if (route === '/api/groups/name') {
+                if (req.method !== 'PATCH') return respond(res, 405, {error: 'invalidRequest'})
+                if (!options.messages?.renameGroup) return respond(res, 503, {error: 'messagesUnavailable'})
+                const body = await readJsonBody(req, 4096, true)
+                if (!body || typeof body !== 'object' || typeof body.wxId !== 'string' || !body.wxId.endsWith('@chatroom') || body.wxId.length > 128
+                    || typeof body.name !== 'string' || !body.name.trim() || body.name.length > 64) {
+                    return respond(res, 400, {error: 'invalidRequest'})
+                }
+                return respond(res, 200, await options.messages.renameGroup(body.wxId, body.name))
+            }
+            if (route === '/api/groups/announcement') {
+                if (req.method !== 'PATCH') return respond(res, 405, {error: 'invalidRequest'})
+                if (!options.messages?.setGroupAnnouncement) return respond(res, 503, {error: 'messagesUnavailable'})
+                const body = await readJsonBody(req, 16384, true)
+                if (!body || typeof body !== 'object' || typeof body.wxId !== 'string' || !body.wxId.endsWith('@chatroom') || body.wxId.length > 128
+                    || typeof body.announcement !== 'string' || body.announcement.length > 2000) {
+                    return respond(res, 400, {error: 'invalidRequest'})
+                }
+                return respond(res, 200, await options.messages.setGroupAnnouncement(body.wxId, body.announcement))
+            }
+            if (route === '/api/groups/quit') {
+                if (req.method !== 'POST') return respond(res, 405, {error: 'invalidRequest'})
+                if (!options.messages?.quitGroup) return respond(res, 503, {error: 'messagesUnavailable'})
+                const body = await readJsonBody(req, 1024, true)
+                if (!body || typeof body !== 'object' || typeof body.wxId !== 'string' || !body.wxId.endsWith('@chatroom') || body.wxId.length > 128
+                    || body.confirm !== true) {
+                    return respond(res, 400, {error: 'invalidRequest'})
+                }
+                return respond(res, 200, await options.messages.quitGroup(body.wxId))
+            }
+            if (route === '/api/contacts/delete') {
+                if (req.method !== 'POST') return respond(res, 405, {error: 'invalidRequest'})
+                if (!options.messages?.deleteFriend) return respond(res, 503, {error: 'messagesUnavailable'})
+                const body = await readJsonBody(req, 1024, true)
+                if (!body || typeof body !== 'object' || typeof body.wxId !== 'string' || !body.wxId.trim() || body.wxId.length > 128
+                    || body.confirm !== true) {
+                    return respond(res, 400, {error: 'invalidRequest'})
+                }
+                return respond(res, 200, await options.messages.deleteFriend(body.wxId))
+            }
             if (req.method !== 'PATCH' || route !== '/api/config') return respond(res, 404, {error: 'notFound'})
             if (!req.headers['content-type']?.startsWith('application/json')) return respond(res, 415, {error: 'jsonRequired'})
             const chunks: Buffer[] = []
@@ -717,7 +788,12 @@ export function createWebUIServer(options: Options) {
             queue = operation.then(() => undefined, () => undefined)
             await operation
         } catch (error) {
-            if (!res.headersSent && error?.status && typeof error?.code === 'string') return respond(res, error.status, {error: error.code})
+            if (!res.headersSent && error?.status && typeof error?.code === 'string') {
+                return respond(res, error.status, {
+                    error: error.code,
+                    ...(error.message && error.message !== error.code ? {detail: error.message} : {}),
+                })
+            }
             // Log source locations and error categories, never credentials, SQL or request bodies.
             console.error('[WebUI] %s %s failed', req.method, route, safeErrorDetails(error))
             if (!res.headersSent) respond(res, 500, {error: 'serverError'})

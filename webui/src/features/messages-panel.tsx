@@ -2,6 +2,7 @@ import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type
 import {createRequestId} from '@/lib/request-id'
 import {AlertCircle, ArrowDown, ArrowLeft, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Users, Settings, Sun, Moon, LogOut} from 'lucide-react'
 import {NotificationSettingsDialog} from './notification-settings'
+import {ChatInfoDialog, CreateGroupDialog} from './chat-management-dialogs'
 import {
   formatNotificationContent,
   playNotificationChime,
@@ -133,8 +134,8 @@ function GroupReadingPosition({viewport,capture,rows}:{viewport:{current:HTMLDiv
   return null
 }
 
-function Conversation({token, contact, online, draft, events, connection, onBack, onAuthError, focused, onFocus, controls, networkOnline, visible}: {
-  token: string; contact: Contact; online: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; focused:boolean;onFocus:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean
+function Conversation({token, contact, online, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, focused, onFocus, controls, networkOnline, visible}: {
+  token: string; contact: Contact; online: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; focused:boolean;onFocus:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean
 }) {
   const [query, setQuery] = useState('')
   const [showSearch, setShowSearch] = useState(false)
@@ -354,6 +355,15 @@ function Conversation({token, contact, online, draft, events, connection, onBack
       <Button variant="ghost" size="icon" className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]" aria-label="展开消息搜索" aria-expanded={showSearch || Boolean(query)} onClick={() => setShowSearch(value => !value)}><Search className="size-[17px]" /></Button>
       <Button variant="ghost" size="icon" className="hidden size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08] md:inline-flex" aria-label={focused?'显示会话列表':'专注当前会话'} aria-pressed={focused} onClick={onFocus}>{focused?<PanelLeftOpen className="size-[17px]" />:<PanelLeftClose className="size-[17px]" />}</Button>
       <Button variant="ghost" size="icon" className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]" aria-label="刷新消息" onClick={() => refreshHistory.current()}><RefreshCw className="size-[17px]" /></Button>
+      <ChatInfoDialog
+        token={token}
+        contact={contact}
+        online={online && networkOnline}
+        demo={demo}
+        onRenamed={newName => onRenamed?.(contact.wxId, newName)}
+        onRemoved={() => onRemoved?.(contact.wxId)}
+        onAuthError={onAuthError}
+      />
     </header>
     <div className={cn('shrink-0 items-center gap-2 border-b bg-[var(--wx-header)] px-3 py-2 md:px-6', showSearch || query ? 'flex' : 'hidden')}>
       <Search className="size-4 shrink-0 text-muted-foreground" /><Input aria-label="搜索消息" placeholder="搜索此会话的消息" maxLength={100} value={query} onChange={e => setQuery(e.target.value)} className="h-8 bg-background/80" />
@@ -1005,6 +1015,30 @@ export function MessagesPanel({
               className="h-8 rounded-md border-transparent bg-black/[0.05] pl-8 text-[13px] focus-visible:border-[#07C160]/60 focus-visible:bg-background dark:bg-white/[0.08]"
             />
           </div>
+          <CreateGroupDialog
+            token={token}
+            online={Boolean(status.wechatOnline) && networkOnline}
+            demo={status.demo}
+            onCreated={(roomWxId, name) => {
+              const created: Contact = {
+                wxId: roomWxId,
+                name,
+                nickname: name,
+                kind: 'group',
+                category: 'group',
+                hasAvatar: false,
+                lastActivity: Math.floor(Date.now() / 1000),
+                lastSequence: 0,
+                lastBody: '',
+                lastType: 'text',
+                unsyncedCount: 0,
+              }
+              setContacts(prev => [created, ...prev.filter(c => c.wxId !== roomWxId)])
+              selectContact(created)
+              events.emit({event: 'change', data: {type: 'contacts'}})
+            }}
+            onAuthError={onAuthError}
+          />
           {notifications && <div className="md:hidden"><NotificationSettingsDialog notifications={notifications} /></div>}
           <Button variant="ghost" size="icon" className="size-8 shrink-0" aria-label={view==='directory'?'刷新通讯录':'刷新会话'} title="重新读取服务端缓存，不触发微信全量同步" aria-busy={refreshing} disabled={refreshing || moreBusy} onClick={()=>refreshContacts.current?.()}>{refreshing?<Spinner />:<RefreshCw className="size-4" />}</Button>
         </div>
@@ -1020,7 +1054,33 @@ export function MessagesPanel({
       </div>
     </aside>
     {!(active && focused) && <div role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-valuemin={260} aria-valuemax={440} aria-valuenow={listWidth} tabIndex={0} className="hidden w-1 shrink-0 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-[#07C160]/30 focus-visible:bg-primary md:block" onPointerDown={e=>e.currentTarget.setPointerCapture(e.pointerId)} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resizeList(e.clientX-(root.current?.getBoundingClientRect().left || 0)-56)}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId)}} onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resizeList(e.key==='Home'?260:e.key==='End'?440:listWidth+(e.key==='ArrowLeft'?-16:16))}}} />}
-    {active ? <Conversation key={active.wxId} token={token} events={events} connection={connection} draft={getDraft(active.wxId)} contact={contacts.find(contact => contact.wxId === active.wxId) || active} online={status.wechatOnline} onBack={back} onAuthError={onAuthError} focused={focused} onFocus={toggleFocus} controls={controls} networkOnline={networkOnline} visible={visible} />
+    {active ? <Conversation
+      key={active.wxId}
+      token={token}
+      events={events}
+      connection={connection}
+      draft={getDraft(active.wxId)}
+      contact={contacts.find(contact => contact.wxId === active.wxId) || active}
+      online={status.wechatOnline}
+      demo={status.demo}
+      onBack={back}
+      onAuthError={onAuthError}
+      onRenamed={(wxId, newName) => {
+        setContacts(prev => prev.map(c => c.wxId === wxId ? {...c, name: newName} : c))
+        setActive(prev => prev && prev.wxId === wxId ? {...prev, name: newName} : prev)
+        events.emit({event: 'change', data: {type: 'contacts'}})
+      }}
+      onRemoved={wxId => {
+        setContacts(prev => prev.filter(c => c.wxId !== wxId))
+        setActive(prev => prev?.wxId === wxId ? null : prev)
+        events.emit({event: 'change', data: {type: 'contacts'}})
+      }}
+      focused={focused}
+      onFocus={toggleFocus}
+      controls={controls}
+      networkOnline={networkOnline}
+      visible={visible}
+    />
       : <div className="hidden flex-1 bg-[var(--wx-canvas)] md:flex"><Placeholder title="wechat2tg" detail="从左侧选择一个会话开始聊天，或点铃铛开启浏览器消息通知。" /></div>}
     </div>
   </div>
