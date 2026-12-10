@@ -215,3 +215,49 @@ test('MessageComposer sends on Enter, inserts newline on Shift+Enter, and respec
 
   slots.forEach(slot => slot?.cleanup?.())
 })
+
+test('setEditorSelection anchors caret before trailing placeholder <br> (never at offset 1)', () => {
+  class FakeElement {
+    constructor(tagName) {
+      this.nodeType = 1
+      this.tagName = tagName.toUpperCase()
+      this.attrs = new Map()
+      this.childNodes = []
+    }
+    setAttribute(k, v) {this.attrs.set(k, v)}
+    hasAttribute(k) {return this.attrs.has(k)}
+    getAttribute(k) {return this.attrs.get(k) ?? null}
+  }
+  const {setEditorSelection} = loadTsModule('webui/src/lib/rich-editor.ts', {
+    './wechat-emoji': {wechatEmojiByText: new Map()},
+  }, {Element: FakeElement})
+
+  const placeholderBr = new FakeElement('br')
+  placeholderBr.setAttribute('data-editor-placeholder', '')
+  let recordedRange = null
+  const selection = {removeAllRanges() {}, addRange(r) {recordedRange = r}}
+  const root = Object.assign(new FakeElement('div'), {
+    childNodes: [placeholderBr],
+    ownerDocument: {
+      createRange: () => ({
+        setStart(node, offset) {this.startNode = node; this.startOffset = offset},
+        setEnd(node, offset) {this.endNode = node; this.endOffset = offset},
+      }),
+      getSelection: () => selection,
+    },
+  })
+
+  setEditorSelection(root, 0, 0)
+  assert.equal(recordedRange.startNode, root)
+  assert.equal(recordedRange.startOffset, 0)
+  assert.equal(recordedRange.endOffset, 0)
+
+  // Also after a trailing newline: [Text("hi"), <br>, <br data-editor-placeholder>]
+  const textNode = {nodeType: 3, textContent: 'hi', childNodes: []}
+  const newlineBr = new FakeElement('br')
+  root.childNodes = [textNode, newlineBr, placeholderBr]
+  setEditorSelection(root, 3, 3)
+  assert.equal(recordedRange.startNode, root)
+  assert.equal(recordedRange.startOffset, 2)
+  assert.equal(recordedRange.endOffset, 2)
+})

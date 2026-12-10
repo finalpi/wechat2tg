@@ -69,13 +69,19 @@ export function setEditorSelection(root: HTMLElement, start: number, end = start
   const range = root.ownerDocument.createRange()
   const locate = (target: number): {node: Node; offset: number} => {
     let position = 0
-    for (const [index, child] of Array.from(root.childNodes).entries()) {
+    const children = Array.from(root.childNodes)
+    for (const [index, child] of children.entries()) {
+      // Never place the caret *after* the trailing placeholder <br>: in Chromium on Windows,
+      // an offset past the placeholder <br> causes the very next keystroke to bypass Chinese IME.
+      if (child.nodeType === 1 && (child as Element).tagName === 'BR' && (child as Element).hasAttribute('data-editor-placeholder')) {
+        return {node: root, offset: index}
+      }
       const length = editorText(child).length
       if (child.nodeType === 3 && target <= position + length) return {node: child, offset: Math.max(0, target - position)}
       if (target < position + length) return {node: root, offset: index + (target - position >= length / 2 ? 1 : 0)}
       position += length
     }
-    return {node: root, offset: root.childNodes.length}
+    return {node: root, offset: children.length}
   }
   const first = locate(start), last = locate(end)
   range.setStart(first.node, first.offset); range.setEnd(last.node, last.offset)
