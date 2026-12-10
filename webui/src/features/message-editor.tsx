@@ -8,6 +8,7 @@ export interface MessageEditorHandle {
   setSelectionRange: (start: number, end: number) => void
   readonly selectionStart: number
   readonly selectionEnd: number
+  readonly isComposing: boolean
 }
 interface MessageEditorProps {
   value: string
@@ -35,11 +36,13 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
     get element() {return element.current},
     focus: () => element.current?.focus(),
     setSelectionRange: (start, end) => {
+      if (composing.current) return
       caret.current = {start, end}
       if (element.current) setEditorSelection(element.current, start, end)
     },
     get selectionStart() {return readCaret().start},
     get selectionEnd() {return readCaret().end},
+    get isComposing() {return composing.current},
   }), [])
   useLayoutEffect(() => {
     const root = element.current
@@ -54,7 +57,7 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
   useEffect(() => {
     const changed = () => {
       const root = element.current
-      if (!root) return
+      if (!root || composing.current) return
       const selection = editorSelection(root)
       if (!selection) return
       caret.current = selection
@@ -66,15 +69,20 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
   const changed = () => {
     const root = element.current
     if (!root) return
+    // During IME composition (Chinese/Japanese/Korean pinyin input), never trigger React state
+    // updates or DOM rewrites; only hide the placeholder immediately until compositionend commits.
+    if (composing.current) {
+      root.dataset.empty = root.textContent ? 'false' : 'true'
+      return
+    }
     const value = editorText(root), selection = readCaret()
     if (value.length > 4000) {
-      if (composing.current) return
       renderEditor(root, props.value)
       setEditorSelection(root, Math.min(selection.start, props.value.length))
       return
     }
     caret.current = selection
-    if (!composing.current && editorHasPlainEmoji(root)) {
+    if (editorHasPlainEmoji(root)) {
       renderEditor(root, value)
       setEditorSelection(root, selection.start, selection.end)
     }
@@ -83,7 +91,7 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
   return <div ref={element} id="message-body" role={props.group ? 'combobox' : 'textbox'} aria-label="消息内容" aria-multiline="true" aria-disabled={props.disabled}
     aria-autocomplete={props.group ? 'list' : undefined} aria-haspopup={props.group ? 'listbox' : undefined}
     aria-expanded={props.group ? props.expanded : undefined} aria-controls={props.controls} aria-activedescendant={props.activeDescendant}
-    contentEditable={!props.disabled} suppressContentEditableWarning data-placeholder="输入消息…" data-empty={!props.value}
+    contentEditable={!props.disabled} suppressContentEditableWarning data-placeholder="输入消息…" data-empty={composing.current ? 'false' : String(!props.value)}
     title="Enter 发送 · Shift + Enter 换行" spellCheck={false}
     className={cn('wx-scroll relative min-h-[44px] md:min-h-[72px] w-full overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-transparent px-0 py-1 text-[15px] leading-[1.6] text-foreground outline-none md:text-[14.5px]',
       'before:pointer-events-none before:absolute before:text-muted-foreground/70 data-[empty=true]:before:content-[attr(data-placeholder)]', props.disabled && 'cursor-not-allowed opacity-50')}

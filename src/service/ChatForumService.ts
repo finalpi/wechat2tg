@@ -55,10 +55,23 @@ const FORUM_META: Record<ForumCategory, {title: string; about: string}> = {
     unified: {title: 'WeChat', about: 'All WeChat conversations as Telegram topics'},
 }
 
+export function isDeletedForumError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false
+    const err = error as Record<string, any>
+    const code = Number(err?.response?.error_code || err?.code || 0)
+    const desc = String(err?.response?.description || err?.errorMessage || err?.message || '')
+    if (/message thread not found|TOPIC_DELETED|TOPIC_CLOSED/i.test(desc)) return false
+    if (code === 400 || code === 403 || !code) {
+        return /chat not found|group chat was deactivated|supergroup.*deactivated|bot was kicked|bot is not a member|channel_invalid|channel_private|chat_id_invalid|peer_id_invalid|must be an accessible private Telegram supergroup/i.test(desc)
+    }
+    return false
+}
+
 export class ChatForumService {
     private static instance: ChatForumService
     private readonly forumPromises = new Map<ForumCategory, Promise<number>>()
     private readonly topicPromises = new Map<string, Promise<ChatForumDestination>>()
+    private readonly forumRecoveryPromises = new Map<number, Promise<{category: ForumCategory; newChatId: number} | undefined>>()
 
     static getInstance(): ChatForumService {
         if (!this.instance) {
@@ -304,6 +317,43 @@ export class ChatForumService {
         return this.unbindTopic(chatId, threadId)
     }
 
+    /**
+     * When a managed forum supergroup is manually deleted or the bot is kicked in Telegram,
+     * purge the dead chat_forum + orphaned chat_topic rows and automatically provision a fresh forum.
+     */
+    async recoverDeletedForum(deadChatId: number): Promise<{category: ForumCategory; newChatId: number} | undefined> {
+        if (!Number.isSafeInteger(deadChatId) || deadChatId >= 0) return undefined
+        const pending = this.forumRecoveryPromises.get(deadChatId)
+        if (pending) return pending
+        const work = (async () => {
+            const forums = await this.storage.listForums()
+            const target = forums.find(f => f.chatId === deadChatId)
+            if (!target) return undefined
+            const category = target.category
+            if (typeof this.storage.deleteTopicsByChatId === 'function') {
+                await this.storage.deleteTopicsByChatId(deadChatId)
+            } else {
+                const topics = await this.storage.listTopics()
+                for (const t of topics) {
+                    if (t.chatId === deadChatId) {
+                        await this.storage.deleteTopicByWxId(t.wxId)
+                    }
+                }
+            }
+            if (typeof this.storage.deleteForumByChatId === 'function') {
+                await this.storage.deleteForumByChatId(deadChatId)
+            }
+            const newChatId = await this.ensureForum(category)
+            return {category, newChatId}
+        })()
+        this.forumRecoveryPromises.set(deadChatId, work)
+        try {
+            return await work
+        } finally {
+            this.forumRecoveryPromises.delete(deadChatId)
+        }
+    }
+
     async reopenClosedTopic(chatId: number, threadId: number): Promise<boolean> {
         return this.telegram.reopenTopic(chatId, threadId)
     }
@@ -459,10 +509,37 @@ export class ChatForumService {
             if (!topic) throw new Error(`Failed to persist chat_topic row for ${wxId}`)
         }
         if (topic.status !== 'ready' || !topic.threadId) {
-            const threadId = await this.telegram.createTopic(topic.chatId, topic.name || name, topic.randomId)
-            await this.storage.finishTopic(wxId, threadId)
-            topic.threadId = threadId
-            topic.status = 'ready'
+            try {
+                const threadId = await this.telegram.createTopic(topic.chatId, topic.name || name, topic.randomId)
+                await this.storage.finishTopic(wxId, threadId)
+                topic.threadId = threadId
+                topic.status = 'ready'
+            } catch (err) {
+                if (!isDeletedForumError(err)) throw err
+                const recovered = await this.recoverDeletedForum(topic.chatId)
+                if (!recovered) throw err
+                const freshTopic = Object.assign(new ChatTopic(), {
+                    wxId,
+                    category,
+                    chatId: recovered.newChatId,
+                    threadId: null,
+                    type: options.type,
+                    name,
+                    alias: options.alias ?? null,
+                    avatarLink: options.avatarLink ?? null,
+                    status: 'creating' as const,
+                    randomId: this.nextRandomId(),
+                    isReceive: options.isReceive ?? true,
+                    isForwardOthers: options.isForwardOthers ?? false,
+                    migratedFromChatId: options.migratedFromChatId ?? null,
+                    migratedLastMsgId: 0,
+                    migrationStatus: 'none' as TopicMigrationStatus,
+                })
+                await this.storage.insertTopic(freshTopic)
+                const threadId = await this.telegram.createTopic(recovered.newChatId, freshTopic.name || name, freshTopic.randomId)
+                await this.storage.finishTopic(wxId, threadId)
+                topic = Object.assign(freshTopic, {threadId, status: 'ready' as const})
+            }
         }
         return this.toDestination(topic)
     }

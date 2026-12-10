@@ -54,7 +54,7 @@ import {TelegramOrphanCommandHandler} from '../service/TelegramOrphanCommandHand
 import {BlacklistService, inferBlacklistType} from '../service/BlacklistService'
 import {TelegramBlacklistCommandHandler, type BlacklistCandidate} from '../service/TelegramBlacklistCommandHandler'
 import {TelegramOnboardingHandler} from '../service/TelegramOnboardingHandler'
-import {ChatForumService, isForumTopicsMode, type ForumTopicsMode} from '../service/ChatForumService'
+import {ChatForumService, isDeletedForumError, isForumTopicsMode, type ForumTopicsMode} from '../service/ChatForumService'
 import {ForumMigrationService, type MigrationProgress} from '../service/ForumMigrationService'
 import {WxContactRepository} from '../repository/WxContactRepository'
 import {DirectoryKind, DirectoryPager, DirectoryScope, DirectoryState} from '../util/DirectoryPager'
@@ -1506,13 +1506,32 @@ export class TelegramBotClient extends AbstractClient {
 
         // 检查是否是Telegram API响应错误
         if (e.response && e.response.error_code) {
-            if (e.response.error_code === 403 && !message.threadId && !await this.bindGroupService.isManagedForum(message.chatId)) {
+            const desc = String(e.response.description || '')
+            if (isDeletedForumError(e) && await ChatForumService.getInstance().isManagedForum(message.chatId).catch(() => false)) {
+                const recovered = await ChatForumService.getInstance().recoverDeletedForum(message.chatId).catch(err => {
+                    this.logger.warn('自动重建失效话题群失败:', safeErrorDetails(err))
+                    return undefined
+                })
+                if (recovered) {
+                    this.logger.warn(`检测到托管话题群 (${message.chatId}, category=${recovered.category}) 已在 Telegram 删除或失效，已自动重建为 ${recovered.newChatId}`)
+                    try {
+                        const cfg = await this.configurationService.getConfig()
+                        if (cfg?.chatId > 0) {
+                            const categoryLabel = {contact: '联系人话题群', room: '群聊话题群', official: '公众号话题群', unified: '微信总话题群'}[recovered.category] || '话题群'
+                            void this.client?.telegram?.sendMessage(
+                                cfg.chatId,
+                                `♻️ 检测到原有${categoryLabel}在 Telegram 中已不存在，已自动为你重新创建新的话题群。`,
+                            ).catch(() => undefined)
+                        }
+                    } catch { /* best-effort admin notice */ }
+                }
+            }
+            else if (e.response.error_code === 403 && !message.threadId && !await this.bindGroupService.isManagedForum(message.chatId)) {
                 await this.bindGroupService.removeByChatIdOrWxId(message.chatId, message.conversationWxId || message.wxId || undefined)
                 const config = await this.configurationService.getConfig()
                 if (config.chatId > 0) message.chatId = config.chatId
             }
             else if (e.response.error_code === 400 && message.threadId && message.threadId > 1) {
-                const desc = String(e.response.description || '')
                 if (/message thread not found|TOPIC_DELETED/i.test(desc)) {
                     const recovered = await ChatForumService.getInstance().recoverMissingThread(message.chatId, message.threadId).catch(() => false)
                     if (recovered) {

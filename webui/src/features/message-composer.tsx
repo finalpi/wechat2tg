@@ -61,8 +61,8 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
   const textarea = useRef<MessageEditorHandle>(null)
   const resizeInput = () => {
     const field=textarea.current?.element
-    if(!field)return
-    const desktop = window.innerWidth >= 768
+    if(!field || composing.current || textarea.current?.isComposing)return
+    const desktop = (window.innerWidth || 0) >= 768
     const minHeight = desktop ? 72 : 44
     field.style.height=`${minHeight}px`
     const maximum=Math.min(desktop ? 180 : 150,Math.max(minHeight,(window.visualViewport?.height || window.innerHeight)*0.26))
@@ -229,10 +229,11 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
     setFocusAfterSend(false)
     const editor = textarea.current, element = editor?.element
     if (!editor || !element?.isConnected || !element.getClientRects().length || document.visibilityState === 'hidden') return
+    if (composing.current || editor.isComposing) return
     const active = document.activeElement
     if (active && active !== document.body && !composer.current?.contains(active)) return
     editor.focus()
-    editor.setSelectionRange(0, 0)
+    if (!element.textContent) editor.setSelectionRange(0, 0)
   }, [locked, focusAfterSend])
   useEffect(() => {
     if (locked || !online || quote || file) {setShowMembers(false); setMentionTarget(null)}

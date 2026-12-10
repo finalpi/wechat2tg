@@ -368,7 +368,21 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                     }else message.content = [escape(details.title || `[${row.type}]`),escape(details.description || ''),details.url ? `<a href="${escape(details.url).replace(/"/g,'&quot;')}">${escape(details.url)}</a>` : ''].filter(Boolean).join('\n')
                 }
                 if(await bot.isWebUISyncActive?.(row.remoteId)){await store.run('UPDATE inbox SET telegramStatus=\'pending\' WHERE id=?',[id]);return}
-                const result = await bot.mirrorWebUI(message)
+                let result = await bot.mirrorWebUI(message)
+                // If a deleted forum/topic was just auto-recovered during send, re-resolve the fresh destination and retry once.
+                if (!result.success && !result.deliveryUncertain && binding.threadId && binding.threadId > 1) {
+                    const resolvedName = directory?.remark || directory?.nickName || legacy?.alias || legacy?.name || row.wxId
+                    const refreshed = await bindings.resolveWechat(row.wxId, resolvedName).catch(() => undefined)
+                    if (refreshed && (refreshed.chatId !== binding.chatId || refreshed.threadId !== binding.threadId)) {
+                        const retried: BaseMessage = {...message, chatId: refreshed.chatId, threadId: refreshed.threadId}
+                        if (retried.param?.reply_id) {
+                            const nextParam = {...retried.param}
+                            delete nextParam.reply_id
+                            retried.param = nextParam
+                        }
+                        result = await bot.mirrorWebUI(retried)
+                    }
+                }
                 await store.run('UPDATE inbox SET telegramStatus=? WHERE id=?',[result.success ? 'synced' : result.deliveryUncertain || result.skipRetry ? 'unknown' : 'failed',id])
             }catch(error){await store.run('UPDATE inbox SET telegramStatus=? WHERE id=?',[error?.code === 'messageExcluded' ? 'excluded' : 'failed',id])}
         })()

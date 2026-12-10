@@ -27,6 +27,7 @@ export interface ChatForumStorage {
     listForums(): Promise<ChatForum[]>
     insertForum(forum: ChatForum): Promise<boolean>
     saveForum(forum: ChatForum): Promise<void>
+    deleteForumByChatId?(chatId: number): Promise<void>
     getTopic(wxId: string): Promise<ChatTopic | undefined>
     getTopicByThread(chatId: number, threadId: number): Promise<ChatTopic | undefined>
     listTopics(): Promise<ChatTopic[]>
@@ -36,6 +37,7 @@ export interface ChatForumStorage {
     updateTopicByThread(chatId: number, threadId: number, updates: ChatForumTopicUpdates): Promise<void>
     deleteTopicByThread(chatId: number, threadId: number): Promise<void>
     deleteTopicByWxId(wxId: string): Promise<void>
+    deleteTopicsByChatId?(chatId: number): Promise<void>
 }
 
 export interface TelegramHistoryEntry {
@@ -92,6 +94,10 @@ export class TypeOrmChatForumStorage implements ChatForumStorage {
         }
     }
 
+    async deleteForumByChatId(chatId: number): Promise<void> {
+        await this.forums().delete({chatId})
+    }
+
     async getTopic(wxId: string): Promise<ChatTopic | undefined> {
         return await this.topics().findOneBy({wxId}) ?? undefined
     }
@@ -131,6 +137,10 @@ export class TypeOrmChatForumStorage implements ChatForumStorage {
 
     async deleteTopicByThread(chatId: number, threadId: number): Promise<void> {
         await this.topics().delete({chatId, threadId})
+    }
+
+    async deleteTopicsByChatId(chatId: number): Promise<void> {
+        await this.topics().delete({chatId})
     }
 
     async deleteTopicByWxId(wxId: string): Promise<void> {

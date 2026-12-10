@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
+import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
 import {AlertCircle, ArrowDown, ArrowLeft, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Users, Settings, Sun, Moon, LogOut} from 'lucide-react'
 import {NotificationSettingsDialog} from './notification-settings'
@@ -36,6 +36,18 @@ import {OfficialAccountMenu} from './official-account-menu'
 import {isContactVisible, type ChatPreferences} from '@/lib/chat-preferences'
 import {loadTelegramSDK} from '@/lib/telegram-mini-app'
 
+const StableMessageComposer = memo(MessageComposer, (prev, next) =>
+  prev.token === next.token
+  && prev.contact.wxId === next.contact.wxId
+  && prev.contact.kind === next.contact.kind
+  && prev.online === next.online
+  && prev.offlineReason === next.offlineReason
+  && prev.quote === next.quote
+  && prev.draft === next.draft
+  && prev.onClearQuote === next.onClearQuote
+  && prev.onSent === next.onSent
+  && prev.onAuthError === next.onAuthError,
+)
 const sendLabels: Record<string, string> = {received: '已接收', sending: '发送中', submitted: '已提交微信', unknown: '结果未知', failed: '发送失败'}
 const syncLabels: Record<string, string> = {pending: '待同步', syncing: '同步中', synced: '已同步', failed: '同步失败', unknown: '同步未知', unverified: '待核实', excluded: '不参与同步'}
 const revokeLabels: Record<string, string> = {revoking: '撤回中', revoked: '已撤回', failed: '撤回失败', unknown: '撤回结果未知'}
@@ -334,12 +346,14 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
     }
   }
 
-  const sent = (row: ChatMessage) => {
+  const queryRef = useRef(query)
+  queryRef.current = query
+  const sent = useCallback((row: ChatMessage) => {
     events.emit({event: 'change', data: {type: 'messages', wxId: contact.wxId, ids: [row.id]}})
     if (!mounted.current) return
-    if (query || locating.current) {setQuery(''); setReload(value => value + 1)}
+    if (queryRef.current || locating.current) {setQuery(''); setReload(value => value + 1)}
     else updateRows(current => mergeMessages(current, [row]))
-  }
+  }, [events, contact.wxId, updateRows])
   const clearQuote = useCallback(() => setQuote(null), [])
   const publication = contact.category==='official' || contact.category==='service'
   const messageGroups = useMemo(()=>groupChatMessages(rows,publication,contact.kind==='group'),[rows,publication,contact.kind])
@@ -490,7 +504,7 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
       </MessageScrollerProvider>
     )}
     <OfficialAccountMenu token={token} contact={contact} events={events} onAuthError={onAuthError} />
-    <MessageComposer token={token} contact={contact} online={online && networkOnline} offlineReason={networkOnline?undefined:'网络已断开，草稿已保留；恢复后请手动发送。'} draft={draft} quote={quote} onClearQuote={clearQuote} onSent={sent} onAuthError={onAuthError} />
+    <StableMessageComposer token={token} contact={contact} online={online && networkOnline} offlineReason={networkOnline?undefined:'网络已断开，草稿已保留；恢复后请手动发送。'} draft={draft} quote={quote} onClearQuote={clearQuote} onSent={sent} onAuthError={onAuthError} />
   </section>
 }
 
