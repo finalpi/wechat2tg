@@ -328,7 +328,7 @@ function Workspace({token, theme, onToggleTheme, onLogout, miniApp = false}: {
         </div>
       </header>}
       {!chatOnly && snapshot?.demo && <Alert className="shrink-0 rounded-none border-x-0 py-2"><AlertDescription>🧪 演示预览：服务配置只读，不调用真实服务；「聊天界面」显示偏好仍可调整。</AlertDescription></Alert>}
-      {!miniApp && pwa.updateReady && <div role="status" className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-b bg-background px-3 py-1 text-sm"><span>{pwa.error || '新版本已就绪，当前页面不会自动刷新。'}</span><Button size="sm" variant="outline" onClick={()=>void pwa.applyUpdate()}>更新应用</Button></div>}
+      {!miniApp && pwa.updateReady && <div role="status" className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-b bg-[var(--wx-header)] px-3 py-1.5 text-xs text-muted-foreground"><span className="inline-block size-2 rounded-full bg-[#07C160]" /><span>{pwa.error || '新版本已就绪，点击更新应用。'}</span><Button size="sm" variant="outline" className="h-6 px-2.5 text-xs" onClick={()=>void pwa.applyUpdate()}>更新应用</Button></div>}
       <div className="flex min-h-0 flex-1 bg-[var(--wx-canvas)]">
         {!chatOnly && <aside className="wx-scroll hidden w-52 shrink-0 overflow-y-auto border-r bg-[var(--wx-sidebar)] p-2.5 md:block">
           <DesktopSettingsNavigation {...navigation} onChat={()=>navigate(true)} />

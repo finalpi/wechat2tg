@@ -66,7 +66,7 @@ export function ChatMessageCard({
         ) : (
           <div className={cn('flex max-w-full flex-col gap-1', outgoing ? 'items-end' : 'items-start')}>
             <div className={cn('flex max-w-full items-end gap-1.5', outgoing ? 'flex-row-reverse' : 'flex-row')}>
-              <div className="min-w-0 max-w-[min(78vw,520px)] md:max-w-[min(64vw,520px)]">
+              <div className="min-w-0 max-w-[min(78vw,560px)] md:max-w-[min(66%,560px)]">
                 <Bubble
                   variant={frameless ? 'frameless' : outgoing ? 'sent' : 'received'}
                   layout="chat"

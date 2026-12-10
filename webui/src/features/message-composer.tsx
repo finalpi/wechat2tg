@@ -269,7 +269,7 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
     </div>}
 
     {/* WeChat Desktop top toolbar row */}
-    <div className="mb-1 flex items-center gap-0.5">
+    <div className="-ml-1.5 mb-1 flex items-center gap-0.5">
       <input ref={input} type="file" className="hidden" aria-label="选择附件" onChange={e => {chooseFile(e.target.files?.[0]); e.target.value = ''}} />
       <Button variant="ghost" size="icon" className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]" aria-label="微信表情" title="微信表情" aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}><Smile className="size-[19px]" /></Button>
       <Button variant="ghost" size="icon" className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]" aria-label="附件" title="发送文件或图片" disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}><Paperclip className="size-[18px]" /></Button>

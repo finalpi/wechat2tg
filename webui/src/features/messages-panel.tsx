@@ -373,7 +373,7 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
     {loading ? <div className="flex flex-1 items-center justify-center"><Spinner /></div> : !rows.length ? <Placeholder title={query ? '未找到消息' : '暂无消息'} detail="此处显示已保存的消息记录。" /> : (
       <MessageScrollerProvider key={`${contact.wxId}:${query}:${reload}`} defaultScrollPosition="end" autoScroll={!located && visible}>
         <MessageScroller className="flex-1 bg-[var(--wx-canvas)]">
-          <MessageScrollerViewport ref={messageViewport} className="wx-scroll [overflow-anchor:none]" aria-label="消息记录"><MessageScrollerContent className="mx-auto w-full max-w-4xl gap-3.5 px-3 py-4 md:gap-4 md:px-6 md:py-5">
+          <MessageScrollerViewport ref={messageViewport} className="wx-scroll [overflow-anchor:none]" aria-label="消息记录"><MessageScrollerContent className="w-full gap-4 px-4 py-4 md:px-7 md:py-5">
             {hasMore && <MessageScrollerItem messageId="load-older"><div className="flex justify-center"><Button variant="ghost" size="sm" className="h-7 text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy} onClick={more}>{moreBusy && <Spinner className="size-3" />} 查看更早消息</Button></div></MessageScrollerItem>}
             {messageGroups.map((group,groupIndex)=>{
               const first = group.messages[0]
@@ -419,12 +419,12 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
               const outgoing = row.direction === 'outgoing'
               const revoked = row.revokeStatus === 'revoked'
               const canQuote = !revoked && ['received', 'submitted'].includes(row.status) && Boolean(row.remoteId)
-              const canSync = row.telegramTracked && ['failed', 'unknown', 'unverified', 'pending'].includes(row.telegramStatus) && ['received', 'submitted'].includes(row.status)
-              const canRevoke = row.canRevoke && (!row.revokeDeadline || row.revokeDeadline * 1000 > now + clockOffset.current)
+              const canSync = Boolean(row.telegramTracked) && ['failed', 'unknown', 'unverified', 'pending'].includes(row.telegramStatus) && ['received', 'submitted'].includes(row.status)
+              const canRevoke = Boolean(row.canRevoke) && (!row.revokeDeadline || row.revokeDeadline * 1000 > now + clockOffset.current)
               const showInlineTime = index > 0 && shouldShowTimeDivider(group.messages[index - 1].timestamp, row.timestamp)
               const frameless = !publication && isFramelessMessage(row)
               const failedSend = outgoing && ['failed', 'unknown'].includes(row.status)
-              const failedSync = row.telegramTracked && ['failed', 'unknown'].includes(row.telegramStatus)
+              const failedSync = Boolean(row.telegramTracked) && ['failed', 'unknown'].includes(row.telegramStatus)
               const asideControls = (
                 <>
                   {outgoing && row.status === 'sending' && <Spinner className="size-3.5 text-muted-foreground" aria-label="发送中" />}
@@ -436,15 +436,15 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
                       <AlertCircle className="size-4" />
                     </span>
                   )}
-                  {row.revokeStatus && revokeLabels[row.revokeStatus] && (
-                    <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">{revokeLabels[row.revokeStatus]}</Badge>
+                  {Boolean(row.revokeStatus && revokeLabels[row.revokeStatus]) && (
+                    <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">{revokeLabels[row.revokeStatus!]}</Badge>
                   )}
                   <MessageActions>
                     {canQuote && <Button variant="ghost" size="icon" className="size-6 rounded text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.09]" aria-label="引用回复" title="引用回复" onClick={() => setQuote(row)}><Reply className="size-3.5" /></Button>}
                     {canRevoke && <Button variant="ghost" size="icon" className="size-6 rounded text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.09]" aria-label="撤回" title="撤回" disabled={busyIds.has(row.id)} onClick={() => action(row, 'revoke')}><Undo2 className="size-3.5" /></Button>}
                     {canSync && <Button variant="ghost" size="icon" className="size-6 rounded text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.09]" aria-label="同步 Telegram" title="同步到 Telegram" disabled={busyIds.has(row.id)} onClick={() => action(row, 'sync')}><RefreshCw className="size-3.5" /></Button>}
                   </MessageActions>
-                  <time dateTime={new Date(row.timestamp * 1000).toISOString()} className="wx-hover-time select-none text-[10.5px] tabular-nums text-muted-foreground">
+                  <time dateTime={new Date(row.timestamp * 1000).toISOString()} className="wx-hover-time select-none text-[11px] tabular-nums text-muted-foreground">
                     {time(row.timestamp)}
                   </time>
                 </>
@@ -464,9 +464,9 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
                   aside={!publication ? asideControls : undefined}
                   footer={publication ? <MessageFooter className="w-full flex-wrap justify-end gap-x-3 gap-y-2 px-0">
                       <time dateTime={new Date(row.timestamp * 1000).toISOString()}>{time(row.timestamp)}</time>
-                      {row.telegramTracked && ['failed','unknown'].includes(row.telegramStatus) && <span className="text-destructive">{syncLabels[row.telegramStatus]}</span>}
+                      {Boolean(row.telegramTracked) && ['failed','unknown'].includes(row.telegramStatus) && <span className="text-destructive">{syncLabels[row.telegramStatus]}</span>}
                       <MessageActions>
-                      {row.telegramTracked && syncLabels[row.telegramStatus] && !['failed','unknown'].includes(row.telegramStatus) && <span>{syncLabels[row.telegramStatus]}</span>}
+                      {Boolean(row.telegramTracked) && syncLabels[row.telegramStatus] && !['failed','unknown'].includes(row.telegramStatus) && <span>{syncLabels[row.telegramStatus]}</span>}
                       {canQuote && <Button variant="ghost" size="icon" className="size-6" aria-label="引用回复" onClick={() => setQuote(row)}><Reply /></Button>}
                       {canSync && <Button variant="ghost" size="sm" disabled={busyIds.has(row.id)} onClick={() => action(row, 'sync')}><RefreshCw /> 同步 Telegram</Button>}
                       </MessageActions>

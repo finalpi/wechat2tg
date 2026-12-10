@@ -22,7 +22,7 @@
   /* Authentic WeChat 4.0 bubble geometry + crisp directional speech tail */
   .chat-bubble {
     position: relative;
-    box-shadow: 0 0.5px 1px rgba(0, 0, 0, 0.04);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
     transition: background-color 120ms ease;
   }
   .dark .chat-bubble {
@@ -127,17 +127,17 @@
     --wx-rail: #2e2e2e;
     --wx-sidebar: #f7f7f7;
     --wx-sidebar-hover: #eaeaea;
-    --wx-sidebar-active: #dcdcdc;
-    --wx-canvas: #f5f5f5;
-    --wx-header: #f5f5f5;
-    --wx-composer: #f5f5f5;
+    --wx-sidebar-active: #dedede;
+    --wx-canvas: #f2f2f2;
+    --wx-header: #f2f2f2;
+    --wx-composer: #ffffff;
     --wx-bubble-sent: #95ec69;
     --wx-bubble-sent-hover: #89df5e;
     --wx-bubble-sent-ink: #111111;
     --wx-bubble-received: #ffffff;
-    --wx-bubble-received-hover: #fbfbfb;
+    --wx-bubble-received-hover: #fafafa;
     --wx-bubble-received-ink: #111111;
-    --wx-bubble-border: rgba(0, 0, 0, 0.045);
+    --wx-bubble-border: rgba(0, 0, 0, 0.06);
   }
 
   .dark {
@@ -168,14 +168,14 @@
     --wx-sidebar-active: #2c2c2c;
     --wx-canvas: #111111;
     --wx-header: #161616;
-    --wx-composer: #161616;
+    --wx-composer: #181818;
     --wx-bubble-sent: #2e8b57;
     --wx-bubble-sent-hover: #297d4e;
     --wx-bubble-sent-ink: #f4f7f5;
     --wx-bubble-received: #2b2b2b;
     --wx-bubble-received-hover: #323232;
     --wx-bubble-received-ink: #ececec;
-    --wx-bubble-border: rgba(255, 255, 255, 0.055);
+    --wx-bubble-border: rgba(255, 255, 255, 0.065);
   }
 
   * { @apply border-border; }
