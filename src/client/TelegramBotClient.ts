@@ -391,6 +391,9 @@ export class TelegramBotClient extends AbstractClient {
             // while confirmed pre-connect failures remain eligible for recovery.
             if(item.webui && result.success && !deliveryUncertain)await this.messageBufferService.externallySent?.(item.message,item.account).catch(()=>undefined)
             else if(item.webui && deliveryUncertain)await this.messageBufferService.externallyUnknown?.(item.message,item.account).catch(()=>undefined)
+            if (result.success && !deliveryUncertain && item.message.chatId && !item.message.threadId && item.message.type !== 6) {
+                TelegramAutoArchiveService.notifyChatActivity?.(item.message.chatId)
+            }
             item.resolve?.(result)
         })
     }
@@ -2437,12 +2440,14 @@ export class TelegramBotClient extends AbstractClient {
                 }
             }
             // 发送消息到微信
+            if (!message.threadId) TelegramAutoArchiveService.notifyChatActivity?.(chatId)
             TelegramBotClient.getSpyClient('wxClient').sendMessage(message)
         })
         bot.on([message('venue'),message('location')], async ctx => {
             const chatId = ctx.chat.id, threadId = this.currentThread(ctx)
             const binding = await this.bindGroupService.resolveTelegram(chatId, threadId)
             if(!binding)return
+            if (!threadId) TelegramAutoArchiveService.notifyChatActivity?.(chatId)
             const venue = 'venue' in ctx.message ? ctx.message.venue : undefined
             const point = venue?.location ?? ('location' in ctx.message ? ctx.message.location : undefined)
             if(!point)return
@@ -2641,6 +2646,7 @@ export class TelegramBotClient extends AbstractClient {
             // 未绑定消息直接返回
             return
         }
+        if (!this.currentThread(ctx)) TelegramAutoArchiveService.notifyChatActivity?.(chatId)
         const baseMessage: BaseMessage = {
             id: messageId + '',
             senderId: '',

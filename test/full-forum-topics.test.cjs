@@ -424,6 +424,7 @@ test('TelegramBotClient /forum, fm: callbacks, topic /unbind & /quit, /revoke & 
         '../service/ChatForumService': {
             ChatForumService: {getInstance: () => fakeForumSvc},
             isForumTopicsMode: v => ['off', 'categorized', 'unified'].includes(v),
+            isDeletedForumError: require('../dist/service/ChatForumService').isDeletedForumError,
         },
         '../service/ForumMigrationService': {
             ForumMigrationService: {getInstance: () => fakeMigrationSvc},
