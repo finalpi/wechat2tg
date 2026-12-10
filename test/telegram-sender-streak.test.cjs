@@ -158,6 +158,20 @@ test('TelegramBotClient hides repeated sender names on consecutive messages whil
     // DB entities always keep full sender metadata (never blanked)
     assert.equal(savedEntities.find(e => e.wxMsgId === '2').sender, senderA)
     assert.equal(savedEntities.find(e => e.wxMsgId === '6').sender, senderB)
+
+    // Interruption arriving WHILE message is waiting for rate-limit slot must re-show sender name
+    sentTexts.length = 0
+    await client.sendTextMsgSynchronously(makeMsg('8', 'wx_a', senderA, 'first'))
+    client.sendTelegramRequest = async (_chatId, fn) => {
+      // Simulate owner speaking in Telegram while message #9 waits for send slot
+      client.resetSenderStreak(-100123)
+      return fn()
+    }
+    await client.sendTextMsgSynchronously(makeMsg('9', 'wx_a', senderA, 'after mid-wait reply'))
+    assert.deepEqual(sentTexts, [
+      `${senderA}\nfirst`,
+      `${senderA}\nafter mid-wait reply`,
+    ])
   } finally {
     setCollapseConsecutiveSenderEnabled(true)
   }

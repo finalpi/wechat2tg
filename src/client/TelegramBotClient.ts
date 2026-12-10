@@ -174,8 +174,12 @@ const TELEGRAM_MT_UPLOAD_WORKERS = (() => {
 const TELEGRAM_MT_UPLOAD_PART_SIZE = 512 * 1024
 const TELEGRAM_MT_UPLOAD_FOREGROUND_YIELD_MAX_MS = 10_000
 const TELEGRAM_GLOBAL_SEND_INTERVAL_MS = 100
-const TELEGRAM_PRIVATE_CHAT_SEND_INTERVAL_MS = 1100
-const TELEGRAM_GROUP_CHAT_SEND_INTERVAL_MS = 3200
+const TELEGRAM_PRIVATE_CHAT_BURST_INTERVAL_MS = 200
+const TELEGRAM_PRIVATE_CHAT_WINDOW_MS = 3000
+const TELEGRAM_PRIVATE_CHAT_WINDOW_LIMIT = 3
+const TELEGRAM_GROUP_CHAT_BURST_INTERVAL_MS = 250
+const TELEGRAM_GROUP_CHAT_WINDOW_MS = 60_500
+const TELEGRAM_GROUP_CHAT_WINDOW_LIMIT = 18
 const TELEGRAM_RETRY_AFTER_MARGIN_MS = 1000
 
 type FileSendResult = {
@@ -586,33 +590,50 @@ export class TelegramBotClient extends AbstractClient {
         return {seconds, waitMs}
     }
 
+    private telegramChatSendHistory = new Map<string, number[]>()
+
     private async waitForTelegramSendSlot(chatId: number): Promise<void> {
         this.telegramNextSendAtByChat ??= new Map()
+        this.telegramChatSendHistory ??= new Map()
         this.telegramQueueBlockedUntil ??= 0
         this.telegramNextGlobalSendAt ??= 0
         const chatKey = String(chatId)
-        const chatInterval = chatId < 0
-            ? TELEGRAM_GROUP_CHAT_SEND_INTERVAL_MS
-            : TELEGRAM_PRIVATE_CHAT_SEND_INTERVAL_MS
+        const isGroup = chatId < 0
+        const burstInterval = isGroup
+            ? TELEGRAM_GROUP_CHAT_BURST_INTERVAL_MS
+            : TELEGRAM_PRIVATE_CHAT_BURST_INTERVAL_MS
+        const windowMs = isGroup
+            ? TELEGRAM_GROUP_CHAT_WINDOW_MS
+            : TELEGRAM_PRIVATE_CHAT_WINDOW_MS
+        const windowLimit = isGroup
+            ? TELEGRAM_GROUP_CHAT_WINDOW_LIMIT
+            : TELEGRAM_PRIVATE_CHAT_WINDOW_LIMIT
 
         // eslint-disable-next-line no-constant-condition
         while (true) {
             const now = Date.now()
+            const history = this.telegramChatSendHistory.get(chatKey) || []
+            const cutoff = now - windowMs
+            while (history.length > 0 && history[0] <= cutoff) {
+                history.shift()
+            }
+            const windowReadyAt = history.length >= windowLimit ? history[0] + windowMs : 0
             const nextAllowedAt = Math.max(
                 this.telegramQueueBlockedUntil,
                 this.telegramNextGlobalSendAt,
-                this.telegramNextSendAtByChat.get(chatKey) || 0
+                this.telegramNextSendAtByChat.get(chatKey) || 0,
+                windowReadyAt,
             )
             const waitMs = nextAllowedAt - now
             if (waitMs <= 0) {
-                break
+                history.push(now)
+                this.telegramChatSendHistory.set(chatKey, history)
+                this.telegramNextGlobalSendAt = now + TELEGRAM_GLOBAL_SEND_INTERVAL_MS
+                this.telegramNextSendAtByChat.set(chatKey, now + burstInterval)
+                return
             }
             await new Promise(resolve => setTimeout(resolve, Math.min(waitMs, 60000)))
         }
-
-        const now = Date.now()
-        this.telegramNextGlobalSendAt = now + TELEGRAM_GLOBAL_SEND_INTERVAL_MS
-        this.telegramNextSendAtByChat.set(chatKey, now + chatInterval)
     }
 
     private senderStreak?: TelegramSenderStreak
@@ -686,29 +707,42 @@ export class TelegramBotClient extends AbstractClient {
             const inlineKeyboard = button ? [button] : message.param?.inline_keyboard
             const fileSize = message.file.fileSize ?? message.file.file.length
             const isSticker = String(message.file.sendType) === 'sticker' || message.source_type === 'emoji'
-            const suppressSender = !isSticker && message.file.caption === undefined && this.shouldCollapseSender(message)
-            const displaySender = suppressSender ? '' : message.sender
-            const fileCaption = message.file.caption ?? displaySender
+            const isEditingExisting = Boolean(message.param?.telegramUploadNoticeMessageId || message.param?.editMessageId)
+            let deliveredDisplaySender = message.sender
+            const resolveFileCaption = () => {
+                const suppressSender = !isSticker && !isEditingExisting && message.file.caption === undefined && this.shouldCollapseSender(message)
+                deliveredDisplaySender = suppressSender ? '' : message.sender
+                return message.file.caption ?? deliveredDisplaySender
+            }
             const shouldUseTelegramApiForLargeFile = ['document', 'video', 'audio'].includes(message.file.sendType) && (Boolean(message.file.filePath) || fileSize > TELEGRAM_BOT_API_UPLOAD_LIMIT)
             const msgRes = await runWithRawWechatContent(() => shouldUseTelegramApiForLargeFile
-                ? this.sendLargeDocumentViaTelegramApi(message, fileCaption)
-                : this.sendTelegramRequest(message.chatId, () => this.messageSender.sendFile(message.chatId, {
-                    buff: message.file.file,
-                    filename: message.file.fileName,
-                    fileType: message.file.sendType,
-                    caption: fileCaption,
-                    width: message.file.width,
-                    height: message.file.height,
-                    duration: message.file.duration,
-                    thumbnail: message.file.thumbnail,
-                    cover: message.file.cover,
-                    supportsStreaming: message.file.supportsStreaming,
-                }, {
-                    parse_mode: 'HTML',
-                    message_thread_id: message.threadId,
-                    reply_id: message.param?.reply_id,
-                    ...(inlineKeyboard?.length ? {inline_keyboard: inlineKeyboard} : {})
-                })))
+                ? this.sendLargeDocumentViaTelegramApi(message, resolveFileCaption())
+                : this.sendTelegramRequest(message.chatId, async () => {
+                    const fileCaption = resolveFileCaption()
+                    const sent = await this.messageSender.sendFile(message.chatId, {
+                        buff: message.file.file,
+                        filename: message.file.fileName,
+                        fileType: message.file.sendType,
+                        caption: fileCaption,
+                        width: message.file.width,
+                        height: message.file.height,
+                        duration: message.file.duration,
+                        thumbnail: message.file.thumbnail,
+                        cover: message.file.cover,
+                        supportsStreaming: message.file.supportsStreaming,
+                    }, {
+                        parse_mode: 'HTML',
+                        message_thread_id: message.threadId,
+                        reply_id: message.param?.reply_id,
+                        ...(inlineKeyboard?.length ? {inline_keyboard: inlineKeyboard} : {})
+                    })
+                    if (isSticker) {
+                        this.resetSenderStreak(message.chatId, message.threadId)
+                    } else if (!isEditingExisting) {
+                        this.recordDeliveredSender(message)
+                    }
+                    return sent
+                }))
 
             if (message.file.cleanupAfterSend && message.file.filePath) {
                 await fs.promises.unlink(message.file.filePath).catch(() => undefined)
@@ -716,14 +750,16 @@ export class TelegramBotClient extends AbstractClient {
 
             messageEntity.tgBotMsgId = parseInt(msgRes.message_id + '')
             await this.messageService.createOrUpdate(messageEntity)
-            if (isSticker) {
-                this.resetSenderStreak(message.chatId, message.threadId)
-            } else if (!message.param?.telegramUploadNoticeMessageId && !message.param?.editMessageId) {
-                this.recordDeliveredSender(message)
+            if (shouldUseTelegramApiForLargeFile) {
+                if (isSticker) {
+                    this.resetSenderStreak(message.chatId, message.threadId)
+                } else if (!isEditingExisting) {
+                    this.recordDeliveredSender(message)
+                }
             }
             if (autoTencent) {
                 // Detached edits are not part of the delivered audio's retry attempt.
-                const append = () => this.appendTranscript(message, messageEntity.tgBotMsgId, button, displaySender)
+                const append = () => this.appendTranscript(message, messageEntity.tgBotMsgId, button, deliveredDisplaySender)
                 void (this.telegramSendAttempt ? this.telegramSendAttempt.exit(append) : append())
             }
             return {success: true}
@@ -6840,14 +6876,17 @@ export class TelegramBotClient extends AbstractClient {
 
         // 在这里进行格式化，如果格式化失败会抛出异常，在保存数据库之前被捕获
         const isEditingNotice = Boolean(message.param?.telegramUploadNoticeMessageId)
-        const suppressSender = !isEditingNotice && this.shouldCollapseSender(message)
-        const displaySender = suppressSender ? '' : message.sender
-        let chunks: string[]
-        try {
+        const formatTextChunks = (suppress: boolean): string[] => {
+            const displaySender = suppress ? '' : message.sender
             const formatted = FormatUtils.transformIdentityBodyStr(config.MESSAGE_DISPLAY, displaySender, message.content, message.memberName)
             const html = renderWechatCustomEmojiHtml(formatted, config.WECHAT_CUSTOM_EMOJI_ENABLED, undefined, targetChatId)
-            chunks = splitTelegramHtml(html, 4096)
-            if (!chunks.length) chunks = [html]
+            const next = splitTelegramHtml(html, 4096)
+            return next.length ? next : [html]
+        }
+        let suppressSender = !isEditingNotice && this.shouldCollapseSender(message)
+        let chunks: string[]
+        try {
+            chunks = formatTextChunks(suppressSender)
         } catch (error) {
             this.logger.error(`文本消息格式化失败: ${message.id}`, error)
             return false
@@ -6904,7 +6943,19 @@ export class TelegramBotClient extends AbstractClient {
                             if(error?.response?.error_code !== 400 || !/message to edit not found/i.test(reason))throw error
                         }
                     }
-                    return this.messageSender.sendText(targetChatId,chunks[i],option)
+                    if (i === 0 && !progress?.ids.length && !isEditingNotice) {
+                        const suppressNow = this.shouldCollapseSender(message)
+                        if (suppressNow !== suppressSender) {
+                            suppressSender = suppressNow
+                            chunks = formatTextChunks(suppressNow)
+                            if (progress) progress.chunks = chunks
+                        }
+                    }
+                    const sentRes = await this.messageSender.sendText(targetChatId,chunks[i],option)
+                    if (i === 0 && !isEditingNotice) {
+                        this.recordDeliveredSender(message)
+                    }
+                    return sentRes
                 }))
                 if (i === 0) newMsg = sent
                 if(progress){

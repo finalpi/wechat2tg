@@ -467,7 +467,7 @@ test('missing red-packet covers and text checkpoints fall back before making any
   }
 })
 
-test('both lanes retain per-chat/global spacing and the shared flood deadline', async () => {
+test('both lanes retain burst/window per-chat spacing, global spacing, and the shared flood deadline', async () => {
   let now = 10000
   const waits = []
   const Client = loadClient({clock: {
@@ -483,13 +483,21 @@ test('both lanes retain per-chat/global spacing and the shared flood deadline', 
   q.client.enqueueTelegramMessage(q.item('media', -1, 1))
   q.client.enqueueTelegramMessage(q.item('text', -1))
   await Promise.all(q.client.chatLanes.values())
-  assert.deepEqual(requests, [['media', 10000], ['text', 13200]])
+  assert.deepEqual(requests, [['media', 10000], ['text', 10250]])
   await q.client.sendTelegramRequest(-2, async () => {requests.push(['other', now])})
-  assert.deepEqual(requests.at(-1), ['other', 13300])
+  assert.deepEqual(requests.at(-1), ['other', 10350])
   q.client.recordTelegramRetryAfter({response: {error_code: 429, parameters: {retry_after: 2}}})
   await q.client.sendTelegramRequest(-3, async () => {requests.push(['after-flood', now])})
-  assert.deepEqual(requests.at(-1), ['after-flood', 16300])
-  assert.deepEqual(waits, [3200, 100, 3000])
+  assert.deepEqual(requests.at(-1), ['after-flood', 13350])
+  assert.deepEqual(waits, [250, 100, 3000])
+
+  // Burst up to 18 messages in one group runs fast (250ms spacing), then 19th waits for 60.5s window
+  const burstTimes = []
+  for (let i = 0; i < 19; i++) {
+    await q.client.sendTelegramRequest(-99, async () => {burstTimes.push(now)})
+  }
+  assert.equal(burstTimes[17] - burstTimes[0], 17 * 250)
+  assert.ok(burstTimes[18] - burstTimes[0] >= 60_500, '19th message in 60s window waits for window expiry')
 })
 
 function fileFixture(Client, calls, {editFails = false} = {}) {

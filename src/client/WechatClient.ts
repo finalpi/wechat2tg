@@ -117,7 +117,7 @@ export class WeChatClient extends AbstractClient {
         })
         this.hasReady = true
         this.init()
-        this.sendQueueHelper = new SimpleMessageSendQueueHelper(this.sendTextMsg.bind(this), 617)
+        this.sendQueueHelper = new SimpleMessageSendQueueHelper(this.sendTextMsg.bind(this), 150)
     }
 
     getFriendShipByWxId(wxId: string) {

@@ -6,10 +6,12 @@ export class SimpleMessageSendQueueHelper {
     private messageQueue: SendMessageWarps[] = []
     private loopTime = 503
     private processFlag = false
+    private lastSentAt = 0
     // 消息最大重试次数，从配置读取，0 表示无限重试
     private messageMaxRetries = config.SEND_TO_WX_MAX_RETRIES
     // 添加定时器引用管理
     private processInterval: NodeJS.Timeout | null = null
+    private pacingTimer: NodeJS.Timeout | null = null
     private retryTimers = new Set<NodeJS.Timeout>()
     private destroyed = false
 
@@ -45,11 +47,13 @@ export class SimpleMessageSendQueueHelper {
             retries_number: 0
         }
         this.insertOrdered(sendMessage)
+        void this.processQueue()
     }
 
     private startSend(): void {
-        this.processInterval = setInterval(async () => {
-            await this.processQueue()
+        // Keep a lightweight watchdog interval; normal dispatches run immediately via event-driven drain.
+        this.processInterval = setInterval(() => {
+            void this.processQueue()
         }, this.loopTime)
         this.processInterval.unref?.()
     }
@@ -58,16 +62,34 @@ export class SimpleMessageSendQueueHelper {
         if (this.destroyed || this.messageQueue.length === 0 || this.processFlag) return
         this.processFlag = true
         try {
-            const sendMessage = this.messageQueue.shift()
-            if (sendMessage && sendMessage.success !== true && sendMessage.sending !== true) {
+            while (!this.destroyed && this.messageQueue.length > 0) {
+                const waitMs = this.lastSentAt > 0 && this.interval > 0
+                    ? this.lastSentAt + this.interval - Date.now()
+                    : 0
+                if (waitMs > 0) {
+                    await new Promise<void>(resolve => {
+                        this.pacingTimer = setTimeout(() => {
+                            this.pacingTimer = null
+                            resolve()
+                        }, waitMs)
+                        this.pacingTimer.unref?.()
+                    })
+                    if (this.destroyed || this.messageQueue.length === 0) break
+                }
+
+                const sendMessage = this.messageQueue.shift()
+                if (!sendMessage || sendMessage.success === true || sendMessage.sending === true) continue
+
                 sendMessage.sending = true
                 try {
                     // 使用 await 确保发送完成后再处理下一条消息
                     await this.sendFunction(...sendMessage.message)
+                    this.lastSentAt = Date.now()
                     sendMessage.success = true
                     sendMessage.sending = false
                     sendMessage.message = []
                 } catch (e) {
+                    this.lastSentAt = Date.now()
                     console.error('消息发送失败:', e)
                     sendMessage.success = false
                     sendMessage.sending = false
@@ -89,7 +111,10 @@ export class SimpleMessageSendQueueHelper {
                         console.log(`[SimpleMessageSendQueueHelper] 消息发送失败，${delay}ms 后重试 (${sendMessage.retries_number}/${this.messageMaxRetries === 0 ? '∞' : this.messageMaxRetries}): msg_id=${sendMessage.msg_id}`)
                         const timer = setTimeout(() => {
                             this.retryTimers.delete(timer)
-                            if (!this.destroyed) this.insertOrdered(sendMessage)
+                            if (!this.destroyed) {
+                                this.insertOrdered(sendMessage)
+                                void this.processQueue()
+                            }
                         }, delay)
                         timer.unref?.()
                         this.retryTimers.add(timer)
@@ -143,6 +168,10 @@ export class SimpleMessageSendQueueHelper {
         if (this.processInterval) {
             clearInterval(this.processInterval)
             this.processInterval = null
+        }
+        if (this.pacingTimer) {
+            clearTimeout(this.pacingTimer)
+            this.pacingTimer = null
         }
 
         // 清空队列与重试定时器
