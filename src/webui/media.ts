@@ -95,8 +95,17 @@ export class WebMediaStore {
         }))
         try {
             if(media.kind === 'image') {
-                buffer = await sharp(buffer,{limitInputPixels:40000000}).png().toBuffer()
-                name = path.parse(name).name + '.png';payload = FileBox.fromBuffer(buffer,name)
+                // Preserve original PNG/JPEG bytes so screenshots are neither down-sampled nor
+                // re-encoded; only convert WebP into PNG for WeChat uploadmsgimg compatibility.
+                if (stored.mime === 'image/jpeg') {
+                    name = path.parse(name).name + '.jpg'
+                } else if (stored.mime === 'image/png') {
+                    name = path.parse(name).name + '.png'
+                } else {
+                    buffer = await sharp(buffer, {limitInputPixels: 40000000}).png().toBuffer()
+                    name = path.parse(name).name + '.png'
+                }
+                payload = FileBox.fromBuffer(buffer, name)
             } else if(media.kind === 'emoji')payload = new Emoji({emojiBase64:buffer.toString('base64')})
             else if(media.kind === 'video') {
                 await ffmpeg(['-i',file,'-frames:v','1','-vf','scale=320:-2',thumbnail])

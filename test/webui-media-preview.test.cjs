@@ -132,3 +132,37 @@ test('thumbnail endpoint requires bearer auth and serves only the stored preview
   assert.equal((await fetch(base + route,{method:'POST',headers:{Authorization:`Bearer ${token}`}})).status,404)
   assert.equal(calls.length,1)
 })
+
+test('WebMediaStore.prepare passes through original PNG and JPEG bytes without re-encoding',async t=>{
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(),'webui-media-passthrough-'))
+  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}))
+  const pngId = '22222222-2222-4222-8222-222222222222'
+  const jpgId = '33333333-3333-4333-8333-333333333333'
+  const pngBytes = Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),Buffer.from('original-png-payload')])
+  const jpgBytes = Buffer.concat([Buffer.from([255,216,255,224]),Buffer.from('original-jpg-payload')])
+  fs.writeFileSync(path.join(directory,pngId),pngBytes)
+  fs.writeFileSync(path.join(directory,jpgId),jpgBytes)
+  let sharpCalls = 0
+  const rows = new Map([
+    [pngId,{id:pngId,kind:'image',mime:'image/png',name:'screenshot.png',size:pngBytes.length,digest:'a'}],
+    [jpgId,{id:jpgId,kind:'image',mime:'image/jpeg',name:'photo.jpeg',size:jpgBytes.length,digest:'b'}],
+  ])
+  const exports = {},dependencies = {
+    '../util/Mp4Duration':require('../dist/util/Mp4Duration'),
+    'sharp':()=>{sharpCalls++;throw Error('sharp must not re-encode PNG/JPEG')},
+    'file-box':{FileBox:{fromBuffer:(buf,name)=>({buf,name})}},
+    'wx2tg-puppet':{},
+    './message-store':{},
+  }
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../dist/webui/media.js'),'utf8'),{
+    exports,Buffer,process,require:name=>Object.hasOwn(dependencies,name) ? dependencies[name] : require(name),
+  })
+  const media = new exports.WebMediaStore({all:async(_sql,[id])=>[rows.get(id)]},directory)
+  const preparedPng = await media.prepare(rows.get(pngId))
+  assert.equal(preparedPng.name,'screenshot.png')
+  assert.deepEqual(preparedPng.buffer,pngBytes)
+  const preparedJpg = await media.prepare(rows.get(jpgId))
+  assert.equal(preparedJpg.name,'photo.jpg')
+  assert.deepEqual(preparedJpg.buffer,jpgBytes)
+  assert.equal(sharpCalls,0)
+})

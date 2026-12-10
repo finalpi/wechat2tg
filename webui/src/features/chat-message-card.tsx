@@ -64,9 +64,9 @@ export function ChatMessageCard({
             </BubbleContent>
           </Bubble>
         ) : (
-          <div className={cn('flex max-w-full flex-col gap-1', outgoing ? 'items-end' : 'items-start')}>
-            <div className={cn('flex max-w-full items-end gap-1.5', outgoing ? 'flex-row-reverse' : 'flex-row')}>
-              <div className="min-w-0 max-w-[min(78vw,560px)] md:max-w-[min(66%,560px)]">
+          <div className={cn('flex w-full min-w-0 flex-col gap-1', outgoing ? 'items-end' : 'items-start')}>
+            <div className={cn('flex w-full min-w-0 items-end gap-1.5', outgoing ? 'flex-row-reverse' : 'flex-row')}>
+              <div className="min-w-0 max-w-[min(78vw,560px)] md:max-w-[min(72%,560px)]">
                 <Bubble
                   variant={frameless ? 'frameless' : outgoing ? 'sent' : 'received'}
                   layout="chat"
@@ -79,7 +79,7 @@ export function ChatMessageCard({
               </div>
               {aside && <div className="wx-bubble-aside flex shrink-0 items-center gap-1 self-end pb-0.5">{aside}</div>}
             </div>
-            {quote && <div className="max-w-[min(74vw,460px)] md:max-w-[min(58vw,460px)]">{quote}</div>}
+            {quote && <div className="max-w-[min(74vw,460px)] md:max-w-[min(64%,460px)]">{quote}</div>}
           </div>
         )}
       </MessageContent>
