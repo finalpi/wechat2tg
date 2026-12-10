@@ -167,10 +167,10 @@ test('Returning users see Control Center dashboard on /start; fresh /login bypas
     assert.match(conciseCard.html, /单一总群/)
     assert.ok(!conciseCard.reply_markup.inline_keyboard.flat().some(b => b.callback_data?.startsWith('ob:quickmode:')))
 
-    // 3. Automatic restart/reconnect (interactive=false) sends a quiet 1-line status without button spam
+    // 3. Automatic restart/reconnect (interactive=false) sends a quiet 1-line status without button spam or mode suffix
     const reconnectCard = await returning.handler.renderWechatLoginReadyCard({interactive: false})
     assert.match(reconnectCard.html, /服务已重新上线/)
-    assert.match(reconnectCard.html, /单一总群/)
+    assert.doesNotMatch(reconnectCard.html, /单一总群/)
     assert.equal(reconnectCard.reply_markup, undefined)
 
     await returning.handler.handleStart(returning.makeCtx())

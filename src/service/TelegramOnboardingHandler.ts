@@ -404,8 +404,8 @@ export class TelegramOnboardingHandler {
 
         if (!interactive) {
             const html = en
-                ? `🟢 <b>Service reconnected</b> · WeChat &amp; Telegram online (${FormatUtils.escapeHtml(modeShort(mode, true))})`
-                : `🟢 <b>服务已重新上线</b> · 微信与 Telegram 已恢复连接（${FormatUtils.escapeHtml(modeShort(mode, false))}）`
+                ? '🟢 <b>Service reconnected</b> · WeChat &amp; Telegram online'
+                : '🟢 <b>服务已重新上线</b> · 微信与 Telegram 已恢复连接'
             return {html}
         }
 
