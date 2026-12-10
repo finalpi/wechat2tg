@@ -295,8 +295,9 @@ export class WeChatClient extends AbstractClient {
         const botSpy = WeChatClient.getSpyClient('botClient') as any
         const tgBotClient: Telegraf = botSpy.client
         const i18n = I18n.getInstance()
+        const interactive = Boolean(this.scanMsgId)
         if (typeof botSpy?.notifyWechatLoginSuccess === 'function') {
-            void botSpy.notifyWechatLoginSuccess(config.chatId).catch(() => loginEvent('login-notification-failed', {source: 'bridge'}))
+            void botSpy.notifyWechatLoginSuccess(config.chatId, {interactive}).catch(() => loginEvent('login-notification-failed', {source: 'bridge'}))
         } else {
             void tgBotClient.telegram.sendMessage(config.chatId, i18n.t('wechat.login_success')).catch(() => loginEvent('login-notification-failed', {source: 'bridge'}))
         }

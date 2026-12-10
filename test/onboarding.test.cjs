@@ -156,16 +156,22 @@ test('Returning users see Control Center dashboard on /start; fresh /login bypas
     assert.equal(fresh.getCfg().onboardingCompleted, true)
     assert.match(fresh.lastHtml(), /运行状态/)
 
-    // 2. Returning user with existing bindings gets concise WeChat connected card & Control Center on /start
+    // 2. Returning user with existing bindings gets concise WeChat connected card on interactive QR re-login
     const returning = createHarness({
         cfg: {chatId: 42, onboardingCompleted: false, forumTopicsMode: 'unified'},
         tgUserLoggedIn: true,
         wxLoggedIn: true,
         stats: {bindingsCount: 12, topicsCount: 10, blacklistCount: 2},
     })
-    const conciseCard = await returning.handler.renderWechatLoginReadyCard()
+    const conciseCard = await returning.handler.renderWechatLoginReadyCard({interactive: true})
     assert.match(conciseCard.html, /单一总群/)
     assert.ok(!conciseCard.reply_markup.inline_keyboard.flat().some(b => b.callback_data?.startsWith('ob:quickmode:')))
+
+    // 3. Automatic restart/reconnect (interactive=false) sends a quiet 1-line status without button spam
+    const reconnectCard = await returning.handler.renderWechatLoginReadyCard({interactive: false})
+    assert.match(reconnectCard.html, /服务已重新上线/)
+    assert.match(reconnectCard.html, /单一总群/)
+    assert.equal(reconnectCard.reply_markup, undefined)
 
     await returning.handler.handleStart(returning.makeCtx())
     assert.match(returning.lastHtml(), /12 个会话 · 10 个话题 · 2 项黑名单/)

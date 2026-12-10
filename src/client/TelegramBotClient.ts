@@ -1282,11 +1282,11 @@ export class TelegramBotClient extends AbstractClient {
         })
     }
 
-    public async notifyWechatLoginSuccess(chatId: number): Promise<void> {
+    public async notifyWechatLoginSuccess(chatId: number, options?: {interactive?: boolean}): Promise<void> {
         if (!chatId || !this.client?.telegram) return
         if (typeof TelegramOnboardingHandler === 'function') {
             try {
-                const card = await this.getOnboardingHandler().renderWechatLoginReadyCard()
+                const card = await this.getOnboardingHandler().renderWechatLoginReadyCard(options)
                 const delivered = await deliverRichCard({
                     chat: {id: chatId, type: 'private'},
                     telegram: this.client.telegram,
@@ -6494,6 +6494,7 @@ export class TelegramBotClient extends AbstractClient {
                 throw error
             })
         const loginPromptTimeoutMs = 5 * 60 * 1000
+        let interactiveLogin = false
         const authParams: UserAuthParams = {
             onError: async (err: Error): Promise<boolean> => {
                 // If the Bot cannot deliver a prompt, do not spin in GramJS's flow.
@@ -6501,8 +6502,9 @@ export class TelegramBotClient extends AbstractClient {
                 this.logger.error('认证错误:', err)
                 return false
             },
-            phoneNumber: async () =>
-                new Promise((resolve, reject) => {
+            phoneNumber: async () => {
+                interactiveLogin = true
+                return new Promise((resolve, reject) => {
                     sendPrompt(this.chatId, this.i18n.t('auth.phone_number')).then(res => {
                         this.waitInputCommand = 'phoneNumber'
                         const started = Date.now()
@@ -6522,9 +6524,11 @@ export class TelegramBotClient extends AbstractClient {
                         }, 1000)
                         intervalId.unref?.()
                     }, reject)
-                }),
-            password: async () =>
-                new Promise((resolve, reject) => {
+                })
+            },
+            password: async () => {
+                interactiveLogin = true
+                return new Promise((resolve, reject) => {
                     sendPrompt(this.chatId, this.i18n.t('auth.password')).then(res => {
                         this.waitInputCommand = 'password'
                         const started = Date.now()
@@ -6544,9 +6548,11 @@ export class TelegramBotClient extends AbstractClient {
                         }, 1000)
                         intervalId.unref?.()
                     }, reject)
-                }),
-            phoneCode: async () =>
-                new Promise((resolve, reject) => {
+                })
+            },
+            phoneCode: async () => {
+                interactiveLogin = true
+                return new Promise((resolve, reject) => {
                     sendPrompt(this.chatId, `<b>${FormatUtils.escapeHtml(this.i18n.t('auth.verification_code_2'))}</b>\n\n<code>______</code>`, {
                         parse_mode: 'HTML',
                         reply_markup: {
@@ -6591,11 +6597,14 @@ export class TelegramBotClient extends AbstractClient {
                         }, 1000)
                         intervalId.unref?.()
                     }, reject)
-                }),
+                })
+            },
         }
         if (await userClient.login(authParams)) {
             this.refreshDisplayMembership()
-            void this.client.telegram.sendMessage(this.chatId, this.i18n.t('login.success')).catch(() => undefined)
+            if (interactiveLogin) {
+                void this.client.telegram.sendMessage(this.chatId, this.i18n.t('login.success')).catch(() => undefined)
+            }
             this.loginWechatClient()
         }
     }

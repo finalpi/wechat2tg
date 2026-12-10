@@ -355,11 +355,12 @@ export class TelegramOnboardingHandler {
 
     /**
      * Post-WeChat-login completion card:
-     * - For brand-new users who bypassed /start via /login directly (onboardingCompleted=false & 0 bindings),
-     *   presents quick 1-tap mode selection buttons right on the welcome card!
-     * - For already-configured users, renders a clean concise "WeChat Connected" summary card.
+     * - Brand-new users (onboardingCompleted=false & 0 bindings): full 1-tap mode selection card.
+     * - Already-configured users after interactive QR re-login (interactive=true): concise welcome card with quick actions.
+     * - Automatic session reconnect on container restart (interactive=false): quiet 1-line status without repeating buttons.
      */
-    async renderWechatLoginReadyCard() {
+    async renderWechatLoginReadyCard(options: {interactive?: boolean} = {}) {
+        const interactive = options.interactive !== false
         const cfg = await this.host.getConfig()
         const en = cfg.language === 'en-US'
         const mode = await this.host.getEffectiveForumMode()
@@ -399,6 +400,13 @@ export class TelegramOnboardingHandler {
                 ],
             ]
             return {html: lines.join('\n'), reply_markup: {inline_keyboard: keyboard}}
+        }
+
+        if (!interactive) {
+            const html = en
+                ? `🟢 <b>Service reconnected</b> · WeChat &amp; Telegram online (${FormatUtils.escapeHtml(modeShort(mode, true))})`
+                : `🟢 <b>服务已重新上线</b> · 微信与 Telegram 已恢复连接（${FormatUtils.escapeHtml(modeShort(mode, false))}）`
+            return {html}
         }
 
         const lines = en
