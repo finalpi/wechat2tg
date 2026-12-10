@@ -36,6 +36,7 @@ import {
 } from '../util/TelegramRichCard'
 import {buildRichStatusCardHtml, buildRichTableCardHtml, type RichTableRow} from '../util/TelegramRichBlocks'
 import {installBotUiEmojiOnTelegraf, runWithRawWechatContent, setBotUiEmojiEnabled} from '../util/BotUiEmoji'
+import {setCollapseConsecutiveSenderEnabled, TelegramSenderStreak} from '../util/TelegramSenderStreak'
 import {TelegramEmojiProbe} from '../util/TelegramEmojiProbe'
 import {handleTelegramDisplayCommand} from '../util/TelegramDisplayCommand'
 import {Message} from '../entity/Message'
@@ -229,8 +230,15 @@ export class TelegramBotClient extends AbstractClient {
         const configuration = await this.configurationService.getConfig()
         this.chatId = configuration.chatId
         setBotUiEmojiEnabled(configuration.botUiEmoji !== false)
+        setCollapseConsecutiveSenderEnabled(configuration.collapseConsecutiveSender !== false)
         const bot: Telegraf = this.client
         installBotUiEmojiOnTelegraf(bot)
+        bot.use((ctx, next) => {
+            if (ctx.chat?.id && ctx.message) {
+                this.resetSenderStreak(ctx.chat.id, getTelegramThreadId(ctx.message))
+            }
+            return next()
+        })
         bot.catch((err, ctx) => {
             this.logger.error('Telegram Bot 处理更新时发生错误:', safeErrorDetails(err), {
                 updateType: ctx?.updateType,
@@ -411,6 +419,7 @@ export class TelegramBotClient extends AbstractClient {
                     if(sent){
                         stored.tgBotMsgId = sent.message_id
                         await this.messageService.createOrUpdate(stored)
+                        this.recordDeliveredSender(message)
                         return {success:true}
                     }
                 }
@@ -467,6 +476,7 @@ export class TelegramBotClient extends AbstractClient {
         if(!Number.isSafeInteger(id) || id <= 0){this.currentDeliveryUncertain = true;return false}
         stored.tgBotMsgId = id
         await this.messageService.createOrUpdate(stored)
+        this.recordDeliveredSender(message)
         return true
     }
 
@@ -605,6 +615,43 @@ export class TelegramBotClient extends AbstractClient {
         this.telegramNextSendAtByChat.set(chatKey, now + chatInterval)
     }
 
+    private senderStreak?: TelegramSenderStreak
+
+    private getSenderStreak(): TelegramSenderStreak | undefined {
+        if (!this.senderStreak && typeof TelegramSenderStreak === 'function') {
+            this.senderStreak = new TelegramSenderStreak()
+        }
+        return this.senderStreak
+    }
+
+    private shouldCollapseSender(message: BaseMessage): boolean {
+        const streak = this.getSenderStreak()
+        if (!streak || !message.chatId) return false
+        return streak.shouldCollapse({
+            chatId: message.chatId,
+            threadId: message.threadId,
+            senderId: message.senderId,
+            senderHeader: message.sender,
+            isReply: Boolean(message.param?.reply_id),
+        })
+    }
+
+    private recordDeliveredSender(message: BaseMessage): void {
+        const streak = this.getSenderStreak()
+        if (!streak || !message.chatId) return
+        streak.record({
+            chatId: message.chatId,
+            threadId: message.threadId,
+            senderId: message.senderId,
+            senderHeader: message.sender,
+        })
+    }
+
+    private resetSenderStreak(chatId: number | undefined, threadId?: number): void {
+        if (chatId === undefined) return
+        this.getSenderStreak()?.reset(chatId, threadId)
+    }
+
     private createMessageEntity(message: BaseMessage): Message {
         const messageEntity = new Message()
         messageEntity.chatId = message.chatId
@@ -638,10 +685,13 @@ export class TelegramBotClient extends AbstractClient {
 
             const inlineKeyboard = button ? [button] : message.param?.inline_keyboard
             const fileSize = message.file.fileSize ?? message.file.file.length
-            const fileCaption = message.file.caption ?? message.sender
+            const isSticker = String(message.file.sendType) === 'sticker' || message.source_type === 'emoji'
+            const suppressSender = !isSticker && message.file.caption === undefined && this.shouldCollapseSender(message)
+            const displaySender = suppressSender ? '' : message.sender
+            const fileCaption = message.file.caption ?? displaySender
             const shouldUseTelegramApiForLargeFile = ['document', 'video', 'audio'].includes(message.file.sendType) && (Boolean(message.file.filePath) || fileSize > TELEGRAM_BOT_API_UPLOAD_LIMIT)
             const msgRes = await runWithRawWechatContent(() => shouldUseTelegramApiForLargeFile
-                ? this.sendLargeDocumentViaTelegramApi(message)
+                ? this.sendLargeDocumentViaTelegramApi(message, fileCaption)
                 : this.sendTelegramRequest(message.chatId, () => this.messageSender.sendFile(message.chatId, {
                     buff: message.file.file,
                     filename: message.file.fileName,
@@ -666,9 +716,14 @@ export class TelegramBotClient extends AbstractClient {
 
             messageEntity.tgBotMsgId = parseInt(msgRes.message_id + '')
             await this.messageService.createOrUpdate(messageEntity)
+            if (isSticker) {
+                this.resetSenderStreak(message.chatId, message.threadId)
+            } else if (!message.param?.telegramUploadNoticeMessageId && !message.param?.editMessageId) {
+                this.recordDeliveredSender(message)
+            }
             if (autoTencent) {
                 // Detached edits are not part of the delivered audio's retry attempt.
-                const append = () => this.appendTranscript(message, messageEntity.tgBotMsgId,button)
+                const append = () => this.appendTranscript(message, messageEntity.tgBotMsgId, button, displaySender)
                 void (this.telegramSendAttempt ? this.telegramSendAttempt.exit(append) : append())
             }
             return {success: true}
@@ -687,11 +742,13 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     /** Runs after the audio is delivered; failure only leaves the caption unchanged. */
-    private async appendTranscript(message: BaseMessage, messageId: number,button?:ReturnType<typeof wechatVoiceButton>): Promise<void> {
+    private async appendTranscript(message: BaseMessage, messageId: number, button?: ReturnType<typeof wechatVoiceButton>, displaySender?: string): Promise<void> {
         try {
             const text = await SpeechService.getInstance().getTranscript(message.file.file)
             if (!text) return
-            const caption = splitTelegramHtml(`${message.sender}\n${FormatUtils.escapeHtml(text)}`,1024)[0]
+            const header = displaySender !== undefined ? displaySender : message.sender
+            const body = header ? `${header}\n${FormatUtils.escapeHtml(text)}` : FormatUtils.escapeHtml(text)
+            const caption = splitTelegramHtml(body, 1024)[0]
             await runWithRawWechatContent(() => this.sendTelegramRequest(message.chatId, () => this.messageSender.editAudio(message.chatId, messageId, caption,button ? {inline_keyboard:[button]} : undefined)))
         } catch {
             // Do not log audio, transcript text, or Axios errors containing private request bodies.
@@ -699,7 +756,7 @@ export class TelegramBotClient extends AbstractClient {
         }
     }
 
-    private async sendLargeDocumentViaTelegramApi(message: BaseMessage): Promise<{ message_id: string | number, editedInPlace?: boolean }> {
+    private async sendLargeDocumentViaTelegramApi(message: BaseMessage, overrideCaption?: string): Promise<{ message_id: string | number, editedInPlace?: boolean }> {
         const botMTPClient = TelegramBotClient.getSpyClient('botMTPClient')
         if (!botMTPClient?.hasLogin || !botMTPClient?.client) {
             throw new Error('Telegram API client not logged in')
@@ -716,7 +773,7 @@ export class TelegramBotClient extends AbstractClient {
 
         try {
             const inputPeer = await botMTPClient.client.getInputEntity(message.chatId)
-            const largeCaption = message.file.caption ?? message.sender
+            const largeCaption = overrideCaption ?? message.file.caption ?? message.sender
             const isStreamingVideo = message.file.sendType === 'video' && Boolean(message.file.supportsStreaming)
             const result = await this.sendTelegramRequest(message.chatId, () => sendTelegramHtml(message.chatId,largeCaption,config.WECHAT_CUSTOM_EMOJI_ENABLED,1024,caption=>this.runTelegramUploadWithTimeout(
                 fileName,
@@ -1133,6 +1190,7 @@ export class TelegramBotClient extends AbstractClient {
 
             messageEntity.tgBotMsgId = parseInt(msgRes.message_id + '')
             await this.messageService.createOrUpdate(messageEntity)
+            this.resetSenderStreak(message.chatId, message.threadId)
             return true
         } catch (e) {
             await this.dealException(e, message)
@@ -1178,6 +1236,7 @@ export class TelegramBotClient extends AbstractClient {
 
             messageEntity.tgBotMsgId = parseInt(msgRes.message_id + '')
             await this.messageService.createOrUpdate(messageEntity)
+            this.resetSenderStreak(message.chatId, message.threadId)
             return true
         } catch (e) {
             await this.dealException(e, message)
@@ -1476,6 +1535,7 @@ export class TelegramBotClient extends AbstractClient {
             this.chatId = config.chatId
             this.config = config
             setBotUiEmojiEnabled(config.botUiEmoji !== false)
+            setCollapseConsecutiveSenderEnabled(config.collapseConsecutiveSender !== false)
             // 设置语言
             if (config.language) {
                 this.i18n.setLanguage(config.language)
@@ -1930,6 +1990,9 @@ export class TelegramBotClient extends AbstractClient {
             const config = await this.configurationService.getConfig()
             config[booleanKey] = !config[booleanKey]
             await this.configurationService.saveConfig(config)
+            if (booleanKey === 'collapseConsecutiveSender' && !config.collapseConsecutiveSender) {
+                this.senderStreak?.clear()
+            }
             if (booleanKey === 'autoArchive' && config.autoArchive) {
                 TelegramAutoArchiveService.triggerActiveSweep()
             }
@@ -6776,9 +6839,12 @@ export class TelegramBotClient extends AbstractClient {
         if ((!message.threadId || message.threadId === 1) && await this.bindGroupService.isManagedForum(targetChatId)) return false
 
         // 在这里进行格式化，如果格式化失败会抛出异常，在保存数据库之前被捕获
+        const isEditingNotice = Boolean(message.param?.telegramUploadNoticeMessageId)
+        const suppressSender = !isEditingNotice && this.shouldCollapseSender(message)
+        const displaySender = suppressSender ? '' : message.sender
         let chunks: string[]
         try {
-            const formatted = FormatUtils.transformIdentityBodyStr(config.MESSAGE_DISPLAY, message.sender, message.content, message.memberName)
+            const formatted = FormatUtils.transformIdentityBodyStr(config.MESSAGE_DISPLAY, displaySender, message.content, message.memberName)
             const html = renderWechatCustomEmojiHtml(formatted, config.WECHAT_CUSTOM_EMOJI_ENABLED, undefined, targetChatId)
             chunks = splitTelegramHtml(html, 4096)
             if (!chunks.length) chunks = [html]
@@ -6886,6 +6952,9 @@ export class TelegramBotClient extends AbstractClient {
         if (newMsg && success) {
             messageEntity.tgBotMsgId = parseInt(newMsg.message_id + '')
             await this.messageService.createOrUpdate(messageEntity)
+            if (!isEditingNotice) {
+                this.recordDeliveredSender(message)
+            }
             if (message.param?.nestedChatHistories?.length || message.param?.chatHistoryAttachments?.length) {
                 try {
                     await this.attachChatHistoryButtons(

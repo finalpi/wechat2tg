@@ -1,0 +1,164 @@
+/* eslint-disable @typescript-eslint/no-var-requires */
+const {test} = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const vm = require('node:vm')
+const {
+  TelegramSenderStreak,
+  isCollapseConsecutiveSenderEnabled,
+  setCollapseConsecutiveSenderEnabled,
+} = require('../dist/util/TelegramSenderStreak')
+const {FormatUtils} = require('../dist/util/FormatUtils')
+
+test('TelegramSenderStreak collapses consecutive messages from the same sender and re-shows on change, reply, reset, timeout, day change, or toggle', () => {
+  let now = new Date(2026, 11, 10, 10, 28, 0).getTime()
+  const streak = new TelegramSenderStreak({windowMs: 5 * 60 * 1000, now: () => now})
+  const senderA = '<a href="https://wx.invalid">新加坡</a>'
+  const senderB = '<a href="https://wx.invalid">反贼王</a>'
+
+  try {
+    setCollapseConsecutiveSenderEnabled(true)
+    assert.equal(isCollapseConsecutiveSenderEnabled(), true)
+
+    // 1st message from A -> show name
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_a', senderHeader: senderA}), false)
+    streak.record({chatId: -100, senderId: 'wx_a', senderHeader: senderA})
+
+    // 2nd & 3rd consecutive messages from A within 5 min -> collapse
+    now += 30_000
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_a', senderHeader: senderA}), true)
+    streak.record({chatId: -100, senderId: 'wx_a', senderHeader: senderA})
+
+    now += 30_000
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_a', senderHeader: senderA}), true)
+
+    // Different topic in same forum is isolated -> must show name
+    assert.equal(streak.shouldCollapse({chatId: -100, threadId: 77, senderId: 'wx_a', senderHeader: senderA}), false)
+
+    // Reply message -> must show name even for same sender
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_a', senderHeader: senderA, isReply: true}), false)
+
+    // Different sender B -> must show name
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_b', senderHeader: senderB}), false)
+    streak.record({chatId: -100, senderId: 'wx_b', senderHeader: senderB})
+
+    // Next message from B collapses; switching back to A shows name again
+    now += 10_000
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_b', senderHeader: senderB}), true)
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_a', senderHeader: senderA}), false)
+
+    // Incoming Telegram user message resets streak -> next B shows name again
+    streak.reset(-100)
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_b', senderHeader: senderB}), false)
+    streak.record({chatId: -100, senderId: 'wx_b', senderHeader: senderB})
+
+    // Nickname/header change for same senderId -> re-shows updated name
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_b', senderHeader: '<a href="https://wx.invalid">反贼王新名</a>'}), false)
+
+    // After 5-minute window expires -> re-shows name
+    now += 5 * 60 * 1000 + 1
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_b', senderHeader: senderB}), false)
+    streak.record({chatId: -100, senderId: 'wx_b', senderHeader: senderB})
+
+    // Across calendar midnight even within 5 minutes -> re-shows name
+    now = new Date(2026, 11, 10, 23, 59, 30).getTime()
+    streak.record({chatId: -100, senderId: 'wx_b', senderHeader: senderB})
+    now = new Date(2026, 11, 11, 0, 0, 15).getTime()
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_b', senderHeader: senderB}), false)
+
+    // Runtime toggle off immediately disables collapsing
+    streak.record({chatId: -100, senderId: 'wx_b', senderHeader: senderB})
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_b', senderHeader: senderB}), true)
+    setCollapseConsecutiveSenderEnabled(false)
+    assert.equal(streak.shouldCollapse({chatId: -100, senderId: 'wx_b', senderHeader: senderB}), false)
+  } finally {
+    setCollapseConsecutiveSenderEnabled(true)
+  }
+})
+
+test('TelegramBotClient hides repeated sender names on consecutive messages while preserving full sender in DB', async () => {
+  const sentTexts = []
+  const sentFiles = []
+  const savedEntities = []
+  const noop = () => undefined
+  const deps = {
+    telegraf: {Markup: {button: {callback: (t, d) => ({text: t, callback_data: d})}}},
+    'telegraf/filters': {message: name => name},
+    '../base/BaseClient': {AbstractClient: class {static getSpyClient() {return {hasLogin: false}}}},
+    '../util/TelegramTopicUtils': require('../dist/util/TelegramTopicUtils'),
+    '../util/TelegramTextUtils': require('../dist/util/TelegramTextUtils'),
+    '../util/FormatUtils': {FormatUtils},
+    '../util/WechatCustomEmoji': {splitTelegramHtml: html => [html]},
+    '../util/TelegramPresentation': {renderTelegramHtml: html => html, telegramDisplay: {allows: () => false}},
+    '../util/MessageTemplates': require('../dist/util/MessageTemplates'),
+    '../util/BotUiEmoji': require('../dist/util/BotUiEmoji'),
+    '../util/TelegramSenderStreak': require('../dist/util/TelegramSenderStreak'),
+    '../util/SafeError': require('../dist/util/SafeError'),
+    '../config': {config: {MESSAGE_DISPLAY: '#[identity]#[br]#[body]', WECHAT_CUSTOM_EMOJI_ENABLED: false}},
+    '../entity/Message': {Message: class {}},
+    entities: require('entities'),
+  }
+  const exports = {}
+  vm.runInNewContext(
+    fs.readFileSync(path.join(__dirname, '../dist/client/TelegramBotClient.js'), 'utf8'),
+    {exports, process: {env: {WEBUI_ENABLED: 'false'}}, Buffer, setTimeout, clearTimeout, console, require: name => deps[name] || {}},
+    {filename: 'TelegramBotClient.js'},
+  )
+  const {TelegramBotClient} = exports
+  const client = Object.create(TelegramBotClient.prototype)
+  Object.assign(client, {
+    logger: {debug: noop, info: noop, warn: noop, error: noop},
+    bindGroupService: {isManagedForum: async () => false},
+    configurationService: {getConfig: async () => ({autoTranscript: false})},
+    messageService: {createOrUpdate: async entity => {savedEntities.push({...entity}); return entity}},
+    messageBufferService: {textProgress: async () => undefined},
+    sendTelegramRequest: async (_chatId, fn) => fn(),
+    messageSender: {
+      sendText: async (_chatId, text) => {sentTexts.push(text); return {message_id: sentTexts.length}},
+      sendFile: async (_chatId, file) => {sentFiles.push(file.caption); return {message_id: 100 + sentFiles.length}},
+    },
+  })
+
+  const senderA = '<a href="https://wx.invalid">新加坡</a>'
+  const senderB = '<a href="https://wx.invalid">反贼王</a>'
+  const makeMsg = (id, senderId, sender, content, extra = {}) => ({
+    id, chatId: -100123, wxId: 'room@chatroom', conversationWxId: 'room@chatroom',
+    senderId, sender, memberName: 'name', content, type: 0, ...extra,
+  })
+
+  try {
+    setCollapseConsecutiveSenderEnabled(true)
+    // A sends 3 consecutive texts: only 1st shows sender name
+    await client.sendTextMsgSynchronously(makeMsg('1', 'wx_a', senderA, 'test'))
+    await client.sendTextMsgSynchronously(makeMsg('2', 'wx_a', senderA, '1'))
+    await client.sendTextMsgSynchronously(makeMsg('3', 'wx_a', senderA, '2'))
+    // A sends a photo right after: caption also hides repeated sender
+    await client.sendFileMessage(
+      makeMsg('4', 'wx_a', senderA, '', {type: 1, file: {fileName: 'a.jpg', file: Buffer.from('img'), sendType: 'photo'}}),
+      {wxMsgId: '4', sender: senderA},
+    )
+    // B speaks: sender name reappears
+    await client.sendTextMsgSynchronously(makeMsg('5', 'wx_b', senderB, 'hi'))
+    // B sends a second message: collapses
+    await client.sendTextMsgSynchronously(makeMsg('6', 'wx_b', senderB, 'again'))
+    // Owner speaks in Telegram (resets streak) -> next B message shows name again
+    client.resetSenderStreak(-100123)
+    await client.sendTextMsgSynchronously(makeMsg('7', 'wx_b', senderB, 'after owner'))
+
+    assert.deepEqual(sentTexts, [
+      `${senderA}\ntest`,
+      '1',
+      '2',
+      `${senderB}\nhi`,
+      'again',
+      `${senderB}\nafter owner`,
+    ])
+    assert.deepEqual(sentFiles, [''])
+    // DB entities always keep full sender metadata (never blanked)
+    assert.equal(savedEntities.find(e => e.wxMsgId === '2').sender, senderA)
+    assert.equal(savedEntities.find(e => e.wxMsgId === '6').sender, senderB)
+  } finally {
+    setCollapseConsecutiveSenderEnabled(true)
+  }
+})

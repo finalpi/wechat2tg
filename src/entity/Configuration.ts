@@ -67,6 +67,12 @@ export class Configuration {
     })
     botUiEmoji: boolean
 
+    // 连续同一发言人消息隐藏重复名称（仅首条展示，换人或隔段再显示；运行时动态生效）
+    @Column({
+        default: true
+    })
+    collapseConsecutiveSender: boolean
+
     // 超过 7 天无新消息自动归档微信绑定群（默认关闭，运行时生效）
     @Column({
         default: false

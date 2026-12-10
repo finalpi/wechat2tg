@@ -4,6 +4,7 @@ import {AppDataSource} from '../data-sourse'
 import {Settings} from '../entity/Settings'
 import I18n from '../i18n'
 import {setBotUiEmojiEnabled} from '../util/BotUiEmoji'
+import {setCollapseConsecutiveSenderEnabled} from '../util/TelegramSenderStreak'
 
 export class ConfigurationService {
     private configurationRepository = ConfigurationRepository.getInstance()
@@ -32,6 +33,7 @@ export class ConfigurationService {
     async getConfig(): Promise<Configuration> {
         const cfg = await this.configurationRepository.getOne()
         setBotUiEmojiEnabled(cfg?.botUiEmoji !== false)
+        setCollapseConsecutiveSenderEnabled(cfg?.collapseConsecutiveSender !== false)
         return cfg
     }
 
@@ -67,6 +69,9 @@ export class ConfigurationService {
         // Bot 界面与按钮展示 Emoji（运行时动态生效）
         this.setBooleanOptions(settingMap, 'botUiEmoji', config.botUiEmoji !== false, this.i18n.t('settings.bot_ui_emoji'))
 
+        // 连续同一发言人隐藏重复名称（运行时动态生效）
+        this.setBooleanOptions(settingMap, 'collapseConsecutiveSender', config.collapseConsecutiveSender !== false, this.i18n.t('settings.collapse_consecutive_sender'))
+
         // 7 天无消息自动归档（默认关闭，运行时动态生效）
         this.setBooleanOptions(settingMap, 'autoArchive', Boolean(config.autoArchive), this.i18n.t('settings.auto_archive'))
 
@@ -87,6 +92,7 @@ export class ConfigurationService {
     async saveConfig(config: Configuration) {
         const saved = await this.configurationRepository.updateConfig(config)
         setBotUiEmojiEnabled(saved?.botUiEmoji !== false)
+        setCollapseConsecutiveSenderEnabled(saved?.collapseConsecutiveSender !== false)
         return saved
     }
 }
