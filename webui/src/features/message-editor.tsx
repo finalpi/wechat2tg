@@ -34,11 +34,19 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
   const readCaret = () => element.current && editorSelection(element.current) || caret.current
   useImperativeHandle(forwardedRef, () => ({
     get element() {return element.current},
-    focus: () => element.current?.focus(),
+    focus: () => {
+      if (element.current && element.current.ownerDocument.activeElement !== element.current) {
+        element.current.focus()
+      }
+    },
     setSelectionRange: (start, end) => {
       if (composing.current) return
       caret.current = {start, end}
-      if (element.current) setEditorSelection(element.current, start, end)
+      const root = element.current
+      if (!root) return
+      const current = editorSelection(root)
+      if (current && current.start === start && current.end === end) return
+      setEditorSelection(root, start, end)
     },
     get selectionStart() {return readCaret().start},
     get selectionEnd() {return readCaret().end},
@@ -69,6 +77,12 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
   const changed = () => {
     const root = element.current
     if (!root) return
+    if (latest.current.disabled) {
+      if (!composing.current && editorText(root) !== latest.current.value) {
+        renderEditor(root, latest.current.value)
+      }
+      return
+    }
     // During IME composition (Chinese/Japanese/Korean pinyin input), never trigger React state
     // updates or DOM rewrites; only hide the placeholder immediately until compositionend commits.
     if (composing.current) {
@@ -88,15 +102,27 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
     }
     props.onChange(value, selection.start, selection.end)
   }
+  // Keep contentEditable permanently true: toggling contentEditable false->true during send
+  // tears down the Windows TSF/IME context in Chromium, causing the next typed key to bypass
+  // the IME (e.g. typing "ok" produces literal "o" + underlined "ok"). Enforce disabled via
+  // beforeinput/keydown/paste/cut/drop guards instead.
   return <div ref={element} id="message-body" role={props.group ? 'combobox' : 'textbox'} aria-label="消息内容" aria-multiline="true" aria-disabled={props.disabled}
     aria-autocomplete={props.group ? 'list' : undefined} aria-haspopup={props.group ? 'listbox' : undefined}
     aria-expanded={props.group ? props.expanded : undefined} aria-controls={props.controls} aria-activedescendant={props.activeDescendant}
-    contentEditable={!props.disabled} suppressContentEditableWarning data-placeholder="输入消息…" data-empty={composing.current ? 'false' : String(!props.value)}
+    contentEditable suppressContentEditableWarning data-placeholder="输入消息…" data-empty={composing.current ? 'false' : String(!props.value)}
     title="Enter 发送 · Shift + Enter 换行" spellCheck={false}
     className={cn('wx-scroll relative min-h-[44px] md:min-h-[72px] w-full overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-transparent px-0 py-1 text-[15px] leading-[1.6] text-foreground outline-none md:text-[14.5px]',
       'before:pointer-events-none before:absolute before:text-muted-foreground/70 data-[empty=true]:before:content-[attr(data-placeholder)]', props.disabled && 'cursor-not-allowed opacity-50')}
+    onBeforeInput={event => {if (props.disabled) event.preventDefault()}}
+    onDrop={event => {if (props.disabled) event.preventDefault()}}
     onInput={changed}
-    onKeyDown={props.onKeyDown}
+    onKeyDown={event => {
+      if (props.disabled) {
+        if (!['Tab', 'Escape'].includes(event.key)) event.preventDefault()
+        return
+      }
+      props.onKeyDown(event)
+    }}
     onCompositionStart={() => {composing.current = true; props.onCompositionStart()}}
     onCompositionEnd={() => {composing.current = false; props.onCompositionEnd(); changed()}}
     onCopy={event => {
@@ -117,8 +143,9 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
       props.onChange(value, selection.start, selection.start)
     }}
     onPaste={event => {
+      if (props.disabled) {event.preventDefault(); return}
       props.onPaste(event)
-      if (event.defaultPrevented || props.disabled) return
+      if (event.defaultPrevented) return
       event.preventDefault()
       const selection = readCaret(), current = element.current!
       const available = 4000 - props.value.length + selection.end - selection.start
