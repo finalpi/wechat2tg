@@ -2,7 +2,7 @@
 const {test} = require('node:test'),assert = require('node:assert/strict')
 const fs = require('node:fs'),os = require('node:os'),path = require('node:path'),{createHash} = require('node:crypto')
 const {SettingsDatabase,openStartupSettings} = require('../dist/webui/settings-db')
-const {botPostgresDsn} = require('../dist/DatabaseOptions')
+const {BOT_TABLES,botPostgresDsn} = require('../dist/DatabaseOptions')
 const {migrateBotToPostgres,migrateExistingPostgresStores} = require('../dist/BotPostgresMigration')
 const {createBotDataSource} = require('../dist/BotDataSource')
 const {BindGroup} = require('../dist/entity/BindGroup')
@@ -37,9 +37,12 @@ test('the automatic migration switch alone does not enable PostgreSQL',async t=>
 test('the optional PostgreSQL driver leaves SQLite column types unchanged',async()=>{
   const sqlite = await createBotDataSource(undefined,true,':memory:').initialize()
   try {
-    for(const name of ['configuration','bind_group','message','official_account_forum','official_account_topic']){
+    for(const name of ['configuration','bind_group','message','official_account_forum','official_account_topic','chat_forum','chat_topic']){
       const columns = await sqlite.query(`PRAGMA table_info(${name})`)
       assert.equal(columns.find(column=>column.name === 'chatId').type.toLowerCase(),'integer')
+    }
+    for(const meta of sqlite.entityMetadatas){
+      assert.ok(BOT_TABLES.includes(meta.tableName), `Entity table "${meta.tableName}" must be listed in BOT_TABLES so PostgreSQL startup accepts it`)
     }
   } finally {await sqlite.destroy()}
 })

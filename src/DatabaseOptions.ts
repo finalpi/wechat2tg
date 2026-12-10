@@ -2,7 +2,17 @@ import type {PostgresConnectionOptions} from 'typeorm/driver/postgres/PostgresCo
 
 export const APP_DATABASE = 'storage/db/wx2tg.db'
 export const BOT_SETTINGS_LOCK = 0x7778327467
-export const BOT_TABLES = ['app_settings','configuration','bind_group','message','official_account_forum','official_account_topic'] as const
+export const BOT_TABLES = [
+    'app_settings',
+    'configuration',
+    'bind_group',
+    'message',
+    'official_account_forum',
+    'official_account_topic',
+    'chat_forum',
+    'chat_topic',
+    'blacklist',
+] as const
 export const BOT_DATABASE_ERRORS:Record<string,string> = {
     BOT_PG_INVALID_DSN:'BOT_POSTGRES_DSN 必须是包含数据库名的 PostgreSQL URL。',
     BOT_PG_MIGRATION_REQUIRED:'检测到旧 Bot SQLite 数据。请先停止 Bot 并运行 node dist/settings-cli.js --migrate-postgres。',
