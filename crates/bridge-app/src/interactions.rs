@@ -106,6 +106,7 @@ pub fn render_settings_keyboard(cfg: &BotRuntimeConfig) -> InlineKeyboardMarkup 
         rows: vec![
             toggle("接收公众号消息", cfg.receive_public_account, "receive_public_account"),
             toggle("公众号仅接收通知消息", cfg.only_receive_official_notify, "only_receive_official_notify"),
+            toggle("公众号 Topics 模式", cfg.forum_topics_mode != "off", "forum_topics_mode"),
             toggle("转发自己在微信发送的消息", cfg.self_message, "self_message"),
             toggle("连续同人消息折叠名称", cfg.collapse_consecutive_sender, "collapse_consecutive_sender"),
             toggle("Bot 界面展示 Emoji", cfg.bot_ui_emoji, "bot_ui_emoji"),
@@ -127,6 +128,14 @@ pub fn apply_settings_toggle(cfg: &mut BotRuntimeConfig, key: &str) -> Option<&'
         "only_receive_official_notify" => {
             cfg.only_receive_official_notify = !cfg.only_receive_official_notify;
             Some("公众号仅接收通知消息")
+        }
+        "forum_topics_mode" => {
+            cfg.forum_topics_mode = if cfg.forum_topics_mode == "off" {
+                "official_only".into()
+            } else {
+                "off".into()
+            };
+            Some("公众号 Topics 模式")
         }
         "self_message" => {
             cfg.self_message = !cfg.self_message;

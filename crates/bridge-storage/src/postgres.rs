@@ -599,7 +599,13 @@ impl BridgeStore for PostgresStore {
                 let res = sqlx::query(
                     "INSERT INTO wechat2tg_rs.bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8)
-                     ON CONFLICT (wxid) DO NOTHING",
+                     ON CONFLICT (wxid) DO UPDATE SET
+                       tg_chat_id = EXCLUDED.tg_chat_id,
+                       tg_topic_id = EXCLUDED.tg_topic_id,
+                       title = EXCLUDED.title,
+                       enabled = EXCLUDED.enabled,
+                       forward_others = EXCLUDED.forward_others,
+                       updated_at = EXCLUDED.updated_at",
                 )
                 .bind(&wxid)
                 .bind(chat_id)
@@ -634,7 +640,13 @@ impl BridgeStore for PostgresStore {
                 let res = sqlx::query(
                     "INSERT INTO wechat2tg_rs.bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
                      VALUES ($1, $2, $3, $4, FALSE, $5, $6, '', $7)
-                     ON CONFLICT (wxid) DO NOTHING",
+                     ON CONFLICT (wxid) DO UPDATE SET
+                       tg_chat_id = EXCLUDED.tg_chat_id,
+                       tg_topic_id = EXCLUDED.tg_topic_id,
+                       title = EXCLUDED.title,
+                       enabled = EXCLUDED.enabled,
+                       forward_others = EXCLUDED.forward_others,
+                       updated_at = EXCLUDED.updated_at",
                 )
                 .bind(&wxid)
                 .bind(chat_id)
@@ -1066,6 +1078,119 @@ impl BridgeStore for PostgresStore {
         .bind(now)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn get_official_forum_chat_id(&self) -> Result<Option<i64>> {
+        if self.table_exists("official_account_forum").await?
+            && let Some(cid) = sqlx::query_scalar::<_, i64>(
+                "SELECT \"chatId\" FROM public.official_account_forum
+                 WHERE \"chatId\" <> 0 ORDER BY id ASC LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?
+        {
+            return Ok(Some(cid));
+        }
+        if self.table_exists("chat_forum").await?
+            && let Some(cid) = sqlx::query_scalar::<_, i64>(
+                "SELECT \"chatId\" FROM public.chat_forum
+                 WHERE category IN ('official', 'unified') AND \"chatId\" <> 0 LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?
+        {
+            return Ok(Some(cid));
+        }
+        Ok(self
+            .get_kv("official_forum_chat_id")
+            .await?
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|&id| id != 0))
+    }
+
+    async fn save_official_forum_chat_id(&self, chat_id: i64) -> Result<()> {
+        self.set_kv("official_forum_chat_id", &chat_id.to_string())
+            .await?;
+        if self.table_exists("official_account_forum").await? {
+            let existing: Option<i32> = sqlx::query_scalar(
+                "SELECT id FROM public.official_account_forum ORDER BY id ASC LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(id) = existing {
+                let _ = sqlx::query(
+                    "UPDATE public.official_account_forum SET \"chatId\" = $1, \"creationStatus\" = 'ready' WHERE id = $2",
+                )
+                .bind(chat_id)
+                .bind(id)
+                .execute(&self.pool)
+                .await;
+            } else {
+                let _ = sqlx::query(
+                    "INSERT INTO public.official_account_forum (\"chatId\", \"creationStatus\") VALUES ($1, 'ready')",
+                )
+                .bind(chat_id)
+                .execute(&self.pool)
+                .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn is_official_topic_wxid(&self, wxid: &str) -> Result<bool> {
+        if !self.table_exists("official_account_topic").await? {
+            return Ok(false);
+        }
+        let found: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM public.official_account_topic WHERE \"wxId\" = $1 LIMIT 1",
+        )
+        .bind(wxid)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    async fn upsert_official_topic(
+        &self,
+        wxid: &str,
+        chat_id: i64,
+        thread_id: i64,
+        name: &str,
+    ) -> Result<()> {
+        if !self.table_exists("official_account_topic").await? {
+            return Ok(());
+        }
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT \"wxId\" FROM public.official_account_topic WHERE \"wxId\" = $1 LIMIT 1",
+        )
+        .bind(wxid)
+        .fetch_optional(&self.pool)
+        .await?;
+        if existing.is_some() {
+            let _ = sqlx::query(
+                "UPDATE public.official_account_topic
+                 SET \"chatId\" = $1, \"threadId\" = $2, name = $3, status = 'ready'
+                 WHERE \"wxId\" = $4",
+            )
+            .bind(chat_id)
+            .bind(thread_id as i32)
+            .bind(name)
+            .bind(wxid)
+            .execute(&self.pool)
+            .await;
+        } else {
+            let _ = sqlx::query(
+                "INSERT INTO public.official_account_topic (\"wxId\", \"chatId\", \"threadId\", name, \"isReceive\", \"isForwardOthers\", status)
+                 VALUES ($1, $2, $3, $4, TRUE, FALSE, 'ready')",
+            )
+            .bind(wxid)
+            .bind(chat_id)
+            .bind(thread_id as i32)
+            .bind(name)
+            .execute(&self.pool)
+            .await;
+        }
         Ok(())
     }
 

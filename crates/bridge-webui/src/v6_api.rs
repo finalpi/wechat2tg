@@ -1687,6 +1687,7 @@ async fn handle_v6_config_get(
         "autoTranscript": cfg.auto_transcript,
         "autoArchive": cfg.auto_archive,
         "language": cfg.language,
+        "forumTopicsMode": cfg.forum_topics_mode,
         "AI_API_URL": ai_url,
         "AI_API_KEY": "",
         "AI_MODEL": ai_model,
@@ -1708,6 +1709,7 @@ async fn handle_v6_config_get(
         { "key": "deleteTitleNotices", "label": "自动删除群名更改通知", "description": "更新 TG 群名后自动清理系统通知", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "autoTranscript", "label": "语音自动转文字", "description": "自动转写收到的微信语音消息", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "autoArchive", "label": "微信端自动归档同步", "description": "同步归档长期不活跃的对话", "group": "runtime", "type": "boolean", "source": "runtime" },
+        { "key": "forumTopicsMode", "label": "公众号 / 会话 Topics 模式", "description": "控制是否将公众号收敛至 Forum 话题群（official_only / off / split / unified），实时生效", "group": "forward", "type": "select", "options": ["off", "official_only", "split", "unified"], "source": "runtime" },
         { "key": "AI_API_URL", "label": "AI API 地址", "description": "OpenAI 兼容 Base URL（例如 https://api.openai.com/v1），保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
         { "key": "AI_API_KEY", "label": "AI API 密钥", "description": "留空则保留当前已保存的密钥，保存后立即生效", "group": "ai", "type": "password", "source": "runtime" },
         { "key": "AI_MODEL", "label": "AI 模型名称", "description": "用于回复建议、/ai 命令与自动化脚本草稿生成，保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
@@ -1786,6 +1788,11 @@ async fn handle_v6_config_patch(
         if let Some(lang) = map.get("language").and_then(Value::as_str) {
             cfg.language = lang.to_string();
         }
+        if let Some(mode) = map.get("forumTopicsMode").and_then(Value::as_str)
+            && matches!(mode, "off" | "official_only" | "split" | "unified")
+        {
+            cfg.forum_topics_mode = mode.to_string();
+        }
         if let Some(url) = map.get("AI_API_URL").and_then(Value::as_str) {
             let _ = state.store.set_app_setting("ai-api-url", url.trim()).await;
         }
@@ -1829,6 +1836,7 @@ async fn handle_v6_config_patch(
             "autoTranscript": cfg.auto_transcript,
             "autoArchive": cfg.auto_archive,
             "language": cfg.language,
+            "forumTopicsMode": cfg.forum_topics_mode,
             "AI_API_URL": ai_url,
             "AI_API_KEY": "",
             "AI_MODEL": ai_model,

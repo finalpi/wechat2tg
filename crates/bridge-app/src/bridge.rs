@@ -39,7 +39,6 @@ const MAX_RECENT_IDS: usize = 8192;
 const MAX_OUTBOX_ATTEMPTS: i32 = 8;
 const BOT_API_DOWNLOAD_SAFE_BYTES: u64 = 19 * 1024 * 1024;
 const BOT_API_UPLOAD_SAFE_BYTES: usize = 45 * 1024 * 1024;
-const OFFICIAL_FORUM_KV_KEY: &str = "official_forum_chat_id";
 
 pub struct Bridge {
     pub cfg: AppConfig,
@@ -52,7 +51,7 @@ pub struct Bridge {
     pub user_mtproto: Option<UserMtprotoClient>,
     pub media: MediaConverter,
     pub webui_state: Option<Arc<WebUiState>>,
-    runtime_cfg: RwLock<BotRuntimeConfig>,
+    runtime_cfg: Arc<RwLock<BotRuntimeConfig>>,
     sender_streak: TelegramSenderStreak,
     interactions: Mutex<InteractionStore>,
     active_wxid: RwLock<Option<String>>,
@@ -74,12 +73,8 @@ impl Bridge {
         user_mtproto: Option<UserMtprotoClient>,
         media: MediaConverter,
         webui_state: Option<Arc<WebUiState>>,
+        runtime_cfg: Arc<RwLock<BotRuntimeConfig>>,
     ) -> Arc<Self> {
-        let default_rt = BotRuntimeConfig {
-            bot_id,
-            self_message: cfg.forward_self_messages,
-            ..Default::default()
-        };
         Arc::new(Self {
             cfg,
             store,
@@ -91,7 +86,7 @@ impl Bridge {
             user_mtproto,
             media,
             webui_state,
-            runtime_cfg: RwLock::new(default_rt),
+            runtime_cfg,
             sender_streak: TelegramSenderStreak::default(),
             interactions: Mutex::new(InteractionStore::default()),
             active_wxid: RwLock::new(None),
@@ -607,22 +602,38 @@ impl Bridge {
             }
         }
 
-        // Skip official accounts when receive_public_account is off (unless already bound).
-        if msg.conversation_id.starts_with("gh_")
-            && !rt_cfg.receive_public_account
-            && self.store.get_binding_by_wxid(&msg.conversation_id).await?.is_none()
-        {
+        // Skip filehelper unless explicitly enabled, and enforce blacklist.
+        if msg.conversation_id == "filehelper" && !rt_cfg.use_file_helper {
             return Ok(());
         }
-        // When onlyReceiveOfficialNotify is enabled, skip multi-article pushes from official accounts.
-        if msg.conversation_id.starts_with("gh_")
-            && rt_cfg.only_receive_official_notify
-            && matches!(msg.content, MessageContent::OfficialArticles { .. })
+        if let Ok(bl) = self.store.list_blacklist().await
+            && bl.iter().any(|b| b.wxid == msg.conversation_id)
         {
+            debug!(conv = %msg.conversation_id, "conversation is blacklisted; skipping Telegram forward");
             return Ok(());
         }
 
-        let Some(binding) = self.resolve_or_create_binding(&msg).await? else {
+        // Exact v6 official-account filtering (`WechatClient.ts:654-666`):
+        // applies UNCONDITIONALLY regardless of whether an existing binding/topic exists!
+        let is_official = self
+            .is_official_account(self_wxid, &msg.conversation_id, msg.is_room)
+            .await;
+        if is_official && !rt_cfg.receive_public_account {
+            debug!(conv = %msg.conversation_id, "receivePublicAccount=false; skipping official account message");
+            return Ok(());
+        }
+        if is_official
+            && rt_cfg.only_receive_official_notify
+            && !msg.raw_content.contains("<notify_msg")
+        {
+            debug!(conv = %msg.conversation_id, "onlyReceiveOfficialNotify=true; skipping non-notify official message");
+            return Ok(());
+        }
+
+        let Some(binding) = self
+            .resolve_or_create_binding(self_wxid, &msg, is_official, &rt_cfg)
+            .await?
+        else {
             debug!(conv = %msg.conversation_id, "no Telegram binding for conversation; skipping");
             return Ok(());
         };
@@ -1713,49 +1724,154 @@ impl Bridge {
         }
     }
 
-    async fn resolve_or_create_binding(&self, msg: &CanonicalMessage) -> Result<Option<Binding>> {
+    async fn is_official_account(&self, self_wxid: &str, wxid: &str, is_room: bool) -> bool {
+        if is_room || wxid.ends_with("@chatroom") || wxid.ends_with("@openim") {
+            return false;
+        }
+        if wxid.starts_with("gh_")
+            || wxid.contains("@app")
+            || matches!(
+                wxid,
+                "weixin"
+                    | "mphelper"
+                    | "fmessage"
+                    | "medianote"
+                    | "floatbottle"
+                    | "newsapp"
+                    | "qmessage"
+                    | "qqmail"
+                    | "tmessage"
+                    | "weibo"
+            )
+        {
+            return true;
+        }
+        if let Ok(Some(c)) = self.store.get_contact(wxid).await {
+            if c.kind == ContactKind::Official || c.verify_flag.is_some_and(|f| f >= 8) {
+                return true;
+            }
+            if c.verify_flag.is_some() {
+                return false;
+            }
+        }
+        if self.store.is_official_topic_wxid(wxid).await.unwrap_or(false) {
+            return true;
+        }
+        // Non-`wxid_` uncached account (e.g. legacy official alias like `aifaner383402`):
+        // look up VerifyFlag from WeChat once and cache in contacts.
+        if !wxid.starts_with("wxid_")
+            && let Ok((contacts, _)) = self
+                .wx
+                .get_contact_details(self_wxid, &[wxid.to_string()])
+                .await
+            && let Some(c) = contacts.into_iter().next()
+        {
+            let is_off = c.kind == ContactKind::Official || c.verify_flag.is_some_and(|f| f >= 8);
+            let _ = self.store.upsert_contact(&c).await;
+            return is_off;
+        }
+        false
+    }
+
+    fn official_topics_enabled(&self, rt_cfg: &BotRuntimeConfig) -> bool {
+        self.cfg.official_account_forum_enabled || rt_cfg.forum_topics_mode != "off"
+    }
+
+    async fn resolve_or_create_binding(
+        &self,
+        _self_wxid: &str,
+        msg: &CanonicalMessage,
+        is_official: bool,
+        rt_cfg: &BotRuntimeConfig,
+    ) -> Result<Option<Binding>> {
+        let topics_on = self.official_topics_enabled(rt_cfg);
         if let Some(b) = self.store.get_binding_by_wxid(&msg.conversation_id).await? {
-            return Ok(Some(b));
+            // If Official Account Topics mode is active and this official account only has a stale
+            // standalone group binding (`tg_topic_id == None`), upgrade it into the Official Forum Topic.
+            if !(is_official && topics_on && b.tg_topic_id.is_none()) {
+                return Ok(Some(b));
+            }
         }
         let _guard = self.group_create_lock.lock().await;
-        if let Some(b) = self.store.get_binding_by_wxid(&msg.conversation_id).await? {
+        if let Some(b) = self.store.get_binding_by_wxid(&msg.conversation_id).await?
+            && !(is_official && topics_on && b.tg_topic_id.is_none())
+        {
             return Ok(Some(b));
         }
 
-        let (title, avatar_url, is_official) = self
+        let (title, avatar_url, meta_official) = self
             .conversation_meta(&msg.conversation_id, msg.is_room)
             .await;
+        let is_official = is_official || meta_official;
 
-        // 1. Official Account Forum auto-topic (when enabled + User MTProto authorized)
-        if is_official
-            && self.cfg.official_account_forum_enabled
-            && let Some(user_mtp) = &self.user_mtproto
-            && user_mtp.is_authorized().await
-        {
-            match self.ensure_official_forum_chat_id(user_mtp).await {
-                Ok(forum_chat_id) => match user_mtp.create_forum_topic(forum_chat_id, &title).await
-                {
-                    Ok(topic_id) => {
-                        let binding = Binding {
-                            wxid: msg.conversation_id.clone(),
-                            tg_chat_id: forum_chat_id,
-                            tg_topic_id: Some(i64::from(topic_id)),
-                            title,
-                            is_room: false,
-                            enabled: true,
-                            forward_others: false,
-                            avatar_hash: String::new(),
-                            updated_at: Utc::now().timestamp(),
-                        };
-                        self.store.upsert_binding(&binding).await?;
-                        return Ok(Some(binding));
+        // 1. Official Account Forum auto-topic (exact v6 OfficialAccountForumService parity)
+        if is_official && topics_on {
+            if let Some(user_mtp) = &self.user_mtproto
+                && user_mtp.is_authorized().await
+            {
+                match self.ensure_official_forum_chat_id(user_mtp).await {
+                    Ok(forum_chat_id) => {
+                        match user_mtp.create_forum_topic(forum_chat_id, &title).await {
+                            Ok(topic_id) => {
+                                let binding = Binding {
+                                    wxid: msg.conversation_id.clone(),
+                                    tg_chat_id: forum_chat_id,
+                                    tg_topic_id: Some(i64::from(topic_id)),
+                                    title: title.clone(),
+                                    is_room: false,
+                                    enabled: true,
+                                    forward_others: false,
+                                    avatar_hash: String::new(),
+                                    updated_at: Utc::now().timestamp(),
+                                };
+                                self.store.upsert_binding(&binding).await?;
+                                let _ = self
+                                    .store
+                                    .upsert_official_topic(
+                                        &msg.conversation_id,
+                                        forum_chat_id,
+                                        i64::from(topic_id),
+                                        &title,
+                                    )
+                                    .await;
+                                return Ok(Some(binding));
+                            }
+                            Err(err) => {
+                                warn!(%err, wxid = %msg.conversation_id, "failed to create official-account topic");
+                            }
+                        }
                     }
-                    Err(err) => {
-                        warn!(%err, wxid = %msg.conversation_id, "failed to create official-account topic");
-                    }
-                },
-                Err(err) => warn!(%err, "failed to prepare official-account forum"),
+                    Err(err) => warn!(%err, "failed to prepare official-account forum"),
+                }
+            } else if let Ok(Some(forum_chat_id)) = self.store.get_official_forum_chat_id().await
+                && let Ok(topic) = self.tg.create_forum_topic(forum_chat_id, &title).await
+            {
+                let binding = Binding {
+                    wxid: msg.conversation_id.clone(),
+                    tg_chat_id: forum_chat_id,
+                    tg_topic_id: Some(topic.message_thread_id),
+                    title: title.clone(),
+                    is_room: false,
+                    enabled: true,
+                    forward_others: false,
+                    avatar_hash: String::new(),
+                    updated_at: Utc::now().timestamp(),
+                };
+                self.store.upsert_binding(&binding).await?;
+                let _ = self
+                    .store
+                    .upsert_official_topic(
+                        &msg.conversation_id,
+                        forum_chat_id,
+                        topic.message_thread_id,
+                        &title,
+                    )
+                    .await;
+                return Ok(Some(binding));
             }
+            // Do NOT fall through to creating a stray standalone group for an official account
+            // when Official Account Topics mode is enabled; return existing binding if any.
+            return self.store.get_binding_by_wxid(&msg.conversation_id).await;
         }
 
         // 2. Auto-create dedicated Telegram group via User MTProto (parity with original v6)
@@ -1864,15 +1980,23 @@ impl Bridge {
                     c.avatar_url,
                     c.kind == ContactKind::Official,
                 ),
-                None => (wxid.to_string(), String::new(), false),
+                None => (
+                    wxid.to_string(),
+                    String::new(),
+                    wxid.starts_with("gh_") || wxid.contains("@app"),
+                ),
             }
         }
     }
 
     async fn ensure_official_forum_chat_id(&self, user_mtp: &UserMtprotoClient) -> Result<i64> {
-        if let Some(raw) = self.store.get_kv(OFFICIAL_FORUM_KV_KEY).await?
-            && let Ok(chat_id) = raw.parse::<i64>()
+        if let Ok(raw) = std::env::var("OFFICIAL_ACCOUNT_FORUM_CHAT_ID")
+            && let Ok(chat_id) = raw.trim().parse::<i64>()
+            && chat_id != 0
         {
+            return Ok(chat_id);
+        }
+        if let Some(chat_id) = self.store.get_official_forum_chat_id().await? {
             return Ok(chat_id);
         }
         let chat_id = user_mtp
@@ -1882,9 +2006,7 @@ impl Bridge {
                 self.bot_username.as_deref(),
             )
             .await?;
-        self.store
-            .set_kv(OFFICIAL_FORUM_KV_KEY, &chat_id.to_string())
-            .await?;
+        self.store.save_official_forum_chat_id(chat_id).await?;
         Ok(chat_id)
     }
 
@@ -4721,6 +4843,41 @@ impl Bridge {
                     }
                 }
             },
+            "/forum" => {
+                let forum_chat_id = self.store.get_official_forum_chat_id().await.ok().flatten();
+                let mut rt = self.runtime_cfg.write().await;
+                match arg.to_ascii_lowercase().as_str() {
+                    "on" | "official" | "official_only" => {
+                        rt.forum_topics_mode = "official_only".into();
+                        let _ = self.store.save_v6_bot_config(&rt).await;
+                        format!(
+                            "已开启<b>公众号 Topics 模式</b>（<code>official_only</code>）。\nForum 群 ID：<code>{}</code>",
+                            forum_chat_id
+                                .map(|id| id.to_string())
+                                .unwrap_or_else(|| "首次收到公众号消息时自动创建".into())
+                        )
+                    }
+                    "off" => {
+                        rt.forum_topics_mode = "off".into();
+                        let _ = self.store.save_v6_bot_config(&rt).await;
+                        "已关闭数据库中的 <b>公众号 Topics 模式</b>（如环境变量 <code>OFFICIAL_ACCOUNT_TOPICS_ENABLED=true</code> 仍开启，将按环境变量生效）。".into()
+                    }
+                    _ => {
+                        let effective = self.official_topics_enabled(&rt);
+                        format!(
+                            "<b>公众号 Topics 状态</b>\n• 生效状态：{}\n• 配置模式：<code>{}</code>\n• 环境变量：<code>OFFICIAL_ACCOUNT_TOPICS_ENABLED={}</code>\n• 接收公众号消息：{}\n• 仅接收通知：{}\n• Forum 群 ID：<code>{}</code>\n\n用法：<code>/forum on</code> 或 <code>/forum off</code>",
+                            if effective { "开启" } else { "关闭" },
+                            escape_html(&rt.forum_topics_mode),
+                            self.cfg.official_account_forum_enabled,
+                            if rt.receive_public_account { "开启" } else { "关闭" },
+                            if rt.only_receive_official_notify { "开启" } else { "关闭" },
+                            forum_chat_id
+                                .map(|id| id.to_string())
+                                .unwrap_or_else(|| "未创建".into()),
+                        )
+                    }
+                }
+            }
             "/createforum" => match &self.user_mtproto {
                 None => "未配置 TG_API_ID / TG_API_HASH。".into(),
                 Some(u) if !u.is_authorized().await => {
@@ -4737,10 +4894,7 @@ impl Bridge {
                         .await
                     {
                         Ok(chat_id) => {
-                            let _ = self
-                                .store
-                                .set_kv(OFFICIAL_FORUM_KV_KEY, &chat_id.to_string())
-                                .await;
+                            let _ = self.store.save_official_forum_chat_id(chat_id).await;
                             format!(
                                 "已创建 Forum 超级群 <b>{}</b> (<code>{}</code>) 并授予机器人管理员权限。",
                                 escape_html(title),

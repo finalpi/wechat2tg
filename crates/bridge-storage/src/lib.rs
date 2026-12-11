@@ -87,6 +87,35 @@ pub trait BridgeStore: Send + Sync {
     async fn get_kv(&self, key: &str) -> Result<Option<String>>;
     async fn set_kv(&self, key: &str, value: &str) -> Result<()>;
 
+    /// Resolves the Official Accounts Forum supergroup chat ID (from `public.official_account_forum`,
+    /// `public.chat_forum`, or `kv["official_forum_chat_id"]`).
+    async fn get_official_forum_chat_id(&self) -> Result<Option<i64>> {
+        Ok(self
+            .get_kv("official_forum_chat_id")
+            .await?
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|&id| id != 0))
+    }
+    /// Persists the Official Accounts Forum supergroup chat ID to `kv` and `public.official_account_forum`.
+    async fn save_official_forum_chat_id(&self, chat_id: i64) -> Result<()> {
+        self.set_kv("official_forum_chat_id", &chat_id.to_string())
+            .await
+    }
+    /// Returns true if `wxid` is recorded in `public.official_account_topic` (catches non-`gh_` official accounts).
+    async fn is_official_topic_wxid(&self, _wxid: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// Mirrors a newly created official-account Forum topic into `public.official_account_topic` when present.
+    async fn upsert_official_topic(
+        &self,
+        _wxid: &str,
+        _chat_id: i64,
+        _thread_id: i64,
+        _name: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     // -------------------------------------------------------------------------
     // Telegram-independent WebUI / WeChat store APIs (compatible with `v6` schema)
     // -------------------------------------------------------------------------

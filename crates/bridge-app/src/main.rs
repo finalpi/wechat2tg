@@ -24,6 +24,7 @@ struct AttachedTelegramPort {
     bot_username: Option<String>,
     bot_mtproto: Option<BotMtprotoClient>,
     user_mtproto: Option<UserMtprotoClient>,
+    runtime_cfg: Arc<tokio::sync::RwLock<bridge_core::BotRuntimeConfig>>,
 }
 
 #[async_trait]
@@ -51,6 +52,7 @@ impl TelegramBridgePort for AttachedTelegramPort {
 
     async fn on_bot_config_updated(&self, cfg: &bridge_core::BotRuntimeConfig) {
         telegram::set_bot_ui_emoji_enabled(cfg.bot_ui_emoji);
+        *self.runtime_cfg.write().await = cfg.clone();
     }
 }
 
@@ -175,6 +177,13 @@ async fn main() -> Result<()> {
         }
     };
 
+    // Shared live runtime config so WebUI PATCH /api/config updates Bridge immediately.
+    let shared_runtime_cfg = Arc::new(tokio::sync::RwLock::new(bridge_core::BotRuntimeConfig {
+        bot_id: me.id,
+        self_message: cfg.forward_self_messages,
+        ..Default::default()
+    }));
+
     // Coexist mode: mount decoupled WebUI HTTP server alongside Telegram bridge.
     let webui_state = if cfg.webui_enabled {
         let tg_port: Arc<dyn TelegramBridgePort> = Arc::new(AttachedTelegramPort {
@@ -183,6 +192,7 @@ async fn main() -> Result<()> {
             bot_username: me.username.clone(),
             bot_mtproto: bot_mtproto.clone(),
             user_mtproto: user_mtproto.clone(),
+            runtime_cfg: Arc::clone(&shared_runtime_cfg),
         });
         let webui_token =
             bridge_webui::resolve_auth_token(cfg.webui_token.clone(), store.as_ref()).await;
@@ -224,6 +234,7 @@ async fn main() -> Result<()> {
         user_mtproto,
         media,
         webui_state,
+        shared_runtime_cfg,
     );
     bridge.init_runtime_config().await;
     bridge.restore_or_prompt_login().await?;
