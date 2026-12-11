@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 bridge-storage = { path = "../bridge-storage" }
 grammers-client.workspace = true
 grammers-mtsender.workspace = true

@@ -1,13 +1,16 @@
 pub mod bot;
 pub mod events;
+pub mod gramjs_import;
 pub mod session;
 pub mod user;
 
-pub use bot::BotMtprotoClient;
+pub use bot::{BotMtprotoClient, DownloadedMtprotoMedia};
 pub use events::{MtprotoEvent, MtprotoRole};
+pub use gramjs_import::GramJsImportStats;
 pub use user::{UserAuthStep, UserMtprotoClient};
 
 use grammers_mtsender::ConnectionParams;
+use std::path::PathBuf;
 
 /// Shared MTProto connection configuration (`TG_API_ID` + `TG_API_HASH` + optional SOCKS5 proxy).
 #[derive(Debug, Clone)]
@@ -18,6 +21,14 @@ pub struct MtprotoConfig {
     pub proxy_url: Option<String>,
     pub device_model: String,
     pub app_version: String,
+    /// Optional legacy GramJS `StoreSession` directory for User MTProto (e.g. `storage/tg-user-session`).
+    pub legacy_user_session_dir: Option<PathBuf>,
+    /// Optional legacy GramJS `StoreSession` directory for Bot MTProto (e.g. `storage/tg-session`).
+    pub legacy_bot_session_dir: Option<PathBuf>,
+    /// Optional legacy GramJS / Telethon v1 `StringSession` for User MTProto.
+    pub legacy_user_string_session: Option<String>,
+    /// Optional legacy GramJS / Telethon v1 `StringSession` for Bot MTProto.
+    pub legacy_bot_string_session: Option<String>,
 }
 
 impl MtprotoConfig {

@@ -1,3 +1,6 @@
+use crate::gramjs_import::{
+    GramJsImportStats, parse_gramjs_store_dir, parse_gramjs_string_session,
+};
 use anyhow::Result;
 use bridge_storage::BridgeStore;
 use grammers_session::types::{
@@ -7,8 +10,10 @@ use grammers_session::{BoxFuture, Session, SessionData};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tracing::warn;
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
 
 /// Serializable mirror of `grammers_session::SessionData` so MTProto auth keys,
 /// DC options, peer access hashes, and update pts/qts persist seamlessly in
@@ -73,11 +78,26 @@ pub struct BridgeMtprotoSession {
     role: String,
     store: Arc<dyn BridgeStore>,
     data: Mutex<SessionData>,
+    last_flushed: Mutex<Option<Instant>>,
 }
 
 impl BridgeMtprotoSession {
     pub async fn load_or_create(role: &str, store: Arc<dyn BridgeStore>) -> Result<Self> {
-        let initial = match store.load_mtproto_session(role).await? {
+        let (session, _) = Self::load_or_import_legacy(role, store, None, None).await?;
+        Ok(session)
+    }
+
+    /// Loads an existing session from `BridgeStore`; if none has an auth key yet,
+    /// attempts a zero-relogin import from either a legacy GramJS `StringSession`
+    /// or `StoreSession` directory (`storage/tg-user-session` / `storage/tg-session`)
+    /// and persists the imported session once to `BridgeStore`.
+    pub async fn load_or_import_legacy(
+        role: &str,
+        store: Arc<dyn BridgeStore>,
+        legacy_dir: Option<&Path>,
+        legacy_string: Option<&str>,
+    ) -> Result<(Self, Option<GramJsImportStats>)> {
+        let mut initial = match store.load_mtproto_session(role).await? {
             Some(json_str) if !json_str.trim().is_empty() => {
                 match serde_json::from_str::<PersistedSessionData>(&json_str) {
                     Ok(parsed) => SessionData::from(parsed),
@@ -90,11 +110,72 @@ impl BridgeMtprotoSession {
             _ => SessionData::default(),
         };
 
-        Ok(Self {
+        let mut import_stats = None;
+        if !session_has_auth_key(&initial) {
+            if let Some(raw_str) = legacy_string.map(str::trim).filter(|s| !s.is_empty()) {
+                match parse_gramjs_string_session(raw_str) {
+                    Ok((imported, stats)) => {
+                        info!(
+                            %role,
+                            dc_id = stats.dc_id,
+                            server = %stats.server_address,
+                            port = stats.port,
+                            "imported legacy GramJS StringSession into grammers"
+                        );
+                        initial = imported;
+                        import_stats = Some(stats);
+                    }
+                    Err(err) => {
+                        warn!(%role, %err, "failed to import legacy GramJS StringSession");
+                    }
+                }
+            } else if let Some(dir) = legacy_dir.filter(|p| p.is_dir()) {
+                match parse_gramjs_store_dir(dir) {
+                    Ok((imported, stats)) => {
+                        info!(
+                            %role,
+                            dc_id = stats.dc_id,
+                            server = %stats.server_address,
+                            port = stats.port,
+                            imported_peers = stats.imported_peers,
+                            "imported legacy GramJS StoreSession into grammers"
+                        );
+                        initial = imported;
+                        import_stats = Some(stats);
+                    }
+                    Err(err) => {
+                        warn!(%role, dir = %dir.display(), %err, "failed to import legacy GramJS StoreSession");
+                    }
+                }
+            }
+        }
+
+        let session = Self {
             role: role.to_string(),
             store,
             data: Mutex::new(initial),
-        })
+            last_flushed: Mutex::new(None),
+        };
+
+        if import_stats.is_some() {
+            session.save_now().await?;
+        }
+
+        Ok((session, import_stats))
+    }
+
+    pub fn has_auth_key(&self) -> bool {
+        self.data
+            .lock()
+            .map(|guard| session_has_auth_key(&guard))
+            .unwrap_or(false)
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.data
+            .lock()
+            .map(|guard| guard.peer_infos.len())
+            .unwrap_or(0)
     }
 
     pub async fn save_now(&self) -> Result<()> {
@@ -106,7 +187,29 @@ impl BridgeMtprotoSession {
             PersistedSessionData::from(&*guard)
         };
         let encoded = serde_json::to_string(&snapshot)?;
-        self.store.save_mtproto_session(&self.role, &encoded).await
+        self.store.save_mtproto_session(&self.role, &encoded).await?;
+        if let Ok(mut ts) = self.last_flushed.lock() {
+            *ts = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    fn should_flush_background(&self, peer_count: usize) -> bool {
+        // Persist immediately for tiny sessions (e.g. fresh login / unit tests),
+        // throttle to at most once every 2s once hundreds/thousands of peers are cached.
+        if peer_count < 32 {
+            return true;
+        }
+        let Ok(mut guard) = self.last_flushed.lock() else {
+            return true;
+        };
+        let due = guard
+            .map(|t| t.elapsed() >= Duration::from_secs(2))
+            .unwrap_or(true);
+        if due {
+            *guard = Some(Instant::now());
+        }
+        due
     }
 
     pub async fn clear(&self) -> Result<()> {
@@ -191,15 +294,16 @@ impl Session for BridgeMtprotoSession {
 
     fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
-            let changed = {
+            let (changed, peer_count) = {
                 let mut guard = self.data.lock().map_err(|_| BridgeSessionError::Poisoned)?;
                 let id = peer.id();
                 let before = guard.peer_infos.get(&id).cloned();
                 let entry = guard.peer_infos.entry(id).or_insert_with(|| peer.clone());
                 entry.extend_info(&peer);
-                before.as_ref() != Some(entry)
+                let changed = before.as_ref() != Some(entry);
+                (changed, guard.peer_infos.len())
             };
-            if changed {
+            if changed && self.should_flush_background(peer_count) {
                 let encoded = self.serialize_snapshot()?;
                 self.store
                     .save_mtproto_session(&self.role, &encoded)
@@ -223,7 +327,7 @@ impl Session for BridgeMtprotoSession {
 
     fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
-            {
+            let peer_count = {
                 let mut guard = self.data.lock().map_err(|_| BridgeSessionError::Poisoned)?;
                 match update {
                     UpdateState::All(updates_state) => {
@@ -242,14 +346,26 @@ impl Session for BridgeMtprotoSession {
                         guard.updates_state.channels.push(ChannelState { id, pts });
                     }
                 }
+                guard.peer_infos.len()
+            };
+            if self.should_flush_background(peer_count) {
+                let encoded = self.serialize_snapshot()?;
+                self.store
+                    .save_mtproto_session(&self.role, &encoded)
+                    .await
+                    .map_err(|e| BridgeSessionError::Storage(e.to_string()))?;
             }
-            let encoded = self.serialize_snapshot()?;
-            self.store
-                .save_mtproto_session(&self.role, &encoded)
-                .await
-                .map_err(|e| BridgeSessionError::Storage(e.to_string()))
+            Ok(())
         })
     }
+}
+
+fn session_has_auth_key(data: &SessionData) -> bool {
+    data.dc_options
+        .get(&data.home_dc)
+        .and_then(|d| d.auth_key)
+        .is_some()
+        || data.dc_options.values().any(|d| d.auth_key.is_some())
 }
 
 #[cfg(test)]

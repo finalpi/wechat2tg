@@ -54,6 +54,10 @@ async fn main() -> Result<()> {
                 proxy_url: cfg.tg_proxy.clone(),
                 device_model: "wechat2tg-rs".to_string(),
                 app_version: env!("CARGO_PKG_VERSION").to_string(),
+                legacy_user_session_dir: cfg.tg_legacy_user_session_dir.clone(),
+                legacy_bot_session_dir: cfg.tg_legacy_bot_session_dir.clone(),
+                legacy_user_string_session: cfg.tg_user_string_session.clone(),
+                legacy_bot_string_session: cfg.tg_bot_string_session.clone(),
             };
             let bot_mtp = match BotMtprotoClient::connect_and_start(
                 &mtp_cfg,

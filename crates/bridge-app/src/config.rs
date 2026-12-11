@@ -11,6 +11,10 @@ pub struct AppConfig {
     pub tg_proxy: Option<String>,
     pub tg_api_id: Option<i32>,
     pub tg_api_hash: Option<String>,
+    pub tg_legacy_user_session_dir: Option<std::path::PathBuf>,
+    pub tg_legacy_bot_session_dir: Option<std::path::PathBuf>,
+    pub tg_user_string_session: Option<String>,
+    pub tg_bot_string_session: Option<String>,
 
     pub wx_server_url: String,
     pub wx_wxid: Option<String>,
@@ -81,14 +85,44 @@ impl AppConfig {
             .ok()
             .filter(|s| !s.trim().is_empty());
 
+        let tg_proxy = std::env::var("TG_PROXY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(build_legacy_socks5_proxy_from_env);
+
+        let tg_legacy_user_session_dir = std::env::var("TG_LEGACY_USER_SESSION_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let p = std::path::PathBuf::from("storage/tg-user-session");
+                p.is_dir().then_some(p)
+            });
+        let tg_legacy_bot_session_dir = std::env::var("TG_LEGACY_BOT_SESSION_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let p = std::path::PathBuf::from("storage/tg-session");
+                p.is_dir().then_some(p)
+            });
+
         Ok(Self {
             bot_token,
             tg_owner_id,
             tg_forum_chat_id,
             tg_api_base: std::env::var("TG_API_BASE").ok().filter(|s| !s.trim().is_empty()),
-            tg_proxy: std::env::var("TG_PROXY").ok().filter(|s| !s.trim().is_empty()),
+            tg_proxy,
             tg_api_id,
             tg_api_hash,
+            tg_legacy_user_session_dir,
+            tg_legacy_bot_session_dir,
+            tg_user_string_session: std::env::var("TG_USER_STRING_SESSION")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            tg_bot_string_session: std::env::var("TG_BOT_STRING_SESSION")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
             wx_server_url: std::env::var("WX_SERVER_URL")
                 .or_else(|_| std::env::var("BASE_API"))
                 .unwrap_or_else(|_| "http://127.0.0.1:8058/api".into()),
@@ -108,7 +142,10 @@ impl AppConfig {
                 .unwrap_or(1500),
             wx_proxy,
             database_url: std::env::var("DATABASE_URL")
-                .unwrap_or_else(|_| "sqlite://./storage/wechat2tg.db?mode=rwc".into()),
+                .or_else(|_| std::env::var("BOT_POSTGRES_DSN"))
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "sqlite://./storage/wechat2tg.db?mode=rwc".into()),
             forward_self_messages: parse_bool_env("FORWARD_SELF_MESSAGES", false),
             rich_messages_enabled: parse_bool_env("RICH_MESSAGES_ENABLED", true),
             auto_create_group: parse_bool_env("AUTO_CREATE_GROUP", true),
@@ -121,6 +158,26 @@ impl AppConfig {
             silk_encoder_bin: std::env::var("SILK_ENCODER_BIN")
                 .unwrap_or_else(|_| "silk_v3_encoder".into()),
         })
+    }
+}
+
+fn build_legacy_socks5_proxy_from_env() -> Option<String> {
+    let host = std::env::var("HOST").ok()?;
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let port = std::env::var("PORT").ok().unwrap_or_default();
+    let port = port.trim();
+    if port.is_empty() {
+        return None;
+    }
+    let user = std::env::var("USERNAME").ok().unwrap_or_default();
+    let pass = std::env::var("PASSWORD").ok().unwrap_or_default();
+    if !user.is_empty() {
+        Some(format!("socks5://{user}:{pass}@{host}:{port}"))
+    } else {
+        Some(format!("socks5://{host}:{port}"))
     }
 }
 

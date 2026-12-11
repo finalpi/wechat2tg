@@ -15,6 +15,17 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+/// Metadata + raw bytes returned when fetching message media over Bot MTProto
+/// (used for >20 MiB downloads and `StickerCollectionHistory` parity).
+#[derive(Debug, Clone)]
+pub struct DownloadedMtprotoMedia {
+    pub bytes: Vec<u8>,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub is_photo: bool,
+    pub is_animated: bool,
+}
+
 /// Bot-authenticated MTProto client (replaces `BotMTProtoClient` + `TelegramApiMessageSender`).
 ///
 /// Primary responsibilities:
@@ -38,7 +49,14 @@ impl BotMtprotoClient {
         store: Arc<dyn BridgeStore>,
         event_tx: mpsc::Sender<MtprotoEvent>,
     ) -> Result<Self> {
-        let session = Arc::new(BridgeMtprotoSession::load_or_create("bot", store).await?);
+        let (session, _imported) = BridgeMtprotoSession::load_or_import_legacy(
+            "bot",
+            store,
+            cfg.legacy_bot_session_dir.as_deref(),
+            cfg.legacy_bot_string_session.as_deref(),
+        )
+        .await?;
+        let session = Arc::new(session);
         let pool = SenderPool::with_configuration(
             Arc::clone(&session),
             cfg.api_id,
@@ -126,6 +144,10 @@ impl BotMtprotoClient {
         self.bot_username.as_deref()
     }
 
+    pub fn session_peer_count(&self) -> usize {
+        self.session.peer_count()
+    }
+
     async fn resolve_peer_ref(&self, chat_id: i64) -> Result<PeerRef> {
         let peer_id = PeerId::from_bot_api_dialog_id(chat_id)
             .with_context(|| format!("invalid Telegram dialog ID: {chat_id}"))?;
@@ -146,6 +168,19 @@ impl BotMtprotoClient {
 
     /// Downloads media attached to `(chat_id, message_id)` directly over MTProto (bypasses 20 MiB Bot API cap).
     pub async fn download_message_media(&self, chat_id: i64, message_id: i32) -> Result<Vec<u8>> {
+        Ok(self
+            .fetch_message_media_with_meta(chat_id, message_id)
+            .await?
+            .bytes)
+    }
+
+    /// Downloads media + metadata (`mime_type`, `file_name`, `is_photo`, `is_animated`)
+    /// from `(chat_id, message_id)` via Bot MTProto, respecting `noforwards` and TTL guards.
+    pub async fn fetch_message_media_with_meta(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+    ) -> Result<DownloadedMtprotoMedia> {
         let peer = self.resolve_peer_ref(chat_id).await?;
         let msgs = self
             .client
@@ -157,6 +192,48 @@ impl BotMtprotoClient {
             .flatten()
             .next()
             .with_context(|| format!("MTProto message {chat_id}/{message_id} not found"))?;
+
+        let (is_photo, is_animated, mime_type, file_name) = match &msg.raw {
+            tl::enums::Message::Message(raw) => {
+                if raw.noforwards {
+                    bail!("MTProto message {chat_id}/{message_id} has noforwards enabled");
+                }
+                match raw.media.as_ref() {
+                    Some(tl::enums::MessageMedia::Photo(p)) => {
+                        if p.ttl_seconds.is_some() {
+                            bail!("MTProto photo has TTL self-destruct");
+                        }
+                        (true, false, Some("image/jpeg".to_string()), None)
+                    }
+                    Some(tl::enums::MessageMedia::Document(d)) => {
+                        if d.ttl_seconds.is_some() {
+                            bail!("MTProto document has TTL self-destruct");
+                        }
+                        let mut mime = None;
+                        let mut fname = None;
+                        let mut animated = false;
+                        if let Some(tl::enums::Document::Document(doc)) = &d.document {
+                            mime = Some(doc.mime_type.clone());
+                            for attr in &doc.attributes {
+                                match attr {
+                                    tl::enums::DocumentAttribute::Filename(f) => {
+                                        fname = Some(f.file_name.clone());
+                                    }
+                                    tl::enums::DocumentAttribute::Animated => {
+                                        animated = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        (false, animated, mime, fname)
+                    }
+                    _ => (false, false, None, None),
+                }
+            }
+            _ => (false, false, None, None),
+        };
+
         let media = msg
             .media()
             .with_context(|| format!("MTProto message {chat_id}/{message_id} has no media"))?;
@@ -170,8 +247,14 @@ impl BotMtprotoClient {
         {
             bytes.extend_from_slice(&chunk);
         }
-        debug!(chat_id, message_id, size = bytes.len(), "downloaded large media via Bot MTProto");
-        Ok(bytes)
+        debug!(chat_id, message_id, size = bytes.len(), "downloaded media via Bot MTProto");
+        Ok(DownloadedMtprotoMedia {
+            bytes,
+            file_name,
+            mime_type,
+            is_photo,
+            is_animated,
+        })
     }
 
     /// Uploads and sends a large file (up to 2 GiB) via Bot MTProto, supporting Forum topics and reply threads.

@@ -60,7 +60,14 @@ impl UserMtprotoClient {
         store: Arc<dyn BridgeStore>,
         event_tx: mpsc::Sender<MtprotoEvent>,
     ) -> Result<Self> {
-        let session = Arc::new(BridgeMtprotoSession::load_or_create("user", store).await?);
+        let (session, _imported) = BridgeMtprotoSession::load_or_import_legacy(
+            "user",
+            store,
+            cfg.legacy_user_session_dir.as_deref(),
+            cfg.legacy_user_string_session.as_deref(),
+        )
+        .await?;
+        let session = Arc::new(session);
         let pool = SenderPool::with_configuration(
             Arc::clone(&session),
             cfg.api_id,
@@ -117,6 +124,10 @@ impl UserMtprotoClient {
 
     pub async fn is_authorized(&self) -> bool {
         self.client.is_authorized().await.unwrap_or(false)
+    }
+
+    pub fn session_peer_count(&self) -> usize {
+        self.session.peer_count()
     }
 
     pub async fn self_user_id(&self) -> Option<i64> {
@@ -864,6 +875,149 @@ impl UserMtprotoClient {
 
         extract_created_topic_id(&updates, random_id)
             .ok_or_else(|| anyhow!("CreateForumTopic returned no topic service-message id"))
+    }
+
+    /// Edits a Forum Topic title / closed / hidden state via `messages.editForumTopic`.
+    pub async fn edit_forum_topic(
+        &self,
+        chat_id: i64,
+        topic_id: i32,
+        title: Option<&str>,
+        closed: Option<bool>,
+        hidden: Option<bool>,
+    ) -> Result<()> {
+        let peer: tl::enums::InputPeer = self.resolve_peer_ref(chat_id).await?.into();
+        let safe_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(128).collect());
+        self.client
+            .invoke(&tl::functions::messages::EditForumTopic {
+                peer,
+                topic_id,
+                title: safe_title,
+                icon_emoji_id: None,
+                closed,
+                hidden,
+            })
+            .await
+            .map_err(|e| anyhow!("messages.editForumTopic failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Moves Telegram chats into the Archived folder (`folder_id = 1`) or back to Main (`folder_id = 0`).
+    /// Parity with `TelegramAutoArchiveService.ts`.
+    pub async fn archive_chats(&self, chat_ids: &[i64], archive: bool) -> Result<()> {
+        if chat_ids.is_empty() {
+            return Ok(());
+        }
+        let folder_id = if archive { 1 } else { 0 };
+        let mut folder_peers = Vec::with_capacity(chat_ids.len());
+        for &chat_id in chat_ids {
+            let peer: tl::enums::InputPeer = self.resolve_peer_ref(chat_id).await?.into();
+            folder_peers.push(tl::enums::InputFolderPeer::Peer(tl::types::InputFolderPeer {
+                peer,
+                folder_id,
+            }));
+        }
+        self.client
+            .invoke(&tl::functions::folders::EditPeerFolders { folder_peers })
+            .await
+            .map_err(|e| anyhow!("folders.editPeerFolders failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Reads the account's Telegram folder limit from `help.getAppConfig`.
+    /// Parity with `TelegramChatFolderService.ts`.
+    pub async fn get_dialog_filters_limit(&self) -> Result<usize> {
+        let resp = self
+            .client
+            .invoke(&tl::functions::help::GetAppConfig { hash: 0 })
+            .await
+            .map_err(|e| anyhow!("help.getAppConfig failed: {e}"))?;
+        if let tl::enums::help::AppConfig::Config(cfg) = resp
+            && let tl::enums::Jsonvalue::JsonObject(obj) = cfg.config
+        {
+            let mut default_limit: Option<usize> = None;
+            let mut premium_limit: Option<usize> = None;
+            for tl::enums::JsonobjectValue::JsonObjectValue(kv) in obj.value {
+                if let tl::enums::Jsonvalue::JsonNumber(n) = kv.value {
+                    let v = n.value as usize;
+                    if v > 0 {
+                        if kv.key == "dialog_filters_limit_default" {
+                            default_limit = Some(v);
+                        } else if kv.key == "dialog_filters_limit_premium" {
+                            premium_limit = Some(v);
+                        }
+                    }
+                }
+            }
+            if let Some(lim) = default_limit.or(premium_limit) {
+                return Ok(lim);
+            }
+        }
+        Ok(10)
+    }
+
+    /// Checks whether `user_id` is currently a participant of a supergroup/channel (`channels.getParticipant`).
+    pub async fn is_user_in_channel(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        username: Option<&str>,
+    ) -> Result<bool> {
+        let channel = self.resolve_input_channel(chat_id).await?;
+        let user = self.resolve_input_user(user_id, username).await?;
+        let participant = match user {
+            tl::enums::InputUser::User(u) => tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                user_id: u.user_id,
+                access_hash: u.access_hash,
+            }),
+            tl::enums::InputUser::UserSelf => tl::enums::InputPeer::PeerSelf,
+            _ => bail!("cannot convert InputUser to InputPeer"),
+        };
+        match self
+            .client
+            .invoke(&tl::functions::channels::GetParticipant {
+                channel,
+                participant,
+            })
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(err) if err.is("USER_NOT_PARTICIPANT") => Ok(false),
+            Err(err) => Err(anyhow!("channels.getParticipant failed: {err}")),
+        }
+    }
+
+    /// Lists member user IDs of a basic Telegram group (`messages.getFullChat`).
+    pub async fn get_basic_chat_member_ids(&self, chat_id: i64) -> Result<Vec<i64>> {
+        let peer_id = PeerId::from_bot_api_dialog_id(chat_id)
+            .with_context(|| format!("invalid chat_id {chat_id}"))?;
+        if peer_id.kind() != PeerKind::Chat {
+            bail!("chat {chat_id} is not a basic group");
+        }
+        let tl::enums::messages::ChatFull::Full(full) = self
+            .client
+            .invoke(&tl::functions::messages::GetFullChat {
+                chat_id: peer_id.bare_id_unchecked(),
+            })
+            .await
+            .map_err(|e| anyhow!("messages.getFullChat failed: {e}"))?;
+        let mut ids = Vec::new();
+        if let tl::enums::ChatFull::Full(chat_full) = full.full_chat
+            && let tl::enums::ChatParticipants::Participants(parts) = chat_full.participants
+        {
+            for p in parts.participants {
+                let uid = match p {
+                    tl::enums::ChatParticipant::Participant(x) => x.user_id,
+                    tl::enums::ChatParticipant::Creator(x) => x.user_id,
+                    tl::enums::ChatParticipant::Admin(x) => x.user_id,
+                };
+                ids.push(uid);
+            }
+        }
+        Ok(ids)
     }
 
     async fn in_metadata_cooldown(&self) -> bool {
