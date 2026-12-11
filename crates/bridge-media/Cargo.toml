@@ -8,5 +8,6 @@ license.workspace = true
 anyhow.workspace = true
 image.workspace = true
 qrcode.workspace = true
+silk-codec.workspace = true
 tokio.workspace = true
 uuid.workspace = true

@@ -527,22 +527,32 @@ pub fn parse_channels_xml(xml: &str) -> Option<ParsedChannels> {
     let mut out = ParsedChannels::default();
     let mut saw = false;
     walk_xml_text(xml, |path, val| match path {
-        p if p.ends_with("finderfeed/nickname") => {
+        p if p.ends_with("finderfeed/nickname") || p.ends_with("finderlive/nickname") => {
             saw = true;
             out.nickname.push_str(val);
         }
-        p if p.ends_with("finderfeed/desc") => {
+        p if p.ends_with("finderfeed/desc") || p.ends_with("finderlive/desc") => {
             saw = true;
             out.description.push_str(val);
         }
-        p if p.ends_with("finderfeed/objectid") => {
+        p if p.ends_with("finderfeed/objectid")
+            || p.ends_with("finderlive/finderobjectid")
+            || p.ends_with("finderlive/liveid") =>
+        {
             saw = true;
-            out.object_id.push_str(val.trim());
+            if out.object_id.is_empty() {
+                out.object_id.push_str(val.trim());
+            }
         }
-        p if p.ends_with("finderfeed/objectnonceid") => {
+        p if p.ends_with("finderfeed/objectnonceid")
+            || p.ends_with("finderlive/finderobjectnonceid") =>
+        {
             out.object_nonce_id.push_str(val.trim());
         }
-        p if (p.ends_with("media/coverurl") || p.ends_with("media/thumburl"))
+        p if (p.ends_with("media/coverurl")
+            || p.ends_with("media/thumburl")
+            || p.ends_with("finderlive/coverurl")
+            || p.ends_with("finderlive/headurl"))
             && out.cover_url.is_empty() =>
         {
             out.cover_url.push_str(val.trim());
@@ -662,6 +672,7 @@ pub fn parse_sticker_xml(xml: &str) -> Option<ParsedSticker> {
                         match k.as_str() {
                             "md5" => out.md5 = v,
                             "cdnurl" => out.cdn_url = v,
+                            "externurl" | "thumburl" if out.cdn_url.is_empty() => out.cdn_url = v,
                             "encrypturl" => out.encrypt_url = v,
                             "aeskey" => out.aes_key = v,
                             "tpurl" => out.tp_url = v,

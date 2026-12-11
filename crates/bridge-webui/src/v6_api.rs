@@ -35,8 +35,12 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             get(handle_red_packet_info).post(handle_red_packet_open),
         )
         .route("/contacts/menu", get(handle_contacts_menu))
+        .route("/contacts/delete", post(handle_contact_delete))
         .route("/groups/info", get(handle_group_info))
         .route("/groups/members", get(handle_group_members))
+        .route("/groups/create", post(handle_group_create))
+        .route("/groups/invite", post(handle_group_invite))
+        .route("/groups/quit", post(handle_group_quit))
         .route("/groups/name", patch(handle_group_name).post(handle_group_name))
         .route(
             "/groups/announcement",
@@ -60,10 +64,10 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
                 .layer(axum::extract::DefaultBodyLimit::max(52 * 1024 * 1024)),
         )
         .route("/media/message/{id}", get(handle_media_message))
-        .route("/media/transcript/{id}", get(handle_media_missing))
-        .route("/media/red-packet/{id}", get(handle_media_missing))
+        .route("/media/transcript/{id}", get(handle_media_transcript))
+        .route("/media/red-packet/{id}", get(handle_media_red_packet))
         .route("/media/{id}", get(handle_media_by_id))
-        .route("/media/{id}/thumbnail", get(handle_media_missing))
+        .route("/media/{id}/thumbnail", get(handle_media_thumbnail))
         .route("/moments", get(handle_moments_list))
         .route("/moments/comment", post(handle_moments_comment))
         .route("/ai/reply", post(handle_ai_reply))
@@ -354,6 +358,127 @@ fn clean_name(raw: Option<&str>) -> Option<String> {
         .map(String::from)
 }
 
+fn extract_source_xml(source: Option<&str>) -> Option<String> {
+    let raw = source?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = if raw.starts_with('{') {
+        let v: Value = serde_json::from_str(raw).ok()?;
+        v.get("xml")
+            .or_else(|| v.get("Content"))
+            .and_then(Value::as_str)?
+            .to_string()
+    } else if raw.contains('<') {
+        raw.to_string()
+    } else {
+        return None;
+    };
+    let trimmed = candidate.trim();
+    // Strip optional `<sender_wxid>:\n` group prefix before XML root
+    if let Some(idx) = trimmed.find(":\n") {
+        let after = trimmed[idx + 2..].trim_start();
+        if after.starts_with('<') {
+            return Some(after.to_string());
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn strip_simple_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+fn build_transcript_json(xml: &str) -> Option<Value> {
+    let app = bridge_core::parse_app_msg(xml)?;
+    if app.record_item.trim().is_empty() {
+        return None;
+    }
+    let rec = bridge_core::parse_chat_record(&app.record_item);
+    let title = rec
+        .title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!app.title.trim().is_empty()).then_some(app.title.as_str()))
+        .unwrap_or("聊天记录")
+        .to_string();
+
+    let entries: Vec<Value> = rec
+        .entries
+        .iter()
+        .map(|e| {
+            let plain = strip_simple_html_tags(&e.body_html);
+            let time_str = if e.day.is_empty() {
+                e.time.clone()
+            } else if e.time.is_empty() {
+                e.day.clone()
+            } else {
+                format!("{} {}", e.day, e.time)
+            };
+            let att_id = e.image_id.clone().or_else(|| {
+                rec.attachments
+                    .iter()
+                    .find(|a| a.id == e.index.to_string())
+                    .map(|a| a.id.clone())
+            });
+            json!({
+                "id": e.index.to_string(),
+                "sender": e.sender_name,
+                "time": time_str,
+                "type": if e.is_image_only { "image" } else { "text" },
+                "text": plain,
+                "attachmentId": att_id,
+            })
+        })
+        .collect();
+
+    let attachments: Vec<Value> = rec
+        .attachments
+        .iter()
+        .map(|a| {
+            json!({
+                "path": "0",
+                "id": a.id,
+                "type": a.kind,
+                "name": a.file_name,
+                "title": a.title,
+                "size": a.data_len,
+            })
+        })
+        .collect();
+
+    let content = rec
+        .entries
+        .iter()
+        .map(|e| format!("{}: {}", e.sender_name, strip_simple_html_tags(&e.body_html)))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Some(json!({
+        "path": "0",
+        "title": title,
+        "content": content,
+        "entries": entries,
+        "attachments": attachments,
+        "children": [],
+        "truncated": false,
+    }))
+}
+
 fn inbox_to_chat_message(m: InboxMessage) -> Value {
     let mut details = m
         .details
@@ -374,7 +499,153 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
         body = parsed.replace_msg;
         msg_type = "revoke_notice".to_string();
     }
-    if msg_type == "red_packet" {
+    // Strip accidental transport XML stored in `body` for media rows.
+    let is_media_type = matches!(
+        msg_type.as_str(),
+        "image" | "emoji" | "video" | "voice" | "file"
+    );
+    if is_media_type {
+        let trimmed = body.trim_start();
+        if trimmed.starts_with("<msg") || trimmed.starts_with("<?xml") {
+            body.clear();
+        }
+    }
+
+    let source_xml = extract_source_xml(m.source.as_deref());
+    // Mark unrecoverable legacy rows (no cached attachmentId and no XML source) as unavailable
+    // so WebUI displays a clean notice instead of firing doomed 404 requests.
+    if is_media_type
+        && m.attachment_id.as_deref().is_none_or(|s| s.trim().is_empty())
+        && source_xml.is_none()
+    {
+        let mut obj = details
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert("attachmentUnavailable".into(), json!(true));
+        details = Some(Value::Object(obj));
+    }
+    let mut transcript: Option<Value> = None;
+
+    if msg_type == "chat_histroy"
+        && let Some(ref xml) = source_xml
+    {
+        transcript = build_transcript_json(xml);
+    }
+
+    // Derive missing `details` cleanly from stored `source` XML for historical v6 & Rust rows.
+    if let Some(ref xml) = source_xml {
+        match msg_type.as_str() {
+            "file" if details.is_none() => {
+                if let Some(app) = bridge_core::parse_app_msg(xml) {
+                    details = Some(json!({
+                        "title": if app.title.is_empty() { body.clone() } else { app.title },
+                        "size": app.total_len,
+                    }));
+                }
+            }
+            "link" | "official_account" if details.is_none() => {
+                let articles = bridge_core::parse_official_articles_xml(xml);
+                if !articles.is_empty() {
+                    let mapped: Vec<Value> = articles
+                        .into_iter()
+                        .map(|a| {
+                            json!({
+                                "title": a.title,
+                                "description": a.digest,
+                                "url": a.url,
+                            })
+                        })
+                        .collect();
+                    details = Some(json!({ "articles": mapped }));
+                } else if let Some(app) = bridge_core::parse_app_msg(xml) {
+                    details = Some(json!({
+                        "title": app.title,
+                        "description": app.des,
+                        "url": app.url,
+                    }));
+                }
+            }
+            "miniapp" if details.is_none() => {
+                let mp = bridge_core::parse_mini_program_xml(xml);
+                let title = if !mp.title.is_empty() {
+                    mp.title
+                } else {
+                    body.clone()
+                };
+                details = Some(json!({
+                    "title": title,
+                    "description": if !mp.description.is_empty() { mp.description } else { mp.app_name },
+                    "url": mp.web_url,
+                }));
+            }
+            "location" if details.is_none() => {
+                if let Some(loc) = bridge_core::parse_location_xml(xml) {
+                    details = Some(json!({
+                        "title": if !loc.poi_name.is_empty() { loc.poi_name } else { loc.label.clone() },
+                        "description": loc.label,
+                    }));
+                }
+            }
+            "quote" if details.is_none() => {
+                if let Some(q) = bridge_core::parse_quote(xml) {
+                    details = Some(json!({
+                        "replyTo": {
+                            "remoteId": q.refer_svrid,
+                            "name": q.refer_displayname,
+                            "preview": if q.refer_type == 1 { q.refer_content } else { "[引用消息]".into() },
+                        }
+                    }));
+                }
+            }
+            "red_packet" => {
+                let parsed_rp = bridge_core::parse_red_packet_xml(xml);
+                let has_rp = details
+                    .as_ref()
+                    .and_then(|d| d.get("redPacket"))
+                    .is_some();
+                if let Some(rp) = parsed_rp {
+                    let rp_title = if !rp.wishing.trim().is_empty() {
+                        rp.wishing.trim().to_string()
+                    } else if !rp.title.trim().is_empty() {
+                        rp.title.trim().to_string()
+                    } else if !body.trim().is_empty() {
+                        body.trim().to_string()
+                    } else {
+                        "微信红包".into()
+                    };
+                    let can_open =
+                        !rp.native_url.trim().is_empty() && rp.scene_id.trim() != "1005";
+                    let mut rp_obj = json!({
+                        "title": rp_title,
+                        "canOpen": can_open,
+                    });
+                    if rp.cover_url.is_some()
+                        && let Some(map) = rp_obj.as_object_mut()
+                    {
+                        map.insert("coverPath".into(), json!(true));
+                    }
+                    let mut obj = details
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default();
+                    obj.insert("redPacket".into(), rp_obj);
+                    details = Some(Value::Object(obj));
+                } else if !has_rp {
+                    let mut obj = details
+                        .and_then(|v| v.as_object().cloned())
+                        .unwrap_or_default();
+                    obj.insert(
+                        "redPacket".into(),
+                        json!({
+                            "title": if body.trim().is_empty() { "微信红包" } else { body.trim() },
+                            "canOpen": false,
+                        }),
+                    );
+                    details = Some(Value::Object(obj));
+                }
+            }
+            _ => {}
+        }
+    } else if msg_type == "red_packet" {
         let has_rp = details
             .as_ref()
             .and_then(|d| d.get("redPacket"))
@@ -415,7 +686,7 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
     } else {
         m.status
     };
-    json!({
+    let mut out = json!({
         "id": m.id,
         "requestId": m.request_id,
         "wxId": m.wxid,
@@ -439,7 +710,13 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
         "canRevoke": can_revoke,
         "revokeDeadline": revoke_deadline,
         "details": details,
-    })
+    });
+    if let Some(tr) = transcript
+        && let Some(map) = out.as_object_mut()
+    {
+        map.insert("transcript".into(), tr);
+    }
+    out
 }
 
 async fn handle_v6_messages_get(
@@ -558,6 +835,8 @@ struct V6LocateQuery {
     #[serde(rename = "wxId", alias = "wxid")]
     wx_id: String,
     id: Option<i64>,
+    #[serde(rename = "remoteId", alias = "remoteid")]
+    remote_id: Option<String>,
     token: Option<String>,
 }
 
@@ -569,21 +848,80 @@ async fn handle_messages_locate(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    let rows = state
+    let mut target_id = q.id.filter(|&v| v > 0);
+    if target_id.is_none()
+        && let Some(rid) = q.remote_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let recent = state
+            .store
+            .list_inbox_messages(&q.wx_id, None, 200)
+            .await
+            .unwrap_or_default();
+        if let Some(found) = recent
+            .iter()
+            .find(|m| m.remote_id.as_deref() == Some(rid))
+        {
+            target_id = Some(found.id);
+        }
+    }
+    let mut rows = if let Some(tid) = target_id {
+        let mut window = state
+            .store
+            .list_inbox_messages(&q.wx_id, Some(tid + 25), 50)
+            .await
+            .unwrap_or_default();
+        if !window.iter().any(|m| m.id == tid)
+            && let Ok(Some(exact)) = state.store.get_inbox_message(tid).await
+            && exact.wxid == q.wx_id
+        {
+            window.push(exact);
+            window.sort_by_key(|m| m.id);
+        }
+        window
+    } else {
+        state
+            .store
+            .list_inbox_messages(&q.wx_id, None, 50)
+            .await
+            .unwrap_or_default()
+    };
+    let latest_id = state
         .store
-        .list_inbox_messages(&q.wx_id, None, 50)
+        .list_inbox_messages(&q.wx_id, None, 1)
         .await
-        .unwrap_or_default();
-    let target_id = q.id.unwrap_or_else(|| rows.last().map(|m| m.id).unwrap_or(0));
+        .ok()
+        .and_then(|v| v.last().map(|m| m.id))
+        .unwrap_or(0);
+    let resolved_target = target_id.unwrap_or_else(|| rows.last().map(|m| m.id).unwrap_or(0));
     let before = rows.first().map(|m| m.id).unwrap_or(0);
+    let has_newer = rows.last().is_some_and(|m| m.id < latest_id);
+    let has_more = rows.len() >= 50;
+    if q.wx_id.ends_with("@chatroom")
+        && let Ok(members) = state.store.list_room_members(&q.wx_id).await
+    {
+        let member_map: HashMap<String, String> = members
+            .into_iter()
+            .filter_map(|mb| {
+                let best = clean_name(Some(mb.best_name()))?;
+                Some((mb.wxid, best))
+            })
+            .collect();
+        for row in &mut rows {
+            if let Some(sid) = row.sender_id.as_deref()
+                && let Some(best) = member_map.get(sid)
+            {
+                row.sender_name = Some(best.clone());
+            }
+        }
+    }
     let messages: Vec<Value> = rows.into_iter().map(inbox_to_chat_message).collect();
     Json(json!({
         "messages": messages,
         "serverTime": Utc::now().timestamp(),
-        "hasMore": false,
-        "hasNewer": false,
+        "hasMore": has_more,
+        "hasNewer": has_newer,
         "before": before,
-        "targetId": target_id,
+        "targetId": resolved_target,
     }))
     .into_response()
 }
@@ -700,8 +1038,24 @@ async fn handle_v6_messages_post(
             .and_then(|m| m.get("name").and_then(Value::as_str))
             .unwrap_or(att_id)
             .to_string();
+        let meta_kind = meta
+            .as_ref()
+            .and_then(|m| m.get("kind").and_then(Value::as_str))
+            .unwrap_or("");
         let (mime, _) = detect_mime_and_ext(&bytes, Some(&orig_name));
-        if mime.starts_with("image/") {
+        if meta_kind == "voice" || mime.starts_with("audio/") {
+            sent_msg_type = "voice".into();
+            sent_body = String::new();
+            let mp3 = match state.media.ogg_to_mp3(&bytes).await {
+                Ok(b) => b,
+                Err(e) => return internal_err(e),
+            };
+            let dur_ms = (mp3.len() as u64 * 8 / 48).clamp(1000, 60_000) as u32;
+            state
+                .wx
+                .send_voice(&session.wxid, req.wx_id.trim(), &mp3, dur_ms, 2)
+                .await
+        } else if mime.starts_with("image/") {
             sent_msg_type = "image".into();
             if sent_body.is_empty() {
                 sent_body = String::new();
@@ -1713,11 +2067,7 @@ async fn try_download_inbox_media_on_demand(
     let session = state.store.get_session().await.ok()??;
     let src_str = msg.source.as_deref()?;
     let src: Value = serde_json::from_str(src_str).ok()?;
-    let xml = src
-        .get("xml")
-        .or_else(|| src.get("Content"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let xml = extract_source_xml(Some(src_str))?;
     let raw_msg_id = src
         .get("MsgId")
         .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
@@ -1726,16 +2076,16 @@ async fn try_download_inbox_media_on_demand(
 
     let (bytes, suggested_name) = match kind {
         "image" => {
-            let aes_key = extract_xml_attr(xml, "aeskey");
+            let aes_key = extract_xml_attr(&xml, "aeskey");
             let cdn_url = {
-                let mid = extract_xml_attr(xml, "cdnmidimgurl");
+                let mid = extract_xml_attr(&xml, "cdnmidimgurl");
                 if !mid.is_empty() {
                     mid
                 } else {
-                    extract_xml_attr(xml, "cdnbigimgurl")
+                    extract_xml_attr(&xml, "cdnbigimgurl")
                 }
             };
-            let length: u64 = extract_xml_attr(xml, "length").parse().unwrap_or(0);
+            let length: u64 = extract_xml_attr(&xml, "length").parse().unwrap_or(0);
             let mut res = state
                 .wx
                 .download_image(&session.wxid, &msg.wxid, raw_msg_id, length)
@@ -1749,30 +2099,79 @@ async fn try_download_inbox_media_on_demand(
             (res.ok()?, format!("image-{}.jpg", msg.id))
         }
         "emoji" | "sticker" => {
-            let md5 = extract_xml_attr(xml, "md5");
-            let cdn_url = extract_xml_attr(xml, "cdnurl");
+            let parsed = bridge_core::parse_sticker_xml(&xml);
+            let md5 = parsed
+                .as_ref()
+                .map(|p| p.md5.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| extract_xml_attr(&xml, "md5"));
+            let cdn_url = parsed
+                .as_ref()
+                .map(|p| p.cdn_url.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| extract_xml_attr(&xml, "cdnurl"));
             let bytes = state.wx.download_emoji(&session.wxid, &md5, &cdn_url).await.ok()?;
             (bytes, format!("emoji-{}.gif", msg.id))
         }
+        "voice" => {
+            let buf_id = extract_xml_attr(&xml, "bufid");
+            let length: u64 = extract_xml_attr(&xml, "length").parse().unwrap_or(0);
+            let from_user = src
+                .get("FromUserName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&msg.wxid);
+            let raw_voice = state
+                .wx
+                .download_voice(&session.wxid, from_user, raw_msg_id, &buf_id, length)
+                .await
+                .ok()?;
+            let ogg = state.media.wechat_voice_to_ogg(&raw_voice).await.ok()?;
+            (ogg, format!("voice-{}.ogg", msg.id))
+        }
         "video" => {
-            let length: u64 = extract_xml_attr(xml, "length").parse().unwrap_or(0);
-            let bytes = state
+            let length: u64 = extract_xml_attr(&xml, "length").parse().unwrap_or(0);
+            let aes_key = extract_xml_attr(&xml, "aeskey");
+            let cdn_url = extract_xml_attr(&xml, "cdnvideourl");
+            let mut res = state
                 .wx
                 .download_video(&session.wxid, &msg.wxid, raw_msg_id, length)
-                .await
-                .ok()?;
-            (bytes, format!("video-{}.mp4", msg.id))
+                .await;
+            if res.is_err() && !aes_key.is_empty() && !cdn_url.is_empty() {
+                res = state
+                    .wx
+                    .cdn_download_media(&session.wxid, 4, &aes_key, &cdn_url, length, "")
+                    .await;
+            }
+            (res.ok()?, format!("video-{}.mp4", msg.id))
         }
         "file" => {
-            let app = bridge_core::parse_app_msg(xml)?;
-            if app.attach_id.is_empty() || app.total_len > 45 * 1024 * 1024 {
+            let app = bridge_core::parse_app_msg(&xml)?;
+            if app.total_len > 45 * 1024 * 1024 {
                 return None;
             }
-            let bytes = state
-                .wx
-                .download_file_message(&session.wxid, &app.attach_id, app.total_len)
-                .await
-                .ok()?;
+            let mut res = if !app.attach_id.is_empty() {
+                state
+                    .wx
+                    .download_file_message(&session.wxid, &app.attach_id, app.total_len)
+                    .await
+            } else {
+                Err(anyhow::anyhow!("missing attach_id"))
+            };
+            if res.is_err() && !app.aes_key.is_empty() && !app.cdn_attach_url.is_empty() {
+                res = state
+                    .wx
+                    .cdn_download_media(
+                        &session.wxid,
+                        5,
+                        &app.aes_key,
+                        &app.cdn_attach_url,
+                        app.total_len,
+                        "",
+                    )
+                    .await;
+            }
+            let bytes = res.ok()?;
             let name = if app.title.is_empty() {
                 format!("file-{}.bin", msg.id)
             } else {
@@ -1805,13 +2204,30 @@ async fn try_download_inbox_media_on_demand(
     Some((att_id, bytes, suggested_name))
 }
 
+/// Extracts an XML attribute value tolerating whitespace around `=` (e.g. `cdnurl = "..."`).
 fn extract_xml_attr(xml: &str, attr: &str) -> String {
-    let needle = format!("{attr}=\"");
-    if let Some(pos) = xml.find(&needle) {
-        let rest = &xml[pos + needle.len()..];
-        if let Some(end) = rest.find('"') {
-            return rest[..end].replace("&amp;", "&");
+    let lower_xml = xml.to_ascii_lowercase();
+    let lower_attr = attr.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower_xml[search_from..].find(&lower_attr) {
+        let pos = search_from + rel;
+        let prev_ok = pos == 0
+            || !xml.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && xml.as_bytes()[pos - 1] != b'_';
+        let after_name = &xml[pos + lower_attr.len()..];
+        let trimmed = after_name.trim_start();
+        if prev_ok && let Some(after_eq) = trimmed.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            if let Some(quote) = after_eq.chars().next()
+                && (quote == '"' || quote == '\'')
+            {
+                let rest = &after_eq[1..];
+                if let Some(end) = rest.find(quote) {
+                    return rest[..end].replace("&amp;", "&");
+                }
+            }
         }
+        search_from = pos + lower_attr.len();
     }
     String::new()
 }
@@ -1907,49 +2323,513 @@ async fn handle_media_by_id(
     }
 }
 
-async fn handle_media_missing(
+async fn handle_media_thumbnail(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
     Query(auth): Query<TokenOnly>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response()
+    let Some(candidate) = resolve_media_file(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "thumbnailUnavailable" })))
+            .into_response();
+    };
+    let thumb_path = webui_media_dir().join(format!("{id}.thumb.jpg"));
+    if !thumb_path.is_file() {
+        let tmp_path = webui_media_dir().join(format!("{id}.{}.thumb.jpg", uuid::Uuid::new_v4()));
+        if state
+            .media
+            .extract_video_thumbnail_file(&candidate, &tmp_path)
+            .await
+            .is_err()
+        {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "thumbnailUnavailable" })))
+                .into_response();
+        }
+        let _ = tokio::fs::rename(&tmp_path, &thumb_path).await;
+    }
+    match tokio::fs::read(&thumb_path).await {
+        Ok(bytes) if !bytes.is_empty() => {
+            let mut resp = bytes.into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            );
+            resp
+        }
+        _ => (StatusCode::NOT_FOUND, Json(json!({ "error": "thumbnailUnavailable" })))
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TranscriptMediaQuery {
+    #[allow(dead_code)]
+    path: Option<String>,
+    id: String,
+    token: Option<String>,
+}
+
+async fn handle_media_transcript(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    AxumPath(msg_id): AxumPath<i64>,
+    Query(q): Query<TranscriptMediaQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Ok(Some(session)) = state.store.get_session().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
+    };
+    let Ok(Some(msg)) = state.store.get_inbox_message(msg_id).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+    let Some(xml) = extract_source_xml(msg.source.as_deref()) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+    let Some(app) = bridge_core::parse_app_msg(&xml) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+    let rec = bridge_core::parse_chat_record(&app.record_item);
+    let Some(att) = rec
+        .attachments
+        .iter()
+        .find(|a| a.id == q.id || a.data_id == q.id)
+    else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+
+    let safe_key: String = format!("tr-{msg_id}-{}", att.id)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if let Some(existing) = resolve_media_file(&safe_key)
+        && let Ok(bytes) = tokio::fs::read(&existing).await
+        && !bytes.is_empty()
+    {
+        let (mime, _) = detect_mime_and_ext(&bytes, Some(&att.file_name));
+        return Json(json!({
+            "id": safe_key,
+            "name": att.file_name,
+            "kind": att.kind,
+            "mime": mime,
+            "size": bytes.len(),
+        }))
+        .into_response();
+    }
+
+    let data_type = match att.kind.as_str() {
+        "image" => 2,
+        "video" => 4,
+        _ => 8,
+    };
+    let Ok(bytes) = state
+        .wx
+        .cdn_download_record_item(
+            &session.wxid,
+            data_type,
+            &att.cdn_key,
+            &att.cdn_url,
+            &att.data_id,
+            att.data_len,
+            &att.full_md5,
+        )
+        .await
+    else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+    if bytes.is_empty() {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    }
+    let dir = webui_media_dir();
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    let _ = tokio::fs::write(dir.join(&safe_key), &bytes).await;
+    let (mime, _) = detect_mime_and_ext(&bytes, Some(&att.file_name));
+    let meta = json!({
+        "id": safe_key,
+        "name": att.file_name,
+        "kind": att.kind,
+        "mime": mime,
+        "size": bytes.len(),
+    });
+    let _ = tokio::fs::write(dir.join(format!("{safe_key}.meta.json")), meta.to_string()).await;
+    Json(meta).into_response()
+}
+
+async fn handle_media_red_packet(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Ok(Some(msg)) = state.store.get_inbox_message(id).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+    let Some(xml) = extract_source_xml(msg.source.as_deref()) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+    let Some(rp) = bridge_core::parse_red_packet_xml(&xml) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+    let Some(cover_url) = rp.cover_url else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+    match state.wx.fetch_url_bytes(&cover_url).await {
+        Ok((bytes, ct)) if !bytes.is_empty() => {
+            let mut resp = bytes.into_response();
+            if let Ok(hv) = HeaderValue::from_str(&ct) {
+                resp.headers_mut().insert(header::CONTENT_TYPE, hv);
+            }
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            );
+            resp
+        }
+        _ => (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response(),
+    }
 }
 
 async fn handle_red_packet_info(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
-    AxumPath(_id): AxumPath<i64>,
+    AxumPath(id): AxumPath<i64>,
     Query(auth): Query<TokenOnly>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
+    let Ok(Some(msg)) = state.store.get_inbox_message(id).await else {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": "redPacketUnavailable",
+        }))
+        .into_response();
+    };
+    let Some(xml) = extract_source_xml(msg.source.as_deref()) else {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": "redPacketUnavailable",
+        }))
+        .into_response();
+    };
+    let Some(rp) = bridge_core::parse_red_packet_xml(&xml) else {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": "redPacketUnavailable",
+        }))
+        .into_response();
+    };
+    if rp.native_url.trim().is_empty() || rp.scene_id.trim() == "1005" {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": "redPacketUnavailable",
+        }))
+        .into_response();
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    let expires_at = Utc::now().timestamp() + 120;
+    state
+        .red_packet_confirmations
+        .write()
+        .await
+        .insert(id, (token.clone(), expires_at));
     Json(json!({
-        "state": "unavailable",
-        "canOpen": false,
-        "reason": "redPacketUnavailable",
+        "state": "ready",
+        "canOpen": true,
+        "confirmation": token,
     }))
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct RedPacketOpenBody {
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    confirmation: String,
 }
 
 async fn handle_red_packet_open(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
-    AxumPath(_id): AxumPath<i64>,
+    AxumPath(id): AxumPath<i64>,
     Query(auth): Query<TokenOnly>,
+    Json(body): Json<RedPacketOpenBody>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    Json(json!({
-        "state": "unavailable",
-        "canOpen": false,
-        "reason": "redPacketUnavailable",
-    }))
-    .into_response()
+    if !body.confirm || body.confirmation.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "confirmationRequired" })),
+        )
+            .into_response();
+    }
+    let now = Utc::now().timestamp();
+    let valid = {
+        let mut map = state.red_packet_confirmations.write().await;
+        matches!(map.remove(&id), Some((expected, exp)) if expected == body.confirmation && now <= exp)
+    };
+    if !valid {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "confirmationExpired" })),
+        )
+            .into_response();
+    }
+    let Ok(Some(session)) = state.store.get_session().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
+    };
+    let Ok(Some(msg)) = state.store.get_inbox_message(id).await else {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": "redPacketUnavailable",
+        }))
+        .into_response();
+    };
+    let Some(xml) = extract_source_xml(msg.source.as_deref()) else {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": "redPacketUnavailable",
+        }))
+        .into_response();
+    };
+    let Some(rp) = bridge_core::parse_red_packet_xml(&xml) else {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": "redPacketUnavailable",
+        }))
+        .into_response();
+    };
+    match state
+        .wx
+        .open_hong_bao(&session.wxid, &rp.native_url, &rp.scene_id)
+        .await
+    {
+        Ok(data) => {
+            let amount_fen = data
+                .get("receiveAmount")
+                .or_else(|| data.get("amount"))
+                .or_else(|| data.pointer("/retMsg/amount"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
+            if amount_fen > 0 {
+                Json(json!({
+                    "state": "received",
+                    "canOpen": false,
+                    "amountFen": amount_fen,
+                }))
+                .into_response()
+            } else {
+                Json(json!({
+                    "state": "unknown",
+                    "canOpen": false,
+                }))
+                .into_response()
+            }
+        }
+        Err(err) => Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": err.to_string(),
+        }))
+        .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GroupCreateBody {
+    #[serde(rename = "memberWxIds", default)]
+    member_wx_ids: Vec<String>,
+    #[serde(default)]
+    name: String,
+}
+
+async fn handle_group_create(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<GroupCreateBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    if body.member_wx_ids.len() < 2 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "tooFewMembers" })),
+        )
+            .into_response();
+    }
+    let Ok(Some(session)) = state.store.get_session().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
+    };
+    match state.wx.create_chatroom(&session.wxid, &body.member_wx_ids).await {
+        Ok(room_id) => {
+            let desired_name = body.name.trim();
+            if !desired_name.is_empty() {
+                let _ = state
+                    .wx
+                    .set_chatroom_name(&session.wxid, &room_id, desired_name)
+                    .await;
+            }
+            Json(json!({
+                "roomWxId": room_id,
+                "name": desired_name,
+                "memberWxIds": body.member_wx_ids,
+            }))
+            .into_response()
+        }
+        Err(e) => internal_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GroupInviteBody {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    #[serde(rename = "memberWxIds", default)]
+    member_wx_ids: Vec<String>,
+}
+
+async fn handle_group_invite(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<GroupInviteBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    if body.wx_id.trim().is_empty() || body.member_wx_ids.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalidRequest" })),
+        )
+            .into_response();
+    }
+    let Ok(Some(session)) = state.store.get_session().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
+    };
+    let current_count = state
+        .store
+        .list_room_members(&body.wx_id)
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
+    match state
+        .wx
+        .invite_chatroom_members(&session.wxid, &body.wx_id, &body.member_wx_ids, current_count)
+        .await
+    {
+        Ok(mode) => Json(json!({
+            "roomWxId": body.wx_id,
+            "memberWxIds": body.member_wx_ids,
+            "mode": mode,
+        }))
+        .into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfirmWxidBody {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn handle_group_quit(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<ConfirmWxidBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    if !body.confirm || body.wx_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "confirmationRequired" })),
+        )
+            .into_response();
+    }
+    let Ok(Some(session)) = state.store.get_session().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
+    };
+    match state.wx.quit_chatroom(&session.wxid, &body.wx_id).await {
+        Ok(()) => Json(json!({ "roomWxId": body.wx_id })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_contact_delete(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<ConfirmWxidBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    if !body.confirm || body.wx_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "confirmationRequired" })),
+        )
+            .into_response();
+    }
+    let Ok(Some(session)) = state.store.get_session().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
+    };
+    match state.wx.delete_friend(&session.wxid, &body.wx_id).await {
+        Ok(()) => Json(json!({ "wxId": body.wx_id })).into_response(),
+        Err(e) => internal_err(e),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2240,4 +3120,30 @@ async fn handle_mcp_settings_patch(
     Query(auth): Query<TokenOnly>,
 ) -> Response {
     handle_mcp_settings_get(State(state), headers, Query(auth)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_xml_attr_tolerates_spaces_around_equals() {
+        let xml = r#"<msg><emoji md5="abc123" len = "5635" cdnurl = "http://wxapp.tc.qq.com/stodownload?a=1&amp;b=2" /></msg>"#;
+        assert_eq!(extract_xml_attr(xml, "md5"), "abc123");
+        assert_eq!(extract_xml_attr(xml, "len"), "5635");
+        assert_eq!(
+            extract_xml_attr(xml, "cdnurl"),
+            "http://wxapp.tc.qq.com/stodownload?a=1&b=2"
+        );
+    }
+
+    #[test]
+    fn build_transcript_json_parses_chat_record_entries_and_attachments() {
+        let xml = r#"<msg><appmsg><title>测试聊天记录</title><type>19</type><recorditem><![CDATA[<recordinfo><title>测试聊天记录</title><datalist count="2"><dataitem datatype="2" dataid="img01"><datadesc>[图片]</datadesc><cdndataurl>url1</cdndataurl><cdndatakey>key1</cdndatakey><datasize>1234</datasize><sourcename>张三</sourcename><sourcetime>2026-12-10 17:18:09</sourcetime></dataitem><dataitem datatype="1" dataid="txt02"><datadesc>你好世界</datadesc><sourcename>李四</sourcename><sourcetime>2026-12-10 17:19:00</sourcetime></dataitem></datalist></recordinfo>]]></recorditem></appmsg></msg>"#;
+        let tr = build_transcript_json(xml).expect("transcript parsed");
+        assert_eq!(tr["title"], "测试聊天记录");
+        assert_eq!(tr["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(tr["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(tr["attachments"][0]["type"], "image");
+    }
 }

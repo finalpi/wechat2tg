@@ -558,6 +558,13 @@ impl Bridge {
         {
             return Ok(());
         }
+        // When onlyReceiveOfficialNotify is enabled, skip multi-article pushes from official accounts.
+        if msg.conversation_id.starts_with("gh_")
+            && rt_cfg.only_receive_official_notify
+            && matches!(msg.content, MessageContent::OfficialArticles { .. })
+        {
+            return Ok(());
+        }
 
         let Some(binding) = self.resolve_or_create_binding(&msg).await? else {
             debug!(conv = %msg.conversation_id, "no Telegram binding for conversation; skipping");
@@ -729,6 +736,41 @@ impl Bridge {
                 length,
                 ..
             } => {
+                // Optionally run WeChat native VoiceToText when auto_transcript is enabled
+                // (bounded timeout so audio delivery never stalls).
+                let transcript = if rt_cfg.auto_transcript && !msg.new_msg_id.is_empty() {
+                    tokio::time::timeout(
+                        Duration::from_secs(20),
+                        self.wx
+                            .voice_to_text(self_wxid, &msg.conversation_id, &msg.new_msg_id),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .filter(|s| !s.trim().is_empty())
+                } else {
+                    None
+                };
+                if let Some(ref text) = transcript
+                    && let Some(id) = inbox_row_id
+                    && let Ok(Some(mut row)) = self.store.get_inbox_message(id).await
+                {
+                    row.body = text.clone();
+                    let _ = self.store.insert_inbox_message(&row).await;
+                    if let Some(wui) = &self.webui_state {
+                        wui.publish_event(WebUiEvent::Message {
+                            message: Box::new(row),
+                        });
+                    }
+                }
+                let caption = match (&prefix, &transcript) {
+                    (p, Some(t)) if !p.is_empty() => {
+                        Some(format!("{p}\n<blockquote>{}</blockquote>", escape_html(t)))
+                    }
+                    (_, Some(t)) => Some(format!("<blockquote>{}</blockquote>", escape_html(t))),
+                    (p, None) if !p.is_empty() => Some(p.clone()),
+                    _ => None,
+                };
                 match self
                     .wx
                     .download_voice(
@@ -745,7 +787,7 @@ impl Bridge {
                             Ok(ogg) => {
                                 self.attach_media_to_inbox(inbox_row_id, &ogg).await;
                                 TelegramDeliveryPayload::Voice {
-                                    caption_html: (!prefix.is_empty()).then_some(prefix),
+                                    caption_html: caption,
                                     file_name: format!("{}.ogg", msg.new_msg_id),
                                     duration_sec: Some((*duration_ms / 1000).max(1)),
                                     data_b64: B64.encode(&ogg),
@@ -753,8 +795,17 @@ impl Bridge {
                             }
                             Err(err) => {
                                 warn!(%err, "failed to transcode WeChat voice to OGG");
+                                let fallback = if let Some(t) = transcript {
+                                    format!(
+                                        "[语音] {}\"\n<blockquote>{}</blockquote>",
+                                        (*duration_ms / 1000).max(1),
+                                        escape_html(&t)
+                                    )
+                                } else {
+                                    format!("[语音] {}\"", (*duration_ms / 1000).max(1))
+                                };
                                 TelegramDeliveryPayload::HtmlText {
-                                    html: with_prefix(&format!("[语音] {}\"", (*duration_ms / 1000).max(1))),
+                                    html: with_prefix(&fallback),
                                     buttons: Vec::new(),
                                     enable_link_preview: false,
                                     raw_wechat_content: false,
@@ -762,24 +813,43 @@ impl Bridge {
                             }
                         }
                     }
-                    _ => TelegramDeliveryPayload::HtmlText {
-                        html: with_prefix(&format!("[语音] {}\"", (*duration_ms / 1000).max(1))),
-                        buttons: Vec::new(),
-                        enable_link_preview: false,
-                        raw_wechat_content: false,
-                    },
+                    _ => {
+                        let fallback = if let Some(t) = transcript {
+                            format!(
+                                "[语音] {}\"\n<blockquote>{}</blockquote>",
+                                (*duration_ms / 1000).max(1),
+                                escape_html(&t)
+                            )
+                        } else {
+                            format!("[语音] {}\"", (*duration_ms / 1000).max(1))
+                        };
+                        TelegramDeliveryPayload::HtmlText {
+                            html: with_prefix(&fallback),
+                            buttons: Vec::new(),
+                            enable_link_preview: false,
+                            raw_wechat_content: false,
+                        }
+                    }
                 }
             }
             MessageContent::Video {
                 duration_sec,
                 length,
+                aes_key,
+                cdn_url,
                 ..
             } => {
-                match self
+                let mut downloaded = self
                     .wx
                     .download_video(self_wxid, &msg.conversation_id, msg.msg_id, *length)
-                    .await
-                {
+                    .await;
+                if downloaded.is_err() && !aes_key.is_empty() && !cdn_url.is_empty() {
+                    downloaded = self
+                        .wx
+                        .cdn_download_media(self_wxid, 4, aes_key, cdn_url, *length, "")
+                        .await;
+                }
+                match downloaded {
                     Ok(bytes) if !bytes.is_empty() => {
                         self.attach_media_to_inbox(inbox_row_id, &bytes).await;
                         TelegramDeliveryPayload::Video {
@@ -801,14 +871,26 @@ impl Bridge {
                 title,
                 attach_id,
                 total_len,
+                aes_key,
+                cdn_url,
                 ..
             } => {
-                let can_download = !attach_id.is_empty() && *total_len <= 45 * 1024 * 1024;
-                if can_download
-                    && let Ok(bytes) = self
-                        .wx
+                let can_download = *total_len <= 45 * 1024 * 1024;
+                let mut downloaded = if can_download && !attach_id.is_empty() {
+                    self.wx
                         .download_file_message(self_wxid, attach_id, *total_len)
                         .await
+                } else {
+                    Err(anyhow::anyhow!("skipped attach_id download"))
+                };
+                if downloaded.is_err() && can_download && !aes_key.is_empty() && !cdn_url.is_empty()
+                {
+                    downloaded = self
+                        .wx
+                        .cdn_download_media(self_wxid, 5, aes_key, cdn_url, *total_len, "")
+                        .await;
+                }
+                if let Ok(bytes) = downloaded
                     && !bytes.is_empty()
                 {
                     self.attach_media_to_inbox(inbox_row_id, &bytes).await;
@@ -848,6 +930,11 @@ impl Bridge {
                                 file_name: format!("{stem}.webp"),
                                 data_b64: B64.encode(&bytes),
                             }
+                        } else if let Ok(webp) = bridge_media::static_image_to_sticker_webp(&bytes) {
+                            TelegramDeliveryPayload::Sticker {
+                                file_name: format!("{stem}.webp"),
+                                data_b64: B64.encode(&webp),
+                            }
                         } else {
                             let ext = if bytes.starts_with(b"\x89PNG") { "png" } else { "jpg" };
                             TelegramDeliveryPayload::Photo {
@@ -873,19 +960,25 @@ impl Bridge {
                 label,
                 ..
             } => {
-                let title = if !poi_name.is_empty() {
+                let base_title = if !poi_name.is_empty() {
                     poi_name.clone()
                 } else if !label.is_empty() {
                     label.clone()
                 } else {
                     format!("{wgs84_lat:.6}, {wgs84_lon:.6}")
                 };
+                // Match v6: include sender name in group venue card title since sendVenue has no caption.
+                let title = if msg.is_room && !sender_display.trim().is_empty() {
+                    format!("{} · {base_title}", sender_display.trim())
+                } else {
+                    base_title
+                };
                 let address = if !label.is_empty() {
                     label.clone()
                 } else {
                     format!("{wgs84_lat:.6}, {wgs84_lon:.6}")
                 };
-                let coords = format!("{wgs84_lat:.6},{wgs84_lon:.6}");
+                let coords = format!("{wgs84_lat:.6}, {wgs84_lon:.6}");
                 let mut row = Vec::new();
                 if !poi_name.is_empty() {
                     row.push(OutboxButton {
@@ -905,13 +998,15 @@ impl Bridge {
                         style: None,
                     });
                 }
-                row.push(OutboxButton {
-                    text: "📋 复制坐标".into(),
-                    callback_data: None,
-                    url: None,
-                    copy_text: Some(coords),
-                    style: None,
-                });
+                if row.is_empty() {
+                    row.push(OutboxButton {
+                        text: "📋 复制坐标".into(),
+                        callback_data: None,
+                        url: None,
+                        copy_text: Some(coords),
+                        style: None,
+                    });
+                }
                 TelegramDeliveryPayload::Venue {
                     latitude: *wgs84_lat,
                     longitude: *wgs84_lon,
@@ -1248,13 +1343,38 @@ impl Bridge {
             MessageContent::Image { .. } => ("image", String::new(), None),
             MessageContent::Voice { duration_ms, .. } => (
                 "voice",
-                format!("[语音] {}\"", (*duration_ms / 1000).max(1)),
-                None,
+                String::new(),
+                Some(serde_json::json!({ "title": format!("语音 {}\"", (*duration_ms / 1000).max(1)) })),
             ),
             MessageContent::Video { duration_sec, .. } => (
                 "video",
-                format!("[视频] {duration_sec}s"),
-                None,
+                String::new(),
+                Some(serde_json::json!({ "title": format!("视频 {duration_sec}s") })),
+            ),
+            MessageContent::ChatRecord { record, .. } => {
+                let title = record
+                    .title
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "聊天记录".into());
+                (
+                    "chat_histroy",
+                    title.clone(),
+                    Some(serde_json::json!({ "title": title })),
+                )
+            }
+            MessageContent::Channels {
+                nickname,
+                description,
+                ..
+            } => (
+                "video_channel",
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    nickname.clone()
+                },
+                Some(serde_json::json!({ "title": nickname, "description": description })),
             ),
             MessageContent::File {
                 title, total_len, ..
@@ -1288,16 +1408,37 @@ impl Bridge {
                     "url": web_url,
                 })),
             ),
-            MessageContent::RedPacket { wishing, .. } => (
-                "red_packet",
-                wishing.clone(),
-                Some(serde_json::json!({
-                    "redPacket": {
-                        "title": if wishing.trim().is_empty() { "微信红包" } else { wishing.trim() },
-                        "canOpen": false,
-                    }
-                })),
-            ),
+            MessageContent::RedPacket {
+                wishing,
+                title,
+                native_url,
+                scene_id,
+                cover_url,
+                ..
+            } => {
+                let rp_title = if !wishing.trim().is_empty() {
+                    wishing.trim()
+                } else if !title.trim().is_empty() {
+                    title.trim()
+                } else {
+                    "微信红包"
+                };
+                let can_open = !native_url.trim().is_empty() && scene_id.trim() != "1005";
+                let mut rp_obj = serde_json::json!({
+                    "title": rp_title,
+                    "canOpen": can_open,
+                });
+                if cover_url.is_some()
+                    && let Some(map) = rp_obj.as_object_mut()
+                {
+                    map.insert("coverPath".into(), serde_json::json!(true));
+                }
+                (
+                    "red_packet",
+                    rp_title.to_string(),
+                    Some(serde_json::json!({ "redPacket": rp_obj })),
+                )
+            }
             MessageContent::Transfer {
                 fee_desc,
                 pay_memo,
@@ -1656,6 +1797,14 @@ impl Bridge {
             raw_wechat_content: true,
         };
 
+        let use_custom_emoji = std::env::var("WECHAT_CUSTOM_EMOJI_ENABLED")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+        let render_caption = |cap: Option<String>| -> Option<String> {
+            cap.map(|c| bridge_core::render_wechat_custom_emoji_html(&c, use_custom_emoji))
+        };
+
         let sent = match payload {
             TelegramDeliveryPayload::HtmlText {
                 html,
@@ -1667,10 +1816,6 @@ impl Bridge {
                 opts.reply_markup = outbox_buttons_to_markup(&buttons);
                 opts.disable_link_preview = Some(!enable_link_preview);
                 opts.raw_wechat_content = raw_wechat_content;
-                let use_custom_emoji = std::env::var("WECHAT_CUSTOM_EMOJI_ENABLED")
-                    .ok()
-                    .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-                    .unwrap_or(true);
                 let mut last = None;
                 let chunks = split_telegram_html(&html, 4096);
                 for (idx, chunk) in chunks.iter().enumerate() {
@@ -1708,6 +1853,8 @@ impl Bridge {
                 compat_html,
                 inline_photos,
             } => {
+                let rendered_compat =
+                    bridge_core::render_wechat_custom_emoji_html(&compat_html, use_custom_emoji);
                 if self.cfg.rich_messages_enabled {
                     let attachments: Vec<RichMediaAttachment> = inline_photos
                         .into_iter()
@@ -1727,10 +1874,24 @@ impl Bridge {
                         Ok(m) => m,
                         Err(TelegramError::RichUnsupported { .. }) => {
                             let mut last = None;
-                            for chunk in split_telegram_html(&compat_html, 4096) {
-                                last = Some(
-                                    self.tg.send_message(item.tg_chat_id, &chunk, &base_opts).await?,
-                                );
+                            for chunk in split_telegram_html(&rendered_compat, 4096) {
+                                let sent = match self
+                                    .tg
+                                    .send_message(item.tg_chat_id, &chunk, &base_opts)
+                                    .await
+                                {
+                                    Ok(m) => m,
+                                    Err(TelegramError::Api { code: 400, .. })
+                                        if chunk.contains("<tg-emoji") =>
+                                    {
+                                        let fb = bridge_core::strip_telegram_custom_emoji(&chunk);
+                                        self.tg
+                                            .send_message(item.tg_chat_id, &fb, &base_opts)
+                                            .await?
+                                    }
+                                    Err(err) => return Err(err),
+                                };
+                                last = Some(sent);
                             }
                             last.unwrap()
                         }
@@ -1738,8 +1899,24 @@ impl Bridge {
                     }
                 } else {
                     let mut last = None;
-                    for chunk in split_telegram_html(&compat_html, 4096) {
-                        last = Some(self.tg.send_message(item.tg_chat_id, &chunk, &base_opts).await?);
+                    for chunk in split_telegram_html(&rendered_compat, 4096) {
+                        let sent = match self
+                            .tg
+                            .send_message(item.tg_chat_id, &chunk, &base_opts)
+                            .await
+                        {
+                            Ok(m) => m,
+                            Err(TelegramError::Api { code: 400, .. })
+                                if chunk.contains("<tg-emoji") =>
+                            {
+                                let fb = bridge_core::strip_telegram_custom_emoji(&chunk);
+                                self.tg
+                                    .send_message(item.tg_chat_id, &fb, &base_opts)
+                                    .await?
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        last = Some(sent);
                     }
                     last.unwrap()
                 }
@@ -1752,6 +1929,7 @@ impl Bridge {
             } => {
                 let mut opts = base_opts.clone();
                 opts.reply_markup = outbox_buttons_to_markup(&buttons);
+                let caption_rendered = render_caption(caption_html);
                 let bytes = B64.decode(data_b64).unwrap_or_default();
                 if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
                     && let Some(bot_mtp) = &self.bot_mtproto
@@ -1763,22 +1941,39 @@ impl Bridge {
                             item.reply_to_tg_msg_id.map(|v| v as i32),
                             &file_name,
                             bytes,
-                            caption_html.as_deref(),
+                            caption_rendered.as_deref(),
                             true,
                         )
                         .await
                         .map_err(|e| TelegramError::Transport(e.to_string()))?;
                     synthetic_tg_message(msg_id, item.tg_chat_id)
                 } else {
-                    self.tg
+                    match self
+                        .tg
                         .send_photo(
                             item.tg_chat_id,
                             &file_name,
-                            bytes,
-                            caption_html.as_deref(),
+                            bytes.clone(),
+                            caption_rendered.as_deref(),
                             &opts,
                         )
-                        .await?
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(TelegramError::Api { code: 400, .. })
+                            if caption_rendered
+                                .as_deref()
+                                .is_some_and(|c| c.contains("<tg-emoji")) =>
+                        {
+                            let fb = caption_rendered
+                                .as_deref()
+                                .map(bridge_core::strip_telegram_custom_emoji);
+                            self.tg
+                                .send_photo(item.tg_chat_id, &file_name, bytes, fb.as_deref(), &opts)
+                                .await?
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             }
             TelegramDeliveryPayload::Voice {
@@ -1787,17 +1982,42 @@ impl Bridge {
                 duration_sec,
                 data_b64,
             } => {
+                let caption_rendered = render_caption(caption_html);
                 let bytes = B64.decode(data_b64).unwrap_or_default();
-                self.tg
+                match self
+                    .tg
                     .send_voice(
                         item.tg_chat_id,
                         &file_name,
-                        bytes,
+                        bytes.clone(),
                         duration_sec,
-                        caption_html.as_deref(),
+                        caption_rendered.as_deref(),
                         &base_opts,
                     )
-                    .await?
+                    .await
+                {
+                    Ok(m) => m,
+                    Err(TelegramError::Api { code: 400, .. })
+                        if caption_rendered
+                            .as_deref()
+                            .is_some_and(|c| c.contains("<tg-emoji")) =>
+                    {
+                        let fb = caption_rendered
+                            .as_deref()
+                            .map(bridge_core::strip_telegram_custom_emoji);
+                        self.tg
+                            .send_voice(
+                                item.tg_chat_id,
+                                &file_name,
+                                bytes,
+                                duration_sec,
+                                fb.as_deref(),
+                                &base_opts,
+                            )
+                            .await?
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             TelegramDeliveryPayload::Video {
                 caption_html,
@@ -1805,6 +2025,7 @@ impl Bridge {
                 duration_sec,
                 data_b64,
             } => {
+                let caption_rendered = render_caption(caption_html);
                 let bytes = B64.decode(data_b64).unwrap_or_default();
                 if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
                     && let Some(bot_mtp) = &self.bot_mtproto
@@ -1816,23 +2037,47 @@ impl Bridge {
                             item.reply_to_tg_msg_id.map(|v| v as i32),
                             &file_name,
                             bytes,
-                            caption_html.as_deref(),
+                            caption_rendered.as_deref(),
                             false,
                         )
                         .await
                         .map_err(|e| TelegramError::Transport(e.to_string()))?;
                     synthetic_tg_message(msg_id, item.tg_chat_id)
                 } else {
-                    self.tg
+                    match self
+                        .tg
                         .send_video(
                             item.tg_chat_id,
                             &file_name,
-                            bytes,
+                            bytes.clone(),
                             duration_sec,
-                            caption_html.as_deref(),
+                            caption_rendered.as_deref(),
                             &base_opts,
                         )
-                        .await?
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(TelegramError::Api { code: 400, .. })
+                            if caption_rendered
+                                .as_deref()
+                                .is_some_and(|c| c.contains("<tg-emoji")) =>
+                        {
+                            let fb = caption_rendered
+                                .as_deref()
+                                .map(bridge_core::strip_telegram_custom_emoji);
+                            self.tg
+                                .send_video(
+                                    item.tg_chat_id,
+                                    &file_name,
+                                    bytes,
+                                    duration_sec,
+                                    fb.as_deref(),
+                                    &base_opts,
+                                )
+                                .await?
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             }
             TelegramDeliveryPayload::Animation {
@@ -1840,16 +2085,40 @@ impl Bridge {
                 file_name,
                 data_b64,
             } => {
+                let caption_rendered = render_caption(caption_html);
                 let bytes = B64.decode(data_b64).unwrap_or_default();
-                self.tg
+                match self
+                    .tg
                     .send_animation(
                         item.tg_chat_id,
                         &file_name,
-                        bytes,
-                        caption_html.as_deref(),
+                        bytes.clone(),
+                        caption_rendered.as_deref(),
                         &base_opts,
                     )
-                    .await?
+                    .await
+                {
+                    Ok(m) => m,
+                    Err(TelegramError::Api { code: 400, .. })
+                        if caption_rendered
+                            .as_deref()
+                            .is_some_and(|c| c.contains("<tg-emoji")) =>
+                    {
+                        let fb = caption_rendered
+                            .as_deref()
+                            .map(bridge_core::strip_telegram_custom_emoji);
+                        self.tg
+                            .send_animation(
+                                item.tg_chat_id,
+                                &file_name,
+                                bytes,
+                                fb.as_deref(),
+                                &base_opts,
+                            )
+                            .await?
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             TelegramDeliveryPayload::Sticker {
                 file_name,
@@ -1878,6 +2147,7 @@ impl Bridge {
                 file_name,
                 data_b64,
             } => {
+                let caption_rendered = render_caption(caption_html);
                 let bytes = B64.decode(data_b64).unwrap_or_default();
                 if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
                     && let Some(bot_mtp) = &self.bot_mtproto
@@ -1889,22 +2159,45 @@ impl Bridge {
                             item.reply_to_tg_msg_id.map(|v| v as i32),
                             &file_name,
                             bytes,
-                            caption_html.as_deref(),
+                            caption_rendered.as_deref(),
                             false,
                         )
                         .await
                         .map_err(|e| TelegramError::Transport(e.to_string()))?;
                     synthetic_tg_message(msg_id, item.tg_chat_id)
                 } else {
-                    self.tg
+                    match self
+                        .tg
                         .send_document(
                             item.tg_chat_id,
                             &file_name,
-                            bytes,
-                            caption_html.as_deref(),
+                            bytes.clone(),
+                            caption_rendered.as_deref(),
                             &base_opts,
                         )
-                        .await?
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(TelegramError::Api { code: 400, .. })
+                            if caption_rendered
+                                .as_deref()
+                                .is_some_and(|c| c.contains("<tg-emoji")) =>
+                        {
+                            let fb = caption_rendered
+                                .as_deref()
+                                .map(bridge_core::strip_telegram_custom_emoji);
+                            self.tg
+                                .send_document(
+                                    item.tg_chat_id,
+                                    &file_name,
+                                    bytes,
+                                    fb.as_deref(),
+                                    &base_opts,
+                                )
+                                .await?
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             }
         };

@@ -831,13 +831,30 @@ impl WechatPadClient {
         data_len: u64,
         full_md5: &str,
     ) -> Result<Vec<u8>> {
+        self.cdn_download_record_item(wxid, 2, cdn_key, cdn_url, data_id, data_len, full_md5)
+            .await
+    }
+
+    /// Downloads any merged chat-record attachment (`DataType`: 2=image, 4=video, 8=file) via `/Tools/CdnDownloadRecordItem`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cdn_download_record_item(
+        &self,
+        wxid: &str,
+        data_type: i32,
+        cdn_key: &str,
+        cdn_url: &str,
+        data_id: &str,
+        data_len: u64,
+        full_md5: &str,
+    ) -> Result<Vec<u8>> {
+        let timeout_secs = if data_type == 2 { 15 } else { 45 };
         let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Tools/CdnDownloadRecordItem"))
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(timeout_secs))
             .json(&json!({
                 "Wxid": wxid,
-                "DataType": 2,
+                "DataType": data_type,
                 "IsThumb": 0,
                 "CdnDataKey": cdn_key,
                 "CdnDataUrl": cdn_url,
@@ -850,7 +867,99 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        extract_base64_payload(&resp, &["Image/Image", "Image"])
+        extract_base64_payload(
+            &resp,
+            &[
+                "Image/Image",
+                "Image",
+                "data/buffer",
+                "data/Buffer",
+                "Data/buffer",
+                "Data/Buffer",
+                "FileData",
+                "buffer",
+                "Buffer",
+                "Base64",
+                "Data",
+            ],
+        )
+    }
+
+    /// Transcribes a WeChat voice message via WeChat's native `/Tools/VoiceToText` endpoint
+    /// (mirrors `v6` `WechatVoiceTranscript.ts` with unquoted int64 `NewMsgID` & pending polling).
+    pub async fn voice_to_text(
+        &self,
+        wxid: &str,
+        talker: &str,
+        new_msg_id: &str,
+    ) -> Result<String> {
+        let trimmed_id = new_msg_id.trim();
+        let numeric_id: i64 = trimmed_id
+            .parse()
+            .ok()
+            .filter(|&v| v > 0)
+            .context("invalidVoiceLocator")?;
+        let raw_body = format!(
+            "{{\"Wxid\":{},\"Talker\":{},\"NewMsgID\":{numeric_id}}}",
+            serde_json::to_string(wxid)?,
+            serde_json::to_string(talker)?,
+        );
+        let grace_secs = [2u64, 4, 8];
+        let mut grace_idx = 0usize;
+        for attempt in 1..=10 {
+            let resp: ApiResponse<Value> = self
+                .http
+                .post(self.url("/Tools/VoiceToText"))
+                .timeout(Duration::from_secs(30))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(raw_body.clone())
+                .send()
+                .await?
+                .json()
+                .await?;
+            let wait_secs = if resp.code == -8
+                && !resp.success
+                && (resp.message.contains("未找到唯一的本地语音消息")
+                    || resp.message.contains("微信响应缺少最终语音结果"))
+            {
+                if grace_idx >= grace_secs.len() {
+                    bail!("voiceTranscriptionNotReady");
+                }
+                let s = grace_secs[grace_idx];
+                grace_idx += 1;
+                s
+            } else {
+                if resp.code != 0 || !resp.success {
+                    bail!("VoiceToText rejected ({}): {}", resp.code, resp.message);
+                }
+                let data = resp.data.as_ref().context("VoiceToText missing Data")?;
+                let status = data.get("Status").and_then(Value::as_str).unwrap_or("");
+                if status == "done" {
+                    let text = data
+                        .get("Text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if !text.is_empty() {
+                        return Ok(text.to_string());
+                    }
+                    bail!("VoiceToText returned empty text");
+                }
+                let retry = data
+                    .get("RetryAfterSeconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if status != "pending" || retry == 0 {
+                    bail!("invalidVoiceTranscriptionResponse");
+                }
+                retry.min(10)
+            };
+            if attempt == 10 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+        }
+        bail!("voiceTranscriptionTimeout")
     }
 
     /// Revokes a self-sent WeChat message (`/Msg/Revoke`).
@@ -1442,6 +1551,112 @@ impl WechatPadClient {
             .await?;
         if resp.code != 0 || !resp.success {
             bail!("FriendCircle/Comment failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(())
+    }
+
+    /// Creates a new WeChat group (`/Group/CreateChatRoom`) and returns the new `@chatroom` wxid.
+    pub async fn create_chatroom(&self, wxid: &str, member_wxids: &[String]) -> Result<String> {
+        let to_wxids = member_wxids.join(",");
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Group/CreateChatRoom"))
+            .timeout(Duration::from_secs(20))
+            .json(&json!({
+                "Wxid": wxid,
+                "ToWxids": to_wxids,
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("CreateChatRoom failed ({}): {}", resp.code, resp.message);
+        }
+        let data = resp.data.unwrap_or_default();
+        let room_id = data
+            .pointer("/ChatRoomName/string")
+            .or_else(|| data.get("ChatRoomName"))
+            .or_else(|| data.pointer("/chatRoomName/string"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if room_id.is_empty() {
+            bail!("CreateChatRoom returned empty room ID");
+        }
+        Ok(room_id)
+    }
+
+    /// Adds or invites members to a WeChat group (`/Group/AddChatRoomMember` if <=40 else `/Group/InviteChatRoomMember`).
+    pub async fn invite_chatroom_members(
+        &self,
+        wxid: &str,
+        chatroom_id: &str,
+        member_wxids: &[String],
+        current_member_count: usize,
+    ) -> Result<&'static str> {
+        let to_wxids = member_wxids.join(",");
+        let (path, mode) = if current_member_count + member_wxids.len() <= 40 {
+            ("/Group/AddChatRoomMember", "added")
+        } else {
+            ("/Group/InviteChatRoomMember", "invited")
+        };
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url(path))
+            .timeout(Duration::from_secs(20))
+            .json(&json!({
+                "Wxid": wxid,
+                "ChatRoomName": chatroom_id,
+                "ToWxids": to_wxids,
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("{path} failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(mode)
+    }
+
+    /// Quits a WeChat group (`/Group/QuitChatRoom`).
+    pub async fn quit_chatroom(&self, wxid: &str, chatroom_id: &str) -> Result<()> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Group/QuitChatRoom"))
+            .timeout(Duration::from_secs(15))
+            .json(&json!({
+                "Wxid": wxid,
+                "QID": chatroom_id,
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("QuitChatRoom failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(())
+    }
+
+    /// Deletes a WeChat friend (`/Friend/DeleteFriend`).
+    pub async fn delete_friend(&self, wxid: &str, target_wxid: &str) -> Result<()> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Friend/DeleteFriend"))
+            .timeout(Duration::from_secs(15))
+            .json(&json!({
+                "Wxid": wxid,
+                "ToWxid": target_wxid,
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("DeleteFriend failed ({}): {}", resp.code, resp.message);
         }
         Ok(())
     }

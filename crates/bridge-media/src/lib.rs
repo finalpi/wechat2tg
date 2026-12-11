@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, bail};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
+use image::codecs::webp::WebPEncoder;
 use image::{ColorType, ImageEncoder, Luma, imageops::FilterType};
 use qrcode::QrCode;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
 use uuid::Uuid;
@@ -23,6 +24,26 @@ pub fn render_qr_png(content: &str) -> Result<Vec<u8>> {
         img.width(),
         img.height(),
         ColorType::L8.into(),
+    )?;
+    Ok(out)
+}
+
+/// Converts a static JPEG/PNG sticker image into a ≤512×512 lossless WebP sticker
+/// so Telegram renders it as a crisp native sticker instead of a full-size photo bubble.
+pub fn static_image_to_sticker_webp(raw: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(raw).context("failed to decode static sticker image")?;
+    let resized = if img.width() > 512 || img.height() > 512 {
+        img.resize(512, 512, FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let mut out = Vec::new();
+    WebPEncoder::new_lossless(&mut out).write_image(
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        ColorType::Rgba8.into(),
     )?;
     Ok(out)
 }
@@ -174,28 +195,25 @@ impl MediaConverter {
     }
 
     /// Converts WeChat SILK v3 (or AMR/MP3) voice bytes into Telegram OGG/Opus voice bytes.
+    /// Uses in-process `silk-codec` (zero external `silk_v3_decoder` binary required!).
     pub async fn wechat_voice_to_ogg(&self, raw: &[u8]) -> Result<Vec<u8>> {
         let dir = temp_job_dir()?;
-        let is_silk = raw.starts_with(b"\x02#!SILK_V3") || raw.starts_with(b"#!SILK_V3");
+        let is_silk = silk_codec::is_silk(raw)
+            || raw.starts_with(b"\x02#!SILK_V3")
+            || raw.starts_with(b"#!SILK_V3");
         let output = dir.join("out.ogg");
 
         let result = if is_silk {
-            let silk_in = dir.join("in.silk");
-            let pcm_mid = dir.join("mid.pcm");
-            tokio::fs::write(&silk_in, raw).await?;
-
-            let dec = tokio::time::timeout(
-                Duration::from_secs(20),
-                Command::new(&self.silk_decoder_bin)
-                    .arg(&silk_in)
-                    .arg(&pcm_mid)
-                    .status(),
-            )
+            let owned = raw.to_vec();
+            let pcm_bytes = tokio::task::spawn_blocking(move || {
+                silk_codec::decode_silk(&owned, 24_000)
+            })
             .await
-            .context("silk decoder timed out")??;
-            if !dec.success() {
-                bail!("silk decoder failed with {dec}");
-            }
+            .context("silk decode worker panicked")?
+            .context("in-process SILK v3 decode failed")?;
+
+            let pcm_mid = dir.join("mid.pcm");
+            tokio::fs::write(&pcm_mid, &pcm_bytes).await?;
 
             let enc = tokio::time::timeout(
                 Duration::from_secs(30),
@@ -245,6 +263,36 @@ impl MediaConverter {
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
         result
+    }
+
+    /// Extracts a first-frame JPEG thumbnail (max 640×640) from a local video file.
+    pub async fn extract_video_thumbnail_file(
+        &self,
+        video_path: &Path,
+        out_path: &Path,
+    ) -> Result<()> {
+        let status = tokio::time::timeout(
+            Duration::from_secs(30),
+            Command::new(&self.ffmpeg_bin)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+                .arg(video_path)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=640:640:force_original_aspect_ratio=decrease",
+                    "-q:v",
+                    "4",
+                ])
+                .arg(out_path)
+                .status(),
+        )
+        .await
+        .context("ffmpeg video thumbnail timed out")??;
+        if !status.success() {
+            bail!("ffmpeg video thumbnail failed with {status}");
+        }
+        Ok(())
     }
 
     /// Converts animated `.webm`, `.webp`, or `.mp4` stickers into a ≤1 MiB GIF suitable for WeChat.
@@ -340,6 +388,25 @@ mod tests {
         let padded = pad_small_image_for_wechat(&png, "tiny.png")?;
         assert!(padded.len() >= 102 * 1024);
         assert!(image::load_from_memory(&padded).is_ok());
+
+        let webp = static_image_to_sticker_webp(&png)?;
+        assert!(webp.len() >= 12 && &webp[0..4] == b"RIFF" && &webp[8..12] == b"WEBP");
+        Ok(())
+    }
+
+    #[test]
+    fn in_process_silk_v3_tencent_roundtrip_decodes_pcm() -> Result<()> {
+        // 100 ms of 24 kHz mono silence (s16le) -> Tencent-prefixed SILK v3 -> decode back to PCM
+        let pcm_samples = vec![0i16; 24_000 / 10];
+        let mut pcm_bytes = Vec::with_capacity(pcm_samples.len() * 2);
+        for s in pcm_samples {
+            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let silk = silk_codec::encode_silk(&pcm_bytes, 24_000, 24_000, true)?;
+        assert!(silk.starts_with(b"\x02#!SILK_V3"));
+        assert!(silk_codec::is_silk(&silk));
+        let decoded = silk_codec::decode_silk(&silk, 24_000)?;
+        assert!(!decoded.is_empty());
         Ok(())
     }
 }

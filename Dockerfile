@@ -8,7 +8,8 @@ COPY webui ./
 RUN npm run build
 
 FROM rust:1-alpine3.21 AS rust-builder
-RUN apk add --no-cache musl-dev
+RUN apk add --no-cache musl-dev gcc clang-dev
+ENV RUSTFLAGS="-C target-feature=-crt-static"
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./

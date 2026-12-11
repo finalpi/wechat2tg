@@ -130,11 +130,13 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
             }
         }
         43 | 62 => {
-            let (duration_sec, length) = parse_video_attrs(body);
+            let (duration_sec, length, aes_key, cdn_url) = parse_video_attrs(body);
             MessageContent::Video {
                 xml: body.to_string(),
                 duration_sec,
                 length,
+                aes_key,
+                cdn_url,
             }
         }
         47 => {
@@ -224,11 +226,7 @@ fn parse_app_content(body: &str) -> MessageContent {
         } else {
             q.refer_fromusr
         };
-        let refer_content = if q.refer_type == 1 || q.refer_type == 49 {
-            q.refer_content
-        } else {
-            "[图片/文件/其他消息]".to_string()
-        };
+        let refer_content = summarize_quoted_content(q.refer_type, &q.refer_content);
         return MessageContent::Quote {
             text: q.title,
             refer_msg_id: q.refer_svrid,
@@ -241,6 +239,24 @@ fn parse_app_content(body: &str) -> MessageContent {
 
     if let Some(app) = parse_app_msg(body) {
         return match app.app_type {
+            // Intermediate WeChat file-upload-in-progress notification (followed by type=6).
+            74 => MessageContent::Unsupported {
+                msg_type: 49,
+                label: String::new(),
+            },
+            3 | 4 => MessageContent::Link {
+                title: if app.title.is_empty() {
+                    if app.app_type == 3 {
+                        "[音乐]".into()
+                    } else {
+                        "[视频链接]".into()
+                    }
+                } else {
+                    app.title
+                },
+                description: app.des,
+                url: app.url,
+            },
             6 => MessageContent::File {
                 title: app.title,
                 attach_id: app.attach_id,
@@ -250,11 +266,27 @@ fn parse_app_content(body: &str) -> MessageContent {
                 cdn_url: app.cdn_attach_url,
                 xml: body.to_string(),
             },
-            19 => {
-                let record = parse_chat_record(&app.record_item);
-                MessageContent::ChatRecord {
-                    record,
-                    raw_xml: body.to_string(),
+            8 => MessageContent::Unsupported {
+                msg_type: 49,
+                label: "[动画表情]".into(),
+            },
+            19 | 24 => {
+                if !app.record_item.trim().is_empty() {
+                    let record = parse_chat_record(&app.record_item);
+                    MessageContent::ChatRecord {
+                        record,
+                        raw_xml: body.to_string(),
+                    }
+                } else {
+                    MessageContent::Link {
+                        title: if app.title.is_empty() {
+                            "[笔记]".into()
+                        } else {
+                            app.title
+                        },
+                        description: app.des,
+                        url: app.url,
+                    }
                 }
             }
             5 => {
@@ -278,7 +310,7 @@ fn parse_app_content(body: &str) -> MessageContent {
                     web_url: mp.web_url,
                 }
             }
-            51 => {
+            51 | 63 | 88 => {
                 if let Some(ch) = parse_channels_xml(body) {
                     MessageContent::Channels {
                         nickname: ch.nickname,
@@ -289,10 +321,43 @@ fn parse_app_content(body: &str) -> MessageContent {
                 } else {
                     MessageContent::Unsupported {
                         msg_type: 49,
-                        label: app.title,
+                        label: if app.title.is_empty() {
+                            if app.app_type == 51 {
+                                "[视频号]".into()
+                            } else {
+                                "[视频号直播]".into()
+                            }
+                        } else {
+                            app.title
+                        },
                     }
                 }
             }
+            53 => {
+                if let Some(sol) = parse_solitaire(&app.title) {
+                    MessageContent::Solitaire {
+                        title: sol.title,
+                        items: sol.items,
+                        raw_text: app.title,
+                    }
+                } else if !app.title.trim().is_empty() {
+                    MessageContent::Text { text: app.title }
+                } else {
+                    MessageContent::Unsupported {
+                        msg_type: 49,
+                        label: "[群接龙]".into(),
+                    }
+                }
+            }
+            92 | 97 => MessageContent::Link {
+                title: if app.title.is_empty() {
+                    "[卡片消息]".into()
+                } else {
+                    app.title
+                },
+                description: app.des,
+                url: app.url,
+            },
             2000 => {
                 if let Some(tr) = parse_transfer_xml(body) {
                     MessageContent::Transfer {
@@ -360,6 +425,84 @@ fn parse_app_content(body: &str) -> MessageContent {
     }
 }
 
+fn summarize_quoted_content(refer_type: i32, refer_content: &str) -> String {
+    match refer_type {
+        1 => refer_content.to_string(),
+        3 => "[图片]".into(),
+        34 => "[语音]".into(),
+        42 | 66 => "[名片]".into(),
+        43 | 62 => "[视频]".into(),
+        47 => "[表情]".into(),
+        48 => {
+            if let Some(loc) = parse_location_xml(refer_content) {
+                let name = if !loc.poi_name.is_empty() {
+                    loc.poi_name
+                } else {
+                    loc.label
+                };
+                if name.is_empty() {
+                    "[位置]".into()
+                } else {
+                    format!("[位置] {name}")
+                }
+            } else {
+                "[位置]".into()
+            }
+        }
+        49 => {
+            if let Some(nested_q) = parse_quote(refer_content)
+                && !nested_q.title.trim().is_empty()
+            {
+                return nested_q.title;
+            }
+            if let Some(app) = parse_app_msg(refer_content) {
+                let title = app.title.trim();
+                return match app.app_type {
+                    6 => {
+                        if title.is_empty() {
+                            "[文件]".into()
+                        } else {
+                            format!("[文件] {title}")
+                        }
+                    }
+                    19 | 24 => {
+                        if title.is_empty() {
+                            "[聊天记录]".into()
+                        } else {
+                            format!("[聊天记录] {title}")
+                        }
+                    }
+                    33 | 36 => {
+                        if title.is_empty() {
+                            "[小程序]".into()
+                        } else {
+                            format!("[小程序] {title}")
+                        }
+                    }
+                    2000 => "[转账]".into(),
+                    2001 | 2003 => "[红包]".into(),
+                    _ if !title.is_empty() => title.to_string(),
+                    _ => "[引用消息]".into(),
+                };
+            }
+            let trimmed = refer_content.trim();
+            if trimmed.starts_with('<') {
+                let plain = strip_xml_tags(trimmed);
+                if plain.is_empty() {
+                    "[引用消息]".into()
+                } else {
+                    plain.chars().take(120).collect()
+                }
+            } else if trimmed.is_empty() {
+                "[引用消息]".into()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        _ => "[其他消息]".into(),
+    }
+}
+
 fn strip_xml_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_tag = false;
@@ -377,7 +520,8 @@ fn strip_xml_tags(input: &str) -> String {
 fn parse_img_attrs(xml: &str) -> (String, String, u64) {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
-    let (mut aes_key, mut cdn_url, mut length) = (String::new(), String::new(), 0u64);
+    let (mut aes_key, mut cdn_url, mut length, mut hd_length) =
+        (String::new(), String::new(), 0u64, 0u64);
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
@@ -390,8 +534,11 @@ fn parse_img_attrs(xml: &str) -> (String, String, u64) {
                             "cdnmidimgurl" | "cdnbigimgurl" if cdn_url.is_empty() => {
                                 cdn_url = v.into_owned();
                             }
-                            "hdlength" | "length" if length == 0 => {
-                                length = v.parse().unwrap_or(0);
+                            "length" => {
+                                length = v.trim().parse().unwrap_or(0);
+                            }
+                            "hdlength" => {
+                                hd_length = v.trim().parse().unwrap_or(0);
                             }
                             _ => {}
                         }
@@ -404,7 +551,8 @@ fn parse_img_attrs(xml: &str) -> (String, String, u64) {
         }
         buf.clear();
     }
-    (aes_key, cdn_url, length)
+    let final_len = if length > 0 { length } else { hd_length };
+    (aes_key, cdn_url, final_len)
 }
 
 fn parse_voice_attrs(xml: &str) -> (u32, String, u64) {
@@ -436,10 +584,10 @@ fn parse_voice_attrs(xml: &str) -> (u32, String, u64) {
     (dur, buf_id, len)
 }
 
-fn parse_video_attrs(xml: &str) -> (u32, u64) {
+fn parse_video_attrs(xml: &str) -> (u32, u64, String, String) {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
-    let (mut dur, mut len) = (0u32, 0u64);
+    let (mut dur, mut len, mut aes_key, mut cdn_url) = (0u32, 0u64, String::new(), String::new());
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
@@ -448,8 +596,10 @@ fn parse_video_attrs(xml: &str) -> (u32, u64) {
                         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
                         let v = attr.unescape_value().unwrap_or_default();
                         match k.as_str() {
-                            "playlength" => dur = v.parse().unwrap_or(0),
-                            "length" => len = v.parse().unwrap_or(0),
+                            "playlength" => dur = v.trim().parse().unwrap_or(0),
+                            "length" => len = v.trim().parse().unwrap_or(0),
+                            "aeskey" => aes_key = v.into_owned(),
+                            "cdnvideourl" => cdn_url = v.into_owned(),
                             _ => {}
                         }
                     }
@@ -461,7 +611,7 @@ fn parse_video_attrs(xml: &str) -> (u32, u64) {
         }
         buf.clear();
     }
-    (dur, len)
+    (dur, len, aes_key, cdn_url)
 }
 
 #[cfg(test)]
@@ -508,5 +658,30 @@ mod tests {
         assert_eq!(extract_openim_push_nick(Some("KK: 你好")).as_deref(), Some("KK"));
         assert_eq!(extract_openim_push_nick(Some("无冒号推送")), None);
         assert_eq!(extract_openim_push_nick(None), None);
+    }
+
+    #[test]
+    fn nested_quote_type_49_extracts_title_instead_of_raw_xml() {
+        let xml = r#"<msg><appmsg><title>收到文件了</title><type>57</type><refermsg><type>49</type><svrid>123</svrid><displayname>张三</displayname><content>&lt;msg&gt;&lt;appmsg&gt;&lt;title&gt;report.pdf&lt;/title&gt;&lt;type&gt;6&lt;/type&gt;&lt;/appmsg&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>"#;
+        match parse_app_content(xml) {
+            MessageContent::Quote {
+                text,
+                refer_content,
+                ..
+            } => {
+                assert_eq!(text, "收到文件了");
+                assert_eq!(refer_content, "[文件] report.pdf");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn app_type_74_upload_notice_is_silently_dropped() {
+        let xml = r#"<msg><appmsg><title>bsp.war</title><type>74</type></appmsg></msg>"#;
+        match parse_app_content(xml) {
+            MessageContent::Unsupported { label, .. } => assert!(label.is_empty()),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

@@ -11,6 +11,7 @@ use axum::{Json, Router};
 use bridge_automation::AutomationEngine;
 use bridge_core::{BlacklistEntry, BotRuntimeConfig, InboxMessage};
 use bridge_mcp::{McpState, build_mcp_router};
+use bridge_media::MediaConverter;
 use bridge_storage::BridgeStore;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -69,8 +70,10 @@ pub struct WebUiState {
     pub events_tx: broadcast::Sender<WebUiEvent>,
     pub telegram: Option<Arc<dyn TelegramBridgePort>>,
     pub automation: Arc<AutomationEngine>,
+    pub media: MediaConverter,
     pub avatar_urls: RwLock<HashMap<String, String>>,
     pub avatar_bytes: RwLock<HashMap<String, (Vec<u8>, String)>>,
+    pub red_packet_confirmations: RwLock<HashMap<i64, (String, i64)>>,
 }
 
 impl WebUiState {
@@ -102,6 +105,10 @@ impl WebUiState {
         telegram: Option<Arc<dyn TelegramBridgePort>>,
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(256);
+        let ffmpeg_bin = std::env::var("FFMPEG_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "ffmpeg".into());
         Arc::new(Self {
             store,
             wx,
@@ -112,8 +119,14 @@ impl WebUiState {
             events_tx,
             telegram,
             automation: Arc::new(AutomationEngine::default()),
+            media: MediaConverter::new(
+                ffmpeg_bin,
+                "silk_v3_decoder".into(),
+                "silk_v3_encoder".into(),
+            ),
             avatar_urls: RwLock::new(HashMap::new()),
             avatar_bytes: RwLock::new(HashMap::new()),
+            red_packet_confirmations: RwLock::new(HashMap::new()),
         })
     }
 

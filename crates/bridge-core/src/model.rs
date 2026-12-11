@@ -215,6 +215,10 @@ pub enum MessageContent {
         xml: String,
         duration_sec: u32,
         length: u64,
+        #[serde(default)]
+        aes_key: String,
+        #[serde(default)]
+        cdn_url: String,
     },
     File {
         title: String,
