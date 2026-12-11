@@ -1708,9 +1708,9 @@ async fn handle_v6_config_get(
         { "key": "deleteTitleNotices", "label": "自动删除群名更改通知", "description": "更新 TG 群名后自动清理系统通知", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "autoTranscript", "label": "语音自动转文字", "description": "自动转写收到的微信语音消息", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "autoArchive", "label": "微信端自动归档同步", "description": "同步归档长期不活跃的对话", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "AI_API_URL", "label": "AI API 地址", "description": "OpenAI 兼容 Base URL（例如 https://api.openai.com/v1）", "group": "ai", "type": "text", "source": "environment" },
-        { "key": "AI_API_KEY", "label": "AI API 密钥", "description": "留空则保留当前已保存的密钥", "group": "ai", "type": "password", "source": "environment" },
-        { "key": "AI_MODEL", "label": "AI 模型名称", "description": "用于回复建议、/ai 命令与自动化脚本草稿生成", "group": "ai", "type": "text", "source": "environment" },
+        { "key": "AI_API_URL", "label": "AI API 地址", "description": "OpenAI 兼容 Base URL（例如 https://api.openai.com/v1），保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
+        { "key": "AI_API_KEY", "label": "AI API 密钥", "description": "留空则保留当前已保存的密钥，保存后立即生效", "group": "ai", "type": "password", "source": "runtime" },
+        { "key": "AI_MODEL", "label": "AI 模型名称", "description": "用于回复建议、/ai 命令与自动化脚本草稿生成，保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
     ]);
 
     Json(json!({
@@ -1789,7 +1789,9 @@ async fn handle_v6_config_patch(
         if let Some(url) = map.get("AI_API_URL").and_then(Value::as_str) {
             let _ = state.store.set_app_setting("ai-api-url", url.trim()).await;
         }
-        if let Some(key) = map.get("AI_API_KEY").and_then(Value::as_str) {
+        if let Some(key) = map.get("AI_API_KEY").and_then(Value::as_str)
+            && !key.trim().is_empty()
+        {
             let _ = state.store.set_app_setting("ai-api-key", key.trim()).await;
         }
         if let Some(model) = map.get("AI_MODEL").and_then(Value::as_str) {
@@ -3093,30 +3095,27 @@ fn resolve_ai_config_meta(
     _state: &WebUiState,
     settings: &BTreeMap<String, String>,
 ) -> (String, bool, String, Vec<String>) {
-    let mut env_overridden = Vec::new();
+    let db_url = settings
+        .get("ai-api-url")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let db_key = settings
+        .get("ai-api-key")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let db_model = settings
+        .get("ai-model")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let env_url = std::env::var("AI_API_URL").ok().filter(|s| !s.trim().is_empty());
     let env_key = std::env::var("AI_API_KEY").ok().filter(|s| !s.trim().is_empty());
     let env_model = std::env::var("AI_MODEL").ok().filter(|s| !s.trim().is_empty());
-    if env_url.is_some() {
-        env_overridden.push("AI_API_URL".into());
-    }
-    if env_key.is_some() {
-        env_overridden.push("AI_API_KEY".into());
-    }
-    if env_model.is_some() {
-        env_overridden.push("AI_MODEL".into());
-    }
-    let url = env_url
-        .or_else(|| settings.get("ai-api-url").cloned())
-        .unwrap_or_default();
-    let key_set = env_key.is_some()
-        || settings
-            .get("ai-api-key")
-            .is_some_and(|s| !s.trim().is_empty());
-    let model = env_model
-        .or_else(|| settings.get("ai-model").cloned().filter(|s| !s.trim().is_empty()))
+    let url = db_url.or(env_url).unwrap_or_default();
+    let key_set = db_key.is_some() || env_key.is_some();
+    let model = db_model
+        .or(env_model)
         .unwrap_or_else(|| "gpt-4o-mini".into());
-    (url, key_set, model, env_overridden)
+    (url, key_set, model, Vec::new())
 }
 
 async fn resolve_ai_credentials(
@@ -3130,37 +3129,40 @@ async fn resolve_ai_credentials(
         .await
         .ok()
         .flatten()
-        .unwrap_or_default();
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let db_key = state
         .store
         .get_app_setting("ai-api-key")
         .await
         .ok()
         .flatten()
-        .unwrap_or_default();
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let db_model = state
         .store
         .get_app_setting("ai-model")
         .await
         .ok()
         .flatten()
-        .unwrap_or_default();
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let url = override_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
+        .or(db_url)
         .or_else(|| std::env::var("AI_API_URL").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or(db_url);
-    let key = std::env::var("AI_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(db_key);
+        .unwrap_or_default();
+    let key = db_key
+        .or_else(|| std::env::var("AI_API_KEY").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_default();
     let model = override_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
+        .or(db_model)
         .or_else(|| std::env::var("AI_MODEL").ok().filter(|s| !s.trim().is_empty()))
-        .or_else(|| (!db_model.trim().is_empty()).then_some(db_model))
         .unwrap_or_else(|| "gpt-4o-mini".into());
     (url.trim().to_string(), key.trim().to_string(), model.trim().to_string())
 }

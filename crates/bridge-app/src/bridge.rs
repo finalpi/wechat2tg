@@ -4080,37 +4080,36 @@ impl Bridge {
                 }
             }
             "/ai" => {
-                let api_url = match std::env::var("AI_API_URL").ok().filter(|s| !s.trim().is_empty()) {
-                    Some(v) => v,
-                    None => self
-                        .store
-                        .get_app_setting("ai-api-url")
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default(),
-                };
-                let api_key = match std::env::var("AI_API_KEY").ok().filter(|s| !s.trim().is_empty()) {
-                    Some(v) => v,
-                    None => self
-                        .store
-                        .get_app_setting("ai-api-key")
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default(),
-                };
-                let model = match std::env::var("AI_MODEL").ok().filter(|s| !s.trim().is_empty()) {
-                    Some(v) => v,
-                    None => self
-                        .store
-                        .get_app_setting("ai-model")
-                        .await
-                        .ok()
-                        .flatten()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "gpt-4o-mini".into()),
-                };
+                let api_url = self
+                    .store
+                    .get_app_setting("ai-api-url")
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| std::env::var("AI_API_URL").ok().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or_default();
+                let api_key = self
+                    .store
+                    .get_app_setting("ai-api-key")
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| std::env::var("AI_API_KEY").ok().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or_default();
+                let model = self
+                    .store
+                    .get_app_setting("ai-model")
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| std::env::var("AI_MODEL").ok().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or_else(|| "gpt-4o-mini".into());
                 if api_url.trim().is_empty() || api_key.trim().is_empty() {
                     "未配置 AI_API_URL 或 AI_API_KEY（可在 WebUI「设置 → AI 与语音」中配置）。".into()
                 } else {
