@@ -188,12 +188,22 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
                 }
             } else if let Some(pat) = parse_pat_xml(body) {
                 MessageContent::Pat { text: pat }
+            } else if msg_type == 10002
+                || body.contains("<sysmsg")
+                || body.contains("pullfunctionmsg")
+                || body.contains("MMKANYIKAN")
+            {
+                // Drop internal WeChat protocol sysmsgs (functionmsg, red-dot, extinfo, etc.)
+                MessageContent::Unsupported {
+                    msg_type,
+                    label: String::new(),
+                }
             } else {
                 let plain = strip_xml_tags(body);
                 if plain.is_empty() {
                     MessageContent::Unsupported {
                         msg_type,
-                        label: "[系统消息]".into(),
+                        label: String::new(),
                     }
                 } else {
                     MessageContent::Pat { text: plain }

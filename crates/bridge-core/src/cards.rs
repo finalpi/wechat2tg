@@ -435,9 +435,13 @@ pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
             saw_wcpay = true;
             out.native_url.push_str(val.trim());
         }
-        p if p.ends_with("wcpayinfo/sendertitle") => out.wishing.push_str(val),
+        p if p.ends_with("wcpayinfo/sendertitle") => {
+            if out.wishing.is_empty() {
+                out.wishing.push_str(val.trim());
+            }
+        }
         p if p.ends_with("wcpayinfo/receivertitle") && out.wishing.is_empty() => {
-            out.wishing.push_str(val)
+            out.wishing.push_str(val.trim())
         }
         p if p.ends_with("wcpayinfo/sceneid") => out.scene_id.push_str(val.trim()),
         p if p.ends_with("wcpayinfo/paysubtype") => {

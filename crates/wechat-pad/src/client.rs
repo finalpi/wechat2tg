@@ -673,6 +673,8 @@ impl WechatPadClient {
         Ok(send_resp.data.unwrap_or_default())
     }
 
+    /// Downloads a WeChat image via chunked `/Tools/DownloadImg` (matching `v6` `FileChunkHelper`
+    /// 64 KiB section loop and `Data.data.buffer` response shape).
     pub async fn download_image(
         &self,
         wxid: &str,
@@ -680,22 +682,119 @@ impl WechatPadClient {
         msg_id: i64,
         total_len: u64,
     ) -> Result<Vec<u8>> {
+        if msg_id == 0 {
+            bail!("download_image requires non-zero MsgId");
+        }
+        const CHUNK: u64 = 65536;
+        let target_len = if total_len > 0 { total_len } else { CHUNK };
+        let mut out = Vec::with_capacity(target_len.min(16 * 1024 * 1024) as usize);
+        let mut start_pos: u64 = 0;
+        let mut actual_total = total_len;
+        for _ in 0..512 {
+            let req_len = if actual_total > 0 {
+                (actual_total.saturating_sub(start_pos)).clamp(1, CHUNK)
+            } else {
+                CHUNK
+            };
+            let resp: ApiResponse<Value> = self
+                .http
+                .post(self.url("/Tools/DownloadImg"))
+                .timeout(Duration::from_secs(30))
+                .json(&json!({
+                    "Wxid": wxid,
+                    "ToWxid": to_wxid,
+                    "MsgId": msg_id,
+                    "DataLen": actual_total.max(req_len),
+                    "CompressType": 0,
+                    "Section": { "StartPos": start_pos, "DataLen": req_len }
+                }))
+                .send()
+                .await?
+                .json()
+                .await?;
+            if actual_total == 0
+                && let Some(t) = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("TotalLen").or_else(|| d.get("totalLen")))
+                    .and_then(Value::as_u64)
+                && t > 0
+            {
+                actual_total = t;
+            }
+            let chunk = extract_base64_payload(
+                &resp,
+                &[
+                    "data/buffer",
+                    "data/Buffer",
+                    "Data/buffer",
+                    "Data/Buffer",
+                    "buffer",
+                    "Buffer",
+                    "Image",
+                ],
+            )?;
+            if chunk.is_empty() {
+                break;
+            }
+            start_pos += chunk.len() as u64;
+            out.extend_from_slice(&chunk);
+            if actual_total > 0 && start_pos >= actual_total {
+                break;
+            }
+            if actual_total == 0 && (chunk.len() as u64) < CHUNK {
+                break;
+            }
+        }
+        if out.is_empty() {
+            bail!("DownloadImg returned empty buffer");
+        }
+        Ok(out)
+    }
+
+    /// Downloads WeChat CDN media via `/Tools/CdnDownloadRecordItem` (`data_type`: 2=image, 4=video, 5=file).
+    pub async fn cdn_download_media(
+        &self,
+        wxid: &str,
+        data_type: i32,
+        cdn_key: &str,
+        cdn_url: &str,
+        data_len: u64,
+        full_md5: &str,
+    ) -> Result<Vec<u8>> {
+        if cdn_key.trim().is_empty() || cdn_url.trim().is_empty() {
+            bail!("cdn_download_media requires non-empty cdn_key and cdn_url");
+        }
         let resp: ApiResponse<Value> = self
             .http
-            .post(self.url("/Tools/DownloadImg"))
+            .post(self.url("/Tools/CdnDownloadRecordItem"))
+            .timeout(Duration::from_secs(60))
             .json(&json!({
                 "Wxid": wxid,
-                "ToWxid": to_wxid,
-                "MsgId": msg_id,
-                "DataLen": total_len,
-                "CompressType": 0,
-                "Section": { "StartPos": 0, "DataLen": total_len }
+                "DataType": data_type,
+                "IsThumb": 0,
+                "CdnDataKey": cdn_key,
+                "CdnDataUrl": cdn_url,
+                "DataSize": data_len,
+                "FullMd5": full_md5,
+                "Diagnostic": false
             }))
             .send()
             .await?
             .json()
             .await?;
-        extract_base64_payload(&resp, &["Data/buffer", "Buffer", "Image"])
+        extract_base64_payload(
+            &resp,
+            &[
+                "Image/Image",
+                "Image",
+                "FileData",
+                "fileData",
+                "data/buffer",
+                "Data/buffer",
+                "Buffer",
+            ],
+        )
     }
 
     pub async fn download_voice(
@@ -947,7 +1046,7 @@ impl WechatPadClient {
         Ok(SendReceipt::default())
     }
 
-    /// Downloads a WeChat video message (`/Tools/DownloadVideo`).
+    /// Downloads a WeChat video message via chunked `/Tools/DownloadVideo`.
     pub async fn download_video(
         &self,
         wxid: &str,
@@ -955,47 +1054,148 @@ impl WechatPadClient {
         msg_id: i64,
         total_len: u64,
     ) -> Result<Vec<u8>> {
-        let resp: ApiResponse<Value> = self
-            .http
-            .post(self.url("/Tools/DownloadVideo"))
-            .timeout(Duration::from_secs(90))
-            .json(&json!({
-                "Wxid": wxid,
-                "ToWxid": from_wxid,
-                "MsgId": msg_id,
-                "DataLen": total_len,
-                "CompressType": 0,
-                "Section": { "DataLen": total_len.max(65536), "StartPos": 0 }
-            }))
-            .send()
-            .await?
-            .json()
-            .await?;
-        extract_base64_payload(&resp, &["Data/buffer", "buffer", "Base64", "Data"])
+        if msg_id == 0 {
+            bail!("download_video requires non-zero MsgId");
+        }
+        const CHUNK: u64 = 65536;
+        let mut out = Vec::with_capacity(total_len.min(32 * 1024 * 1024) as usize);
+        let mut start_pos: u64 = 0;
+        let mut actual_total = total_len;
+        for _ in 0..1024 {
+            let req_len = if actual_total > 0 {
+                (actual_total.saturating_sub(start_pos)).clamp(1, CHUNK)
+            } else {
+                CHUNK
+            };
+            let resp: ApiResponse<Value> = self
+                .http
+                .post(self.url("/Tools/DownloadVideo"))
+                .timeout(Duration::from_secs(60))
+                .json(&json!({
+                    "Wxid": wxid,
+                    "ToWxid": from_wxid,
+                    "MsgId": msg_id,
+                    "DataLen": actual_total.max(req_len),
+                    "CompressType": 0,
+                    "Section": { "DataLen": req_len, "StartPos": start_pos }
+                }))
+                .send()
+                .await?
+                .json()
+                .await?;
+            if actual_total == 0
+                && let Some(t) = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("TotalLen").or_else(|| d.get("totalLen")))
+                    .and_then(Value::as_u64)
+                && t > 0
+            {
+                actual_total = t;
+            }
+            let chunk = extract_base64_payload(
+                &resp,
+                &[
+                    "data/buffer",
+                    "data/Buffer",
+                    "Data/buffer",
+                    "Data/Buffer",
+                    "buffer",
+                    "Buffer",
+                    "Base64",
+                    "Data",
+                ],
+            )?;
+            if chunk.is_empty() {
+                break;
+            }
+            start_pos += chunk.len() as u64;
+            out.extend_from_slice(&chunk);
+            if actual_total > 0 && start_pos >= actual_total {
+                break;
+            }
+            if actual_total == 0 && (chunk.len() as u64) < CHUNK {
+                break;
+            }
+        }
+        if out.is_empty() {
+            bail!("DownloadVideo returned empty buffer");
+        }
+        Ok(out)
     }
 
-    /// Downloads a WeChat file attachment (`/Tools/DownloadFileMessage`).
+    /// Downloads a WeChat file attachment via chunked `/Tools/DownloadFileMessage`.
     pub async fn download_file_message(
         &self,
         wxid: &str,
         attach_id: &str,
         total_len: u64,
     ) -> Result<Vec<u8>> {
-        let resp: ApiResponse<Value> = self
-            .http
-            .post(self.url("/Tools/DownloadFileMessage"))
-            .timeout(Duration::from_secs(90))
-            .json(&json!({
-                "Wxid": wxid,
-                "AttachId": attach_id,
-                "DataLen": total_len,
-                "Section": { "DataLen": total_len.max(65536), "StartPos": 0 }
-            }))
-            .send()
-            .await?
-            .json()
-            .await?;
-        extract_base64_payload(&resp, &["Data/buffer", "buffer", "Base64", "Data"])
+        const CHUNK: u64 = 65536;
+        let mut out = Vec::with_capacity(total_len.min(32 * 1024 * 1024) as usize);
+        let mut start_pos: u64 = 0;
+        let mut actual_total = total_len;
+        for _ in 0..1024 {
+            let req_len = if actual_total > 0 {
+                (actual_total.saturating_sub(start_pos)).clamp(1, CHUNK)
+            } else {
+                CHUNK
+            };
+            let resp: ApiResponse<Value> = self
+                .http
+                .post(self.url("/Tools/DownloadFileMessage"))
+                .timeout(Duration::from_secs(60))
+                .json(&json!({
+                    "Wxid": wxid,
+                    "AttachId": attach_id,
+                    "DataLen": actual_total.max(req_len),
+                    "Section": { "DataLen": req_len, "StartPos": start_pos }
+                }))
+                .send()
+                .await?
+                .json()
+                .await?;
+            if actual_total == 0
+                && let Some(t) = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("TotalLen").or_else(|| d.get("totalLen")))
+                    .and_then(Value::as_u64)
+                && t > 0
+            {
+                actual_total = t;
+            }
+            let chunk = extract_base64_payload(
+                &resp,
+                &[
+                    "data/buffer",
+                    "data/Buffer",
+                    "Data/buffer",
+                    "Data/Buffer",
+                    "FileData",
+                    "fileData",
+                    "buffer",
+                    "Buffer",
+                    "Base64",
+                    "Data",
+                ],
+            )?;
+            if chunk.is_empty() {
+                break;
+            }
+            start_pos += chunk.len() as u64;
+            out.extend_from_slice(&chunk);
+            if actual_total > 0 && start_pos >= actual_total {
+                break;
+            }
+            if actual_total == 0 && (chunk.len() as u64) < CHUNK {
+                break;
+            }
+        }
+        if out.is_empty() {
+            bail!("DownloadFileMessage returned empty buffer");
+        }
+        Ok(out)
     }
 
     /// Downloads a WeChat sticker/emoji via `/Tools/EmojiDownload` or CDN URL fallback.
@@ -1020,7 +1220,20 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        extract_base64_payload(&resp, &["Data/buffer", "buffer", "Base64", "Data"])
+        extract_base64_payload(
+            &resp,
+            &[
+                "data/buffer",
+                "data/Buffer",
+                "Data/buffer",
+                "Data/Buffer",
+                "EmojiBuffer",
+                "buffer",
+                "Buffer",
+                "Base64",
+                "Data",
+            ],
+        )
     }
 
     /// Modifies a friend's remark (`/Friend/SetRemarks`).

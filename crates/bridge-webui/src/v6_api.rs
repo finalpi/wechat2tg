@@ -53,7 +53,12 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             get(handle_telegram_display_get).patch(handle_telegram_display_patch),
         )
         .route("/avatar", get(handle_avatar))
-        .route("/media", get(handle_media))
+        .route(
+            "/media",
+            get(handle_media)
+                .post(handle_media_upload)
+                .layer(axum::extract::DefaultBodyLimit::max(52 * 1024 * 1024)),
+        )
         .route("/media/message/{id}", get(handle_media_message))
         .route("/media/transcript/{id}", get(handle_media_missing))
         .route("/media/red-packet/{id}", get(handle_media_missing))
@@ -359,6 +364,7 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
     let mut msg_type = match raw_type.as_str() {
         "revoke" => "revoke_notice".to_string(),
         "mini_app" => "miniapp".to_string(),
+        "sticker" => "emoji".to_string(),
         _ => raw_type,
     };
     if body.contains("<revokemsg>")
@@ -598,6 +604,8 @@ struct V6SendMessageBody {
     body: Option<String>,
     #[serde(rename = "requestId")]
     request_id: Option<String>,
+    #[serde(rename = "attachmentId")]
+    attachment_id: Option<String>,
     #[serde(default)]
     at: String,
     mentions: Option<V6SendMentions>,
@@ -626,7 +634,13 @@ async fn handle_v6_messages_post(
         .or(req.body.as_deref())
         .unwrap_or("")
         .trim();
-    if req.wx_id.trim().is_empty() || text.is_empty() {
+    let attachment_id = req
+        .attachment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if req.wx_id.trim().is_empty() || (text.is_empty() && attachment_id.is_none()) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalidRequest" })),
@@ -670,7 +684,40 @@ async fn handle_v6_messages_post(
         quote_content = Some(target.body);
     }
 
-    let receipt = if let Some(qid) = quote_msg_id.as_deref() {
+    let mut sent_msg_type = "text".to_string();
+    let mut sent_body = text.to_string();
+    let receipt = if let Some(ref att_id) = attachment_id {
+        let Some(file_path) = resolve_media_file(att_id) else {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        };
+        let bytes = match tokio::fs::read(&file_path).await {
+            Ok(b) => b,
+            Err(e) => return internal_err(e.into()),
+        };
+        let meta = read_media_meta(att_id).await;
+        let orig_name = meta
+            .as_ref()
+            .and_then(|m| m.get("name").and_then(Value::as_str))
+            .unwrap_or(att_id)
+            .to_string();
+        let (mime, _) = detect_mime_and_ext(&bytes, Some(&orig_name));
+        if mime.starts_with("image/") {
+            sent_msg_type = "image".into();
+            if sent_body.is_empty() {
+                sent_body = String::new();
+            }
+            state.wx.send_image(&session.wxid, req.wx_id.trim(), &bytes).await
+        } else {
+            sent_msg_type = "file".into();
+            if sent_body.is_empty() {
+                sent_body = orig_name.clone();
+            }
+            state
+                .wx
+                .send_file(&session.wxid, req.wx_id.trim(), &orig_name, bytes)
+                .await
+        }
+    } else if let Some(qid) = quote_msg_id.as_deref() {
         state
             .wx
             .send_quote_reply(
@@ -733,12 +780,12 @@ async fn handle_v6_messages_post(
         remote_id: (!receipt.new_msg_id.is_empty()).then_some(receipt.new_msg_id),
         sender_id: Some(session.wxid.clone()),
         sender_name: Some(self_name),
-        body: text.to_string(),
+        body: sent_body,
         direction: "outgoing".into(),
-        msg_type: Some("text".into()),
+        msg_type: Some(sent_msg_type),
         status: "sent".into(),
         timestamp: ts_sec,
-        attachment_id: None,
+        attachment_id,
         telegram_status: Some(if state.telegram.is_some() {
             "skipped".into()
         } else {
@@ -1509,24 +1556,264 @@ async fn handle_avatar(
     (StatusCode::NOT_FOUND, Json(json!({ "error": "avatarMissing" }))).into_response()
 }
 
-fn resolve_media_file(att_id: &str) -> Option<PathBuf> {
+fn webui_media_dir() -> PathBuf {
     let storage_root = std::env::var("STORAGE_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("storage"));
+    storage_root.join("webui-media")
+}
+
+fn resolve_media_file(att_id: &str) -> Option<PathBuf> {
+    if att_id.is_empty() || att_id.contains('/') || att_id.contains('\\') || att_id.contains("..") {
+        return None;
+    }
     let save_root = std::env::var("SAVE_FILES_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("save-files"));
-    for dir in [storage_root.join("webui-media"), save_root] {
+    for dir in [webui_media_dir(), save_root] {
         let candidate = dir.join(att_id);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     None
+}
+
+async fn read_media_meta(att_id: &str) -> Option<Value> {
+    let meta_path = webui_media_dir().join(format!("{att_id}.meta.json"));
+    let raw = tokio::fs::read_to_string(meta_path).await.ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn detect_mime_and_ext(bytes: &[u8], hint_name: Option<&str>) -> (&'static str, &'static str) {
+    if bytes.starts_with(b"\xFF\xD8\xFF") {
+        return ("image/jpeg", "jpg");
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1A\n") {
+        return ("image/png", "png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return ("image/gif", "gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return ("image/webp", "webp");
+    }
+    if bytes.starts_with(b"OggS") {
+        return ("audio/ogg", "ogg");
+    }
+    if bytes.starts_with(b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
+        return ("audio/mpeg", "mp3");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return ("video/mp4", "mp4");
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return ("application/pdf", "pdf");
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        return ("application/zip", "zip");
+    }
+    if let Some(name) = hint_name {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            return ("image/jpeg", "jpg");
+        }
+        if lower.ends_with(".png") {
+            return ("image/png", "png");
+        }
+        if lower.ends_with(".gif") {
+            return ("image/gif", "gif");
+        }
+        if lower.ends_with(".webp") {
+            return ("image/webp", "webp");
+        }
+        if lower.ends_with(".mp4") {
+            return ("video/mp4", "mp4");
+        }
+        if lower.ends_with(".ogg") || lower.ends_with(".oga") {
+            return ("audio/ogg", "ogg");
+        }
+        if lower.ends_with(".mp3") {
+            return ("audio/mpeg", "mp3");
+        }
+        if lower.ends_with(".pdf") {
+            return ("application/pdf", "pdf");
+        }
+        if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".log") {
+            return ("text/plain; charset=utf-8", "txt");
+        }
+    }
+    ("application/octet-stream", "bin")
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadMediaQuery {
+    name: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    token: Option<String>,
+}
+
+async fn handle_media_upload(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(q): Query<UploadMediaQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "emptyFile" }))).into_response();
+    }
+    let dir = webui_media_dir();
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        return internal_err(e.into());
+    }
+    let att_id = uuid::Uuid::new_v4().to_string();
+    let (mime, ext) = detect_mime_and_ext(&body, q.name.as_deref());
+    let file_name = q
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("{att_id}.{ext}"));
+    let kind = match q.kind.as_deref() {
+        Some("voice") => "voice",
+        _ if mime.starts_with("image/") => "image",
+        _ if mime.starts_with("video/") => "video",
+        _ if mime.starts_with("audio/") => "audio",
+        _ => "file",
+    };
+    if let Err(e) = tokio::fs::write(dir.join(&att_id), &body).await {
+        return internal_err(e.into());
+    }
+    let meta = json!({
+        "id": att_id,
+        "name": file_name,
+        "kind": kind,
+        "mime": mime,
+        "size": body.len(),
+    });
+    let _ = tokio::fs::write(dir.join(format!("{att_id}.meta.json")), meta.to_string()).await;
+    Json(meta).into_response()
+}
+
+/// Attempts an on-demand WeChat media download from a stored `inbox.source` JSON payload
+/// (compatible with both Node `v6` and Rust `source` rows) and caches it to `webui-media/`.
+async fn try_download_inbox_media_on_demand(
+    state: &WebUiState,
+    msg: &InboxMessage,
+) -> Option<(String, Vec<u8>, String)> {
+    let session = state.store.get_session().await.ok()??;
+    let src_str = msg.source.as_deref()?;
+    let src: Value = serde_json::from_str(src_str).ok()?;
+    let xml = src
+        .get("xml")
+        .or_else(|| src.get("Content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let raw_msg_id = src
+        .get("MsgId")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(0);
+    let kind = msg.msg_type.as_deref().unwrap_or("file");
+
+    let (bytes, suggested_name) = match kind {
+        "image" => {
+            let aes_key = extract_xml_attr(xml, "aeskey");
+            let cdn_url = {
+                let mid = extract_xml_attr(xml, "cdnmidimgurl");
+                if !mid.is_empty() {
+                    mid
+                } else {
+                    extract_xml_attr(xml, "cdnbigimgurl")
+                }
+            };
+            let length: u64 = extract_xml_attr(xml, "length").parse().unwrap_or(0);
+            let mut res = state
+                .wx
+                .download_image(&session.wxid, &msg.wxid, raw_msg_id, length)
+                .await;
+            if res.is_err() && !aes_key.is_empty() && !cdn_url.is_empty() {
+                res = state
+                    .wx
+                    .cdn_download_media(&session.wxid, 2, &aes_key, &cdn_url, length, "")
+                    .await;
+            }
+            (res.ok()?, format!("image-{}.jpg", msg.id))
+        }
+        "emoji" | "sticker" => {
+            let md5 = extract_xml_attr(xml, "md5");
+            let cdn_url = extract_xml_attr(xml, "cdnurl");
+            let bytes = state.wx.download_emoji(&session.wxid, &md5, &cdn_url).await.ok()?;
+            (bytes, format!("emoji-{}.gif", msg.id))
+        }
+        "video" => {
+            let length: u64 = extract_xml_attr(xml, "length").parse().unwrap_or(0);
+            let bytes = state
+                .wx
+                .download_video(&session.wxid, &msg.wxid, raw_msg_id, length)
+                .await
+                .ok()?;
+            (bytes, format!("video-{}.mp4", msg.id))
+        }
+        "file" => {
+            let app = bridge_core::parse_app_msg(xml)?;
+            if app.attach_id.is_empty() || app.total_len > 45 * 1024 * 1024 {
+                return None;
+            }
+            let bytes = state
+                .wx
+                .download_file_message(&session.wxid, &app.attach_id, app.total_len)
+                .await
+                .ok()?;
+            let name = if app.title.is_empty() {
+                format!("file-{}.bin", msg.id)
+            } else {
+                app.title
+            };
+            (bytes, name)
+        }
+        _ => return None,
+    };
+
+    if bytes.is_empty() {
+        return None;
+    }
+    let dir = webui_media_dir();
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    let att_id = uuid::Uuid::new_v4().to_string();
+    tokio::fs::write(dir.join(&att_id), &bytes).await.ok()?;
+    let (mime, _) = detect_mime_and_ext(&bytes, Some(&suggested_name));
+    let meta = json!({
+        "id": att_id,
+        "name": suggested_name,
+        "kind": kind,
+        "mime": mime,
+        "size": bytes.len(),
+    });
+    let _ = tokio::fs::write(dir.join(format!("{att_id}.meta.json")), meta.to_string()).await;
+    let mut updated = msg.clone();
+    updated.attachment_id = Some(att_id.clone());
+    let _ = state.store.insert_inbox_message(&updated).await;
+    Some((att_id, bytes, suggested_name))
+}
+
+fn extract_xml_attr(xml: &str, attr: &str) -> String {
+    let needle = format!("{attr}=\"");
+    if let Some(pos) = xml.find(&needle) {
+        let rest = &xml[pos + needle.len()..];
+        if let Some(end) = rest.find('"') {
+            return rest[..end].replace("&amp;", "&");
+        }
+    }
+    String::new()
 }
 
 async fn handle_media_message(
@@ -1541,21 +1828,50 @@ async fn handle_media_message(
     let Ok(Some(msg)) = state.store.get_inbox_message(id).await else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
     };
-    let Some(att_id) = msg.attachment_id.filter(|s| !s.trim().is_empty()) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    let kind = match msg.msg_type.as_deref().unwrap_or("file") {
+        "sticker" => "emoji",
+        other => other,
     };
-    if let Some(candidate) = resolve_media_file(&att_id)
-        && let Ok(meta) = tokio::fs::metadata(&candidate).await
+    if let Some(att_id) = msg.attachment_id.as_deref().filter(|s| !s.trim().is_empty())
+        && let Some(candidate) = resolve_media_file(att_id)
+        && let Ok(bytes) = tokio::fs::read(&candidate).await
     {
+        let meta = read_media_meta(att_id).await;
+        let details_title = msg
+            .details
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|d| d.get("title").and_then(Value::as_str).map(String::from));
+        let hint_name = meta
+            .as_ref()
+            .and_then(|m| m.get("name").and_then(Value::as_str).map(String::from))
+            .or(details_title)
+            .or_else(|| (!msg.body.trim().is_empty() && !msg.body.starts_with('[')).then(|| msg.body.clone()));
+        let (mime, ext) = detect_mime_and_ext(&bytes, hint_name.as_deref());
+        let name = hint_name.unwrap_or_else(|| format!("{kind}-{id}.{ext}"));
         return Json(json!({
             "id": att_id,
-            "name": att_id,
-            "kind": msg.msg_type.unwrap_or_else(|| "file".into()),
-            "mime": "application/octet-stream",
-            "size": meta.len(),
+            "name": name,
+            "kind": kind,
+            "mime": mime,
+            "size": bytes.len(),
         }))
         .into_response();
     }
+
+    // On-demand fallback download from wx2tg-server via stored `source` XML!
+    if let Some((att_id, bytes, name)) = try_download_inbox_media_on_demand(&state, &msg).await {
+        let (mime, _) = detect_mime_and_ext(&bytes, Some(&name));
+        return Json(json!({
+            "id": att_id,
+            "name": name,
+            "kind": kind,
+            "mime": mime,
+            "size": bytes.len(),
+        }))
+        .into_response();
+    }
+
     (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response()
 }
 
@@ -1568,14 +1884,25 @@ async fn handle_media_by_id(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalidId" }))).into_response();
-    }
     let Some(candidate) = resolve_media_file(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
     };
     match tokio::fs::read(&candidate).await {
-        Ok(bytes) => bytes.into_response(),
+        Ok(bytes) => {
+            let meta = read_media_meta(&id).await;
+            let hint = meta
+                .as_ref()
+                .and_then(|m| m.get("name").and_then(Value::as_str));
+            let (mime, _) = detect_mime_and_ext(&bytes, hint);
+            let mut resp = bytes.into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            );
+            resp
+        }
         Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response(),
     }
 }

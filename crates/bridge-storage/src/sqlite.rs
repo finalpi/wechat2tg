@@ -1192,6 +1192,8 @@ impl BridgeStore for SqliteStore {
                  ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
+                    attachmentid = COALESCE(excluded.attachmentid, inbox.attachmentid),
+                    details = COALESCE(excluded.details, inbox.details),
                     telegramstatus = COALESCE(excluded.telegramstatus, inbox.telegramstatus),
                     revokestatus = COALESCE(excluded.revokestatus, inbox.revokestatus),
                     revokedat = COALESCE(excluded.revokedat, inbox.revokedat)",

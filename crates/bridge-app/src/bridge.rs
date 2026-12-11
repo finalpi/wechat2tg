@@ -472,6 +472,10 @@ impl Bridge {
     }
 
     async fn process_wechat_message(&self, self_wxid: &str, msg: CanonicalMessage) -> Result<()> {
+        // Ignore empty-label internal protocol messages (e.g. MsgType 10002 functionmsg / red-dot)
+        if matches!(&msg.content, MessageContent::Unsupported { label, .. } if label.trim().is_empty()) {
+            return Ok(());
+        }
         // Ignore historical backlog older than startup time (with 30s grace).
         if msg.create_time > 0 && msg.create_time < self.started_at - 30 {
             return Ok(());
@@ -515,7 +519,9 @@ impl Bridge {
 
         // Always record into shared WebUI `inbox` table and push live SSE event
         // (works identically whether or not a Telegram binding exists).
-        self.record_inbox_message(&msg, &sender_display, false).await;
+        let inbox_row_id = self
+            .record_inbox_message(&msg, &sender_display, false, None)
+            .await;
 
         // Evaluate Automation rules on inbound text/solitaire messages (Telegram-independent)
         if !msg.is_self
@@ -668,19 +674,48 @@ impl Bridge {
                     inline_photos,
                 }
             }
-            MessageContent::Image { length, .. } => {
-                match self
+            MessageContent::Image {
+                aes_key,
+                cdn_url,
+                length,
+                ..
+            } => {
+                let mut downloaded = self
                     .wx
                     .download_image(self_wxid, &msg.conversation_id, msg.msg_id, *length)
-                    .await
-                {
-                    Ok(bytes) if !bytes.is_empty() => TelegramDeliveryPayload::Photo {
-                        caption_html: (!prefix.is_empty()).then_some(prefix),
-                        file_name: format!("{}.jpg", msg.new_msg_id),
-                        data_b64: B64.encode(&bytes),
-                        buttons: Vec::new(),
-                    },
-                    _ => TelegramDeliveryPayload::HtmlText {
+                    .await;
+                if downloaded.is_err() && msg.is_self && msg.conversation_id != self_wxid {
+                    downloaded = self
+                        .wx
+                        .download_image(self_wxid, self_wxid, msg.msg_id, *length)
+                        .await;
+                }
+                if downloaded.is_err() && !aes_key.is_empty() && !cdn_url.is_empty() {
+                    downloaded = self
+                        .wx
+                        .cdn_download_media(self_wxid, 2, aes_key, cdn_url, *length, "")
+                        .await;
+                }
+                match downloaded {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        self.attach_media_to_inbox(inbox_row_id, &bytes).await;
+                        TelegramDeliveryPayload::Photo {
+                            caption_html: (!prefix.is_empty()).then_some(prefix),
+                            file_name: format!("{}.jpg", msg.new_msg_id),
+                            data_b64: B64.encode(&bytes),
+                            buttons: Vec::new(),
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%err, msg_id = msg.msg_id, len = *length, "failed to download WeChat image");
+                        TelegramDeliveryPayload::HtmlText {
+                            html: with_prefix("[图片]"),
+                            buttons: Vec::new(),
+                            enable_link_preview: false,
+                            raw_wechat_content: false,
+                        }
+                    }
+                    Ok(_) => TelegramDeliveryPayload::HtmlText {
                         html: with_prefix("[图片]"),
                         buttons: Vec::new(),
                         enable_link_preview: false,
@@ -707,12 +742,15 @@ impl Bridge {
                 {
                     Ok(raw_voice) if !raw_voice.is_empty() => {
                         match self.media.wechat_voice_to_ogg(&raw_voice).await {
-                            Ok(ogg) => TelegramDeliveryPayload::Voice {
-                                caption_html: (!prefix.is_empty()).then_some(prefix),
-                                file_name: format!("{}.ogg", msg.new_msg_id),
-                                duration_sec: Some((*duration_ms / 1000).max(1)),
-                                data_b64: B64.encode(&ogg),
-                            },
+                            Ok(ogg) => {
+                                self.attach_media_to_inbox(inbox_row_id, &ogg).await;
+                                TelegramDeliveryPayload::Voice {
+                                    caption_html: (!prefix.is_empty()).then_some(prefix),
+                                    file_name: format!("{}.ogg", msg.new_msg_id),
+                                    duration_sec: Some((*duration_ms / 1000).max(1)),
+                                    data_b64: B64.encode(&ogg),
+                                }
+                            }
                             Err(err) => {
                                 warn!(%err, "failed to transcode WeChat voice to OGG");
                                 TelegramDeliveryPayload::HtmlText {
@@ -742,12 +780,15 @@ impl Bridge {
                     .download_video(self_wxid, &msg.conversation_id, msg.msg_id, *length)
                     .await
                 {
-                    Ok(bytes) if !bytes.is_empty() => TelegramDeliveryPayload::Video {
-                        caption_html: (!prefix.is_empty()).then_some(prefix),
-                        file_name: format!("{}.mp4", msg.new_msg_id),
-                        duration_sec: (*duration_sec > 0).then_some(*duration_sec),
-                        data_b64: B64.encode(&bytes),
-                    },
+                    Ok(bytes) if !bytes.is_empty() => {
+                        self.attach_media_to_inbox(inbox_row_id, &bytes).await;
+                        TelegramDeliveryPayload::Video {
+                            caption_html: (!prefix.is_empty()).then_some(prefix),
+                            file_name: format!("{}.mp4", msg.new_msg_id),
+                            duration_sec: (*duration_sec > 0).then_some(*duration_sec),
+                            data_b64: B64.encode(&bytes),
+                        }
+                    }
                     _ => TelegramDeliveryPayload::HtmlText {
                         html: with_prefix(&format!("[视频] {duration_sec}s")),
                         buttons: Vec::new(),
@@ -770,6 +811,7 @@ impl Bridge {
                         .await
                     && !bytes.is_empty()
                 {
+                    self.attach_media_to_inbox(inbox_row_id, &bytes).await;
                     TelegramDeliveryPayload::Document {
                         caption_html: (!prefix.is_empty()).then_some(prefix),
                         file_name: if title.is_empty() {
@@ -791,17 +833,28 @@ impl Bridge {
             MessageContent::Sticker { md5, cdn_url, .. } => {
                 match self.wx.download_emoji(self_wxid, md5, cdn_url).await {
                     Ok(bytes) if !bytes.is_empty() => {
+                        self.attach_media_to_inbox(inbox_row_id, &bytes).await;
+                        let stem = if md5.is_empty() { &msg.new_msg_id } else { md5 };
                         let is_gif = bytes.starts_with(b"GIF8");
+                        let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
                         if is_gif {
                             TelegramDeliveryPayload::Animation {
                                 caption_html: (!prefix.is_empty()).then_some(prefix),
-                                file_name: format!("{}.gif", if md5.is_empty() { &msg.new_msg_id } else { md5 }),
+                                file_name: format!("{stem}.gif"),
+                                data_b64: B64.encode(&bytes),
+                            }
+                        } else if is_webp {
+                            TelegramDeliveryPayload::Sticker {
+                                file_name: format!("{stem}.webp"),
                                 data_b64: B64.encode(&bytes),
                             }
                         } else {
-                            TelegramDeliveryPayload::Sticker {
-                                file_name: format!("{}.webp", if md5.is_empty() { &msg.new_msg_id } else { md5 }),
+                            let ext = if bytes.starts_with(b"\x89PNG") { "png" } else { "jpg" };
+                            TelegramDeliveryPayload::Photo {
+                                caption_html: (!prefix.is_empty()).then_some(prefix),
+                                file_name: format!("{stem}.{ext}"),
                                 data_b64: B64.encode(&bytes),
+                                buttons: Vec::new(),
                             }
                         }
                     }
@@ -1137,31 +1190,175 @@ impl Bridge {
         Ok(())
     }
 
-    async fn record_inbox_message(&self, msg: &CanonicalMessage, sender_name: &str, outgoing: bool) {
-        let (msg_type, body) = match &msg.content {
-            MessageContent::Text { text } => ("text", text.clone()),
-            MessageContent::Quote { text, .. } => ("quote", text.clone()),
-            MessageContent::Image { .. } => ("image", "[图片]".into()),
-            MessageContent::Voice { .. } => ("voice", "[语音]".into()),
-            MessageContent::Video { .. } => ("video", "[视频]".into()),
-            MessageContent::File { title, .. } => ("file", title.clone()),
-            MessageContent::Location { poi_name, label, .. } => (
+    async fn attach_media_to_inbox(&self, inbox_id: Option<i64>, bytes: &[u8]) {
+        let Some(id) = inbox_id else {
+            return;
+        };
+        let storage_root = std::env::var("STORAGE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("storage"));
+        let media_dir = storage_root.join("webui-media");
+        if tokio::fs::create_dir_all(&media_dir).await.is_err() {
+            return;
+        }
+        let att_id = uuid::Uuid::new_v4().to_string();
+        let file_path = media_dir.join(&att_id);
+        if tokio::fs::write(&file_path, bytes).await.is_err() {
+            return;
+        }
+        if let Ok(Some(mut row)) = self.store.get_inbox_message(id).await {
+            row.attachment_id = Some(att_id);
+            let _ = self.store.insert_inbox_message(&row).await;
+            if let Some(wui) = &self.webui_state {
+                wui.publish_event(WebUiEvent::Message {
+                    message: Box::new(row),
+                });
+            }
+        }
+    }
+
+    async fn record_inbox_message(
+        &self,
+        msg: &CanonicalMessage,
+        sender_name: &str,
+        outgoing: bool,
+        attachment_id: Option<String>,
+    ) -> Option<i64> {
+        let (msg_type, body, details_val) = match &msg.content {
+            MessageContent::Text { text } => ("text", text.clone(), None),
+            MessageContent::Quote {
+                text,
+                refer_msg_id,
+                refer_sender_name,
+                refer_content,
+                ..
+            } => (
+                "quote",
+                text.clone(),
+                Some(serde_json::json!({
+                    "replyTo": {
+                        "remoteId": refer_msg_id,
+                        "name": refer_sender_name,
+                        "preview": refer_content,
+                    }
+                })),
+            ),
+            MessageContent::Image { .. } => ("image", String::new(), None),
+            MessageContent::Voice { duration_ms, .. } => (
+                "voice",
+                format!("[语音] {}\"", (*duration_ms / 1000).max(1)),
+                None,
+            ),
+            MessageContent::Video { duration_sec, .. } => (
+                "video",
+                format!("[视频] {duration_sec}s"),
+                None,
+            ),
+            MessageContent::File {
+                title, total_len, ..
+            } => (
+                "file",
+                title.clone(),
+                Some(serde_json::json!({ "title": title, "size": total_len })),
+            ),
+            MessageContent::Location {
+                poi_name, label, ..
+            } => (
                 "location",
                 if !poi_name.is_empty() {
                     poi_name.clone()
                 } else {
                     label.clone()
                 },
+                Some(serde_json::json!({ "title": poi_name, "description": label })),
             ),
-            MessageContent::MiniApp { title, .. } => ("miniapp", title.clone()),
-            MessageContent::RedPacket { wishing, .. } => ("red_packet", wishing.clone()),
-            MessageContent::Transfer { fee_desc, .. } => ("transfer", fee_desc.clone()),
-            MessageContent::Link { title, .. } => ("link", title.clone()),
-            MessageContent::Sticker { .. } => ("sticker", "[动画表情]".into()),
-            MessageContent::Revoke { replace_text, .. } => ("revoke_notice", replace_text.clone()),
-            MessageContent::Unsupported { label, .. } => ("system", label.clone()),
-            _ => ("other", msg.raw_content.chars().take(200).collect()),
+            MessageContent::MiniApp {
+                app_name,
+                title,
+                description,
+                web_url,
+            } => (
+                "miniapp",
+                title.clone(),
+                Some(serde_json::json!({
+                    "title": title,
+                    "description": if !description.is_empty() { description } else { app_name },
+                    "url": web_url,
+                })),
+            ),
+            MessageContent::RedPacket { wishing, .. } => (
+                "red_packet",
+                wishing.clone(),
+                Some(serde_json::json!({
+                    "redPacket": {
+                        "title": if wishing.trim().is_empty() { "微信红包" } else { wishing.trim() },
+                        "canOpen": false,
+                    }
+                })),
+            ),
+            MessageContent::Transfer {
+                fee_desc,
+                pay_memo,
+                ..
+            } => (
+                "transfer",
+                fee_desc.clone(),
+                Some(serde_json::json!({ "title": fee_desc, "description": pay_memo })),
+            ),
+            MessageContent::Link {
+                title,
+                description,
+                url,
+                ..
+            } => (
+                "link",
+                title.clone(),
+                Some(serde_json::json!({
+                    "title": title,
+                    "description": description,
+                    "url": url,
+                })),
+            ),
+            MessageContent::OfficialArticles { articles } => {
+                let first_title = articles
+                    .first()
+                    .map(|a| a.title.clone())
+                    .unwrap_or_else(|| "[公众号文章]".into());
+                let mapped: Vec<serde_json::Value> = articles
+                    .iter()
+                    .map(|a| {
+                        serde_json::json!({
+                            "title": a.title,
+                            "description": a.digest,
+                            "url": a.url,
+                        })
+                    })
+                    .collect();
+                (
+                    "link",
+                    first_title,
+                    Some(serde_json::json!({ "articles": mapped })),
+                )
+            }
+            MessageContent::Sticker { .. } => ("emoji", String::new(), None),
+            MessageContent::Revoke { replace_text, .. } => {
+                ("revoke_notice", replace_text.clone(), None)
+            }
+            MessageContent::Pat { text } => ("system", text.clone(), None),
+            MessageContent::Unsupported { label, .. } => ("system", label.clone(), None),
+            _ => ("other", msg.raw_content.chars().take(200).collect(), None),
         };
+        let source_json = serde_json::json!({
+            "MsgId": msg.msg_id.to_string(),
+            "NewMsgId": msg.new_msg_id,
+            "FromUserName": msg.sender_id,
+            "ToUserName": msg.conversation_id,
+            "CreateTime": msg.create_time,
+            "xml": msg.raw_content,
+        })
+        .to_string();
         let mut row = InboxMessage {
             id: 0,
             request_id: None,
@@ -1182,10 +1379,10 @@ impl Bridge {
             } else {
                 Utc::now().timestamp()
             },
-            attachment_id: None,
-            telegram_status: Some("queued".into()),
-            source: Some("wechat".into()),
-            details: None,
+            attachment_id,
+            telegram_status: Some("synced".into()),
+            source: Some(source_json),
+            details: details_val.map(|v| v.to_string()),
             body_format: None,
             hidden: 0,
             revoke_status: None,
@@ -1198,6 +1395,9 @@ impl Bridge {
                     message: Box::new(row),
                 });
             }
+            Some(id)
+        } else {
+            None
         }
     }
 
@@ -1467,6 +1667,10 @@ impl Bridge {
                 opts.reply_markup = outbox_buttons_to_markup(&buttons);
                 opts.disable_link_preview = Some(!enable_link_preview);
                 opts.raw_wechat_content = raw_wechat_content;
+                let use_custom_emoji = std::env::var("WECHAT_CUSTOM_EMOJI_ENABLED")
+                    .ok()
+                    .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+                    .unwrap_or(true);
                 let mut last = None;
                 let chunks = split_telegram_html(&html, 4096);
                 for (idx, chunk) in chunks.iter().enumerate() {
@@ -1474,7 +1678,28 @@ impl Bridge {
                     if idx + 1 < chunks.len() {
                         chunk_opts.reply_markup = None;
                     }
-                    last = Some(self.tg.send_message(item.tg_chat_id, chunk, &chunk_opts).await?);
+                    let rendered = if raw_wechat_content {
+                        bridge_core::render_wechat_custom_emoji_html(chunk, use_custom_emoji)
+                    } else {
+                        chunk.clone()
+                    };
+                    let sent = match self
+                        .tg
+                        .send_message(item.tg_chat_id, &rendered, &chunk_opts)
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(TelegramError::Api { code: 400, .. })
+                            if rendered.contains("<tg-emoji") =>
+                        {
+                            let fallback = bridge_core::strip_telegram_custom_emoji(&rendered);
+                            self.tg
+                                .send_message(item.tg_chat_id, &fallback, &chunk_opts)
+                                .await?
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    last = Some(sent);
                 }
                 last.unwrap()
             }
