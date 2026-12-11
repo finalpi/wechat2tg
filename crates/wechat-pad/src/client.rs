@@ -2,12 +2,20 @@ use crate::types::{ApiResponse, ChatRoomMeta, ProxyInfo, QrLoginInfo, SendReceip
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use bridge_core::{Contact, ContactKind, Room, RoomMember};
+use bridge_core::{Contact, ContactKind, Room, RoomMember, normalize_verify_flag};
 use chrono::Utc;
 use reqwest::Client;
 use reqwest::multipart::{Form, Part};
 use serde_json::{Value, json};
 use std::time::Duration;
+
+/// One page of contact `VerifyFlag` entries from `POST /Directory/Query`.
+#[derive(Debug, Clone)]
+pub struct DirectoryContactsPage {
+    pub raw_count: usize,
+    pub total: usize,
+    pub flags: Vec<(String, i32)>,
+}
 
 #[derive(Clone)]
 pub struct WechatPadClient {
@@ -293,9 +301,9 @@ impl WechatPadClient {
             let verify_flag = item
                 .get("VerifyFlag")
                 .and_then(Value::as_i64)
-                .map(|v| v as i32);
+                .and_then(normalize_verify_flag);
 
-            if user_name.ends_with("@chatroom") {
+            if user_name.ends_with("@chatroom") || user_name.ends_with("@im.chatroom") {
                 let member_count = item
                     .pointer("/NewChatroomData/MemberCount")
                     .and_then(Value::as_i64)
@@ -323,6 +331,96 @@ impl WechatPadClient {
             }
         }
         Ok((contacts, rooms))
+    }
+
+    /// Queries the `wx2tg-server` contact directory (`POST /Directory/Query`, `Kind="contact"`)
+    /// to backfill authoritative server `verify_flag` values in bulk.
+    /// Exact parity with `origin/v6:src/service/WechatAccountClassificationService.ts`.
+    pub async fn query_directory_contacts(
+        &self,
+        wxid: &str,
+        limit: usize,
+        offset: usize,
+        timeout: Duration,
+    ) -> Result<DirectoryContactsPage> {
+        let resp: Value = self
+            .http
+            .post(self.url("/Directory/Query"))
+            .timeout(timeout)
+            .json(&json!({
+                "Wxid": wxid,
+                "Kind": "contact",
+                "Limit": limit,
+                "Offset": offset,
+            }))
+            .send()
+            .await
+            .context("POST /Directory/Query failed")?
+            .json()
+            .await
+            .context("invalid JSON from /Directory/Query")?;
+
+        if resp.get("Success").and_then(Value::as_bool) == Some(false)
+            || resp
+                .get("Code")
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0)
+        {
+            bail!("Directory/Query unavailable");
+        }
+        let data = resp
+            .get("Data")
+            .context("Directory/Query missing Data payload")?;
+        let raw_list = data
+            .get("list")
+            .and_then(Value::as_array)
+            .context("Directory/Query missing Data.list")?;
+        let total = data
+            .get("total")
+            .and_then(Value::as_i64)
+            .filter(|t| *t >= 0)
+            .context("Directory/Query invalid Data.total")? as usize;
+
+        let mut flags = Vec::new();
+        for row in raw_list {
+            let acct_ok = row
+                .get("account_wxid")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a == wxid);
+            let kind_ok = row
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k == "contact");
+            let not_deleted = match row.get("deleted") {
+                Some(Value::Bool(false)) => true,
+                Some(Value::Number(n)) => n.as_i64() == Some(0),
+                _ => false,
+            };
+            if !acct_ok || !kind_ok || !not_deleted {
+                continue;
+            }
+            let Some(item_wxid) = row.get("wxid").and_then(Value::as_str) else {
+                continue;
+            };
+            if item_wxid.is_empty()
+                || item_wxid.ends_with("@chatroom")
+                || item_wxid.ends_with("@im.chatroom")
+            {
+                continue;
+            }
+            if let Some(vf) = row
+                .pointer("/profile/verify_flag")
+                .and_then(Value::as_i64)
+                .and_then(normalize_verify_flag)
+            {
+                flags.push((item_wxid.to_string(), vf));
+            }
+        }
+        Ok(DirectoryContactsPage {
+            raw_count: raw_list.len(),
+            total,
+            flags,
+        })
     }
 
     /// Downloads an HTTP(S) image/resource (such as WeChat `wx.qlogo.cn` avatar URLs) and returns `(bytes, content_type)`.

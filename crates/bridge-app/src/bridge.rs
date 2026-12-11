@@ -10,8 +10,8 @@ use bridge_core::{
     AccountSession, Binding, BlacklistEntry, BotRuntimeConfig, CanonicalMessage, Contact,
     ContactKind, InboxMessage, InlinePhotoPayload, MessageContent, MessageLink, OutboxButton,
     OutboxItem, ParsedMiniProgram, TelegramDeliveryPayload, TelegramSenderStreak, escape_html,
-    format_quote_html, render_mini_program_html, render_record_compat_html,
-    render_record_rich_html, split_telegram_html,
+    format_quote_html, is_official_verify_flag, render_mini_program_html,
+    render_record_compat_html, render_record_rich_html, split_telegram_html,
 };
 use bridge_media::{
     MediaConverter, compute_avatar_dhash, dhash_distance, pad_small_image_for_wechat,
@@ -20,7 +20,7 @@ use bridge_media::{
 use bridge_storage::{BridgeStore, NewOutboxItem};
 use bridge_webui::{WebUiEvent, WebUiState};
 use chrono::Utc;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use telegram::{
@@ -40,6 +40,18 @@ const MAX_OUTBOX_ATTEMPTS: i32 = 8;
 const BOT_API_DOWNLOAD_SAFE_BYTES: u64 = 19 * 1024 * 1024;
 const BOT_API_UPLOAD_SAFE_BYTES: usize = 45 * 1024 * 1024;
 
+/// In-memory cache & rate-limit state for authoritative server `VerifyFlag` classification
+/// (mirrors `origin/v6:src/service/WechatAccountClassificationService.ts`).
+#[derive(Default)]
+struct AccountClassifierState {
+    account: String,
+    directory_next: i64,
+    directory_offset: usize,
+    directory_flags: HashMap<String, i32>,
+    /// `wxid -> (Option<verify_flag>, timestamp_secs)` for cooldown on unresolved lookups.
+    completed: HashMap<String, (Option<i32>, i64)>,
+}
+
 pub struct Bridge {
     pub cfg: AppConfig,
     pub store: Arc<dyn BridgeStore>,
@@ -57,6 +69,8 @@ pub struct Bridge {
     active_wxid: RwLock<Option<String>>,
     recent_ids: Mutex<(HashSet<String>, VecDeque<String>)>,
     group_create_lock: Mutex<()>,
+    classifier_state: Mutex<AccountClassifierState>,
+    directory_backfill_lock: Mutex<()>,
     started_at: i64,
 }
 
@@ -92,6 +106,8 @@ impl Bridge {
             active_wxid: RwLock::new(None),
             recent_ids: Mutex::new((HashSet::new(), VecDeque::new())),
             group_create_lock: Mutex::new(()),
+            classifier_state: Mutex::new(AccountClassifierState::default()),
+            directory_backfill_lock: Mutex::new(()),
             started_at: Utc::now().timestamp(),
         })
     }
@@ -602,27 +618,24 @@ impl Bridge {
             }
         }
 
-        // Skip filehelper unless explicitly enabled, and enforce blacklist.
-        if msg.conversation_id == "filehelper" && !rt_cfg.use_file_helper {
-            return Ok(());
-        }
-        if let Ok(bl) = self.store.list_blacklist().await
-            && bl.iter().any(|b| b.wxid == msg.conversation_id)
-        {
-            debug!(conv = %msg.conversation_id, "conversation is blacklisted; skipping Telegram forward");
-            return Ok(());
-        }
-
-        // Exact v6 official-account filtering (`WechatClient.ts:654-666`):
-        // applies UNCONDITIONALLY regardless of whether an existing binding/topic exists!
-        let is_official = self
+        // Exact v6 official-account filtering (`WechatClient.ts:654-666` &
+        // `docs/official-account-classification.md`):
+        // Uses server `VerifyFlag` (`(flag & 8) != 0`), NEVER username prefix guessing.
+        // Returns 3-state `Option<bool>`: `Some(true)` = official, `Some(false)` = personal/enterprise/room,
+        // `None` = unknown (VerifyFlag unavailable).
+        // When `receivePublicAccount=false`, BOTH confirmed official AND unknown accounts are blocked!
+        let official = self
             .is_official_account(self_wxid, &msg.conversation_id, msg.is_room)
             .await;
-        if is_official && !rt_cfg.receive_public_account {
-            debug!(conv = %msg.conversation_id, "receivePublicAccount=false; skipping official account message");
+        if official != Some(false) && !rt_cfg.receive_public_account {
+            debug!(
+                conv = %msg.conversation_id,
+                ?official,
+                "receivePublicAccount=false; skipping official/unclassified account message"
+            );
             return Ok(());
         }
-        if is_official
+        if official == Some(true)
             && rt_cfg.only_receive_official_notify
             && !msg.raw_content.contains("<notify_msg")
         {
@@ -631,7 +644,7 @@ impl Bridge {
         }
 
         let Some(binding) = self
-            .resolve_or_create_binding(self_wxid, &msg, is_official, &rt_cfg)
+            .resolve_or_create_binding(self_wxid, &msg, official, &rt_cfg)
             .await?
         else {
             debug!(conv = %msg.conversation_id, "no Telegram binding for conversation; skipping");
@@ -1724,53 +1737,152 @@ impl Bridge {
         }
     }
 
-    async fn is_official_account(&self, self_wxid: &str, wxid: &str, is_room: bool) -> bool {
-        if is_room || wxid.ends_with("@chatroom") || wxid.ends_with("@openim") {
-            return false;
+    /// Authoritative 3-state official-account classifier matching `origin/v6`:
+    /// `docs/official-account-classification.md` & `src/service/WechatAccountClassificationService.ts`.
+    ///
+    /// Rules:
+    /// - NEVER guesses from `gh_` or other username prefixes.
+    /// - `@chatroom` / `@im.chatroom` and `@openim` are `Some(false)` (no network lookup).
+    /// - Legacy aggregated service notice `"app"` is `Some(true)`.
+    /// - All other accounts use server `VerifyFlag` bit `0x8` (`(flag & 8) != 0`):
+    ///   1. Local DB `contacts.verify_flag` (if non-null)
+    ///   2. In-memory `directory_flags` / `completed` cache
+    ///   3. `POST /Directory/Query` (`Kind="contact"`) paginated backfill (with TTL/cooldown)
+    ///   4. Fallback `POST /Friend/GetContractDetail` (`Data.ContactList[i].VerifyFlag`, with 30s retry cooldown)
+    ///   5. If still unavailable => `None` (unknown — NEVER defaulted to `false`!)
+    async fn is_official_account(&self, self_wxid: &str, wxid: &str, is_room: bool) -> Option<bool> {
+        if wxid.is_empty()
+            || is_room
+            || wxid.ends_with("@chatroom")
+            || wxid.ends_with("@im.chatroom")
+            || wxid.ends_with("@openim")
+        {
+            return Some(false);
         }
-        if wxid.starts_with("gh_")
-            || wxid.contains("@app")
-            || matches!(
-                wxid,
-                "weixin"
-                    | "mphelper"
-                    | "fmessage"
-                    | "medianote"
-                    | "floatbottle"
-                    | "newsapp"
-                    | "qmessage"
-                    | "qqmail"
-                    | "tmessage"
-                    | "weibo"
+        if wxid == "app" {
+            return Some(true);
+        }
+
+        // 1. Local DB cache (`contacts.verify_flag`)
+        if let Ok(Some(c)) = self.store.get_contact(wxid).await
+            && let Some(res) = is_official_verify_flag(c.verify_flag)
+        {
+            return Some(res);
+        }
+
+        let now = Utc::now().timestamp();
+        let (need_directory, allow_detail) = {
+            let mut st = self.classifier_state.lock().await;
+            if !self_wxid.is_empty() && st.account != self_wxid {
+                st.account = self_wxid.to_string();
+                st.directory_next = 0;
+                st.directory_offset = 0;
+                st.directory_flags.clear();
+                st.completed.clear();
+            }
+            if let Some(&flag) = st.directory_flags.get(wxid) {
+                return is_official_verify_flag(Some(flag));
+            }
+            if let Some(&(Some(flag), _)) = st.completed.get(wxid) {
+                return is_official_verify_flag(Some(flag));
+            }
+            let need_dir = !self_wxid.is_empty() && now >= st.directory_next;
+            let allow_det = match st.completed.get(wxid) {
+                Some(&(None, at)) => now - at >= 30,
+                _ => !self_wxid.is_empty(),
+            };
+            (need_dir, allow_det)
+        };
+
+        // 2. Bulk backfill from `POST /Directory/Query` (single-flight, max 4 pages x 500, 1.5s/page)
+        if need_directory {
+            let _dir_guard = self.directory_backfill_lock.lock().await;
+            let (should_run, mut offset) = {
+                let st = self.classifier_state.lock().await;
+                if let Some(&flag) = st.directory_flags.get(wxid) {
+                    return is_official_verify_flag(Some(flag));
+                }
+                (Utc::now().timestamp() >= st.directory_next, st.directory_offset)
+            };
+            if should_run {
+                if offset == 0 {
+                    self.classifier_state.lock().await.directory_flags.clear();
+                }
+                let mut failed = false;
+                let mut finished = false;
+                for _page in 0..4 {
+                    match self
+                        .wx
+                        .query_directory_contacts(self_wxid, 500, offset, Duration::from_millis(1500))
+                        .await
+                    {
+                        Ok(page) => {
+                            if !page.flags.is_empty() {
+                                let _ = self.store.backfill_contact_verify_flags(&page.flags).await;
+                                let mut st = self.classifier_state.lock().await;
+                                for (id, f) in page.flags {
+                                    st.directory_flags.insert(id, f);
+                                }
+                            }
+                            offset += page.raw_count;
+                            if page.raw_count == 0 || offset >= page.total {
+                                finished = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                let done_now = Utc::now().timestamp();
+                let mut st = self.classifier_state.lock().await;
+                if failed {
+                    st.directory_next = done_now + 30;
+                } else if finished {
+                    st.directory_offset = 0;
+                    st.directory_next = done_now + 60;
+                } else {
+                    st.directory_offset = offset;
+                    st.directory_next = done_now + 1;
+                }
+                if let Some(&flag) = st.directory_flags.get(wxid) {
+                    return is_official_verify_flag(Some(flag));
+                }
+            }
+        }
+
+        // 3. Fallback: `POST /Friend/GetContractDetail` with 3.5s foreground timeout & 30s retry cooldown
+        if allow_detail {
+            let fetched = tokio::time::timeout(
+                Duration::from_millis(3500),
+                self.wx
+                    .get_contact_details(self_wxid, &[wxid.to_string()]),
             )
-        {
-            return true;
-        }
-        if let Ok(Some(c)) = self.store.get_contact(wxid).await {
-            if c.kind == ContactKind::Official || c.verify_flag.is_some_and(|f| f >= 8) {
-                return true;
+            .await;
+            let now2 = Utc::now().timestamp();
+            if let Ok(Ok((contacts, _))) = fetched
+                && let Some(c) = contacts.into_iter().next()
+            {
+                let vf = c.verify_flag;
+                let _ = self.store.upsert_contact(&c).await;
+                self.classifier_state
+                    .lock()
+                    .await
+                    .completed
+                    .insert(wxid.to_string(), (vf, now2));
+                return is_official_verify_flag(vf);
             }
-            if c.verify_flag.is_some() {
-                return false;
-            }
-        }
-        if self.store.is_official_topic_wxid(wxid).await.unwrap_or(false) {
-            return true;
-        }
-        // Non-`wxid_` uncached account (e.g. legacy official alias like `aifaner383402`):
-        // look up VerifyFlag from WeChat once and cache in contacts.
-        if !wxid.starts_with("wxid_")
-            && let Ok((contacts, _)) = self
-                .wx
-                .get_contact_details(self_wxid, &[wxid.to_string()])
+            self.classifier_state
+                .lock()
                 .await
-            && let Some(c) = contacts.into_iter().next()
-        {
-            let is_off = c.kind == ContactKind::Official || c.verify_flag.is_some_and(|f| f >= 8);
-            let _ = self.store.upsert_contact(&c).await;
-            return is_off;
+                .completed
+                .insert(wxid.to_string(), (None, now2));
         }
-        false
+
+        // Unknown (`None`): caller MUST fail closed on filtering and refrain from creating unverified topics/groups.
+        None
     }
 
     fn official_topics_enabled(&self, rt_cfg: &BotRuntimeConfig) -> bool {
@@ -1781,31 +1893,43 @@ impl Bridge {
         &self,
         _self_wxid: &str,
         msg: &CanonicalMessage,
-        is_official: bool,
+        official: Option<bool>,
         rt_cfg: &BotRuntimeConfig,
     ) -> Result<Option<Binding>> {
         let topics_on = self.official_topics_enabled(rt_cfg);
+        let is_confirmed_official = official == Some(true);
         if let Some(b) = self.store.get_binding_by_wxid(&msg.conversation_id).await? {
-            // If Official Account Topics mode is active and this official account only has a stale
+            // If Official Account Topics mode is active and this confirmed official account only has a stale
             // standalone group binding (`tg_topic_id == None`), upgrade it into the Official Forum Topic.
-            if !(is_official && topics_on && b.tg_topic_id.is_none()) {
+            // If `official == None` (VerifyFlag temporarily unavailable), preserve existing explicit bindings/topics.
+            if !(is_confirmed_official && topics_on && b.tg_topic_id.is_none()) {
                 return Ok(Some(b));
             }
         }
         let _guard = self.group_create_lock.lock().await;
         if let Some(b) = self.store.get_binding_by_wxid(&msg.conversation_id).await?
-            && !(is_official && topics_on && b.tg_topic_id.is_none())
+            && !(is_confirmed_official && topics_on && b.tg_topic_id.is_none())
         {
             return Ok(Some(b));
         }
 
-        let (title, avatar_url, meta_official) = self
+        // Exact v6 boundary (`docs/official-account-classification.md`):
+        // When VerifyFlag is unavailable (`official == None`) and no existing binding/topic exists,
+        // stop auto-creation rather than creating an unverified Topic or stray standalone group.
+        if official.is_none() {
+            warn!(
+                wxid = %msg.conversation_id,
+                "contact VerifyFlag unavailable; skipping auto-create group/topic until classified"
+            );
+            return Ok(None);
+        }
+
+        let (title, avatar_url) = self
             .conversation_meta(&msg.conversation_id, msg.is_room)
             .await;
-        let is_official = is_official || meta_official;
 
         // 1. Official Account Forum auto-topic (exact v6 OfficialAccountForumService parity)
-        if is_official && topics_on {
+        if is_confirmed_official && topics_on {
             if let Some(user_mtp) = &self.user_mtproto
                 && user_mtp.is_authorized().await
             {
@@ -1967,24 +2091,16 @@ impl Bridge {
         Ok(Some(binding))
     }
 
-    async fn conversation_meta(&self, wxid: &str, is_room: bool) -> (String, String, bool) {
+    async fn conversation_meta(&self, wxid: &str, is_room: bool) -> (String, String) {
         if is_room {
             match self.store.get_room(wxid).await.ok().flatten() {
-                Some(r) => (r.display_name().to_string(), r.avatar_url, false),
-                None => (wxid.to_string(), String::new(), false),
+                Some(r) => (r.display_name().to_string(), r.avatar_url),
+                None => (wxid.to_string(), String::new()),
             }
         } else {
             match self.store.get_contact(wxid).await.ok().flatten() {
-                Some(c) => (
-                    c.display_name().to_string(),
-                    c.avatar_url,
-                    c.kind == ContactKind::Official,
-                ),
-                None => (
-                    wxid.to_string(),
-                    String::new(),
-                    wxid.starts_with("gh_") || wxid.contains("@app"),
-                ),
+                Some(c) => (c.display_name().to_string(), c.avatar_url),
+                None => (wxid.to_string(), String::new()),
             }
         }
     }
@@ -4793,7 +4909,7 @@ impl Bridge {
                         "用法：<code>/creategroup wxid_xxx</code> 或 <code>/creategroup 123@chatroom</code>".into()
                     } else {
                         let is_room = arg.ends_with("@chatroom");
-                        let (title, avatar_url, _) = self.conversation_meta(arg, is_room).await;
+                        let (title, avatar_url) = self.conversation_meta(arg, is_room).await;
                         match u
                             .create_bound_group(
                                 &title,
@@ -4942,21 +5058,64 @@ impl Bridge {
             }
             "/contacts" | "/user" => {
                 let q = (!arg.is_empty()).then_some(arg);
-                match self.store.list_contacts(q, 20).await {
-                    Ok(list) if !list.is_empty() => {
-                        let lines: Vec<String> = list
-                            .iter()
-                            .map(|c| {
-                                format!(
-                                    "• <b>{}</b>  <code>{}</code>",
-                                    escape_html(c.display_name()),
-                                    escape_html(&c.wxid)
-                                )
+                match self.store.list_contacts(q, 200).await {
+                    Ok(list) => {
+                        let confirmed: Vec<_> = list
+                            .into_iter()
+                            .filter(|c| {
+                                c.wxid.ends_with("@openim")
+                                    || is_official_verify_flag(c.verify_flag) == Some(false)
                             })
+                            .take(20)
                             .collect();
-                        format!("<b>联系人（最多 20 条）</b>\n{}", lines.join("\n"))
+                        if confirmed.is_empty() {
+                            "未找到匹配的普通联系人。".into()
+                        } else {
+                            let lines: Vec<String> = confirmed
+                                .iter()
+                                .map(|c| {
+                                    format!(
+                                        "• <b>{}</b>  <code>{}</code>",
+                                        escape_html(c.display_name()),
+                                        escape_html(&c.wxid)
+                                    )
+                                })
+                                .collect();
+                            format!("<b>联系人（已确认，最多 20 条）</b>\n{}", lines.join("\n"))
+                        }
                     }
-                    _ => "未找到匹配的联系人。".into(),
+                    Err(_) => "未找到匹配的联系人。".into(),
+                }
+            }
+            "/official" => {
+                let q = (!arg.is_empty()).then_some(arg);
+                match self.store.list_contacts(q, 500).await {
+                    Ok(list) => {
+                        let confirmed: Vec<_> = list
+                            .into_iter()
+                            .filter(|c| {
+                                !c.wxid.ends_with("@openim")
+                                    && is_official_verify_flag(c.verify_flag) == Some(true)
+                            })
+                            .take(20)
+                            .collect();
+                        if confirmed.is_empty() {
+                            "未找到已确认的公众号（可先执行 /sync 同步联系人资料）。".into()
+                        } else {
+                            let lines: Vec<String> = confirmed
+                                .iter()
+                                .map(|c| {
+                                    format!(
+                                        "• <b>{}</b>  <code>{}</code>",
+                                        escape_html(c.display_name()),
+                                        escape_html(&c.wxid)
+                                    )
+                                })
+                                .collect();
+                            format!("<b>公众号（已确认，最多 20 条）</b>\n{}", lines.join("\n"))
+                        }
+                    }
+                    Err(_) => "未找到匹配的公众号。".into(),
                 }
             }
             "/rooms" | "/room" => {
@@ -4983,7 +5142,7 @@ impl Bridge {
                     "用法：<code>/bind wxid_xxx</code> 或 <code>/bind 12345@chatroom</code>".into()
                 } else {
                     let is_room = arg.ends_with("@chatroom");
-                    let (title, _, _) = self.conversation_meta(arg, is_room).await;
+                    let (title, _) = self.conversation_meta(arg, is_room).await;
                     let binding = Binding {
                         wxid: arg.to_string(),
                         tg_chat_id: msg.chat.id,

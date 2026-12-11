@@ -244,6 +244,7 @@ pub(crate) async fn handle_v6_contacts(
     let kind_filter = q.kind.as_deref().unwrap_or("all");
 
     let mut name_map: HashMap<String, (String, String)> = HashMap::new();
+    let mut verify_flag_map: HashMap<String, Option<i32>> = HashMap::new();
     if let Ok(bindings) = state.store.list_bindings().await {
         for b in bindings {
             if !b.title.trim().is_empty() {
@@ -253,6 +254,7 @@ pub(crate) async fn handle_v6_contacts(
     }
     if let Ok(contacts) = state.store.list_contacts(None, 2000).await {
         for c in contacts {
+            verify_flag_map.insert(c.wxid.clone(), c.verify_flag);
             name_map.insert(
                 c.wxid.clone(),
                 (c.display_name().to_string(), c.nickname.clone()),
@@ -278,15 +280,18 @@ pub(crate) async fn handle_v6_contacts(
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
 
     for c in convs {
-        let is_group = c.wxid.ends_with("@chatroom");
+        let is_group = c.wxid.ends_with("@chatroom") || c.wxid.ends_with("@im.chatroom");
+        let vf = verify_flag_map.get(&c.wxid).copied().flatten();
         let category = if is_group {
             "group"
-        } else if c.wxid.starts_with("gh_") {
-            "official"
         } else if c.wxid.ends_with("@openim") {
             "enterprise"
         } else {
-            "person"
+            match bridge_core::is_official_verify_flag(vf) {
+                Some(true) => "official",
+                Some(false) => "person",
+                None => "unknown",
+            }
         };
         let (name, nickname) = name_map
             .get(&c.wxid)
@@ -1377,10 +1382,19 @@ async fn handle_contacts_menu(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
+    let is_official = !q.wx_id.ends_with("@openim")
+        && state
+            .store
+            .get_contact(&q.wx_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
+            == Some(true);
     Json(json!({
         "available": false,
         "menu": Value::Null,
-        "reason": if q.wx_id.starts_with("gh_") { "notSynced" } else { "notOfficial" }
+        "reason": if is_official { "notSynced" } else { "notOfficial" }
     }))
     .into_response()
 }
@@ -1709,7 +1723,7 @@ async fn handle_v6_config_get(
         { "key": "deleteTitleNotices", "label": "自动删除群名更改通知", "description": "更新 TG 群名后自动清理系统通知", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "autoTranscript", "label": "语音自动转文字", "description": "自动转写收到的微信语音消息", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "autoArchive", "label": "微信端自动归档同步", "description": "同步归档长期不活跃的对话", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "forumTopicsMode", "label": "公众号 / 会话 Topics 模式", "description": "控制是否将公众号收敛至 Forum 话题群（official_only / off / split / unified），实时生效", "group": "forward", "type": "select", "options": ["off", "official_only", "split", "unified"], "source": "runtime" },
+        { "key": "forumTopicsMode", "label": "公众号 / 会话 Topics 模式", "description": "控制是否将公众号收敛至 Forum 话题群（off / official_only / categorized / unified），实时生效", "group": "forward", "type": "select", "options": ["off", "official_only", "categorized", "unified"], "source": "runtime" },
         { "key": "AI_API_URL", "label": "AI API 地址", "description": "OpenAI 兼容 Base URL（例如 https://api.openai.com/v1），保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
         { "key": "AI_API_KEY", "label": "AI API 密钥", "description": "留空则保留当前已保存的密钥，保存后立即生效", "group": "ai", "type": "password", "source": "runtime" },
         { "key": "AI_MODEL", "label": "AI 模型名称", "description": "用于回复建议、/ai 命令与自动化脚本草稿生成，保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
@@ -1789,7 +1803,7 @@ async fn handle_v6_config_patch(
             cfg.language = lang.to_string();
         }
         if let Some(mode) = map.get("forumTopicsMode").and_then(Value::as_str)
-            && matches!(mode, "off" | "official_only" | "split" | "unified")
+            && matches!(mode, "off" | "official_only" | "categorized" | "unified")
         {
             cfg.forum_topics_mode = mode.to_string();
         }

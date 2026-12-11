@@ -246,7 +246,10 @@ impl BridgeStore for PostgresStore {
                 alias = CASE WHEN EXCLUDED.alias <> '' THEN EXCLUDED.alias ELSE contacts.alias END,
                 avatar_url = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE contacts.avatar_url END,
                 verify_flag = COALESCE(EXCLUDED.verify_flag, contacts.verify_flag),
-                kind = EXCLUDED.kind,
+                kind = CASE
+                    WHEN EXCLUDED.verify_flag IS NOT NULL OR EXCLUDED.kind IN ('enterprise', 'room') THEN EXCLUDED.kind
+                    ELSE contacts.kind
+                END,
                 updated_at = EXCLUDED.updated_at",
         )
         .bind(&c.wxid)
@@ -1136,6 +1139,34 @@ impl BridgeStore for PostgresStore {
             }
         }
         Ok(())
+    }
+
+    async fn backfill_contact_verify_flags(&self, flags: &[(String, i32)]) -> Result<usize> {
+        if flags.is_empty() {
+            return Ok(0);
+        }
+        let mut updated = 0usize;
+        let mut tx = self.pool.begin().await?;
+        for (wxid, flag) in flags {
+            let res = sqlx::query(
+                "UPDATE wechat2tg_rs.contacts
+                 SET verify_flag = $2,
+                     kind = CASE
+                         WHEN wxid LIKE '%@openim' THEN 'enterprise'
+                         WHEN wxid LIKE '%@chatroom' OR wxid LIKE '%@im.chatroom' THEN 'room'
+                         WHEN ($2 & 8) <> 0 THEN 'official'
+                         ELSE 'personal'
+                     END
+                 WHERE wxid = $1 AND verify_flag IS NULL",
+            )
+            .bind(wxid)
+            .bind(*flag)
+            .execute(&mut *tx)
+            .await?;
+            updated += res.rows_affected() as usize;
+        }
+        tx.commit().await?;
+        Ok(updated)
     }
 
     async fn is_official_topic_wxid(&self, wxid: &str) -> Result<bool> {

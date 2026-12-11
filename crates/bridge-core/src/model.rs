@@ -22,13 +22,37 @@ pub enum ContactKind {
     Room,
 }
 
+/// Normalizes a raw server `VerifyFlag` integer into a valid non-negative 32-bit flag.
+/// Missing, negative, or out-of-range values return `None` (unknown) — never defaulted to 0.
+pub fn normalize_verify_flag(raw: i64) -> Option<i32> {
+    if (0..=i64::from(i32::MAX)).contains(&raw) {
+        Some(raw as i32)
+    } else {
+        None
+    }
+}
+
+/// Authoritative WeChat official-account classification using `MM_USERATTRVERIFYFALG_BIZ_BRAND` (`0x8`).
+///
+/// Exact parity with `origin/v6` (`docs/official-account-classification.md`):
+/// - `0, 1, 2, 4, 16` => `Some(false)` (NOT official)
+/// - `8, 24, 56, 136, 1048` => `Some(true)` (official)
+/// - `None` or negative => `None` (unknown; MUST NOT be treated as personal)
+pub fn is_official_verify_flag(verify_flag: Option<i32>) -> Option<bool> {
+    let flag = verify_flag?;
+    if flag < 0 {
+        return None;
+    }
+    Some((flag & 8) != 0)
+}
+
 impl ContactKind {
     pub fn classify(wxid: &str, verify_flag: Option<i32>) -> Self {
-        if wxid.ends_with("@chatroom") {
+        if wxid.ends_with("@chatroom") || wxid.ends_with("@im.chatroom") {
             Self::Room
         } else if wxid.ends_with("@openim") {
             Self::Enterprise
-        } else if verify_flag.is_some_and(|v| (v & 8) != 0) {
+        } else if is_official_verify_flag(verify_flag) == Some(true) {
             Self::Official
         } else {
             Self::Personal
@@ -599,4 +623,40 @@ pub struct V6ImportSummary {
     pub bind_group_imported: usize,
     pub chat_topic_imported: usize,
     pub official_topic_imported: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_verify_flag_uses_brand_bit_0x8_only() {
+        for flag in [0, 1, 2, 4, 16, 32, 64] {
+            assert_eq!(
+                is_official_verify_flag(Some(flag)),
+                Some(false),
+                "flag={flag} must NOT be official"
+            );
+        }
+        for flag in [8, 24, 56, 136, 1048] {
+            assert_eq!(
+                is_official_verify_flag(Some(flag)),
+                Some(true),
+                "flag={flag} MUST be official"
+            );
+        }
+        assert_eq!(is_official_verify_flag(None), None);
+        assert_eq!(is_official_verify_flag(Some(-1)), None);
+        assert_eq!(normalize_verify_flag(-1), None);
+        assert_eq!(normalize_verify_flag(0), Some(0));
+        assert_eq!(normalize_verify_flag(24), Some(24));
+    }
+
+    #[test]
+    fn contact_kind_classify_never_guesses_from_gh_prefix() {
+        assert_eq!(ContactKind::classify("gh_person", Some(0)), ContactKind::Personal);
+        assert_eq!(ContactKind::classify("aifaner383402", Some(24)), ContactKind::Official);
+        assert_eq!(ContactKind::classify("worker@openim", Some(24)), ContactKind::Enterprise);
+        assert_eq!(ContactKind::classify("123@chatroom", Some(24)), ContactKind::Room);
+    }
 }

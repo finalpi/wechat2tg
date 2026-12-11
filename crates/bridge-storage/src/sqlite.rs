@@ -260,7 +260,10 @@ impl BridgeStore for SqliteStore {
                 alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE contacts.alias END,
                 avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE contacts.avatar_url END,
                 verify_flag = COALESCE(excluded.verify_flag, contacts.verify_flag),
-                kind = excluded.kind,
+                kind = CASE
+                    WHEN excluded.verify_flag IS NOT NULL OR excluded.kind IN ('enterprise', 'room') THEN excluded.kind
+                    ELSE contacts.kind
+                END,
                 updated_at = excluded.updated_at",
         )
         .bind(&c.wxid)
@@ -274,6 +277,35 @@ impl BridgeStore for SqliteStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn backfill_contact_verify_flags(&self, flags: &[(String, i32)]) -> Result<usize> {
+        if flags.is_empty() {
+            return Ok(0);
+        }
+        let mut updated = 0usize;
+        let mut tx = self.pool.begin().await?;
+        for (wxid, flag) in flags {
+            let res = sqlx::query(
+                "UPDATE contacts
+                 SET verify_flag = ?,
+                     kind = CASE
+                         WHEN wxid LIKE '%@openim' THEN 'enterprise'
+                         WHEN wxid LIKE '%@chatroom' OR wxid LIKE '%@im.chatroom' THEN 'room'
+                         WHEN (? & 8) != 0 THEN 'official'
+                         ELSE 'personal'
+                     END
+                 WHERE wxid = ? AND verify_flag IS NULL",
+            )
+            .bind(*flag)
+            .bind(*flag)
+            .bind(wxid)
+            .execute(&mut *tx)
+            .await?;
+            updated += res.rows_affected() as usize;
+        }
+        tx.commit().await?;
+        Ok(updated)
     }
 
     async fn get_contact(&self, wxid: &str) -> Result<Option<Contact>> {
@@ -1634,6 +1666,72 @@ mod tests {
         assert_eq!(convs[0].last_body, "Hello WebUI");
         let msgs = store.list_inbox_messages("12345@chatroom", None, 20).await?;
         assert_eq!(msgs.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_flag_backfill_preserves_explicit_zero_and_skips_stubs() -> Result<()> {
+        let store = SqliteStore::connect("sqlite::memory:").await?;
+        store
+            .upsert_contact(&Contact {
+                wxid: "race_person".into(),
+                nickname: "Race".into(),
+                remark: String::new(),
+                alias: String::new(),
+                avatar_url: String::new(),
+                verify_flag: Some(0),
+                kind: ContactKind::Personal,
+                updated_at: 1,
+            })
+            .await?;
+        store
+            .upsert_contact(&Contact {
+                wxid: "aifaner383402".into(),
+                nickname: "爱范儿".into(),
+                remark: String::new(),
+                alias: String::new(),
+                avatar_url: String::new(),
+                verify_flag: None,
+                kind: ContactKind::Personal,
+                updated_at: 1,
+            })
+            .await?;
+
+        let updated = store
+            .backfill_contact_verify_flags(&[
+                ("race_person".into(), 24),
+                ("aifaner383402".into(), 24),
+                ("nonexistent_stub".into(), 24),
+            ])
+            .await?;
+        assert_eq!(updated, 1);
+
+        let race = store.get_contact("race_person").await?.unwrap();
+        assert_eq!(race.verify_flag, Some(0));
+        assert_eq!(race.kind, ContactKind::Personal);
+
+        let oa = store.get_contact("aifaner383402").await?.unwrap();
+        assert_eq!(oa.verify_flag, Some(24));
+        assert_eq!(oa.kind, ContactKind::Official);
+
+        assert!(store.get_contact("nonexistent_stub").await?.is_none());
+
+        // Missing verify_flag in subsequent upsert must NOT erase known official flag/kind.
+        store
+            .upsert_contact(&Contact {
+                wxid: "aifaner383402".into(),
+                nickname: "爱范儿".into(),
+                remark: String::new(),
+                alias: String::new(),
+                avatar_url: String::new(),
+                verify_flag: None,
+                kind: ContactKind::Personal,
+                updated_at: 2,
+            })
+            .await?;
+        let oa_after = store.get_contact("aifaner383402").await?.unwrap();
+        assert_eq!(oa_after.verify_flag, Some(24));
+        assert_eq!(oa_after.kind, ContactKind::Official);
         Ok(())
     }
 }

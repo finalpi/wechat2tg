@@ -101,7 +101,12 @@ pub trait BridgeStore: Send + Sync {
         self.set_kv("official_forum_chat_id", &chat_id.to_string())
             .await
     }
-    /// Returns true if `wxid` is recorded in `public.official_account_topic` (catches non-`gh_` official accounts).
+    /// Atomically backfills `verify_flag` for EXISTING contact rows where `verify_flag IS NULL`.
+    /// Never creates stub rows and never overwrites an explicit existing flag (including `0`).
+    async fn backfill_contact_verify_flags(&self, _flags: &[(String, i32)]) -> Result<usize> {
+        Ok(0)
+    }
+    /// Returns true if `wxid` is recorded in `public.official_account_topic`.
     async fn is_official_topic_wxid(&self, _wxid: &str) -> Result<bool> {
         Ok(false)
     }
