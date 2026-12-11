@@ -205,42 +205,62 @@ impl MediaConverter {
 
         let result = if is_silk {
             let owned = raw.to_vec();
-            let pcm_bytes = tokio::task::spawn_blocking(move || {
+            let decoded_pcm = tokio::task::spawn_blocking(move || {
                 silk_codec::decode_silk(&owned, 24_000)
             })
             .await
-            .context("silk decode worker panicked")?
-            .context("in-process SILK v3 decode failed")?;
+            .context("silk decode worker panicked")?;
 
-            let pcm_mid = dir.join("mid.pcm");
-            tokio::fs::write(&pcm_mid, &pcm_bytes).await?;
+            if let Ok(pcm_bytes) = decoded_pcm {
+                let pcm_mid = dir.join("mid.pcm");
+                tokio::fs::write(&pcm_mid, &pcm_bytes).await?;
 
-            let enc = tokio::time::timeout(
-                Duration::from_secs(30),
-                Command::new(&self.ffmpeg_bin)
-                    .args([
-                        "-y",
-                        "-loglevel",
-                        "error",
-                        "-f",
-                        "s16le",
-                        "-ar",
-                        "24000",
-                        "-ac",
-                        "1",
-                        "-i",
-                    ])
-                    .arg(&pcm_mid)
-                    .args(["-c:a", "libopus", "-b:a", "32k"])
-                    .arg(&output)
-                    .status(),
-            )
-            .await
-            .context("ffmpeg pcm->ogg timed out")??;
-            if !enc.success() {
-                bail!("ffmpeg pcm->ogg failed with {enc}");
+                let enc = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    Command::new(&self.ffmpeg_bin)
+                        .args([
+                            "-y",
+                            "-loglevel",
+                            "error",
+                            "-f",
+                            "s16le",
+                            "-ar",
+                            "24000",
+                            "-ac",
+                            "1",
+                            "-i",
+                        ])
+                        .arg(&pcm_mid)
+                        .args(["-c:a", "libopus", "-b:a", "32k"])
+                        .arg(&output)
+                        .status(),
+                )
+                .await
+                .context("ffmpeg pcm->ogg timed out")??;
+                if !enc.success() {
+                    bail!("ffmpeg pcm->ogg failed with {enc}");
+                }
+                Ok(tokio::fs::read(&output).await?)
+            } else {
+                // Fallback to direct ffmpeg decode (e.g. AMR-NB or non-standard voice container)
+                let input = dir.join("in.audio");
+                tokio::fs::write(&input, raw).await?;
+                let enc = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    Command::new(&self.ffmpeg_bin)
+                        .args(["-y", "-loglevel", "error", "-i"])
+                        .arg(&input)
+                        .args(["-c:a", "libopus", "-b:a", "32k"])
+                        .arg(&output)
+                        .status(),
+                )
+                .await
+                .context("ffmpeg audio->ogg fallback timed out")??;
+                if !enc.success() {
+                    bail!("in-process SILK v3 decode failed and ffmpeg fallback exited with {enc}");
+                }
+                Ok(tokio::fs::read(&output).await?)
             }
-            Ok(tokio::fs::read(&output).await?)
         } else {
             let input = dir.join("in.audio");
             tokio::fs::write(&input, raw).await?;

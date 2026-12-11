@@ -688,15 +688,15 @@ impl Bridge {
                     );
                     buttons.push(vec![
                         OutboxButton {
-                            text: "✋ 一键参加接龙".into(),
-                            callback_data: Some(format!("sj:{tok}")),
+                            text: "🙋 参与接龙".into(),
+                            callback_data: Some(format!("sl:{tok}")),
                             url: None,
                             copy_text: None,
-                            style: Some("success".into()),
+                            style: Some("primary".into()),
                         },
                         OutboxButton {
-                            text: "✏️ 自定义参加".into(),
-                            callback_data: Some(format!("sjc:{tok}")),
+                            text: "✏️ 自定义".into(),
+                            callback_data: Some(format!("slc:{tok}")),
                             url: None,
                             copy_text: None,
                             style: None,
@@ -704,7 +704,7 @@ impl Bridge {
                     ]);
                 }
                 TelegramDeliveryPayload::HtmlText {
-                    html: with_prefix(&escape_html(raw_text)),
+                    html: with_prefix(&format_solitaire_html(raw_text)),
                     buttons,
                     enable_link_preview: false,
                     raw_wechat_content: true,
@@ -1201,11 +1201,12 @@ impl Bridge {
                 }
             }
             MessageContent::RedPacket {
-                native_url,
+                send_id,
                 wishing,
                 title,
                 scene_id,
                 cover_url,
+                xml,
                 ..
             } => {
                 let wishing_text = if !wishing.is_empty() {
@@ -1213,23 +1214,39 @@ impl Bridge {
                 } else if !title.is_empty() {
                     title.as_str()
                 } else {
-                    "恭喜发财，大吉大利"
+                    "微信红包"
                 };
-                let token = self.interactions.lock().await.register_callback(
-                    PendingCallbackAction::RedPacket {
-                        native_url: native_url.clone(),
-                        scene_id: scene_id.clone(),
-                        wishing: wishing_text.to_string(),
-                    },
+                let is_wecom = scene_id.trim() == "1005";
+                let buttons = if !is_wecom && !xml.trim().is_empty() {
+                    let token = self.interactions.lock().await.register_callback(
+                        PendingCallbackAction::RedPacket {
+                            xml: xml.clone(),
+                            send_id: send_id.clone(),
+                            conversation: msg.conversation_id.clone(),
+                            scene_id: scene_id.clone(),
+                        },
+                    );
+                    vec![vec![OutboxButton {
+                        text: "🧧 拆红包".into(),
+                        callback_data: Some(format!("rp:{token}")),
+                        url: None,
+                        copy_text: None,
+                        style: Some("danger".into()),
+                    }]]
+                } else {
+                    Vec::new()
+                };
+                let note = if is_wecom {
+                    "\n企微群红包暂不支持代领，请在微信领取"
+                } else {
+                    ""
+                };
+                let rp_line = format!(
+                    "{}<b>{}</b>{note}",
+                    telegram::bot_ui_prefix("🧧 "),
+                    escape_html(wishing_text)
                 );
-                let buttons = vec![vec![OutboxButton {
-                    text: "🧧 拆红包".into(),
-                    callback_data: Some(format!("rp:{token}")),
-                    url: None,
-                    copy_text: None,
-                    style: Some("danger".into()),
-                }]];
-                let caption = with_prefix(&escape_html(wishing_text));
+                let caption = with_prefix(&rp_line);
                 if let Some(cover) = cover_url
                     && let Ok(bytes) = self.wx.download_url_bytes(cover).await
                     && !bytes.is_empty()
@@ -1312,8 +1329,14 @@ impl Bridge {
                 alias,
                 province,
                 city,
+                avatar_url,
+                antispam_ticket,
+                scene,
             } => {
-                let mut lines = vec![format!("<b>{}</b>", escape_html(nickname))];
+                let mut lines = vec![format!(
+                    "推荐给你一位联系人 <b>{}</b>",
+                    escape_html(nickname)
+                )];
                 if !alias.is_empty() {
                     lines.push(format!("微信号：<code>{}</code>", escape_html(alias)));
                 }
@@ -1321,27 +1344,43 @@ impl Bridge {
                 if !region.is_empty() {
                     lines.push(escape_html(&region));
                 }
-                let copy_id = if !alias.trim().is_empty() {
-                    alias.trim()
-                } else {
-                    username.trim()
-                };
-                let buttons = if !copy_id.is_empty() {
+                let buttons = if !username.trim().is_empty() {
+                    let token = self.interactions.lock().await.register_callback(
+                        PendingCallbackAction::AddFriendCard {
+                            username: username.clone(),
+                            antispam_ticket: antispam_ticket.clone(),
+                            nickname: nickname.clone(),
+                            scene: *scene,
+                        },
+                    );
                     vec![vec![OutboxButton {
-                        text: "📋 复制微信号".into(),
-                        callback_data: None,
+                        text: "➕ 添加为好友".into(),
+                        callback_data: Some(format!("af:{token}")),
                         url: None,
-                        copy_text: Some(copy_id.to_string()),
-                        style: None,
+                        copy_text: None,
+                        style: Some("success".into()),
                     }]]
                 } else {
                     Vec::new()
                 };
-                TelegramDeliveryPayload::HtmlText {
-                    html: with_prefix(&lines.join("\n")),
-                    buttons,
-                    enable_link_preview: false,
-                    raw_wechat_content: true,
+                let caption = with_prefix(&lines.join("\n"));
+                if !avatar_url.trim().is_empty()
+                    && let Ok(bytes) = self.wx.download_url_bytes(avatar_url).await
+                    && !bytes.is_empty()
+                {
+                    TelegramDeliveryPayload::Photo {
+                        caption_html: Some(caption),
+                        file_name: "head.png".into(),
+                        data_b64: B64.encode(&bytes),
+                        buttons,
+                    }
+                } else {
+                    TelegramDeliveryPayload::HtmlText {
+                        html: caption,
+                        buttons,
+                        enable_link_preview: false,
+                        raw_wechat_content: true,
+                    }
                 }
             }
             MessageContent::FriendRequest {
@@ -2627,16 +2666,32 @@ impl Bridge {
                         .send_solitaire_join(&wxid, &to_wxid, text.trim(), &new_msg_id)
                         .await
                     {
-                        wechat_pad::SolitaireOutcome::Joined { .. } => format!(
-                            "已参加接龙「{}」：<b>{}</b>",
-                            escape_html(&title),
-                            escape_html(text.trim())
-                        ),
+                        wechat_pad::SolitaireOutcome::Joined {
+                            title: updated_title,
+                            new_msg_id: updated_id,
+                        } => {
+                            if let Some(updated) = updated_title {
+                                self.send_solitaire_update(
+                                    msg.chat.id,
+                                    msg.message_thread_id,
+                                    &to_wxid,
+                                    &updated,
+                                    updated_id.as_deref().unwrap_or(&new_msg_id),
+                                )
+                                .await;
+                                return;
+                            }
+                            format!(
+                                "已参与接龙「{}」：<b>{}</b>",
+                                escape_html(&title),
+                                escape_html(text.trim())
+                            )
+                        }
                         wechat_pad::SolitaireOutcome::Rejected { reason } => {
-                            format!("参加接龙失败：{}", escape_html(&reason))
+                            format!("微信没有接受：{}", escape_html(&reason))
                         }
                         wechat_pad::SolitaireOutcome::Unknown => {
-                            "接龙结果待确认，请在微信客户端核实（未自动重试）。".into()
+                            "没收到微信确认，请到微信看一眼。".into()
                         }
                     }
                 }
@@ -3012,53 +3067,109 @@ impl Bridge {
             return;
         }
 
-        // 3. Red Packet open (`rp:<token>`)
-        if let Some(tok) = data.strip_prefix("rp:") {
-            let action = self.interactions.lock().await.callbacks.get(tok).cloned();
+        // 3. Red Packet open (`rp:<token>` / `rpo:<token>`) via exact v6 `/TenPay/AutoHongBao`
+        if let Some(tok) = data
+            .strip_prefix("rp:")
+            .or_else(|| data.strip_prefix("rpo:"))
+        {
+            let action = self.interactions.lock().await.callbacks.remove(tok);
             if let Some(PendingCallbackAction::RedPacket {
-                native_url,
+                xml,
+                send_id,
+                conversation,
                 scene_id,
-                wishing,
+                ..
             }) = action
             {
                 let Some(wxid) = self.active_wxid().await else {
                     let _ = self.tg.answer_callback_query(&cb.id, Some("微信未登录"), true).await;
                     return;
                 };
-                match self.wx.open_hong_bao(&wxid, &native_url, &scene_id).await {
-                    Ok(res) => {
-                        let summary = res
-                            .get("receiveAmount")
-                            .and_then(|v| v.as_i64())
-                            .map(|fen| format!("已领取 ¥{:.2}", fen as f64 / 100.0))
-                            .unwrap_or_else(|| "红包已拆开".into());
-                        let _ = self.tg.answer_callback_query(&cb.id, Some(&summary), true).await;
+                // Acknowledge callback immediately so Telegram doesn't time out during the 1-2s delay.
+                let _ = self.tg.answer_callback_query(&cb.id, Some("正在拆红包..."), false).await;
+                let jitter_ms = 1000 + (Utc::now().timestamp_subsec_millis() as u64 % 1500);
+                tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                let outcome = self
+                    .wx
+                    .open_hong_bao(&wxid, &xml, &conversation, &send_id, &scene_id)
+                    .await;
+                let btn_label = outcome.button_text();
+                if let Some(m) = msg {
+                    let _ = self
+                        .tg
+                        .edit_message_reply_markup(
+                            m.chat.id,
+                            m.message_id,
+                            Some(&InlineKeyboardMarkup::single_row(vec![
+                                InlineButton::callback(btn_label, "noop"),
+                            ])),
+                        )
+                        .await;
+                }
+                return;
+            }
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("红包已处理或已失效，请在微信查看。"), true)
+                .await;
+            return;
+        }
+
+        // 3a. Business Card add friend (`af:<token>`)
+        if let Some(tok) = data.strip_prefix("af:") {
+            let action = self.interactions.lock().await.callbacks.remove(tok);
+            if let Some(PendingCallbackAction::AddFriendCard {
+                username,
+                antispam_ticket,
+                nickname,
+                scene,
+            }) = action
+            {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.answer_callback_query(&cb.id, Some("微信未登录"), true).await;
+                    return;
+                };
+                match self
+                    .wx
+                    .send_friend_request(
+                        &wxid,
+                        &username,
+                        &antispam_ticket,
+                        scene,
+                        "你好，我想添加你为好友",
+                    )
+                    .await
+                {
+                    Ok(()) => {
                         if let Some(m) = msg {
                             let _ = self
                                 .tg
-                                .edit_message_reply_markup(
-                                    m.chat.id,
-                                    m.message_id,
-                                    Some(&InlineKeyboardMarkup::single_row(vec![
-                                        InlineButton::callback(format!("已拆 · {summary}"), "noop"),
-                                    ])),
-                                )
+                                .edit_message_reply_markup(m.chat.id, m.message_id, None)
                                 .await;
                         }
-                    }
-                    Err(e) => {
                         let _ = self
                             .tg
                             .answer_callback_query(
                                 &cb.id,
-                                Some(&format!("{wishing}：{e}")),
+                                Some(&format!("✅ 已向 {nickname} 发送好友请求")),
                                 true,
                             )
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .tg
+                            .answer_callback_query(&cb.id, Some(&format!("❌ 添加好友失败：{e}")), true)
                             .await;
                     }
                 }
                 return;
             }
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("❌ 名片已处理或已过期"), true)
+                .await;
+            return;
         }
 
         // 3. Friend Request accept (`fr:<token>`)
@@ -3235,9 +3346,12 @@ impl Bridge {
             }
         }
 
-        // 3d. Solitaire one-click join (`sj:<token>`) & custom join (`sjc:<token>`)
-        if let Some(tok) = data.strip_prefix("sj:") {
-            let action = self.interactions.lock().await.callbacks.remove(tok);
+        // 3d. Solitaire join (`sl:<token>` / legacy `sj:`) & custom join (`slc:<token>` / legacy `sjc:`)
+        if let Some(tok) = data
+            .strip_prefix("sl:")
+            .or_else(|| data.strip_prefix("sj:"))
+        {
+            let action = self.interactions.lock().await.callbacks.get(tok).cloned();
             if let Some(PendingCallbackAction::SolitaireJoin {
                 to_wxid,
                 new_msg_id,
@@ -3252,63 +3366,92 @@ impl Bridge {
                 if entry.trim().is_empty() {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("无法获取当前昵称，请使用「自定义参加」"), true)
+                        .answer_callback_query(&cb.id, Some("没取到你的微信昵称，已在发送前停下。"), true)
                         .await;
                     return;
                 }
+                let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
                 match self
                     .wx
                     .send_solitaire_join(&wxid, &to_wxid, &entry, &new_msg_id)
                     .await
                 {
-                    wechat_pad::SolitaireOutcome::Joined { .. } => {
-                        let _ = self
-                            .tg
-                            .answer_callback_query(
-                                &cb.id,
-                                Some(&format!("已参加「{title}」：{entry}")),
-                                false,
-                            )
-                            .await;
+                    wechat_pad::SolitaireOutcome::Joined {
+                        title: updated_title,
+                        new_msg_id: updated_id,
+                    } => {
+                        if let Some(m) = msg {
+                            if let Some(updated) = updated_title {
+                                self.send_solitaire_update(
+                                    m.chat.id,
+                                    m.message_thread_id,
+                                    &to_wxid,
+                                    &updated,
+                                    updated_id.as_deref().unwrap_or(&new_msg_id),
+                                )
+                                .await;
+                            } else {
+                                let _ = self
+                                    .tg
+                                    .send_message(
+                                        m.chat.id,
+                                        &format!(
+                                            "已参与接龙「{}」：<b>{}</b>",
+                                            escape_html(&title),
+                                            escape_html(&entry)
+                                        ),
+                                        &SendOptions {
+                                            topic_id: m.message_thread_id,
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    wechat_pad::SolitaireOutcome::Rejected { reason } => {
                         if let Some(m) = msg {
                             let _ = self
                                 .tg
-                                .edit_message_reply_markup(
+                                .send_message(
                                     m.chat.id,
-                                    m.message_id,
-                                    Some(&InlineKeyboardMarkup::single_row(vec![
-                                        InlineButton::callback(format!("已参加 · {entry}"), "noop"),
-                                    ])),
+                                    &format!("微信没有接受：{}", escape_html(&reason)),
+                                    &SendOptions {
+                                        topic_id: m.message_thread_id,
+                                        ..Default::default()
+                                    },
                                 )
                                 .await;
                         }
                     }
-                    wechat_pad::SolitaireOutcome::Rejected { reason } => {
-                        let _ = self
-                            .tg
-                            .answer_callback_query(&cb.id, Some(&format!("参加失败：{reason}")), true)
-                            .await;
-                    }
                     wechat_pad::SolitaireOutcome::Unknown => {
-                        let _ = self
-                            .tg
-                            .answer_callback_query(
-                                &cb.id,
-                                Some("结果待核实 · 请在微信查看（未重试）"),
-                                true,
-                            )
-                            .await;
+                        if let Some(m) = msg {
+                            let _ = self
+                                .tg
+                                .send_message(
+                                    m.chat.id,
+                                    "没收到微信确认，请到微信看一眼。",
+                                    &SendOptions {
+                                        topic_id: m.message_thread_id,
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                        }
                     }
                 }
                 return;
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("该接龙按钮已处理或过期"), false)
+                .answer_callback_query(&cb.id, Some("这个按钮过期了，请重新点接龙消息上的按钮。"), true)
                 .await;
             return;
         }
-        if let Some(tok) = data.strip_prefix("sjc:") {
+        if let Some(tok) = data
+            .strip_prefix("slc:")
+            .or_else(|| data.strip_prefix("sjc:"))
+        {
             let action = self.interactions.lock().await.callbacks.get(tok).cloned();
             if let (
                 Some(PendingCallbackAction::SolitaireJoin {
@@ -3332,10 +3475,7 @@ impl Bridge {
                     .tg
                     .send_message(
                         m.chat.id,
-                        &format!(
-                            "请直接发送你要参加接龙「<b>{}</b>」的报名内容（发送 /cancel 取消）：",
-                            escape_html(&title)
-                        ),
+                        "请输入接龙内容，发送即提交（发送 /cancel 取消）。",
                         &SendOptions {
                             topic_id: m.message_thread_id,
                             ..Default::default()
@@ -3344,6 +3484,11 @@ impl Bridge {
                     .await;
                 return;
             }
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("这个按钮过期了，请重新点接龙消息上的按钮。"), true)
+                .await;
+            return;
         }
 
         // 4. Group management prompts (`gm:rename|remark|nick|announce|quit|fremark:<room_wxid>`)
@@ -3684,7 +3829,8 @@ impl Bridge {
                  /group / /info — 查看并管理当前群或联系人（改群名/备注/群昵称/群公告/退群）\n\
                  /at — 在绑定群聊中多选 @ 成员\n\
                  /revoke — 回复某条自己发出的消息以撤回微信端消息\n\
-                 /join [报名内容] — 参加本群最近一条微信接龙\n\
+                 /join [报名内容] — 参与本群最近一条微信接龙\n\
+                 /solitaire 标题 | 首条 | 尾注 — 在当前微信群发起新接龙\n\
                  /ai [指令] — 基于当前聊天记录生成 AI 回复建议\n\
                  /cancel — 取消当前待输入操作\n\n\
                  <b>快捷群与好友管理</b>\n\
@@ -3980,6 +4126,61 @@ impl Bridge {
                     "当前会话尚未绑定微信群。".into()
                 }
             }
+            "/solitaire" => {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.send_message(msg.chat.id, "微信未登录。", &opts).await;
+                    return;
+                };
+                let parts_vec: Vec<&str> = arg.split('|').map(str::trim).collect();
+                let title = parts_vec.first().copied().unwrap_or("");
+                let first = parts_vec.get(1).copied().unwrap_or("");
+                let tail = if parts_vec.len() > 2 {
+                    let joined = parts_vec[2..].join(" | ");
+                    (!joined.trim().is_empty()).then_some(joined)
+                } else {
+                    None
+                };
+                if title.is_empty() || first.is_empty() {
+                    "用法：<code>/solitaire 标题 | 首条 | 尾注</code>".into()
+                } else if let Ok(Some(b)) = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await
+                    && b.is_room
+                {
+                    match self
+                        .wx
+                        .send_solitaire_create(&wxid, &b.wxid, title, first, tail.as_deref())
+                        .await
+                    {
+                        wechat_pad::SolitaireOutcome::Joined {
+                            title: updated_title,
+                            new_msg_id,
+                        } => {
+                            if let Some(updated) = updated_title {
+                                self.send_solitaire_update(
+                                    msg.chat.id,
+                                    msg.message_thread_id,
+                                    &b.wxid,
+                                    &updated,
+                                    new_msg_id.as_deref().unwrap_or(""),
+                                )
+                                .await;
+                                return;
+                            }
+                            format!("已发起接龙「<b>{}</b>」。", escape_html(title))
+                        }
+                        wechat_pad::SolitaireOutcome::Rejected { reason } => {
+                            format!("微信没有接受：{}", escape_html(&reason))
+                        }
+                        wechat_pad::SolitaireOutcome::Unknown => {
+                            "没收到微信确认，请到微信看一眼。".into()
+                        }
+                    }
+                } else {
+                    "只能在已绑定微信群的群里发起。".into()
+                }
+            }
             "/join" => {
                 let Some(wxid) = self.active_wxid().await else {
                     let _ = self.tg.send_message(msg.chat.id, "微信未登录。", &opts).await;
@@ -3995,7 +4196,7 @@ impl Bridge {
                 let Some((to_wxid, new_msg_id, title)) = target else {
                     let _ = self
                         .tg
-                        .send_message(msg.chat.id, "当前会话暂无最近收到的微信接龙。", &opts)
+                        .send_message(msg.chat.id, "还没找到可参与的接龙，请先在接龙消息上点按钮。", &opts)
                         .await;
                     return;
                 };
@@ -4005,23 +4206,39 @@ impl Bridge {
                     arg.to_string()
                 };
                 if entry.trim().is_empty() {
-                    "请提供报名内容，例如：<code>/join 研发部-张三</code>".into()
+                    "没取到你的微信昵称，已在发送前停下。".into()
                 } else {
                     match self
                         .wx
                         .send_solitaire_join(&wxid, &to_wxid, &entry, &new_msg_id)
                         .await
                     {
-                        wechat_pad::SolitaireOutcome::Joined { .. } => format!(
-                            "已参加接龙「{}」：<b>{}</b>",
-                            escape_html(&title),
-                            escape_html(&entry)
-                        ),
+                        wechat_pad::SolitaireOutcome::Joined {
+                            title: updated_title,
+                            new_msg_id: updated_id,
+                        } => {
+                            if let Some(updated) = updated_title {
+                                self.send_solitaire_update(
+                                    msg.chat.id,
+                                    msg.message_thread_id,
+                                    &to_wxid,
+                                    &updated,
+                                    updated_id.as_deref().unwrap_or(&new_msg_id),
+                                )
+                                .await;
+                                return;
+                            }
+                            format!(
+                                "已参与接龙「{}」：<b>{}</b>",
+                                escape_html(&title),
+                                escape_html(&entry)
+                            )
+                        }
                         wechat_pad::SolitaireOutcome::Rejected { reason } => {
-                            format!("参加接龙失败：{}", escape_html(&reason))
+                            format!("微信没有接受：{}", escape_html(&reason))
                         }
                         wechat_pad::SolitaireOutcome::Unknown => {
-                            "接龙结果待核实，请在微信客户端查看（未自动重试）。".into()
+                            "没收到微信确认，请到微信看一眼。".into()
                         }
                     }
                 }
@@ -4659,6 +4876,63 @@ impl Bridge {
         };
 
         let _ = self.tg.send_message(msg.chat.id, &reply_text, &opts).await;
+    }
+    /// Sends the updated solitaire list as a fresh formatted card with `[🙋 参与接龙, ✏️ 自定义]`
+    /// buttons (exact mirror of `v6` `TelegramBotClient.sendSolitaireUpdate`).
+    async fn send_solitaire_update(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        to_wxid: &str,
+        updated_title: &str,
+        new_msg_id: &str,
+    ) {
+        let html = format_solitaire_html(updated_title);
+        let reply_markup = if !new_msg_id.trim().is_empty() && new_msg_id.trim().parse::<u64>().is_ok() {
+            let mut guard = self.interactions.lock().await;
+            let short_title = updated_title.lines().nth(1).unwrap_or(updated_title).trim().to_string();
+            let tok = guard.register_callback(PendingCallbackAction::SolitaireJoin {
+                to_wxid: to_wxid.to_string(),
+                new_msg_id: new_msg_id.to_string(),
+                title: short_title.clone(),
+            });
+            guard.latest_solitaire.insert(
+                (chat_id, topic_id),
+                (to_wxid.to_string(), new_msg_id.to_string(), short_title),
+            );
+            Some(InlineKeyboardMarkup::single_row(vec![
+                InlineButton::callback("🙋 参与接龙", format!("sl:{tok}")).with_style("primary"),
+                InlineButton::callback("✏️ 自定义", format!("slc:{tok}")),
+            ]))
+        } else {
+            None
+        };
+        let _ = self
+            .tg
+            .send_message(
+                chat_id,
+                &html,
+                &SendOptions {
+                    topic_id,
+                    reply_markup,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+}
+
+/// Exact mirror of `v6` `TelegramBotClient.formatSolitaireHtml`.
+fn format_solitaire_html(title: &str) -> String {
+    let normalized = title.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = normalized.split('\n');
+    let head = escape_html(lines.next().unwrap_or(""));
+    let body = lines.collect::<Vec<_>>().join("\n");
+    let body = body.trim();
+    if body.is_empty() {
+        format!("<b>{head}</b>")
+    } else {
+        format!("<b>{head}</b>\n\n<blockquote>{}</blockquote>", escape_html(body))
     }
 }
 

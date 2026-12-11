@@ -5,9 +5,16 @@ use telegram::{InlineButton, InlineKeyboardMarkup};
 #[derive(Debug, Clone)]
 pub enum PendingCallbackAction {
     RedPacket {
-        native_url: String,
+        xml: String,
+        send_id: String,
+        conversation: String,
         scene_id: String,
-        wishing: String,
+    },
+    AddFriendCard {
+        username: String,
+        antispam_ticket: String,
+        nickname: String,
+        scene: i32,
     },
     Transfer {
         payer: String,

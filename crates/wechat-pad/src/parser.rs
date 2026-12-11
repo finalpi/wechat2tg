@@ -116,12 +116,20 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
         }
         42 | 66 => {
             if let Some(card) = parse_friend_card_xml(body) {
+                let avatar_url = if !card.big_head_img_url.trim().is_empty() {
+                    card.big_head_img_url
+                } else {
+                    card.small_head_img_url
+                };
                 MessageContent::FriendCard {
                     username: card.username,
                     nickname: card.nickname,
                     alias: card.alias,
                     province: card.province,
                     city: card.city,
+                    avatar_url,
+                    antispam_ticket: card.antispam_ticket,
+                    scene: if card.scene > 0 { card.scene } else { 17 },
                 }
             } else {
                 MessageContent::Unsupported {

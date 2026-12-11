@@ -702,6 +702,10 @@ pub struct ParsedFriendCard {
     pub province: String,
     pub city: String,
     pub cert_flag: i32,
+    pub big_head_img_url: String,
+    pub small_head_img_url: String,
+    pub antispam_ticket: String,
+    pub scene: i32,
 }
 
 pub fn parse_friend_card_xml(xml: &str) -> Option<ParsedFriendCard> {
@@ -727,6 +731,10 @@ pub fn parse_friend_card_xml(xml: &str) -> Option<ParsedFriendCard> {
                             "province" => out.province = v,
                             "city" => out.city = v,
                             "certflag" => out.cert_flag = v.trim().parse().unwrap_or(0),
+                            "bigheadimgurl" => out.big_head_img_url = v,
+                            "smallheadimgurl" => out.small_head_img_url = v,
+                            "antispamticket" => out.antispam_ticket = v,
+                            "scene" => out.scene = v.trim().parse().unwrap_or(17),
                             _ => {}
                         }
                     }

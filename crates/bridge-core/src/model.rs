@@ -305,6 +305,12 @@ pub enum MessageContent {
         alias: String,
         province: String,
         city: String,
+        #[serde(default)]
+        avatar_url: String,
+        #[serde(default)]
+        antispam_ticket: String,
+        #[serde(default)]
+        scene: i32,
     },
     FriendRequest {
         from_username: String,

@@ -1387,6 +1387,49 @@ impl WechatPadClient {
         Ok(())
     }
 
+    /// Sends a friend verification request (`/Friend/SendRequest`), e.g. from a business card (`Opcode=2`).
+    pub async fn send_friend_request(
+        &self,
+        wxid: &str,
+        v1: &str,
+        v2: &str,
+        scene: i32,
+        verify_content: &str,
+    ) -> Result<()> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Friend/SendRequest"))
+            .timeout(Duration::from_secs(15))
+            .json(&json!({
+                "Wxid": wxid,
+                "V1": v1,
+                "V2": v2,
+                "Opcode": 2,
+                "Scene": if scene > 0 { scene } else { 17 },
+                "VerifyContent": verify_content
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let base_ret = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.pointer("/BaseResponse/ret"))
+            .and_then(Value::as_i64);
+        if resp.code != 0 || !resp.success || base_ret.is_some_and(|r| r != 0) {
+            let err_msg = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.pointer("/BaseResponse/errMsg/string"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(resp.message.as_str());
+            bail!("SendRequest failed ({}): {}", resp.code, err_msg);
+        }
+        Ok(())
+    }
+
     /// Accepts a friend verification request (`/Friend/PassVerify`).
     pub async fn pass_friend_verify(
         &self,
@@ -1489,34 +1532,55 @@ impl WechatPadClient {
         Ok(())
     }
 
-    /// Opens a WeChat red packet (`/TenPay/OpenHongBao`) with WeCom `sceneid=1005` guard
-    /// and TenPay pre-check error decoding (`v6.1.2-dev.19`).
+    /// Opens a WeChat red packet via the real bundled route `/TenPay/AutoHongBao`
+    /// (exact mirror of `v6` `RedPacketService.ts`: `{ Wxid, Xml, SendUserName }`,
+    /// never retried, with `cgiCmdid === 3` `retText.buffer` pre-check decoding).
     pub async fn open_hong_bao(
         &self,
         wxid: &str,
-        native_url: &str,
+        xml: &str,
+        conversation: &str,
+        send_id: &str,
         scene_id: &str,
-    ) -> Result<Value> {
+    ) -> RedPacketOpenOutcome {
         if scene_id.trim() == "1005" {
-            bail!("企业微信红包（sceneid=1005）暂不支持自动拆包，请在微信客户端领取");
+            return RedPacketOpenOutcome::Unavailable {
+                reason: "wecomGroup",
+            };
         }
-        let resp: ApiResponse<Value> = self
+        let send_user_name = if conversation.ends_with("@chatroom") {
+            conversation
+        } else {
+            ""
+        };
+        let resp = match self
             .http
-            .post(self.url("/TenPay/OpenHongBao"))
-            .timeout(Duration::from_secs(20))
+            .post(self.url("/TenPay/AutoHongBao"))
+            .timeout(Duration::from_secs(15))
             .json(&json!({
                 "Wxid": wxid,
-                "NativeUrl": native_url
+                "Xml": xml,
+                "SendUserName": send_user_name,
             }))
             .send()
-            .await?
-            .json()
-            .await?;
-        if resp.code != 0 || !resp.success {
-            let msg = decode_tenpay_error(&resp.message);
-            bail!("{msg}");
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return RedPacketOpenOutcome::Unknown,
+        };
+        let status = resp.status().as_u16();
+        if matches!(status, 404 | 405) {
+            return RedPacketOpenOutcome::Unavailable {
+                reason: "routeUnavailable",
+            };
         }
-        Ok(resp.data.unwrap_or_else(|| json!({})))
+        if status != 200 {
+            return RedPacketOpenOutcome::Unknown;
+        }
+        let Ok(body) = resp.json::<Value>().await else {
+            return RedPacketOpenOutcome::Unknown;
+        };
+        classify_red_packet_response(&body, send_id)
     }
 
     /// Accepts an incoming WeChat transfer (`/TenPay/Collectmoney`, matching `v6` `TransferService`).
@@ -1836,7 +1900,12 @@ impl WechatPadClient {
                         .or_else(|| v.as_i64().filter(|&n| n > 0).map(|n| n.to_string()))
                         .or_else(|| v.as_u64().filter(|&n| n > 0).map(|n| n.to_string()))
                 });
-            return SolitaireOutcome::Joined { new_msg_id };
+            let title = parsed
+                .data
+                .as_ref()
+                .and_then(|d| d.get("Xml").and_then(Value::as_str))
+                .and_then(solitaire_title_from_xml);
+            return SolitaireOutcome::Joined { title, new_msg_id };
         }
         if parsed.code == -8 {
             return SolitaireOutcome::Rejected {
@@ -1849,24 +1918,159 @@ impl WechatPadClient {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SolitaireOutcome {
-    Joined { new_msg_id: Option<String> },
-    Rejected { reason: String },
+    Joined {
+        title: Option<String>,
+        new_msg_id: Option<String>,
+    },
+    Rejected {
+        reason: String,
+    },
     Unknown,
 }
 
-fn decode_tenpay_error(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    if raw.contains("领完") || lower.contains("empty") {
-        "红包已被领完".into()
-    } else if raw.contains("过期") || lower.contains("expired") {
-        "红包已过期".into()
-    } else if raw.contains("已领取") || lower.contains("received") {
-        "你已领取过该红包".into()
-    } else if raw.trim().is_empty() {
-        "领取失败，请在微信客户端核实".into()
-    } else {
-        raw.trim().to_string()
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedPacketOpenOutcome {
+    Received { amount_fen: i64 },
+    Unavailable { reason: &'static str },
+    Unknown,
+}
+
+impl RedPacketOpenOutcome {
+    pub fn button_text(&self) -> String {
+        match self {
+            Self::Received { amount_fen } if *amount_fen > 0 => {
+                format!("已领取 ¥{:.2}", *amount_fen as f64 / 100.0)
+            }
+            Self::Received { .. } => "金额待核实".into(),
+            Self::Unknown => "结果未知 · 请在微信核实".into(),
+            Self::Unavailable { reason } => match *reason {
+                "routeUnavailable" => "领取失败 · 接口不可用".into(),
+                "empty" => "已领完".into(),
+                "expired" => "已过期".into(),
+                "alreadyReceived" => "已领取".into(),
+                "wecomGroup" => "企微群红包暂不支持".into(),
+                _ => "领取失败".into(),
+            },
+        }
     }
+
+    pub fn result_text(&self) -> String {
+        match self {
+            Self::Received { amount_fen } => {
+                format!("已确认领取 ¥{:.2}", *amount_fen as f64 / 100.0)
+            }
+            Self::Unknown => "领取结果未知，请到微信核实；不会重复请求。".into(),
+            Self::Unavailable { reason } => match *reason {
+                "routeUnavailable" => "当前协议未提供可用的红包领取路由，请在微信打开。".into(),
+                "empty" => "手慢了，红包已派完。".into(),
+                "expired" => "红包已过期。".into(),
+                "alreadyReceived" => "该红包已领取，请在微信查看详情。".into(),
+                "wecomGroup" => "企微群红包暂不支持代领，请在微信领取。".into(),
+                _ => "微信未确认领取成功，红包可能已领完、过期或当前协议暂不支持该类型红包，请在微信查看。".into(),
+            },
+        }
+    }
+}
+
+fn classify_terminal_rp_obj(obj: &Value) -> Option<RedPacketOpenOutcome> {
+    if obj.get("hbStatus").and_then(Value::as_i64) == Some(4) {
+        return Some(RedPacketOpenOutcome::Unavailable { reason: "empty" });
+    }
+    if obj.get("hbStatus").and_then(Value::as_i64) == Some(5) {
+        return Some(RedPacketOpenOutcome::Unavailable { reason: "expired" });
+    }
+    if obj.get("receiveStatus").and_then(Value::as_i64) == Some(2) {
+        return Some(RedPacketOpenOutcome::Unavailable {
+            reason: "alreadyReceived",
+        });
+    }
+    None
+}
+
+fn decode_ret_text_json(data: &Value) -> Option<Value> {
+    let raw = data.pointer("/retText/buffer").and_then(Value::as_str)?;
+    if raw.is_empty() || raw.len() > 24_576 {
+        return None;
+    }
+    let bytes = B64.decode(raw).ok()?;
+    let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+    parsed.is_object().then_some(parsed)
+}
+
+fn classify_red_packet_response(body: &Value, send_id: &str) -> RedPacketOpenOutcome {
+    let Some(data) = body.get("Data").filter(|v| v.is_object()) else {
+        return RedPacketOpenOutcome::Unknown;
+    };
+    let code = body.get("Code").and_then(Value::as_i64).unwrap_or(-1);
+    let success = body
+        .get("Success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if code != 0 || !success {
+        if data.get("cgiCmdid").and_then(Value::as_i64) == Some(3) {
+            if let Some(ret) = decode_ret_text_json(data) {
+                if let Some(term) = classify_terminal_rp_obj(&ret) {
+                    return term;
+                }
+                if ret.get("retcode").and_then(Value::as_i64).is_some_and(|r| r != 0) {
+                    return RedPacketOpenOutcome::Unavailable {
+                        reason: "wechatRejected",
+                    };
+                }
+            }
+            if data
+                .get("errorType")
+                .and_then(Value::as_i64)
+                .is_some_and(|e| e != 0)
+            {
+                return RedPacketOpenOutcome::Unavailable {
+                    reason: "wechatRejected",
+                };
+            }
+        }
+        return RedPacketOpenOutcome::Unknown;
+    }
+    if data
+        .get("retcode")
+        .and_then(Value::as_i64)
+        .is_some_and(|r| r != 0)
+    {
+        return RedPacketOpenOutcome::Unavailable {
+            reason: "wechatRejected",
+        };
+    }
+    let resp_send_id = data.get("sendId").and_then(Value::as_str).unwrap_or("");
+    let send_id_ok = send_id.trim().is_empty() || resp_send_id == send_id.trim();
+    if data.get("retcode").and_then(Value::as_i64) == Some(0) && send_id_ok {
+        let receive_id = data.get("receiveId").and_then(Value::as_str).unwrap_or("");
+        let amount = data.get("amount").and_then(Value::as_i64).unwrap_or(0);
+        if !receive_id.is_empty() && receive_id.len() <= 256 && amount > 0 {
+            return RedPacketOpenOutcome::Received { amount_fen: amount };
+        }
+        if let Some(term) = classify_terminal_rp_obj(data) {
+            return term;
+        }
+    }
+    RedPacketOpenOutcome::Unknown
+}
+
+fn solitaire_title_from_xml(xml: &str) -> Option<String> {
+    let start = xml.find("<title>")? + 7;
+    let end = xml[start..].find("</title>")? + start;
+    let raw = xml[start..end].trim();
+    let stripped = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(raw);
+    let decoded = stripped
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .trim()
+        .to_string();
+    (!decoded.is_empty()).then_some(decoded)
 }
 
 fn extract_base64_payload(resp: &ApiResponse<Value>, pointers: &[&str]) -> Result<Vec<u8>> {
@@ -1948,6 +2152,47 @@ mod tests {
         assert_eq!(
             extract_qr_link(wrapped).as_deref(),
             Some("https://weixin.qq.com/x/abc123")
+        );
+    }
+
+    #[test]
+    fn classifies_v6_auto_hong_bao_received_and_precheck_empty() {
+        let ok_body = json!({
+            "Code": 0,
+            "Success": true,
+            "Data": {
+                "retcode": 0,
+                "sendId": "sid123",
+                "receiveId": "rid456",
+                "amount": 188
+            }
+        });
+        assert_eq!(
+            classify_red_packet_response(&ok_body, "sid123"),
+            RedPacketOpenOutcome::Received { amount_fen: 188 }
+        );
+
+        let precheck_b64 = B64.encode(br#"{"hbStatus":4,"retcode":0}"#);
+        let empty_body = json!({
+            "Code": -1,
+            "Success": false,
+            "Data": {
+                "cgiCmdid": 3,
+                "retText": { "buffer": precheck_b64 }
+            }
+        });
+        assert_eq!(
+            classify_red_packet_response(&empty_body, "sid123"),
+            RedPacketOpenOutcome::Unavailable { reason: "empty" }
+        );
+    }
+
+    #[test]
+    fn extracts_solitaire_title_from_xml() {
+        let xml = "<appmsg><title><![CDATA[#接龙\n今日用餐\n\n1. 张三]]></title></appmsg>";
+        assert_eq!(
+            solitaire_title_from_xml(xml).as_deref(),
+            Some("#接龙\n今日用餐\n\n1. 张三")
         );
     }
 }

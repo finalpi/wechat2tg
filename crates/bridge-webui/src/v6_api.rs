@@ -2758,35 +2758,24 @@ async fn handle_red_packet_open(
     };
     match state
         .wx
-        .open_hong_bao(&session.wxid, &rp.native_url, &rp.scene_id)
+        .open_hong_bao(&session.wxid, &xml, &msg.wxid, &rp.send_id, &rp.scene_id)
         .await
     {
-        Ok(data) => {
-            let amount_fen = data
-                .get("receiveAmount")
-                .or_else(|| data.get("amount"))
-                .or_else(|| data.pointer("/retMsg/amount"))
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                .unwrap_or(0);
-            if amount_fen > 0 {
-                Json(json!({
-                    "state": "received",
-                    "canOpen": false,
-                    "amountFen": amount_fen,
-                }))
-                .into_response()
-            } else {
-                Json(json!({
-                    "state": "unknown",
-                    "canOpen": false,
-                }))
-                .into_response()
-            }
-        }
-        Err(err) => Json(json!({
+        wechat_pad::RedPacketOpenOutcome::Received { amount_fen } => Json(json!({
+            "state": "received",
+            "canOpen": false,
+            "amountFen": amount_fen,
+        }))
+        .into_response(),
+        wechat_pad::RedPacketOpenOutcome::Unavailable { reason } => Json(json!({
             "state": "unavailable",
             "canOpen": false,
-            "reason": err.to_string(),
+            "reason": reason,
+        }))
+        .into_response(),
+        wechat_pad::RedPacketOpenOutcome::Unknown => Json(json!({
+            "state": "unknown",
+            "canOpen": false,
         }))
         .into_response(),
     }
