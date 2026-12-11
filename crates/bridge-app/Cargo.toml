@@ -24,4 +24,5 @@ telegram-mtproto = { path = "../telegram-mtproto" }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 wechat-pad = { path = "../wechat-pad" }

@@ -1,0 +1,923 @@
+use crate::html::escape_html;
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::f64::consts::PI;
+
+// =============================================================================
+// 1. Mini-Program H5 URL Extractor & Card Renderer (parity with v6.1.2-dev.44)
+// =============================================================================
+
+const MINIAPP_PAGE_URL_KEYS: &[&str] = &[
+    "redirect_h5",
+    "h5url",
+    "h5_url",
+    "weburl",
+    "web_url",
+    "url",
+    "targeturl",
+    "target_url",
+    "redirect_url",
+    "redirect",
+    "link",
+    "href",
+    "q",
+    "src",
+    "pageurl",
+    "page_url",
+];
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParsedMiniProgram {
+    pub app_name: String,
+    pub title: String,
+    pub description: String,
+    pub pagepath: String,
+    pub share_url_open: String,
+    pub share_url_original: String,
+    pub app_url: String,
+    pub web_url: Option<String>,
+}
+
+pub fn parse_mini_program_xml(xml: &str) -> ParsedMiniProgram {
+    let mut out = ParsedMiniProgram::default();
+    walk_xml_text(xml, |path, val| match path {
+        p if p.ends_with("appmsg/sourcedisplayname") => out.app_name.push_str(val),
+        p if p.ends_with("appmsg/title") => out.title.push_str(val),
+        p if p.ends_with("appmsg/des") => out.description.push_str(val),
+        p if p.ends_with("appmsg/url") => out.app_url.push_str(val.trim()),
+        p if p.ends_with("weappinfo/pagepath") => out.pagepath.push_str(val),
+        p if p.ends_with("webviewshared/shareurlopen") => out.share_url_open.push_str(val.trim()),
+        p if p.ends_with("webviewshared/shareurloriginal") => {
+            out.share_url_original.push_str(val.trim())
+        }
+        _ => {}
+    });
+    out.app_name = out.app_name.trim().to_string();
+    out.title = out.title.trim().to_string();
+    out.description = out.description.trim().to_string();
+    out.web_url = extract_mini_program_web_url(
+        &out.pagepath,
+        &out.share_url_open,
+        &out.share_url_original,
+        &out.app_url,
+    );
+    out
+}
+
+/// Extracts a directly openable public H5 URL embedded inside a WeChat mini-program
+/// payload (e.g. Luckin Coffee `redirect_h5`, Tencent Docs `url`, Caoliao QR `q`,
+/// or `<webviewshared>` / non-placeholder `<appmsg><url>`).
+pub fn extract_mini_program_web_url(
+    pagepath_raw: &str,
+    share_url_open: &str,
+    share_url_original: &str,
+    app_url: &str,
+) -> Option<String> {
+    let pagepath = pagepath_raw.replace("&amp;", "&");
+    let pagepath = pagepath.trim();
+    if !pagepath.is_empty() {
+        let mut query_sources: Vec<&str> = Vec::new();
+        if let Some(q_idx) = pagepath.find('?') {
+            query_sources.push(&pagepath[q_idx + 1..]);
+        }
+        if let Some(h_idx) = pagepath.find('#') {
+            let hash_part = &pagepath[h_idx + 1..];
+            if let Some(hq_idx) = hash_part.find('?') {
+                query_sources.push(&hash_part[hq_idx + 1..]);
+            }
+        }
+        let mut candidates: HashMap<String, String> = HashMap::new();
+        let mut fallbacks: Vec<String> = Vec::new();
+        for qs in query_sources {
+            for (k, v) in parse_query_pairs(qs) {
+                let lower = k.to_ascii_lowercase();
+                if is_image_param_name(&lower) {
+                    continue;
+                }
+                if let Some(norm) = normalize_mini_program_web_url(&v) {
+                    candidates.entry(lower).or_insert_with(|| norm.clone());
+                    fallbacks.push(norm);
+                }
+            }
+        }
+        for preferred in MINIAPP_PAGE_URL_KEYS {
+            if let Some(hit) = candidates.get(*preferred) {
+                return Some(hit.clone());
+            }
+        }
+        if let Some(first) = fallbacks.into_iter().next() {
+            return Some(first);
+        }
+    }
+
+    for field in [share_url_open, share_url_original, app_url] {
+        if let Some(norm) = normalize_mini_program_web_url(field) {
+            return Some(norm);
+        }
+    }
+    None
+}
+
+pub fn render_mini_program_html(mp: &ParsedMiniProgram) -> String {
+    let escaped_url = mp.web_url.as_deref().map(escape_html);
+    let mut lines: Vec<String> = Vec::new();
+    if !mp.app_name.is_empty() {
+        if mp.title.is_empty()
+            && let Some(ref u) = escaped_url
+        {
+            lines.push(format!("<b><a href=\"{u}\">{}</a></b>", escape_html(&mp.app_name)));
+        } else {
+            lines.push(format!("<b>{}</b>", escape_html(&mp.app_name)));
+        }
+    }
+    if !mp.title.is_empty() && mp.title != mp.app_name {
+        if let Some(ref u) = escaped_url {
+            lines.push(format!("<a href=\"{u}\">{}</a>", escape_html(&mp.title)));
+        } else {
+            lines.push(escape_html(&mp.title));
+        }
+    } else if !mp.title.is_empty()
+        && mp.title == mp.app_name
+        && let Some(ref u) = escaped_url
+        && !lines.is_empty()
+    {
+        lines[0] = format!("<b><a href=\"{u}\">{}</a></b>", escape_html(&mp.app_name));
+    }
+    if !mp.description.is_empty() && mp.description != mp.title && mp.description != mp.app_name {
+        lines.push(format!("<i>{}</i>", escape_html(&mp.description)));
+    }
+    if lines.is_empty() {
+        "[小程序]".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn normalize_mini_program_web_url(raw: &str) -> Option<String> {
+    let mut candidate = raw.trim().to_string();
+    if candidate.is_empty() || candidate.len() > 4096 {
+        return None;
+    }
+    for _ in 0..2 {
+        let lower = candidate.to_ascii_lowercase();
+        if lower.starts_with("http%3a") || lower.starts_with("https%3a") {
+            candidate = percent_decode(&candidate);
+        } else {
+            break;
+        }
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://"))
+        || candidate.len() > 2048
+        || candidate.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let after_scheme = candidate.split_once("://")?.1;
+    let (authority, path_and_query) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, "/"),
+    };
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.is_empty() || !host.contains('.') || is_private_host(&host) {
+        return None;
+    }
+    let path_only = path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/")
+        .to_ascii_lowercase();
+    if host == "mp.weixin.qq.com" && path_only.starts_with("/mp/waerrpage") {
+        return None;
+    }
+    if has_image_extension(&path_only) {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn is_image_param_name(lower: &str) -> bool {
+    let stripped = lower
+        .strip_suffix("_url")
+        .or_else(|| lower.strip_suffix("url"))
+        .unwrap_or(lower);
+    matches!(
+        stripped,
+        "shareimg"
+            | "share_img"
+            | "img"
+            | "image"
+            | "pic"
+            | "icon"
+            | "avatar"
+            | "cover"
+            | "thumb"
+            | "logo"
+            | "poster"
+            | "bg"
+    )
+}
+
+fn has_image_extension(path_lower: &str) -> bool {
+    let trimmed = path_lower.strip_suffix("_.webp").unwrap_or(path_lower);
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico"]
+        .iter()
+        .any(|ext| trimmed.ends_with(ext))
+}
+
+fn is_private_host(host: &str) -> bool {
+    if host == "localhost" || host == "0.0.0.0" || host.starts_with("127.") || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("[::1]")
+        || host.starts_with("fe80:")
+        || host.starts_with("fc")
+        || host.starts_with("fd")
+    {
+        return true;
+    }
+    if let Some(rest) = host.strip_prefix("172.")
+        && let Some(second) = rest.split('.').next().and_then(|s| s.parse::<u8>().ok())
+        && (16..=31).contains(&second)
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_query_pairs(qs: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for pair in qs.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        out.push((
+            percent_decode(&k.replace('+', " ")),
+            percent_decode(&v.replace('+', " ")),
+        ));
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+// =============================================================================
+// 2. Location XML & GCJ-02 <-> WGS-84 Conversion (parity with v6.1.2-dev.18)
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedLocation {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub wgs84_lat: f64,
+    pub wgs84_lon: f64,
+    pub poi_name: String,
+    pub label: String,
+    pub scale: u32,
+}
+
+pub fn parse_location_xml(xml: &str) -> Option<ParsedLocation> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut lat = None;
+    let mut lon = None;
+    let mut poi_name = String::new();
+    let mut label = String::new();
+    let mut scale = 15u32;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if name == "location" {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let v = attr.unescape_value().unwrap_or_default();
+                        match k.as_str() {
+                            "x" => lat = v.trim().parse::<f64>().ok(),
+                            "y" => lon = v.trim().parse::<f64>().ok(),
+                            "poiname" => poi_name = v.trim().to_string(),
+                            "label" => label = v.trim().to_string(),
+                            "scale" => scale = v.trim().parse().unwrap_or(15),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let (lat, lon) = (lat?, lon?);
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
+    let (wgs84_lat, wgs84_lon) = gcj02_to_wgs84(lat, lon);
+    if poi_name == "[位置]" {
+        poi_name.clear();
+    }
+    Some(ParsedLocation {
+        latitude: lat,
+        longitude: lon,
+        wgs84_lat,
+        wgs84_lon,
+        poi_name,
+        label,
+        scale,
+    })
+}
+
+pub fn gcj02_to_wgs84(lat: f64, lon: f64) -> (f64, f64) {
+    if !(72.004..=137.8347).contains(&lon) || !(0.8293..=55.8271).contains(&lat) {
+        return (lat, lon);
+    }
+    let (dlat, dlon) = gcj_delta(lat, lon);
+    (lat - dlat, lon - dlon)
+}
+
+pub fn wgs84_to_gcj02(lat: f64, lon: f64) -> (f64, f64) {
+    if !(72.004..=137.8347).contains(&lon) || !(0.8293..=55.8271).contains(&lat) {
+        return (lat, lon);
+    }
+    let (dlat, dlon) = gcj_delta(lat, lon);
+    (lat + dlat, lon + dlon)
+}
+
+fn gcj_delta(lat: f64, lon: f64) -> (f64, f64) {
+    const A: f64 = 6378245.0;
+    const EE: f64 = 0.00669342162296594323;
+    let x = lon - 105.0;
+    let y = lat - 35.0;
+    let mut dlat = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * x.abs().sqrt();
+    dlat += (20.0 * (6.0 * x * PI).sin() + 20.0 * (2.0 * x * PI).sin()) * 2.0 / 3.0;
+    dlat += (20.0 * (y * PI).sin() + 40.0 * (y / 3.0 * PI).sin()) * 2.0 / 3.0;
+    dlat += (160.0 * (y / 12.0 * PI).sin() + 320.0 * (y * PI / 30.0).sin()) * 2.0 / 3.0;
+
+    let mut dlon = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * x.abs().sqrt();
+    dlon += (20.0 * (6.0 * x * PI).sin() + 20.0 * (2.0 * x * PI).sin()) * 2.0 / 3.0;
+    dlon += (20.0 * (x * PI).sin() + 40.0 * (x / 3.0 * PI).sin()) * 2.0 / 3.0;
+    dlon += (150.0 * (x / 12.0 * PI).sin() + 300.0 * (x / 30.0 * PI).sin()) * 2.0 / 3.0;
+
+    let rad_lat = lat / 180.0 * PI;
+    let mut magic = rad_lat.sin();
+    magic = 1.0 - EE * magic * magic;
+    let sqrt_magic = magic.sqrt();
+    dlat = (dlat * 180.0) / ((A * (1.0 - EE)) / (magic * sqrt_magic) * PI);
+    dlon = (dlon * 180.0) / (A / sqrt_magic * rad_lat.cos() * PI);
+    (dlat, dlon)
+}
+
+// =============================================================================
+// 3. Red Packet, Transfer, Channels, Official Account Articles, Stickers, etc.
+// =============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParsedRedPacket {
+    pub send_id: String,
+    pub native_url: String,
+    pub wishing: String,
+    pub title: String,
+    pub scene_id: String,
+    pub cover_url: Option<String>,
+    pub pay_sub_type: i32,
+}
+
+pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
+    let mut out = ParsedRedPacket::default();
+    let mut saw_wcpay = false;
+    walk_xml_text(xml, |path, val| match path {
+        p if p.ends_with("wcpayinfo/sendid") => {
+            saw_wcpay = true;
+            out.send_id.push_str(val.trim());
+        }
+        p if p.ends_with("wcpayinfo/nativeurl") => {
+            saw_wcpay = true;
+            out.native_url.push_str(val.trim());
+        }
+        p if p.ends_with("wcpayinfo/sendertitle") => out.wishing.push_str(val),
+        p if p.ends_with("wcpayinfo/receivertitle") && out.wishing.is_empty() => {
+            out.wishing.push_str(val)
+        }
+        p if p.ends_with("wcpayinfo/sceneid") => out.scene_id.push_str(val.trim()),
+        p if p.ends_with("wcpayinfo/paysubtype") => {
+            out.pay_sub_type = val.trim().parse().unwrap_or(0)
+        }
+        p if p.ends_with("wcpayinfo/bubbleimage")
+            || p.ends_with("wcpayinfo/coverimage")
+            || p.ends_with("wcpayinfo/newaaimage") =>
+        {
+            let v = val.trim();
+            if is_valid_red_packet_cover(v) && out.cover_url.is_none() {
+                out.cover_url = Some(v.to_string());
+            }
+        }
+        p if p.ends_with("appmsg/title") => out.title.push_str(val),
+        _ => {}
+    });
+    if !saw_wcpay && out.native_url.is_empty() && out.send_id.is_empty() {
+        return None;
+    }
+    out.wishing = out.wishing.trim().to_string();
+    out.title = out.title.trim().to_string();
+    Some(out)
+}
+
+/// Filters out blurry low-res default `wx.gtimg.com/hongbao/*/hb.png` icons while allowing
+/// real custom covers (including `snssvp*.video.qq.com`, parity with `v6.1.2-dev.19`).
+pub fn is_valid_red_packet_cover(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    if lower.contains("wx.gtimg.com/hongbao/") && lower.ends_with("/hb.png") {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParsedTransfer {
+    pub transfer_id: String,
+    pub transaction_id: String,
+    pub fee_desc: String,
+    pub pay_memo: String,
+    pub pay_sub_type: i32,
+    pub invalid_time: String,
+    pub payer_username: String,
+}
+
+pub fn parse_transfer_xml(xml: &str) -> Option<ParsedTransfer> {
+    let mut out = ParsedTransfer::default();
+    walk_xml_text(xml, |path, val| match path {
+        p if p.ends_with("wcpayinfo/transferid") => out.transfer_id.push_str(val.trim()),
+        p if p.ends_with("wcpayinfo/transcationid") || p.ends_with("wcpayinfo/transactionid") => {
+            out.transaction_id.push_str(val.trim())
+        }
+        p if p.ends_with("wcpayinfo/feedesc") => out.fee_desc.push_str(val.trim()),
+        p if p.ends_with("wcpayinfo/pay_memo") => out.pay_memo.push_str(val),
+        p if p.ends_with("wcpayinfo/paysubtype") => {
+            out.pay_sub_type = val.trim().parse().unwrap_or(0)
+        }
+        p if p.ends_with("wcpayinfo/invalidtime") => out.invalid_time.push_str(val.trim()),
+        p if p.ends_with("wcpayinfo/payer_username") => out.payer_username.push_str(val.trim()),
+        _ => {}
+    });
+    if out.transfer_id.is_empty() && out.fee_desc.is_empty() {
+        return None;
+    }
+    out.pay_memo = out.pay_memo.trim().to_string();
+    Some(out)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParsedChannels {
+    pub nickname: String,
+    pub description: String,
+    pub cover_url: String,
+    pub object_id: String,
+    pub object_nonce_id: String,
+}
+
+pub fn parse_channels_xml(xml: &str) -> Option<ParsedChannels> {
+    let mut out = ParsedChannels::default();
+    let mut saw = false;
+    walk_xml_text(xml, |path, val| match path {
+        p if p.ends_with("finderfeed/nickname") => {
+            saw = true;
+            out.nickname.push_str(val);
+        }
+        p if p.ends_with("finderfeed/desc") => {
+            saw = true;
+            out.description.push_str(val);
+        }
+        p if p.ends_with("finderfeed/objectid") => {
+            saw = true;
+            out.object_id.push_str(val.trim());
+        }
+        p if p.ends_with("finderfeed/objectnonceid") => {
+            out.object_nonce_id.push_str(val.trim());
+        }
+        p if (p.ends_with("media/coverurl") || p.ends_with("media/thumburl"))
+            && out.cover_url.is_empty() =>
+        {
+            out.cover_url.push_str(val.trim());
+        }
+        _ => {}
+    });
+    if !saw {
+        return None;
+    }
+    out.nickname = out.nickname.trim().to_string();
+    out.description = out.description.trim().to_string();
+    Some(out)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OfficialArticleItem {
+    pub title: String,
+    pub digest: String,
+    pub url: String,
+    pub cover_url: String,
+}
+
+/// Parses Official Account multi-article push (`<mmreader><category><item>...`).
+pub fn parse_official_articles_xml(xml: &str) -> Vec<OfficialArticleItem> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut items: Vec<OfficialArticleItem> = Vec::new();
+    let mut current: Option<OfficialArticleItem> = None;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if name == "item" && stack.iter().any(|s| s == "category") {
+                    current = Some(OfficialArticleItem::default());
+                }
+                stack.push(name);
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if name == "item"
+                    && let Some(mut item) = current.take()
+                {
+                    item.title = item.title.trim().to_string();
+                    item.digest = item.digest.trim().to_string();
+                    item.url = item.url.trim().to_string();
+                    item.cover_url = item.cover_url.trim().to_string();
+                    if !item.title.is_empty() || !item.url.is_empty() {
+                        items.push(item);
+                    }
+                }
+                stack.pop();
+            }
+            Ok(Event::Text(t)) => {
+                if let Some(item) = current.as_mut() {
+                    let v = t.unescape().unwrap_or_default();
+                    assign_article_field(&stack, &v, item);
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if let Some(item) = current.as_mut() {
+                    let v = String::from_utf8_lossy(c.as_ref());
+                    assign_article_field(&stack, &v, item);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    items
+}
+
+fn assign_article_field(stack: &[String], val: &str, item: &mut OfficialArticleItem) {
+    match stack.last().map(String::as_str) {
+        Some("title") => item.title.push_str(val),
+        Some("digest") | Some("summary") => item.digest.push_str(val),
+        Some("url") => item.url.push_str(val),
+        Some("cover") | Some("cover_235_1") if item.cover_url.is_empty() => {
+            item.cover_url.push_str(val)
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParsedSticker {
+    pub md5: String,
+    pub cdn_url: String,
+    pub encrypt_url: String,
+    pub aes_key: String,
+    pub tp_url: String,
+    pub auth_key: String,
+    pub width: u32,
+    pub height: u32,
+    pub emoji_type: i32,
+}
+
+pub fn parse_sticker_xml(xml: &str) -> Option<ParsedSticker> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut out = ParsedSticker::default();
+    let mut found = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if name == "emoji" {
+                    found = true;
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let v = attr.unescape_value().unwrap_or_default().into_owned();
+                        match k.as_str() {
+                            "md5" => out.md5 = v,
+                            "cdnurl" => out.cdn_url = v,
+                            "encrypturl" => out.encrypt_url = v,
+                            "aeskey" => out.aes_key = v,
+                            "tpurl" => out.tp_url = v,
+                            "authkey" => out.auth_key = v,
+                            "width" => out.width = v.trim().parse().unwrap_or(0),
+                            "height" => out.height = v.trim().parse().unwrap_or(0),
+                            "type" => out.emoji_type = v.trim().parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    found.then_some(out)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParsedFriendCard {
+    pub username: String,
+    pub nickname: String,
+    pub alias: String,
+    pub province: String,
+    pub city: String,
+    pub cert_flag: i32,
+}
+
+pub fn parse_friend_card_xml(xml: &str) -> Option<ParsedFriendCard> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut out = ParsedFriendCard::default();
+    let mut found = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if name == "msg" {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let v = attr.unescape_value().unwrap_or_default().into_owned();
+                        match k.as_str() {
+                            "username" => {
+                                found = true;
+                                out.username = v;
+                            }
+                            "nickname" => out.nickname = v,
+                            "alias" => out.alias = v,
+                            "province" => out.province = v,
+                            "city" => out.city = v,
+                            "certflag" => out.cert_flag = v.trim().parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    found.then_some(out)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParsedFriendRequest {
+    pub from_username: String,
+    pub from_nickname: String,
+    pub content: String,
+    pub encrypt_username: String,
+    pub ticket: String,
+    pub scene: i32,
+}
+
+pub fn parse_friend_request_xml(xml: &str) -> Option<ParsedFriendRequest> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut out = ParsedFriendRequest::default();
+    let mut found = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if name == "msg" {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let v = attr.unescape_value().unwrap_or_default().into_owned();
+                        match k.as_str() {
+                            "fromusername" => {
+                                found = true;
+                                out.from_username = v;
+                            }
+                            "fromnickname" => out.from_nickname = v,
+                            "content" => out.content = v,
+                            "encryptusername" => out.encrypt_username = v,
+                            "ticket" => out.ticket = v,
+                            "scene" => out.scene = v.trim().parse().unwrap_or(3),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    found.then_some(out)
+}
+
+/// Parses WeChat `<sysmsg type="pat">` / system notice XML into human-readable text.
+pub fn parse_pat_xml(xml: &str) -> Option<String> {
+    let mut template = String::new();
+    let mut from_user = String::new();
+    let mut patted_user = String::new();
+    walk_xml_text(xml, |path, val| match path {
+        p if p.ends_with("pat/template") => template.push_str(val),
+        p if p.ends_with("pat/fromusername") => from_user.push_str(val.trim()),
+        p if p.ends_with("pat/pattedusername") => patted_user.push_str(val.trim()),
+        _ => {}
+    });
+    let tpl = template.trim();
+    if !tpl.is_empty() {
+        let cleaned = tpl
+            .replace(&format!("${{{from_user}}}"), &from_user)
+            .replace(&format!("${{{patted_user}}}"), &patted_user);
+        return Some(cleaned);
+    }
+    None
+}
+
+/// Extracts Solitaire (接龙) title and items if text starts with `#接龙`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedSolitaire {
+    pub title: String,
+    pub items: Vec<String>,
+}
+
+pub fn parse_solitaire(text: &str) -> Option<ParsedSolitaire> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with("#接龙") {
+        return None;
+    }
+    let mut lines = trimmed.lines();
+    let _header = lines.next()?;
+    let title = lines.next().unwrap_or("").trim().to_string();
+    let items: Vec<String> = lines
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    Some(ParsedSolitaire { title, items })
+}
+
+/// Formats custom naming/message templates safely (preserves literal `$` patterns,
+/// supports `#[alias_first]`, `#[alias]`, `#[name]`, `#[identity]`, `#[body]`,
+/// `#[member_name]`, `#[member_tag]`).
+pub fn render_template(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = template.to_string();
+    for (key, value) in vars {
+        let token = format!("#[{key}]");
+        out = out.replace(&token, value);
+    }
+    out
+}
+
+fn walk_xml_text<F: FnMut(&str, &str)>(xml: &str, mut f: F) {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(t)) => {
+                let path = stack.join("/");
+                let val = t.unescape().unwrap_or_default();
+                f(&path, &val);
+            }
+            Ok(Event::CData(c)) => {
+                let path = stack.join("/");
+                let val = String::from_utf8_lossy(c.as_ref());
+                f(&path, &val);
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mini_program_extracts_luckin_tencent_docs_and_skips_placeholders_and_images() {
+        let luckin_xml = r#"<msg><appmsg><sourcedisplayname>luckincoffee瑞幸咖啡</sourcedisplayname><title>我刚刚在luckin华兴文化广场店下单啦</title><des>取餐码我只告诉你</des><url>https://mp.weixin.qq.com/mp/waerrpage?appid=wx123&amp;type=upgrade</url><weappinfo><pagepath>pages/webview/common.html?needMobile=0&amp;redirect_h5=https%3A%2F%2Fm.lkcoffee.com%2FtakeMealCode%2Fshare%3ForderId%3D12345</pagepath></weappinfo></appmsg></msg>"#;
+        let mp = parse_mini_program_xml(luckin_xml);
+        assert_eq!(
+            mp.web_url.as_deref(),
+            Some("https://m.lkcoffee.com/takeMealCode/share?orderId=12345")
+        );
+        let html = render_mini_program_html(&mp);
+        assert!(html.contains("<b>luckincoffee瑞幸咖啡</b>"));
+        assert!(html.contains("<a href=\"https://m.lkcoffee.com/takeMealCode/share?orderId=12345\">我刚刚在luckin华兴文化广场店下单啦</a>"));
+        assert!(html.contains("<i>取餐码我只告诉你</i>"));
+
+        assert_eq!(
+            extract_mini_program_web_url(
+                "pages/doc/index.html?url=https%3A%2F%2Fdocs.qq.com%2Fdoc%2FDabc",
+                "",
+                "",
+                ""
+            )
+            .as_deref(),
+            Some("https://docs.qq.com/doc/Dabc")
+        );
+        assert_eq!(
+            extract_mini_program_web_url(
+                "pages/home/home.html?shareImg=https%3A%2F%2Fcdn.example.com%2Fa.jpg&local=http%3A%2F%2F127.0.0.1%2Fx",
+                "",
+                "",
+                "https://mp.weixin.qq.com/mp/waerrpage?appid=wx1"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_location_red_packet_transfer_and_articles() {
+        let loc = parse_location_xml(
+            r#"<msg><location x="28.6833" y="115.8581" scale="15" label="江西省南昌市红谷滩区" poiname="沁悦荟"/></msg>"#,
+        )
+        .unwrap();
+        assert_eq!(loc.poi_name, "沁悦荟");
+        assert!((loc.wgs84_lat - loc.latitude).abs() < 0.02);
+
+        let rp = parse_red_packet_xml(
+            r#"<msg><appmsg><title>微信红包</title><wcpayinfo><sendid>s1</sendid><nativeurl>wxpay://c2cbizmessagehandler/hongbao/receivehongbao?msgtype=1</nativeurl><sendertitle>恭喜发财</sendertitle><coverimage>https://wx.gtimg.com/hongbao/1800/hb.png</coverimage></wcpayinfo></appmsg></msg>"#,
+        )
+        .unwrap();
+        assert_eq!(rp.wishing, "恭喜发财");
+        assert!(rp.cover_url.is_none(), "blurry default hb.png must be filtered");
+
+        let articles = parse_official_articles_xml(
+            r#"<msg><appmsg><mmreader><category><item><title>文章一</title><url>https://mp.weixin.qq.com/s/1</url></item><item><title>文章二</title><url>https://mp.weixin.qq.com/s/2</url></item></category></mmreader></appmsg></msg>"#,
+        );
+        assert_eq!(articles.len(), 2);
+        assert_eq!(articles[0].title, "文章一");
+    }
+}

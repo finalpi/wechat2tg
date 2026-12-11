@@ -1,12 +1,16 @@
+pub mod cards;
 pub mod html;
 pub mod model;
+pub mod streak;
 pub mod xml;
 
+pub use cards::*;
 pub use html::{
     RenderedRecord, escape_html, format_quote_html, render_record_compat_html,
     render_record_rich_html, split_telegram_html,
 };
 pub use model::*;
+pub use streak::TelegramSenderStreak;
 pub use xml::{
     ParsedAppMsg, ParsedQuote, ParsedRevoke, parse_app_msg, parse_chat_record, parse_quote,
     parse_revoke, split_group_sender,

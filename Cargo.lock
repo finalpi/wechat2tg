@@ -218,6 +218,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "wechat-pad",
 ]
 

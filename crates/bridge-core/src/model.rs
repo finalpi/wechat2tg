@@ -243,7 +243,83 @@ pub enum MessageContent {
         url: String,
     },
     MiniApp {
+        #[serde(default)]
+        app_name: String,
         title: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        web_url: Option<String>,
+    },
+    Location {
+        latitude: f64,
+        longitude: f64,
+        wgs84_lat: f64,
+        wgs84_lon: f64,
+        poi_name: String,
+        label: String,
+    },
+    Sticker {
+        md5: String,
+        cdn_url: String,
+        encrypt_url: String,
+        aes_key: String,
+        width: u32,
+        height: u32,
+        xml: String,
+    },
+    Channels {
+        nickname: String,
+        description: String,
+        cover_url: String,
+        object_id: String,
+    },
+    OfficialArticles {
+        articles: Vec<crate::cards::OfficialArticleItem>,
+    },
+    RedPacket {
+        send_id: String,
+        native_url: String,
+        wishing: String,
+        title: String,
+        scene_id: String,
+        cover_url: Option<String>,
+        xml: String,
+    },
+    Transfer {
+        transfer_id: String,
+        transaction_id: String,
+        fee_desc: String,
+        pay_memo: String,
+        pay_sub_type: i32,
+        invalid_time: String,
+        payer_username: String,
+    },
+    FriendCard {
+        username: String,
+        nickname: String,
+        alias: String,
+        province: String,
+        city: String,
+    },
+    FriendRequest {
+        from_username: String,
+        from_nickname: String,
+        content: String,
+        encrypt_username: String,
+        ticket: String,
+        scene: i32,
+    },
+    Pat {
+        text: String,
+    },
+    Solitaire {
+        title: String,
+        items: Vec<String>,
+        raw_text: String,
+    },
+    CallStatus {
+        text: String,
     },
     Revoke {
         target_msg_id: String,
@@ -319,10 +395,29 @@ pub struct OutboxItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxButton {
+    pub text: String,
+    #[serde(default)]
+    pub callback_data: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub copy_text: Option<String>,
+    #[serde(default)]
+    pub style: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum TelegramDeliveryPayload {
     HtmlText {
         html: String,
+        #[serde(default)]
+        buttons: Vec<Vec<OutboxButton>>,
+        #[serde(default)]
+        enable_link_preview: bool,
+        #[serde(default)]
+        raw_wechat_content: bool,
     },
     RichRecord {
         rich_html: String,
@@ -335,12 +430,37 @@ pub enum TelegramDeliveryPayload {
         caption_html: Option<String>,
         file_name: String,
         data_b64: String,
+        #[serde(default)]
+        buttons: Vec<Vec<OutboxButton>>,
     },
     Voice {
         caption_html: Option<String>,
         file_name: String,
         duration_sec: Option<u32>,
         data_b64: String,
+    },
+    Video {
+        caption_html: Option<String>,
+        file_name: String,
+        duration_sec: Option<u32>,
+        data_b64: String,
+    },
+    Animation {
+        caption_html: Option<String>,
+        file_name: String,
+        data_b64: String,
+    },
+    Sticker {
+        file_name: String,
+        data_b64: String,
+    },
+    Venue {
+        latitude: f64,
+        longitude: f64,
+        title: String,
+        address: String,
+        #[serde(default)]
+        buttons: Vec<Vec<OutboxButton>>,
     },
     Document {
         caption_html: Option<String>,

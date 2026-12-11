@@ -1,9 +1,13 @@
-use crate::types::{TgFile, TgForumTopic, TgMessage, TgResponse, TgUpdate, TgUser};
+use crate::bot_ui_emoji::{is_bot_ui_emoji_enabled, strip_bot_ui_emojis};
+use crate::types::{
+    BotCommand, InlineKeyboardMarkup, InlineQueryResultArticle, TgFile, TgForumTopic, TgMessage,
+    TgResponse, TgUpdate, TgUser,
+};
 use reqwest::Client;
 use reqwest::multipart::{Form, Part};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -45,6 +49,12 @@ impl TelegramError {
 pub struct SendOptions {
     pub topic_id: Option<i64>,
     pub reply_to_message_id: Option<i64>,
+    pub reply_markup: Option<InlineKeyboardMarkup>,
+    /// Override link preview disabling (default `true` = disabled).
+    pub disable_link_preview: Option<bool>,
+    /// When `true`, message text comes from a WeChat user and must NOT have emojis stripped
+    /// even when `botUiEmoji` is disabled (buttons still obey `botUiEmoji`).
+    pub raw_wechat_content: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -54,12 +64,21 @@ pub struct RichMediaAttachment {
     pub bytes: Vec<u8>,
 }
 
+/// Per-chat sliding-window burst limiter (matches `v6.1.2-dev.42`):
+/// - Telegram groups (`chat_id < 0`): up to 18 messages per 60.5s window, 250ms burst spacing.
+/// - Private chats (`chat_id > 0`): 300ms spacing.
+#[derive(Default)]
+struct ChatPaceState {
+    last_sent: Option<Instant>,
+    group_window: VecDeque<Instant>,
+}
+
 #[derive(Clone)]
 pub struct TelegramClient {
     token: String,
     api_base: String,
     http: Client,
-    chat_pace: Arc<Mutex<HashMap<i64, Instant>>>,
+    chat_pace: Arc<Mutex<HashMap<i64, ChatPaceState>>>,
 }
 
 impl TelegramClient {
@@ -109,22 +128,62 @@ impl TelegramClient {
     }
 
     async fn pace_chat(&self, chat_id: i64) {
-        let min_gap = Duration::from_millis(350);
-        let wait_until = {
-            let mut map = self.chat_pace.lock().await;
-            let now = Instant::now();
-            let next = map
-                .get(&chat_id)
-                .copied()
-                .map(|last| (last + min_gap).max(now))
-                .unwrap_or(now);
-            map.insert(chat_id, next);
-            next
-        };
-        if let Some(delay) = wait_until.checked_duration_since(Instant::now())
-            && !delay.is_zero()
-        {
-            tokio::time::sleep(delay).await;
+        const GROUP_WINDOW: Duration = Duration::from_millis(60_500);
+        const GROUP_MAX_PER_WINDOW: usize = 18;
+        const GROUP_BURST_GAP: Duration = Duration::from_millis(250);
+        const PRIVATE_GAP: Duration = Duration::from_millis(300);
+
+        loop {
+            let wait_for = {
+                let mut map = self.chat_pace.lock().await;
+                let state = map.entry(chat_id).or_default();
+                let now = Instant::now();
+
+                let min_gap = if chat_id < 0 {
+                    GROUP_BURST_GAP
+                } else {
+                    PRIVATE_GAP
+                };
+                let mut delay = state
+                    .last_sent
+                    .and_then(|last| (last + min_gap).checked_duration_since(now))
+                    .unwrap_or(Duration::ZERO);
+
+                if chat_id < 0 {
+                    while let Some(&front) = state.group_window.front() {
+                        if now.duration_since(front) >= GROUP_WINDOW {
+                            state.group_window.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    if state.group_window.len() >= GROUP_MAX_PER_WINDOW
+                        && let Some(&oldest) = state.group_window.front()
+                    {
+                        let window_wait = (oldest + GROUP_WINDOW)
+                            .checked_duration_since(now)
+                            .unwrap_or(Duration::ZERO);
+                        if window_wait > delay {
+                            delay = window_wait;
+                        }
+                    }
+                }
+
+                if delay.is_zero() {
+                    state.last_sent = Some(now);
+                    if chat_id < 0 {
+                        state.group_window.push_back(now);
+                    }
+                    None
+                } else {
+                    Some(delay)
+                }
+            };
+
+            match wait_for {
+                Some(d) => tokio::time::sleep(d).await,
+                None => return,
+            }
         }
     }
 
@@ -216,7 +275,7 @@ impl TelegramClient {
             .json(&json!({
                 "offset": offset,
                 "timeout": timeout_sec,
-                "allowed_updates": ["message"]
+                "allowed_updates": ["message", "callback_query", "inline_query"]
             }))
             .send()
             .await
@@ -231,21 +290,15 @@ impl TelegramClient {
         opts: &SendOptions,
     ) -> Result<TgMessage, TelegramError> {
         self.pace_chat(chat_id).await;
+        let text = format_outgoing_text(html, opts.raw_wechat_content);
+        let disable_preview = opts.disable_link_preview.unwrap_or(true);
         let mut body = json!({
             "chat_id": chat_id,
-            "text": html,
+            "text": text,
             "parse_mode": "HTML",
-            "link_preview_options": { "is_disabled": true }
+            "link_preview_options": { "is_disabled": disable_preview }
         });
-        if let Some(tid) = opts.topic_id {
-            body["message_thread_id"] = json!(tid);
-        }
-        if let Some(reply_id) = opts.reply_to_message_id {
-            body["reply_parameters"] = json!({
-                "message_id": reply_id,
-                "allow_sending_without_reply": true
-            });
-        }
+        apply_json_send_opts(&mut body, opts);
         self.post_json("sendMessage", &body).await
     }
 
@@ -377,6 +430,238 @@ impl TelegramClient {
         self.post_multipart("sendDocument", form).await
     }
 
+    pub async fn send_video(
+        &self,
+        chat_id: i64,
+        file_name: &str,
+        bytes: Vec<u8>,
+        duration_sec: Option<u32>,
+        caption_html: Option<&str>,
+        opts: &SendOptions,
+    ) -> Result<TgMessage, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let part = Part::bytes(bytes).file_name(file_name.to_string());
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("supports_streaming", "true")
+            .part("video", part);
+        if let Some(dur) = duration_sec {
+            form = form.text("duration", dur.to_string());
+        }
+        form = apply_media_form_opts(form, caption_html, opts);
+        self.post_multipart("sendVideo", form).await
+    }
+
+    pub async fn send_animation(
+        &self,
+        chat_id: i64,
+        file_name: &str,
+        bytes: Vec<u8>,
+        caption_html: Option<&str>,
+        opts: &SendOptions,
+    ) -> Result<TgMessage, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let part = Part::bytes(bytes).file_name(file_name.to_string());
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part("animation", part);
+        form = apply_media_form_opts(form, caption_html, opts);
+        self.post_multipart("sendAnimation", form).await
+    }
+
+    pub async fn send_sticker(
+        &self,
+        chat_id: i64,
+        file_name: &str,
+        bytes: Vec<u8>,
+        opts: &SendOptions,
+    ) -> Result<TgMessage, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let part = Part::bytes(bytes).file_name(file_name.to_string());
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part("sticker", part);
+        form = apply_media_form_opts(form, None, opts);
+        self.post_multipart("sendSticker", form).await
+    }
+
+    pub async fn send_venue(
+        &self,
+        chat_id: i64,
+        latitude: f64,
+        longitude: f64,
+        title: &str,
+        address: &str,
+        opts: &SendOptions,
+    ) -> Result<TgMessage, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let mut body = json!({
+            "chat_id": chat_id,
+            "latitude": latitude,
+            "longitude": longitude,
+            "title": title,
+            "address": address,
+        });
+        apply_json_send_opts(&mut body, opts);
+        self.post_json("sendVenue", &body).await
+    }
+
+    pub async fn send_location(
+        &self,
+        chat_id: i64,
+        latitude: f64,
+        longitude: f64,
+        opts: &SendOptions,
+    ) -> Result<TgMessage, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let mut body = json!({
+            "chat_id": chat_id,
+            "latitude": latitude,
+            "longitude": longitude,
+        });
+        apply_json_send_opts(&mut body, opts);
+        self.post_json("sendLocation", &body).await
+    }
+
+    pub async fn edit_message_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        html: &str,
+        opts: &SendOptions,
+    ) -> Result<Value, TelegramError> {
+        let text = format_outgoing_text(html, opts.raw_wechat_content);
+        let mut body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "link_preview_options": { "is_disabled": opts.disable_link_preview.unwrap_or(true) }
+        });
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(InlineKeyboardMarkup::to_telegram_json)
+        {
+            body["reply_markup"] = markup;
+        }
+        self.post_json("editMessageText", &body).await
+    }
+
+    pub async fn edit_message_caption(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        caption_html: &str,
+        opts: &SendOptions,
+    ) -> Result<Value, TelegramError> {
+        let cap = format_outgoing_text(caption_html, opts.raw_wechat_content);
+        let mut body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "caption": cap,
+            "parse_mode": "HTML",
+        });
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(InlineKeyboardMarkup::to_telegram_json)
+        {
+            body["reply_markup"] = markup;
+        }
+        self.post_json("editMessageCaption", &body).await
+    }
+
+    pub async fn edit_message_reply_markup(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        markup: Option<&InlineKeyboardMarkup>,
+    ) -> Result<Value, TelegramError> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+        });
+        if let Some(m) = markup.and_then(InlineKeyboardMarkup::to_telegram_json) {
+            body["reply_markup"] = m;
+        } else {
+            body["reply_markup"] = json!({ "inline_keyboard": [] });
+        }
+        self.post_json("editMessageReplyMarkup", &body).await
+    }
+
+    pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<bool, TelegramError> {
+        self.post_json(
+            "deleteMessage",
+            &json!({ "chat_id": chat_id, "message_id": message_id }),
+        )
+        .await
+    }
+
+    pub async fn answer_callback_query(
+        &self,
+        callback_query_id: &str,
+        text: Option<&str>,
+        show_alert: bool,
+    ) -> Result<bool, TelegramError> {
+        let mut body = json!({
+            "callback_query_id": callback_query_id,
+            "show_alert": show_alert,
+        });
+        if let Some(t) = text {
+            let formatted = if is_bot_ui_emoji_enabled() {
+                t.to_string()
+            } else {
+                strip_bot_ui_emojis(t)
+            };
+            body["text"] = json!(formatted);
+        }
+        self.post_json("answerCallbackQuery", &body).await
+    }
+
+    pub async fn answer_inline_query(
+        &self,
+        inline_query_id: &str,
+        results: &[InlineQueryResultArticle],
+        cache_time: u32,
+        is_personal: bool,
+    ) -> Result<bool, TelegramError> {
+        let serialized: Vec<Value> = results.iter().map(|r| r.to_telegram_json()).collect();
+        self.post_json(
+            "answerInlineQuery",
+            &json!({
+                "inline_query_id": inline_query_id,
+                "results": serialized,
+                "cache_time": cache_time,
+                "is_personal": is_personal,
+            }),
+        )
+        .await
+    }
+
+    pub async fn set_my_commands(&self, commands: &[BotCommand]) -> Result<bool, TelegramError> {
+        self.post_json("setMyCommands", &json!({ "commands": commands }))
+            .await
+    }
+
+    pub async fn edit_forum_topic(
+        &self,
+        chat_id: i64,
+        topic_id: i64,
+        name: &str,
+    ) -> Result<bool, TelegramError> {
+        let clipped: String = name.trim().chars().take(128).collect();
+        self.post_json(
+            "editForumTopic",
+            &json!({
+                "chat_id": chat_id,
+                "message_thread_id": topic_id,
+                "name": clipped,
+            }),
+        )
+        .await
+    }
+
     pub async fn create_forum_topic(
         &self,
         chat_id: i64,
@@ -453,13 +738,39 @@ impl TelegramClient {
     }
 }
 
+fn format_outgoing_text(html: &str, raw_wechat_content: bool) -> String {
+    if raw_wechat_content || is_bot_ui_emoji_enabled() {
+        html.to_string()
+    } else {
+        strip_bot_ui_emojis(html)
+    }
+}
+
+fn apply_json_send_opts(body: &mut Value, opts: &SendOptions) {
+    if let Some(tid) = opts.topic_id {
+        body["message_thread_id"] = json!(tid);
+    }
+    if let Some(reply_id) = opts.reply_to_message_id {
+        body["reply_parameters"] = json!({
+            "message_id": reply_id,
+            "allow_sending_without_reply": true
+        });
+    }
+    if let Some(markup) = opts
+        .reply_markup
+        .as_ref()
+        .and_then(InlineKeyboardMarkup::to_telegram_json)
+    {
+        body["reply_markup"] = markup;
+    }
+}
+
 fn apply_media_form_opts(mut form: Form, caption_html: Option<&str>, opts: &SendOptions) -> Form {
     if let Some(cap) = caption_html
         && !cap.is_empty()
     {
-        form = form
-            .text("caption", cap.to_string())
-            .text("parse_mode", "HTML");
+        let formatted = format_outgoing_text(cap, opts.raw_wechat_content);
+        form = form.text("caption", formatted).text("parse_mode", "HTML");
     }
     if let Some(tid) = opts.topic_id {
         form = form.text("message_thread_id", tid.to_string());
@@ -473,6 +784,13 @@ fn apply_media_form_opts(mut form: Form, caption_html: Option<&str>, opts: &Send
             })
             .to_string(),
         );
+    }
+    if let Some(markup) = opts
+        .reply_markup
+        .as_ref()
+        .and_then(InlineKeyboardMarkup::to_telegram_json)
+    {
+        form = form.text("reply_markup", markup.to_string());
     }
     form
 }

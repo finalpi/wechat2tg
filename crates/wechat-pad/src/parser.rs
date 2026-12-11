@@ -1,7 +1,9 @@
 use crate::types::RawAddMsg;
 use bridge_core::{
-    CanonicalMessage, MessageContent, parse_app_msg, parse_chat_record, parse_quote, parse_revoke,
-    split_group_sender,
+    CanonicalMessage, MessageContent, parse_app_msg, parse_channels_xml, parse_chat_record,
+    parse_friend_card_xml, parse_friend_request_xml, parse_location_xml, parse_mini_program_xml,
+    parse_official_articles_xml, parse_pat_xml, parse_quote, parse_red_packet_xml, parse_revoke,
+    parse_solitaire, parse_sticker_xml, parse_transfer_xml, split_group_sender,
 };
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -63,9 +65,19 @@ pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
 
 fn parse_content(msg_type: i32, body: &str) -> MessageContent {
     match msg_type {
-        1 => MessageContent::Text {
-            text: body.to_string(),
-        },
+        1 => {
+            if let Some(sol) = parse_solitaire(body) {
+                MessageContent::Solitaire {
+                    title: sol.title,
+                    items: sol.items,
+                    raw_text: body.to_string(),
+                }
+            } else {
+                MessageContent::Text {
+                    text: body.to_string(),
+                }
+            }
+        }
         3 => {
             let (aes_key, cdn_url, length) = parse_img_attrs(body);
             MessageContent::Image {
@@ -84,6 +96,39 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
                 length,
             }
         }
+        37 => {
+            if let Some(req) = parse_friend_request_xml(body) {
+                MessageContent::FriendRequest {
+                    from_username: req.from_username,
+                    from_nickname: req.from_nickname,
+                    content: req.content,
+                    encrypt_username: req.encrypt_username,
+                    ticket: req.ticket,
+                    scene: req.scene,
+                }
+            } else {
+                MessageContent::Unsupported {
+                    msg_type,
+                    label: "[好友请求]".into(),
+                }
+            }
+        }
+        42 | 66 => {
+            if let Some(card) = parse_friend_card_xml(body) {
+                MessageContent::FriendCard {
+                    username: card.username,
+                    nickname: card.nickname,
+                    alias: card.alias,
+                    province: card.province,
+                    city: card.city,
+                }
+            } else {
+                MessageContent::Unsupported {
+                    msg_type,
+                    label: "[名片]".into(),
+                }
+            }
+        }
         43 | 62 => {
             let (duration_sec, length) = parse_video_attrs(body);
             MessageContent::Video {
@@ -92,17 +137,66 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
                 length,
             }
         }
+        47 => {
+            if let Some(st) = parse_sticker_xml(body) {
+                MessageContent::Sticker {
+                    md5: st.md5,
+                    cdn_url: st.cdn_url,
+                    encrypt_url: st.encrypt_url,
+                    aes_key: st.aes_key,
+                    width: st.width,
+                    height: st.height,
+                    xml: body.to_string(),
+                }
+            } else {
+                MessageContent::Unsupported {
+                    msg_type,
+                    label: "[动画表情]".into(),
+                }
+            }
+        }
+        48 => {
+            if let Some(loc) = parse_location_xml(body) {
+                MessageContent::Location {
+                    latitude: loc.latitude,
+                    longitude: loc.longitude,
+                    wgs84_lat: loc.wgs84_lat,
+                    wgs84_lon: loc.wgs84_lon,
+                    poi_name: loc.poi_name,
+                    label: loc.label,
+                }
+            } else {
+                MessageContent::Unsupported {
+                    msg_type,
+                    label: "[位置]".into(),
+                }
+            }
+        }
         49 => parse_app_content(body),
-        10002 => {
+        50 => MessageContent::CallStatus {
+            text: if body.contains("video") {
+                "视频通话".into()
+            } else {
+                "语音通话".into()
+            },
+        },
+        10000 | 10002 => {
             if let Some(rev) = parse_revoke(body) {
                 MessageContent::Revoke {
                     target_msg_id: rev.new_msg_id,
                     replace_text: rev.replace_msg,
                 }
+            } else if let Some(pat) = parse_pat_xml(body) {
+                MessageContent::Pat { text: pat }
             } else {
-                MessageContent::Unsupported {
-                    msg_type,
-                    label: "[系统消息]".into(),
+                let plain = strip_xml_tags(body);
+                if plain.is_empty() {
+                    MessageContent::Unsupported {
+                        msg_type,
+                        label: "[系统消息]".into(),
+                    }
+                } else {
+                    MessageContent::Pat { text: plain }
                 }
             }
         }
@@ -153,20 +247,100 @@ fn parse_app_content(body: &str) -> MessageContent {
                     raw_xml: body.to_string(),
                 }
             }
-            5 => MessageContent::Link {
-                title: app.title,
-                description: app.des,
-                url: app.url,
-            },
-            33 | 36 => MessageContent::MiniApp { title: app.title },
-            _ => MessageContent::Unsupported {
-                msg_type: 49,
-                label: if app.title.is_empty() {
-                    format!("[应用消息 type={}]", app.app_type)
+            5 => {
+                let articles = parse_official_articles_xml(body);
+                if articles.len() > 1 {
+                    MessageContent::OfficialArticles { articles }
                 } else {
-                    format!("[应用消息] {}", app.title)
-                },
-            },
+                    MessageContent::Link {
+                        title: app.title,
+                        description: app.des,
+                        url: app.url,
+                    }
+                }
+            }
+            33 | 36 => {
+                let mp = parse_mini_program_xml(body);
+                MessageContent::MiniApp {
+                    app_name: mp.app_name,
+                    title: if mp.title.is_empty() { app.title } else { mp.title },
+                    description: mp.description,
+                    web_url: mp.web_url,
+                }
+            }
+            51 => {
+                if let Some(ch) = parse_channels_xml(body) {
+                    MessageContent::Channels {
+                        nickname: ch.nickname,
+                        description: ch.description,
+                        cover_url: ch.cover_url,
+                        object_id: ch.object_id,
+                    }
+                } else {
+                    MessageContent::Unsupported {
+                        msg_type: 49,
+                        label: app.title,
+                    }
+                }
+            }
+            2000 => {
+                if let Some(tr) = parse_transfer_xml(body) {
+                    MessageContent::Transfer {
+                        transfer_id: tr.transfer_id,
+                        transaction_id: tr.transaction_id,
+                        fee_desc: tr.fee_desc,
+                        pay_memo: tr.pay_memo,
+                        pay_sub_type: tr.pay_sub_type,
+                        invalid_time: tr.invalid_time,
+                        payer_username: tr.payer_username,
+                    }
+                } else {
+                    MessageContent::Unsupported {
+                        msg_type: 49,
+                        label: "[转账]".into(),
+                    }
+                }
+            }
+            2001 | 2003 => {
+                if let Some(rp) = parse_red_packet_xml(body) {
+                    MessageContent::RedPacket {
+                        send_id: rp.send_id,
+                        native_url: rp.native_url,
+                        wishing: rp.wishing,
+                        title: rp.title,
+                        scene_id: rp.scene_id,
+                        cover_url: rp.cover_url,
+                        xml: body.to_string(),
+                    }
+                } else {
+                    MessageContent::Unsupported {
+                        msg_type: 49,
+                        label: "[红包]".into(),
+                    }
+                }
+            }
+            _ => {
+                // Self-sent group red packets sometimes have PayMsgType=14 / unusual app_type
+                if let Some(rp) = parse_red_packet_xml(body) {
+                    return MessageContent::RedPacket {
+                        send_id: rp.send_id,
+                        native_url: rp.native_url,
+                        wishing: rp.wishing,
+                        title: rp.title,
+                        scene_id: rp.scene_id,
+                        cover_url: rp.cover_url,
+                        xml: body.to_string(),
+                    };
+                }
+                MessageContent::Unsupported {
+                    msg_type: 49,
+                    label: if app.title.is_empty() {
+                        format!("[应用消息 type={}]", app.app_type)
+                    } else {
+                        app.title
+                    },
+                }
+            }
         };
     }
 
@@ -174,6 +348,20 @@ fn parse_app_content(body: &str) -> MessageContent {
         msg_type: 49,
         label: "[应用消息]".into(),
     }
+}
+
+fn strip_xml_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
 }
 
 fn parse_img_attrs(xml: &str) -> (String, String, u64) {

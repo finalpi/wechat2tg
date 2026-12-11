@@ -1,4 +1,6 @@
-use serde::Deserialize;
+use crate::bot_ui_emoji::format_bot_ui_button_text;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TgResponse<T> {
@@ -19,6 +21,7 @@ pub struct TgUser {
     pub id: i64,
     pub is_bot: bool,
     pub first_name: String,
+    pub last_name: Option<String>,
     pub username: Option<String>,
 }
 
@@ -56,6 +59,64 @@ pub struct TgDocument {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct TgVideo {
+    pub file_id: String,
+    pub width: i32,
+    pub height: i32,
+    pub duration: u32,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgAnimation {
+    pub file_id: String,
+    pub width: i32,
+    pub height: i32,
+    pub duration: u32,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgSticker {
+    pub file_id: String,
+    pub width: i32,
+    pub height: i32,
+    #[serde(default)]
+    pub is_animated: bool,
+    #[serde(default)]
+    pub is_video: bool,
+    pub emoji: Option<String>,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgLocation {
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgVenue {
+    pub location: TgLocation,
+    pub title: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgMessageEntity {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub offset: usize,
+    pub length: usize,
+    pub url: Option<String>,
+    pub custom_emoji_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct TgMessage {
     pub message_id: i64,
     pub message_thread_id: Option<i64>,
@@ -64,16 +125,43 @@ pub struct TgMessage {
     pub date: i64,
     pub text: Option<String>,
     pub caption: Option<String>,
+    pub entities: Option<Vec<TgMessageEntity>>,
+    pub caption_entities: Option<Vec<TgMessageEntity>>,
     pub photo: Option<Vec<TgPhotoSize>>,
     pub voice: Option<TgVoice>,
+    pub video: Option<TgVideo>,
+    pub animation: Option<TgAnimation>,
+    pub sticker: Option<TgSticker>,
     pub document: Option<TgDocument>,
+    pub location: Option<TgLocation>,
+    pub venue: Option<TgVenue>,
     pub reply_to_message: Option<Box<TgMessage>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgCallbackQuery {
+    pub id: String,
+    pub from: TgUser,
+    pub message: Option<TgMessage>,
+    pub inline_message_id: Option<String>,
+    pub data: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgInlineQuery {
+    pub id: String,
+    pub from: TgUser,
+    pub query: String,
+    pub offset: String,
+    pub chat_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TgUpdate {
     pub update_id: i64,
     pub message: Option<TgMessage>,
+    pub callback_query: Option<TgCallbackQuery>,
+    pub inline_query: Option<TgInlineQuery>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,4 +175,182 @@ pub struct TgFile {
 pub struct TgForumTopic {
     pub message_thread_id: i64,
     pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BotCommand {
+    pub command: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineButtonAction {
+    Callback(String),
+    Url(String),
+    CopyText(String),
+    SwitchInlineCurrentChat(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineButton {
+    pub text: String,
+    pub action: InlineButtonAction,
+    pub style: Option<String>,
+}
+
+impl InlineButton {
+    pub fn callback(text: impl Into<String>, data: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            action: InlineButtonAction::Callback(data.into()),
+            style: None,
+        }
+    }
+
+    pub fn url(text: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            action: InlineButtonAction::Url(url.into()),
+            style: None,
+        }
+    }
+
+    pub fn copy_text(text: impl Into<String>, copy: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            action: InlineButtonAction::CopyText(copy.into()),
+            style: None,
+        }
+    }
+
+    pub fn switch_inline_current(text: impl Into<String>, query: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            action: InlineButtonAction::SwitchInlineCurrentChat(query.into()),
+            style: None,
+        }
+    }
+
+    pub fn with_style(mut self, style: impl Into<String>) -> Self {
+        let s = style.into();
+        if matches!(s.as_str(), "primary" | "success" | "danger") {
+            self.style = Some(s);
+        }
+        self
+    }
+
+    pub fn to_telegram_json(&self) -> Option<Value> {
+        if self.text.trim().is_empty() {
+            return None;
+        }
+        let mut obj = match &self.action {
+            InlineButtonAction::Callback(data) => {
+                if data.is_empty() || data.len() > 64 {
+                    return None;
+                }
+                let text = format_bot_ui_button_text(&self.text, Some(data));
+                json!({ "text": text, "callback_data": data })
+            }
+            InlineButtonAction::Url(url) => {
+                if !is_safe_inline_url(url) {
+                    return None;
+                }
+                let text = format_bot_ui_button_text(&self.text, None);
+                json!({ "text": text, "url": url })
+            }
+            InlineButtonAction::CopyText(copy) => {
+                if copy.is_empty() || copy.len() > 256 {
+                    return None;
+                }
+                let text = format_bot_ui_button_text(&self.text, None);
+                json!({ "text": text, "copy_text": { "text": copy } })
+            }
+            InlineButtonAction::SwitchInlineCurrentChat(q) => {
+                let text = format_bot_ui_button_text(&self.text, None);
+                json!({ "text": text, "switch_inline_query_current_chat": q })
+            }
+        };
+        if let Some(style) = &self.style {
+            obj["style"] = json!(style);
+        }
+        Some(obj)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InlineKeyboardMarkup {
+    pub rows: Vec<Vec<InlineButton>>,
+}
+
+impl InlineKeyboardMarkup {
+    pub fn single_row(buttons: Vec<InlineButton>) -> Self {
+        Self {
+            rows: vec![buttons],
+        }
+    }
+
+    pub fn to_telegram_json(&self) -> Option<Value> {
+        let rows: Vec<Vec<Value>> = self
+            .rows
+            .iter()
+            .map(|row| row.iter().filter_map(InlineButton::to_telegram_json).collect())
+            .filter(|r: &Vec<Value>| !r.is_empty())
+            .collect();
+        if rows.is_empty() {
+            None
+        } else {
+            Some(json!({ "inline_keyboard": rows }))
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InlineQueryResultArticle {
+    pub id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub message_text_html: String,
+    pub reply_markup: Option<InlineKeyboardMarkup>,
+}
+
+impl InlineQueryResultArticle {
+    pub fn to_telegram_json(&self) -> Value {
+        let mut obj = json!({
+            "type": "article",
+            "id": self.id,
+            "title": self.title,
+            "input_message_content": {
+                "message_text": self.message_text_html,
+                "parse_mode": "HTML"
+            }
+        });
+        if let Some(desc) = &self.description {
+            obj["description"] = json!(desc);
+        }
+        if let Some(markup) = self
+            .reply_markup
+            .as_ref()
+            .and_then(InlineKeyboardMarkup::to_telegram_json)
+        {
+            obj["reply_markup"] = markup;
+        }
+        obj
+    }
+}
+
+pub fn is_safe_inline_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|h| !h.is_empty())
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
 }

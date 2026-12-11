@@ -1,19 +1,33 @@
 use crate::config::AppConfig;
+use crate::interactions::{
+    InteractionStore, PendingCallbackAction, PendingMentionSend, PendingTextPrompt,
+    apply_settings_toggle, render_mention_keyboard, render_settings_keyboard,
+};
 use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use bridge_core::{
-    AccountSession, Binding, CanonicalMessage, Contact, ContactKind, InlinePhotoPayload,
-    MessageContent, MessageLink, OutboxItem, TelegramDeliveryPayload, escape_html,
-    format_quote_html, render_record_compat_html, render_record_rich_html, split_telegram_html,
+    AccountSession, Binding, BlacklistEntry, BotRuntimeConfig, CanonicalMessage, Contact,
+    ContactKind, InboxMessage, InlinePhotoPayload, MessageContent, MessageLink, OutboxButton,
+    OutboxItem, ParsedMiniProgram, TelegramDeliveryPayload, TelegramSenderStreak, escape_html,
+    format_quote_html, render_mini_program_html, render_record_compat_html,
+    render_record_rich_html, split_telegram_html,
 };
-use bridge_media::{MediaConverter, prepare_record_preview_jpeg, render_qr_png};
+use bridge_media::{
+    MediaConverter, compute_avatar_dhash, dhash_distance, pad_small_image_for_wechat,
+    prepare_record_preview_jpeg, render_qr_png,
+};
 use bridge_storage::{BridgeStore, NewOutboxItem};
+use bridge_webui::{WebUiEvent, WebUiState};
 use chrono::Utc;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use telegram::{RichMediaAttachment, SendOptions, TelegramClient, TelegramError, TgMessage};
+use telegram::{
+    BotCommand, InlineButton, InlineKeyboardMarkup, InlineQueryResultArticle, RichMediaAttachment,
+    SendOptions, TelegramClient, TelegramError, TgCallbackQuery, TgInlineQuery, TgMessage,
+    set_bot_ui_emoji_enabled,
+};
 use telegram_mtproto::{BotMtprotoClient, MtprotoEvent, UserAuthStep, UserMtprotoClient};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info, warn};
@@ -37,6 +51,10 @@ pub struct Bridge {
     pub bot_mtproto: Option<BotMtprotoClient>,
     pub user_mtproto: Option<UserMtprotoClient>,
     pub media: MediaConverter,
+    pub webui_state: Option<Arc<WebUiState>>,
+    runtime_cfg: RwLock<BotRuntimeConfig>,
+    sender_streak: TelegramSenderStreak,
+    interactions: Mutex<InteractionStore>,
     active_wxid: RwLock<Option<String>>,
     recent_ids: Mutex<(HashSet<String>, VecDeque<String>)>,
     group_create_lock: Mutex<()>,
@@ -55,7 +73,11 @@ impl Bridge {
         bot_mtproto: Option<BotMtprotoClient>,
         user_mtproto: Option<UserMtprotoClient>,
         media: MediaConverter,
+        webui_state: Option<Arc<WebUiState>>,
     ) -> Arc<Self> {
+        let mut default_rt = BotRuntimeConfig::default();
+        default_rt.bot_id = bot_id;
+        default_rt.self_message = cfg.forward_self_messages;
         Arc::new(Self {
             cfg,
             store,
@@ -66,11 +88,48 @@ impl Bridge {
             bot_mtproto,
             user_mtproto,
             media,
+            webui_state,
+            runtime_cfg: RwLock::new(default_rt),
+            sender_streak: TelegramSenderStreak::default(),
+            interactions: Mutex::new(InteractionStore::default()),
             active_wxid: RwLock::new(None),
             recent_ids: Mutex::new((HashSet::new(), VecDeque::new())),
             group_create_lock: Mutex::new(()),
             started_at: Utc::now().timestamp(),
         })
+    }
+
+    /// Loads persisted `v6` `configuration` row (botUiEmoji, collapseConsecutiveSender, etc.)
+    /// and registers clickable Telegram bot commands.
+    pub async fn init_runtime_config(&self) {
+        if let Ok(Some(loaded)) = self.store.get_v6_bot_config().await {
+            set_bot_ui_emoji_enabled(loaded.bot_ui_emoji);
+            info!(
+                bot_ui_emoji = loaded.bot_ui_emoji,
+                collapse_sender = loaded.collapse_consecutive_sender,
+                self_message = loaded.self_message,
+                receive_official = loaded.receive_public_account,
+                "loaded v6 runtime configuration"
+            );
+            *self.runtime_cfg.write().await = loaded;
+        }
+        let commands = vec![
+            BotCommand { command: "help".into(), description: "查看帮助".into() },
+            BotCommand { command: "status".into(), description: "运行状态".into() },
+            BotCommand { command: "settings".into(), description: "程序设置".into() },
+            BotCommand { command: "sync".into(), description: "同步微信联系人与群成员".into() },
+            BotCommand { command: "info".into(), description: "查看/管理当前群或联系人".into() },
+            BotCommand { command: "at".into(), description: "在微信群中 @ 成员".into() },
+            BotCommand { command: "login".into(), description: "微信扫码登录".into() },
+            BotCommand { command: "contacts".into(), description: "搜索联系人".into() },
+            BotCommand { command: "rooms".into(), description: "搜索微信群".into() },
+            BotCommand { command: "bind".into(), description: "绑定当前群".into() },
+            BotCommand { command: "unbind".into(), description: "解绑当前群".into() },
+            BotCommand { command: "blacklist".into(), description: "黑名单管理".into() },
+            BotCommand { command: "moments".into(), description: "查看朋友圈动态".into() },
+            BotCommand { command: "qrcode".into(), description: "获取我的微信二维码".into() },
+        ];
+        let _ = self.tg.set_my_commands(&commands).await;
     }
 
     pub async fn active_wxid(&self) -> Option<String> {
@@ -405,10 +464,20 @@ impl Bridge {
         if msg.create_time > 0 && msg.create_time < self.started_at - 30 {
             return Ok(());
         }
-        if msg.is_self && !self.cfg.forward_self_messages {
+        let rt_cfg = self.runtime_cfg.read().await.clone();
+        if msg.is_self && !rt_cfg.self_message && !self.cfg.forward_self_messages {
             return Ok(());
         }
         if msg.conversation_id == "filehelper" || msg.conversation_id.is_empty() {
+            return Ok(());
+        }
+
+        // Check blacklist
+        if let Ok(bl) = self.store.list_blacklist().await
+            && bl
+                .iter()
+                .any(|e| e.wxid == msg.conversation_id || e.wxid == msg.sender_id)
+        {
             return Ok(());
         }
 
@@ -430,6 +499,20 @@ impl Bridge {
                 .await;
         }
 
+        let sender_display = self.resolve_sender_name(self_wxid, &msg).await;
+
+        // Always record into shared WebUI `inbox` table and push live SSE event
+        // (works identically whether or not a Telegram binding exists).
+        self.record_inbox_message(&msg, &sender_display, false).await;
+
+        // Skip official accounts when receive_public_account is off (unless already bound).
+        if msg.conversation_id.starts_with("gh_")
+            && !rt_cfg.receive_public_account
+            && self.store.get_binding_by_wxid(&msg.conversation_id).await?.is_none()
+        {
+            return Ok(());
+        }
+
         let Some(binding) = self.resolve_or_create_binding(&msg).await? else {
             debug!(conv = %msg.conversation_id, "no Telegram binding for conversation; skipping");
             return Ok(());
@@ -438,13 +521,48 @@ impl Bridge {
             return Ok(());
         }
 
-        let sender_display = self.resolve_sender_name(self_wxid, &msg).await;
-        let prefix = format!("<b>{}: </b>", escape_html(&sender_display));
+        let collapsible = msg.is_room
+            && matches!(
+                msg.content,
+                MessageContent::Text { .. }
+                    | MessageContent::Image { .. }
+                    | MessageContent::Voice { .. }
+                    | MessageContent::Video { .. }
+                    | MessageContent::File { .. }
+            );
+        let collapse_prefix = self.sender_streak.should_collapse(
+            binding.tg_chat_id,
+            binding.tg_topic_id,
+            &msg.sender_id,
+            rt_cfg.collapse_consecutive_sender,
+            collapsible,
+        );
+        let prefix = if collapse_prefix || (!msg.is_room && !msg.is_self) {
+            String::new()
+        } else {
+            format!("<b>{}</b>", escape_html(&sender_display))
+        };
+        let with_prefix = |body: &str| -> String {
+            if prefix.is_empty() {
+                body.to_string()
+            } else {
+                format!("{prefix}\n{body}")
+            }
+        };
 
         let mut reply_to_tg = None;
         let payload = match &msg.content {
             MessageContent::Text { text } => TelegramDeliveryPayload::HtmlText {
-                html: format!("{prefix}\n{}", escape_html(text)),
+                html: with_prefix(&escape_html(text)),
+                buttons: Vec::new(),
+                enable_link_preview: text.contains("http://") || text.contains("https://"),
+                raw_wechat_content: true,
+            },
+            MessageContent::Solitaire { raw_text, .. } => TelegramDeliveryPayload::HtmlText {
+                html: with_prefix(&escape_html(raw_text)),
+                buttons: Vec::new(),
+                enable_link_preview: false,
+                raw_wechat_content: true,
             },
             MessageContent::Quote {
                 text,
@@ -460,13 +578,18 @@ impl Bridge {
                 {
                     reply_to_tg = Some(link.tg_message_id);
                 }
-                let html = if reply_to_tg.is_some() {
-                    format!("{prefix}\n{}", escape_html(text))
+                let body = if reply_to_tg.is_some() {
+                    escape_html(text)
                 } else {
                     let q = format_quote_html(refer_sender_name, &escape_html(refer_content));
-                    format!("{prefix}\n{q}\n{}", escape_html(text))
+                    format!("{q}\n{}", escape_html(text))
                 };
-                TelegramDeliveryPayload::HtmlText { html }
+                TelegramDeliveryPayload::HtmlText {
+                    html: with_prefix(&body),
+                    buttons: Vec::new(),
+                    enable_link_preview: false,
+                    raw_wechat_content: true,
+                }
             }
             MessageContent::ChatRecord { record, .. } => {
                 let mut inline_photos = Vec::new();
@@ -493,8 +616,12 @@ impl Bridge {
                         });
                     }
                 }
-                let rich_html = render_record_rich_html(record, &embedded_ids, Some(&prefix));
-                let compat_html = format!("{prefix}\n{}", render_record_compat_html(record));
+                let rich_html = render_record_rich_html(
+                    record,
+                    &embedded_ids,
+                    (!prefix.is_empty()).then_some(prefix.as_str()),
+                );
+                let compat_html = with_prefix(&render_record_compat_html(record));
                 TelegramDeliveryPayload::RichRecord {
                     rich_html,
                     compat_html,
@@ -508,12 +635,16 @@ impl Bridge {
                     .await
                 {
                     Ok(bytes) if !bytes.is_empty() => TelegramDeliveryPayload::Photo {
-                        caption_html: Some(prefix),
+                        caption_html: (!prefix.is_empty()).then_some(prefix),
                         file_name: format!("{}.jpg", msg.new_msg_id),
                         data_b64: B64.encode(&bytes),
+                        buttons: Vec::new(),
                     },
                     _ => TelegramDeliveryPayload::HtmlText {
-                        html: format!("{prefix}\n[图片]"),
+                        html: with_prefix("[图片]"),
+                        buttons: Vec::new(),
+                        enable_link_preview: false,
+                        raw_wechat_content: false,
                     },
                 }
             }
@@ -537,7 +668,7 @@ impl Bridge {
                     Ok(raw_voice) if !raw_voice.is_empty() => {
                         match self.media.wechat_voice_to_ogg(&raw_voice).await {
                             Ok(ogg) => TelegramDeliveryPayload::Voice {
-                                caption_html: Some(prefix),
+                                caption_html: (!prefix.is_empty()).then_some(prefix),
                                 file_name: format!("{}.ogg", msg.new_msg_id),
                                 duration_sec: Some((*duration_ms / 1000).max(1)),
                                 data_b64: B64.encode(&ogg),
@@ -545,14 +676,155 @@ impl Bridge {
                             Err(err) => {
                                 warn!(%err, "failed to transcode WeChat voice to OGG");
                                 TelegramDeliveryPayload::HtmlText {
-                                    html: format!("{prefix}\n[语音] {}\"", (*duration_ms / 1000).max(1)),
+                                    html: with_prefix(&format!("[语音] {}\"", (*duration_ms / 1000).max(1))),
+                                    buttons: Vec::new(),
+                                    enable_link_preview: false,
+                                    raw_wechat_content: false,
                                 }
                             }
                         }
                     }
                     _ => TelegramDeliveryPayload::HtmlText {
-                        html: format!("{prefix}\n[语音] {}\"", (*duration_ms / 1000).max(1)),
+                        html: with_prefix(&format!("[语音] {}\"", (*duration_ms / 1000).max(1))),
+                        buttons: Vec::new(),
+                        enable_link_preview: false,
+                        raw_wechat_content: false,
                     },
+                }
+            }
+            MessageContent::Video {
+                duration_sec,
+                length,
+                ..
+            } => {
+                match self
+                    .wx
+                    .download_video(self_wxid, &msg.conversation_id, msg.msg_id, *length)
+                    .await
+                {
+                    Ok(bytes) if !bytes.is_empty() => TelegramDeliveryPayload::Video {
+                        caption_html: (!prefix.is_empty()).then_some(prefix),
+                        file_name: format!("{}.mp4", msg.new_msg_id),
+                        duration_sec: (*duration_sec > 0).then_some(*duration_sec),
+                        data_b64: B64.encode(&bytes),
+                    },
+                    _ => TelegramDeliveryPayload::HtmlText {
+                        html: with_prefix(&format!("[视频] {duration_sec}s")),
+                        buttons: Vec::new(),
+                        enable_link_preview: false,
+                        raw_wechat_content: false,
+                    },
+                }
+            }
+            MessageContent::File {
+                title,
+                attach_id,
+                total_len,
+                ..
+            } => {
+                let can_download = !attach_id.is_empty() && *total_len <= 45 * 1024 * 1024;
+                if can_download
+                    && let Ok(bytes) = self
+                        .wx
+                        .download_file_message(self_wxid, attach_id, *total_len)
+                        .await
+                    && !bytes.is_empty()
+                {
+                    TelegramDeliveryPayload::Document {
+                        caption_html: (!prefix.is_empty()).then_some(prefix),
+                        file_name: if title.is_empty() {
+                            format!("{}.bin", msg.new_msg_id)
+                        } else {
+                            title.clone()
+                        },
+                        data_b64: B64.encode(&bytes),
+                    }
+                } else {
+                    TelegramDeliveryPayload::HtmlText {
+                        html: with_prefix(&format!("<b>{}</b>", escape_html(title))),
+                        buttons: Vec::new(),
+                        enable_link_preview: false,
+                        raw_wechat_content: true,
+                    }
+                }
+            }
+            MessageContent::Sticker { md5, cdn_url, .. } => {
+                match self.wx.download_emoji(self_wxid, md5, cdn_url).await {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        let is_gif = bytes.starts_with(b"GIF8");
+                        if is_gif {
+                            TelegramDeliveryPayload::Animation {
+                                caption_html: (!prefix.is_empty()).then_some(prefix),
+                                file_name: format!("{}.gif", if md5.is_empty() { &msg.new_msg_id } else { md5 }),
+                                data_b64: B64.encode(&bytes),
+                            }
+                        } else {
+                            TelegramDeliveryPayload::Sticker {
+                                file_name: format!("{}.webp", if md5.is_empty() { &msg.new_msg_id } else { md5 }),
+                                data_b64: B64.encode(&bytes),
+                            }
+                        }
+                    }
+                    _ => TelegramDeliveryPayload::HtmlText {
+                        html: with_prefix("[动画表情]"),
+                        buttons: Vec::new(),
+                        enable_link_preview: false,
+                        raw_wechat_content: false,
+                    },
+                }
+            }
+            MessageContent::Location {
+                wgs84_lat,
+                wgs84_lon,
+                poi_name,
+                label,
+                ..
+            } => {
+                let title = if !poi_name.is_empty() {
+                    poi_name.clone()
+                } else if !label.is_empty() {
+                    label.clone()
+                } else {
+                    format!("{wgs84_lat:.6}, {wgs84_lon:.6}")
+                };
+                let address = if !label.is_empty() {
+                    label.clone()
+                } else {
+                    format!("{wgs84_lat:.6}, {wgs84_lon:.6}")
+                };
+                let coords = format!("{wgs84_lat:.6},{wgs84_lon:.6}");
+                let mut row = Vec::new();
+                if !poi_name.is_empty() {
+                    row.push(OutboxButton {
+                        text: "📋 复制地名".into(),
+                        callback_data: None,
+                        url: None,
+                        copy_text: Some(poi_name.clone()),
+                        style: None,
+                    });
+                }
+                if !label.is_empty() && label != poi_name {
+                    row.push(OutboxButton {
+                        text: "📋 复制地址".into(),
+                        callback_data: None,
+                        url: None,
+                        copy_text: Some(label.clone()),
+                        style: None,
+                    });
+                }
+                row.push(OutboxButton {
+                    text: "📋 复制坐标".into(),
+                    callback_data: None,
+                    url: None,
+                    copy_text: Some(coords),
+                    style: None,
+                });
+                TelegramDeliveryPayload::Venue {
+                    latitude: *wgs84_lat,
+                    longitude: *wgs84_lon,
+                    title,
+                    address,
+                    buttons: vec![row],
                 }
             }
             MessageContent::Link {
@@ -571,23 +843,244 @@ impl Bridge {
                     format!("\n<i>{}</i>", escape_html(description.trim()))
                 };
                 TelegramDeliveryPayload::HtmlText {
-                    html: format!("{prefix}\n[链接] {title_html}{desc}"),
+                    html: with_prefix(&format!("{title_html}{desc}")),
+                    buttons: Vec::new(),
+                    enable_link_preview: true,
+                    raw_wechat_content: true,
                 }
             }
-            MessageContent::MiniApp { title } => TelegramDeliveryPayload::HtmlText {
-                html: format!("{prefix}\n[小程序] {}", escape_html(title)),
+            MessageContent::OfficialArticles { articles } => {
+                let lines: Vec<String> = articles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        if a.url.starts_with("http://") || a.url.starts_with("https://") {
+                            format!(
+                                "{}. <a href=\"{}\">{}</a>",
+                                i + 1,
+                                escape_html(&a.url),
+                                escape_html(&a.title)
+                            )
+                        } else {
+                            format!("{}. {}", i + 1, escape_html(&a.title))
+                        }
+                    })
+                    .collect();
+                TelegramDeliveryPayload::HtmlText {
+                    html: with_prefix(&lines.join("\n")),
+                    buttons: Vec::new(),
+                    enable_link_preview: true,
+                    raw_wechat_content: true,
+                }
+            }
+            MessageContent::MiniApp {
+                app_name,
+                title,
+                description,
+                web_url,
+            } => {
+                let mp = ParsedMiniProgram {
+                    app_name: app_name.clone(),
+                    title: title.clone(),
+                    description: description.clone(),
+                    web_url: web_url.clone(),
+                    ..Default::default()
+                };
+                let card_html = render_mini_program_html(&mp);
+                let buttons = match web_url {
+                    Some(u) => vec![vec![OutboxButton {
+                        text: "🔗 打开页面".into(),
+                        callback_data: None,
+                        url: Some(u.clone()),
+                        copy_text: None,
+                        style: Some("primary".into()),
+                    }]],
+                    None => Vec::new(),
+                };
+                TelegramDeliveryPayload::HtmlText {
+                    html: with_prefix(&card_html),
+                    buttons,
+                    enable_link_preview: web_url.is_some(),
+                    raw_wechat_content: true,
+                }
+            }
+            MessageContent::Channels {
+                nickname,
+                description,
+                cover_url,
+                ..
+            } => {
+                let mut parts = Vec::new();
+                if !nickname.is_empty() {
+                    parts.push(format!("<b>{}</b>", escape_html(nickname)));
+                }
+                if !description.is_empty() {
+                    parts.push(escape_html(description));
+                }
+                let caption = with_prefix(&parts.join("\n"));
+                if !cover_url.is_empty()
+                    && let Ok(bytes) = self.wx.download_url_bytes(cover_url).await
+                    && !bytes.is_empty()
+                {
+                    TelegramDeliveryPayload::Photo {
+                        caption_html: Some(caption),
+                        file_name: format!("ch_{}.jpg", msg.new_msg_id),
+                        data_b64: B64.encode(&bytes),
+                        buttons: Vec::new(),
+                    }
+                } else {
+                    TelegramDeliveryPayload::HtmlText {
+                        html: caption,
+                        buttons: Vec::new(),
+                        enable_link_preview: false,
+                        raw_wechat_content: true,
+                    }
+                }
+            }
+            MessageContent::RedPacket {
+                native_url,
+                wishing,
+                title,
+                scene_id,
+                cover_url,
+                ..
+            } => {
+                let wishing_text = if !wishing.is_empty() {
+                    wishing.as_str()
+                } else if !title.is_empty() {
+                    title.as_str()
+                } else {
+                    "恭喜发财，大吉大利"
+                };
+                let token = self.interactions.lock().await.register_callback(
+                    PendingCallbackAction::RedPacket {
+                        native_url: native_url.clone(),
+                        scene_id: scene_id.clone(),
+                        wishing: wishing_text.to_string(),
+                    },
+                );
+                let buttons = vec![vec![OutboxButton {
+                    text: "🧧 拆红包".into(),
+                    callback_data: Some(format!("rp:{token}")),
+                    url: None,
+                    copy_text: None,
+                    style: Some("danger".into()),
+                }]];
+                let caption = with_prefix(&escape_html(wishing_text));
+                if let Some(cover) = cover_url
+                    && let Ok(bytes) = self.wx.download_url_bytes(cover).await
+                    && !bytes.is_empty()
+                {
+                    TelegramDeliveryPayload::Photo {
+                        caption_html: Some(caption),
+                        file_name: format!("rp_{}.jpg", msg.new_msg_id),
+                        data_b64: B64.encode(&bytes),
+                        buttons,
+                    }
+                } else {
+                    TelegramDeliveryPayload::HtmlText {
+                        html: caption,
+                        buttons,
+                        enable_link_preview: false,
+                        raw_wechat_content: true,
+                    }
+                }
+            }
+            MessageContent::Transfer {
+                fee_desc,
+                pay_memo,
+                ..
+            } => {
+                let mut text = format!("<b>转账 {}</b>", escape_html(fee_desc));
+                if !pay_memo.is_empty() {
+                    text.push_str(&format!("\n<i>{}</i>", escape_html(pay_memo)));
+                }
+                TelegramDeliveryPayload::HtmlText {
+                    html: with_prefix(&text),
+                    buttons: Vec::new(),
+                    enable_link_preview: false,
+                    raw_wechat_content: true,
+                }
+            }
+            MessageContent::FriendCard {
+                nickname,
+                alias,
+                province,
+                city,
+                ..
+            } => {
+                let mut lines = vec![format!("<b>{}</b>", escape_html(nickname))];
+                if !alias.is_empty() {
+                    lines.push(format!("微信号：<code>{}</code>", escape_html(alias)));
+                }
+                let region = format!("{province} {city}").trim().to_string();
+                if !region.is_empty() {
+                    lines.push(escape_html(&region));
+                }
+                TelegramDeliveryPayload::HtmlText {
+                    html: with_prefix(&lines.join("\n")),
+                    buttons: Vec::new(),
+                    enable_link_preview: false,
+                    raw_wechat_content: true,
+                }
+            }
+            MessageContent::FriendRequest {
+                from_nickname,
+                content,
+                encrypt_username,
+                ticket,
+                scene,
+                ..
+            } => {
+                let token = self.interactions.lock().await.register_callback(
+                    PendingCallbackAction::FriendRequest {
+                        encrypt_username: encrypt_username.clone(),
+                        ticket: ticket.clone(),
+                        scene: *scene,
+                        nickname: from_nickname.clone(),
+                    },
+                );
+                let text = format!(
+                    "<b>好友申请</b>\n申请人：{}\n附言：{}",
+                    escape_html(from_nickname),
+                    escape_html(content)
+                );
+                TelegramDeliveryPayload::HtmlText {
+                    html: text,
+                    buttons: vec![vec![OutboxButton {
+                        text: "✅ 同意好友".into(),
+                        callback_data: Some(format!("fr:{token}")),
+                        url: None,
+                        copy_text: None,
+                        style: Some("success".into()),
+                    }]],
+                    enable_link_preview: false,
+                    raw_wechat_content: false,
+                }
+            }
+            MessageContent::Pat { text } => TelegramDeliveryPayload::HtmlText {
+                html: format!("<i>{}</i>", escape_html(text)),
+                buttons: Vec::new(),
+                enable_link_preview: false,
+                raw_wechat_content: true,
             },
-            MessageContent::File { title, .. } => TelegramDeliveryPayload::HtmlText {
-                html: format!("{prefix}\n[文件] {}", escape_html(title)),
-            },
-            MessageContent::Video { duration_sec, .. } => TelegramDeliveryPayload::HtmlText {
-                html: format!("{prefix}\n[视频] {duration_sec}s"),
+            MessageContent::CallStatus { text } => TelegramDeliveryPayload::HtmlText {
+                html: with_prefix(&format!("<i>{}</i>", escape_html(text))),
+                buttons: Vec::new(),
+                enable_link_preview: false,
+                raw_wechat_content: false,
             },
             MessageContent::Revoke { replace_text, .. } => TelegramDeliveryPayload::HtmlText {
                 html: format!("<i>{}</i>", escape_html(replace_text)),
+                buttons: Vec::new(),
+                enable_link_preview: false,
+                raw_wechat_content: true,
             },
             MessageContent::Unsupported { label, .. } => TelegramDeliveryPayload::HtmlText {
-                html: format!("{prefix}\n{}", escape_html(label)),
+                html: with_prefix(&escape_html(label)),
+                buttons: Vec::new(),
+                enable_link_preview: false,
+                raw_wechat_content: true,
             },
         };
 
@@ -602,6 +1095,66 @@ impl Bridge {
         };
         self.store.enqueue_outbox(&item).await?;
         Ok(())
+    }
+
+    async fn record_inbox_message(&self, msg: &CanonicalMessage, sender_name: &str, outgoing: bool) {
+        let (msg_type, body) = match &msg.content {
+            MessageContent::Text { text } => ("text", text.clone()),
+            MessageContent::Quote { text, .. } => ("quote", text.clone()),
+            MessageContent::Image { .. } => ("image", "[图片]".into()),
+            MessageContent::Voice { .. } => ("voice", "[语音]".into()),
+            MessageContent::Video { .. } => ("video", "[视频]".into()),
+            MessageContent::File { title, .. } => ("file", title.clone()),
+            MessageContent::Location { poi_name, label, .. } => (
+                "location",
+                if !poi_name.is_empty() {
+                    poi_name.clone()
+                } else {
+                    label.clone()
+                },
+            ),
+            MessageContent::MiniApp { title, .. } => ("mini_app", title.clone()),
+            MessageContent::RedPacket { wishing, .. } => ("red_packet", wishing.clone()),
+            MessageContent::Transfer { fee_desc, .. } => ("transfer", fee_desc.clone()),
+            MessageContent::Link { title, .. } => ("link", title.clone()),
+            MessageContent::Sticker { .. } => ("sticker", "[动画表情]".into()),
+            _ => ("other", msg.raw_content.chars().take(200).collect()),
+        };
+        let mut row = InboxMessage {
+            id: 0,
+            request_id: None,
+            wxid: msg.conversation_id.clone(),
+            remote_id: Some(msg.new_msg_id.clone()),
+            sender_id: Some(msg.sender_id.clone()),
+            sender_name: Some(sender_name.to_string()),
+            body,
+            direction: if outgoing || msg.is_self {
+                "outgoing".into()
+            } else {
+                "incoming".into()
+            },
+            msg_type: Some(msg_type.into()),
+            status: "received".into(),
+            timestamp: if msg.create_time > 0 {
+                msg.create_time * 1000
+            } else {
+                Utc::now().timestamp_millis()
+            },
+            attachment_id: None,
+            telegram_status: Some("queued".into()),
+            source: Some("wechat".into()),
+            details: None,
+            body_format: None,
+            hidden: 0,
+            revoke_status: None,
+            revoked_at: None,
+        };
+        if let Ok(id) = self.store.insert_inbox_message(&row).await {
+            row.id = id;
+            if let Some(wui) = &self.webui_state {
+                wui.publish_event(WebUiEvent::Message { message: row });
+            }
+        }
     }
 
     async fn resolve_or_create_binding(&self, msg: &CanonicalMessage) -> Result<Option<Binding>> {
@@ -687,9 +1240,30 @@ impl Bridge {
                     if self.cfg.auto_sync_group_meta && !avatar_url.is_empty() {
                         let um = user_mtp.clone();
                         let wx = self.wx.clone();
+                        let store = Arc::clone(&self.store);
+                        let tg = self.tg.clone();
+                        let delete_notices = self.runtime_cfg.read().await.delete_avatar_notices;
+                        let mut binding_bg = binding.clone();
                         tokio::spawn(async move {
                             if let Ok(bytes) = wx.download_url_bytes(&avatar_url).await {
-                                let _ = um.update_group_avatar(chat_id, bytes).await;
+                                let new_dhash = compute_avatar_dhash(&bytes).unwrap_or_default();
+                                let unchanged = !new_dhash.is_empty()
+                                    && !binding_bg.avatar_hash.is_empty()
+                                    && dhash_distance(&binding_bg.avatar_hash, &new_dhash)
+                                        .is_some_and(|d| d <= 4);
+                                if !unchanged
+                                    && let Ok(notice_ids) = um.update_group_avatar(chat_id, bytes).await
+                                {
+                                    if !new_dhash.is_empty() {
+                                        binding_bg.avatar_hash = new_dhash;
+                                        let _ = store.upsert_binding(&binding_bg).await;
+                                    }
+                                    if delete_notices {
+                                        for nid in notice_ids {
+                                            let _ = tg.delete_message(chat_id, i64::from(nid)).await;
+                                        }
+                                    }
+                                }
                             }
                         });
                     }
@@ -830,16 +1404,33 @@ impl Bridge {
                 code: 400,
                 description: format!("corrupt outbox payload: {e}"),
             })?;
-        let opts = SendOptions {
+        let base_opts = SendOptions {
             topic_id: item.tg_topic_id,
             reply_to_message_id: item.reply_to_tg_msg_id,
+            reply_markup: None,
+            disable_link_preview: Some(true),
+            raw_wechat_content: true,
         };
 
         let sent = match payload {
-            TelegramDeliveryPayload::HtmlText { html } => {
+            TelegramDeliveryPayload::HtmlText {
+                html,
+                buttons,
+                enable_link_preview,
+                raw_wechat_content,
+            } => {
+                let mut opts = base_opts.clone();
+                opts.reply_markup = outbox_buttons_to_markup(&buttons);
+                opts.disable_link_preview = Some(!enable_link_preview);
+                opts.raw_wechat_content = raw_wechat_content;
                 let mut last = None;
-                for chunk in split_telegram_html(&html, 4096) {
-                    last = Some(self.tg.send_message(item.tg_chat_id, &chunk, &opts).await?);
+                let chunks = split_telegram_html(&html, 4096);
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    let mut chunk_opts = opts.clone();
+                    if idx + 1 < chunks.len() {
+                        chunk_opts.reply_markup = None;
+                    }
+                    last = Some(self.tg.send_message(item.tg_chat_id, chunk, &chunk_opts).await?);
                 }
                 last.unwrap()
             }
@@ -861,7 +1452,7 @@ impl Bridge {
                         .collect();
                     match self
                         .tg
-                        .send_rich_message(item.tg_chat_id, &rich_html, &attachments, &opts)
+                        .send_rich_message(item.tg_chat_id, &rich_html, &attachments, &base_opts)
                         .await
                     {
                         Ok(m) => m,
@@ -869,7 +1460,7 @@ impl Bridge {
                             let mut last = None;
                             for chunk in split_telegram_html(&compat_html, 4096) {
                                 last = Some(
-                                    self.tg.send_message(item.tg_chat_id, &chunk, &opts).await?,
+                                    self.tg.send_message(item.tg_chat_id, &chunk, &base_opts).await?,
                                 );
                             }
                             last.unwrap()
@@ -879,7 +1470,7 @@ impl Bridge {
                 } else {
                     let mut last = None;
                     for chunk in split_telegram_html(&compat_html, 4096) {
-                        last = Some(self.tg.send_message(item.tg_chat_id, &chunk, &opts).await?);
+                        last = Some(self.tg.send_message(item.tg_chat_id, &chunk, &base_opts).await?);
                     }
                     last.unwrap()
                 }
@@ -888,7 +1479,10 @@ impl Bridge {
                 caption_html,
                 file_name,
                 data_b64,
+                buttons,
             } => {
+                let mut opts = base_opts.clone();
+                opts.reply_markup = outbox_buttons_to_markup(&buttons);
                 let bytes = B64.decode(data_b64).unwrap_or_default();
                 if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
                     && let Some(bot_mtp) = &self.bot_mtproto
@@ -932,8 +1526,82 @@ impl Bridge {
                         bytes,
                         duration_sec,
                         caption_html.as_deref(),
-                        &opts,
+                        &base_opts,
                     )
+                    .await?
+            }
+            TelegramDeliveryPayload::Video {
+                caption_html,
+                file_name,
+                duration_sec,
+                data_b64,
+            } => {
+                let bytes = B64.decode(data_b64).unwrap_or_default();
+                if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
+                    && let Some(bot_mtp) = &self.bot_mtproto
+                {
+                    let msg_id = bot_mtp
+                        .send_large_file(
+                            item.tg_chat_id,
+                            item.tg_topic_id.map(|v| v as i32),
+                            item.reply_to_tg_msg_id.map(|v| v as i32),
+                            &file_name,
+                            bytes,
+                            caption_html.as_deref(),
+                            false,
+                        )
+                        .await
+                        .map_err(|e| TelegramError::Transport(e.to_string()))?;
+                    synthetic_tg_message(msg_id, item.tg_chat_id)
+                } else {
+                    self.tg
+                        .send_video(
+                            item.tg_chat_id,
+                            &file_name,
+                            bytes,
+                            duration_sec,
+                            caption_html.as_deref(),
+                            &base_opts,
+                        )
+                        .await?
+                }
+            }
+            TelegramDeliveryPayload::Animation {
+                caption_html,
+                file_name,
+                data_b64,
+            } => {
+                let bytes = B64.decode(data_b64).unwrap_or_default();
+                self.tg
+                    .send_animation(
+                        item.tg_chat_id,
+                        &file_name,
+                        bytes,
+                        caption_html.as_deref(),
+                        &base_opts,
+                    )
+                    .await?
+            }
+            TelegramDeliveryPayload::Sticker {
+                file_name,
+                data_b64,
+            } => {
+                let bytes = B64.decode(data_b64).unwrap_or_default();
+                self.tg
+                    .send_sticker(item.tg_chat_id, &file_name, bytes, &base_opts)
+                    .await?
+            }
+            TelegramDeliveryPayload::Venue {
+                latitude,
+                longitude,
+                title,
+                address,
+                buttons,
+            } => {
+                let mut opts = base_opts.clone();
+                opts.reply_markup = outbox_buttons_to_markup(&buttons);
+                self.tg
+                    .send_venue(item.tg_chat_id, latitude, longitude, &title, &address, &opts)
                     .await?
             }
             TelegramDeliveryPayload::Document {
@@ -965,7 +1633,7 @@ impl Bridge {
                             &file_name,
                             bytes,
                             caption_html.as_deref(),
-                            &opts,
+                            &base_opts,
                         )
                         .await?
                 }
@@ -1149,14 +1817,129 @@ impl Bridge {
                     &SendOptions {
                         topic_id: msg.message_thread_id,
                         reply_to_message_id: Some(msg.message_id),
+                        ..Default::default()
                     },
                 )
                 .await;
             return;
         };
 
+        // Check if user is answering an interactive group/friend rename/remark prompt
+        if let Some(text) = msg.text.as_deref()
+            && !text.trim().is_empty()
+            && let Some(prompt) = self
+                .interactions
+                .lock()
+                .await
+                .pending_prompts
+                .remove(&(msg.chat.id, msg.message_thread_id))
+        {
+            let reply = match prompt {
+                PendingTextPrompt::RenameGroup { room_wxid } => {
+                    match self.wx.set_chatroom_name(&wxid, &room_wxid, text.trim()).await {
+                        Ok(()) => format!("已修改群实际名称为：<b>{}</b>", escape_html(text.trim())),
+                        Err(e) => format!("修改群实际名称失败：{}", escape_html(&e.to_string())),
+                    }
+                }
+                PendingTextPrompt::RemarkGroup { room_wxid } => {
+                    match self.wx.set_chatroom_remarks(&wxid, &room_wxid, text.trim()).await {
+                        Ok(()) => format!("已修改群备注为：<b>{}</b>", escape_html(text.trim())),
+                        Err(e) => format!("修改群备注失败：{}", escape_html(&e.to_string())),
+                    }
+                }
+                PendingTextPrompt::MyGroupNickname { room_wxid } => {
+                    match self.wx.set_chatroom_nickname(&wxid, &room_wxid, text.trim()).await {
+                        Ok(()) => format!("已修改我的群昵称为：<b>{}</b>", escape_html(text.trim())),
+                        Err(e) => format!("修改我的群昵称失败：{}", escape_html(&e.to_string())),
+                    }
+                }
+                PendingTextPrompt::RemarkFriend { target_wxid } => {
+                    match self.wx.set_friend_remark(&wxid, &target_wxid, text.trim()).await {
+                        Ok(()) => format!("已修改好友备注为：<b>{}</b>", escape_html(text.trim())),
+                        Err(e) => format!("修改好友备注失败：{}", escape_html(&e.to_string())),
+                    }
+                }
+            };
+            let _ = self
+                .tg
+                .send_message(
+                    msg.chat.id,
+                    &reply,
+                    &SendOptions {
+                        topic_id: msg.message_thread_id,
+                        reply_to_message_id: Some(msg.message_id),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            return;
+        }
+
+        // Reset consecutive-sender streak when owner replies from Telegram
+        self.sender_streak.reset(msg.chat.id, msg.message_thread_id);
+
         let send_result = if let Some(text) = msg.text.as_deref() {
-            self.wx.send_text(&wxid, &binding.wxid, text, "").await
+            // Check pending @ mention selection
+            let pending_at = self
+                .interactions
+                .lock()
+                .await
+                .pending_mentions
+                .remove(&(msg.chat.id, msg.message_thread_id));
+            if let Some(at) = pending_at {
+                let prefix = at
+                    .at_labels
+                    .iter()
+                    .map(|n| format!("@{n}\u{2005}"))
+                    .collect::<Vec<_>>()
+                    .join("");
+                let full_text = format!("{prefix}{text}");
+                let at_csv = at.at_wxids.join(",");
+                self.wx
+                    .send_text(&wxid, &binding.wxid, &full_text, &at_csv)
+                    .await
+            } else if let Some(reply) = msg.reply_to_message.as_deref()
+                && let Ok(Some(link)) = self.store.find_link_by_tg(msg.chat.id, reply.message_id).await
+            {
+                // Native WeChat quote/reply (type=57)
+                let refer_content = reply
+                    .text
+                    .as_deref()
+                    .or(reply.caption.as_deref())
+                    .unwrap_or("[消息]");
+                self.wx
+                    .send_quote_reply(
+                        &wxid,
+                        &binding.wxid,
+                        text,
+                        &link.wx_msg_id,
+                        if link.wx_sender_id.is_empty() {
+                            &binding.wxid
+                        } else {
+                            &link.wx_sender_id
+                        },
+                        &binding.title,
+                        refer_content,
+                    )
+                    .await
+            } else {
+                self.wx.send_text(&wxid, &binding.wxid, text, "").await
+            }
+        } else if let Some(venue) = &msg.venue {
+            self.wx
+                .share_location(
+                    &wxid,
+                    &binding.wxid,
+                    venue.location.latitude,
+                    venue.location.longitude,
+                    &venue.title,
+                    &venue.address,
+                )
+                .await
+        } else if let Some(loc) = &msg.location {
+            self.wx
+                .share_location(&wxid, &binding.wxid, loc.latitude, loc.longitude, "位置", "")
+                .await
         } else if let Some(photos) = &msg.photo
             && let Some(best) = photos.last()
         {
@@ -1164,7 +1947,10 @@ impl Bridge {
                 .download_tg_media(msg.chat.id, msg.message_id, &best.file_id, best.file_size, "photo.jpg")
                 .await
             {
-                Ok((_, bytes)) => self.wx.send_image(&wxid, &binding.wxid, &bytes).await,
+                Ok((name, bytes)) => {
+                    let padded = pad_small_image_for_wechat(&bytes, &name).unwrap_or(bytes);
+                    self.wx.send_image(&wxid, &binding.wxid, &padded).await
+                }
                 Err(e) => Err(e),
             }
         } else if let Some(voice) = &msg.voice {
@@ -1186,6 +1972,61 @@ impl Bridge {
                     }
                     Err(e) => Err(e),
                 },
+                Err(e) => Err(e),
+            }
+        } else if let Some(video) = &msg.video {
+            let fname = video.file_name.as_deref().unwrap_or("video.mp4");
+            match self
+                .download_tg_media(msg.chat.id, msg.message_id, &video.file_id, video.file_size, fname)
+                .await
+            {
+                Ok((_, bytes)) => {
+                    let thumb = self
+                        .media
+                        .extract_video_thumbnail_jpeg(&bytes)
+                        .await
+                        .unwrap_or_default();
+                    self.wx
+                        .send_video(&wxid, &binding.wxid, &bytes, &thumb, video.duration.max(1))
+                        .await
+                }
+                Err(e) => Err(e),
+            }
+        } else if let Some(anim) = &msg.animation {
+            let fname = anim.file_name.as_deref().unwrap_or("anim.mp4");
+            match self
+                .download_tg_media(msg.chat.id, msg.message_id, &anim.file_id, anim.file_size, fname)
+                .await
+            {
+                Ok((_, bytes)) => match self.media.sticker_to_gif(&bytes, "mp4").await {
+                    Ok(gif) => self.wx.send_image(&wxid, &binding.wxid, &gif).await,
+                    Err(_) => self.wx.send_file(&wxid, &binding.wxid, fname, bytes).await,
+                },
+                Err(e) => Err(e),
+            }
+        } else if let Some(sticker) = &msg.sticker {
+            let ext = if sticker.is_video {
+                "webm"
+            } else if sticker.is_animated {
+                "tgs"
+            } else {
+                "webp"
+            };
+            let fname = format!("sticker.{ext}");
+            match self
+                .download_tg_media(msg.chat.id, msg.message_id, &sticker.file_id, sticker.file_size, &fname)
+                .await
+            {
+                Ok((_, bytes)) => {
+                    if ext == "webm" || ext == "webp" {
+                        match self.media.sticker_to_gif(&bytes, ext).await {
+                            Ok(gif) => self.wx.send_image(&wxid, &binding.wxid, &gif).await,
+                            Err(_) => self.wx.send_image(&wxid, &binding.wxid, &bytes).await,
+                        }
+                    } else {
+                        self.wx.send_file(&wxid, &binding.wxid, &fname, bytes).await
+                    }
+                }
                 Err(e) => Err(e),
             }
         } else if let Some(doc) = &msg.document {
@@ -1216,9 +2057,9 @@ impl Bridge {
                     let _ = self
                         .store
                         .save_message_link(&MessageLink {
-                            wx_msg_id: receipt.new_msg_id,
-                            wx_conversation_id: binding.wxid,
-                            wx_sender_id: wxid,
+                            wx_msg_id: receipt.new_msg_id.clone(),
+                            wx_conversation_id: binding.wxid.clone(),
+                            wx_sender_id: wxid.clone(),
                             wx_client_msg_id: receipt.client_msg_id,
                             tg_chat_id: msg.chat.id,
                             tg_topic_id: msg.message_thread_id,
@@ -1226,6 +2067,36 @@ impl Bridge {
                             created_at: Utc::now().timestamp(),
                         })
                         .await;
+                }
+                // Mirror outgoing TG->WeChat text into WebUI inbox & live SSE stream
+                if let Some(body) = msg.text.as_deref() {
+                    let mut row = InboxMessage {
+                        id: 0,
+                        request_id: None,
+                        wxid: binding.wxid.clone(),
+                        remote_id: (!receipt.new_msg_id.is_empty()).then_some(receipt.new_msg_id),
+                        sender_id: Some(wxid),
+                        sender_name: Some("我".into()),
+                        body: body.to_string(),
+                        direction: "outgoing".into(),
+                        msg_type: Some("text".into()),
+                        status: "sent".into(),
+                        timestamp: Utc::now().timestamp_millis(),
+                        attachment_id: None,
+                        telegram_status: Some("sent".into()),
+                        source: Some("telegram".into()),
+                        details: None,
+                        body_format: None,
+                        hidden: 0,
+                        revoke_status: None,
+                        revoked_at: None,
+                    };
+                    if let Ok(id) = self.store.insert_inbox_message(&row).await {
+                        row.id = id;
+                        if let Some(wui) = &self.webui_state {
+                            wui.publish_event(WebUiEvent::Message { message: row });
+                        }
+                    }
                 }
             }
             Err(err) => {
@@ -1238,11 +2109,405 @@ impl Bridge {
                         &SendOptions {
                             topic_id: msg.message_thread_id,
                             reply_to_message_id: Some(msg.message_id),
+                            ..Default::default()
                         },
                     )
                     .await;
             }
         }
+    }
+
+    pub async fn handle_callback_query(self: &Arc<Self>, cb: TgCallbackQuery) {
+        if self.cfg.tg_owner_id != 0 && cb.from.id != self.cfg.tg_owner_id {
+            let _ = self.tg.answer_callback_query(&cb.id, Some("无权限"), true).await;
+            return;
+        }
+        let data = cb.data.as_deref().unwrap_or("");
+        let msg = cb.message.as_ref();
+
+        // 1. Settings toggles (`cfg:<field>`)
+        if let Some(key) = data.strip_prefix("cfg:") {
+            let mut cfg = self.runtime_cfg.write().await;
+            if let Some(label) = apply_settings_toggle(&mut cfg, key) {
+                set_bot_ui_emoji_enabled(cfg.bot_ui_emoji);
+                let snapshot = cfg.clone();
+                drop(cfg);
+                let _ = self.store.save_v6_bot_config(&snapshot).await;
+                let kb = render_settings_keyboard(&snapshot);
+                if let Some(m) = msg {
+                    let _ = self
+                        .tg
+                        .edit_message_reply_markup(m.chat.id, m.message_id, Some(&kb))
+                        .await;
+                }
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some(&format!("已更新：{label}")), false)
+                    .await;
+                return;
+            }
+        }
+
+        // 2. Red Packet open (`rp:<token>`)
+        if let Some(tok) = data.strip_prefix("rp:") {
+            let action = self.interactions.lock().await.callbacks.get(tok).cloned();
+            if let Some(PendingCallbackAction::RedPacket {
+                native_url,
+                scene_id,
+                wishing,
+            }) = action
+            {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.answer_callback_query(&cb.id, Some("微信未登录"), true).await;
+                    return;
+                };
+                match self.wx.open_hong_bao(&wxid, &native_url, &scene_id).await {
+                    Ok(res) => {
+                        let summary = res
+                            .get("receiveAmount")
+                            .and_then(|v| v.as_i64())
+                            .map(|fen| format!("已领取 ¥{:.2}", fen as f64 / 100.0))
+                            .unwrap_or_else(|| "红包已拆开".into());
+                        let _ = self.tg.answer_callback_query(&cb.id, Some(&summary), true).await;
+                        if let Some(m) = msg {
+                            let _ = self
+                                .tg
+                                .edit_message_reply_markup(
+                                    m.chat.id,
+                                    m.message_id,
+                                    Some(&InlineKeyboardMarkup::single_row(vec![
+                                        InlineButton::callback(format!("已拆 · {summary}"), "noop"),
+                                    ])),
+                                )
+                                .await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .tg
+                            .answer_callback_query(
+                                &cb.id,
+                                Some(&format!("{wishing}：{e}")),
+                                true,
+                            )
+                            .await;
+                    }
+                }
+                return;
+            }
+        }
+
+        // 3. Friend Request accept (`fr:<token>`)
+        if let Some(tok) = data.strip_prefix("fr:") {
+            let action = self.interactions.lock().await.callbacks.remove(tok);
+            if let Some(PendingCallbackAction::FriendRequest {
+                encrypt_username,
+                ticket,
+                scene,
+                nickname,
+            }) = action
+            {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.answer_callback_query(&cb.id, Some("微信未登录"), true).await;
+                    return;
+                };
+                match self
+                    .wx
+                    .pass_friend_verify(&wxid, &encrypt_username, &ticket, scene)
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = self
+                            .tg
+                            .answer_callback_query(
+                                &cb.id,
+                                Some(&format!("已同意 {nickname} 的好友申请")),
+                                false,
+                            )
+                            .await;
+                        if let Some(m) = msg {
+                            let _ = self.tg.edit_message_reply_markup(m.chat.id, m.message_id, None).await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .tg
+                            .answer_callback_query(&cb.id, Some(&format!("同意失败：{e}")), true)
+                            .await;
+                    }
+                }
+                return;
+            }
+        }
+
+        // 4. Group management prompts (`gm:rename|remark|nick:<room_wxid>`)
+        if let Some(rest) = data.strip_prefix("gm:")
+            && let Some((action, room_wxid)) = rest.split_once(':')
+            && let Some(m) = msg
+        {
+            let (prompt, hint) = match action {
+                "rename" => (
+                    PendingTextPrompt::RenameGroup { room_wxid: room_wxid.into() },
+                    "请直接发送新的<b>群实际名称</b>（发送 /cancel 取消）：",
+                ),
+                "remark" => (
+                    PendingTextPrompt::RemarkGroup { room_wxid: room_wxid.into() },
+                    "请直接发送新的<b>群备注</b>（仅自己可见，发送 /cancel 取消）：",
+                ),
+                "nick" => (
+                    PendingTextPrompt::MyGroupNickname { room_wxid: room_wxid.into() },
+                    "请直接发送你在本群的新<b>群昵称</b>（发送 /cancel 取消）：",
+                ),
+                "fremark" => (
+                    PendingTextPrompt::RemarkFriend { target_wxid: room_wxid.into() },
+                    "请直接发送新的<b>好友备注</b>（发送 /cancel 取消）：",
+                ),
+                _ => {
+                    let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+                    return;
+                }
+            };
+            self.interactions
+                .lock()
+                .await
+                .pending_prompts
+                .insert((m.chat.id, m.message_thread_id), prompt);
+            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            let _ = self
+                .tg
+                .send_message(
+                    m.chat.id,
+                    hint,
+                    &SendOptions {
+                        topic_id: m.message_thread_id,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            return;
+        }
+
+        // 5. Group @ multi-select callbacks (`atm:`, `ata:`, `atg:`, `atx:`)
+        if let Some(rest) = data.strip_prefix("atm:")
+            && let Some((tok, idx_str)) = rest.split_once(':')
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            let rendered = {
+                let mut guard = self.interactions.lock().await;
+                if let Some(PendingCallbackAction::MentionSelect {
+                    members,
+                    selected,
+                    notify_all,
+                    ..
+                }) = guard.callbacks.get_mut(tok)
+                {
+                    *notify_all = false;
+                    if !selected.remove(&idx) {
+                        selected.insert(idx);
+                    }
+                    Some(render_mention_keyboard(tok, members, selected, *notify_all))
+                } else {
+                    None
+                }
+            };
+            if let (Some((text, kb)), Some(m)) = (rendered, msg) {
+                let _ = self
+                    .tg
+                    .edit_message_text(
+                        m.chat.id,
+                        m.message_id,
+                        &text,
+                        &SendOptions {
+                            reply_markup: Some(kb),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            return;
+        }
+        if let Some(tok) = data.strip_prefix("ata:") {
+            let rendered = {
+                let mut guard = self.interactions.lock().await;
+                if let Some(PendingCallbackAction::MentionSelect {
+                    members,
+                    selected,
+                    notify_all,
+                    ..
+                }) = guard.callbacks.get_mut(tok)
+                {
+                    *notify_all = !*notify_all;
+                    if *notify_all {
+                        selected.clear();
+                    }
+                    Some(render_mention_keyboard(tok, members, selected, *notify_all))
+                } else {
+                    None
+                }
+            };
+            if let (Some((text, kb)), Some(m)) = (rendered, msg) {
+                let _ = self
+                    .tg
+                    .edit_message_text(
+                        m.chat.id,
+                        m.message_id,
+                        &text,
+                        &SendOptions {
+                            reply_markup: Some(kb),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            return;
+        }
+        if let Some(tok) = data.strip_prefix("atg:") {
+            let mut guard = self.interactions.lock().await;
+            if let Some(PendingCallbackAction::MentionSelect {
+                chat_id,
+                topic_id,
+                members,
+                selected,
+                notify_all,
+                ..
+            }) = guard.callbacks.remove(tok)
+            {
+                let (at_wxids, at_labels) = if notify_all {
+                    (vec!["notify@all".to_string()], vec!["所有人".to_string()])
+                } else {
+                    let mut ids = Vec::new();
+                    let mut labels = Vec::new();
+                    for idx in selected {
+                        if let Some((w, n)) = members.get(idx) {
+                            ids.push(w.clone());
+                            labels.push(n.clone());
+                        }
+                    }
+                    (ids, labels)
+                };
+                let preview = at_labels
+                    .iter()
+                    .map(|n| format!("@{}", escape_html(n)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                guard.pending_mentions.insert(
+                    (chat_id, topic_id),
+                    PendingMentionSend { at_wxids, at_labels },
+                );
+                drop(guard);
+                if let Some(m) = msg {
+                    let _ = self
+                        .tg
+                        .edit_message_text(
+                            m.chat.id,
+                            m.message_id,
+                            &format!("已选定 <b>{preview}</b>，请直接发送消息内容（发送 /cancel 取消）。"),
+                            &SendOptions::default(),
+                        )
+                        .await;
+                }
+                let _ = self.tg.answer_callback_query(&cb.id, Some("请直接输入消息发送"), false).await;
+                return;
+            }
+        }
+        if let Some(tok) = data.strip_prefix("atx:") {
+            self.interactions.lock().await.callbacks.remove(tok);
+            if let Some(m) = msg {
+                let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
+            }
+            let _ = self.tg.answer_callback_query(&cb.id, Some("已取消"), false).await;
+            return;
+        }
+
+        let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+    }
+
+    /// Handles `@bot #` (list recent rooms) and `@bot #<index>` (list room members) inline queries.
+    pub async fn handle_inline_query(self: &Arc<Self>, iq: TgInlineQuery) {
+        if self.cfg.tg_owner_id != 0 && iq.from.id != self.cfg.tg_owner_id {
+            let _ = self.tg.answer_inline_query(&iq.id, &[], 5, true).await;
+            return;
+        }
+        let q = iq.query.trim();
+        let mut results: Vec<InlineQueryResultArticle> = Vec::new();
+
+        if let Some(rest) = q.strip_prefix('#') {
+            let rooms = self.store.list_rooms(None, 30).await.unwrap_or_default();
+            if let Some((idx_part, filter)) = rest
+                .split_once(char::is_whitespace)
+                .or(Some((rest, "")))
+                && let Ok(num) = idx_part.parse::<usize>()
+                && num >= 1
+                && let Some(room) = rooms.get(num - 1)
+            {
+                let members = self
+                    .store
+                    .list_room_members(&room.chatroom_id)
+                    .await
+                    .unwrap_or_default();
+                let filter_lower = filter.trim().to_ascii_lowercase();
+                for (i, m) in members.iter().enumerate() {
+                    let name = m.best_name();
+                    if !filter_lower.is_empty()
+                        && !name.to_ascii_lowercase().contains(&filter_lower)
+                    {
+                        continue;
+                    }
+                    results.push(InlineQueryResultArticle {
+                        id: format!("m_{i}"),
+                        title: format!("@{name}"),
+                        description: Some(room.display_name().to_string()),
+                        message_text_html: format!("@{}", escape_html(name)),
+                        reply_markup: None,
+                    });
+                    if results.len() >= 25 {
+                        break;
+                    }
+                }
+            } else {
+                let kw = rest.trim().to_ascii_lowercase();
+                for (i, r) in rooms.iter().enumerate() {
+                    let title = r.display_name();
+                    if !kw.is_empty() && !title.to_ascii_lowercase().contains(&kw) {
+                        continue;
+                    }
+                    results.push(InlineQueryResultArticle {
+                        id: format!("r_{i}"),
+                        title: format!("#{} {}", i + 1, title),
+                        description: Some(format!("{} 位成员", r.member_count)),
+                        message_text_html: format!("<b>{}</b>", escape_html(title)),
+                        reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
+                            InlineButton::switch_inline_current(
+                                "选择群成员",
+                                format!("#{} ", i + 1),
+                            ),
+                        ])),
+                    });
+                    if results.len() >= 20 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let rooms = self
+                .store
+                .list_rooms((!q.is_empty()).then_some(q), 15)
+                .await
+                .unwrap_or_default();
+            for (i, r) in rooms.iter().enumerate() {
+                results.push(InlineQueryResultArticle {
+                    id: format!("q_{i}"),
+                    title: r.display_name().to_string(),
+                    description: Some(r.chatroom_id.clone()),
+                    message_text_html: format!("<b>{}</b>", escape_html(r.display_name())),
+                    reply_markup: None,
+                });
+            }
+        }
+
+        let _ = self.tg.answer_inline_query(&iq.id, &results, 5, true).await;
     }
 
     async fn handle_command(self: &Arc<Self>, msg: &TgMessage, raw: &str) {
@@ -1257,27 +2522,271 @@ impl Bridge {
         let opts = SendOptions {
             topic_id: msg.message_thread_id,
             reply_to_message_id: Some(msg.message_id),
+            ..Default::default()
         };
 
         let reply_text = match cmd {
             "/start" | "/help" => {
-                "<b>wechat2tg-rs (v6 Rust 重构版)</b>\n\n\
+                "<b>wechat2tg-rs</b>\n\n\
+                 <b>常用命令</b>\n\
+                 /status — 查看微信 + Telegram MTProto 运行状态\n\
+                 /settings — 程序设置（动态生效）\n\
+                 /sync — 同步微信联系人、群组与群成员信息\n\
+                 /info — 查看并管理当前群或联系人（改群名/备注/群昵称）\n\
+                 /at — 在绑定群聊中多选 @ 成员\n\
+                 /cancel — 取消当前待输入操作\n\n\
                  <b>微信与会话</b>\n\
-                 • /login — 获取微信扫码二维码\n\
-                 • /status — 查看微信 + Telegram Bot/User MTProto 状态\n\
-                 • /contacts [关键词] — 查询联系人\n\
-                 • /rooms [关键词] — 查询微信群\n\
-                 • /bind &lt;wxid&gt; — 将当前聊天/话题绑定到指定微信会话\n\
-                 • /unbind [delete] — 解绑当前会话（加 delete 同步退出/删除 TG 群）\n\
-                 • /forwardothers &lt;on|off&gt; — 开关转发群内他人消息到微信\n\n\
-                 <b>Telegram API (MTProto)</b>\n\
-                 • /tglogin &lt;手机号&gt; — 登录 Telegram 个人账号（如 +86138...）\n\
-                 • /tgcode &lt;验证码&gt; — 提交 Telegram 登录验证码\n\
-                 • /tg2fa &lt;密码&gt; — 提交 Telegram 两步验证密码\n\
-                 • /tglogout — 退出并清除 Telegram User 会话\n\
-                 • /creategroup &lt;wxid&gt; — 自动创建独立 TG 群并绑定\n\
-                 • /createforum [名称] — 创建公众号/话题 Forum 超级群"
+                 /login — 获取微信扫码登录二维码\n\
+                 /contacts [关键词] — 查询联系人\n\
+                 /rooms [关键词] — 查询微信群\n\
+                 /bind &lt;wxid&gt; — 绑定当前会话\n\
+                 /unbind [delete] — 解绑当前会话\n\
+                 /forwardothers &lt;on|off&gt; — 转发群内他人消息到微信\n\
+                 /blacklist [add|del|list] — 黑名单管理\n\
+                 /moments — 查看最近朋友圈动态\n\
+                 /qrcode — 获取我的微信二维码\n\n\
+                 <b>Telegram MTProto</b>\n\
+                 /tglogin &lt;手机号&gt; / /tgcode / /tg2fa / /tglogout\n\
+                 /creategroup &lt;wxid&gt; / /createforum [名称]"
                     .to_string()
+            }
+            "/cancel" => {
+                let mut g = self.interactions.lock().await;
+                g.pending_mentions.remove(&(msg.chat.id, msg.message_thread_id));
+                g.pending_prompts.remove(&(msg.chat.id, msg.message_thread_id));
+                "已取消当前操作。".into()
+            }
+            "/settings" => {
+                let cfg = self.runtime_cfg.read().await.clone();
+                let kb = render_settings_keyboard(&cfg);
+                let _ = self
+                    .tg
+                    .send_message(
+                        msg.chat.id,
+                        "<b>程序设置</b>",
+                        &SendOptions {
+                            topic_id: msg.message_thread_id,
+                            reply_markup: Some(kb),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                return;
+            }
+            "/sync" => {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.send_message(msg.chat.id, "微信未登录，无法同步。", &opts).await;
+                    return;
+                };
+                self.spawn_background_directory_sync(wxid);
+                "已启动微信通讯录、群组与群成员同步（含企业微信 @openim 兼容）。".into()
+            }
+            "/info" => {
+                let Ok(Some(b)) = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await
+                else {
+                    let _ = self
+                        .tg
+                        .send_message(msg.chat.id, "当前会话尚未绑定微信对象。", &opts)
+                        .await;
+                    return;
+                };
+                if b.is_room {
+                    let members = self
+                        .store
+                        .list_room_members(&b.wxid)
+                        .await
+                        .unwrap_or_default();
+                    let preview: Vec<String> = members
+                        .iter()
+                        .take(30)
+                        .enumerate()
+                        .map(|(i, m)| format!("{}. {}", i + 1, escape_html(m.best_name())))
+                        .collect();
+                    let body = format!(
+                        "<b>{}</b>\n<code>{}</code>\n群成员（共 {} 人）：\n{}",
+                        escape_html(&b.title),
+                        escape_html(&b.wxid),
+                        members.len(),
+                        if preview.is_empty() {
+                            "暂无缓存，请执行 /sync 同步".into()
+                        } else {
+                            preview.join("  ")
+                        }
+                    );
+                    let kb = InlineKeyboardMarkup {
+                        rows: vec![vec![
+                            InlineButton::callback("修改群名称", format!("gm:rename:{}", b.wxid)),
+                            InlineButton::callback("修改群备注", format!("gm:remark:{}", b.wxid)),
+                            InlineButton::callback("我的群昵称", format!("gm:nick:{}", b.wxid)),
+                        ]],
+                    };
+                    let _ = self
+                        .tg
+                        .send_message(
+                            msg.chat.id,
+                            &body,
+                            &SendOptions {
+                                topic_id: msg.message_thread_id,
+                                reply_markup: Some(kb),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                } else {
+                    let body = format!(
+                        "<b>{}</b>\n<code>{}</code>",
+                        escape_html(&b.title),
+                        escape_html(&b.wxid)
+                    );
+                    let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
+                        "修改好友备注",
+                        format!("gm:fremark:{}", b.wxid),
+                    )]);
+                    let _ = self
+                        .tg
+                        .send_message(
+                            msg.chat.id,
+                            &body,
+                            &SendOptions {
+                                topic_id: msg.message_thread_id,
+                                reply_markup: Some(kb),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
+                return;
+            }
+            "/at" => {
+                let Ok(Some(b)) = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await
+                else {
+                    let _ = self
+                        .tg
+                        .send_message(msg.chat.id, "当前会话尚未绑定微信群。", &opts)
+                        .await;
+                    return;
+                };
+                if !b.is_room {
+                    let _ = self
+                        .tg
+                        .send_message(msg.chat.id, "仅微信群聊支持 @ 成员。", &opts)
+                        .await;
+                    return;
+                }
+                let members: Vec<(String, String)> = self
+                    .store
+                    .list_room_members(&b.wxid)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| {
+                        let name = m.best_name().to_string();
+                        (m.wxid, name)
+                    })
+                    .collect();
+                let token = self.interactions.lock().await.register_callback(
+                    PendingCallbackAction::MentionSelect {
+                        chat_id: msg.chat.id,
+                        topic_id: msg.message_thread_id,
+                        wx_room_id: b.wxid.clone(),
+                        members: members.clone(),
+                        selected: HashSet::new(),
+                        notify_all: false,
+                    },
+                );
+                let (text, kb) = render_mention_keyboard(&token, &members, &HashSet::new(), false);
+                let _ = self
+                    .tg
+                    .send_message(
+                        msg.chat.id,
+                        &text,
+                        &SendOptions {
+                            topic_id: msg.message_thread_id,
+                            reply_markup: Some(kb),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                return;
+            }
+            "/blacklist" => {
+                let mut sub = arg.splitn(2, char::is_whitespace);
+                let action = sub.next().unwrap_or("");
+                let target = sub.next().unwrap_or("").trim();
+                match action {
+                    "add" if !target.is_empty() => {
+                        let now = Utc::now().timestamp_millis();
+                        let _ = self
+                            .store
+                            .upsert_blacklist(&BlacklistEntry {
+                                wxid: target.to_string(),
+                                name: target.to_string(),
+                                kind: i32::from(target.ends_with("@chatroom")),
+                                note: String::new(),
+                                source: "telegram".into(),
+                                created_at: now,
+                                updated_at: now,
+                            })
+                            .await;
+                        format!("已加入黑名单：<code>{}</code>", escape_html(target))
+                    }
+                    "del" | "remove" if !target.is_empty() => {
+                        let _ = self.store.delete_blacklist(target).await;
+                        format!("已移出黑名单：<code>{}</code>", escape_html(target))
+                    }
+                    _ => {
+                        let list = self.store.list_blacklist().await.unwrap_or_default();
+                        if list.is_empty() {
+                            "黑名单为空。\n用法：<code>/blacklist add wxid</code> 或 <code>/blacklist del wxid</code>".into()
+                        } else {
+                            let lines: Vec<String> = list
+                                .iter()
+                                .map(|b| format!("• {} (<code>{}</code>)", escape_html(&b.name), escape_html(&b.wxid)))
+                                .collect();
+                            format!("<b>黑名单（{}）</b>\n{}", list.len(), lines.join("\n"))
+                        }
+                    }
+                }
+            }
+            "/moments" => {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.send_message(msg.chat.id, "微信未登录。", &opts).await;
+                    return;
+                };
+                match self.wx.get_moments_list(&wxid, "", 0).await {
+                    Ok(val) => {
+                        let items = val
+                            .get("ObjectList")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        format!("已拉取最近 <b>{items}</b> 条朋友圈动态。")
+                    }
+                    Err(e) => format!("拉取朋友圈失败：{}", escape_html(&e.to_string())),
+                }
+            }
+            "/qrcode" => {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.send_message(msg.chat.id, "微信未登录。", &opts).await;
+                    return;
+                };
+                match self.wx.get_user_qrcode(&wxid, 0).await {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        let _ = self
+                            .tg
+                            .send_photo(msg.chat.id, "wechat_qr.png", bytes, Some("我的微信二维码"), &opts)
+                            .await;
+                        return;
+                    }
+                    Ok(_) => "未获取到二维码图片。".into(),
+                    Err(e) => format!("获取微信二维码失败：{}", escape_html(&e.to_string())),
+                }
             }
             "/login" => {
                 if let Err(err) = self.start_qr_login(msg.chat.id).await {
@@ -1628,6 +3137,37 @@ impl Bridge {
     }
 }
 
+fn outbox_buttons_to_markup(rows: &[Vec<OutboxButton>]) -> Option<InlineKeyboardMarkup> {
+    let mapped: Vec<Vec<InlineButton>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .filter_map(|b| {
+                    let mut btn = if let Some(ref cb) = b.callback_data {
+                        InlineButton::callback(&b.text, cb)
+                    } else if let Some(ref u) = b.url {
+                        InlineButton::url(&b.text, u)
+                    } else if let Some(ref c) = b.copy_text {
+                        InlineButton::copy_text(&b.text, c)
+                    } else {
+                        return None;
+                    };
+                    if let Some(ref st) = b.style {
+                        btn = btn.with_style(st);
+                    }
+                    Some(btn)
+                })
+                .collect()
+        })
+        .filter(|r: &Vec<InlineButton>| !r.is_empty())
+        .collect();
+    if mapped.is_empty() {
+        None
+    } else {
+        Some(InlineKeyboardMarkup { rows: mapped })
+    }
+}
+
 fn synthetic_tg_message(message_id: i32, chat_id: i64) -> TgMessage {
     TgMessage {
         message_id: i64::from(message_id),
@@ -1642,9 +3182,16 @@ fn synthetic_tg_message(message_id: i32, chat_id: i64) -> TgMessage {
         date: Utc::now().timestamp(),
         text: None,
         caption: None,
+        entities: None,
+        caption_entities: None,
         photo: None,
         voice: None,
+        video: None,
+        animation: None,
+        sticker: None,
         document: None,
+        location: None,
+        venue: None,
         reply_to_message: None,
     }
 }

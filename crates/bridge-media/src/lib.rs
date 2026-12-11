@@ -47,6 +47,88 @@ pub fn prepare_record_preview_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+/// Computes a 64-bit perceptual difference hash (dHash) of an avatar image so
+/// unchanged avatars skip redundant Telegram `EditChatPhoto` / `EditPhoto` calls.
+pub fn compute_avatar_dhash(raw: &[u8]) -> Result<String> {
+    let img = image::load_from_memory(raw).context("failed to decode avatar image")?;
+    let small = img.resize_exact(9, 8, FilterType::Triangle).to_luma8();
+    let mut hash = 0u64;
+    for y in 0..8 {
+        for x in 0..8 {
+            let left = small.get_pixel(x, y).0[0];
+            let right = small.get_pixel(x + 1, y).0[0];
+            if left > right {
+                hash |= 1u64 << (y * 8 + x);
+            }
+        }
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+/// Returns the Hamming distance between two 16-hex-char dHashes.
+pub fn dhash_distance(a: &str, b: &str) -> Option<u32> {
+    let ha = u64::from_str_radix(a.trim(), 16).ok()?;
+    let hb = u64::from_str_radix(b.trim(), 16).ok()?;
+    Some((ha ^ hb).count_ones())
+}
+
+/// Pads tiny (<100 KiB) PNG/JPEG images with an inert PNG `tEXt` chunk so WeChat Pad
+/// servers accept them without dropping or misclassifying as corrupted thumbnails.
+pub fn pad_small_image_for_wechat(raw: &[u8], file_name: &str) -> Result<Vec<u8>> {
+    const MIN_LEN: usize = 102 * 1024;
+    let lower = file_name.to_ascii_lowercase();
+    if raw.len() >= MIN_LEN
+        || !(lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg"))
+    {
+        return Ok(raw.to_vec());
+    }
+    let img = image::load_from_memory(raw).context("failed to decode small image")?;
+    let rgba = img.to_rgba8();
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png).write_image(
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        ColorType::Rgba8.into(),
+    )?;
+    if png.len() >= MIN_LEN {
+        return Ok(png);
+    }
+    // Append padding after IEND? Better: insert a valid ancillary tEXt chunk right before IEND (last 12 bytes).
+    if png.len() > 12 {
+        let pad_len = MIN_LEN.saturating_sub(png.len()) + 64;
+        let iend = png.split_off(png.len() - 12);
+        let mut chunk_data = b"Comment\0".to_vec();
+        chunk_data.resize(chunk_data.len() + pad_len, b'0');
+        let len_be = (chunk_data.len() as u32).to_be_bytes();
+        let mut crc_input = Vec::with_capacity(4 + chunk_data.len());
+        crc_input.extend_from_slice(b"tEXt");
+        crc_input.extend_from_slice(&chunk_data);
+        let crc = crc32_ieee(&crc_input).to_be_bytes();
+        png.extend_from_slice(&len_be);
+        png.extend_from_slice(b"tEXt");
+        png.extend_from_slice(&chunk_data);
+        png.extend_from_slice(&crc);
+        png.extend_from_slice(&iend);
+    }
+    Ok(png)
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
 #[derive(Clone)]
 pub struct MediaConverter {
     pub ffmpeg_bin: String,
@@ -164,6 +246,73 @@ impl MediaConverter {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         result
     }
+
+    /// Converts animated `.webm`, `.webp`, or `.mp4` stickers into a ≤1 MiB GIF suitable for WeChat.
+    pub async fn sticker_to_gif(&self, raw: &[u8], ext: &str) -> Result<Vec<u8>> {
+        let dir = temp_job_dir()?;
+        let clean_ext = ext.trim_start_matches('.').to_ascii_lowercase();
+        let input = dir.join(format!("in.{clean_ext}"));
+        let output = dir.join("out.gif");
+        tokio::fs::write(&input, raw).await?;
+
+        let status = tokio::time::timeout(
+            Duration::from_secs(45),
+            Command::new(&self.ffmpeg_bin)
+                .args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                ])
+                .arg(&input)
+                .args([
+                    "-vf",
+                    "fps=12,scale=240:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse",
+                    "-loop",
+                    "0",
+                ])
+                .arg(&output)
+                .status(),
+        )
+        .await
+        .context("ffmpeg sticker->gif timed out")??;
+
+        let res = if status.success() {
+            Ok(tokio::fs::read(&output).await?)
+        } else {
+            Err(anyhow::anyhow!("ffmpeg sticker->gif failed with {status}"))
+        };
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        res
+    }
+
+    /// Extracts a first-frame JPEG thumbnail from a video buffer (required by WeChat `/Msg/SendVideo`).
+    pub async fn extract_video_thumbnail_jpeg(&self, video_bytes: &[u8]) -> Result<Vec<u8>> {
+        let dir = temp_job_dir()?;
+        let input = dir.join("in.mp4");
+        let output = dir.join("thumb.jpg");
+        tokio::fs::write(&input, video_bytes).await?;
+
+        let status = tokio::time::timeout(
+            Duration::from_secs(20),
+            Command::new(&self.ffmpeg_bin)
+                .args(["-y", "-loglevel", "error", "-i"])
+                .arg(&input)
+                .args(["-vframes", "1", "-vf", "scale=320:-1", "-q:v", "4"])
+                .arg(&output)
+                .status(),
+        )
+        .await
+        .context("ffmpeg video thumbnail timed out")??;
+
+        let res = if status.success() {
+            Ok(tokio::fs::read(&output).await?)
+        } else {
+            Err(anyhow::anyhow!("ffmpeg video thumbnail failed with {status}"))
+        };
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        res
+    }
 }
 
 fn temp_job_dir() -> Result<PathBuf> {
@@ -182,6 +331,15 @@ mod tests {
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         let jpeg = prepare_record_preview_jpeg(&png)?;
         assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let h1 = compute_avatar_dhash(&png)?;
+        let h2 = compute_avatar_dhash(&jpeg)?;
+        assert_eq!(h1.len(), 16);
+        assert!(dhash_distance(&h1, &h2).unwrap() <= 4);
+
+        let padded = pad_small_image_for_wechat(&png, "tiny.png")?;
+        assert!(padded.len() >= 102 * 1024);
+        assert!(image::load_from_memory(&padded).is_ok());
         Ok(())
     }
 }

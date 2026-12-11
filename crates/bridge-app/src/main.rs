@@ -1,5 +1,6 @@
 mod bridge;
 mod config;
+mod interactions;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -159,7 +160,7 @@ async fn main() -> Result<()> {
     };
 
     // Coexist mode: mount decoupled WebUI HTTP server alongside Telegram bridge.
-    if cfg.webui_enabled {
+    let webui_state = if cfg.webui_enabled {
         let tg_port: Arc<dyn TelegramBridgePort> = Arc::new(AttachedTelegramPort {
             store: Arc::clone(&store),
             bot_id: me.id,
@@ -167,7 +168,7 @@ async fn main() -> Result<()> {
             bot_mtproto: bot_mtproto.clone(),
             user_mtproto: user_mtproto.clone(),
         });
-        let webui_state = WebUiState::new(
+        let state = WebUiState::new(
             Arc::clone(&store),
             Arc::new(wx.clone()),
             cfg.webui_token.clone(),
@@ -175,12 +176,16 @@ async fn main() -> Result<()> {
             Some(tg_port),
         );
         let bind_addr = cfg.webui_bind;
+        let state_bg = Arc::clone(&state);
         tokio::spawn(async move {
-            if let Err(err) = bridge_webui::serve(bind_addr, webui_state).await {
+            if let Err(err) = bridge_webui::serve(bind_addr, state_bg).await {
                 error!(%err, "WebUI HTTP server exited");
             }
         });
-    }
+        Some(state)
+    } else {
+        None
+    };
 
     let media = MediaConverter::new(
         cfg.ffmpeg_bin.clone(),
@@ -197,7 +202,9 @@ async fn main() -> Result<()> {
         bot_mtproto,
         user_mtproto,
         media,
+        webui_state,
     );
+    bridge.init_runtime_config().await;
     bridge.restore_or_prompt_login().await?;
 
     // 1. MTProto event consumer (Telegram message delete -> WeChat revoke, forward others)
@@ -268,6 +275,18 @@ async fn main() -> Result<()> {
                             let b = Arc::clone(&tg_bridge);
                             tokio::spawn(async move {
                                 b.handle_telegram_message(msg).await;
+                            });
+                        }
+                        if let Some(cb) = u.callback_query {
+                            let b = Arc::clone(&tg_bridge);
+                            tokio::spawn(async move {
+                                b.handle_callback_query(cb).await;
+                            });
+                        }
+                        if let Some(iq) = u.inline_query {
+                            let b = Arc::clone(&tg_bridge);
+                            tokio::spawn(async move {
+                                b.handle_inline_query(iq).await;
                             });
                         }
                     }

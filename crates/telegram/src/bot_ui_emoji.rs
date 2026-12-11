@@ -1,0 +1,143 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static BOT_UI_EMOJI_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn is_bot_ui_emoji_enabled() -> bool {
+    BOT_UI_EMOJI_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_bot_ui_emoji_enabled(enabled: bool) {
+    BOT_UI_EMOJI_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn bot_ui_prefix(prefix: &str) -> &str {
+    if is_bot_ui_emoji_enabled() {
+        prefix
+    } else {
+        ""
+    }
+}
+
+/// Strips Bot UI decorative / action emojis while preserving HTML tags, newlines,
+/// and the `✓` selection checkmark.
+pub fn strip_bot_ui_emojis(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_ui_emoji_char(ch) {
+            // Skip trailing variation selectors / ZWJ / keycap combiners
+            i += 1;
+            while i < chars.len() && is_emoji_modifier(chars[i]) {
+                i += 1;
+            }
+            // Skip a single following space if stripping left a leading/double space
+            if i < chars.len() && chars[i] == ' ' {
+                let prev = out.chars().last();
+                if prev.is_none() || matches!(prev, Some(' ' | '\n' | '>' | '「' | '(' | '（')) {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    // Trim trailing spaces before newlines or at end
+    out.lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Formats an inline button label according to the live `botUiEmoji` toggle,
+/// preserving user-owned contact/group name buttons (e.g. `atm:`, `dl:*:s:`, `us:<wxid>`).
+pub fn format_bot_ui_button_text(text: &str, callback_data: Option<&str>) -> String {
+    if is_bot_ui_emoji_enabled() {
+        return text.to_string();
+    }
+    if let Some(data) = callback_data
+        && is_entity_name_callback(data)
+    {
+        return text.to_string();
+    }
+    let stripped = strip_bot_ui_emojis(text);
+    if stripped.is_empty() {
+        text.to_string()
+    } else {
+        stripped
+    }
+}
+
+fn is_entity_name_callback(data: &str) -> bool {
+    if data.starts_with("atm:") {
+        return true;
+    }
+    if data.starts_with("dl:") && data.contains(":s:") {
+        return true;
+    }
+    if let Some(rest) = data.strip_prefix("us:")
+        && !rest.starts_with("page-")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_emoji_modifier(ch: char) -> bool {
+    matches!(ch, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}')
+}
+
+fn is_ui_emoji_char(ch: char) -> bool {
+    // Keep ✓ (U+2713) intentionally for multi-select checkmarks.
+    if ch == '\u{2713}' {
+        return false;
+    }
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1F300..=0x1FAFF
+            | 0x2600..=0x26FF
+            | 0x2700..=0x27BF
+            | 0x23E9..=0x23FA
+            | 0x232B
+            | 0x25B6
+            | 0x25C0
+            | 0x2B05..=0x2B07
+            | 0x2934..=0x2935
+            | 0x2194..=0x21AA
+            | 0x231A..=0x231B
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_ui_emojis_and_preserves_checkmark_and_entity_buttons() {
+        assert_eq!(strip_bot_ui_emojis("❌ 取消"), "取消");
+        assert_eq!(strip_bot_ui_emojis("➡️ 下一步（已选 2 人）"), "下一步（已选 2 人）");
+        assert_eq!(strip_bot_ui_emojis("🔗 打开页面"), "打开页面");
+        assert_eq!(strip_bot_ui_emojis("📋 复制地名"), "复制地名");
+        assert_eq!(strip_bot_ui_emojis("🧧 拆红包"), "拆红包");
+        assert_eq!(strip_bot_ui_emojis("✅ 接收转账 ¥12.34"), "接收转账 ¥12.34");
+        assert_eq!(strip_bot_ui_emojis("✓ 张三"), "✓ 张三");
+        assert_eq!(
+            strip_bot_ui_emojis("📄 <b>report.pdf</b>\n大小：<code>1.2 MiB</code>"),
+            "<b>report.pdf</b>\n大小：<code>1.2 MiB</code>"
+        );
+
+        set_bot_ui_emoji_enabled(false);
+        assert_eq!(format_bot_ui_button_text("❌ 取消", Some("atx:1")), "取消");
+        assert_eq!(format_bot_ui_button_text("🔗 打开页面", None), "打开页面");
+        assert_eq!(format_bot_ui_button_text("✓ 🔥张三", Some("atm:t1:0")), "✓ 🔥张三");
+        assert_eq!(format_bot_ui_button_text("🔥张三", Some("us:wxid_1")), "🔥张三");
+        assert_eq!(format_bot_ui_button_text("◀ 上一页", Some("us:page-1")), "上一页");
+        set_bot_ui_emoji_enabled(true);
+        assert_eq!(format_bot_ui_button_text("🔗 打开页面", None), "🔗 打开页面");
+    }
+}

@@ -641,6 +641,467 @@ impl WechatPadClient {
         }
         Ok(resp.bytes().await?.to_vec())
     }
+
+    /// Sends a raw AppMsg XML payload (`/Msg/SendApp`), used for quote/reply (`type=57`) and cards.
+    pub async fn send_app_xml(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        xml: &str,
+        app_type: i32,
+    ) -> Result<SendReceipt> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Msg/SendApp"))
+            .json(&json!({
+                "Wxid": wxid,
+                "ToWxid": to_wxid,
+                "Xml": xml,
+                "Type": app_type
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("SendApp failed ({}): {}", resp.code, resp.message);
+        }
+        if let Some(d) = resp.data
+            && let Ok(receipt) = serde_json::from_value::<SendReceipt>(d)
+        {
+            return Ok(receipt);
+        }
+        Ok(SendReceipt::default())
+    }
+
+    /// Sends a WeChat native quote/reply (`type=57` AppMsg XML).
+    pub async fn send_quote_reply(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        text: &str,
+        refer_svrid: &str,
+        refer_from_usr: &str,
+        refer_display_name: &str,
+        refer_content: &str,
+    ) -> Result<SendReceipt> {
+        let esc = bridge_core::escape_html;
+        let xml = format!(
+            "<appmsg appid=\"\" sdkver=\"0\"><title>{}</title><type>57</type><refermsg><type>1</type><svrid>{}</svrid><fromusr>{}</fromusr><chatusr>{}</chatusr><displayname>{}</displayname><content>{}</content></refermsg></appmsg>",
+            esc(text),
+            esc(refer_svrid),
+            esc(refer_from_usr),
+            esc(refer_from_usr),
+            esc(refer_display_name),
+            esc(refer_content),
+        );
+        self.send_app_xml(wxid, to_wxid, &xml, 57).await
+    }
+
+    /// Sends a video message (`/Msg/SendVideo`).
+    pub async fn send_video(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        video_bytes: &[u8],
+        thumb_jpeg: &[u8],
+        play_length_sec: u32,
+    ) -> Result<SendReceipt> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Msg/SendVideo"))
+            .timeout(Duration::from_secs(120))
+            .json(&json!({
+                "Wxid": wxid,
+                "ToWxid": to_wxid,
+                "Base64": B64.encode(video_bytes),
+                "ImageBase64": B64.encode(thumb_jpeg),
+                "PlayLength": play_length_sec.max(1)
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("SendVideo failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(SendReceipt::default())
+    }
+
+    /// Sends an animated GIF/sticker emoji (`/Msg/SendEmoji`).
+    pub async fn send_emoji(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        md5: &str,
+        total_len: usize,
+    ) -> Result<SendReceipt> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Msg/SendEmoji"))
+            .json(&json!({
+                "Wxid": wxid,
+                "ToWxid": to_wxid,
+                "Md5": md5,
+                "TotalLen": total_len
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("SendEmoji failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(SendReceipt::default())
+    }
+
+    /// Sends a location message (`/Msg/ShareLocation`).
+    pub async fn share_location(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        latitude: f64,
+        longitude: f64,
+        title: &str,
+        address: &str,
+    ) -> Result<SendReceipt> {
+        let (gcj_lat, gcj_lon) = bridge_core::wgs84_to_gcj02(latitude, longitude);
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Msg/ShareLocation"))
+            .json(&json!({
+                "Wxid": wxid,
+                "ToWxid": to_wxid,
+                "Latitude": gcj_lat,
+                "Longitude": gcj_lon,
+                "Title": title,
+                "Address": address,
+                "Label": address,
+                "Poiname": title
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("ShareLocation failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(SendReceipt::default())
+    }
+
+    /// Downloads a WeChat video message (`/Tools/DownloadVideo`).
+    pub async fn download_video(
+        &self,
+        wxid: &str,
+        from_wxid: &str,
+        msg_id: i64,
+        total_len: u64,
+    ) -> Result<Vec<u8>> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Tools/DownloadVideo"))
+            .timeout(Duration::from_secs(90))
+            .json(&json!({
+                "Wxid": wxid,
+                "ToWxid": from_wxid,
+                "MsgId": msg_id,
+                "DataLen": total_len,
+                "CompressType": 0,
+                "Section": { "DataLen": total_len.max(65536), "StartPos": 0 }
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        extract_base64_payload(&resp, &["Data/buffer", "buffer", "Base64", "Data"])
+    }
+
+    /// Downloads a WeChat file attachment (`/Tools/DownloadFileMessage`).
+    pub async fn download_file_message(
+        &self,
+        wxid: &str,
+        attach_id: &str,
+        total_len: u64,
+    ) -> Result<Vec<u8>> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Tools/DownloadFileMessage"))
+            .timeout(Duration::from_secs(90))
+            .json(&json!({
+                "Wxid": wxid,
+                "AttachId": attach_id,
+                "DataLen": total_len,
+                "Section": { "DataLen": total_len.max(65536), "StartPos": 0 }
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        extract_base64_payload(&resp, &["Data/buffer", "buffer", "Base64", "Data"])
+    }
+
+    /// Downloads a WeChat sticker/emoji via `/Tools/EmojiDownload` or CDN URL fallback.
+    pub async fn download_emoji(
+        &self,
+        wxid: &str,
+        md5: &str,
+        cdn_url: &str,
+    ) -> Result<Vec<u8>> {
+        if !cdn_url.trim().is_empty()
+            && let Ok(bytes) = self.download_url_bytes(cdn_url).await
+            && !bytes.is_empty()
+        {
+            return Ok(bytes);
+        }
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Tools/EmojiDownload"))
+            .timeout(Duration::from_secs(30))
+            .json(&json!({ "Wxid": wxid, "Md5": md5 }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        extract_base64_payload(&resp, &["Data/buffer", "buffer", "Base64", "Data"])
+    }
+
+    /// Modifies a friend's remark (`/Friend/SetRemarks`).
+    pub async fn set_friend_remark(
+        &self,
+        wxid: &str,
+        target_wxid: &str,
+        remark: &str,
+    ) -> Result<()> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Friend/SetRemarks"))
+            .json(&json!({
+                "Wxid": wxid,
+                "ToWxid": target_wxid,
+                "Remarks": remark
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("SetRemarks failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(())
+    }
+
+    /// Accepts a friend verification request (`/Friend/PassVerify`).
+    pub async fn pass_friend_verify(
+        &self,
+        wxid: &str,
+        v1: &str,
+        v2: &str,
+        scene: i32,
+    ) -> Result<()> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Friend/PassVerify"))
+            .json(&json!({
+                "Wxid": wxid,
+                "V1": v1,
+                "V2": v2,
+                "Scene": scene
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("PassVerify failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(())
+    }
+
+    /// Renames a WeChat group (`/Group/SetChatRoomName`).
+    pub async fn set_chatroom_name(
+        &self,
+        wxid: &str,
+        chatroom_id: &str,
+        name: &str,
+    ) -> Result<()> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Group/SetChatRoomName"))
+            .json(&json!({
+                "Wxid": wxid,
+                "QID": chatroom_id,
+                "Content": name
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("SetChatRoomName failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(())
+    }
+
+    /// Sets private group remark visible only to self (`/Group/SetChatRoomRemarks`).
+    pub async fn set_chatroom_remarks(
+        &self,
+        wxid: &str,
+        chatroom_id: &str,
+        remark: &str,
+    ) -> Result<()> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Group/SetChatRoomRemarks"))
+            .json(&json!({
+                "Wxid": wxid,
+                "QID": chatroom_id,
+                "Remarks": remark
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("SetChatRoomRemarks failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(())
+    }
+
+    /// Sets own nickname inside a WeChat group (`/Group/SetNickname`).
+    pub async fn set_chatroom_nickname(
+        &self,
+        wxid: &str,
+        chatroom_id: &str,
+        nickname: &str,
+    ) -> Result<()> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Group/SetNickname"))
+            .json(&json!({
+                "Wxid": wxid,
+                "QID": chatroom_id,
+                "Nickname": nickname
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("SetNickname failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(())
+    }
+
+    /// Opens a WeChat red packet (`/TenPay/OpenHongBao`) with WeCom `sceneid=1005` guard
+    /// and TenPay pre-check error decoding (`v6.1.2-dev.19`).
+    pub async fn open_hong_bao(
+        &self,
+        wxid: &str,
+        native_url: &str,
+        scene_id: &str,
+    ) -> Result<Value> {
+        if scene_id.trim() == "1005" {
+            bail!("企业微信红包（sceneid=1005）暂不支持自动拆包，请在微信客户端领取");
+        }
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/TenPay/OpenHongBao"))
+            .timeout(Duration::from_secs(20))
+            .json(&json!({
+                "Wxid": wxid,
+                "NativeUrl": native_url
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            let msg = decode_tenpay_error(&resp.message);
+            bail!("{msg}");
+        }
+        Ok(resp.data.unwrap_or_else(|| json!({})))
+    }
+
+    /// Fetches Moments timeline (`/FriendCircle/GetList`).
+    pub async fn get_moments_list(
+        &self,
+        wxid: &str,
+        first_page_md5: &str,
+        max_id: u64,
+    ) -> Result<Value> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/FriendCircle/GetList"))
+            .timeout(Duration::from_secs(20))
+            .json(&json!({
+                "Wxid": wxid,
+                "Fristpagemd5": first_page_md5,
+                "Maxid": max_id
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("FriendCircle/GetList failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(resp.data.unwrap_or_else(|| json!({})))
+    }
+
+    /// Likes or comments on a Moment (`/FriendCircle/Comment`).
+    pub async fn comment_moment(
+        &self,
+        wxid: &str,
+        moment_id: &str,
+        content: &str,
+        comment_type: i32,
+    ) -> Result<()> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/FriendCircle/Comment"))
+            .json(&json!({
+                "Wxid": wxid,
+                "Id": moment_id,
+                "Content": content,
+                "Type": comment_type
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("FriendCircle/Comment failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(())
+    }
+
+    /// Fetches own personal QR code (`/User/GetQRCode`).
+    pub async fn get_user_qrcode(&self, wxid: &str, style: i32) -> Result<Vec<u8>> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/User/GetQRCode"))
+            .json(&json!({ "Wxid": wxid, "Style": style }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        extract_base64_payload(&resp, &["QrCode/buffer", "buffer", "Base64", "Data"])
+    }
+}
+
+fn decode_tenpay_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if raw.contains("领完") || lower.contains("empty") {
+        "红包已被领完".into()
+    } else if raw.contains("过期") || lower.contains("expired") {
+        "红包已过期".into()
+    } else if raw.contains("已领取") || lower.contains("received") {
+        "你已领取过该红包".into()
+    } else if raw.trim().is_empty() {
+        "领取失败，请在微信客户端核实".into()
+    } else {
+        raw.trim().to_string()
+    }
 }
 
 fn extract_base64_payload(resp: &ApiResponse<Value>, pointers: &[&str]) -> Result<Vec<u8>> {
