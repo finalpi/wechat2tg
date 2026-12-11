@@ -1,3 +1,5 @@
+mod v6_api;
+
 use anyhow::Result;
 use async_trait::async_trait;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -37,6 +39,14 @@ pub struct TelegramBridgeStatus {
 #[async_trait]
 pub trait TelegramBridgePort: Send + Sync {
     async fn status(&self) -> TelegramBridgeStatus;
+
+    /// Verifies Telegram Mini App `initData` HMAC-SHA256 using `BOT_TOKEN` (coexist mode only).
+    async fn verify_mini_app_init_data(&self, _init_data: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Notifies the attached Telegram bridge when runtime config (e.g. `botUiEmoji`) changes via WebUI.
+    async fn on_bot_config_updated(&self, _cfg: &BotRuntimeConfig) {}
 }
 
 /// Live events fanned out to connected WebUI SSE clients (works with or without Telegram).
@@ -108,7 +118,8 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
         .route("/blacklist", get(handle_list_blacklist).post(handle_upsert_blacklist))
         .route("/blacklist/{wxid}", delete(handle_delete_blacklist))
         .route("/bindings", get(handle_list_bindings))
-        .route("/events", get(handle_sse_events));
+        .route("/events", get(handle_sse_events))
+        .merge(v6_api::v6_compat_routes());
 
     Router::new()
         .nest("/api", api)
@@ -135,7 +146,7 @@ struct AuthQuery {
     token: Option<String>,
 }
 
-fn check_auth(
+pub(crate) fn check_auth(
     state: &WebUiState,
     headers: &HeaderMap,
     query_token: Option<&str>,
@@ -172,7 +183,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn internal_err(err: anyhow::Error) -> Response {
+pub(crate) fn internal_err(err: anyhow::Error) -> Response {
     warn!(%err, "WebUI handler error");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -555,7 +566,7 @@ async fn handle_list_bindings(
     }
 }
 
-async fn handle_sse_events(
+pub(crate) async fn handle_sse_events(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
     Query(auth): Query<AuthQuery>,

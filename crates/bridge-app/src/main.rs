@@ -48,6 +48,10 @@ impl TelegramBridgePort for AttachedTelegramPort {
             bound_count,
         }
     }
+
+    async fn on_bot_config_updated(&self, cfg: &bridge_core::BotRuntimeConfig) {
+        telegram::set_bot_ui_emoji_enabled(cfg.bot_ui_emoji);
+    }
 }
 
 #[tokio::main]

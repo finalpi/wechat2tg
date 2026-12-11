@@ -4,6 +4,11 @@
 .env
 storage/
 save-files/
+dist/
+logs/
+node_modules/
+webui/dist/
+webui/node_modules/
 *.db
 *.db-shm
 *.db-wal
