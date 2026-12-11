@@ -355,3 +355,110 @@ pub struct InlinePhotoPayload {
     pub file_name: String,
     pub data_b64: String,
 }
+
+/// Full runtime configuration matching `v6` `configuration` table (both SQLite and PostgreSQL).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotRuntimeConfig {
+    pub chat_id: i64,
+    pub bot_id: i64,
+    pub compression: bool,
+    pub use_file_helper: bool,
+    pub receive_public_account: bool,
+    pub emoji_picture: bool,
+    pub self_message: bool,
+    pub sync_wechat: bool,
+    pub delete_avatar_notices: bool,
+    pub delete_title_notices: bool,
+    pub auto_transcript: bool,
+    pub only_receive_official_notify: bool,
+    pub language: String,
+    pub ai_context_limit: i32,
+    pub bot_ui_emoji: bool,
+    pub collapse_consecutive_sender: bool,
+    pub auto_archive: bool,
+    pub forum_topics_mode: String,
+    pub onboarding_completed: bool,
+}
+
+impl Default for BotRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            chat_id: 0,
+            bot_id: 0,
+            compression: false,
+            use_file_helper: false,
+            receive_public_account: false,
+            emoji_picture: false,
+            self_message: true,
+            sync_wechat: true,
+            delete_avatar_notices: false,
+            delete_title_notices: false,
+            auto_transcript: false,
+            only_receive_official_notify: false,
+            language: "zh".to_string(),
+            ai_context_limit: 20,
+            bot_ui_emoji: true,
+            collapse_consecutive_sender: true,
+            auto_archive: false,
+            forum_topics_mode: "off".to_string(),
+            onboarding_completed: false,
+        }
+    }
+}
+
+/// WebUI / WeChat unified inbox message row (100% compatible with `v6` `inbox` table).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxMessage {
+    pub id: i64,
+    pub request_id: Option<String>,
+    pub wxid: String,
+    pub remote_id: Option<String>,
+    pub sender_id: Option<String>,
+    pub sender_name: Option<String>,
+    pub body: String,
+    pub direction: String,
+    pub msg_type: Option<String>,
+    pub status: String,
+    pub timestamp: i64,
+    pub attachment_id: Option<String>,
+    pub telegram_status: Option<String>,
+    pub source: Option<String>,
+    pub details: Option<String>,
+    pub body_format: Option<String>,
+    pub hidden: i32,
+    pub revoke_status: Option<String>,
+    pub revoked_at: Option<i64>,
+}
+
+/// Aggregated conversation summary for WebUI recents sidebar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationSummary {
+    pub wxid: String,
+    pub last_message_id: i64,
+    pub last_body: String,
+    pub last_type: Option<String>,
+    pub last_sender_name: Option<String>,
+    pub last_direction: String,
+    pub last_timestamp: i64,
+    pub message_count: i64,
+}
+
+/// Blacklist entry compatible with `v6` `blacklist` table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlacklistEntry {
+    pub wxid: String,
+    pub name: String,
+    pub kind: i32,
+    pub note: String,
+    pub source: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Summary of bindings synchronized from legacy `v6` tables (`bind_group`, `chat_topic`, `official_account_topic`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct V6ImportSummary {
+    pub bind_group_imported: usize,
+    pub chat_topic_imported: usize,
+    pub official_topic_imported: usize,
+}

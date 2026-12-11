@@ -1,0 +1,777 @@
+use anyhow::Result;
+use async_trait::async_trait;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, put};
+use axum::{Json, Router};
+use bridge_core::{BlacklistEntry, BotRuntimeConfig, InboxMessage};
+use bridge_storage::BridgeStore;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::broadcast;
+use tracing::{info, warn};
+use wechat_pad::WechatPadClient;
+
+/// Runtime status reported by an attached Telegram bridge (only present in coexist mode).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramBridgeStatus {
+    pub enabled: bool,
+    pub bot_id: Option<i64>,
+    pub bot_username: Option<String>,
+    pub user_mtproto_authorized: bool,
+    pub bot_mtproto_ready: bool,
+    pub bound_count: usize,
+}
+
+/// Optional integration hook injected by `bridge-app` when WebUI coexists with the Telegram bridge.
+/// In standalone WebUI mode (`wechat-webui`), this port is `None` and the binary has zero
+/// compile-time or runtime dependency on Telegram.
+#[async_trait]
+pub trait TelegramBridgePort: Send + Sync {
+    async fn status(&self) -> TelegramBridgeStatus;
+}
+
+/// Live events fanned out to connected WebUI SSE clients (works with or without Telegram).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WebUiEvent {
+    Message { message: InboxMessage },
+    StatusChanged { wechat_logged_in: bool },
+}
+
+pub struct WebUiState {
+    pub store: Arc<dyn BridgeStore>,
+    pub wx: Arc<WechatPadClient>,
+    pub auth_token: Option<String>,
+    pub static_dir: Option<PathBuf>,
+    pub events_tx: broadcast::Sender<WebUiEvent>,
+    pub telegram: Option<Arc<dyn TelegramBridgePort>>,
+}
+
+impl WebUiState {
+    pub fn new(
+        store: Arc<dyn BridgeStore>,
+        wx: Arc<WechatPadClient>,
+        auth_token: Option<String>,
+        static_dir: Option<PathBuf>,
+        telegram: Option<Arc<dyn TelegramBridgePort>>,
+    ) -> Arc<Self> {
+        let (events_tx, _) = broadcast::channel(256);
+        Arc::new(Self {
+            store,
+            wx,
+            auth_token: auth_token.filter(|t| !t.trim().is_empty()),
+            static_dir: static_dir.filter(|p| p.is_dir()),
+            events_tx,
+            telegram,
+        })
+    }
+
+    pub fn mode(&self) -> &'static str {
+        if self.telegram.is_some() {
+            "coexist"
+        } else {
+            "standalone"
+        }
+    }
+
+    pub fn publish_event(&self, event: WebUiEvent) {
+        let _ = self.events_tx.send(event);
+    }
+}
+
+/// Builds the decoupled WebUI `axum::Router`. Can be mounted inside `bridge-app` (coexist mode)
+/// or served directly by the standalone `wechat-webui` binary (zero Telegram dependency).
+pub fn build_router(state: Arc<WebUiState>) -> Router {
+    let api = Router::new()
+        .route("/health", get(handle_health))
+        .route("/status", get(handle_status))
+        .route("/conversations", get(handle_list_conversations))
+        .route(
+            "/conversations/{wxid}/messages",
+            get(handle_list_messages).post(handle_send_message),
+        )
+        .route("/contacts", get(handle_list_contacts))
+        .route("/rooms", get(handle_list_rooms))
+        .route("/rooms/{wxid}/members", get(handle_list_room_members))
+        .route("/settings", get(handle_list_settings))
+        .route("/settings/{name}", put(handle_set_setting))
+        .route("/bot-config", get(handle_get_bot_config).put(handle_put_bot_config))
+        .route("/blacklist", get(handle_list_blacklist).post(handle_upsert_blacklist))
+        .route("/blacklist/{wxid}", delete(handle_delete_blacklist))
+        .route("/bindings", get(handle_list_bindings))
+        .route("/events", get(handle_sse_events));
+
+    Router::new()
+        .nest("/api", api)
+        .fallback(get(handle_static_fallback))
+        .with_state(state)
+}
+
+/// Binds and serves the WebUI HTTP server until shutdown.
+pub async fn serve(bind_addr: SocketAddr, state: Arc<WebUiState>) -> Result<()> {
+    let mode = state.mode();
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    info!(%bind_addr, mode, "WebUI HTTP server listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Auth helper (constant-time token check; /api/health remains public)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, Default)]
+struct AuthQuery {
+    token: Option<String>,
+}
+
+fn check_auth(
+    state: &WebUiState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), Response> {
+    let Some(expected) = state.auth_token.as_deref() else {
+        return Ok(());
+    };
+    let candidate = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .or_else(|| headers.get("x-webui-token").and_then(|v| v.to_str().ok()))
+        .or(query_token);
+
+    if candidate.is_some_and(|c| constant_time_eq(c.as_bytes(), expected.as_bytes())) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn internal_err(err: anyhow::Error) -> Response {
+    warn!(%err, "WebUI handler error");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": err.to_string() })),
+    )
+        .into_response()
+}
+
+// -----------------------------------------------------------------------------
+// Handlers
+// -----------------------------------------------------------------------------
+
+async fn handle_health(State(state): State<Arc<WebUiState>>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "mode": state.mode(),
+        "telegram_enabled": state.telegram.is_some(),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn handle_status(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let session = match state.store.get_session().await {
+        Ok(s) => s,
+        Err(e) => return internal_err(e),
+    };
+    let telegram = match &state.telegram {
+        Some(port) => port.status().await,
+        None => TelegramBridgeStatus {
+            enabled: false,
+            bot_id: None,
+            bot_username: None,
+            user_mtproto_authorized: false,
+            bot_mtproto_ready: false,
+            bound_count: 0,
+        },
+    };
+    let conversations = state
+        .store
+        .list_inbox_conversations(None, 1)
+        .await
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+
+    Json(json!({
+        "mode": state.mode(),
+        "telegram_enabled": telegram.enabled,
+        "wechat": {
+            "logged_in": session.is_some(),
+            "wxid": session.as_ref().map(|s| &s.wxid),
+            "nickname": session.as_ref().map(|s| &s.nickname),
+            "device_type": session.as_ref().map(|s| &s.device_type),
+        },
+        "telegram": telegram,
+        "has_inbox_history": conversations,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    q: Option<String>,
+    limit: Option<i64>,
+    token: Option<String>,
+}
+
+async fn handle_list_conversations(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    match state.store.list_inbox_conversations(q.q.as_deref(), limit).await {
+        Ok(items) => Json(json!({ "conversations": items })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MessagesQuery {
+    before_id: Option<i64>,
+    limit: Option<i64>,
+    token: Option<String>,
+}
+
+async fn handle_list_messages(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    AxumPath(wxid): AxumPath<String>,
+    Query(q): Query<MessagesQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    match state.store.list_inbox_messages(&wxid, q.before_id, limit).await {
+        Ok(messages) => Json(json!({ "wxid": wxid, "messages": messages })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SendMessageRequest {
+    text: String,
+    #[serde(default)]
+    at_wxids: String,
+}
+
+async fn handle_send_message(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    AxumPath(wxid): AxumPath<String>,
+    Query(auth): Query<AuthQuery>,
+    Json(body): Json<SendMessageRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let content = body.text.trim();
+    if content.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "text must not be empty" })),
+        )
+            .into_response();
+    }
+    let session = match state.store.get_session().await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "WeChat account is not logged in" })),
+            )
+                .into_response();
+        }
+        Err(e) => return internal_err(e),
+    };
+
+    let receipt = match state
+        .wx
+        .send_text(&session.wxid, &wxid, content, &body.at_wxids)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_err(e),
+    };
+
+    let mut msg = InboxMessage {
+        id: 0,
+        request_id: None,
+        wxid: wxid.clone(),
+        remote_id: (!receipt.new_msg_id.is_empty()).then_some(receipt.new_msg_id),
+        sender_id: Some(session.wxid.clone()),
+        sender_name: Some(if session.nickname.is_empty() {
+            session.wxid.clone()
+        } else {
+            session.nickname.clone()
+        }),
+        body: content.to_string(),
+        direction: "outgoing".to_string(),
+        msg_type: Some("text".to_string()),
+        status: "sent".to_string(),
+        timestamp: Utc::now().timestamp_millis(),
+        attachment_id: None,
+        telegram_status: state.telegram.as_ref().map(|_| "skipped".to_string()),
+        source: Some("webui".to_string()),
+        details: None,
+        body_format: None,
+        hidden: 0,
+        revoke_status: None,
+        revoked_at: None,
+    };
+
+    match state.store.insert_inbox_message(&msg).await {
+        Ok(id) => {
+            msg.id = id;
+            state.publish_event(WebUiEvent::Message {
+                message: msg.clone(),
+            });
+            Json(json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_list_contacts(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    match state.store.list_contacts(q.q.as_deref(), limit).await {
+        Ok(contacts) => Json(json!({ "contacts": contacts })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_list_rooms(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    match state.store.list_rooms(q.q.as_deref(), limit).await {
+        Ok(rooms) => Json(json!({ "rooms": rooms })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_list_room_members(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    AxumPath(wxid): AxumPath<String>,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    match state.store.list_room_members(&wxid).await {
+        Ok(members) => Json(json!({ "wxid": wxid, "members": members })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_list_settings(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    match state.store.list_app_settings().await {
+        Ok(pairs) => {
+            let map: BTreeMap<String, String> = pairs.into_iter().collect();
+            Json(json!({ "settings": map })).into_response()
+        }
+        Err(e) => internal_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SetSettingRequest {
+    value: Value,
+}
+
+async fn handle_set_setting(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    Query(auth): Query<AuthQuery>,
+    Json(body): Json<SetSettingRequest>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let val_str = match body.value {
+        Value::String(s) => s,
+        other => other.to_string(),
+    };
+    match state.store.set_app_setting(&name, &val_str).await {
+        Ok(()) => Json(json!({ "ok": true, "name": name, "value": val_str })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_get_bot_config(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    match state.store.get_v6_bot_config().await {
+        Ok(cfg) => Json(json!({
+            "telegram_enabled": state.telegram.is_some(),
+            "config": cfg.unwrap_or_default(),
+        }))
+        .into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_put_bot_config(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+    Json(cfg): Json<BotRuntimeConfig>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    match state.store.save_v6_bot_config(&cfg).await {
+        Ok(()) => Json(json!({ "ok": true, "config": cfg })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_list_blacklist(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    match state.store.list_blacklist().await {
+        Ok(items) => Json(json!({ "blacklist": items })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_upsert_blacklist(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+    Json(mut entry): Json<BlacklistEntry>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let now = Utc::now().timestamp_millis();
+    if entry.created_at == 0 {
+        entry.created_at = now;
+    }
+    entry.updated_at = now;
+    match state.store.upsert_blacklist(&entry).await {
+        Ok(()) => Json(json!({ "ok": true, "entry": entry })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_delete_blacklist(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    AxumPath(wxid): AxumPath<String>,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    match state.store.delete_blacklist(&wxid).await {
+        Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_list_bindings(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    match state.store.list_bindings().await {
+        Ok(bindings) => Json(json!({
+            "telegram_enabled": state.telegram.is_some(),
+            "bindings": bindings,
+        }))
+        .into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+async fn handle_sse_events(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<AuthQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let rx = state.events_tx.subscribe();
+    let stream = async_stream_from_broadcast(rx);
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn async_stream_from_broadcast(
+    rx: broadcast::Receiver<WebUiEvent>,
+) -> impl futures_core::Stream<Item = Result<Event, Infallible>> {
+    struct BroadcastStream {
+        rx: broadcast::Receiver<WebUiEvent>,
+    }
+
+    // Simple unfold-free channel adapter using tokio mpsc for zero extra crate deps.
+    let (tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    let mut bcast = BroadcastStream { rx };
+    tokio::spawn(async move {
+        loop {
+            match bcast.rx.recv().await {
+                Ok(ev) => {
+                    if let Ok(payload) = serde_json::to_string(&ev)
+                        && tx.send(Ok(Event::default().data(payload))).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    struct MpscStream(tokio::sync::mpsc::Receiver<Result<Event, Infallible>>);
+    impl futures_core::Stream for MpscStream {
+        type Item = Result<Event, Infallible>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+    MpscStream(mpsc_rx)
+}
+
+async fn handle_static_fallback(
+    State(state): State<Arc<WebUiState>>,
+    uri: axum::http::Uri,
+) -> Response {
+    let Some(root) = state.static_dir.as_deref() else {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "service": "wechat-webui",
+                "mode": state.mode(),
+                "telegram_enabled": state.telegram.is_some(),
+                "api": "/api/health",
+            })),
+        )
+            .into_response();
+    };
+
+    let rel = uri.path().trim_start_matches('/');
+    let mut candidate = root.to_path_buf();
+    if !rel.is_empty() {
+        for comp in Path::new(rel).components() {
+            match comp {
+                Component::Normal(part) => candidate.push(part),
+                _ => {
+                    return (StatusCode::BAD_REQUEST, "invalid path").into_response();
+                }
+            }
+        }
+    }
+    let file_path = if candidate.is_file() {
+        candidate
+    } else {
+        root.join("index.html")
+    };
+    match tokio::fs::read(&file_path).await {
+        Ok(bytes) => {
+            let mime = guess_static_mime(&file_path);
+            let mut resp = bytes.into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            resp
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+fn guess_static_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bridge_storage::sqlite::SqliteStore;
+
+    struct MockTgPort;
+
+    #[async_trait]
+    impl TelegramBridgePort for MockTgPort {
+        async fn status(&self) -> TelegramBridgeStatus {
+            TelegramBridgeStatus {
+                enabled: true,
+                bot_id: Some(6881469187),
+                bot_username: Some("wx2tg_leat_bot".into()),
+                user_mtproto_authorized: true,
+                bot_mtproto_ready: true,
+                bound_count: 107,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_webui_serves_api_without_telegram_and_enforces_token() -> Result<()> {
+        let store: Arc<dyn BridgeStore> = Arc::new(SqliteStore::connect("sqlite::memory:").await?);
+        store.set_app_setting("ui_theme", "light").await?;
+        let wx = Arc::new(WechatPadClient::new("http://127.0.0.1:18058/api", None)?);
+        let state = WebUiState::new(store, wx, Some("secret-token".into()), None, None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let health: Value = client
+            .get(format!("http://{addr}/api/health"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(health["mode"], "standalone");
+        assert_eq!(health["telegram_enabled"], false);
+
+        // Protected route rejects missing token
+        let unauth = client
+            .get(format!("http://{addr}/api/status"))
+            .send()
+            .await?;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authorized request succeeds with zero Telegram dependency
+        let status: Value = client
+            .get(format!("http://{addr}/api/status"))
+            .bearer_auth("secret-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(status["mode"], "standalone");
+        assert_eq!(status["telegram"]["enabled"], false);
+
+        let settings: Value = client
+            .get(format!("http://{addr}/api/settings"))
+            .bearer_auth("secret-token")
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(settings["settings"]["ui_theme"], "light");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn coexist_webui_reports_attached_telegram_bridge_status() -> Result<()> {
+        let store: Arc<dyn BridgeStore> = Arc::new(SqliteStore::connect("sqlite::memory:").await?);
+        let wx = Arc::new(WechatPadClient::new("http://127.0.0.1:18058/api", None)?);
+        let state = WebUiState::new(store, wx, None, None, Some(Arc::new(MockTgPort)));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let status: Value = client
+            .get(format!("http://{addr}/api/status"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(status["mode"], "coexist");
+        assert_eq!(status["telegram_enabled"], true);
+        assert_eq!(status["telegram"]["bot_id"], 6881469187i64);
+        assert_eq!(status["telegram"]["bound_count"], 107);
+        Ok(())
+    }
+}

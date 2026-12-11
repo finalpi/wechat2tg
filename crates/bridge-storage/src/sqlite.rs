@@ -2,8 +2,9 @@ use crate::{BridgeStore, NewOutboxItem};
 use anyhow::Result;
 use async_trait::async_trait;
 use bridge_core::{
-    AccountSession, Binding, Contact, ContactKind, MessageLink, OutboxItem, OutboxStatus, Room,
-    RoomMember,
+    AccountSession, Binding, BlacklistEntry, BotRuntimeConfig, Contact, ContactKind,
+    ConversationSummary, InboxMessage, MessageLink, OutboxItem, OutboxStatus, Room, RoomMember,
+    V6ImportSummary,
 };
 use chrono::Utc;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -88,7 +89,7 @@ CREATE TABLE IF NOT EXISTS app_kv (
     updated_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS outbox (
+CREATE TABLE IF NOT EXISTS rs_outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     dedup_key TEXT NOT NULL UNIQUE,
     wx_msg_id TEXT NOT NULL,
@@ -104,7 +105,49 @@ CREATE TABLE IF NOT EXISTS outbox (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox (status, next_retry_at, id);
+CREATE INDEX IF NOT EXISTS idx_rs_outbox_due ON rs_outbox (status, next_retry_at, id);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    requestid TEXT,
+    wxid TEXT NOT NULL,
+    remoteid TEXT,
+    senderid TEXT,
+    sendername TEXT,
+    body TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    type TEXT,
+    status TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    attachmentid TEXT,
+    telegramstatus TEXT,
+    source TEXT,
+    details TEXT,
+    telegramtracked INTEGER,
+    bodyformat TEXT,
+    hidden INTEGER DEFAULT 0,
+    revokestatus TEXT,
+    revokerequestid TEXT,
+    revokedat INTEGER,
+    revoketelegramstatus TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_wxid_ts ON inbox (wxid, timestamp DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS blacklist (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    "wxId" TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL DEFAULT '',
+    type INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    "createdAt" INTEGER NOT NULL DEFAULT 0,
+    "updatedAt" INTEGER NOT NULL DEFAULT 0
+);
 "#;
 
 pub struct SqliteStore {
@@ -112,6 +155,16 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    async fn table_exists(&self, table: &str) -> Result<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(table)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count > 0)
+    }
+
     pub async fn connect(url: &str) -> Result<Self> {
         if let Some(path_part) = url
             .strip_prefix("sqlite://")
@@ -394,6 +447,24 @@ impl BridgeStore for SqliteStore {
         }))
     }
 
+    async fn list_room_members(&self, chatroom_id: &str) -> Result<Vec<RoomMember>> {
+        let rows = sqlx::query(
+            "SELECT chatroom_id, wxid, nickname, display_name FROM room_members WHERE chatroom_id = ? ORDER BY display_name, nickname, wxid",
+        )
+        .bind(chatroom_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| RoomMember {
+                chatroom_id: r.get("chatroom_id"),
+                wxid: r.get("wxid"),
+                nickname: r.get("nickname"),
+                display_name: r.get("display_name"),
+            })
+            .collect())
+    }
+
     async fn upsert_binding(&self, b: &Binding) -> Result<()> {
         sqlx::query(
             "INSERT INTO bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
@@ -479,6 +550,263 @@ impl BridgeStore for SqliteStore {
         Ok(rows.into_iter().map(map_binding).collect())
     }
 
+    async fn sync_legacy_v6_bindings(&self) -> Result<V6ImportSummary> {
+        let now = Utc::now().timestamp();
+        let mut summary = V6ImportSummary::default();
+
+        if self.table_exists("bind_group").await? {
+            let rows = sqlx::query(
+                "SELECT \"wxId\", \"chatId\", name, alias, \"avatarHash\", type, \"isReceive\", \"isForwardOthers\"
+                 FROM bind_group WHERE \"wxId\" IS NOT NULL AND \"wxId\" <> '' AND \"chatId\" <> 0",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            for r in rows {
+                let wxid: String = r.get("wxId");
+                let chat_id: i64 = r.get("chatId");
+                let name: String = r.get("name");
+                let alias: Option<String> = r.get("alias");
+                let avatar_hash: Option<String> = r.get("avatarHash");
+                let kind: i32 = r.get("type");
+                let is_receive: bool = r.try_get::<i32, _>("isReceive").map(|v| v != 0).unwrap_or(true);
+                let is_forward_others: bool = r.try_get::<i32, _>("isForwardOthers").map(|v| v != 0).unwrap_or(false);
+                let title = alias.filter(|s| !s.trim().is_empty()).unwrap_or(name);
+                let is_room = wxid.ends_with("@chatroom") || kind == 1;
+                let res = sqlx::query(
+                    "INSERT OR IGNORE INTO bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
+                     VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&wxid)
+                .bind(chat_id)
+                .bind(&title)
+                .bind(i32::from(is_room))
+                .bind(i32::from(is_receive))
+                .bind(i32::from(is_forward_others))
+                .bind(avatar_hash.unwrap_or_default())
+                .bind(now)
+                .execute(&self.pool)
+                .await?;
+                if res.rows_affected() > 0 {
+                    summary.bind_group_imported += 1;
+                }
+            }
+        }
+
+        if self.table_exists("chat_topic").await? {
+            let rows = sqlx::query(
+                "SELECT \"wxId\", \"chatId\", \"threadId\", name, alias, type, \"isReceive\", \"isForwardOthers\"
+                 FROM chat_topic WHERE \"wxId\" IS NOT NULL AND \"wxId\" <> '' AND \"chatId\" <> 0 AND \"threadId\" IS NOT NULL",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            for r in rows {
+                let wxid: String = r.get("wxId");
+                let chat_id: i64 = r.get("chatId");
+                let thread_id: Option<i64> = r.get("threadId");
+                let name: String = r.get("name");
+                let alias: Option<String> = r.get("alias");
+                let kind: i32 = r.get("type");
+                let is_receive: bool = r.try_get::<i32, _>("isReceive").map(|v| v != 0).unwrap_or(true);
+                let is_forward_others: bool = r.try_get::<i32, _>("isForwardOthers").map(|v| v != 0).unwrap_or(false);
+                let title = alias.filter(|s| !s.trim().is_empty()).unwrap_or(name);
+                let is_room = wxid.ends_with("@chatroom") || kind == 1;
+                let res = sqlx::query(
+                    "INSERT OR IGNORE INTO bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)",
+                )
+                .bind(&wxid)
+                .bind(chat_id)
+                .bind(thread_id)
+                .bind(&title)
+                .bind(i32::from(is_room))
+                .bind(i32::from(is_receive))
+                .bind(i32::from(is_forward_others))
+                .bind(now)
+                .execute(&self.pool)
+                .await?;
+                if res.rows_affected() > 0 {
+                    summary.chat_topic_imported += 1;
+                }
+            }
+        }
+
+        if self.table_exists("official_account_topic").await? {
+            let rows = sqlx::query(
+                "SELECT \"wxId\", \"chatId\", \"threadId\", name, \"isReceive\", \"isForwardOthers\"
+                 FROM official_account_topic WHERE \"wxId\" IS NOT NULL AND \"wxId\" <> '' AND \"chatId\" <> 0 AND \"threadId\" IS NOT NULL",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            for r in rows {
+                let wxid: String = r.get("wxId");
+                let chat_id: i64 = r.get("chatId");
+                let thread_id: Option<i64> = r.get("threadId");
+                let name: String = r.get("name");
+                let is_receive: bool = r.try_get::<i32, _>("isReceive").map(|v| v != 0).unwrap_or(true);
+                let is_forward_others: bool = r.try_get::<i32, _>("isForwardOthers").map(|v| v != 0).unwrap_or(false);
+                let res = sqlx::query(
+                    "INSERT OR IGNORE INTO bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
+                     VALUES (?, ?, ?, ?, 0, ?, ?, '', ?)",
+                )
+                .bind(&wxid)
+                .bind(chat_id)
+                .bind(thread_id)
+                .bind(&name)
+                .bind(i32::from(is_receive))
+                .bind(i32::from(is_forward_others))
+                .bind(now)
+                .execute(&self.pool)
+                .await?;
+                if res.rows_affected() > 0 {
+                    summary.official_topic_imported += 1;
+                }
+            }
+        }
+
+        Ok(summary)
+    }
+
+    async fn get_v6_bot_config(&self) -> Result<Option<BotRuntimeConfig>> {
+        if !self.table_exists("configuration").await? {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT \"chatId\", \"botId\", compression, \"useFileHelper\", \"receivePublicAccount\",
+                    \"emojiPicture\", \"selfMessage\", \"syncWechat\", \"deleteAvatarNotices\",
+                    \"deleteTitleNotices\", \"autoTranscript\", \"onlyReceiveOfficialNotify\",
+                    language, \"aiContextLimit\", \"botUiEmoji\", \"collapseConsecutiveSender\",
+                    \"autoArchive\", \"forumTopicsMode\", \"onboardingCompleted\"
+             FROM configuration ORDER BY id ASC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let get_bool = |r: &sqlx::sqlite::SqliteRow, col: &str, def: bool| -> bool {
+            r.try_get::<i32, _>(col).map(|v| v != 0).unwrap_or(def)
+        };
+        Ok(row.map(|r| BotRuntimeConfig {
+            chat_id: r.try_get("chatId").unwrap_or(0),
+            bot_id: r.try_get("botId").unwrap_or(0),
+            compression: get_bool(&r, "compression", false),
+            use_file_helper: get_bool(&r, "useFileHelper", false),
+            receive_public_account: get_bool(&r, "receivePublicAccount", false),
+            emoji_picture: get_bool(&r, "emojiPicture", false),
+            self_message: get_bool(&r, "selfMessage", true),
+            sync_wechat: get_bool(&r, "syncWechat", true),
+            delete_avatar_notices: get_bool(&r, "deleteAvatarNotices", false),
+            delete_title_notices: get_bool(&r, "deleteTitleNotices", false),
+            auto_transcript: get_bool(&r, "autoTranscript", false),
+            only_receive_official_notify: get_bool(&r, "onlyReceiveOfficialNotify", false),
+            language: r.try_get("language").unwrap_or_else(|_| "zh".into()),
+            ai_context_limit: r.try_get("aiContextLimit").unwrap_or(20),
+            bot_ui_emoji: get_bool(&r, "botUiEmoji", true),
+            collapse_consecutive_sender: get_bool(&r, "collapseConsecutiveSender", true),
+            auto_archive: get_bool(&r, "autoArchive", false),
+            forum_topics_mode: r.try_get("forumTopicsMode").unwrap_or_else(|_| "off".into()),
+            onboarding_completed: get_bool(&r, "onboardingCompleted", false),
+        }))
+    }
+
+    async fn save_v6_bot_config(&self, cfg: &BotRuntimeConfig) -> Result<()> {
+        if !self.table_exists("configuration").await? {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS configuration (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    \"chatId\" INTEGER NOT NULL DEFAULT 0,
+                    \"botId\" INTEGER NOT NULL DEFAULT 0,
+                    compression INTEGER NOT NULL DEFAULT 0,
+                    \"useFileHelper\" INTEGER NOT NULL DEFAULT 0,
+                    \"receivePublicAccount\" INTEGER NOT NULL DEFAULT 0,
+                    \"emojiPicture\" INTEGER NOT NULL DEFAULT 0,
+                    \"selfMessage\" INTEGER NOT NULL DEFAULT 1,
+                    \"syncWechat\" INTEGER NOT NULL DEFAULT 1,
+                    \"deleteAvatarNotices\" INTEGER NOT NULL DEFAULT 0,
+                    \"deleteTitleNotices\" INTEGER NOT NULL DEFAULT 0,
+                    \"autoTranscript\" INTEGER NOT NULL DEFAULT 0,
+                    \"onlyReceiveOfficialNotify\" INTEGER NOT NULL DEFAULT 0,
+                    language TEXT NOT NULL DEFAULT 'zh',
+                    \"aiContextLimit\" INTEGER NOT NULL DEFAULT 20,
+                    \"botUiEmoji\" INTEGER NOT NULL DEFAULT 1,
+                    \"collapseConsecutiveSender\" INTEGER NOT NULL DEFAULT 1,
+                    \"autoArchive\" INTEGER NOT NULL DEFAULT 0,
+                    \"forumTopicsMode\" TEXT NOT NULL DEFAULT 'off',
+                    \"onboardingCompleted\" INTEGER NOT NULL DEFAULT 0
+                )",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+        let existing_id: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM configuration ORDER BY id ASC LIMIT 1")
+                .fetch_optional(&self.pool)
+                .await?;
+        if let Some(id) = existing_id {
+            sqlx::query(
+                "UPDATE configuration SET
+                    \"chatId\" = ?, \"botId\" = ?, compression = ?, \"useFileHelper\" = ?,
+                    \"receivePublicAccount\" = ?, \"emojiPicture\" = ?, \"selfMessage\" = ?,
+                    \"syncWechat\" = ?, \"deleteAvatarNotices\" = ?, \"deleteTitleNotices\" = ?,
+                    \"autoTranscript\" = ?, \"onlyReceiveOfficialNotify\" = ?, language = ?,
+                    \"aiContextLimit\" = ?, \"botUiEmoji\" = ?, \"collapseConsecutiveSender\" = ?,
+                    \"autoArchive\" = ?, \"forumTopicsMode\" = ?, \"onboardingCompleted\" = ?
+                 WHERE id = ?",
+            )
+            .bind(cfg.chat_id)
+            .bind(cfg.bot_id)
+            .bind(i32::from(cfg.compression))
+            .bind(i32::from(cfg.use_file_helper))
+            .bind(i32::from(cfg.receive_public_account))
+            .bind(i32::from(cfg.emoji_picture))
+            .bind(i32::from(cfg.self_message))
+            .bind(i32::from(cfg.sync_wechat))
+            .bind(i32::from(cfg.delete_avatar_notices))
+            .bind(i32::from(cfg.delete_title_notices))
+            .bind(i32::from(cfg.auto_transcript))
+            .bind(i32::from(cfg.only_receive_official_notify))
+            .bind(&cfg.language)
+            .bind(cfg.ai_context_limit)
+            .bind(i32::from(cfg.bot_ui_emoji))
+            .bind(i32::from(cfg.collapse_consecutive_sender))
+            .bind(i32::from(cfg.auto_archive))
+            .bind(&cfg.forum_topics_mode)
+            .bind(i32::from(cfg.onboarding_completed))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO configuration (
+                    \"chatId\", \"botId\", compression, \"useFileHelper\", \"receivePublicAccount\",
+                    \"emojiPicture\", \"selfMessage\", \"syncWechat\", \"deleteAvatarNotices\",
+                    \"deleteTitleNotices\", \"autoTranscript\", \"onlyReceiveOfficialNotify\",
+                    language, \"aiContextLimit\", \"botUiEmoji\", \"collapseConsecutiveSender\",
+                    \"autoArchive\", \"forumTopicsMode\", \"onboardingCompleted\"
+                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            )
+            .bind(cfg.chat_id)
+            .bind(cfg.bot_id)
+            .bind(i32::from(cfg.compression))
+            .bind(i32::from(cfg.use_file_helper))
+            .bind(i32::from(cfg.receive_public_account))
+            .bind(i32::from(cfg.emoji_picture))
+            .bind(i32::from(cfg.self_message))
+            .bind(i32::from(cfg.sync_wechat))
+            .bind(i32::from(cfg.delete_avatar_notices))
+            .bind(i32::from(cfg.delete_title_notices))
+            .bind(i32::from(cfg.auto_transcript))
+            .bind(i32::from(cfg.only_receive_official_notify))
+            .bind(&cfg.language)
+            .bind(cfg.ai_context_limit)
+            .bind(i32::from(cfg.bot_ui_emoji))
+            .bind(i32::from(cfg.collapse_consecutive_sender))
+            .bind(i32::from(cfg.auto_archive))
+            .bind(&cfg.forum_topics_mode)
+            .bind(i32::from(cfg.onboarding_completed))
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn save_message_link(&self, link: &MessageLink) -> Result<()> {
         sqlx::query(
             "INSERT INTO message_links (wx_msg_id, wx_conversation_id, wx_sender_id, wx_client_msg_id, tg_chat_id, tg_topic_id, tg_message_id, created_at)
@@ -511,7 +839,22 @@ impl BridgeStore for SqliteStore {
         .bind(wx_msg_id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(map_link))
+        if let Some(r) = row {
+            return Ok(Some(map_link(r)));
+        }
+        if self.table_exists("message").await? {
+            let legacy = sqlx::query(
+                "SELECT \"wxMsgId\", \"conversationWxId\", \"wxSenderId\", \"msgId\", \"chatId\", \"threadId\", \"tgBotMsgId\", \"createTime\"
+                 FROM message WHERE \"wxMsgId\" = ? AND \"tgBotMsgId\" IS NOT NULL ORDER BY id DESC LIMIT 1",
+            )
+            .bind(wx_msg_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(r) = legacy {
+                return Ok(Some(map_v6_message_link(r)));
+            }
+        }
+        Ok(None)
     }
 
     async fn find_link_by_tg(
@@ -527,13 +870,29 @@ impl BridgeStore for SqliteStore {
         .bind(tg_message_id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(map_link))
+        if let Some(r) = row {
+            return Ok(Some(map_link(r)));
+        }
+        if self.table_exists("message").await? {
+            let legacy = sqlx::query(
+                "SELECT \"wxMsgId\", \"conversationWxId\", \"wxSenderId\", \"msgId\", \"chatId\", \"threadId\", \"tgBotMsgId\", \"createTime\"
+                 FROM message WHERE \"chatId\" = ? AND \"tgBotMsgId\" = ? ORDER BY id DESC LIMIT 1",
+            )
+            .bind(tg_chat_id)
+            .bind(tg_message_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(r) = legacy {
+                return Ok(Some(map_v6_message_link(r)));
+            }
+        }
+        Ok(None)
     }
 
     async fn enqueue_outbox(&self, item: &NewOutboxItem) -> Result<Option<i64>> {
         let now = Utc::now().timestamp();
         let res = sqlx::query(
-            "INSERT OR IGNORE INTO outbox
+            "INSERT OR IGNORE INTO rs_outbox
              (dedup_key, wx_msg_id, wx_conversation_id, tg_chat_id, tg_topic_id, reply_to_tg_msg_id, payload_json, status, attempts, next_retry_at, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?)",
         )
@@ -558,7 +917,7 @@ impl BridgeStore for SqliteStore {
     async fn reset_inflight_outbox(&self) -> Result<u64> {
         let now = Utc::now().timestamp();
         let res = sqlx::query(
-            "UPDATE outbox SET status = 'pending', updated_at = ? WHERE status = 'sending'",
+            "UPDATE rs_outbox SET status = 'pending', updated_at = ? WHERE status = 'sending'",
         )
         .bind(now)
         .execute(&self.pool)
@@ -571,7 +930,7 @@ impl BridgeStore for SqliteStore {
         let rows = sqlx::query(
             "SELECT id, dedup_key, wx_msg_id, wx_conversation_id, tg_chat_id, tg_topic_id, reply_to_tg_msg_id,
                     payload_json, status, attempts, next_retry_at, last_error, created_at, updated_at
-             FROM outbox
+             FROM rs_outbox
              WHERE status = 'pending' AND next_retry_at <= ?
              ORDER BY id ASC LIMIT ?",
         )
@@ -584,7 +943,7 @@ impl BridgeStore for SqliteStore {
         for r in rows {
             let mut item = map_outbox(r);
             sqlx::query(
-                "UPDATE outbox SET status = 'sending', attempts = attempts + 1, updated_at = ? WHERE id = ?",
+                "UPDATE rs_outbox SET status = 'sending', attempts = attempts + 1, updated_at = ? WHERE id = ?",
             )
             .bind(now_ts)
             .bind(item.id)
@@ -601,7 +960,7 @@ impl BridgeStore for SqliteStore {
 
     async fn mark_outbox_sent(&self, id: i64) -> Result<()> {
         let now = Utc::now().timestamp();
-        sqlx::query("UPDATE outbox SET status = 'sent', last_error = NULL, updated_at = ? WHERE id = ?")
+        sqlx::query("UPDATE rs_outbox SET status = 'sent', last_error = NULL, updated_at = ? WHERE id = ?")
             .bind(now)
             .bind(id)
             .execute(&self.pool)
@@ -612,7 +971,7 @@ impl BridgeStore for SqliteStore {
     async fn mark_outbox_retry(&self, id: i64, next_retry_at: i64, error: &str) -> Result<()> {
         let now = Utc::now().timestamp();
         sqlx::query(
-            "UPDATE outbox SET status = 'pending', next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+            "UPDATE rs_outbox SET status = 'pending', next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
         )
         .bind(next_retry_at)
         .bind(error)
@@ -626,7 +985,7 @@ impl BridgeStore for SqliteStore {
     async fn mark_outbox_failed(&self, id: i64, error: &str) -> Result<()> {
         let now = Utc::now().timestamp();
         sqlx::query(
-            "UPDATE outbox SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?",
+            "UPDATE rs_outbox SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?",
         )
         .bind(error)
         .bind(now)
@@ -692,6 +1051,312 @@ impl BridgeStore for SqliteStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn list_inbox_conversations(
+        &self,
+        query: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ConversationSummary>> {
+        let rows = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+            let pat = format!("%{}%", escape_like(q.trim()));
+            sqlx::query(
+                "WITH ranked AS (
+                    SELECT id, wxid, body, type, sendername, direction, timestamp,
+                           ROW_NUMBER() OVER (PARTITION BY wxid ORDER BY timestamp DESC, id DESC) AS rn,
+                           COUNT(*) OVER (PARTITION BY wxid) AS msg_count
+                    FROM inbox
+                    WHERE COALESCE(hidden, 0) = 0
+                 )
+                 SELECT id, wxid, body, type, sendername, direction, timestamp, msg_count
+                 FROM ranked
+                 WHERE rn = 1 AND (wxid LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\' OR COALESCE(sendername, '') LIKE ? ESCAPE '\\')
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT ?",
+            )
+            .bind(&pat)
+            .bind(&pat)
+            .bind(&pat)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "WITH ranked AS (
+                    SELECT id, wxid, body, type, sendername, direction, timestamp,
+                           ROW_NUMBER() OVER (PARTITION BY wxid ORDER BY timestamp DESC, id DESC) AS rn,
+                           COUNT(*) OVER (PARTITION BY wxid) AS msg_count
+                    FROM inbox
+                    WHERE COALESCE(hidden, 0) = 0
+                 )
+                 SELECT id, wxid, body, type, sendername, direction, timestamp, msg_count
+                 FROM ranked
+                 WHERE rn = 1
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| ConversationSummary {
+                wxid: r.get("wxid"),
+                last_message_id: r.get("id"),
+                last_body: r.get("body"),
+                last_type: r.get("type"),
+                last_sender_name: r.get("sendername"),
+                last_direction: r.get("direction"),
+                last_timestamp: r.get("timestamp"),
+                message_count: r.get("msg_count"),
+            })
+            .collect())
+    }
+
+    async fn list_inbox_messages(
+        &self,
+        wxid: &str,
+        before_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<InboxMessage>> {
+        let rows = if let Some(bid) = before_id {
+            sqlx::query(
+                "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
+                        status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
+                        COALESCE(hidden, 0) AS hidden, revokestatus, revokedat
+                 FROM inbox
+                 WHERE wxid = ? AND COALESCE(hidden, 0) = 0 AND id < ?
+                 ORDER BY id DESC LIMIT ?",
+            )
+            .bind(wxid)
+            .bind(bid)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
+                        status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
+                        COALESCE(hidden, 0) AS hidden, revokestatus, revokedat
+                 FROM inbox
+                 WHERE wxid = ? AND COALESCE(hidden, 0) = 0
+                 ORDER BY id DESC LIMIT ?",
+            )
+            .bind(wxid)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        let mut msgs: Vec<InboxMessage> = rows.into_iter().map(map_inbox).collect();
+        msgs.reverse();
+        Ok(msgs)
+    }
+
+    async fn insert_inbox_message(&self, msg: &InboxMessage) -> Result<i64> {
+        if msg.id > 0 {
+            sqlx::query(
+                "INSERT INTO inbox (
+                    id, requestid, wxid, remoteid, senderid, sendername, body, direction, type, status,
+                    timestamp, attachmentid, telegramstatus, source, details, bodyformat, hidden,
+                    revokestatus, revokedat
+                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(id) DO UPDATE SET
+                    status = excluded.status,
+                    telegramstatus = COALESCE(excluded.telegramstatus, inbox.telegramstatus),
+                    revokestatus = COALESCE(excluded.revokestatus, inbox.revokestatus),
+                    revokedat = COALESCE(excluded.revokedat, inbox.revokedat)",
+            )
+            .bind(msg.id)
+            .bind(&msg.request_id)
+            .bind(&msg.wxid)
+            .bind(&msg.remote_id)
+            .bind(&msg.sender_id)
+            .bind(&msg.sender_name)
+            .bind(&msg.body)
+            .bind(&msg.direction)
+            .bind(&msg.msg_type)
+            .bind(&msg.status)
+            .bind(msg.timestamp)
+            .bind(&msg.attachment_id)
+            .bind(&msg.telegram_status)
+            .bind(&msg.source)
+            .bind(&msg.details)
+            .bind(&msg.body_format)
+            .bind(msg.hidden)
+            .bind(&msg.revoke_status)
+            .bind(msg.revoked_at)
+            .execute(&self.pool)
+            .await?;
+            Ok(msg.id)
+        } else {
+            let res = sqlx::query(
+                "INSERT INTO inbox (
+                    requestid, wxid, remoteid, senderid, sendername, body, direction, type, status,
+                    timestamp, attachmentid, telegramstatus, source, details, bodyformat, hidden,
+                    revokestatus, revokedat
+                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            )
+            .bind(&msg.request_id)
+            .bind(&msg.wxid)
+            .bind(&msg.remote_id)
+            .bind(&msg.sender_id)
+            .bind(&msg.sender_name)
+            .bind(&msg.body)
+            .bind(&msg.direction)
+            .bind(&msg.msg_type)
+            .bind(&msg.status)
+            .bind(msg.timestamp)
+            .bind(&msg.attachment_id)
+            .bind(&msg.telegram_status)
+            .bind(&msg.source)
+            .bind(&msg.details)
+            .bind(&msg.body_format)
+            .bind(msg.hidden)
+            .bind(&msg.revoke_status)
+            .bind(msg.revoked_at)
+            .execute(&self.pool)
+            .await?;
+            Ok(res.last_insert_rowid())
+        }
+    }
+
+    async fn get_app_setting(&self, name: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT value FROM app_settings WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get("value")))
+    }
+
+    async fn set_app_setting(&self, name: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO app_settings (name, value) VALUES (?, ?)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        )
+        .bind(name)
+        .bind(value)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_app_settings(&self) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query("SELECT name, value FROM app_settings ORDER BY name ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("name"), r.get("value")))
+            .collect())
+    }
+
+    async fn list_blacklist(&self) -> Result<Vec<BlacklistEntry>> {
+        let rows = sqlx::query(
+            "SELECT \"wxId\", name, type, note, source, \"createdAt\", \"updatedAt\"
+             FROM blacklist ORDER BY \"updatedAt\" DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| BlacklistEntry {
+                wxid: r.get("wxId"),
+                name: r.get("name"),
+                kind: r.get("type"),
+                note: r.get("note"),
+                source: r.get("source"),
+                created_at: r.get("createdAt"),
+                updated_at: r.get("updatedAt"),
+            })
+            .collect())
+    }
+
+    async fn upsert_blacklist(&self, entry: &BlacklistEntry) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO blacklist (\"wxId\", name, type, note, source, \"createdAt\", \"updatedAt\")
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(\"wxId\") DO UPDATE SET
+                name = excluded.name,
+                type = excluded.type,
+                note = excluded.note,
+                source = excluded.source,
+                \"updatedAt\" = excluded.\"updatedAt\"",
+        )
+        .bind(&entry.wxid)
+        .bind(&entry.name)
+        .bind(entry.kind)
+        .bind(&entry.note)
+        .bind(&entry.source)
+        .bind(entry.created_at)
+        .bind(entry.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_blacklist(&self, wxid: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM blacklist WHERE \"wxId\" = ?")
+            .bind(wxid)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+}
+
+fn escape_like(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn map_v6_message_link(r: sqlx::sqlite::SqliteRow) -> MessageLink {
+    let wx_msg_id: String = r.get("wxMsgId");
+    let conv: Option<String> = r.try_get("conversationWxId").ok().flatten();
+    let sender: Option<String> = r.try_get("wxSenderId").ok().flatten();
+    let client_msg_id: Option<i64> = r
+        .try_get::<Option<String>, _>("msgId")
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    let tg_chat_id: i64 = r.get("chatId");
+    let tg_topic_id: Option<i64> = r.try_get::<Option<i64>, _>("threadId").ok().flatten();
+    let tg_message_id: i64 = r.try_get::<Option<i64>, _>("tgBotMsgId").ok().flatten().unwrap_or(0);
+    let created_at: i64 = r.try_get::<Option<i64>, _>("createTime").ok().flatten().unwrap_or(0);
+    MessageLink {
+        wx_msg_id,
+        wx_conversation_id: conv.unwrap_or_default(),
+        wx_sender_id: sender.unwrap_or_default(),
+        wx_client_msg_id: client_msg_id,
+        tg_chat_id,
+        tg_topic_id,
+        tg_message_id,
+        created_at,
+    }
+}
+
+fn map_inbox(r: sqlx::sqlite::SqliteRow) -> InboxMessage {
+    InboxMessage {
+        id: r.get("id"),
+        request_id: r.get("requestid"),
+        wxid: r.get("wxid"),
+        remote_id: r.get("remoteid"),
+        sender_id: r.get("senderid"),
+        sender_name: r.get("sendername"),
+        body: r.get("body"),
+        direction: r.get("direction"),
+        msg_type: r.get("type"),
+        status: r.get("status"),
+        timestamp: r.get("timestamp"),
+        attachment_id: r.get("attachmentid"),
+        telegram_status: r.get("telegramstatus"),
+        source: r.get("source"),
+        details: r.get("details"),
+        body_format: r.get("bodyformat"),
+        hidden: r.get("hidden"),
+        revoke_status: r.get("revokestatus"),
+        revoked_at: r.get("revokedat"),
     }
 }
 
@@ -804,6 +1469,138 @@ mod tests {
 
         store.mark_outbox_sent(id).await?;
         assert!(store.claim_due_outbox(now + 100, 10).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_store_reads_legacy_v6_tables_and_inbox() -> Result<()> {
+        let store = SqliteStore::connect("sqlite::memory:").await?;
+        // Simulate existing v6 tables populated by Node TypeORM.
+        sqlx::query(
+            "CREATE TABLE bind_group (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                \"chatId\" INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                alias TEXT,
+                \"wxId\" TEXT NOT NULL,
+                \"avatarHash\" TEXT,
+                type INTEGER NOT NULL,
+                \"isReceive\" INTEGER NOT NULL,
+                \"isForwardOthers\" INTEGER NOT NULL
+            )",
+        )
+        .execute(&store.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO bind_group (\"chatId\", name, alias, \"wxId\", \"avatarHash\", type, \"isReceive\", \"isForwardOthers\")
+             VALUES (-100555, '测试群', '备注群名', '12345@chatroom', 'hash1', 1, 1, 1)",
+        )
+        .execute(&store.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE official_account_topic (
+                \"wxId\" TEXT PRIMARY KEY,
+                \"chatId\" INTEGER NOT NULL,
+                \"threadId\" INTEGER,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                \"randomId\" TEXT NOT NULL,
+                \"isReceive\" INTEGER NOT NULL,
+                \"isForwardOthers\" INTEGER NOT NULL
+            )",
+        )
+        .execute(&store.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO official_account_topic VALUES ('gh_abc', -100777, 99, '某公众号', 'ready', 'r1', 1, 0)",
+        )
+        .execute(&store.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE message (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                \"chatId\" INTEGER NOT NULL,
+                \"threadId\" INTEGER,
+                \"conversationWxId\" TEXT,
+                \"wxMsgId\" TEXT NOT NULL,
+                \"wxSenderId\" TEXT,
+                \"tgBotMsgId\" INTEGER,
+                \"msgId\" TEXT,
+                \"createTime\" INTEGER
+            )",
+        )
+        .execute(&store.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO message (\"chatId\", \"threadId\", \"conversationWxId\", \"wxMsgId\", \"wxSenderId\", \"tgBotMsgId\", \"msgId\", \"createTime\")
+             VALUES (-100555, NULL, '12345@chatroom', '900001', 'wxid_alice', 888, '42', 1700000000)",
+        )
+        .execute(&store.pool)
+        .await?;
+
+        let imported = store.sync_legacy_v6_bindings().await?;
+        assert_eq!(imported.bind_group_imported, 1);
+        assert_eq!(imported.official_topic_imported, 1);
+
+        let room = store.get_binding_by_wxid("12345@chatroom").await?.unwrap();
+        assert_eq!(room.tg_chat_id, -100555);
+        assert_eq!(room.title, "备注群名");
+        assert!(room.is_room && room.enabled && room.forward_others);
+
+        let oa = store.get_binding_by_wxid("gh_abc").await?.unwrap();
+        assert_eq!(oa.tg_chat_id, -100777);
+        assert_eq!(oa.tg_topic_id, Some(99));
+
+        // Legacy message table fallback
+        let link = store.find_link_by_tg(-100555, 888).await?.unwrap();
+        assert_eq!(link.wx_msg_id, "900001");
+        assert_eq!(link.wx_sender_id, "wxid_alice");
+
+        // v6 configuration roundtrip
+        let mut cfg = BotRuntimeConfig::default();
+        cfg.bot_id = 6881469187;
+        cfg.bot_ui_emoji = false;
+        cfg.collapse_consecutive_sender = true;
+        store.save_v6_bot_config(&cfg).await?;
+        let loaded_cfg = store.get_v6_bot_config().await?.unwrap();
+        assert_eq!(loaded_cfg.bot_id, 6881469187);
+        assert!(!loaded_cfg.bot_ui_emoji);
+        assert!(loaded_cfg.collapse_consecutive_sender);
+
+        // WebUI inbox + app_settings roundtrip (zero Telegram needed)
+        store.set_app_setting("theme", "dark").await?;
+        assert_eq!(store.get_app_setting("theme").await?.as_deref(), Some("dark"));
+        store
+            .insert_inbox_message(&InboxMessage {
+                id: 0,
+                request_id: None,
+                wxid: "12345@chatroom".into(),
+                remote_id: Some("900001".into()),
+                sender_id: Some("wxid_alice".into()),
+                sender_name: Some("Alice".into()),
+                body: "Hello WebUI".into(),
+                direction: "incoming".into(),
+                msg_type: Some("text".into()),
+                status: "received".into(),
+                timestamp: 1700000000,
+                attachment_id: None,
+                telegram_status: None,
+                source: Some("wechat".into()),
+                details: None,
+                body_format: None,
+                hidden: 0,
+                revoke_status: None,
+                revoked_at: None,
+            })
+            .await?;
+        let convs = store.list_inbox_conversations(None, 20).await?;
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].wxid, "12345@chatroom");
+        assert_eq!(convs[0].last_body, "Hello WebUI");
+        let msgs = store.list_inbox_messages("12345@chatroom", None, 20).await?;
+        assert_eq!(msgs.len(), 1);
         Ok(())
     }
 }

@@ -2,8 +2,11 @@ mod bridge;
 mod config;
 
 use anyhow::Result;
+use async_trait::async_trait;
 use bridge::Bridge;
 use bridge_media::MediaConverter;
+use bridge_storage::BridgeStore;
+use bridge_webui::{TelegramBridgePort, TelegramBridgeStatus, WebUiState};
 use config::AppConfig;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +16,38 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use wechat_pad::{CallbackEvent, WechatPadClient, run_callback_server};
+
+struct AttachedTelegramPort {
+    store: Arc<dyn BridgeStore>,
+    bot_id: i64,
+    bot_username: Option<String>,
+    bot_mtproto: Option<BotMtprotoClient>,
+    user_mtproto: Option<UserMtprotoClient>,
+}
+
+#[async_trait]
+impl TelegramBridgePort for AttachedTelegramPort {
+    async fn status(&self) -> TelegramBridgeStatus {
+        let user_auth = match &self.user_mtproto {
+            Some(u) => u.is_authorized().await,
+            None => false,
+        };
+        let bound_count = self
+            .store
+            .list_bindings()
+            .await
+            .map(|b| b.len())
+            .unwrap_or(0);
+        TelegramBridgeStatus {
+            enabled: true,
+            bot_id: Some(self.bot_id),
+            bot_username: self.bot_username.clone(),
+            user_mtproto_authorized: user_auth,
+            bot_mtproto_ready: self.bot_mtproto.is_some(),
+            bound_count,
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -34,8 +69,37 @@ async fn main() -> Result<()> {
     if reset_count > 0 {
         info!(reset_count, "reset stale in-flight outbox entries to pending");
     }
+    match store.sync_legacy_v6_bindings().await {
+        Ok(s) if s.bind_group_imported + s.chat_topic_imported + s.official_topic_imported > 0 => {
+            info!(
+                bind_groups = s.bind_group_imported,
+                chat_topics = s.chat_topic_imported,
+                official_topics = s.official_topic_imported,
+                "synced legacy v6 Telegram bindings"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => warn!(%err, "legacy v6 bindings sync skipped"),
+    }
 
     let wx = WechatPadClient::new(cfg.wx_server_url.clone(), cfg.wx_proxy.clone())?;
+
+    // Standalone WebUI mode when TG_ENABLED=false (or BOT_TOKEN omitted)
+    if !cfg.tg_enabled {
+        info!(
+            bind = %cfg.webui_bind,
+            "TG_ENABLED=false; running bridge-app in standalone WebUI mode"
+        );
+        let webui_state = WebUiState::new(
+            Arc::clone(&store),
+            Arc::new(wx),
+            cfg.webui_token.clone(),
+            cfg.webui_static_dir.clone(),
+            None,
+        );
+        return bridge_webui::serve(cfg.webui_bind, webui_state).await;
+    }
+
     let tg = TelegramClient::new(
         cfg.bot_token.clone(),
         cfg.tg_api_base.as_deref(),
@@ -93,6 +157,30 @@ async fn main() -> Result<()> {
             (None, None)
         }
     };
+
+    // Coexist mode: mount decoupled WebUI HTTP server alongside Telegram bridge.
+    if cfg.webui_enabled {
+        let tg_port: Arc<dyn TelegramBridgePort> = Arc::new(AttachedTelegramPort {
+            store: Arc::clone(&store),
+            bot_id: me.id,
+            bot_username: me.username.clone(),
+            bot_mtproto: bot_mtproto.clone(),
+            user_mtproto: user_mtproto.clone(),
+        });
+        let webui_state = WebUiState::new(
+            Arc::clone(&store),
+            Arc::new(wx.clone()),
+            cfg.webui_token.clone(),
+            cfg.webui_static_dir.clone(),
+            Some(tg_port),
+        );
+        let bind_addr = cfg.webui_bind;
+        tokio::spawn(async move {
+            if let Err(err) = bridge_webui::serve(bind_addr, webui_state).await {
+                error!(%err, "WebUI HTTP server exited");
+            }
+        });
+    }
 
     let media = MediaConverter::new(
         cfg.ffmpeg_bin.clone(),

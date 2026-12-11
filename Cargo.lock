@@ -204,10 +204,12 @@ name = "bridge-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "bridge-core",
  "bridge-media",
  "bridge-storage",
+ "bridge-webui",
  "chrono",
  "dotenvy",
  "serde_json",
@@ -250,6 +252,25 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "bridge-webui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bridge-core",
+ "bridge-storage",
+ "chrono",
+ "futures-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wechat-pad",
 ]
 
 [[package]]
@@ -3947,6 +3968,20 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "wechat-webui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bridge-storage",
+ "bridge-webui",
+ "dotenvy",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wechat-pad",
 ]
 
 [[package]]

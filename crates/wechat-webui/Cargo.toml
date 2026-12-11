@@ -1,0 +1,16 @@
+[package]
+name = "wechat-webui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Standalone WeChat WebUI binary: zero Telegram dependencies (`BOT_TOKEN` not required).
+[dependencies]
+anyhow.workspace = true
+bridge-storage = { path = "../bridge-storage" }
+bridge-webui = { path = "../bridge-webui" }
+dotenvy.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wechat-pad = { path = "../wechat-pad" }

@@ -4,7 +4,8 @@ pub mod sqlite;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use bridge_core::{
-    AccountSession, Binding, Contact, MessageLink, OutboxItem, Room, RoomMember,
+    AccountSession, Binding, BlacklistEntry, BotRuntimeConfig, Contact, ConversationSummary,
+    InboxMessage, MessageLink, OutboxItem, Room, RoomMember, V6ImportSummary,
 };
 use std::sync::Arc;
 
@@ -35,6 +36,7 @@ pub trait BridgeStore: Send + Sync {
 
     async fn upsert_room_members(&self, members: &[RoomMember]) -> Result<()>;
     async fn get_room_member(&self, chatroom_id: &str, wxid: &str) -> Result<Option<RoomMember>>;
+    async fn list_room_members(&self, chatroom_id: &str) -> Result<Vec<RoomMember>>;
 
     async fn upsert_binding(&self, binding: &Binding) -> Result<()>;
     async fn get_binding_by_wxid(&self, wxid: &str) -> Result<Option<Binding>>;
@@ -45,6 +47,14 @@ pub trait BridgeStore: Send + Sync {
     ) -> Result<Option<Binding>>;
     async fn delete_binding(&self, wxid: &str) -> Result<bool>;
     async fn list_bindings(&self) -> Result<Vec<Binding>>;
+
+    /// Imports any existing `v6` bindings (`bind_group`, `chat_topic`, `official_account_topic`)
+    /// into `bindings` without overwriting newer entries (safe & idempotent on live v6 DBs).
+    async fn sync_legacy_v6_bindings(&self) -> Result<V6ImportSummary>;
+
+    /// Reads/writes the `v6` `configuration` row directly.
+    async fn get_v6_bot_config(&self) -> Result<Option<BotRuntimeConfig>>;
+    async fn save_v6_bot_config(&self, cfg: &BotRuntimeConfig) -> Result<()>;
 
     async fn save_message_link(&self, link: &MessageLink) -> Result<()>;
     async fn find_link_by_wx_msg_id(&self, wx_msg_id: &str) -> Result<Option<MessageLink>>;
@@ -72,6 +82,30 @@ pub trait BridgeStore: Send + Sync {
     /// General persisted key-value config (e.g. `official_forum_chat_id`, `tg_updates_offset`).
     async fn get_kv(&self, key: &str) -> Result<Option<String>>;
     async fn set_kv(&self, key: &str, value: &str) -> Result<()>;
+
+    // -------------------------------------------------------------------------
+    // Telegram-independent WebUI / WeChat store APIs (compatible with `v6` schema)
+    // -------------------------------------------------------------------------
+    async fn list_inbox_conversations(
+        &self,
+        query: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ConversationSummary>>;
+    async fn list_inbox_messages(
+        &self,
+        wxid: &str,
+        before_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<InboxMessage>>;
+    async fn insert_inbox_message(&self, msg: &InboxMessage) -> Result<i64>;
+
+    async fn get_app_setting(&self, name: &str) -> Result<Option<String>>;
+    async fn set_app_setting(&self, name: &str, value: &str) -> Result<()>;
+    async fn list_app_settings(&self) -> Result<Vec<(String, String)>>;
+
+    async fn list_blacklist(&self) -> Result<Vec<BlacklistEntry>>;
+    async fn upsert_blacklist(&self, entry: &BlacklistEntry) -> Result<()>;
+    async fn delete_blacklist(&self, wxid: &str) -> Result<bool>;
 }
 
 /// Connects to either SQLite (`sqlite://...`) or PostgreSQL (`postgres://...`) and runs migrations.

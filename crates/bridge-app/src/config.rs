@@ -4,6 +4,7 @@ use wechat_pad::ProxyInfo;
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    pub tg_enabled: bool,
     pub bot_token: String,
     pub tg_owner_id: i64,
     pub tg_forum_chat_id: Option<i64>,
@@ -15,6 +16,11 @@ pub struct AppConfig {
     pub tg_legacy_bot_session_dir: Option<std::path::PathBuf>,
     pub tg_user_string_session: Option<String>,
     pub tg_bot_string_session: Option<String>,
+
+    pub webui_enabled: bool,
+    pub webui_bind: SocketAddr,
+    pub webui_token: Option<String>,
+    pub webui_static_dir: Option<std::path::PathBuf>,
 
     pub wx_server_url: String,
     pub wx_wxid: Option<String>,
@@ -44,7 +50,35 @@ impl AppConfig {
         let _ = dotenvy::dotenv();
 
         let bot_token = std::env::var("BOT_TOKEN")
-            .context("BOT_TOKEN environment variable is required")?;
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let tg_enabled = parse_bool_env("TG_ENABLED", !bot_token.is_empty());
+        if tg_enabled && bot_token.is_empty() {
+            anyhow::bail!("BOT_TOKEN environment variable is required when TG_ENABLED=true");
+        }
+        let webui_enabled = parse_bool_env("WEBUI_ENABLED", true);
+        let webui_host = std::env::var("WEBUI_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+        let webui_port: u16 = std::env::var("WEBUI_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(17863);
+        let webui_bind: SocketAddr = format!("{webui_host}:{webui_port}")
+            .parse()
+            .context("WEBUI_HOST:WEBUI_PORT must be valid socket address")?;
+        let webui_token = std::env::var("WEBUI_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let webui_static_dir = std::env::var("WEBUI_STATIC_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                ["dist/webui/public", "webui/dist"]
+                    .into_iter()
+                    .map(std::path::PathBuf::from)
+                    .find(|p| p.is_dir())
+            });
         let tg_owner_id: i64 = std::env::var("TG_OWNER_ID")
             .unwrap_or_else(|_| "0".into())
             .trim()
@@ -108,6 +142,7 @@ impl AppConfig {
             });
 
         Ok(Self {
+            tg_enabled,
             bot_token,
             tg_owner_id,
             tg_forum_chat_id,
@@ -123,6 +158,10 @@ impl AppConfig {
             tg_bot_string_session: std::env::var("TG_BOT_STRING_SESSION")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
+            webui_enabled,
+            webui_bind,
+            webui_token,
+            webui_static_dir,
             wx_server_url: std::env::var("WX_SERVER_URL")
                 .or_else(|_| std::env::var("BASE_API"))
                 .unwrap_or_else(|_| "http://127.0.0.1:8058/api".into()),
