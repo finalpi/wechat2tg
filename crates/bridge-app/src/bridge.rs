@@ -1153,12 +1153,12 @@ impl Bridge {
                     label.clone()
                 },
             ),
-            MessageContent::MiniApp { title, .. } => ("mini_app", title.clone()),
+            MessageContent::MiniApp { title, .. } => ("miniapp", title.clone()),
             MessageContent::RedPacket { wishing, .. } => ("red_packet", wishing.clone()),
             MessageContent::Transfer { fee_desc, .. } => ("transfer", fee_desc.clone()),
             MessageContent::Link { title, .. } => ("link", title.clone()),
             MessageContent::Sticker { .. } => ("sticker", "[动画表情]".into()),
-            MessageContent::Revoke { replace_text, .. } => ("revoke", replace_text.clone()),
+            MessageContent::Revoke { replace_text, .. } => ("revoke_notice", replace_text.clone()),
             MessageContent::Unsupported { label, .. } => ("system", label.clone()),
             _ => ("other", msg.raw_content.chars().take(200).collect()),
         };

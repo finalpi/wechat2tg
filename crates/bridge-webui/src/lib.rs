@@ -15,12 +15,12 @@ use bridge_storage::BridgeStore;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{RwLock, broadcast};
 use tracing::{info, warn};
 use wechat_pad::WechatPadClient;
 
@@ -69,6 +69,8 @@ pub struct WebUiState {
     pub events_tx: broadcast::Sender<WebUiEvent>,
     pub telegram: Option<Arc<dyn TelegramBridgePort>>,
     pub automation: Arc<AutomationEngine>,
+    pub avatar_urls: RwLock<HashMap<String, String>>,
+    pub avatar_bytes: RwLock<HashMap<String, (Vec<u8>, String)>>,
 }
 
 impl WebUiState {
@@ -110,6 +112,8 @@ impl WebUiState {
             events_tx,
             telegram,
             automation: Arc::new(AutomationEngine::default()),
+            avatar_urls: RwLock::new(HashMap::new()),
+            avatar_bytes: RwLock::new(HashMap::new()),
         })
     }
 
@@ -707,6 +711,14 @@ async fn handle_static_fallback(
     State(state): State<Arc<WebUiState>>,
     uri: axum::http::Uri,
 ) -> Response {
+    // NEVER return index.html for unknown /api/* routes (prevents HTML-as-JSON / HTML-as-image errors).
+    if uri.path().starts_with("/api/") || uri.path() == "/api" {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "notFound" })),
+        )
+            .into_response();
+    }
     let Some(root) = state.static_dir.as_deref() else {
         return (
             StatusCode::OK,
@@ -721,9 +733,14 @@ async fn handle_static_fallback(
     };
 
     let rel = uri.path().trim_start_matches('/');
+    // Compatibility alias: legacy telegram_html messages reference /assets/wechat-emoji/*
+    let mapped_rel = rel
+        .strip_prefix("assets/wechat-emoji/")
+        .map(|f| format!("emoji/{f}"));
+    let rel_path = mapped_rel.as_deref().unwrap_or(rel);
     let mut candidate = root.to_path_buf();
-    if !rel.is_empty() {
-        for comp in Path::new(rel).components() {
+    if !rel_path.is_empty() {
+        for comp in Path::new(rel_path).components() {
             match comp {
                 Component::Normal(part) => candidate.push(part),
                 _ => {

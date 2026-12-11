@@ -1,4 +1,4 @@
-use crate::types::{ApiResponse, ProxyInfo, QrLoginInfo, SendReceipt, SyncData};
+use crate::types::{ApiResponse, ChatRoomMeta, ProxyInfo, QrLoginInfo, SendReceipt, SyncData};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -308,11 +308,43 @@ impl WechatPadClient {
         Ok((contacts, rooms))
     }
 
+    /// Downloads an HTTP(S) image/resource (such as WeChat `wx.qlogo.cn` avatar URLs) and returns `(bytes, content_type)`.
+    pub async fn fetch_url_bytes(&self, url: &str) -> Result<(Vec<u8>, String)> {
+        let resp = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("HTTP {} fetching {}", resp.status(), url);
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("image/jpeg")
+            .to_string();
+        let bytes = resp.bytes().await?.to_vec();
+        Ok((bytes, ct))
+    }
+
     pub async fn get_chatroom_members(
         &self,
         wxid: &str,
         chatroom_id: &str,
     ) -> Result<Vec<RoomMember>> {
+        let (members, _) = self
+            .get_chatroom_members_with_avatars(wxid, chatroom_id)
+            .await?;
+        Ok(members)
+    }
+
+    pub async fn get_chatroom_members_with_avatars(
+        &self,
+        wxid: &str,
+        chatroom_id: &str,
+    ) -> Result<(Vec<RoomMember>, std::collections::HashMap<String, String>)> {
         let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Group/GetChatRoomMemberDetail"))
@@ -340,29 +372,154 @@ impl WechatPadClient {
             .cloned()
             .unwrap_or_default();
 
-        Ok(arr
+        let mut avatars = std::collections::HashMap::new();
+        let members = arr
             .into_iter()
             .filter_map(|m| {
                 let member_wxid = m.get("UserName")?.as_str()?.trim().to_string();
                 if member_wxid.is_empty() {
                     return None;
                 }
+                if let Some(url) = m
+                    .get("SmallHeadImgUrl")
+                    .or_else(|| m.get("BigHeadImgUrl"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                {
+                    avatars.insert(member_wxid.clone(), url.to_string());
+                }
+                let raw_nick = m.get("NickName").and_then(Value::as_str).unwrap_or("").trim();
+                let nickname = if raw_nick.eq_ignore_ascii_case("undefined") {
+                    String::new()
+                } else {
+                    raw_nick.to_string()
+                };
+                let raw_disp = m
+                    .get("DisplayName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let display_name = if raw_disp.eq_ignore_ascii_case("undefined") {
+                    String::new()
+                } else {
+                    raw_disp.to_string()
+                };
                 Some(RoomMember {
                     chatroom_id: chatroom_id.to_string(),
                     wxid: member_wxid,
-                    nickname: m
-                        .get("NickName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    display_name: m
-                        .get("DisplayName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
+                    nickname,
+                    display_name,
                 })
             })
-            .collect())
+            .collect();
+        Ok((members, avatars))
+    }
+
+    /// Fetches live group metadata (name, owner, avatar, announcement) from
+    /// `/Group/GetChatRoomInfo` and `/Group/GetChatRoomInfoDetail`.
+    pub async fn get_chatroom_meta(
+        &self,
+        wxid: &str,
+        chatroom_id: &str,
+    ) -> Result<ChatRoomMeta> {
+        let mut meta = ChatRoomMeta::default();
+        if let Ok(resp) = self
+            .http
+            .post(self.url("/Group/GetChatRoomInfo"))
+            .timeout(Duration::from_secs(12))
+            .json(&json!({ "Wxid": wxid, "QID": chatroom_id }))
+            .send()
+            .await
+            && let Ok(parsed) = resp.json::<ApiResponse<Value>>().await
+            && parsed.code == 0
+            && let Some(item) = parsed
+                .data
+                .as_ref()
+                .and_then(|d| d.get("ContactList"))
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+        {
+            meta.name = item
+                .pointer("/NickName/string")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            meta.owner_wxid = item
+                .get("ChatRoomOwner")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            meta.avatar_url = item
+                .get("SmallHeadImgUrl")
+                .or_else(|| item.get("BigHeadImgUrl"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            meta.member_count = item
+                .pointer("/NewChatroomData/MemberCount")
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as usize;
+        }
+        if let Ok(resp) = self
+            .http
+            .post(self.url("/Group/GetChatRoomInfoDetail"))
+            .timeout(Duration::from_secs(12))
+            .json(&json!({ "Wxid": wxid, "QID": chatroom_id }))
+            .send()
+            .await
+            && let Ok(parsed) = resp.json::<ApiResponse<Value>>().await
+            && parsed.code == 0
+            && let Some(data) = parsed.data
+        {
+            meta.announcement = data
+                .get("Announcement")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            meta.announcement_editor = data
+                .get("AnnouncementEditor")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            meta.announcement_publish_time = data
+                .get("AnnouncementPublishTime")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+        }
+        Ok(meta)
+    }
+
+    pub async fn set_chatroom_announcement(
+        &self,
+        wxid: &str,
+        chatroom_id: &str,
+        announcement: &str,
+    ) -> Result<()> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Group/SetChatRoomAnnouncement"))
+            .timeout(Duration::from_secs(15))
+            .json(&json!({
+                "Wxid": wxid,
+                "QID": chatroom_id,
+                "Content": announcement
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 {
+            bail!(
+                "SetChatRoomAnnouncement failed ({}): {}",
+                resp.code,
+                resp.message
+            );
+        }
+        Ok(())
     }
 
     pub async fn send_text(

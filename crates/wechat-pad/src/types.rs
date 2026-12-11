@@ -111,6 +111,17 @@ pub struct QrLoginInfo {
     pub expired_time: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ChatRoomMeta {
+    pub name: String,
+    pub owner_wxid: String,
+    pub avatar_url: String,
+    pub member_count: usize,
+    pub announcement: String,
+    pub announcement_editor: String,
+    pub announcement_publish_time: i64,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SendReceipt {
     #[serde(rename = "MsgId", alias = "msgid", default)]

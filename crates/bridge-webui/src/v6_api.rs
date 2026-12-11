@@ -30,10 +30,18 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         )
         .route("/messages/{id}/revoke", post(handle_message_revoke))
         .route("/messages/{id}/sync", post(handle_message_sync))
+        .route(
+            "/messages/{id}/red-packet",
+            get(handle_red_packet_info).post(handle_red_packet_open),
+        )
         .route("/contacts/menu", get(handle_contacts_menu))
         .route("/groups/info", get(handle_group_info))
         .route("/groups/members", get(handle_group_members))
         .route("/groups/name", patch(handle_group_name).post(handle_group_name))
+        .route(
+            "/groups/announcement",
+            patch(handle_group_announcement).post(handle_group_announcement),
+        )
         .route("/groups/remark", patch(handle_group_remark).post(handle_group_remark))
         .route("/groups/nickname", patch(handle_group_nickname).post(handle_group_nickname))
         .route(
@@ -46,6 +54,11 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         )
         .route("/avatar", get(handle_avatar))
         .route("/media", get(handle_media))
+        .route("/media/message/{id}", get(handle_media_message))
+        .route("/media/transcript/{id}", get(handle_media_missing))
+        .route("/media/red-packet/{id}", get(handle_media_missing))
+        .route("/media/{id}", get(handle_media_by_id))
+        .route("/media/{id}/thumbnail", get(handle_media_missing))
         .route("/moments", get(handle_moments_list))
         .route("/moments/comment", post(handle_moments_comment))
         .route("/ai/reply", post(handle_ai_reply))
@@ -295,7 +308,7 @@ pub(crate) async fn handle_v6_contacts(
             "nickname": nickname,
             "kind": if is_group { "group" } else { "contact" },
             "category": category,
-            "hasAvatar": false,
+            "hasAvatar": true,
             "lastActivity": c.last_timestamp,
             "lastSequence": c.last_message_id,
             "lastBody": c.last_body,
@@ -330,45 +343,93 @@ struct V6MessagesQuery {
     token: Option<String>,
 }
 
+fn clean_name(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("undefined"))
+        .map(String::from)
+}
+
 fn inbox_to_chat_message(m: InboxMessage) -> Value {
-    let details = m
+    let mut details = m
         .details
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let sender_display = m
-        .sender_name
-        .clone()
-        .or_else(|| m.sender_id.clone());
+    let raw_type = m.msg_type.unwrap_or_else(|| "text".into());
+    let mut body = m.body;
+    let mut msg_type = match raw_type.as_str() {
+        "revoke" => "revoke_notice".to_string(),
+        "mini_app" => "miniapp".to_string(),
+        _ => raw_type,
+    };
+    if body.contains("<revokemsg>")
+        && let Some(parsed) = bridge_core::parse_revoke(&body)
+        && !parsed.replace_msg.is_empty()
+    {
+        body = parsed.replace_msg;
+        msg_type = "revoke_notice".to_string();
+    }
+    if msg_type == "red_packet" {
+        let has_rp = details
+            .as_ref()
+            .and_then(|d| d.get("redPacket"))
+            .is_some();
+        if !has_rp {
+            let mut obj = details
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            obj.insert(
+                "redPacket".into(),
+                json!({
+                    "title": if body.trim().is_empty() { "微信红包" } else { body.trim() },
+                    "canOpen": false,
+                }),
+            );
+            details = Some(Value::Object(obj));
+        }
+    }
+    let sender_name = clean_name(m.sender_name.as_deref());
+    let sender_display = sender_name.clone().or_else(|| m.sender_id.clone());
     let ts_sec = if m.timestamp > 100_000_000_000 {
         m.timestamp / 1000
     } else {
         m.timestamp
     };
     let now_sec = Utc::now().timestamp();
+    let revoke_status = m
+        .revoke_status
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "none".into());
     let can_revoke = m.direction == "outgoing"
         && m.remote_id.as_deref().is_some_and(|s| !s.is_empty())
-        && m.revoke_status.is_none()
+        && revoke_status == "none"
         && now_sec.saturating_sub(ts_sec) < 120;
     let revoke_deadline = if can_revoke { Some(ts_sec + 120) } else { None };
+    let status = if m.direction == "outgoing" && m.status == "sent" {
+        "submitted".to_string()
+    } else {
+        m.status
+    };
     json!({
         "id": m.id,
         "requestId": m.request_id,
         "wxId": m.wxid,
         "remoteId": m.remote_id,
         "senderId": m.sender_id,
-        "senderName": m.sender_name,
+        "senderName": sender_name,
         "senderDisplayName": sender_display,
-        "senderHasAvatar": false,
-        "body": m.body,
+        "senderHasAvatar": m.sender_id.is_some(),
+        "body": body,
         "bodyFormat": m.body_format,
         "direction": if m.direction == "outgoing" { "outgoing" } else { "incoming" },
-        "type": m.msg_type.unwrap_or_else(|| "text".into()),
-        "status": m.status,
+        "type": msg_type,
+        "status": status,
         "timestamp": ts_sec,
         "attachmentId": m.attachment_id,
         "telegramStatus": m.telegram_status.unwrap_or_else(|| "skipped".into()),
         "telegramTracked": false,
-        "revokeStatus": m.revoke_status,
+        "revokeStatus": revoke_status,
+        "revokeTelegramStatus": "none",
+        "revokeWindowSeconds": 120,
         "canRevoke": can_revoke,
         "revokeDeadline": revoke_deadline,
         "details": details,
@@ -385,7 +446,7 @@ async fn handle_v6_messages_get(
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let before = q.before.filter(|&b| b > 0);
-    let server_time = Utc::now().timestamp_millis();
+    let server_time = Utc::now().timestamp();
 
     if let Some(wxid) = q.wx_id.as_deref().filter(|s| !s.trim().is_empty()) {
         match state.store.list_inbox_messages(wxid, before, limit + 1).await {
@@ -402,6 +463,25 @@ async fn handle_v6_messages_get(
                                 .as_deref()
                                 .is_some_and(|s| s.to_ascii_lowercase().contains(&lower))
                     });
+                }
+                // Enrich group sender names from cached room_members so raw wxids / "undefined" never leak.
+                if wxid.ends_with("@chatroom")
+                    && let Ok(members) = state.store.list_room_members(wxid).await
+                {
+                    let member_map: HashMap<String, String> = members
+                        .into_iter()
+                        .filter_map(|mb| {
+                            let best = clean_name(Some(mb.best_name()))?;
+                            Some((mb.wxid, best))
+                        })
+                        .collect();
+                    for row in &mut rows {
+                        if let Some(sid) = row.sender_id.as_deref()
+                            && let Some(best) = member_map.get(sid)
+                        {
+                            row.sender_name = Some(best.clone());
+                        }
+                    }
                 }
                 let next_before = rows.first().map(|m| m.id).unwrap_or(0);
                 let messages: Vec<Value> = rows.into_iter().map(inbox_to_chat_message).collect();
@@ -443,7 +523,7 @@ async fn handle_messages_updates(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    let server_time = Utc::now().timestamp_millis();
+    let server_time = Utc::now().timestamp();
     let Some(wxid) = q.wx_id.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Json(json!({ "messages": [], "serverTime": server_time })).into_response();
     };
@@ -493,7 +573,7 @@ async fn handle_messages_locate(
     let messages: Vec<Value> = rows.into_iter().map(inbox_to_chat_message).collect();
     Json(json!({
         "messages": messages,
-        "serverTime": Utc::now().timestamp_millis(),
+        "serverTime": Utc::now().timestamp(),
         "hasMore": false,
         "hasNewer": false,
         "before": before,
@@ -830,7 +910,18 @@ async fn handle_group_info(
         .list_room_members(&q.wx_id)
         .await
         .unwrap_or_default();
+    let mut meta = wechat_pad::ChatRoomMeta::default();
     if !self_wxid.is_empty() && q.wx_id.ends_with("@chatroom") {
+        if let Ok(fetched_meta) = state.wx.get_chatroom_meta(&self_wxid, &q.wx_id).await {
+            if !fetched_meta.avatar_url.is_empty() {
+                state
+                    .avatar_urls
+                    .write()
+                    .await
+                    .insert(q.wx_id.clone(), fetched_meta.avatar_url.clone());
+            }
+            meta = fetched_meta;
+        }
         if room.is_none()
             && let Ok((_, fetched_rooms)) = state
                 .wx
@@ -838,18 +929,31 @@ async fn handle_group_info(
                 .await
             && let Some(r) = fetched_rooms.into_iter().next()
         {
+            if !r.avatar_url.is_empty() {
+                state
+                    .avatar_urls
+                    .write()
+                    .await
+                    .insert(q.wx_id.clone(), r.avatar_url.clone());
+            }
             let _ = state.store.upsert_room(&r).await;
             room = Some(r);
         }
         if members.is_empty()
-            && let Ok(fetched) = state.wx.get_chatroom_members(&self_wxid, &q.wx_id).await
+            && let Ok((fetched, avatars)) = state
+                .wx
+                .get_chatroom_members_with_avatars(&self_wxid, &q.wx_id)
+                .await
             && !fetched.is_empty()
         {
+            if !avatars.is_empty() {
+                state.avatar_urls.write().await.extend(avatars);
+            }
             let _ = state.store.upsert_room_members(&fetched).await;
             members = fetched;
         }
     }
-    let fallback_name = if room.is_none() {
+    let fallback_name = if room.is_none() && meta.name.is_empty() {
         state
             .store
             .get_binding_by_wxid(&q.wx_id)
@@ -861,22 +965,31 @@ async fn handle_group_info(
     } else {
         None
     };
-    let name = room
-        .as_ref()
-        .map(|r| r.display_name().to_string())
-        .or(fallback_name)
-        .unwrap_or_else(|| q.wx_id.clone());
+    let name = if !meta.name.is_empty() {
+        meta.name.clone()
+    } else {
+        room.as_ref()
+            .map(|r| r.display_name().to_string())
+            .or(fallback_name)
+            .unwrap_or_else(|| q.wx_id.clone())
+    };
+    let is_owner = !self_wxid.is_empty() && meta.owner_wxid == self_wxid;
+    let member_count = if meta.member_count > 0 {
+        meta.member_count
+    } else {
+        members.len()
+    };
     Json(json!({
         "roomWxId": q.wx_id,
         "selfWxId": self_wxid,
         "name": name,
-        "ownerWxId": "",
-        "isOwner": false,
-        "isAdmin": false,
-        "memberCount": members.len(),
-        "announcement": "",
-        "announcementEditor": "",
-        "announcementPublishTime": 0,
+        "ownerWxId": meta.owner_wxid,
+        "isOwner": is_owner,
+        "isAdmin": is_owner,
+        "memberCount": member_count,
+        "announcement": meta.announcement,
+        "announcementEditor": meta.announcement_editor,
+        "announcementPublishTime": meta.announcement_publish_time,
     }))
     .into_response()
 }
@@ -912,9 +1025,15 @@ async fn handle_group_members(
     if members.is_empty()
         && q.wx_id.ends_with("@chatroom")
         && let Ok(Some(session)) = state.store.get_session().await
-        && let Ok(fetched) = state.wx.get_chatroom_members(&session.wxid, &q.wx_id).await
+        && let Ok((fetched, avatars)) = state
+            .wx
+            .get_chatroom_members_with_avatars(&session.wxid, &q.wx_id)
+            .await
         && !fetched.is_empty()
     {
+        if !avatars.is_empty() {
+            state.avatar_urls.write().await.extend(avatars);
+        }
         let _ = state.store.upsert_room_members(&fetched).await;
         members = fetched;
     }
@@ -931,16 +1050,26 @@ async fn handle_group_members(
         .skip(offset)
         .take(50)
         .map(|m| {
+            let nick = clean_name(Some(&m.nickname)).unwrap_or_default();
+            let disp = clean_name(Some(&m.display_name)).unwrap_or_default();
+            let name = if !disp.is_empty() {
+                disp.clone()
+            } else if !nick.is_empty() {
+                nick.clone()
+            } else {
+                m.wxid.clone()
+            };
             json!({
                 "wxId": m.wxid,
-                "name": m.best_name(),
-                "nickname": m.nickname,
-                "displayName": m.display_name,
-                "hasAvatar": false,
+                "name": name,
+                "nickname": nick,
+                "displayName": disp,
+                "hasAvatar": true,
             })
         })
         .collect();
     Json(json!({
+        "wxId": q.wx_id,
         "members": page,
         "hasMore": offset + page.len() < total,
         "offset": offset,
@@ -1256,20 +1385,43 @@ async fn handle_telegram_display_patch(
     .into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct AvatarQuery {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    #[serde(rename = "roomId", alias = "roomid")]
+    room_id: Option<String>,
+    token: Option<String>,
+}
+
 async fn handle_avatar(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
-    Query(q): Query<WxidQuery>,
+    Query(q): Query<AvatarQuery>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
+    // 1. In-memory image byte cache
+    if let Some((bytes, ct)) = state.avatar_bytes.read().await.get(&q.wx_id).cloned() {
+        let mut resp = bytes.into_response();
+        if let Ok(hv) = HeaderValue::from_str(&ct) {
+            resp.headers_mut().insert(header::CONTENT_TYPE, hv);
+        }
+        return resp;
+    }
+    // 2. Local disk cache (compatible with v6 storage/webui-avatars)
     let safe_id: String = q
         .wx_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@' | '.'))
         .collect();
-    let cache_dir = PathBuf::from("storage/webui-avatars");
+    let storage_root = std::env::var("STORAGE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("storage"));
+    let cache_dir = storage_root.join("webui-avatars");
     for ext in ["jpg", "png", "webp"] {
         let p = cache_dir.join(format!("{safe_id}.{ext}"));
         if let Ok(bytes) = tokio::fs::read(&p).await {
@@ -1284,23 +1436,230 @@ async fn handle_avatar(
             return resp;
         }
     }
-    let url = state
-        .store
-        .get_contact(&q.wx_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|c| c.avatar_url)
-        .filter(|u| !u.is_empty());
-    if let Some(u) = url
-        && let Ok(bytes) = state.wx.download_url_bytes(&u).await
+    // 3. Resolve avatar URL from memory cache -> contacts -> rooms -> wx2tg-server
+    let mut url = state.avatar_urls.read().await.get(&q.wx_id).cloned();
+    if url.is_none() {
+        url = state
+            .store
+            .get_contact(&q.wx_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|c| c.avatar_url)
+            .filter(|u| !u.is_empty());
+    }
+    if url.is_none() && q.wx_id.ends_with("@chatroom") {
+        url = state
+            .store
+            .get_room(&q.wx_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.avatar_url)
+            .filter(|u| !u.is_empty());
+    }
+    if url.is_none()
+        && let Ok(Some(session)) = state.store.get_session().await
     {
+        if let Some(room_id) = q.room_id.as_deref().filter(|s| s.ends_with("@chatroom"))
+            && let Ok((_, avatars)) = state
+                .wx
+                .get_chatroom_members_with_avatars(&session.wxid, room_id)
+                .await
+        {
+            url = avatars.get(&q.wx_id).cloned();
+            state.avatar_urls.write().await.extend(avatars);
+        }
+        if url.is_none()
+            && let Ok((contacts, rooms)) = state
+                .wx
+                .get_contact_details(&session.wxid, std::slice::from_ref(&q.wx_id))
+                .await
+        {
+            if let Some(c) = contacts.into_iter().next()
+                && !c.avatar_url.is_empty()
+            {
+                url = Some(c.avatar_url.clone());
+                let _ = state.store.upsert_contact(&c).await;
+            } else if let Some(r) = rooms.into_iter().next()
+                && !r.avatar_url.is_empty()
+            {
+                url = Some(r.avatar_url.clone());
+                let _ = state.store.upsert_room(&r).await;
+            }
+        }
+    }
+    if let Some(u) = url
+        && let Ok((bytes, ct)) = state.wx.fetch_url_bytes(&u).await
+        && !bytes.is_empty()
+    {
+        {
+            let mut cache = state.avatar_bytes.write().await;
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(q.wx_id.clone(), (bytes.clone(), ct.clone()));
+        }
         let mut resp = bytes.into_response();
-        resp.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+        if let Ok(hv) = HeaderValue::from_str(&ct) {
+            resp.headers_mut().insert(header::CONTENT_TYPE, hv);
+        }
         return resp;
     }
-    (StatusCode::NOT_FOUND, "avatar not found").into_response()
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "avatarMissing" }))).into_response()
+}
+
+fn resolve_media_file(att_id: &str) -> Option<PathBuf> {
+    let storage_root = std::env::var("STORAGE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("storage"));
+    let save_root = std::env::var("SAVE_FILES_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("save-files"));
+    for dir in [storage_root.join("webui-media"), save_root] {
+        let candidate = dir.join(att_id);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+async fn handle_media_message(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Ok(Some(msg)) = state.store.get_inbox_message(id).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+    let Some(att_id) = msg.attachment_id.filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+    if let Some(candidate) = resolve_media_file(&att_id)
+        && let Ok(meta) = tokio::fs::metadata(&candidate).await
+    {
+        return Json(json!({
+            "id": att_id,
+            "name": att_id,
+            "kind": msg.msg_type.unwrap_or_else(|| "file".into()),
+            "mime": "application/octet-stream",
+            "size": meta.len(),
+        }))
+        .into_response();
+    }
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response()
+}
+
+async fn handle_media_by_id(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalidId" }))).into_response();
+    }
+    let Some(candidate) = resolve_media_file(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+    };
+    match tokio::fs::read(&candidate).await {
+        Ok(bytes) => bytes.into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response(),
+    }
+}
+
+async fn handle_media_missing(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response()
+}
+
+async fn handle_red_packet_info(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    AxumPath(_id): AxumPath<i64>,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    Json(json!({
+        "state": "unavailable",
+        "canOpen": false,
+        "reason": "redPacketUnavailable",
+    }))
+    .into_response()
+}
+
+async fn handle_red_packet_open(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    AxumPath(_id): AxumPath<i64>,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    Json(json!({
+        "state": "unavailable",
+        "canOpen": false,
+        "reason": "redPacketUnavailable",
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct GroupAnnouncementBody {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    announcement: String,
+}
+
+async fn handle_group_announcement(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<GroupAnnouncementBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Ok(Some(session)) = state.store.get_session().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
+    };
+    match state
+        .wx
+        .set_chatroom_announcement(&session.wxid, &body.wx_id, body.announcement.trim())
+        .await
+    {
+        Ok(()) => Json(json!({
+            "roomWxId": body.wx_id,
+            "announcement": body.announcement.trim(),
+        }))
+        .into_response(),
+        Err(e) => internal_err(e),
+    }
 }
 
 #[derive(Debug, Deserialize)]
