@@ -1,6 +1,13 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1-alpine3.21 AS builder
+FROM node:22-alpine AS webui-builder
+WORKDIR /webui
+COPY webui/package.json ./
+RUN npm install --no-audit --no-fund
+COPY webui ./
+RUN npm run build
+
+FROM rust:1-alpine3.21 AS rust-builder
 RUN apk add --no-cache musl-dev
 WORKDIR /build
 
@@ -9,18 +16,22 @@ COPY crates ./crates
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
-    cargo build --release --bin wechat2tg-rs && \
-    cp /build/target/release/wechat2tg-rs /usr/local/bin/wechat2tg-rs
+    cargo build --release --bin wechat2tg-rs --bin wechat-webui && \
+    cp /build/target/release/wechat2tg-rs /usr/local/bin/wechat2tg-rs && \
+    cp /build/target/release/wechat-webui /usr/local/bin/wechat-webui
 
 FROM alpine:3.21 AS runtime
 RUN apk add --no-cache ca-certificates tzdata ffmpeg
 ENV TZ=Asia/Shanghai \
     RUST_LOG=info \
-    DATABASE_URL=sqlite:///app/storage/wechat2tg.db?mode=rwc
+    DATABASE_URL=sqlite:///app/storage/wechat2tg.db?mode=rwc \
+    WEBUI_STATIC_DIR=/app/webui/dist
 WORKDIR /app
 
-COPY --from=builder /usr/local/bin/wechat2tg-rs /usr/local/bin/wechat2tg-rs
-RUN mkdir -p /app/storage
+COPY --from=rust-builder /usr/local/bin/wechat2tg-rs /usr/local/bin/wechat2tg-rs
+COPY --from=rust-builder /usr/local/bin/wechat-webui /usr/local/bin/wechat-webui
+COPY --from=webui-builder /webui/dist /app/webui/dist
+RUN mkdir -p /app/storage /app/save-files
 
-EXPOSE 8056
+EXPOSE 8056 17863
 ENTRYPOINT ["/usr/local/bin/wechat2tg-rs"]

@@ -386,7 +386,7 @@ pub fn wgs84_to_gcj02(lat: f64, lon: f64) -> (f64, f64) {
 
 fn gcj_delta(lat: f64, lon: f64) -> (f64, f64) {
     const A: f64 = 6378245.0;
-    const EE: f64 = 0.00669342162296594323;
+    const EE: f64 = 0.006_693_421_622_965_943;
     let x = lon - 105.0;
     let y = lat - 35.0;
     let mut dlat = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * x.abs().sqrt();

@@ -52,6 +52,10 @@ pub trait BridgeStore: Send + Sync {
     /// into `bindings` without overwriting newer entries (safe & idempotent on live v6 DBs).
     async fn sync_legacy_v6_bindings(&self) -> Result<V6ImportSummary>;
 
+    /// Discovers the previously logged-in WeChat `wxid` from legacy `v6` `inbox` / `outbox`
+    /// tables so switching from Node `v6` to Rust attaches with zero QR re-scan.
+    async fn discover_legacy_v6_wxid(&self) -> Result<Option<String>>;
+
     /// Reads/writes the `v6` `configuration` row directly.
     async fn get_v6_bot_config(&self) -> Result<Option<BotRuntimeConfig>>;
     async fn save_v6_bot_config(&self, cfg: &BotRuntimeConfig) -> Result<()>;

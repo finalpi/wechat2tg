@@ -4008,8 +4008,10 @@ name = "wechat-webui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bridge-core",
  "bridge-storage",
  "bridge-webui",
+ "chrono",
  "dotenvy",
  "tokio",
  "tracing",

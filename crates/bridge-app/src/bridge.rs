@@ -75,9 +75,11 @@ impl Bridge {
         media: MediaConverter,
         webui_state: Option<Arc<WebUiState>>,
     ) -> Arc<Self> {
-        let mut default_rt = BotRuntimeConfig::default();
-        default_rt.bot_id = bot_id;
-        default_rt.self_message = cfg.forward_self_messages;
+        let default_rt = BotRuntimeConfig {
+            bot_id,
+            self_message: cfg.forward_self_messages,
+            ..Default::default()
+        };
         Arc::new(Self {
             cfg,
             store,
@@ -139,14 +141,20 @@ impl Bridge {
     pub async fn restore_or_prompt_login(&self) -> Result<()> {
         let candidate = match self.store.get_session().await? {
             Some(s) => Some(s),
-            None => self.cfg.wx_wxid.as_ref().map(|wxid| AccountSession {
-                wxid: wxid.clone(),
-                nickname: String::new(),
-                device_type: self.cfg.wx_device_type.clone(),
-                device_id: self.cfg.wx_device_id.clone().unwrap_or_default(),
-                device_name: self.cfg.wx_device_name.clone().unwrap_or_default(),
-                updated_at: Utc::now().timestamp(),
-            }),
+            None => {
+                let discovered = match self.cfg.wx_wxid.clone() {
+                    Some(w) => Some(w),
+                    None => self.store.discover_legacy_v6_wxid().await.ok().flatten(),
+                };
+                discovered.map(|wxid| AccountSession {
+                    wxid,
+                    nickname: String::new(),
+                    device_type: self.cfg.wx_device_type.clone(),
+                    device_id: self.cfg.wx_device_id.clone().unwrap_or_default(),
+                    device_name: self.cfg.wx_device_name.clone().unwrap_or_default(),
+                    updated_at: Utc::now().timestamp(),
+                })
+            }
         };
 
         if let Some(mut session) = candidate {
@@ -1180,7 +1188,9 @@ impl Bridge {
         if let Ok(id) = self.store.insert_inbox_message(&row).await {
             row.id = id;
             if let Some(wui) = &self.webui_state {
-                wui.publish_event(WebUiEvent::Message { message: row });
+                wui.publish_event(WebUiEvent::Message {
+                    message: Box::new(row),
+                });
             }
         }
     }
@@ -2122,7 +2132,9 @@ impl Bridge {
                     if let Ok(id) = self.store.insert_inbox_message(&row).await {
                         row.id = id;
                         if let Some(wui) = &self.webui_state {
-                            wui.publish_event(WebUiEvent::Message { message: row });
+                            wui.publish_event(WebUiEvent::Message {
+                                message: Box::new(row),
+                            });
                         }
                     }
                 }
@@ -3175,10 +3187,9 @@ fn outbox_buttons_to_markup(rows: &[Vec<OutboxButton>]) -> Option<InlineKeyboard
                         InlineButton::callback(&b.text, cb)
                     } else if let Some(ref u) = b.url {
                         InlineButton::url(&b.text, u)
-                    } else if let Some(ref c) = b.copy_text {
-                        InlineButton::copy_text(&b.text, c)
                     } else {
-                        return None;
+                        let c = b.copy_text.as_ref()?;
+                        InlineButton::copy_text(&b.text, c)
                     };
                     if let Some(ref st) = b.style {
                         btn = btn.with_style(st);

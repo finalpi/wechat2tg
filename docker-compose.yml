@@ -1,18 +1,38 @@
 services:
+  # Full coexist mode: Telegram bridge (Bot API + grammers MTProto) + embedded WebUI + MCP + Automation
   wechat2tg-rs:
     build: .
     container_name: wechat2tg-rs
     env_file: .env
     volumes:
-      - ./storage:/app/storage
+      - ./config:/app/storage
+      - ./save-files:/app/save-files
     ports:
       - "8056:8056"
+      - "${WEBUI_PORT:-17863}:${WEBUI_PORT:-17863}"
+    restart: unless-stopped
+    depends_on:
+      - wx2tg-server
+
+  # Optional standalone WebUI + MCP + Automation service (zero Telegram dependency; can coexist via shared PG)
+  # Enable with: docker compose --profile standalone-webui up -d wechat-webui
+  wechat-webui:
+    build: .
+    profiles: ["standalone-webui"]
+    container_name: wechat-webui
+    entrypoint: ["/usr/local/bin/wechat-webui"]
+    env_file: .env
+    volumes:
+      - ./config:/app/storage
+      - ./save-files:/app/save-files
+    ports:
+      - "${WEBUI_PORT:-17863}:${WEBUI_PORT:-17863}"
     restart: unless-stopped
     depends_on:
       - wx2tg-server
 
   wx2tg-server:
-    image: finalpi/wx2tg-server:v6-latest
+    image: finalpi/wx2tg-server:v6
     container_name: wx2tg-server
     ports:
       - "8058:8058"

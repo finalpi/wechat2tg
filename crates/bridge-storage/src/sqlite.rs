@@ -666,6 +666,22 @@ impl BridgeStore for SqliteStore {
         Ok(summary)
     }
 
+    async fn discover_legacy_v6_wxid(&self) -> Result<Option<String>> {
+        if self.table_exists("inbox").await? {
+            let row: Option<String> = sqlx::query_scalar(
+                "SELECT senderid FROM inbox
+                 WHERE direction = 'outgoing' AND senderid IS NOT NULL AND senderid <> ''
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(wxid) = row.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                return Ok(Some(wxid));
+            }
+        }
+        Ok(None)
+    }
+
     async fn get_v6_bot_config(&self) -> Result<Option<BotRuntimeConfig>> {
         if !self.table_exists("configuration").await? {
             return Ok(None);
@@ -1559,10 +1575,12 @@ mod tests {
         assert_eq!(link.wx_sender_id, "wxid_alice");
 
         // v6 configuration roundtrip
-        let mut cfg = BotRuntimeConfig::default();
-        cfg.bot_id = 6881469187;
-        cfg.bot_ui_emoji = false;
-        cfg.collapse_consecutive_sender = true;
+        let cfg = BotRuntimeConfig {
+            bot_id: 6881469187,
+            bot_ui_emoji: false,
+            collapse_consecutive_sender: true,
+            ..Default::default()
+        };
         store.save_v6_bot_config(&cfg).await?;
         let loaded_cfg = store.get_v6_bot_config().await?.unwrap();
         assert_eq!(loaded_cfg.bot_id, 6881469187);

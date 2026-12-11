@@ -55,7 +55,7 @@ pub trait TelegramBridgePort: Send + Sync {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WebUiEvent {
-    Message { message: InboxMessage },
+    Message { message: Box<InboxMessage> },
     StatusChanged { wechat_logged_in: bool },
 }
 
@@ -383,7 +383,7 @@ async fn handle_send_message(
         Ok(id) => {
             msg.id = id;
             state.publish_event(WebUiEvent::Message {
-                message: msg.clone(),
+                message: Box::new(msg.clone()),
             });
             Json(json!({ "ok": true, "message": msg })).into_response()
         }

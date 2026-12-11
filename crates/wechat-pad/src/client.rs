@@ -675,6 +675,7 @@ impl WechatPadClient {
     }
 
     /// Sends a WeChat native quote/reply (`type=57` AppMsg XML).
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_quote_reply(
         &self,
         wxid: &str,

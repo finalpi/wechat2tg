@@ -311,7 +311,7 @@ async fn handle_v6_messages_post(
         Ok(id) => {
             msg.id = id;
             state.publish_event(WebUiEvent::Message {
-                message: msg.clone(),
+                message: Box::new(msg.clone()),
             });
             Json(json!({ "ok": true, "message": msg })).into_response()
         }
@@ -604,8 +604,7 @@ async fn handle_avatar(
         .ok()
         .flatten()
         .map(|c| c.avatar_url)
-        .filter(|u| !u.is_empty())
-        .or_else(|| None);
+        .filter(|u| !u.is_empty());
     if let Some(u) = url
         && let Ok(bytes) = state.wx.download_url_bytes(&u).await
     {

@@ -59,6 +59,45 @@ async fn main() -> Result<()> {
     let store = bridge_storage::connect(&database_url).await?;
     let wx = Arc::new(WechatPadClient::new(&wx_server_url, None)?);
 
+    // Zero-rescan WeChat session attach (discovers existing session or legacy v6 wxid
+    // and verifies it via HeartBeat + GetCacheInfo against wx2tg-server).
+    let candidate_wxid = match store.get_session().await? {
+        Some(s) => Some(s.wxid),
+        None => std::env::var("WX_WXID")
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+    };
+    let candidate_wxid = match candidate_wxid {
+        Some(w) => Some(w),
+        None => store.discover_legacy_v6_wxid().await.ok().flatten(),
+    };
+    if let Some(wxid) = candidate_wxid
+        && let Ok(resp) = wx.heartbeat(&wxid).await
+        && resp.code == 0
+        && resp.success
+    {
+            let (dev_id, dev_name) = wx
+                .get_cache_info(&wxid)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let device_type = std::env::var("WX_DEVICE_TYPE")
+                .or_else(|_| std::env::var("DEVICE_TYPE"))
+                .unwrap_or_else(|_| "ipad".into());
+            let _ = store
+                .save_session(&bridge_core::AccountSession {
+                    wxid: wxid.clone(),
+                    nickname: String::new(),
+                    device_type,
+                    device_id: dev_id,
+                    device_name: dev_name,
+                    updated_at: chrono::Utc::now().timestamp(),
+                })
+                .await;
+            info!(%wxid, "standalone wechat-webui attached to active wx2tg-server session");
+    }
+
     info!(
         %bind_addr,
         wx_server_url = %wx_server_url,

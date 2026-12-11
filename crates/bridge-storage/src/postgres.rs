@@ -11,7 +11,9 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 
 const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS account_session (
+CREATE SCHEMA IF NOT EXISTS wechat2tg_rs;
+
+CREATE TABLE IF NOT EXISTS wechat2tg_rs.account_session (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     wxid TEXT NOT NULL,
     nickname TEXT NOT NULL DEFAULT '',
@@ -21,7 +23,7 @@ CREATE TABLE IF NOT EXISTS account_session (
     updated_at BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS contacts (
+CREATE TABLE IF NOT EXISTS wechat2tg_rs.contacts (
     wxid TEXT PRIMARY KEY,
     nickname TEXT NOT NULL DEFAULT '',
     remark TEXT NOT NULL DEFAULT '',
@@ -32,7 +34,7 @@ CREATE TABLE IF NOT EXISTS contacts (
     updated_at BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS rooms (
+CREATE TABLE IF NOT EXISTS wechat2tg_rs.rooms (
     chatroom_id TEXT PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',
     remark TEXT NOT NULL DEFAULT '',
@@ -41,7 +43,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     updated_at BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS room_members (
+CREATE TABLE IF NOT EXISTS wechat2tg_rs.room_members (
     chatroom_id TEXT NOT NULL,
     wxid TEXT NOT NULL,
     nickname TEXT NOT NULL DEFAULT '',
@@ -49,7 +51,7 @@ CREATE TABLE IF NOT EXISTS room_members (
     PRIMARY KEY (chatroom_id, wxid)
 );
 
-CREATE TABLE IF NOT EXISTS bindings (
+CREATE TABLE IF NOT EXISTS wechat2tg_rs.bindings (
     wxid TEXT PRIMARY KEY,
     tg_chat_id BIGINT NOT NULL,
     tg_topic_id BIGINT,
@@ -60,9 +62,9 @@ CREATE TABLE IF NOT EXISTS bindings (
     avatar_hash TEXT NOT NULL DEFAULT '',
     updated_at BIGINT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_bindings_tg ON bindings (tg_chat_id, tg_topic_id);
+CREATE INDEX IF NOT EXISTS idx_bindings_tg ON wechat2tg_rs.bindings (tg_chat_id, tg_topic_id);
 
-CREATE TABLE IF NOT EXISTS message_links (
+CREATE TABLE IF NOT EXISTS wechat2tg_rs.message_links (
     wx_msg_id TEXT PRIMARY KEY,
     wx_conversation_id TEXT NOT NULL,
     wx_sender_id TEXT NOT NULL DEFAULT '',
@@ -72,21 +74,21 @@ CREATE TABLE IF NOT EXISTS message_links (
     tg_message_id BIGINT NOT NULL,
     created_at BIGINT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_message_links_tg ON message_links (tg_chat_id, tg_message_id);
+CREATE INDEX IF NOT EXISTS idx_message_links_tg ON wechat2tg_rs.message_links (tg_chat_id, tg_message_id);
 
-CREATE TABLE IF NOT EXISTS tg_mtproto_sessions (
+CREATE TABLE IF NOT EXISTS wechat2tg_rs.tg_mtproto_sessions (
     role TEXT PRIMARY KEY,
     session_json TEXT NOT NULL,
     updated_at BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS app_kv (
+CREATE TABLE IF NOT EXISTS wechat2tg_rs.app_kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     updated_at BIGINT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS rs_outbox (
+CREATE TABLE IF NOT EXISTS wechat2tg_rs.rs_outbox (
     id BIGSERIAL PRIMARY KEY,
     dedup_key TEXT NOT NULL UNIQUE,
     wx_msg_id TEXT NOT NULL,
@@ -102,7 +104,7 @@ CREATE TABLE IF NOT EXISTS rs_outbox (
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_rs_outbox_due ON rs_outbox (status, next_retry_at, id);
+CREATE INDEX IF NOT EXISTS idx_rs_outbox_due ON wechat2tg_rs.rs_outbox (status, next_retry_at, id);
 
 CREATE TABLE IF NOT EXISTS app_settings (
     name TEXT PRIMARY KEY,
@@ -184,7 +186,7 @@ impl PostgresStore {
 impl BridgeStore for PostgresStore {
     async fn get_session(&self) -> Result<Option<AccountSession>> {
         let row = sqlx::query(
-            "SELECT wxid, nickname, device_type, device_id, device_name, updated_at FROM account_session WHERE id = 1",
+            "SELECT wxid, nickname, device_type, device_id, device_name, updated_at FROM wechat2tg_rs.account_session WHERE id = 1",
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -200,7 +202,7 @@ impl BridgeStore for PostgresStore {
 
     async fn save_session(&self, session: &AccountSession) -> Result<()> {
         sqlx::query(
-            "INSERT INTO account_session (id, wxid, nickname, device_type, device_id, device_name, updated_at)
+            "INSERT INTO wechat2tg_rs.account_session (id, wxid, nickname, device_type, device_id, device_name, updated_at)
              VALUES (1, $1, $2, $3, $4, $5, $6)
              ON CONFLICT (id) DO UPDATE SET
                 wxid = EXCLUDED.wxid,
@@ -222,7 +224,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn clear_session(&self) -> Result<()> {
-        sqlx::query("DELETE FROM account_session WHERE id = 1")
+        sqlx::query("DELETE FROM wechat2tg_rs.account_session WHERE id = 1")
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -230,7 +232,7 @@ impl BridgeStore for PostgresStore {
 
     async fn upsert_contact(&self, c: &Contact) -> Result<()> {
         sqlx::query(
-            "INSERT INTO contacts (wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at)
+            "INSERT INTO wechat2tg_rs.contacts (wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (wxid) DO UPDATE SET
                 nickname = CASE WHEN EXCLUDED.nickname <> '' THEN EXCLUDED.nickname ELSE contacts.nickname END,
@@ -256,7 +258,7 @@ impl BridgeStore for PostgresStore {
 
     async fn get_contact(&self, wxid: &str) -> Result<Option<Contact>> {
         let row = sqlx::query(
-            "SELECT wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at FROM contacts WHERE wxid = $1",
+            "SELECT wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at FROM wechat2tg_rs.contacts WHERE wxid = $1",
         )
         .bind(wxid)
         .fetch_optional(&self.pool)
@@ -278,7 +280,7 @@ impl BridgeStore for PostgresStore {
             let pat = format!("%{}%", q.trim());
             sqlx::query(
                 "SELECT wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at
-                 FROM contacts
+                 FROM wechat2tg_rs.contacts
                  WHERE wxid ILIKE $1 OR nickname ILIKE $1 OR remark ILIKE $1 OR alias ILIKE $1
                  ORDER BY updated_at DESC LIMIT $2",
             )
@@ -289,7 +291,7 @@ impl BridgeStore for PostgresStore {
         } else {
             sqlx::query(
                 "SELECT wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at
-                 FROM contacts ORDER BY updated_at DESC LIMIT $1",
+                 FROM wechat2tg_rs.contacts ORDER BY updated_at DESC LIMIT $1",
             )
             .bind(limit)
             .fetch_all(&self.pool)
@@ -312,7 +314,7 @@ impl BridgeStore for PostgresStore {
 
     async fn upsert_room(&self, room: &Room) -> Result<()> {
         sqlx::query(
-            "INSERT INTO rooms (chatroom_id, name, remark, avatar_url, member_count, updated_at)
+            "INSERT INTO wechat2tg_rs.rooms (chatroom_id, name, remark, avatar_url, member_count, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (chatroom_id) DO UPDATE SET
                 name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE rooms.name END,
@@ -334,7 +336,7 @@ impl BridgeStore for PostgresStore {
 
     async fn get_room(&self, chatroom_id: &str) -> Result<Option<Room>> {
         let row = sqlx::query(
-            "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at FROM rooms WHERE chatroom_id = $1",
+            "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at FROM wechat2tg_rs.rooms WHERE chatroom_id = $1",
         )
         .bind(chatroom_id)
         .fetch_optional(&self.pool)
@@ -354,7 +356,7 @@ impl BridgeStore for PostgresStore {
             let pat = format!("%{}%", q.trim());
             sqlx::query(
                 "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at
-                 FROM rooms WHERE chatroom_id ILIKE $1 OR name ILIKE $1 OR remark ILIKE $1
+                 FROM wechat2tg_rs.rooms WHERE chatroom_id ILIKE $1 OR name ILIKE $1 OR remark ILIKE $1
                  ORDER BY updated_at DESC LIMIT $2",
             )
             .bind(&pat)
@@ -364,7 +366,7 @@ impl BridgeStore for PostgresStore {
         } else {
             sqlx::query(
                 "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at
-                 FROM rooms ORDER BY updated_at DESC LIMIT $1",
+                 FROM wechat2tg_rs.rooms ORDER BY updated_at DESC LIMIT $1",
             )
             .bind(limit)
             .fetch_all(&self.pool)
@@ -387,7 +389,7 @@ impl BridgeStore for PostgresStore {
         let mut tx = self.pool.begin().await?;
         for m in members {
             sqlx::query(
-                "INSERT INTO room_members (chatroom_id, wxid, nickname, display_name)
+                "INSERT INTO wechat2tg_rs.room_members (chatroom_id, wxid, nickname, display_name)
                  VALUES ($1, $2, $3, $4)
                  ON CONFLICT (chatroom_id, wxid) DO UPDATE SET
                     nickname = EXCLUDED.nickname,
@@ -406,7 +408,7 @@ impl BridgeStore for PostgresStore {
 
     async fn get_room_member(&self, chatroom_id: &str, wxid: &str) -> Result<Option<RoomMember>> {
         let row = sqlx::query(
-            "SELECT chatroom_id, wxid, nickname, display_name FROM room_members WHERE chatroom_id = $1 AND wxid = $2",
+            "SELECT chatroom_id, wxid, nickname, display_name FROM wechat2tg_rs.room_members WHERE chatroom_id = $1 AND wxid = $2",
         )
         .bind(chatroom_id)
         .bind(wxid)
@@ -422,7 +424,7 @@ impl BridgeStore for PostgresStore {
 
     async fn list_room_members(&self, chatroom_id: &str) -> Result<Vec<RoomMember>> {
         let rows = sqlx::query(
-            "SELECT chatroom_id, wxid, nickname, display_name FROM room_members WHERE chatroom_id = $1 ORDER BY display_name, nickname, wxid",
+            "SELECT chatroom_id, wxid, nickname, display_name FROM wechat2tg_rs.room_members WHERE chatroom_id = $1 ORDER BY display_name, nickname, wxid",
         )
         .bind(chatroom_id)
         .fetch_all(&self.pool)
@@ -440,7 +442,7 @@ impl BridgeStore for PostgresStore {
 
     async fn upsert_binding(&self, b: &Binding) -> Result<()> {
         sqlx::query(
-            "INSERT INTO bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
+            "INSERT INTO wechat2tg_rs.bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (wxid) DO UPDATE SET
                 tg_chat_id = EXCLUDED.tg_chat_id,
@@ -468,7 +470,7 @@ impl BridgeStore for PostgresStore {
 
     async fn get_binding_by_wxid(&self, wxid: &str) -> Result<Option<Binding>> {
         let row = sqlx::query(
-            "SELECT wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at FROM bindings WHERE wxid = $1",
+            "SELECT wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at FROM wechat2tg_rs.bindings WHERE wxid = $1",
         )
         .bind(wxid)
         .fetch_optional(&self.pool)
@@ -485,7 +487,7 @@ impl BridgeStore for PostgresStore {
             Some(tid) => {
                 sqlx::query(
                     "SELECT wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at
-                     FROM bindings WHERE tg_chat_id = $1 AND tg_topic_id = $2",
+                     FROM wechat2tg_rs.bindings WHERE tg_chat_id = $1 AND tg_topic_id = $2",
                 )
                 .bind(tg_chat_id)
                 .bind(tid)
@@ -495,7 +497,7 @@ impl BridgeStore for PostgresStore {
             None => {
                 sqlx::query(
                     "SELECT wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at
-                     FROM bindings WHERE tg_chat_id = $1 AND tg_topic_id IS NULL",
+                     FROM wechat2tg_rs.bindings WHERE tg_chat_id = $1 AND tg_topic_id IS NULL",
                 )
                 .bind(tg_chat_id)
                 .fetch_optional(&self.pool)
@@ -506,7 +508,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn delete_binding(&self, wxid: &str) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM bindings WHERE wxid = $1")
+        let res = sqlx::query("DELETE FROM wechat2tg_rs.bindings WHERE wxid = $1")
             .bind(wxid)
             .execute(&self.pool)
             .await?;
@@ -516,7 +518,7 @@ impl BridgeStore for PostgresStore {
     async fn list_bindings(&self) -> Result<Vec<Binding>> {
         let rows = sqlx::query(
             "SELECT wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at
-             FROM bindings ORDER BY updated_at DESC",
+             FROM wechat2tg_rs.bindings ORDER BY updated_at DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -548,7 +550,7 @@ impl BridgeStore for PostgresStore {
                     .unwrap_or(name);
                 let is_room = wxid.ends_with("@chatroom") || kind == 1;
                 let res = sqlx::query(
-                    "INSERT INTO bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
+                    "INSERT INTO wechat2tg_rs.bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
                      VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8)
                      ON CONFLICT (wxid) DO NOTHING",
                 )
@@ -589,7 +591,7 @@ impl BridgeStore for PostgresStore {
                     .unwrap_or(name);
                 let is_room = wxid.ends_with("@chatroom") || kind == 1;
                 let res = sqlx::query(
-                    "INSERT INTO bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
+                    "INSERT INTO wechat2tg_rs.bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8)
                      ON CONFLICT (wxid) DO NOTHING",
                 )
@@ -624,7 +626,7 @@ impl BridgeStore for PostgresStore {
                 let is_receive: bool = r.get("isReceive");
                 let is_forward_others: bool = r.get("isForwardOthers");
                 let res = sqlx::query(
-                    "INSERT INTO bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
+                    "INSERT INTO wechat2tg_rs.bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
                      VALUES ($1, $2, $3, $4, FALSE, $5, $6, '', $7)
                      ON CONFLICT (wxid) DO NOTHING",
                 )
@@ -644,6 +646,35 @@ impl BridgeStore for PostgresStore {
         }
 
         Ok(summary)
+    }
+
+    async fn discover_legacy_v6_wxid(&self) -> Result<Option<String>> {
+        if self.table_exists("inbox").await? {
+            let row: Option<String> = sqlx::query_scalar(
+                "SELECT senderid FROM public.inbox
+                 WHERE direction = 'outgoing' AND senderid IS NOT NULL AND senderid <> ''
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(wxid) = row.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                return Ok(Some(wxid));
+            }
+        }
+        if self.table_exists("outbox").await? {
+            let row: Option<String> = sqlx::query_scalar(
+                "SELECT account FROM public.outbox WHERE account IS NOT NULL AND account <> '' ORDER BY seq DESC LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(acc) = row {
+                let wxid = acc.rsplit(':').next().unwrap_or(&acc).trim();
+                if !wxid.is_empty() {
+                    return Ok(Some(wxid.to_string()));
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn get_v6_bot_config(&self) -> Result<Option<BotRuntimeConfig>> {
@@ -786,7 +817,7 @@ impl BridgeStore for PostgresStore {
 
     async fn save_message_link(&self, link: &MessageLink) -> Result<()> {
         sqlx::query(
-            "INSERT INTO message_links (wx_msg_id, wx_conversation_id, wx_sender_id, wx_client_msg_id, tg_chat_id, tg_topic_id, tg_message_id, created_at)
+            "INSERT INTO wechat2tg_rs.message_links (wx_msg_id, wx_conversation_id, wx_sender_id, wx_client_msg_id, tg_chat_id, tg_topic_id, tg_message_id, created_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (wx_msg_id) DO UPDATE SET
                 wx_sender_id = CASE WHEN EXCLUDED.wx_sender_id <> '' THEN EXCLUDED.wx_sender_id ELSE message_links.wx_sender_id END,
@@ -811,7 +842,7 @@ impl BridgeStore for PostgresStore {
     async fn find_link_by_wx_msg_id(&self, wx_msg_id: &str) -> Result<Option<MessageLink>> {
         let row = sqlx::query(
             "SELECT wx_msg_id, wx_conversation_id, wx_sender_id, wx_client_msg_id, tg_chat_id, tg_topic_id, tg_message_id, created_at
-             FROM message_links WHERE wx_msg_id = $1",
+             FROM wechat2tg_rs.message_links WHERE wx_msg_id = $1",
         )
         .bind(wx_msg_id)
         .fetch_optional(&self.pool)
@@ -841,7 +872,7 @@ impl BridgeStore for PostgresStore {
     ) -> Result<Option<MessageLink>> {
         let row = sqlx::query(
             "SELECT wx_msg_id, wx_conversation_id, wx_sender_id, wx_client_msg_id, tg_chat_id, tg_topic_id, tg_message_id, created_at
-             FROM message_links WHERE tg_chat_id = $1 AND tg_message_id = $2 LIMIT 1",
+             FROM wechat2tg_rs.message_links WHERE tg_chat_id = $1 AND tg_message_id = $2 LIMIT 1",
         )
         .bind(tg_chat_id)
         .bind(tg_message_id)
@@ -871,7 +902,7 @@ impl BridgeStore for PostgresStore {
     async fn enqueue_outbox(&self, item: &NewOutboxItem) -> Result<Option<i64>> {
         let now = Utc::now().timestamp();
         let row = sqlx::query(
-            "INSERT INTO rs_outbox
+            "INSERT INTO wechat2tg_rs.rs_outbox
              (dedup_key, wx_msg_id, wx_conversation_id, tg_chat_id, tg_topic_id, reply_to_tg_msg_id, payload_json, status, attempts, next_retry_at, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', 0, 0, $8, $8)
              ON CONFLICT (dedup_key) DO NOTHING
@@ -893,7 +924,7 @@ impl BridgeStore for PostgresStore {
     async fn reset_inflight_outbox(&self) -> Result<u64> {
         let now = Utc::now().timestamp();
         let res = sqlx::query(
-            "UPDATE rs_outbox SET status = 'pending', updated_at = $1 WHERE status = 'sending'",
+            "UPDATE wechat2tg_rs.rs_outbox SET status = 'pending', updated_at = $1 WHERE status = 'sending'",
         )
         .bind(now)
         .execute(&self.pool)
@@ -906,7 +937,7 @@ impl BridgeStore for PostgresStore {
         let rows = sqlx::query(
             "SELECT id, dedup_key, wx_msg_id, wx_conversation_id, tg_chat_id, tg_topic_id, reply_to_tg_msg_id,
                     payload_json, status, attempts, next_retry_at, last_error, created_at, updated_at
-             FROM rs_outbox
+             FROM wechat2tg_rs.rs_outbox
              WHERE status = 'pending' AND next_retry_at <= $1
              ORDER BY id ASC LIMIT $2
              FOR UPDATE SKIP LOCKED",
@@ -920,7 +951,7 @@ impl BridgeStore for PostgresStore {
         for r in rows {
             let mut item = map_outbox(r);
             sqlx::query(
-                "UPDATE rs_outbox SET status = 'sending', attempts = attempts + 1, updated_at = $1 WHERE id = $2",
+                "UPDATE wechat2tg_rs.rs_outbox SET status = 'sending', attempts = attempts + 1, updated_at = $1 WHERE id = $2",
             )
             .bind(now_ts)
             .bind(item.id)
@@ -938,7 +969,7 @@ impl BridgeStore for PostgresStore {
     async fn mark_outbox_sent(&self, id: i64) -> Result<()> {
         let now = Utc::now().timestamp();
         sqlx::query(
-            "UPDATE rs_outbox SET status = 'sent', last_error = NULL, updated_at = $1 WHERE id = $2",
+            "UPDATE wechat2tg_rs.rs_outbox SET status = 'sent', last_error = NULL, updated_at = $1 WHERE id = $2",
         )
         .bind(now)
         .bind(id)
@@ -950,7 +981,7 @@ impl BridgeStore for PostgresStore {
     async fn mark_outbox_retry(&self, id: i64, next_retry_at: i64, error: &str) -> Result<()> {
         let now = Utc::now().timestamp();
         sqlx::query(
-            "UPDATE rs_outbox SET status = 'pending', next_retry_at = $1, last_error = $2, updated_at = $3 WHERE id = $4",
+            "UPDATE wechat2tg_rs.rs_outbox SET status = 'pending', next_retry_at = $1, last_error = $2, updated_at = $3 WHERE id = $4",
         )
         .bind(next_retry_at)
         .bind(error)
@@ -964,7 +995,7 @@ impl BridgeStore for PostgresStore {
     async fn mark_outbox_failed(&self, id: i64, error: &str) -> Result<()> {
         let now = Utc::now().timestamp();
         sqlx::query(
-            "UPDATE rs_outbox SET status = 'failed', last_error = $1, updated_at = $2 WHERE id = $3",
+            "UPDATE wechat2tg_rs.rs_outbox SET status = 'failed', last_error = $1, updated_at = $2 WHERE id = $3",
         )
         .bind(error)
         .bind(now)
@@ -975,7 +1006,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn load_mtproto_session(&self, role: &str) -> Result<Option<String>> {
-        let row = sqlx::query("SELECT session_json FROM tg_mtproto_sessions WHERE role = $1")
+        let row = sqlx::query("SELECT session_json FROM wechat2tg_rs.tg_mtproto_sessions WHERE role = $1")
             .bind(role)
             .fetch_optional(&self.pool)
             .await?;
@@ -985,7 +1016,7 @@ impl BridgeStore for PostgresStore {
     async fn save_mtproto_session(&self, role: &str, session_json: &str) -> Result<()> {
         let now = Utc::now().timestamp();
         sqlx::query(
-            "INSERT INTO tg_mtproto_sessions (role, session_json, updated_at)
+            "INSERT INTO wechat2tg_rs.tg_mtproto_sessions (role, session_json, updated_at)
              VALUES ($1, $2, $3)
              ON CONFLICT (role) DO UPDATE SET
                 session_json = EXCLUDED.session_json,
@@ -1000,7 +1031,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn delete_mtproto_session(&self, role: &str) -> Result<()> {
-        sqlx::query("DELETE FROM tg_mtproto_sessions WHERE role = $1")
+        sqlx::query("DELETE FROM wechat2tg_rs.tg_mtproto_sessions WHERE role = $1")
             .bind(role)
             .execute(&self.pool)
             .await?;
@@ -1008,7 +1039,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn get_kv(&self, key: &str) -> Result<Option<String>> {
-        let row = sqlx::query("SELECT value FROM app_kv WHERE key = $1")
+        let row = sqlx::query("SELECT value FROM wechat2tg_rs.app_kv WHERE key = $1")
             .bind(key)
             .fetch_optional(&self.pool)
             .await?;
@@ -1018,7 +1049,7 @@ impl BridgeStore for PostgresStore {
     async fn set_kv(&self, key: &str, value: &str) -> Result<()> {
         let now = Utc::now().timestamp();
         sqlx::query(
-            "INSERT INTO app_kv (key, value, updated_at)
+            "INSERT INTO wechat2tg_rs.app_kv (key, value, updated_at)
              VALUES ($1, $2, $3)
              ON CONFLICT (key) DO UPDATE SET
                 value = EXCLUDED.value,
