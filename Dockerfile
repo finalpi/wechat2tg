@@ -24,8 +24,9 @@ FROM alpine:3.21 AS runtime
 RUN apk add --no-cache ca-certificates tzdata ffmpeg
 ENV TZ=Asia/Shanghai \
     RUST_LOG=info \
-    DATABASE_URL=sqlite:///app/storage/wechat2tg.db?mode=rwc \
-    WEBUI_STATIC_DIR=/app/webui/dist
+    WEBUI_STATIC_DIR=/app/webui/dist \
+    STORAGE_DIR=/app/storage \
+    SAVE_FILES_DIR=/app/save-files
 WORKDIR /app
 
 COPY --from=rust-builder /usr/local/bin/wechat2tg-rs /usr/local/bin/wechat2tg-rs
