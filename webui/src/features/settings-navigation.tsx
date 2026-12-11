@@ -6,14 +6,15 @@ import {Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVal
 import type {Group} from '@/lib/api'
 
 const categories = [
+  {id:'messages', label:'消息与运行', icon:MessageSquare, pages:['runtime','forward','templates','chat-appearance']},
   {id:'connection', label:'连接与网络', icon:Network, pages:['connection','proxy']},
-  {id:'messages', label:'消息与显示', icon:MessageSquare, pages:['forward','templates','chat-appearance']},
   {id:'extensions', label:'扩展功能', icon:Puzzle, pages:['ai','mcp','automation']},
   {id:'system', label:'系统', icon:SlidersHorizontal, pages:['advanced']},
 ]
 const localPages:Group[] = [
-  {id:'chat-appearance',label:'聊天界面',caption:'预览与显示偏好',icon:'message'},
+  {id:'chat-appearance',label:'外观与聊天界面',caption:'OKLch 材质、配色与显示偏好',icon:'message'},
   {id:'automation',label:'自动化',caption:'脚本函数与应用规则',icon:'spark'},
+  {id:'mcp',label:'MCP 接口',caption:'模型上下文协议接入与令牌',icon:'puzzle'},
 ]
 
 export function groupSettingsPages(groups:Group[]) {

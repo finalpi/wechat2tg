@@ -35,16 +35,16 @@ export function NotificationSettingsDialog({
           aria-label="浏览器消息通知"
           title={active ? '浏览器通知已开启（点击设置）' : '开启浏览器消息通知'}
           className={cn(
-            'relative shrink-0',
-            rail && 'size-10 rounded-lg text-white/70 hover:bg-white/10 hover:text-white',
-            rail && active && 'text-[#07C160] hover:text-[#07C160]',
+            'relative shrink-0 rounded-xl',
+            rail && 'size-10 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground',
+            rail && active && 'bg-primary/15 text-primary ring-1 ring-primary/25 hover:bg-primary/20 hover:text-primary',
           )}
         >
           {active ? <BellRing className="size-[18px]" /> : permission === 'denied' ? <BellOff className="size-[18px]" /> : <Bell className="size-[18px]" />}
           {active && (
             <span
               aria-hidden="true"
-              className="absolute right-2 top-2 size-2 rounded-full bg-[#07C160] ring-2 ring-background"
+              className="absolute right-2 top-2 size-2 rounded-full bg-success ring-2 ring-sidebar"
             />
           )}
         </Button>

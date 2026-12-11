@@ -736,41 +736,28 @@ impl Bridge {
                 length,
                 ..
             } => {
-                // Optionally run WeChat native VoiceToText when auto_transcript is enabled
-                // (bounded timeout so audio delivery never stalls).
-                let transcript = if rt_cfg.auto_transcript && !msg.new_msg_id.is_empty() {
-                    tokio::time::timeout(
-                        Duration::from_secs(20),
-                        self.wx
-                            .voice_to_text(self_wxid, &msg.conversation_id, &msg.new_msg_id),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .filter(|s| !s.trim().is_empty())
-                } else {
-                    None
-                };
-                if let Some(ref text) = transcript
-                    && let Some(id) = inbox_row_id
-                    && let Ok(Some(mut row)) = self.store.get_inbox_message(id).await
-                {
-                    row.body = text.clone();
-                    let _ = self.store.insert_inbox_message(&row).await;
-                    if let Some(wui) = &self.webui_state {
-                        wui.publish_event(WebUiEvent::Message {
-                            message: Box::new(row),
-                        });
-                    }
+                // Register manual `🎙 微信语音转文字` inline button (v6 WechatVoiceButton parity).
+                // When `auto_transcript` is enabled, we also kick off async transcription right after
+                // voice delivery so audio arrives immediately without a 20s stall!
+                let mut voice_buttons = Vec::new();
+                if !msg.new_msg_id.is_empty() && msg.new_msg_id.parse::<i64>().is_ok_and(|v| v > 0) {
+                    let tok = self.interactions.lock().await.register_callback(
+                        PendingCallbackAction::VoiceTranscript {
+                            talker: msg.conversation_id.clone(),
+                            new_msg_id: msg.new_msg_id.clone(),
+                            inbox_row_id,
+                        },
+                    );
+                    voice_buttons.push(vec![OutboxButton {
+                        text: "🎙 微信语音转文字".into(),
+                        callback_data: Some(format!("wvt:{tok}")),
+                        url: None,
+                        copy_text: None,
+                        style: Some("primary".into()),
+                    }]);
                 }
-                let caption = match (&prefix, &transcript) {
-                    (p, Some(t)) if !p.is_empty() => {
-                        Some(format!("{p}\n<blockquote>{}</blockquote>", escape_html(t)))
-                    }
-                    (_, Some(t)) => Some(format!("<blockquote>{}</blockquote>", escape_html(t))),
-                    (p, None) if !p.is_empty() => Some(p.clone()),
-                    _ => None,
-                };
+                let auto_talker = (rt_cfg.auto_transcript && !msg.new_msg_id.is_empty())
+                    .then(|| msg.conversation_id.clone());
                 match self
                     .wx
                     .download_voice(
@@ -787,49 +774,32 @@ impl Bridge {
                             Ok(ogg) => {
                                 self.attach_media_to_inbox(inbox_row_id, &ogg).await;
                                 TelegramDeliveryPayload::Voice {
-                                    caption_html: caption,
+                                    caption_html: (!prefix.is_empty()).then_some(prefix),
                                     file_name: format!("{}.ogg", msg.new_msg_id),
                                     duration_sec: Some((*duration_ms / 1000).max(1)),
                                     data_b64: B64.encode(&ogg),
+                                    buttons: voice_buttons,
+                                    auto_transcript_talker: auto_talker,
+                                    auto_transcript_inbox_id: inbox_row_id,
                                 }
                             }
                             Err(err) => {
                                 warn!(%err, "failed to transcode WeChat voice to OGG");
-                                let fallback = if let Some(t) = transcript {
-                                    format!(
-                                        "[语音] {}\"\n<blockquote>{}</blockquote>",
-                                        (*duration_ms / 1000).max(1),
-                                        escape_html(&t)
-                                    )
-                                } else {
-                                    format!("[语音] {}\"", (*duration_ms / 1000).max(1))
-                                };
                                 TelegramDeliveryPayload::HtmlText {
-                                    html: with_prefix(&fallback),
-                                    buttons: Vec::new(),
+                                    html: with_prefix(&format!("[语音] {}\"", (*duration_ms / 1000).max(1))),
+                                    buttons: voice_buttons,
                                     enable_link_preview: false,
                                     raw_wechat_content: false,
                                 }
                             }
                         }
                     }
-                    _ => {
-                        let fallback = if let Some(t) = transcript {
-                            format!(
-                                "[语音] {}\"\n<blockquote>{}</blockquote>",
-                                (*duration_ms / 1000).max(1),
-                                escape_html(&t)
-                            )
-                        } else {
-                            format!("[语音] {}\"", (*duration_ms / 1000).max(1))
-                        };
-                        TelegramDeliveryPayload::HtmlText {
-                            html: with_prefix(&fallback),
-                            buttons: Vec::new(),
-                            enable_link_preview: false,
-                            raw_wechat_content: false,
-                        }
-                    }
+                    _ => TelegramDeliveryPayload::HtmlText {
+                        html: with_prefix(&format!("[语音] {}\"", (*duration_ms / 1000).max(1))),
+                        buttons: voice_buttons,
+                        enable_link_preview: false,
+                        raw_wechat_content: false,
+                    },
                 }
             }
             MessageContent::Video {
@@ -1981,10 +1951,15 @@ impl Bridge {
                 file_name,
                 duration_sec,
                 data_b64,
+                buttons,
+                auto_transcript_talker,
+                auto_transcript_inbox_id,
             } => {
+                let mut opts = base_opts.clone();
+                opts.reply_markup = outbox_buttons_to_markup(&buttons);
                 let caption_rendered = render_caption(caption_html);
                 let bytes = B64.decode(data_b64).unwrap_or_default();
-                match self
+                let sent_voice = match self
                     .tg
                     .send_voice(
                         item.tg_chat_id,
@@ -1992,7 +1967,7 @@ impl Bridge {
                         bytes.clone(),
                         duration_sec,
                         caption_rendered.as_deref(),
-                        &base_opts,
+                        &opts,
                     )
                     .await
                 {
@@ -2012,12 +1987,61 @@ impl Bridge {
                                 bytes,
                                 duration_sec,
                                 fb.as_deref(),
-                                &base_opts,
+                                &opts,
                             )
                             .await?
                     }
                     Err(err) => return Err(err),
+                };
+                if let Some(talker) = auto_transcript_talker
+                    && let Some(self_wxid) = self.active_wxid().await
+                {
+                    let wx = self.wx.clone();
+                    let tg = self.tg.clone();
+                    let store = self.store.clone();
+                    let webui = self.webui_state.clone();
+                    let new_msg_id = item.wx_msg_id.clone();
+                    let chat_id = item.tg_chat_id;
+                    let topic_id = item.tg_topic_id;
+                    let voice_msg_id = sent_voice.message_id;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        match wx.voice_to_text(&self_wxid, &talker, &new_msg_id).await {
+                            Ok(text) if !text.trim().is_empty() => {
+                                let reply_opts = SendOptions {
+                                    topic_id,
+                                    reply_to_message_id: Some(voice_msg_id),
+                                    reply_markup: None,
+                                    disable_link_preview: Some(true),
+                                    raw_wechat_content: true,
+                                };
+                                let _ = tg
+                                    .send_message(chat_id, &escape_html(text.trim()), &reply_opts)
+                                    .await;
+                                let empty_kb = InlineKeyboardMarkup { rows: Vec::new() };
+                                let _ = tg
+                                    .edit_message_reply_markup(chat_id, voice_msg_id, Some(&empty_kb))
+                                    .await;
+                                if let Some(id) = auto_transcript_inbox_id
+                                    && let Ok(Some(mut row)) = store.get_inbox_message(id).await
+                                {
+                                    row.body = text.trim().to_string();
+                                    let _ = store.insert_inbox_message(&row).await;
+                                    if let Some(wui) = webui {
+                                        wui.publish_event(WebUiEvent::Message {
+                                            message: Box::new(row),
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(%err, new_msg_id = %new_msg_id, "auto voice_to_text failed; manual button remains available");
+                            }
+                        }
+                    });
                 }
+                sent_voice
             }
             TelegramDeliveryPayload::Video {
                 caption_html,
@@ -2712,7 +2736,88 @@ impl Bridge {
             }
         }
 
-        // 2. Red Packet open (`rp:<token>`)
+        // 2. WeChat native Voice-to-Text (`wvt:<token>`)
+        if let Some(tok) = data.strip_prefix("wvt:") {
+            let action = self.interactions.lock().await.callbacks.get(tok).cloned();
+            if let Some(PendingCallbackAction::VoiceTranscript {
+                talker,
+                new_msg_id,
+                inbox_row_id,
+            }) = action
+            {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self
+                        .tg
+                        .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                        .await;
+                    return;
+                };
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("正在使用微信语音识别…"), false)
+                    .await;
+                if let Some(m) = cb.message.as_ref() {
+                    let wx = self.wx.clone();
+                    let tg = self.tg.clone();
+                    let store = self.store.clone();
+                    let webui = self.webui_state.clone();
+                    let chat_id = m.chat.id;
+                    let msg_id = m.message_id;
+                    let topic_id = m.message_thread_id;
+                    let retry_cb = format!("wvt:{tok}");
+                    tokio::spawn(async move {
+                        match wx.voice_to_text(&wxid, &talker, &new_msg_id).await {
+                            Ok(text) if !text.trim().is_empty() => {
+                                let opts = SendOptions {
+                                    topic_id,
+                                    reply_to_message_id: Some(msg_id),
+                                    reply_markup: None,
+                                    disable_link_preview: Some(true),
+                                    raw_wechat_content: true,
+                                };
+                                let _ = tg
+                                    .send_message(chat_id, &escape_html(text.trim()), &opts)
+                                    .await;
+                                let empty_kb = InlineKeyboardMarkup { rows: Vec::new() };
+                                let _ = tg
+                                    .edit_message_reply_markup(chat_id, msg_id, Some(&empty_kb))
+                                    .await;
+                                if let Some(id) = inbox_row_id
+                                    && let Ok(Some(mut row)) = store.get_inbox_message(id).await
+                                {
+                                    row.body = text.trim().to_string();
+                                    let _ = store.insert_inbox_message(&row).await;
+                                    if let Some(wui) = webui {
+                                        wui.publish_event(WebUiEvent::Message {
+                                            message: Box::new(row),
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(_) | Err(_) => {
+                                let retry_kb = InlineKeyboardMarkup {
+                                    rows: vec![vec![InlineButton::callback(
+                                        "🔄 转写未完成 · 点击重试",
+                                        retry_cb,
+                                    )]],
+                                };
+                                let _ = tg
+                                    .edit_message_reply_markup(chat_id, msg_id, Some(&retry_kb))
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            } else {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("原语音记录已过期"), true)
+                    .await;
+            }
+            return;
+        }
+
+        // 3. Red Packet open (`rp:<token>`)
         if let Some(tok) = data.strip_prefix("rp:") {
             let action = self.interactions.lock().await.callbacks.get(tok).cloned();
             if let Some(PendingCallbackAction::RedPacket {

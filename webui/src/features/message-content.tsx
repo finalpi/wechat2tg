@@ -122,7 +122,7 @@ export const ContactAvatar = memo(function ContactAvatar({token, wxId, name, ava
       }
     }
   }, [token, wxId, available, roomId, cache])
-  return <span role="img" aria-label={`${name || '联系人'}的头像`} className={`flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-[4px] bg-black/[0.06] dark:bg-white/[0.09] text-sm font-medium text-foreground/80 ${className || ''}`}>
+  return <span role="img" aria-label={`${name || '联系人'}的头像`} className={`flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-muted text-sm font-medium text-foreground/80 ring-1 ring-border/60 ${className || ''}`}>
     {url ? <img src={url} alt="" onError={()=>setUrl('')} className="size-full object-cover" /> : group ? <Users className="size-4 text-muted-foreground" /> : Array.from(name || '?')[0]}
   </span>
 })
@@ -130,7 +130,7 @@ export const ContactAvatar = memo(function ContactAvatar({token, wxId, name, ava
 function TranscriptView({token, messageId, transcript}: {token: string; messageId: number; transcript: Transcript}) {
   const referencedFiles = new Set(transcript.entries?.map(entry => entry.attachmentId).filter(Boolean))
   const referencedChildren = new Set(transcript.entries?.map(entry => entry.nestedId).filter(Boolean))
-  return <details className="min-w-0 rounded-md border p-3">
+  return <details className="min-w-0 rounded-xl border border-border/70 bg-background/45 p-3">
     <summary className="cursor-pointer font-medium">{transcript.title || '聊天记录'}</summary>
     <div className="mt-3 flex flex-col gap-3">
       {transcript.entries?.length ? transcript.entries.map((entry, index) => <div key={`${entry.id}-${index}`} className="flex min-w-0 flex-col gap-1">
@@ -161,10 +161,10 @@ export function MessageQuoteChip({quote, onLocate}: {quote: NonNullable<ChatMess
     <button
       type="button"
       onClick={() => onLocate(quote)}
-      className="flex max-w-full items-start gap-1.5 rounded-[4px] bg-black/[0.055] px-2.5 py-1.5 text-left text-[12px] leading-[1.4] text-muted-foreground transition-colors hover:bg-black/[0.09] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring dark:bg-white/[0.08] dark:hover:bg-white/[0.13]"
+      className="flex max-w-full items-start gap-1.5 rounded-lg border-l-2 border-primary/60 bg-background/45 px-2.5 py-1.5 text-left text-xs leading-snug text-muted-foreground transition-colors hover:bg-background/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
     >
       <span className="line-clamp-2 min-w-0 break-words">
-        {quote.name && <span className="font-medium text-foreground/75">{quote.name}：</span>}
+        {quote.name && <span className="font-medium text-foreground/85">{quote.name}：</span>}
         <span>{quote.preview || '查看原消息'}</span>
       </span>
     </button>

@@ -51,7 +51,7 @@ export function ChatMessageCard({
         {publication ? (
           <Bubble variant="received" layout="card" align="start">
             <BubbleContent asChild layout="card">
-              <Card data-message-card className="border-[var(--wx-bubble-border)] shadow-sm">
+              <Card data-message-card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
                 <CardHeader className="flex-row items-center gap-3 px-4 py-3 md:px-5 md:py-4">
                   {avatar}
                   <MessageHeader variant="card" className="min-w-0 flex-1">
@@ -73,13 +73,16 @@ export function ChatMessageCard({
                   align={outgoing ? 'end' : 'start'}
                 >
                   <BubbleContent layout={frameless ? 'frameless' : 'conversation'} data-message-card>
-                    <div data-slot="message-body" className="min-w-0">{children}</div>
+                    <div data-slot="message-body" className="flex min-w-0 flex-col gap-1.5">
+                      {!frameless && quote}
+                      {children}
+                    </div>
                   </BubbleContent>
                 </Bubble>
               </div>
               {aside && <div className="wx-bubble-aside flex shrink-0 items-center gap-1 self-end pb-0.5">{aside}</div>}
             </div>
-            {quote && <div className="max-w-[min(74vw,460px)] md:max-w-[min(64%,460px)]">{quote}</div>}
+            {frameless && quote && <div className="max-w-[min(74vw,460px)] md:max-w-[min(64%,460px)]">{quote}</div>}
           </div>
         )}
       </MessageContent>

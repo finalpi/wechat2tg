@@ -116,7 +116,7 @@ function FriendPickerList({
           value={query}
           maxLength={60}
           onChange={e => setQuery(e.target.value)}
-          className="h-8 bg-black/[0.04] pl-8 text-[13px] dark:bg-white/[0.06]"
+          className="h-8 rounded-xl bg-background/60 pl-8 text-xs"
         />
       </div>
       {error && <Alert variant="destructive" className="py-2"><AlertDescription className="text-xs">{error}</AlertDescription></Alert>}
@@ -138,7 +138,7 @@ function FriendPickerList({
                 <span
                   className={cn(
                     'flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors',
-                    checked ? 'border-[#07C160] bg-[#07C160] text-white' : 'border-muted-foreground/40 bg-transparent',
+                    checked ? 'border-primary bg-primary text-primary-foreground' : 'border-muted-foreground/40 bg-transparent',
                   )}
                 >
                   {checked && <Check className="size-3" />}
@@ -219,7 +219,7 @@ export function CreateGroupDialog({
         <Button
           variant="ghost"
           size="icon"
-          className="size-8 shrink-0 rounded-md bg-black/[0.05] text-foreground/75 hover:bg-black/[0.09] hover:text-foreground dark:bg-white/[0.08] dark:hover:bg-white/[0.14]"
+          className="size-8 shrink-0 rounded-xl bg-muted/80 text-muted-foreground hover:bg-accent hover:text-foreground"
           aria-label="发起群聊"
           title="发起群聊"
           disabled={!online || Boolean(demo)}
@@ -230,7 +230,7 @@ export function CreateGroupDialog({
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
-            <Users className="size-4 text-[#07C160]" /> 发起微信群聊
+            <Users className="size-4 text-primary" /> 发起微信群聊
           </DialogTitle>
           <DialogDescription>至少选择 2 位微信好友（含自己共 3 人）即可创建群聊，群名可留空后续修改。</DialogDescription>
         </DialogHeader>
@@ -264,7 +264,7 @@ export function CreateGroupDialog({
             <Button variant="outline" size="sm" disabled={busy} onClick={() => setOpen(false)}>取消</Button>
             <Button
               size="sm"
-              className="bg-[#07C160] text-white hover:bg-[#06AD56]"
+              className="rounded-xl"
               disabled={busy || selected.size < 2 || !online}
               onClick={submit}
             >
@@ -448,7 +448,7 @@ export function ChatInfoDialog({
           <>
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2 text-base">
-                <UserPlus className="size-4 text-[#07C160]" /> 邀请好友进群
+                <UserPlus className="size-4 text-primary" /> 邀请好友进群
               </DialogTitle>
               <DialogDescription>超过 40 人或开启群主确认的群将自动发送入群邀请。</DialogDescription>
             </DialogHeader>
@@ -475,7 +475,7 @@ export function ChatInfoDialog({
                 <Button variant="outline" size="sm" disabled={Boolean(busyAction)} onClick={() => setSubView('main')}>返回</Button>
                 <Button
                   size="sm"
-                  className="bg-[#07C160] text-white hover:bg-[#06AD56]"
+                  className="rounded-xl"
                   disabled={Boolean(busyAction) || !inviteSelected.size || !online}
                   onClick={submitInvite}
                 >
@@ -490,7 +490,7 @@ export function ChatInfoDialog({
               <DialogTitle className="flex items-center justify-between gap-2 pr-6 text-base">
                 <span className="truncate">{info?.name || contact.name || contact.wxId}</span>
                 {info && (
-                  <Badge variant={info.isAdmin ? 'default' : 'secondary'} className={cn('shrink-0 text-[11px]', info.isAdmin && 'bg-[#07C160] hover:bg-[#07C160]')}>
+                  <Badge variant={info.isAdmin ? 'default' : 'secondary'} className="shrink-0 text-[11px]">
                     {info.isOwner ? '群主' : info.isAdmin ? '群管理员' : '普通成员'}
                   </Badge>
                 )}
@@ -515,7 +515,7 @@ export function ChatInfoDialog({
                     <span>群成员</span>
                     <span>{info?.memberCount || members.length} 人</span>
                   </div>
-                  <div className="grid grid-cols-5 gap-2.5 rounded-lg bg-black/[0.03] p-3 dark:bg-white/[0.04]">
+                  <div className="grid grid-cols-5 gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3">
                     {members.slice(0, 9).map(member => (
                       <div key={member.wxId} className="flex flex-col items-center gap-1">
                         <ContactAvatar token={token} wxId={member.wxId} name={member.displayName || member.name} available={member.hasAvatar} roomId={contact.wxId} className="size-10 rounded-[4px]" />
@@ -528,7 +528,7 @@ export function ChatInfoDialog({
                       onClick={() => {setFeedback(null); setSubView('invite')}}
                       className="flex flex-col items-center gap-1 disabled:opacity-40"
                     >
-                      <span className="flex size-10 items-center justify-center rounded-[4px] border border-dashed border-muted-foreground/45 text-muted-foreground transition-colors hover:border-[#07C160] hover:text-[#07C160]">
+                      <span className="flex size-10 items-center justify-center rounded-xl border border-dashed border-muted-foreground/45 text-muted-foreground transition-colors hover:border-primary hover:text-primary">
                         <Plus className="size-4" />
                       </span>
                       <span className="text-[11px] text-muted-foreground">邀请</span>
@@ -540,7 +540,7 @@ export function ChatInfoDialog({
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-center justify-between">
                     <label htmlFor="wx-group-name-edit" className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                      <ShieldCheck className="size-3.5 text-[#07C160]" /> 群聊名称
+                      <ShieldCheck className="size-3.5 text-primary" /> 群聊名称
                     </label>
                     {!info?.isAdmin && (
                       <span className="flex items-center gap-1 text-[11px] text-muted-foreground"><Lock className="size-3" /> 仅群主/管理员可修改</span>
@@ -557,7 +557,7 @@ export function ChatInfoDialog({
                     />
                     <Button
                       size="sm"
-                      className="h-8 bg-[#07C160] px-3 text-xs text-white hover:bg-[#06AD56]"
+                      className="h-8 rounded-xl px-3 text-xs"
                       disabled={!canManageAdminSettings || !nameInput.trim() || nameInput.trim() === (info?.name || '') || Boolean(busyAction)}
                       onClick={saveGroupName}
                     >
@@ -570,7 +570,7 @@ export function ChatInfoDialog({
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-center justify-between">
                     <label htmlFor="wx-group-announce-edit" className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                      <Megaphone className="size-3.5 text-[#07C160]" /> 群公告
+                      <Megaphone className="size-3.5 text-primary" /> 群公告
                     </label>
                     {!info?.isAdmin && (
                       <span className="flex items-center gap-1 text-[11px] text-muted-foreground"><Lock className="size-3" /> 仅群主/管理员可修改</span>
@@ -595,7 +595,7 @@ export function ChatInfoDialog({
                       )}
                       <Button
                         size="sm"
-                        className="h-7 bg-[#07C160] px-3 text-xs text-white hover:bg-[#06AD56]"
+                        className="h-7 rounded-xl px-3 text-xs"
                         disabled={!canManageAdminSettings || announceInput.trim() === (info?.announcement || '') || Boolean(busyAction)}
                         onClick={() => void saveAnnouncement(false)}
                       >
@@ -638,7 +638,7 @@ export function ChatInfoDialog({
               <DialogDescription className="text-xs">管理当前微信好友</DialogDescription>
             </DialogHeader>
             <div className="flex flex-col gap-4">
-              <div className="flex items-center gap-3 rounded-lg bg-black/[0.03] p-3 dark:bg-white/[0.04]">
+              <div className="flex items-center gap-3 rounded-xl border border-border/70 bg-background/45 p-3">
                 <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} className="size-12 rounded-[5px]" />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[15px] font-medium text-foreground">{contact.name || contact.wxId}</p>

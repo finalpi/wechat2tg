@@ -95,23 +95,23 @@ export function MediaAttachment({token, messageId, title, kind, transcriptPath, 
   const download = <Button variant="ghost" size="icon" disabled={busy} aria-label="下载附件" onClick={() => void load('download')}><Download /></Button>
   return <div ref={host} data-slot="media-attachment" data-kind={kind} className="flex min-w-0 max-w-full flex-col gap-2">
     {image && url && !error ? <ImagePreview url={url} name={media?.name || title || '图片'} emoji={kind === 'emoji'} onError={() => setError('图片加载失败，请重试。')} />
-      : video ? <div className="w-80 max-w-full overflow-hidden rounded-xl border bg-muted/40">
-        {playing && url ? <video src={url} poster={poster || undefined} controls autoPlay playsInline preload="metadata" className="max-h-80 w-full bg-black" onError={() => setError('浏览器无法播放此视频，请下载后查看。')} />
+      : video ? <div className="w-80 max-w-full overflow-hidden rounded-xl border border-border/75 bg-card/80 ring-1 ring-border/60">
+        {playing && url ? <video src={url} poster={poster || undefined} controls autoPlay playsInline preload="metadata" className="max-h-80 w-full bg-background" onError={() => setError('浏览器无法播放此视频，请下载后查看。')} />
           : <button type="button" aria-label={`播放 ${title || '视频'}`} disabled={busy} onClick={() => void load('open')}
-            className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-zinc-900 text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+            className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-muted text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
             {poster && <img src={poster} alt={title || '视频缩略图'} className="absolute inset-0 size-full object-contain" onError={() => {if (urls.current.poster) {URL.revokeObjectURL(urls.current.poster); urls.current.poster = ''} setPoster(''); setPreviewFailed(true)}} />}
-            <span className="relative flex size-12 items-center justify-center rounded-full bg-black/50 ring-1 ring-white/30">{busy ? <Spinner /> : <Play className="ml-0.5 size-5 fill-current" />}</span>
+            <span className="relative flex size-12 items-center justify-center rounded-full bg-background/75 text-foreground shadow-sm ring-1 ring-border/80 backdrop-blur-sm">{busy ? <Spinner /> : <Play className="ml-0.5 size-5 fill-current" />}</span>
           </button>}
-        <div className="flex items-center gap-2 px-3 py-1">
+        <div className="flex items-center gap-2 px-3 py-1.5">
           <Film className="size-4 shrink-0 text-muted-foreground" /><span className="min-w-0 flex-1 truncate text-sm">{media?.name || title || '视频'}</span>{download}
         </div>
         {previewFailed && !playing && <p className="px-3 pb-2 text-xs text-muted-foreground">缩略图暂不可用，可点击播放或下载。</p>}
       </div>
-      : image && !error ? <div role="status" aria-label="正在加载图片" className="flex h-40 w-48 max-w-full items-center justify-center rounded-xl bg-muted/50"><Spinner /></div>
-      : <Attachment state={busy ? 'processing' : error ? 'error' : 'done'}>
-        <AttachmentMedia><FileText /></AttachmentMedia>
+      : image && !error ? <div role="status" aria-label="正在加载图片" className="flex h-40 w-48 max-w-full items-center justify-center rounded-xl bg-muted/60 ring-1 ring-border/70"><Spinner /></div>
+      : <Attachment state={busy ? 'processing' : error ? 'error' : 'done'} className="rounded-xl border-border/70 bg-background/45">
+        <AttachmentMedia className="rounded-xl bg-primary/15 text-primary"><FileText /></AttachmentMedia>
         <AttachmentContent><AttachmentTitle>{media?.name || title || '附件'}</AttachmentTitle>
-          <AttachmentDescription>{media ? `${(media.size / 1024 / 1024).toFixed(1)} MB` : previewable ? '点击查看或下载' : '点击下载附件'}</AttachmentDescription></AttachmentContent>
+          <AttachmentDescription className="tabular-nums">{media ? `${(media.size / 1024 / 1024).toFixed(1)} MB` : previewable ? '点击查看或下载' : '点击下载附件'}</AttachmentDescription></AttachmentContent>
         <AttachmentActions>{download}{previewable && !url && !error && <Button variant="ghost" size="sm" disabled={busy} onClick={() => void load('open')}>{busy ? <Spinner /> : <ImageIcon />} 查看</Button>}</AttachmentActions>
       </Attachment>}
     {url && media?.mime.startsWith('audio/') && <audio src={url} controls preload="metadata" className="max-w-full" />}

@@ -9,6 +9,11 @@ pub enum PendingCallbackAction {
         scene_id: String,
         wishing: String,
     },
+    VoiceTranscript {
+        talker: String,
+        new_msg_id: String,
+        inbox_row_id: Option<i64>,
+    },
     FriendRequest {
         encrypt_username: String,
         ticket: String,

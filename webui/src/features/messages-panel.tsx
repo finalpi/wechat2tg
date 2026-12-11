@@ -1,8 +1,12 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {AlertCircle, ArrowDown, ArrowLeft, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Users, Settings, Sun, Moon, LogOut} from 'lucide-react'
+import {AlertCircle, ArrowDown, ArrowLeft, Command, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRight, Users, Settings, Sun, Moon, LogOut} from 'lucide-react'
 import {NotificationSettingsDialog} from './notification-settings'
 import {ChatInfoDialog, CreateGroupDialog} from './chat-management-dialogs'
+import {ChatInfoDrawer} from './chat-info-drawer'
+import {CommandPalette} from './command-palette'
+import {ThemePaletteDialog} from './theme-palette'
+import type {ThemeSystem} from '@/lib/theme-system'
 import {
   formatNotificationContent,
   playNotificationChime,
@@ -57,10 +61,10 @@ function Placeholder({title, detail}: {title: string; detail?: string}) {
   return (
     <Empty>
       <EmptyHeader>
-        <EmptyMedia variant="icon" className="rounded-xl bg-[#07C160]/12 text-[#07C160]">
+        <EmptyMedia variant="icon" className="rounded-2xl bg-primary/15 text-primary ring-1 ring-primary/25">
           <MessageSquare />
         </EmptyMedia>
-        <EmptyTitle className="text-foreground/85">{title}</EmptyTitle>
+        <EmptyTitle className="text-foreground/90">{title}</EmptyTitle>
         {detail && <EmptyDescription>{detail}</EmptyDescription>}
       </EmptyHeader>
     </Empty>
@@ -68,15 +72,15 @@ function Placeholder({title, detail}: {title: string; detail?: string}) {
 }
 
 const connectionLabels = {connected:'实时连接',connecting:'连接中',reconnecting:'重连中',disconnected:'连接已断开'}
-const connectionEmoji = {connected:'🟢',connecting:'🟡',reconnecting:'🟡',disconnected:'🔴'}
 function ConnectionBadge({state, className}: {state: MessageConnectionState; className?: string}) {
-  return <span role="status" className={className} aria-label={connectionLabels[state]} title={connectionLabels[state]}>{connectionEmoji[state]}</span>
+  const tone = state === 'connected' ? 'bg-success' : state === 'disconnected' ? 'bg-destructive' : 'bg-warning'
+  return <span role="status" className={cn('inline-block size-2.5 rounded-full', tone, className)} aria-label={connectionLabels[state]} title={connectionLabels[state]} />
 }
 
 function MessageActions({children}:{children:ReactNode}) {
   const [open,setOpen] = useState(false)
   return <div className="message-actions" data-open={open}>
-    <Button variant="ghost" size="icon" className="message-actions-toggle size-7" aria-label="消息操作" aria-expanded={open} onClick={()=>setOpen(value=>!value)}><MoreHorizontal /></Button>
+    <Button variant="ghost" size="icon" className="message-actions-toggle size-7 rounded-lg" aria-label="消息操作" aria-expanded={open} onClick={()=>setOpen(value=>!value)}><MoreHorizontal /></Button>
     <div className="message-actions-content" onKeyDown={event=>{if(event.key==='Escape')setOpen(false)}}>{children}</div>
   </div>
 }
@@ -86,9 +90,10 @@ function ConnectionDetails({state, status}: {state: MessageConnectionState; stat
   const polling = status.telegramPolling
   const pollingLabel = polling && {starting:'等待首次轮询成功',healthy:'更新拉取正常',retrying:'轮询失败，正在重试',stalled:'轮询进度停滞',stopped:'轮询已停止'}[polling.state]
   const stamp = (value:number|null)=>value === null ? '暂无' : new Date(value).toLocaleString()
+  const dotTone = status.demo ? 'bg-info' : healthy ? 'bg-success' : state === 'connected' ? 'bg-warning' : 'bg-destructive'
   return <Dialog><DialogTrigger asChild>
-    <Button variant="ghost" size="icon" aria-label="连接状态" title={status.demo?'演示连接（未连接真实账号）':healthy?'实时连接':state==='connected'?(polling && !polling.healthy?`Telegram：${pollingLabel}`:'服务离线'):connectionLabels[state]}>
-      <span aria-hidden="true">{status.demo?'🧪':healthy?'🟢':state==='connected'?'🟠':connectionEmoji[state]}</span>
+    <Button variant="ghost" size="icon" className="size-8 rounded-xl" aria-label="连接状态" title={status.demo?'演示连接（未连接真实账号）':healthy?'实时连接':state==='connected'?(polling && !polling.healthy?`Telegram：${pollingLabel}`:'服务离线'):connectionLabels[state]}>
+      <span aria-hidden="true" className={cn('size-2.5 rounded-full', dotTone)} />
     </Button>
   </DialogTrigger><DialogContent>
     <DialogHeader><DialogTitle>连接状态</DialogTitle><DialogDescription>{status.demo?'本地演示数据，没有连接微信或 Telegram。':'浏览器实时连接与 Telegram 更新轮询分别检测，连接 WebUI 不代表机器人正在正常收取消息。'}</DialogDescription></DialogHeader>
@@ -146,8 +151,8 @@ function GroupReadingPosition({viewport,capture,rows}:{viewport:{current:HTMLDiv
   return null
 }
 
-function Conversation({token, contact, online, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, focused, onFocus, controls, networkOnline, visible}: {
-  token: string; contact: Contact; online: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; focused:boolean;onFocus:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean
+function Conversation({token, contact, online, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, focused, onFocus, drawerOpen, onToggleDrawer, controls, networkOnline, visible}: {
+  token: string; contact: Contact; online: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; focused:boolean;onFocus:()=>void;drawerOpen:boolean;onToggleDrawer:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean
 }) {
   const [query, setQuery] = useState('')
   const [showSearch, setShowSearch] = useState(false)
@@ -358,37 +363,46 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
   const publication = contact.category==='official' || contact.category==='service'
   const messageGroups = useMemo(()=>groupChatMessages(rows,publication,contact.kind==='group'),[rows,publication,contact.kind])
 
-  return <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-[var(--wx-canvas)]" aria-label={`与 ${contact.name} 的会话`}>
-    <header className="flex h-14 shrink-0 items-center gap-2 border-b border-black/[0.06] bg-[var(--wx-header)] px-3 dark:border-white/[0.07] md:gap-3 md:px-6">
+  return <section className="chat-stage-ambient relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background" aria-label={`与 ${contact.name} 的会话`}>
+    <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border/75 bg-card/75 px-3 backdrop-blur-md md:gap-3 md:px-5">
       {focused && <div className="hidden md:block">{controls}</div>}
-      <Button variant="ghost" size="icon" className="md:hidden" aria-label="返回会话列表" onClick={onBack}><ArrowLeft /></Button>
-      <div className="min-w-0 flex-1">
-        <h2 className="truncate text-[16px] font-medium tracking-[-0.01em] text-foreground" title={contact.name || contact.wxId}>{contact.name || contact.wxId}</h2>
+      <Button variant="ghost" size="icon" className="rounded-xl md:hidden" aria-label="返回会话列表" onClick={onBack}><ArrowLeft /></Button>
+      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+        <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} group={contact.kind === 'group'} className="size-8 rounded-xl" />
+        <div className="flex min-w-0 flex-col">
+          <h2 className="truncate text-sm font-semibold tracking-tight text-foreground" title={contact.name || contact.wxId}>{contact.name || contact.wxId}</h2>
+          <span className="truncate text-[11px] text-muted-foreground">
+            {contact.kind === 'group' ? '微信群聊' : online ? '在线' : '离线'}
+          </span>
+        </div>
       </div>
       {connection !== 'connected' && <ConnectionBadge state={connection} className="md:hidden" />}
-      <Button variant="ghost" size="icon" className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]" aria-label="展开消息搜索" aria-expanded={showSearch || Boolean(query)} onClick={() => setShowSearch(value => !value)}><Search className="size-[17px]" /></Button>
-      <Button variant="ghost" size="icon" className="hidden size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08] md:inline-flex" aria-label={focused?'显示会话列表':'专注当前会话'} aria-pressed={focused} onClick={onFocus}>{focused?<PanelLeftOpen className="size-[17px]" />:<PanelLeftClose className="size-[17px]" />}</Button>
-      <Button variant="ghost" size="icon" className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]" aria-label="刷新消息" onClick={() => refreshHistory.current()}><RefreshCw className="size-[17px]" /></Button>
-      <ChatInfoDialog
-        token={token}
-        contact={contact}
-        online={online && networkOnline}
-        demo={demo}
-        onRenamed={newName => onRenamed?.(contact.wxId, newName)}
-        onRemoved={() => onRemoved?.(contact.wxId)}
-        onAuthError={onAuthError}
-      />
+      <Button variant="ghost" size="icon" className={cn('size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground', (showSearch || query) && 'bg-primary/15 text-primary')} aria-label="展开消息搜索" aria-expanded={showSearch || Boolean(query)} onClick={() => setShowSearch(value => !value)}><Search className="size-4" /></Button>
+      <Button variant="ghost" size="icon" className="hidden size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground md:inline-flex" aria-label={focused?'显示会话列表':'专注当前会话'} aria-pressed={focused} onClick={onFocus}>{focused?<PanelLeftOpen className="size-4" />:<PanelLeftClose className="size-4" />}</Button>
+      <Button variant="ghost" size="icon" className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="刷新消息" onClick={() => refreshHistory.current()}><RefreshCw className="size-4" /></Button>
+      <Button variant="ghost" size="icon" className={cn('hidden size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground lg:inline-flex', drawerOpen && 'bg-primary/15 text-primary ring-1 ring-primary/25')} aria-label={drawerOpen ? '关闭信息抽屉' : '打开信息抽屉'} aria-pressed={drawerOpen} title="会话信息" onClick={onToggleDrawer}><PanelRight className="size-4" /></Button>
+      <div className="lg:hidden">
+        <ChatInfoDialog
+          token={token}
+          contact={contact}
+          online={online && networkOnline}
+          demo={demo}
+          onRenamed={newName => onRenamed?.(contact.wxId, newName)}
+          onRemoved={() => onRemoved?.(contact.wxId)}
+          onAuthError={onAuthError}
+        />
+      </div>
     </header>
-    <div className={cn('shrink-0 items-center gap-2 border-b bg-[var(--wx-header)] px-3 py-2 md:px-6', showSearch || query ? 'flex' : 'hidden')}>
-      <Search className="size-4 shrink-0 text-muted-foreground" /><Input aria-label="搜索消息" placeholder="搜索此会话的消息" maxLength={100} value={query} onChange={e => setQuery(e.target.value)} className="h-8 bg-background/80" />
-      {(located || query) && <Button variant="outline" size="sm" onClick={() => {setQuery(''); setReload(value => value + 1)}}>返回最新</Button>}
+    <div className={cn('shrink-0 items-center gap-2 border-b border-border/75 bg-card/75 px-3 py-2 backdrop-blur-md md:px-5', showSearch || query ? 'flex' : 'hidden')}>
+      <Search className="size-4 shrink-0 text-muted-foreground" /><Input aria-label="搜索消息" placeholder="搜索此会话的消息" maxLength={100} value={query} onChange={e => setQuery(e.target.value)} className="h-8 rounded-xl bg-background/60" />
+      {(located || query) && <Button variant="outline" size="sm" className="rounded-xl" onClick={() => {setQuery(''); setReload(value => value + 1)}}>返回最新</Button>}
     </div>
     {error && <Alert variant="destructive" className="shrink-0 rounded-none border-x-0"><AlertDescription>{error}</AlertDescription></Alert>}
     {loading ? <div className="flex flex-1 items-center justify-center"><Spinner /></div> : !rows.length ? <Placeholder title={query ? '未找到消息' : '暂无消息'} detail="此处显示已保存的消息记录。" /> : (
       <MessageScrollerProvider key={`${contact.wxId}:${query}:${reload}`} defaultScrollPosition="end" autoScroll={!located && visible}>
-        <MessageScroller className="flex-1 bg-[var(--wx-canvas)]">
-          <MessageScrollerViewport ref={messageViewport} className="wx-scroll [overflow-anchor:none]" aria-label="消息记录"><MessageScrollerContent className="w-full gap-4 px-4 py-4 md:px-7 md:py-5">
-            {hasMore && <MessageScrollerItem messageId="load-older"><div className="flex justify-center"><Button variant="ghost" size="sm" className="h-7 text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy} onClick={more}>{moreBusy && <Spinner className="size-3" />} 查看更早消息</Button></div></MessageScrollerItem>}
+        <MessageScroller className="flex-1 bg-transparent">
+          <MessageScrollerViewport ref={messageViewport} className="wx-scroll [overflow-anchor:none]" aria-label="消息记录"><MessageScrollerContent className="w-full gap-3 px-4 py-4 md:px-5 md:py-4">
+            {hasMore && <MessageScrollerItem messageId="load-older"><div className="flex justify-center"><Button variant="ghost" size="sm" className="h-7 rounded-full text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy} onClick={more}>{moreBusy && <Spinner className="size-3" />} 查看更早消息</Button></div></MessageScrollerItem>}
             {messageGroups.map((group,groupIndex)=>{
               const first = group.messages[0]
               const prevGroup = groupIndex > 0 ? messageGroups[groupIndex - 1] : undefined
@@ -402,7 +416,7 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
                   {showGroupTime && <Marker variant="separator" className="mb-3 mt-1"><MarkerContent>{formatMessageDividerTime(first.timestamp)}</MarkerContent></Marker>}
                   <MessageScrollerItem messageId={String(first.id)}>
                     <div className="flex justify-center py-0.5">
-                      <span data-message-card className="max-w-[85%] rounded-[4px] bg-black/[0.045] px-2.5 py-1 text-center text-[12px] leading-snug text-muted-foreground dark:bg-white/[0.07]">
+                      <span data-message-card className="max-w-[85%] rounded-full border border-border/70 bg-card/75 px-3 py-0.5 text-center text-xs leading-snug text-muted-foreground">
                         {first.revokeStatus === 'revoked'
                           ? (first.body || (groupOutgoing ? '你撤回了一条消息' : '对方撤回了一条消息'))
                           : (first.body || `[${first.type}]`)}
@@ -425,7 +439,7 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
                         ? Boolean(first.senderId && first.senderHasAvatar)
                         : (first.senderHasAvatar || contact.hasAvatar || (contact.kind === 'group' && Boolean(first.senderId)))}
                       roomId={!groupOutgoing && contact.kind === 'group' ? contact.wxId : undefined}
-                      className={groupOutgoing && !first.senderHasAvatar ? 'bg-[#07C160]/18 font-semibold text-[#07C160]' : undefined}
+                      className={groupOutgoing && !first.senderHasAvatar ? 'bg-primary/15 font-semibold text-primary ring-primary/25' : undefined}
                     />
                   </div></div>}
                   <div className="chat-group-messages">
@@ -445,7 +459,7 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
                   {(failedSend || failedSync) && (
                     <span
                       title={failedSend ? (sendLabels[row.status] || row.status) : (syncLabels[row.telegramStatus] || row.telegramStatus)}
-                      className="inline-flex items-center text-[#FA5151]"
+                      className="inline-flex items-center text-destructive"
                     >
                       <AlertCircle className="size-4" />
                     </span>
@@ -454,9 +468,9 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
                     <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">{revokeLabels[row.revokeStatus!]}</Badge>
                   )}
                   <MessageActions>
-                    {canQuote && <Button variant="ghost" size="icon" className="size-6 rounded text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.09]" aria-label="引用回复" title="引用回复" onClick={() => setQuote(row)}><Reply className="size-3.5" /></Button>}
-                    {canRevoke && <Button variant="ghost" size="icon" className="size-6 rounded text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.09]" aria-label="撤回" title="撤回" disabled={busyIds.has(row.id)} onClick={() => action(row, 'revoke')}><Undo2 className="size-3.5" /></Button>}
-                    {canSync && <Button variant="ghost" size="icon" className="size-6 rounded text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.09]" aria-label="同步 Telegram" title="同步到 Telegram" disabled={busyIds.has(row.id)} onClick={() => action(row, 'sync')}><RefreshCw className="size-3.5" /></Button>}
+                    {canQuote && <Button variant="ghost" size="icon" className="size-6 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="引用回复" title="引用回复" onClick={() => setQuote(row)}><Reply className="size-3.5" /></Button>}
+                    {canRevoke && <Button variant="ghost" size="icon" className="size-6 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="撤回" title="撤回" disabled={busyIds.has(row.id)} onClick={() => action(row, 'revoke')}><Undo2 className="size-3.5" /></Button>}
+                    {canSync && <Button variant="ghost" size="icon" className="size-6 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="同步 Telegram" title="同步到 Telegram" disabled={busyIds.has(row.id)} onClick={() => action(row, 'sync')}><RefreshCw className="size-3.5" /></Button>}
                   </MessageActions>
                   <time dateTime={new Date(row.timestamp * 1000).toISOString()} className="wx-hover-time select-none text-[11px] tabular-nums text-muted-foreground">
                     {time(row.timestamp)}
@@ -517,8 +531,7 @@ export function MessagesPanel({
   controls,
   preferences = {hiddenCategories: []},
   notifications,
-  theme = 'light',
-  onToggleTheme,
+  themeSystem,
   onManage,
   onEnsureChatView,
 }: {
@@ -530,17 +543,33 @@ export function MessagesPanel({
   controls?: ReactNode
   preferences?: ChatPreferences
   notifications?: ReturnType<typeof useBrowserNotifications>
-  theme?: 'light' | 'dark'
-  onToggleTheme?: () => void
+  themeSystem: ThemeSystem
   onManage?: () => void
   onEnsureChatView?: () => void
 }) {
+  const {theme, toggleTheme: onToggleTheme} = themeSystem
   const [status, setStatus] = useState<MessageStatus | null>(null)
   const [contacts, setContacts] = useState<Contact[]>([])
   const [active, setActive] = useState<Contact | null>(null)
   const [unreadByWxId, setUnreadByWxId] = useState<Record<string, number>>({})
   const [focused,setFocused] = useState(()=>localStorage.getItem('webui-chat-focus')==='true')
-  const [listWidth,setListWidth] = useState(()=>Math.min(440,Math.max(260,Number(localStorage.getItem('webui-chat-list-width')) || 310)))
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [commandOpen, setCommandOpen] = useState(false)
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [chatFilter, setChatFilter] = useState<'all' | 'unread' | 'group' | 'contact'>('all')
+  const [listWidth,setListWidth] = useState(()=>Math.min(420,Math.max(272,Number(localStorage.getItem('webui-chat-list-width')) || 312)))
+
+  // Global Cmd+K / Ctrl+K shortcut for Command Palette
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setCommandOpen(open => !open)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
   const [networkOnline,setNetworkOnline] = useState(navigator.onLine)
   const [navigationId] = useState(createRequestId)
   const knownContacts = useRef(new Map<string,Contact>())
@@ -910,192 +939,345 @@ export function MessagesPanel({
     const isSelected = active?.wxId===contact.wxId
     const unread = unreadByWxId[contact.wxId] || 0
     return (
-      <Button
+      <button
         key={contact.wxId}
-        variant="ghost"
+        type="button"
         aria-pressed={isSelected}
         aria-label={contact.name || contact.wxId}
         className={cn(
-          'h-auto w-full justify-start gap-3 whitespace-normal rounded-none px-3 py-2.5 text-left transition-colors',
+          'flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-colors',
           isSelected
-            ? 'bg-[var(--wx-sidebar-active)] hover:bg-[var(--wx-sidebar-active)]'
-            : 'hover:bg-[var(--wx-sidebar-hover)]',
+            ? 'bg-primary/15 text-foreground ring-1 ring-primary/25'
+            : 'text-foreground hover:bg-sidebar-accent/80',
         )}
         onClick={()=>selectContact(contact)}
       >
-        <div className="relative shrink-0">
-          <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} group={contact.kind==='group'} className="size-10 rounded-[4px]" />
-          {unread > 0 && (
-            <span
-              aria-label={`${unread} 条未读消息`}
-              className="absolute -right-1.5 -top-1.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#FA5151] px-1 text-[10px] font-semibold leading-none text-white shadow-sm"
-            >
-              {unread > 99 ? '99+' : unread}
-            </span>
-          )}
-        </div>
+        <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} group={contact.kind==='group'} className="size-10 rounded-xl" />
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex items-center justify-between gap-2">
-            <span className="truncate text-[14px] font-normal text-foreground">{contact.name || contact.wxId}</span>
-            {view==='chats' && contact.lastActivity>0 && <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground/80">{formatConversationTime(contact.lastActivity)}</span>}
+            <span className="truncate text-sm font-medium text-foreground">{contact.name || contact.wxId}</span>
+            {view==='chats' && contact.lastActivity>0 && <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{formatConversationTime(contact.lastActivity)}</span>}
           </span>
-          {view==='chats' && <span className="truncate text-[12px] text-muted-foreground/85">{contact.lastBody || contact.nickname || contact.wxId}</span>}
+          {view==='chats' && (
+            <span className="flex items-center justify-between gap-2">
+              <span className="truncate text-xs text-muted-foreground">{contact.lastBody || contact.nickname || contact.wxId}</span>
+              {unread > 0 && (
+                <span
+                  aria-label={`${unread} 条未读消息`}
+                  className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1.5 text-[10px] font-semibold leading-none tabular-nums text-primary-foreground"
+                >
+                  {unread > 99 ? '99+' : unread}
+                </span>
+              )}
+            </span>
+          )}
         </span>
-      </Button>
+      </button>
     )
   }
-  const visibleContacts = contacts.filter(contact=>isContactVisible(contact,preferences))
-  const contactRows = <>{loading?<div className="flex justify-center p-6"><Spinner /></div>:!visibleContacts.length?<Placeholder title={view==='directory'?'暂无匹配的缓存记录':'暂无可见会话'} detail={status?.directoryAvailable?undefined:'联系人目录尚未加载。'} />:view==='directory'?<LetterContacts contacts={visibleContacts} renderContact={renderContact} />:visibleContacts.map(renderContact)}
-    {hasMore && <Button variant="ghost" size="sm" disabled={moreBusy || loading || refreshing} onClick={more}>{moreBusy && <Spinner />} 更多会话</Button>}
+  const visibleContacts = contacts.filter(contact => {
+    if (!isContactVisible(contact, preferences)) return false
+    if (view !== 'chats') return true
+    if (chatFilter === 'unread') return (unreadByWxId[contact.wxId] || 0) > 0
+    if (chatFilter === 'group') return contact.kind === 'group'
+    if (chatFilter === 'contact') return contact.kind !== 'group'
+    return true
+  })
+  const contactRows = <>{loading?<div className="flex justify-center p-6"><Spinner /></div>:!visibleContacts.length?<Placeholder title={view==='directory'?'暂无匹配的缓存记录':'暂无可见会话'} detail={chatFilter==='unread'?'目前没有未读消息。':status?.directoryAvailable?undefined:'联系人目录尚未加载。'} />:view==='directory'?<LetterContacts contacts={visibleContacts} renderContact={renderContact} />:visibleContacts.map(renderContact)}
+    {hasMore && <Button variant="ghost" size="sm" className="rounded-xl" disabled={moreBusy || loading || refreshing} onClick={more}>{moreBusy && <Spinner />} 更多会话</Button>}
   </>
   const liveBadge = <ConnectionBadge state={connection} />
-  if (!status?.available) return <div className="flex h-full flex-col gap-4 bg-[var(--wx-canvas)] p-4"><div className="flex items-center gap-2">{controls}{liveBadge}</div>{error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}{!status && !error?<div className="flex flex-1 items-center justify-center"><Spinner /></div>:<Placeholder title="消息服务未连接" detail="机器人启动后可查看和发送消息。" />}<Button variant="outline" onClick={() => setReload(value => value + 1)}><RefreshCw /> 刷新</Button></div>
+  if (!status?.available) return <div className="flex h-full flex-col gap-4 bg-background p-4"><div className="flex items-center gap-2">{controls}{liveBadge}</div>{error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}{!status && !error?<div className="flex flex-1 items-center justify-center"><Spinner /></div>:<Placeholder title="消息服务未连接" detail="机器人启动后可查看和发送消息。" />}<Button variant="outline" className="rounded-xl" onClick={() => setReload(value => value + 1)}><RefreshCw /> 刷新</Button></div>
 
-  return <div ref={root} className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--wx-canvas)]" style={{'--chat-list-width':`${listWidth}px`} as CSSProperties}>
-    {status.demo && <Alert className="shrink-0 rounded-none border-x-0 border-t-0 py-2" aria-label="演示模式"><AlertDescription>🧪 演示模式 · 示例数据；发送、同步与撤回仅在本地模拟，不连接真实账号，重启后重置。</AlertDescription></Alert>}
+  return <div ref={root} className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background" style={{'--chat-list-width':`${listWidth}px`} as CSSProperties}>
+    {status.demo && <Alert className="shrink-0 rounded-none border-x-0 border-t-0 py-2" aria-label="演示模式"><AlertDescription>演示模式 · 示例数据；发送、同步与撤回仅在本地模拟，不连接真实账号。</AlertDescription></Alert>}
+    <CommandPalette
+      open={commandOpen}
+      onOpenChange={setCommandOpen}
+      token={token}
+      contacts={contacts}
+      themeSystem={themeSystem}
+      onSelectContact={contact => {selectContact(contact); setView('chats')}}
+      onSwitchView={next => {setView(next); if (focused) toggleFocus()}}
+      onOpenSettings={onManage}
+      onOpenPalette={() => setPaletteOpen(true)}
+    />
+    <ThemePaletteDialog themeSystem={themeSystem} open={paletteOpen} onOpenChange={setPaletteOpen} trigger={false} />
+
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-    {/* WeChat Desktop 4.0 slim dark navigation rail (desktop only) */}
-    <nav aria-label="主导航" className="hidden w-14 shrink-0 flex-col items-center justify-between bg-[var(--wx-rail)] py-3.5 text-white/75 select-none md:flex">
-      <div className="flex flex-col items-center gap-3">
-        <div className="relative flex size-9 items-center justify-center rounded-lg bg-[#07C160] text-white shadow-sm" title="wechat2tg">
-          <MessageSquare className="size-5" />
-          <span
-            aria-hidden="true"
-            className={cn(
-              'absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full ring-2 ring-[var(--wx-rail)]',
-              connection === 'connected' && status.wechatOnline ? 'bg-[#07C160]' : 'bg-amber-400',
-            )}
-          />
-        </div>
-        <div className="mt-2 flex flex-col items-center gap-1.5">
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label="聊天列表"
-            title="聊天"
-            onClick={() => {setView('chats'); if (focused) toggleFocus()}}
-            className={cn('relative size-10 rounded-lg text-white/70 hover:bg-white/10 hover:text-white', view === 'chats' && 'bg-white/10 text-[#07C160] hover:text-[#07C160]')}
-          >
-            <MessageSquare className="size-[19px]" />
-            {totalUnread > 0 && (
-              <span className="absolute right-1 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#FA5151] px-1 text-[9px] font-semibold text-white">
-                {totalUnread > 99 ? '99+' : totalUnread}
-              </span>
-            )}
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label="通讯录视图"
-            title="通讯录"
-            onClick={() => {setView('directory'); if (focused) toggleFocus()}}
-            className={cn('size-10 rounded-lg text-white/70 hover:bg-white/10 hover:text-white', view === 'directory' && 'bg-white/10 text-[#07C160] hover:text-[#07C160]')}
-          >
-            <Users className="size-[19px]" />
-          </Button>
-          {notifications && <NotificationSettingsDialog notifications={notifications} rail />}
-        </div>
-      </div>
-      <div className="flex flex-col items-center gap-1.5">
-        {onToggleTheme && (
-          <Button variant="ghost" size="icon" aria-label="侧栏切换主题" title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'} onClick={onToggleTheme} className="size-10 rounded-lg text-white/70 hover:bg-white/10 hover:text-white">
-            {theme === 'dark' ? <Sun className="size-[18px]" /> : <Moon className="size-[18px]" />}
-          </Button>
-        )}
-        {onManage && (
-          <Button variant="ghost" size="icon" aria-label="打开管理设置" title="管理设置" onClick={onManage} className="size-10 rounded-lg text-white/70 hover:bg-white/10 hover:text-white">
-            <Settings className="size-[18px]" />
-          </Button>
-        )}
-        <Button variant="ghost" size="icon" aria-label="侧栏退出" title="退出登录" onClick={onLogout} className="size-10 rounded-lg text-white/60 hover:bg-white/10 hover:text-white">
-          <LogOut className="size-[18px]" />
-        </Button>
-      </div>
-    </nav>
-
-    <aside aria-label="会话侧栏" className={cn('flex w-full shrink-0 flex-col border-r bg-[var(--wx-sidebar)] md:w-[var(--chat-list-width)]', active && (focused?'hidden':'hidden md:flex'))}>
-      <div className="flex shrink-0 flex-col gap-2 border-b px-2.5 py-2.5 md:px-3">
-        <h1 className="sr-only">消息</h1>
-        <div className="flex items-center gap-1.5">
-          {controls}
-          <div className="relative flex flex-1 items-center">
-            <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
-            <Input
-              aria-label={view==='chats'?'搜索会话':'搜索通讯录'}
-              placeholder="搜索联系人、群聊"
-              maxLength={100}
-              value={query}
-              onChange={e => setQuery(e.target.value)}
-              className="h-8 rounded-md border-transparent bg-black/[0.05] pl-8 text-[13px] focus-visible:border-[#07C160]/60 focus-visible:bg-background dark:bg-white/[0.08]"
+      {/* Column 1: Slim Icon Rail (w-16, desktop only) */}
+      <nav aria-label="主导航" className="hidden w-16 shrink-0 flex-col items-center justify-between border-r border-sidebar-border bg-sidebar py-3.5 select-none md:flex">
+        <div className="flex flex-col items-center gap-3">
+          <div className="relative flex size-10 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow-xs" title="wechat2tg">
+            <MessageSquare className="size-5" />
+            <span
+              aria-hidden="true"
+              className={cn(
+                'absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full ring-2 ring-sidebar',
+                connection === 'connected' && status.wechatOnline ? 'bg-success' : 'bg-warning',
+              )}
             />
           </div>
-          <CreateGroupDialog
+          <div className="mt-1 flex flex-col items-center gap-1.5">
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="聊天列表"
+              title="聊天"
+              onClick={() => {setView('chats'); if (focused) toggleFocus()}}
+              className={cn(
+                'relative size-10 rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground',
+                view === 'chats' && 'bg-primary/15 text-primary ring-1 ring-primary/25 hover:bg-primary/20 hover:text-primary',
+              )}
+            >
+              <MessageSquare className="size-[19px]" />
+              {totalUnread > 0 && (
+                <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[9px] font-semibold tabular-nums text-primary-foreground">
+                  {totalUnread > 99 ? '99+' : totalUnread}
+                </span>
+              )}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="通讯录视图"
+              title="通讯录"
+              onClick={() => {setView('directory'); if (focused) toggleFocus()}}
+              className={cn(
+                'size-10 rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground',
+                view === 'directory' && 'bg-primary/15 text-primary ring-1 ring-primary/25 hover:bg-primary/20 hover:text-primary',
+              )}
+            >
+              <Users className="size-[19px]" />
+            </Button>
+            {notifications && <NotificationSettingsDialog notifications={notifications} rail />}
+          </div>
+        </div>
+        <div className="flex flex-col items-center gap-1.5">
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="全局命令面板"
+            title="全局搜索 (⌘K)"
+            onClick={() => setCommandOpen(true)}
+            className="size-10 rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+          >
+            <Command className="size-[18px]" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="侧栏切换主题"
+            title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+            onClick={onToggleTheme}
+            className="size-10 rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+          >
+            {theme === 'dark' ? <Sun className="size-[18px]" /> : <Moon className="size-[18px]" />}
+          </Button>
+          <ThemePaletteDialog themeSystem={themeSystem} />
+          {onManage && (
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="打开管理设置"
+              title="管理设置"
+              onClick={onManage}
+              className="size-10 rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+            >
+              <Settings className="size-[18px]" />
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="侧栏退出"
+            title="退出登录"
+            onClick={onLogout}
+            className="size-10 rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-destructive"
+          >
+            <LogOut className="size-[18px]" />
+          </Button>
+        </div>
+      </nav>
+
+      {/* Column 2: Conversation List Pane */}
+      <aside aria-label="会话侧栏" className={cn('flex min-h-0 w-full shrink-0 flex-col border-r border-border/80 bg-sidebar/60 md:w-[var(--chat-list-width)]', active && (focused?'hidden':'hidden md:flex'))}>
+        <div className="flex shrink-0 flex-col gap-2.5 border-b border-border/75 p-3">
+          <h1 className="sr-only">消息</h1>
+          <div className="flex items-center gap-1.5">
+            <div className="md:hidden">{controls}</div>
+            <div className="relative flex flex-1 items-center">
+              <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
+              <Input
+                aria-label={view==='chats'?'搜索会话':'搜索通讯录'}
+                placeholder="搜索联系人、群聊"
+                maxLength={100}
+                value={query}
+                onChange={e => setQuery(e.target.value)}
+                className="h-9 rounded-xl border-border/75 bg-background/50 pl-8 pr-11 text-xs focus-visible:bg-background"
+              />
+              <button
+                type="button"
+                onClick={() => setCommandOpen(true)}
+                aria-label="打开全局命令面板"
+                title="全局搜索与命令 (⌘K)"
+                className="absolute right-1.5 hidden rounded-md border border-border/80 bg-muted/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:text-foreground sm:inline"
+              >
+                ⌘K
+              </button>
+            </div>
+            <CreateGroupDialog
+              token={token}
+              online={Boolean(status.wechatOnline) && networkOnline}
+              demo={status.demo}
+              onCreated={(roomWxId, name) => {
+                const created: Contact = {
+                  wxId: roomWxId,
+                  name,
+                  nickname: name,
+                  kind: 'group',
+                  category: 'group',
+                  hasAvatar: false,
+                  lastActivity: Math.floor(Date.now() / 1000),
+                  lastSequence: 0,
+                  lastBody: '',
+                  lastType: 'text',
+                  unsyncedCount: 0,
+                }
+                setContacts(prev => [created, ...prev.filter(c => c.wxId !== roomWxId)])
+                selectContact(created)
+                events.emit({event: 'change', data: {type: 'contacts'}})
+              }}
+              onAuthError={onAuthError}
+            />
+            <Button variant="ghost" size="icon" className="size-8 shrink-0 rounded-xl text-muted-foreground hover:text-foreground" aria-label={view==='directory'?'刷新通讯录':'刷新会话'} title="重新读取服务端缓存" aria-busy={refreshing} disabled={refreshing || moreBusy} onClick={()=>refreshContacts.current?.()}>{refreshing?<Spinner />:<RefreshCw className="size-4" />}</Button>
+          </div>
+          {view === 'chats' ? (
+            <div className="flex items-center gap-1">
+              <Tabs value={chatFilter} onValueChange={v => setChatFilter(v as typeof chatFilter)} className="min-w-0 flex-1">
+                <TabsList className="h-8 w-full rounded-xl bg-muted/70 p-0.5" aria-label="会话筛选">
+                  <TabsTrigger value="all" className="h-7 flex-1 rounded-lg text-xs">全部</TabsTrigger>
+                  <TabsTrigger value="unread" className="h-7 flex-1 rounded-lg text-xs">未读</TabsTrigger>
+                  <TabsTrigger value="group" className="h-7 flex-1 rounded-lg text-xs">群聊</TabsTrigger>
+                  <TabsTrigger value="contact" className="h-7 flex-1 rounded-lg text-xs">私聊</TabsTrigger>
+                </TabsList>
+              </Tabs>
+              <ConnectionDetails state={connection} status={status} />
+            </div>
+          ) : (
+            <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
+              <span className="font-medium text-foreground">通讯录</span>
+              <ConnectionDetails state={connection} status={status} />
+            </div>
+          )}
+        </div>
+        {(refreshing || refreshFeedback) && <Alert variant={refreshFeedback?.kind==='error'?'destructive':'default'} className="rounded-none border-x-0 py-2" role={refreshFeedback?.kind==='error'?'alert':'status'} aria-label="联系人刷新状态"><AlertDescription>{refreshing?'正在刷新列表与数量…':refreshFeedback?.message}</AlertDescription></Alert>}
+        {error && <Alert variant="destructive" className="rounded-none border-x-0"><AlertDescription>{error}</AlertDescription></Alert>}
+        <div className="wx-scroll flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-2" aria-label="会话列表">
+          {view==='directory'?<ContactDirectory category={category} onCategory={setCategory} counts={counts} searching={Boolean(query)} hiddenCategories={preferences.hiddenCategories}>{contactRows}</ContactDirectory>:contactRows}
+        </div>
+
+        {/* Mobile 4-Tab Bottom Navigation (< md) */}
+        <nav
+          aria-label="移动端导航"
+          className="grid shrink-0 grid-cols-4 border-t border-border/80 bg-card/85 px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-md md:hidden"
+        >
+          <button
+            type="button"
+            onClick={() => setView('chats')}
+            className={cn('flex flex-col items-center gap-0.5 rounded-xl py-1 text-[11px]', view === 'chats' ? 'text-primary font-medium' : 'text-muted-foreground')}
+          >
+            <MessageSquare className="size-4" />
+            <span>聊天</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setView('directory')}
+            className={cn('flex flex-col items-center gap-0.5 rounded-xl py-1 text-[11px]', view === 'directory' ? 'text-primary font-medium' : 'text-muted-foreground')}
+          >
+            <Users className="size-4" />
+            <span>通讯录</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCommandOpen(true)}
+            className="flex flex-col items-center gap-0.5 rounded-xl py-1 text-[11px] text-muted-foreground"
+          >
+            <Search className="size-4" />
+            <span>搜索</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onManage?.()}
+            className="flex flex-col items-center gap-0.5 rounded-xl py-1 text-[11px] text-muted-foreground"
+          >
+            <Settings className="size-4" />
+            <span>设置</span>
+          </button>
+        </nav>
+      </aside>
+
+      {!(active && focused) && <div role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-valuemin={272} aria-valuemax={420} aria-valuenow={listWidth} tabIndex={0} className="hidden w-1 shrink-0 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-primary/30 focus-visible:bg-primary md:block" onPointerDown={e=>e.currentTarget.setPointerCapture(e.pointerId)} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resizeList(e.clientX-(root.current?.getBoundingClientRect().left || 0)-64)}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId)}} onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resizeList(e.key==='Home'?272:e.key==='End'?420:listWidth+(e.key==='ArrowLeft'?-16:16))}}} />}
+
+      {/* Column 3: Chat Main Stage */}
+      {active ? (
+        <>
+          <Conversation
+            key={active.wxId}
             token={token}
-            online={Boolean(status.wechatOnline) && networkOnline}
+            events={events}
+            connection={connection}
+            draft={getDraft(active.wxId)}
+            contact={contacts.find(contact => contact.wxId === active.wxId) || active}
+            online={status.wechatOnline}
             demo={status.demo}
-            onCreated={(roomWxId, name) => {
-              const created: Contact = {
-                wxId: roomWxId,
-                name,
-                nickname: name,
-                kind: 'group',
-                category: 'group',
-                hasAvatar: false,
-                lastActivity: Math.floor(Date.now() / 1000),
-                lastSequence: 0,
-                lastBody: '',
-                lastType: 'text',
-                unsyncedCount: 0,
-              }
-              setContacts(prev => [created, ...prev.filter(c => c.wxId !== roomWxId)])
-              selectContact(created)
+            onBack={back}
+            onAuthError={onAuthError}
+            onRenamed={(wxId, newName) => {
+              setContacts(prev => prev.map(c => c.wxId === wxId ? {...c, name: newName} : c))
+              setActive(prev => prev && prev.wxId === wxId ? {...prev, name: newName} : prev)
               events.emit({event: 'change', data: {type: 'contacts'}})
             }}
-            onAuthError={onAuthError}
+            onRemoved={wxId => {
+              setContacts(prev => prev.filter(c => c.wxId !== wxId))
+              setActive(prev => prev?.wxId === wxId ? null : prev)
+              events.emit({event: 'change', data: {type: 'contacts'}})
+            }}
+            focused={focused}
+            onFocus={toggleFocus}
+            drawerOpen={drawerOpen}
+            onToggleDrawer={() => setDrawerOpen(open => !open)}
+            controls={controls}
+            networkOnline={networkOnline}
+            visible={visible}
           />
-          {notifications && <div className="md:hidden"><NotificationSettingsDialog notifications={notifications} /></div>}
-          <Button variant="ghost" size="icon" className="size-8 shrink-0" aria-label={view==='directory'?'刷新通讯录':'刷新会话'} title="重新读取服务端缓存，不触发微信全量同步" aria-busy={refreshing} disabled={refreshing || moreBusy} onClick={()=>refreshContacts.current?.()}>{refreshing?<Spinner />:<RefreshCw className="size-4" />}</Button>
+          {drawerOpen && (
+            <ChatInfoDrawer
+              token={token}
+              contact={contacts.find(contact => contact.wxId === active.wxId) || active}
+              online={Boolean(status.wechatOnline) && networkOnline}
+              demo={status.demo}
+              onClose={() => setDrawerOpen(false)}
+              onRenamed={(wxId, newName) => {
+                setContacts(prev => prev.map(c => c.wxId === wxId ? {...c, name: newName} : c))
+                setActive(prev => prev && prev.wxId === wxId ? {...prev, name: newName} : prev)
+                events.emit({event: 'change', data: {type: 'contacts'}})
+              }}
+              onRemoved={wxId => {
+                setContacts(prev => prev.filter(c => c.wxId !== wxId))
+                setActive(prev => prev?.wxId === wxId ? null : prev)
+                setDrawerOpen(false)
+                events.emit({event: 'change', data: {type: 'contacts'}})
+              }}
+              onAuthError={onAuthError}
+            />
+          )}
+        </>
+      ) : (
+        <div className="chat-stage-ambient hidden flex-1 bg-background md:flex">
+          <Placeholder title="wechat2tg" detail="从左侧选择会话，或按 ⌘K 快速搜索联系人与快捷操作。" />
         </div>
-        <div className="flex items-center gap-1">
-          <Tabs value={view} onValueChange={value=>{if(value==='chats' || value==='directory')setView(value)}} className="min-w-0 flex-1"><TabsList className="h-8 w-full bg-black/[0.05] p-0.5 dark:bg-white/[0.07]" aria-label="聊天与通讯录"><TabsTrigger value="chats" className="h-7 flex-1 text-xs">聊天</TabsTrigger><TabsTrigger value="directory" className="h-7 flex-1 text-xs">通讯录</TabsTrigger></TabsList></Tabs>
-          <ConnectionDetails state={connection} status={status} />
-        </div>
-      </div>
-      {(refreshing || refreshFeedback) && <Alert variant={refreshFeedback?.kind==='error'?'destructive':'default'} className="rounded-none border-x-0 py-2" role={refreshFeedback?.kind==='error'?'alert':'status'} aria-label="联系人刷新状态"><AlertDescription>{refreshing?'正在刷新列表与数量…':refreshFeedback?.message}</AlertDescription></Alert>}
-      {error && <Alert variant="destructive" className="rounded-none border-x-0"><AlertDescription>{error}</AlertDescription></Alert>}
-      <div className="wx-scroll flex min-h-0 flex-1 flex-col overflow-y-auto py-0.5" aria-label="会话列表">
-        {view==='directory'?<ContactDirectory category={category} onCategory={setCategory} counts={counts} searching={Boolean(query)} hiddenCategories={preferences.hiddenCategories}>{contactRows}</ContactDirectory>:contactRows}
-      </div>
-    </aside>
-    {!(active && focused) && <div role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-valuemin={260} aria-valuemax={440} aria-valuenow={listWidth} tabIndex={0} className="hidden w-1 shrink-0 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-[#07C160]/30 focus-visible:bg-primary md:block" onPointerDown={e=>e.currentTarget.setPointerCapture(e.pointerId)} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))resizeList(e.clientX-(root.current?.getBoundingClientRect().left || 0)-56)}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId)}} onKeyDown={e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();resizeList(e.key==='Home'?260:e.key==='End'?440:listWidth+(e.key==='ArrowLeft'?-16:16))}}} />}
-    {active ? <Conversation
-      key={active.wxId}
-      token={token}
-      events={events}
-      connection={connection}
-      draft={getDraft(active.wxId)}
-      contact={contacts.find(contact => contact.wxId === active.wxId) || active}
-      online={status.wechatOnline}
-      demo={status.demo}
-      onBack={back}
-      onAuthError={onAuthError}
-      onRenamed={(wxId, newName) => {
-        setContacts(prev => prev.map(c => c.wxId === wxId ? {...c, name: newName} : c))
-        setActive(prev => prev && prev.wxId === wxId ? {...prev, name: newName} : prev)
-        events.emit({event: 'change', data: {type: 'contacts'}})
-      }}
-      onRemoved={wxId => {
-        setContacts(prev => prev.filter(c => c.wxId !== wxId))
-        setActive(prev => prev?.wxId === wxId ? null : prev)
-        events.emit({event: 'change', data: {type: 'contacts'}})
-      }}
-      focused={focused}
-      onFocus={toggleFocus}
-      controls={controls}
-      networkOnline={networkOnline}
-      visible={visible}
-    />
-      : <div className="hidden flex-1 bg-[var(--wx-canvas)] md:flex"><Placeholder title="wechat2tg" detail="从左侧选择一个会话开始聊天，或点铃铛开启浏览器消息通知。" /></div>}
+      )}
     </div>
   </div>
 }

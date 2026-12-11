@@ -2,187 +2,180 @@
 @tailwind components;
 @tailwind utilities;
 
-/* WeChat Desktop 4.0 authentic visual system (Light & Dark). */
-@layer components {
-  .message-location-highlight {
-    box-shadow: 0 0 0 3px hsl(var(--primary) / .28);
-    border-radius: 6px;
-  }
-
-  /* Group bounds are real layout boxes. CSS sticky keeps one avatar beside
-     only this sender's contiguous run; outgoing runs mirror the rail to the right. */
-  .message-run { content-visibility: visible; contain-intrinsic-size: none; }
-  .chat-message-group { @apply flex-row items-stretch gap-2.5; }
-  .chat-message-group[data-outgoing="true"] { @apply flex-row-reverse; }
-  .chat-avatar-rail { @apply flex w-9 shrink-0 flex-col justify-start; }
-  .chat-sticky-avatar { position: sticky; top: 8px; bottom: 8px; align-self: flex-start; }
-  .chat-group-messages { @apply flex min-w-0 flex-1 flex-col gap-1.5; }
-  .chat-group-messages > [data-slot="message-scroller-item"] { content-visibility: visible; contain-intrinsic-size: none; }
-
-  /* Authentic WeChat 4.0 bubble geometry + crisp directional speech tail */
-  .chat-bubble {
-    position: relative;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
-    transition: background-color 120ms ease;
-  }
-  .dark .chat-bubble {
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
-  }
-  [data-layout="conversation"]:not([data-frameless="true"])[data-group-first="true"][data-align="start"] .chat-bubble::before {
-    content: '';
-    position: absolute;
-    left: -4.5px;
-    top: 13px;
-    width: 8px;
-    height: 8px;
-    transform: rotate(45deg);
-    background: var(--wx-bubble-received);
-    border-left: 1px solid var(--wx-bubble-border);
-    border-bottom: 1px solid var(--wx-bubble-border);
-    border-bottom-left-radius: 1.5px;
-    pointer-events: none;
-    transition: background-color 120ms ease;
-  }
-  [data-layout="conversation"]:not([data-frameless="true"])[data-group-first="true"][data-align="start"] .chat-bubble:hover::before {
-    background: var(--wx-bubble-received-hover);
-  }
-  [data-layout="conversation"]:not([data-frameless="true"])[data-group-first="true"][data-align="end"] .chat-bubble::before {
-    content: '';
-    position: absolute;
-    right: -4.5px;
-    top: 13px;
-    width: 8px;
-    height: 8px;
-    transform: rotate(45deg);
-    background: var(--wx-bubble-sent);
-    border-top-right-radius: 1.5px;
-    pointer-events: none;
-    transition: background-color 120ms ease;
-  }
-  [data-layout="conversation"]:not([data-frameless="true"])[data-group-first="true"][data-align="end"] .chat-bubble:hover::before {
-    background: var(--wx-bubble-sent-hover);
-  }
-
-  /* External hover action bar beside each message bubble */
-  .message-actions { @apply flex min-w-0 max-w-full items-center gap-0.5; }
-  .message-actions-content { @apply hidden min-w-0 max-w-full items-center gap-0.5; }
-  .message-actions[data-open="true"] .message-actions-content { @apply flex; }
-
-  .wx-hover-time { opacity: 0; transition: opacity 120ms ease; }
-  [data-slot="message"]:hover .wx-hover-time,
-  [data-slot="message"]:focus-within .wx-hover-time { opacity: 0.72; }
-
-  @media (hover: hover) and (pointer: fine) {
-    .message-actions .message-actions-toggle { display: none; }
-    .message-actions-content {
-      display: flex; opacity: 0; pointer-events: none; transition: opacity 120ms ease;
-    }
-    [data-slot="message"]:hover .message-actions-content,
-    [data-slot="message"]:focus-within .message-actions-content {
-      opacity: 1;
-      pointer-events: auto;
-    }
-  }
-
-  /* Subtle macOS / WeChat style scrollbars */
-  .wx-scroll {
-    scrollbar-width: thin;
-    scrollbar-color: rgba(128, 128, 128, 0.25) transparent;
-  }
-  .wx-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
-  .wx-scroll::-webkit-scrollbar-track { background: transparent; }
-  .wx-scroll::-webkit-scrollbar-thumb {
-    background-color: rgba(128, 128, 128, 0.24);
-    border-radius: 9999px;
-  }
-  .wx-scroll::-webkit-scrollbar-thumb:hover {
-    background-color: rgba(128, 128, 128, 0.42);
-  }
-}
+/* ============================================================================
+ * Web IM OKLch Single-Hue Tinted Design System
+ * Spec: docs/webui-design-spec.md
+ * ============================================================================ */
 
 @layer base {
   :root {
-    --background: 0 0% 100%;
-    --foreground: 220 14% 11%;
-    --card: 0 0% 100%;
-    --card-foreground: 220 14% 11%;
-    --popover: 0 0% 100%;
-    --popover-foreground: 220 14% 11%;
-    --primary: 148 93% 39%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 0 0% 95%;
-    --secondary-foreground: 220 12% 16%;
-    --muted: 0 0% 95.5%;
-    --muted-foreground: 220 7% 48%;
-    --accent: 0 0% 92.5%;
-    --accent-foreground: 220 14% 11%;
-    --destructive: 0 84% 58%;
-    --destructive-foreground: 0 0% 100%;
-    --border: 0 0% 89.5%;
-    --input: 0 0% 89.5%;
-    --ring: 148 93% 39%;
-    --radius: 0.5rem;
+    color-scheme: light;
+    --tint-h: 245;
+    --tint-c: 0.008;
+    --radius: 0.65rem;
 
-    /* WeChat Desktop 4.0 surface palette */
-    --wx-rail: #2e2e2e;
-    --wx-sidebar: #f7f7f7;
-    --wx-sidebar-hover: #eaeaea;
-    --wx-sidebar-active: #dedede;
-    --wx-canvas: #f2f2f2;
-    --wx-header: #f2f2f2;
-    --wx-composer: #ffffff;
-    --wx-bubble-sent: #95ec69;
-    --wx-bubble-sent-hover: #89df5e;
-    --wx-bubble-sent-ink: #111111;
-    --wx-bubble-received: #ffffff;
-    --wx-bubble-received-hover: #fafafa;
-    --wx-bubble-received-ink: #111111;
-    --wx-bubble-border: rgba(0, 0, 0, 0.06);
+    --background: oklch(0.985 var(--tint-c) var(--tint-h));
+    --foreground: oklch(0.16 var(--tint-c) var(--tint-h));
+    --card: oklch(1 0 0);
+    --card-foreground: oklch(0.16 var(--tint-c) var(--tint-h));
+    --popover: oklch(1 0 0);
+    --popover-foreground: oklch(0.16 var(--tint-c) var(--tint-h));
+    --sidebar: oklch(0.968 var(--tint-c) var(--tint-h));
+    --sidebar-accent: oklch(0.935 calc(var(--tint-c) * 1.6) var(--tint-h));
+    --sidebar-border: oklch(0.9 var(--tint-c) var(--tint-h));
+    --secondary: oklch(0.95 var(--tint-c) var(--tint-h));
+    --secondary-foreground: oklch(0.2 var(--tint-c) var(--tint-h));
+    --muted: oklch(0.95 var(--tint-c) var(--tint-h));
+    --muted-foreground: oklch(0.5 var(--tint-c) var(--tint-h));
+    --accent: oklch(0.935 calc(var(--tint-c) * 1.6) var(--tint-h));
+    --accent-foreground: oklch(0.16 var(--tint-c) var(--tint-h));
+    --border: oklch(0.905 var(--tint-c) var(--tint-h));
+    --input: oklch(0.895 var(--tint-c) var(--tint-h));
+
+    --primary: oklch(0.56 0.175 245);
+    --primary-foreground: oklch(0.985 0.004 245);
+    --ring: var(--primary);
+    --success: oklch(0.56 0.155 152);
+    --warning: oklch(0.64 0.155 68);
+    --destructive: oklch(0.58 0.22 25);
+    --destructive-foreground: oklch(0.985 0.004 25);
+    --info: oklch(0.58 0.15 240);
   }
 
   .dark {
-    --background: 0 0% 7%;
-    --foreground: 0 0% 93%;
-    --card: 0 0% 11%;
-    --card-foreground: 0 0% 93%;
-    --popover: 0 0% 12%;
-    --popover-foreground: 0 0% 93%;
-    --primary: 148 76% 42%;
-    --primary-foreground: 0 0% 100%;
-    --secondary: 0 0% 16%;
-    --secondary-foreground: 0 0% 93%;
-    --muted: 0 0% 15%;
-    --muted-foreground: 0 0% 60%;
-    --accent: 0 0% 18%;
-    --accent-foreground: 0 0% 95%;
-    --destructive: 0 65% 45%;
-    --destructive-foreground: 0 0% 98%;
-    --border: 0 0% 18%;
-    --input: 0 0% 20%;
-    --ring: 148 76% 42%;
+    color-scheme: dark;
+    --tint-h: 248;
+    --tint-c: 0.011;
 
-    /* WeChat Dark surface palette */
-    --wx-rail: #141414;
-    --wx-sidebar: #191919;
-    --wx-sidebar-hover: #222222;
-    --wx-sidebar-active: #2c2c2c;
-    --wx-canvas: #111111;
-    --wx-header: #161616;
-    --wx-composer: #181818;
-    --wx-bubble-sent: #2e8b57;
-    --wx-bubble-sent-hover: #297d4e;
-    --wx-bubble-sent-ink: #f4f7f5;
-    --wx-bubble-received: #2b2b2b;
-    --wx-bubble-received-hover: #323232;
-    --wx-bubble-received-ink: #ececec;
-    --wx-bubble-border: rgba(255, 255, 255, 0.065);
+    --background: oklch(0.148 var(--tint-c) var(--tint-h));
+    --foreground: oklch(0.955 0.006 var(--tint-h));
+    --card: oklch(0.186 var(--tint-c) var(--tint-h));
+    --card-foreground: oklch(0.955 0.006 var(--tint-h));
+    --popover: oklch(0.202 var(--tint-c) var(--tint-h));
+    --popover-foreground: oklch(0.955 0.006 var(--tint-h));
+    --sidebar: oklch(0.164 var(--tint-c) var(--tint-h));
+    --sidebar-accent: oklch(0.228 calc(var(--tint-c) * 1.5) var(--tint-h));
+    --sidebar-border: oklch(1 0 0 / 7.5%);
+    --secondary: oklch(0.224 var(--tint-c) var(--tint-h));
+    --secondary-foreground: oklch(0.94 0.006 var(--tint-h));
+    --muted: oklch(0.228 var(--tint-c) var(--tint-h));
+    --muted-foreground: oklch(0.67 0.01 var(--tint-h));
+    --accent: oklch(0.236 calc(var(--tint-c) * 1.5) var(--tint-h));
+    --accent-foreground: oklch(0.96 0.006 var(--tint-h));
+    --border: oklch(1 0 0 / 8.5%);
+    --input: oklch(1 0 0 / 12%);
+
+    --primary: oklch(0.69 0.165 248);
+    --primary-foreground: oklch(0.14 0.01 248);
+    --ring: var(--primary);
+    --success: oklch(0.7 0.165 154);
+    --warning: oklch(0.76 0.155 72);
+    --destructive: oklch(0.66 0.2 24);
+    --destructive-foreground: oklch(0.985 0.004 24);
+    --info: oklch(0.72 0.14 238);
   }
 
-  * { @apply border-border; }
+  /* 5 Dark Surface Materials */
+  .dark[data-surface="carbon"] {
+    --tint-h: 248;
+    --tint-c: 0.011;
+    --background: oklch(0.148 var(--tint-c) var(--tint-h));
+    --card: oklch(0.186 var(--tint-c) var(--tint-h));
+    --popover: oklch(0.202 var(--tint-c) var(--tint-h));
+    --sidebar: oklch(0.164 var(--tint-c) var(--tint-h));
+  }
+  .dark[data-surface="onyx"] {
+    --tint-h: 260;
+    --tint-c: 0.004;
+    --background: oklch(0.115 var(--tint-c) var(--tint-h));
+    --card: oklch(0.155 var(--tint-c) var(--tint-h));
+    --popover: oklch(0.175 var(--tint-c) var(--tint-h));
+    --sidebar: oklch(0.132 var(--tint-c) var(--tint-h));
+  }
+  .dark[data-surface="slate"] {
+    --tint-h: 232;
+    --tint-c: 0.018;
+    --background: oklch(0.165 var(--tint-c) var(--tint-h));
+    --card: oklch(0.205 var(--tint-c) var(--tint-h));
+    --popover: oklch(0.222 var(--tint-c) var(--tint-h));
+    --sidebar: oklch(0.182 var(--tint-c) var(--tint-h));
+  }
+  .dark[data-surface="midnight"] {
+    --tint-h: 256;
+    --tint-c: 0.026;
+    --background: oklch(0.142 var(--tint-c) var(--tint-h));
+    --card: oklch(0.182 var(--tint-c) var(--tint-h));
+    --popover: oklch(0.202 var(--tint-c) var(--tint-h));
+    --sidebar: oklch(0.158 var(--tint-c) var(--tint-h));
+  }
+  .dark[data-surface="graphite"] {
+    --tint-h: 65;
+    --tint-c: 0.009;
+    --background: oklch(0.154 var(--tint-c) var(--tint-h));
+    --card: oklch(0.194 var(--tint-c) var(--tint-h));
+    --popover: oklch(0.212 var(--tint-c) var(--tint-h));
+    --sidebar: oklch(0.172 var(--tint-c) var(--tint-h));
+  }
+
+  /* 6 Accent Palettes (Light & Dark) */
+  :root[data-accent="sky"] {
+    --primary: oklch(0.56 0.175 245);
+    --primary-foreground: oklch(0.985 0.004 245);
+  }
+  .dark[data-accent="sky"] {
+    --primary: oklch(0.69 0.165 248);
+    --primary-foreground: oklch(0.14 0.01 248);
+  }
+  :root[data-accent="emerald"] {
+    --primary: oklch(0.56 0.165 152);
+    --primary-foreground: oklch(0.985 0.004 152);
+  }
+  .dark[data-accent="emerald"] {
+    --primary: oklch(0.68 0.16 154);
+    --primary-foreground: oklch(0.14 0.01 154);
+  }
+  :root[data-accent="indigo"] {
+    --primary: oklch(0.55 0.195 274);
+    --primary-foreground: oklch(0.985 0.004 274);
+  }
+  .dark[data-accent="indigo"] {
+    --primary: oklch(0.7 0.17 274);
+    --primary-foreground: oklch(0.14 0.01 274);
+  }
+  :root[data-accent="amber"] {
+    --primary: oklch(0.62 0.16 68);
+    --primary-foreground: oklch(0.16 0.01 68);
+  }
+  .dark[data-accent="amber"] {
+    --primary: oklch(0.76 0.155 72);
+    --primary-foreground: oklch(0.15 0.01 72);
+  }
+  :root[data-accent="rose"] {
+    --primary: oklch(0.58 0.2 14);
+    --primary-foreground: oklch(0.985 0.004 14);
+  }
+  .dark[data-accent="rose"] {
+    --primary: oklch(0.7 0.18 14);
+    --primary-foreground: oklch(0.15 0.01 14);
+  }
+  :root[data-accent="cyan"] {
+    --primary: oklch(0.57 0.135 204);
+    --primary-foreground: oklch(0.985 0.004 204);
+  }
+  .dark[data-accent="cyan"] {
+    --primary: oklch(0.72 0.135 204);
+    --primary-foreground: oklch(0.14 0.01 204);
+  }
+
+  * {
+    @apply border-border;
+  }
+
   body {
     @apply bg-background text-foreground antialiased;
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
   }
+
   .workspace-shell {
     position: fixed;
     top: var(--workspace-top, 0px);
@@ -204,4 +197,122 @@
     padding-left: var(--tg-safe-area-inset-left, 0px);
     padding-right: var(--tg-safe-area-inset-right, 0px);
   }
+}
+
+@layer components {
+  /* Subtle top radial ambient glow for the chat stage */
+  .chat-stage-ambient {
+    background-image: radial-gradient(
+      ellipse 72% 32% at 50% 0%,
+      color-mix(in oklch, var(--primary) 13%, transparent),
+      transparent 72%
+    );
+  }
+
+  .message-location-highlight {
+    box-shadow: 0 0 0 2px color-mix(in oklch, var(--primary) 42%, transparent);
+    border-radius: 1rem;
+  }
+
+  .message-run {
+    content-visibility: visible;
+    contain-intrinsic-size: none;
+  }
+  .chat-message-group {
+    @apply flex-row items-stretch gap-2.5;
+  }
+  .chat-message-group[data-outgoing="true"] {
+    @apply flex-row-reverse;
+  }
+  .chat-avatar-rail {
+    @apply flex w-9 shrink-0 flex-col justify-start;
+  }
+  .chat-sticky-avatar {
+    position: sticky;
+    top: 8px;
+    bottom: 8px;
+    align-self: flex-start;
+  }
+  .chat-group-messages {
+    @apply flex min-w-0 flex-1 flex-col gap-1;
+  }
+  .chat-group-messages > [data-slot="message-scroller-item"] {
+    content-visibility: visible;
+    contain-intrinsic-size: none;
+  }
+
+  .chat-bubble {
+    transition: background-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  /* Hover action bar beside each message bubble */
+  .message-actions {
+    @apply flex min-w-0 max-w-full items-center gap-0.5;
+  }
+  .message-actions-content {
+    @apply hidden min-w-0 max-w-full items-center gap-0.5;
+  }
+  .message-actions[data-open="true"] .message-actions-content {
+    @apply flex;
+  }
+
+  .wx-hover-time {
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+  [data-slot="message"]:hover .wx-hover-time,
+  [data-slot="message"]:focus-within .wx-hover-time {
+    opacity: 0.78;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .message-actions .message-actions-toggle {
+      display: none;
+    }
+    .message-actions-content {
+      display: flex;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 120ms ease;
+    }
+    [data-slot="message"]:hover .message-actions-content,
+    [data-slot="message"]:focus-within .message-actions-content {
+      opacity: 1;
+      pointer-events: auto;
+    }
+  }
+
+  /* Semantic subtle scrollbars */
+  .wx-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklch, var(--foreground) 18%, transparent) transparent;
+  }
+  .wx-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  .wx-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .wx-scroll::-webkit-scrollbar-thumb {
+    background-color: color-mix(in oklch, var(--foreground) 18%, transparent);
+    border-radius: 9999px;
+  }
+  .wx-scroll::-webkit-scrollbar-thumb:hover {
+    background-color: color-mix(in oklch, var(--foreground) 32%, transparent);
+  }
+
+  /* Swatch previews using pure OKLch variables (zero hex) */
+  .swatch-surface-carbon { background: oklch(0.186 0.011 248); }
+  .swatch-surface-onyx { background: oklch(0.155 0.004 260); }
+  .swatch-surface-slate { background: oklch(0.205 0.018 232); }
+  .swatch-surface-midnight { background: oklch(0.182 0.026 256); }
+  .swatch-surface-graphite { background: oklch(0.194 0.009 65); }
+
+  .swatch-accent-sky { background: oklch(0.62 0.17 246); }
+  .swatch-accent-emerald { background: oklch(0.62 0.16 153); }
+  .swatch-accent-indigo { background: oklch(0.62 0.18 274); }
+  .swatch-accent-amber { background: oklch(0.7 0.16 70); }
+  .swatch-accent-rose { background: oklch(0.64 0.19 14); }
+  .swatch-accent-cyan { background: oklch(0.65 0.135 204); }
 }

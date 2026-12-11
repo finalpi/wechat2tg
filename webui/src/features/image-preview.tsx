@@ -40,7 +40,7 @@ export function ImagePreview({url, name, emoji = false, onError}: {url: string; 
       </button>
     </DialogTrigger>
     <DialogContent showCloseButton={false} aria-describedby={undefined} data-slot="image-viewer"
-      className="flex h-[92dvh] max-w-[calc(100vw-1rem)] flex-col gap-0 overflow-hidden border-white/10 bg-zinc-950 p-0 text-zinc-100 sm:max-w-[94vw]">
+      className="flex h-[92dvh] max-w-[calc(100vw-1rem)] flex-col gap-0 overflow-hidden rounded-2xl border-border/80 bg-popover p-0 text-popover-foreground sm:max-w-[94vw]">
       <header className="flex min-w-0 items-center gap-3 border-b border-white/10 px-4 py-3">
         <DialogTitle className="min-w-0 flex-1 truncate text-sm">{name}</DialogTitle>
         <Button variant="ghost" size="icon" asChild className="shrink-0 hover:bg-white/10 hover:text-white"><a href={url} download={name} aria-label="下载图片"><Download /></a></Button>

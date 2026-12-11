@@ -442,6 +442,12 @@ pub enum TelegramDeliveryPayload {
         file_name: String,
         duration_sec: Option<u32>,
         data_b64: String,
+        #[serde(default)]
+        buttons: Vec<Vec<OutboxButton>>,
+        #[serde(default)]
+        auto_transcript_talker: Option<String>,
+        #[serde(default)]
+        auto_transcript_inbox_id: Option<i64>,
     },
     Video {
         caption_html: Option<String>,

@@ -1,24 +1,69 @@
 /** @type {import('tailwindcss').Config} */
+const token = (name) =>
+  `color-mix(in oklch, var(${name}) calc(<alpha-value> * 100%), transparent)`
+
 module.exports = {
   darkMode: ['class'],
   content: ['./index.html', './src/**/*.{ts,tsx}'],
   theme: {
     extend: {
       colors: {
-        border: 'hsl(var(--border))',
-        input: 'hsl(var(--input))',
-        ring: 'hsl(var(--ring))',
-        background: 'hsl(var(--background))',
-        foreground: 'hsl(var(--foreground))',
-        primary: {DEFAULT: 'hsl(var(--primary))', foreground: 'hsl(var(--primary-foreground))'},
-        secondary: {DEFAULT: 'hsl(var(--secondary))', foreground: 'hsl(var(--secondary-foreground))'},
-        destructive: {DEFAULT: 'hsl(var(--destructive))', foreground: 'hsl(var(--destructive-foreground))'},
-        muted: {DEFAULT: 'hsl(var(--muted))', foreground: 'hsl(var(--muted-foreground))'},
-        accent: {DEFAULT: 'hsl(var(--accent))', foreground: 'hsl(var(--accent-foreground))'},
-        popover: {DEFAULT: 'hsl(var(--popover))', foreground: 'hsl(var(--popover-foreground))'},
-        card: {DEFAULT: 'hsl(var(--card))', foreground: 'hsl(var(--card-foreground))'},
+        border: token('--border'),
+        input: token('--input'),
+        ring: token('--ring'),
+        background: token('--background'),
+        foreground: token('--foreground'),
+        primary: {
+          DEFAULT: token('--primary'),
+          foreground: token('--primary-foreground'),
+        },
+        secondary: {
+          DEFAULT: token('--secondary'),
+          foreground: token('--secondary-foreground'),
+        },
+        destructive: {
+          DEFAULT: token('--destructive'),
+          foreground: token('--destructive-foreground'),
+        },
+        success: {
+          DEFAULT: token('--success'),
+          foreground: token('--primary-foreground'),
+        },
+        warning: {
+          DEFAULT: token('--warning'),
+          foreground: token('--foreground'),
+        },
+        info: {
+          DEFAULT: token('--info'),
+          foreground: token('--primary-foreground'),
+        },
+        muted: {
+          DEFAULT: token('--muted'),
+          foreground: token('--muted-foreground'),
+        },
+        accent: {
+          DEFAULT: token('--accent'),
+          foreground: token('--accent-foreground'),
+        },
+        popover: {
+          DEFAULT: token('--popover'),
+          foreground: token('--popover-foreground'),
+        },
+        card: {
+          DEFAULT: token('--card'),
+          foreground: token('--card-foreground'),
+        },
+        sidebar: {
+          DEFAULT: token('--sidebar'),
+          accent: token('--sidebar-accent'),
+          border: token('--sidebar-border'),
+        },
       },
-      borderRadius: {lg: 'var(--radius)', md: 'calc(var(--radius) - 2px)', sm: 'calc(var(--radius) - 4px)'},
+      borderRadius: {
+        lg: 'var(--radius)',
+        md: 'calc(var(--radius) - 2px)',
+        sm: 'calc(var(--radius) - 4px)',
+      },
     },
   },
   plugins: [],

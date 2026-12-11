@@ -54,33 +54,33 @@ export function RedPacket({token,message}:{token:string;message:ChatMessage}) {
     finally{inFlight.current = false;if(active.current)setBusy(false)}
   }
   const dimmed = !packet?.canOpen || result?.state === 'received' || result?.canOpen === false
-  return <div ref={target} aria-label="微信红包" className="w-[244px] max-w-full overflow-hidden rounded-[6px] border border-black/[0.06] bg-white shadow-sm dark:border-white/[0.08] dark:bg-[#242424]">
+  return <div ref={target} aria-label="微信红包" className="w-64 max-w-full overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs ring-1 ring-border/70">
     <button
       type="button"
       disabled={busy || !packet?.canOpen || result?.canOpen === false}
       onClick={()=>void inspect(true)}
       className={cn(
-        'flex w-full items-center gap-3 px-3.5 py-3 text-left text-white transition-opacity disabled:cursor-default',
-        dimmed ? 'bg-[#F8CFA0] dark:bg-[#9C6C3B]' : 'bg-gradient-to-br from-[#FA9D3B] to-[#F38629] hover:brightness-[0.97]',
+        'flex w-full items-center gap-3 px-3.5 py-3 text-left transition-opacity disabled:cursor-default',
+        dimmed ? 'bg-warning/25 text-foreground' : 'bg-warning text-warning-foreground hover:opacity-95',
       )}
     >
       {image ? (
-        <img src={image} alt="红包封面" className="size-10 shrink-0 rounded-[4px] object-cover ring-1 ring-white/25" onError={()=>setImage('')} />
+        <img src={image} alt="红包封面" className="size-10 shrink-0 rounded-xl object-cover ring-1 ring-border/50" onError={()=>setImage('')} />
       ) : (
-        <span className="flex size-10 shrink-0 items-center justify-center rounded-[4px] bg-[#E54D42] text-[#FDE2A6] shadow-inner" aria-label="红包">
+        <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-destructive text-destructive-foreground shadow-xs" aria-label="红包">
           <Gift className="size-5" />
         </span>
       )}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="truncate text-[14px] font-medium leading-5">{packet?.title || '恭喜发财，大吉大利'}</span>
-        <span className="truncate text-[11.5px] text-white/85">
+        <span className="truncate text-sm font-medium leading-5">{packet?.title || '恭喜发财，大吉大利'}</span>
+        <span className="truncate text-xs opacity-85">
           {result ? resultText(result) : packet?.canOpen ? '点击领取红包' : '请在微信客户端查看'}
         </span>
       </span>
     </button>
-    <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px] text-muted-foreground">
+    <div className="flex items-center justify-between gap-2 px-3.5 py-1.5 text-[11px] text-muted-foreground">
       <span>微信红包</span>
-      {result && <button type="button" disabled={busy} onClick={()=>void inspect(false)} className="text-[11px] text-[#07C160] hover:underline disabled:opacity-50">刷新状态</button>}
+      {result && <button type="button" disabled={busy} onClick={()=>void inspect(false)} className="text-[11px] text-primary hover:underline disabled:opacity-50">刷新状态</button>}
     </div>
     {error && <div className="px-2.5 pb-2"><Alert variant="destructive" className="py-1.5"><AlertDescription className="text-xs">{error}</AlertDescription></Alert></div>}
     <Dialog open={open} onOpenChange={value=>{setOpen(value);if(!value)consent.current = ''}}>

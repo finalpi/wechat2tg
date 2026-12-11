@@ -28,13 +28,14 @@ import {NotificationSettingsDialog} from '@/features/notification-settings'
 import {usePwa} from '@/lib/use-pwa'
 import {useWorkspaceRoute,useWorkspaceViewport,editorsAllowReload} from '@/lib/workspace'
 import {telegramLaunch, loadTelegramSDK, connectTelegramAppearance, clearLaunchCredentials} from '@/lib/telegram-mini-app'
+import {useThemeSystem, type ThemeSystem} from '@/lib/theme-system'
+import {ThemePaletteDialog} from '@/features/theme-palette'
 import type {ComposerDraft} from '@/features/message-composer'
 import {ArrowLeftRight, LogOut, MessageSquare, Moon, RotateCcw, Sun} from 'lucide-react'
 
 type FieldValue = string | number | boolean
 
 const TOKEN_KEY = 'webui-access-token'
-const THEME_KEY = 'webui-theme'
 const launch = telegramLaunch()
 const CREATE_TEMPLATE_DEFAULTS: Record<string, string> = {
   CREATE_ROOM_NAME: '#[alias_first]',
@@ -65,13 +66,13 @@ function Auth({onAuthed}: {onAuthed: (token: string) => void}) {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[var(--wx-canvas)] p-4">
-      <Card className="w-full max-w-sm border-[var(--wx-bubble-border)] shadow-lg">
+    <div className="chat-stage-ambient flex min-h-screen items-center justify-center bg-background p-4">
+      <Card className="w-full max-w-sm rounded-2xl border-border/80 bg-card/90 shadow-lg ring-1 ring-border/70">
         <CardHeader className="items-center gap-3 pb-4 text-center">
-          <div className="flex size-12 items-center justify-center rounded-xl bg-[#07C160] text-white shadow-sm">
+          <div className="flex size-12 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow-sm">
             <MessageSquare className="size-6" />
           </div>
-          <div className="space-y-1">
+          <div className="flex flex-col gap-1">
             <CardTitle className="text-lg tracking-tight">wechat2tg</CardTitle>
             <p className="text-xs text-muted-foreground">输入访问令牌进入微信消息控制台</p>
           </div>
@@ -81,10 +82,10 @@ function Auth({onAuthed}: {onAuthed: (token: string) => void}) {
             <div className="flex flex-col gap-2">
               <Label htmlFor="token">访问令牌</Label>
               <Input id="token" type="password" value={token} autoFocus autoComplete="current-password"
-                placeholder="输入访问令牌" onChange={e => setToken(e.target.value)} />
+                placeholder="输入访问令牌" className="rounded-xl" onChange={e => setToken(e.target.value)} />
             </div>
             {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
-            <Button type="submit" className="w-full" disabled={busy || !token.trim()}>
+            <Button type="submit" className="w-full rounded-xl" disabled={busy || !token.trim()}>
               {busy && <Spinner />} 进入控制台
             </Button>
           </form>
@@ -134,16 +135,16 @@ function FieldControl({field, value, onChange, disabled}: {
   return <Input id={field.key} value={String(value ?? '')} disabled={disabled} onChange={e => onChange(e.target.value)} />
 }
 
-function Workspace({token, theme, onToggleTheme, onLogout, miniApp = false}: {
+function Workspace({token, themeSystem, onLogout, miniApp = false}: {
   token: string
-  theme: 'light' | 'dark'
-  onToggleTheme: () => void
+  themeSystem: ThemeSystem
   onLogout: () => void
   miniApp?: boolean
 }) {
+  const {theme, toggleTheme: onToggleTheme} = themeSystem
   const [snapshot, setSnapshot] = useState<ConfigSnapshot | null>(null)
   const [draft, setDraft] = useState<Record<string, unknown>>({})
-  const [active, setActive] = useState('connection')
+  const [active, setActive] = useState('runtime')
   const {chatOnly,navigate} = useWorkspaceRoute()
   useWorkspaceViewport()
   const [chatMounted,setChatMounted] = useState(chatOnly)
@@ -192,6 +193,12 @@ function Workspace({token, theme, onToggleTheme, onLogout, miniApp = false}: {
   }, [token, onLogout, chatOnly, Boolean(snapshot)])
 
   const categories = useMemo(()=>snapshot ? groupSettingsPages(snapshot.groups) : [],[snapshot?.groups])
+  useEffect(() => {
+    const allPages = categories.flatMap(c => c.pages)
+    if (allPages.length > 0 && !allPages.some(p => p.id === active)) {
+      setActive(allPages[0].id)
+    }
+  }, [categories, active])
 
   const currentValue = (field: Field): FieldValue => {
     const raw = Object.prototype.hasOwnProperty.call(draft, field.key) ? draft[field.key] : snapshot?.values[field.key]
@@ -309,42 +316,43 @@ function Workspace({token, theme, onToggleTheme, onLogout, miniApp = false}: {
 
   return (
     <div className={cn('workspace-shell flex min-h-0 flex-col overflow-hidden', miniApp && 'mini-app-shell')} data-workspace={chatOnly?'chat':'manage'}>
-      {!chatOnly && <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b bg-[var(--wx-header)]/95 px-3 backdrop-blur md:h-14 md:px-5">
+      {!chatOnly && <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/75 bg-card/80 px-3 backdrop-blur-md md:px-5">
         <div className="hidden items-center gap-3 md:flex">
-          <div className="flex size-8 items-center justify-center rounded-lg bg-[#07C160] text-white shadow-sm">
+          <div className="flex size-8 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-xs">
             <ArrowLeftRight className="size-4" />
           </div>
           <span className="font-semibold tracking-tight">wechat2tg</span>
-          {snapshot?.runtimeAvailable ? <Badge variant="secondary" className="bg-[#07C160]/12 text-[#07C160] hover:bg-[#07C160]/15">运行中</Badge> : <Badge variant="outline">离线</Badge>}
+          {snapshot?.runtimeAvailable ? <Badge variant="secondary" className="bg-success/15 text-success">运行中</Badge> : <Badge variant="outline">离线</Badge>}
         </div>
         <h1 className="px-2 text-sm font-semibold md:hidden">设置</h1>
         <div className="flex items-center gap-1">
-          <Button variant="ghost" size="icon" aria-label="返回聊天" title="聊天全屏" onClick={()=>navigate(true)}><MessageSquare className="size-[18px]" /></Button>
+          <Button variant="ghost" size="icon" className="rounded-xl" aria-label="返回聊天" title="返回聊天" onClick={()=>navigate(true)}><MessageSquare className="size-[18px]" /></Button>
           {!miniApp && <NotificationSettingsDialog notifications={notifications} />}
-          <Button variant="ghost" size="icon" aria-label="切换主题" onClick={onToggleTheme}>
+          <ThemePaletteDialog themeSystem={themeSystem} />
+          <Button variant="ghost" size="icon" className="rounded-xl" aria-label="切换主题" onClick={onToggleTheme}>
             {theme === 'dark' ? <Sun className="size-[18px]" /> : <Moon className="size-[18px]" />}
           </Button>
-          <Button variant="ghost" size="sm" aria-label="退出" onClick={onLogout}><LogOut data-icon="inline-start" /><span className="hidden md:inline">退出</span></Button>
+          <Button variant="ghost" size="sm" className="rounded-xl" aria-label="退出" onClick={onLogout}><LogOut data-icon="inline-start" /><span className="hidden md:inline">退出</span></Button>
         </div>
       </header>}
-      {!chatOnly && snapshot?.demo && <Alert className="shrink-0 rounded-none border-x-0 py-2"><AlertDescription>🧪 演示预览：服务配置只读，不调用真实服务；「聊天界面」显示偏好仍可调整。</AlertDescription></Alert>}
-      {!miniApp && pwa.updateReady && <div role="status" className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-b bg-[var(--wx-header)] px-3 py-1.5 text-xs text-muted-foreground"><span className="inline-block size-2 rounded-full bg-[#07C160]" /><span>{pwa.error || '新版本已就绪，点击更新应用。'}</span><Button size="sm" variant="outline" className="h-6 px-2.5 text-xs" onClick={()=>void pwa.applyUpdate()}>更新应用</Button></div>}
-      <div className="flex min-h-0 flex-1 bg-[var(--wx-canvas)]">
-        {!chatOnly && <aside className="wx-scroll hidden w-52 shrink-0 overflow-y-auto border-r bg-[var(--wx-sidebar)] p-2.5 md:block">
+      {!chatOnly && snapshot?.demo && <Alert className="shrink-0 rounded-none border-x-0 py-2"><AlertDescription>演示预览：服务配置只读，不调用真实服务；「外观与聊天界面」偏好仍可调整。</AlertDescription></Alert>}
+      {!miniApp && pwa.updateReady && <div role="status" className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-b border-border/75 bg-card/80 px-3 py-1.5 text-xs text-muted-foreground"><span className="inline-block size-2 rounded-full bg-success" /><span>{pwa.error || '新版本已就绪，点击更新应用。'}</span><Button size="sm" variant="outline" className="h-6 rounded-lg px-2.5 text-xs" onClick={()=>void pwa.applyUpdate()}>更新应用</Button></div>}
+      <div className="flex min-h-0 flex-1 bg-background">
+        {!chatOnly && <aside className="wx-scroll hidden w-56 shrink-0 overflow-y-auto border-r border-sidebar-border bg-sidebar p-2.5 md:block">
           <DesktopSettingsNavigation {...navigation} onChat={()=>navigate(true)} />
         </aside>}
 
         <main className={cn('wx-scroll min-h-0 min-w-0 flex-1', chatOnly ? 'overflow-hidden' : 'overflow-y-auto p-4 md:p-6')}>
           <div hidden={!chatOnly} className="h-full min-h-0">
-            {chatMounted && <AvatarCacheProvider key={token} token={token}><MessagesPanel preferences={chatPreferences.preferences} token={token} drafts={messageDrafts} onLogout={onLogout} visible={chatOnly} miniApp={miniApp} notifications={miniApp ? undefined : notifications} theme={theme} onToggleTheme={onToggleTheme} onManage={()=>navigate(false)} onEnsureChatView={()=>navigate(true)} controls={<ChatMenu theme={theme} onToggleTheme={onToggleTheme} onManage={()=>navigate(false)} onLogout={onLogout} miniApp={miniApp} pwa={pwa} />} /></AvatarCacheProvider>}
+            {chatMounted && <AvatarCacheProvider key={token} token={token}><MessagesPanel preferences={chatPreferences.preferences} token={token} drafts={messageDrafts} onLogout={onLogout} visible={chatOnly} miniApp={miniApp} notifications={miniApp ? undefined : notifications} themeSystem={themeSystem} onManage={()=>navigate(false)} onEnsureChatView={()=>navigate(true)} controls={<ChatMenu theme={theme} onToggleTheme={onToggleTheme} onManage={()=>navigate(false)} onLogout={onLogout} miniApp={miniApp} pwa={pwa} />} /></AvatarCacheProvider>}
           </div>
           <div hidden={chatOnly} className="mx-auto max-w-4xl">
           {snapshot && <MobileSettingsNavigation {...navigation} />}
-          {!snapshot ? <div className="flex flex-col items-center gap-3">{error?<Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>:<Spinner />}<Button variant="outline" onClick={()=>void reloadConfig()}>重新加载配置</Button></div> : active === 'chat-appearance' ? <ChatAppearance preferences={chatPreferences.preferences} onChange={chatPreferences.update} error={chatPreferences.error} /> : snapshot.demo && ['automation','mcp'].includes(active) ? <Alert><AlertDescription>演示模式未连接外部服务，此功能暂不可用。</AlertDescription></Alert> : active === 'automation' ? <AutomationPanel token={token} /> : active === 'mcp' ? (
+          {!snapshot ? <div className="flex flex-col items-center gap-3">{error?<Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>:<Spinner />}<Button variant="outline" onClick={()=>void reloadConfig()}>重新加载配置</Button></div> : active === 'chat-appearance' ? <ChatAppearance preferences={chatPreferences.preferences} onChange={chatPreferences.update} error={chatPreferences.error} themeSystem={themeSystem} /> : snapshot.demo && ['automation','mcp'].includes(active) ? <Alert><AlertDescription>演示模式未连接外部服务，此功能暂不可用。</AlertDescription></Alert> : active === 'automation' ? <AutomationPanel token={token} /> : active === 'mcp' ? (
             <McpPanel token={token} />
           ) : (
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
+            <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
+              <CardHeader className="flex flex-row items-center justify-between gap-2">
                 <CardTitle>{activeGroup?.label}</CardTitle>
                 {active === 'templates' && !snapshot.demo && (
                   <Button variant="outline" size="sm" disabled={busy || !canResetTemplates} onClick={resetTemplateDefaults}>
@@ -373,9 +381,9 @@ function Workspace({token, theme, onToggleTheme, onLogout, miniApp = false}: {
         </main>
       </div>
 
-      {!chatOnly && snapshot && !snapshot.demo && (fields.length > 0 || Object.keys(draft).length > 0) && <footer className="flex min-h-16 shrink-0 flex-wrap items-center justify-between gap-3 border-t px-4 py-3">
+      {!chatOnly && snapshot && !snapshot.demo && (fields.length > 0 || Object.keys(draft).length > 0) && <footer className="flex min-h-16 shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border/75 bg-card/80 px-4 py-3 backdrop-blur-md">
         <div className="flex flex-col">
-          {snapshot.restartRequired && <span className="text-sm text-amber-600">保存后需重启应用生效</span>}
+          {snapshot.restartRequired && <span className="text-sm text-warning">保存后需重启应用生效</span>}
           {error && <span className="text-sm text-destructive">{error}</span>}
           {toast && <span className="text-sm text-muted-foreground">{toast}</span>}
         </div>
@@ -448,13 +456,8 @@ export default function App() {
   const [token, setToken] = useState<string>(() => launch.isMiniApp ? '' : localStorage.getItem(TOKEN_KEY) || '')
   const [miniBlocked, setMiniBlocked] = useState(false)
   const [expiresAt, setExpiresAt] = useState(0)
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => (localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light'))
-
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', theme === 'dark')
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content',theme==='dark'?'#111111':'#f5f5f5')
-    if (!launch.isMiniApp) localStorage.setItem(THEME_KEY, theme)
-  }, [theme])
+  const themeSystem = useThemeSystem(!launch.isMiniApp)
+  const {setTheme} = themeSystem
 
   useEffect(() => {
     if (!launch.isMiniApp) return
@@ -464,7 +467,7 @@ export default function App() {
       .then(app => {if (!disposed) cleanup = connectTelegramAppearance(app, setTheme)})
       .catch(() => {clearLaunchCredentials()})
     return () => {disposed = true; cleanup?.()}
-  }, [])
+  }, [setTheme])
 
   const clearSession = useCallback(()=>{
     const state={...window.history.state}
@@ -498,8 +501,7 @@ export default function App() {
     <Workspace
       miniApp={launch.isMiniApp}
       token={token}
-      theme={theme}
-      onToggleTheme={() => setTheme(prev => (prev === 'dark' ? 'light' : 'dark'))}
+      themeSystem={themeSystem}
       onLogout={logout}
     />
   )
