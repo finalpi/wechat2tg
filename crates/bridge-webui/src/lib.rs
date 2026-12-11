@@ -8,7 +8,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, put};
 use axum::{Json, Router};
+use bridge_automation::AutomationEngine;
 use bridge_core::{BlacklistEntry, BotRuntimeConfig, InboxMessage};
+use bridge_mcp::{McpState, build_mcp_router};
 use bridge_storage::BridgeStore;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -64,6 +66,7 @@ pub struct WebUiState {
     pub static_dir: Option<PathBuf>,
     pub events_tx: broadcast::Sender<WebUiEvent>,
     pub telegram: Option<Arc<dyn TelegramBridgePort>>,
+    pub automation: Arc<AutomationEngine>,
 }
 
 impl WebUiState {
@@ -82,6 +85,7 @@ impl WebUiState {
             static_dir: static_dir.filter(|p| p.is_dir()),
             events_tx,
             telegram,
+            automation: Arc::new(AutomationEngine::default()),
         })
     }
 
@@ -121,10 +125,18 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
         .route("/events", get(handle_sse_events))
         .merge(v6_api::v6_compat_routes());
 
+    let mcp_state = McpState::new(
+        Arc::clone(&state.store),
+        Arc::clone(&state.wx),
+        std::env::var("MCP_TOKEN").ok(),
+        std::env::var("MCP_READ_TOKEN").ok(),
+    );
+
     Router::new()
         .nest("/api", api)
         .fallback(get(handle_static_fallback))
         .with_state(state)
+        .merge(build_mcp_router(mcp_state))
 }
 
 /// Binds and serves the WebUI HTTP server until shutdown.

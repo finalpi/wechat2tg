@@ -12,6 +12,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+bridge-automation = { path = "../bridge-automation" }
 bridge-core = { path = "../bridge-core" }
 bridge-media = { path = "../bridge-media" }
 bridge-storage = { path = "../bridge-storage" }

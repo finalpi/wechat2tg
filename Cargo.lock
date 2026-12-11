@@ -206,6 +206,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "bridge-automation",
  "bridge-core",
  "bridge-media",
  "bridge-storage",
@@ -223,12 +224,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-automation"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bridge-core",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "bridge-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "quick-xml",
  "serde",
+]
+
+[[package]]
+name = "bridge-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bridge-core",
+ "bridge-storage",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wechat-pad",
 ]
 
 [[package]]
@@ -262,7 +292,9 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "bridge-automation",
  "bridge-core",
+ "bridge-mcp",
  "bridge-storage",
  "chrono",
  "futures-core",

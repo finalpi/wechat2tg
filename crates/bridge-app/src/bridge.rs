@@ -505,6 +505,34 @@ impl Bridge {
         // (works identically whether or not a Telegram binding exists).
         self.record_inbox_message(&msg, &sender_display, false).await;
 
+        // Evaluate Automation rules on inbound text/solitaire messages (Telegram-independent)
+        if !msg.is_self
+            && let Some(wui) = &self.webui_state
+            && let Some(plain_text) = match &msg.content {
+                MessageContent::Text { text } => Some(text.as_str()),
+                MessageContent::Solitaire { raw_text, .. } => Some(raw_text.as_str()),
+                _ => None,
+            }
+        {
+            let actions = wui.automation.evaluate(&bridge_automation::AutomationEvent {
+                event_id: msg.new_msg_id.clone(),
+                conversation_wxid: msg.conversation_id.clone(),
+                sender_wxid: msg.sender_id.clone(),
+                sender_name: sender_display.clone(),
+                text: plain_text.to_string(),
+                is_self: msg.is_self,
+            });
+            for act in actions {
+                let wx = self.wx.clone();
+                let me_wxid = self_wxid.to_string();
+                tokio::spawn(async move {
+                    if let Err(err) = wx.send_text(&me_wxid, &act.target_wxid, &act.reply_text, "").await {
+                        warn!(rule_id = %act.rule_id, %err, "automation auto-reply failed");
+                    }
+                });
+            }
+        }
+
         // Skip official accounts when receive_public_account is off (unless already bound).
         if msg.conversation_id.starts_with("gh_")
             && !rt_cfg.receive_public_account

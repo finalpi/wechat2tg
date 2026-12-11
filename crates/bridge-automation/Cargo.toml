@@ -1,0 +1,13 @@
+[package]
+name = "bridge-automation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bridge-core = { path = "../bridge-core" }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

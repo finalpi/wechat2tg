@@ -45,6 +45,11 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         .route("/moments", get(handle_moments_list))
         .route("/moments/comment", post(handle_moments_comment))
         .route("/ai/reply", post(handle_ai_reply))
+        .route(
+            "/automation",
+            get(handle_automation_get).put(handle_automation_put),
+        )
+        .route("/mcp/settings", get(handle_mcp_settings_get))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -786,4 +791,73 @@ async fn handle_ai_reply(
         }
         Err(e) => internal_err(e.into()),
     }
+}
+
+async fn handle_automation_get(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    if state.automation.list_rules().is_empty()
+        && let Ok(Some(raw)) = state.store.get_app_setting("automations").await
+    {
+        let _ = state.automation.load_rules_json(&raw);
+    }
+    Json(json!({ "rules": state.automation.list_rules() })).into_response()
+}
+
+async fn handle_automation_put(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(rules): Json<Vec<bridge_automation::AutomationRule>>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let raw = match serde_json::to_string(&rules) {
+        Ok(s) => s,
+        Err(e) => return internal_err(e.into()),
+    };
+    if let Err(e) = state.store.set_app_setting("automations", &raw).await {
+        return internal_err(e);
+    }
+    state.automation.set_rules(rules.clone());
+    Json(json!({ "ok": true, "count": rules.len() })).into_response()
+}
+
+async fn handle_mcp_settings_get(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let has_write = state
+        .store
+        .get_app_setting("mcp-token")
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.trim().is_empty())
+        || std::env::var("MCP_TOKEN").ok().is_some_and(|s| !s.trim().is_empty());
+    let has_read = state
+        .store
+        .get_app_setting("mcp-read-token")
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.trim().is_empty())
+        || std::env::var("MCP_READ_TOKEN").ok().is_some_and(|s| !s.trim().is_empty());
+    Json(json!({
+        "available": true,
+        "endpoint": "/mcp",
+        "hasWriteToken": has_write,
+        "hasReadToken": has_read,
+    }))
+    .into_response()
 }

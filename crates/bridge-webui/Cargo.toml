@@ -11,7 +11,9 @@ license.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+bridge-automation = { path = "../bridge-automation" }
 bridge-core = { path = "../bridge-core" }
+bridge-mcp = { path = "../bridge-mcp" }
 bridge-storage = { path = "../bridge-storage" }
 chrono.workspace = true
 futures-core = "0.3"
