@@ -1169,6 +1169,19 @@ impl BridgeStore for SqliteStore {
         Ok(msgs)
     }
 
+    async fn get_inbox_message(&self, id: i64) -> Result<Option<InboxMessage>> {
+        let row = sqlx::query(
+            "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
+                    status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
+                    COALESCE(hidden, 0) AS hidden, revokestatus, revokedat
+             FROM inbox WHERE id = ? LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(map_inbox))
+    }
+
     async fn insert_inbox_message(&self, msg: &InboxMessage) -> Result<i64> {
         if msg.id > 0 {
             sqlx::query(

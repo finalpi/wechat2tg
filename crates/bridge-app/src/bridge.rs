@@ -431,6 +431,10 @@ impl Bridge {
 
     pub async fn handle_raw_wechat_batch(&self, wxid: &str, msgs: Vec<RawAddMsg>) {
         for raw in msgs {
+            // Skip WeChat internal status-notify / read-receipt / sync-op protocol messages.
+            if matches!(raw.msg_type, 51 | 52 | 53 | 9999) {
+                continue;
+            }
             if !self.mark_seen(&raw).await {
                 continue;
             }
@@ -1154,6 +1158,8 @@ impl Bridge {
             MessageContent::Transfer { fee_desc, .. } => ("transfer", fee_desc.clone()),
             MessageContent::Link { title, .. } => ("link", title.clone()),
             MessageContent::Sticker { .. } => ("sticker", "[动画表情]".into()),
+            MessageContent::Revoke { replace_text, .. } => ("revoke", replace_text.clone()),
+            MessageContent::Unsupported { label, .. } => ("system", label.clone()),
             _ => ("other", msg.raw_content.chars().take(200).collect()),
         };
         let mut row = InboxMessage {
@@ -1172,9 +1178,9 @@ impl Bridge {
             msg_type: Some(msg_type.into()),
             status: "received".into(),
             timestamp: if msg.create_time > 0 {
-                msg.create_time * 1000
+                msg.create_time
             } else {
-                Utc::now().timestamp_millis()
+                Utc::now().timestamp()
             },
             attachment_id: None,
             telegram_status: Some("queued".into()),
@@ -2119,7 +2125,7 @@ impl Bridge {
                         direction: "outgoing".into(),
                         msg_type: Some("text".into()),
                         status: "sent".into(),
-                        timestamp: Utc::now().timestamp_millis(),
+                        timestamp: Utc::now().timestamp(),
                         attachment_id: None,
                         telegram_status: Some("sent".into()),
                         source: Some("telegram".into()),

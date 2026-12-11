@@ -57,6 +57,8 @@ async fn main() -> Result<()> {
         });
 
     let store = bridge_storage::connect(&database_url).await?;
+    let auth_token = bridge_webui::resolve_auth_token(auth_token, store.as_ref()).await;
+    let (mcp_write, mcp_read) = bridge_webui::resolve_mcp_tokens(store.as_ref()).await;
     let wx = Arc::new(WechatPadClient::new(&wx_server_url, None)?);
 
     // Zero-rescan WeChat session attach (discovers existing session or legacy v6 wxid
@@ -106,6 +108,14 @@ async fn main() -> Result<()> {
         "starting standalone wechat-webui (Telegram disabled)"
     );
 
-    let state = WebUiState::new(store, wx, auth_token, static_dir, None);
+    let state = WebUiState::with_mcp_tokens(
+        store,
+        wx,
+        auth_token,
+        mcp_write,
+        mcp_read,
+        static_dir,
+        None,
+    );
     bridge_webui::serve(bind_addr, state).await
 }

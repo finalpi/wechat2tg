@@ -63,6 +63,8 @@ pub struct WebUiState {
     pub store: Arc<dyn BridgeStore>,
     pub wx: Arc<WechatPadClient>,
     pub auth_token: Option<String>,
+    pub mcp_write_token: Option<String>,
+    pub mcp_read_token: Option<String>,
     pub static_dir: Option<PathBuf>,
     pub events_tx: broadcast::Sender<WebUiEvent>,
     pub telegram: Option<Arc<dyn TelegramBridgePort>>,
@@ -77,11 +79,33 @@ impl WebUiState {
         static_dir: Option<PathBuf>,
         telegram: Option<Arc<dyn TelegramBridgePort>>,
     ) -> Arc<Self> {
+        Self::with_mcp_tokens(
+            store,
+            wx,
+            auth_token,
+            std::env::var("MCP_TOKEN").ok(),
+            std::env::var("MCP_READ_TOKEN").ok(),
+            static_dir,
+            telegram,
+        )
+    }
+
+    pub fn with_mcp_tokens(
+        store: Arc<dyn BridgeStore>,
+        wx: Arc<WechatPadClient>,
+        auth_token: Option<String>,
+        mcp_write_token: Option<String>,
+        mcp_read_token: Option<String>,
+        static_dir: Option<PathBuf>,
+        telegram: Option<Arc<dyn TelegramBridgePort>>,
+    ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             store,
             wx,
             auth_token: auth_token.filter(|t| !t.trim().is_empty()),
+            mcp_write_token: mcp_write_token.filter(|t| !t.trim().is_empty()),
+            mcp_read_token: mcp_read_token.filter(|t| !t.trim().is_empty()),
             static_dir: static_dir.filter(|p| p.is_dir()),
             events_tx,
             telegram,
@@ -104,6 +128,47 @@ impl WebUiState {
 
 /// Builds the decoupled WebUI `axum::Router`. Can be mounted inside `bridge-app` (coexist mode)
 /// or served directly by the standalone `wechat-webui` binary (zero Telegram dependency).
+/// Resolves the WebUI bearer token from explicit config/env, falling back to the legacy v6
+/// `app_settings` (`webui-token`) entry when present.
+pub async fn resolve_auth_token(
+    explicit: Option<String>,
+    store: &dyn BridgeStore,
+) -> Option<String> {
+    if let Some(tok) = explicit.filter(|s| !s.trim().is_empty()) {
+        return Some(tok);
+    }
+    store
+        .get_app_setting("webui-token")
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Resolves MCP `(write_token, read_token)` from env vars, falling back to `app_settings`
+/// (`mcp-token` and `mcp-read-token`) so legacy `v6` MCP clients keep working seamlessly.
+pub async fn resolve_mcp_tokens(store: &dyn BridgeStore) -> (Option<String>, Option<String>) {
+    let write = match std::env::var("MCP_TOKEN").ok().filter(|s| !s.trim().is_empty()) {
+        Some(t) => Some(t),
+        None => store
+            .get_app_setting("mcp-token")
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty()),
+    };
+    let read = match std::env::var("MCP_READ_TOKEN").ok().filter(|s| !s.trim().is_empty()) {
+        Some(t) => Some(t),
+        None => store
+            .get_app_setting("mcp-read-token")
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty()),
+    };
+    (write, read)
+}
+
 pub fn build_router(state: Arc<WebUiState>) -> Router {
     let api = Router::new()
         .route("/health", get(handle_health))
@@ -113,7 +178,7 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
             "/conversations/{wxid}/messages",
             get(handle_list_messages).post(handle_send_message),
         )
-        .route("/contacts", get(handle_list_contacts))
+        .route("/contacts", get(v6_api::handle_v6_contacts))
         .route("/rooms", get(handle_list_rooms))
         .route("/rooms/{wxid}/members", get(handle_list_room_members))
         .route("/settings", get(handle_list_settings))
@@ -128,8 +193,8 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
     let mcp_state = McpState::new(
         Arc::clone(&state.store),
         Arc::clone(&state.wx),
-        std::env::var("MCP_TOKEN").ok(),
-        std::env::var("MCP_READ_TOKEN").ok(),
+        state.mcp_write_token.clone(),
+        state.mcp_read_token.clone(),
     );
 
     Router::new()
@@ -368,7 +433,7 @@ async fn handle_send_message(
         direction: "outgoing".to_string(),
         msg_type: Some("text".to_string()),
         status: "sent".to_string(),
-        timestamp: Utc::now().timestamp_millis(),
+        timestamp: Utc::now().timestamp(),
         attachment_id: None,
         telegram_status: state.telegram.as_ref().map(|_| "skipped".to_string()),
         source: Some("webui".to_string()),
@@ -387,21 +452,6 @@ async fn handle_send_message(
             });
             Json(json!({ "ok": true, "message": msg })).into_response()
         }
-        Err(e) => internal_err(e),
-    }
-}
-
-async fn handle_list_contacts(
-    State(state): State<Arc<WebUiState>>,
-    headers: HeaderMap,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
-        return resp;
-    }
-    let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    match state.store.list_contacts(q.q.as_deref(), limit).await {
-        Ok(contacts) => Json(json!({ "contacts": contacts })).into_response(),
         Err(e) => internal_err(e),
     }
 }
@@ -589,7 +639,7 @@ pub(crate) async fn handle_sse_events(
     let rx = state.events_tx.subscribe();
     let stream = async_stream_from_broadcast(rx);
     Sse::new(stream)
-        .keep_alive(KeepAlive::default())
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
         .into_response()
 }
 
@@ -604,11 +654,32 @@ fn async_stream_from_broadcast(
     let (tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
     let mut bcast = BroadcastStream { rx };
     tokio::spawn(async move {
+        // Emit the initial `ready` frame expected by v6 `message-events.ts`.
+        if tx
+            .send(Ok(Event::default().event("ready").data("{}")))
+            .await
+            .is_err()
+        {
+            return;
+        }
         loop {
             match bcast.rx.recv().await {
                 Ok(ev) => {
-                    if let Ok(payload) = serde_json::to_string(&ev)
-                        && tx.send(Ok(Event::default().data(payload))).await.is_err()
+                    let change_json = match &ev {
+                        WebUiEvent::Message { message } => json!({
+                            "type": "messages",
+                            "wxId": message.wxid,
+                            "ids": [message.id],
+                        }),
+                        WebUiEvent::StatusChanged { .. } => json!({
+                            "type": "status",
+                        }),
+                    };
+                    if let Ok(payload) = serde_json::to_string(&change_json)
+                        && tx
+                            .send(Ok(Event::default().event("change").data(payload)))
+                            .await
+                            .is_err()
                     {
                         break;
                     }

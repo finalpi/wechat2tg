@@ -117,8 +117,31 @@ pub struct SendReceipt {
     pub msg_id: i64,
     #[serde(rename = "NewMsgId", alias = "newmsgid", default, deserialize_with = "de_string_or_u64")]
     pub new_msg_id: String,
-    #[serde(rename = "ClientMsgId", alias = "clientmsgid", default)]
+    #[serde(rename = "ClientMsgId", alias = "ClientMsgid", alias = "clientmsgid", default)]
     pub client_msg_id: Option<i64>,
-    #[serde(rename = "CreateTime", alias = "createtime", default)]
+    #[serde(rename = "CreateTime", alias = "Createtime", alias = "createtime", default)]
     pub create_time: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_real_wx2tg_server_send_txt_receipt() {
+        let raw = r#"{
+            "Ret": 0,
+            "ToUsetName": { "string": "48375430841@chatroom" },
+            "MsgId": 0,
+            "ClientMsgid": 1674210101,
+            "Createtime": 1796970539,
+            "servertime": 1796970539,
+            "Type": 1,
+            "NewMsgId": 3535346954918036152
+        }"#;
+        let receipt: SendReceipt = serde_json::from_str(raw).unwrap();
+        assert_eq!(receipt.new_msg_id, "3535346954918036152");
+        assert_eq!(receipt.client_msg_id, Some(1674210101));
+        assert_eq!(receipt.create_time, 1796970539);
+    }
 }

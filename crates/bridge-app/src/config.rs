@@ -92,7 +92,15 @@ impl AppConfig {
             .context("TG_FORUM_CHAT_ID must be an integer")?;
 
         let wx_callback_bind: SocketAddr = std::env::var("WX_CALLBACK_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:8056".into())
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let port = std::env::var("CALLBACK_PORT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "8056".into());
+                format!("0.0.0.0:{port}")
+            })
             .parse()
             .context("WX_CALLBACK_BIND must be host:port")?;
 
@@ -187,10 +195,13 @@ impl AppConfig {
                 .unwrap_or_else(|| "sqlite://./storage/wechat2tg.db?mode=rwc".into()),
             forward_self_messages: parse_bool_env("FORWARD_SELF_MESSAGES", false),
             rich_messages_enabled: parse_bool_env("RICH_MESSAGES_ENABLED", true),
-            auto_create_group: parse_bool_env("AUTO_CREATE_GROUP", true),
+            auto_create_group: parse_bool_env_any(&["AUTO_CREATE_GROUP", "AUTO_CREATE_GROUPS"], true),
             auto_sync_group_meta: parse_bool_env("AUTO_SYNC_GROUP_META", true),
             auto_organize_folder: parse_bool_env("AUTO_ORGANIZE_FOLDER", true),
-            official_account_forum_enabled: parse_bool_env("OFFICIAL_ACCOUNT_FORUM_ENABLED", false),
+            official_account_forum_enabled: parse_bool_env_any(
+                &["OFFICIAL_ACCOUNT_FORUM_ENABLED", "OFFICIAL_ACCOUNT_TOPICS_ENABLED"],
+                false,
+            ),
             ffmpeg_bin: std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".into()),
             silk_decoder_bin: std::env::var("SILK_DECODER_BIN")
                 .unwrap_or_else(|_| "silk_v3_decoder".into()),
@@ -221,8 +232,17 @@ fn build_legacy_socks5_proxy_from_env() -> Option<String> {
 }
 
 fn parse_bool_env(key: &str, default: bool) -> bool {
-    std::env::var(key)
-        .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(default)
+    parse_bool_env_any(&[key], default)
+}
+
+fn parse_bool_env_any(keys: &[&str], default: bool) -> bool {
+    for key in keys {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+            }
+        }
+    }
+    default
 }

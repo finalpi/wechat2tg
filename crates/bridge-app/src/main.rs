@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cfg = AppConfig::from_env()?;
+    let mut cfg = AppConfig::from_env()?;
     info!(
         wx_server = %cfg.wx_server_url,
         mode = %cfg.wx_receive_mode,
@@ -70,6 +70,13 @@ async fn main() -> Result<()> {
     );
 
     let store = bridge_storage::connect(&cfg.database_url).await?;
+    if cfg.tg_owner_id == 0
+        && let Ok(Some(v6_cfg)) = store.get_v6_bot_config().await
+        && v6_cfg.chat_id != 0
+    {
+        cfg.tg_owner_id = v6_cfg.chat_id;
+        info!(tg_owner_id = v6_cfg.chat_id, "resolved TG_OWNER_ID from legacy v6 configuration.chatId");
+    }
     let reset_count = store.reset_inflight_outbox().await?;
     if reset_count > 0 {
         info!(reset_count, "reset stale in-flight outbox entries to pending");
@@ -95,10 +102,15 @@ async fn main() -> Result<()> {
             bind = %cfg.webui_bind,
             "TG_ENABLED=false; running bridge-app in standalone WebUI mode"
         );
-        let webui_state = WebUiState::new(
+        let webui_token =
+            bridge_webui::resolve_auth_token(cfg.webui_token.clone(), store.as_ref()).await;
+        let (mcp_write, mcp_read) = bridge_webui::resolve_mcp_tokens(store.as_ref()).await;
+        let webui_state = WebUiState::with_mcp_tokens(
             Arc::clone(&store),
             Arc::new(wx),
-            cfg.webui_token.clone(),
+            webui_token,
+            mcp_write,
+            mcp_read,
             cfg.webui_static_dir.clone(),
             None,
         );
@@ -172,10 +184,15 @@ async fn main() -> Result<()> {
             bot_mtproto: bot_mtproto.clone(),
             user_mtproto: user_mtproto.clone(),
         });
-        let state = WebUiState::new(
+        let webui_token =
+            bridge_webui::resolve_auth_token(cfg.webui_token.clone(), store.as_ref()).await;
+        let (mcp_write, mcp_read) = bridge_webui::resolve_mcp_tokens(store.as_ref()).await;
+        let state = WebUiState::with_mcp_tokens(
             Arc::clone(&store),
             Arc::new(wx.clone()),
-            cfg.webui_token.clone(),
+            webui_token,
+            mcp_write,
+            mcp_read,
             cfg.webui_static_dir.clone(),
             Some(tg_port),
         );

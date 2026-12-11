@@ -12,7 +12,7 @@ import {Alert,AlertDescription} from '@/components/ui/alert'
 import {Badge} from '@/components/ui/badge'
 import {Spinner} from '@/components/ui/spinner'
 import {ApiError,request} from '@/lib/api'
-import type {AutomationEvent,AutomationRule,AutomationRun,AutomationScope,AutomationScript,AutomationScopeIssue,Permission,RuleInput} from '../../../src/automation/contracts'
+import type {AutomationEvent,AutomationRule,AutomationRun,AutomationScope,AutomationScript,AutomationScopeIssue,Permission,RuleInput} from '@/lib/automation-contracts'
 
 type Scope = AutomationScope & {name?:string}
 interface Metadata {revision:string;scripts:AutomationScript[];rules:AutomationRule[];runs:AutomationRun[];samples:AutomationEvent[];scopes:Scope[];available:boolean;prompt:string;templates:{solitaire:string;reply:string}}
