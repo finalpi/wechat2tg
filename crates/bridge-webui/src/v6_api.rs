@@ -3409,54 +3409,9 @@ async fn handle_ai_test(
     .into_response()
 }
 
-const AUTOMATION_TEMPLATE_SOLITAIRE: &str = r#"export default async function handler(event, api, params) {
-  if (event.type !== 'solitaire.received' || event.self) return;
-  const keyword = String(params.keyword || '').trim();
-  const entry = String(params.entry || '').trim();
-  if (!entry) return;
-  const title = String(event.solitaire?.title || event.text || '');
-  if (keyword && !title.includes(keyword)) return;
-  if (!event.solitaire?.id) {
-    api.log('缺少稳定接龙标识，跳过');
-    return;
-  }
-  await api.solitaire.join(entry);
-}"#;
-
-const AUTOMATION_TEMPLATE_REPLY: &str = r#"export default async function handler(event, api, params) {
-  if (event.type !== 'message.received' || event.self) return;
-  const keyword = String(params.keyword || '').trim();
-  const reply = String(params.reply || '').trim();
-  if (!keyword || !reply) return;
-  if (String(event.text || '').includes(keyword)) {
-    await api.reply(reply);
-  }
-}"#;
-
-const AUTOMATION_AI_PROMPT: &str = "请编写一个 ES Module 群消息自动化函数：\n\
-export default async function handler(event, api, params) { ... }\n\
-可用接口：\n\
-- event: { source: 'wechat'|'telegram', accountId, groupId, topicId?, id, type: 'message.received'|'solitaire.received', text, sender: { id, name }, timestamp, self, solitaire?: { id, title, messageId } }\n\
-- api.log(msg), api.reply(text), api.send(scope, text), api.solitaire.join(entry), api.solitaire.create(title, entry), api.state.get(k), api.state.set(k, v)\n\
-严禁访问文件系统、网络、环境变量或外部 npm 包。只返回纯 JavaScript 代码。\n\n用户需求：\n";
-
-async fn load_automation_state_json(state: &WebUiState) -> Value {
-    if let Ok(Some(raw)) = state.store.get_app_setting("automation-state-v6").await
-        && let Ok(v) = serde_json::from_str::<Value>(&raw)
-        && v.is_object()
-    {
-        return v;
-    }
-    json!({
-        "revision": "1",
-        "scripts": [],
-        "rules": [],
-        "runs": [],
-    })
-}
-
 async fn build_automation_metadata(state: &WebUiState) -> Value {
-    let persisted = load_automation_state_json(state).await;
+    state.hydrate_automation().await;
+    let snap = state.automation.snapshot();
     let session = state.store.get_session().await.ok().flatten();
     let account_id = session.as_ref().map(|s| s.wxid.as_str()).unwrap_or("");
     let rooms = state.store.list_rooms(None, 200).await.unwrap_or_default();
@@ -3471,8 +3426,12 @@ async fn build_automation_metadata(state: &WebUiState) -> Value {
             }));
         }
     }
-    let mut samples: Vec<Value> = Vec::new();
-    if !account_id.is_empty() {
+    let mut samples: Vec<Value> = snap
+        .samples
+        .iter()
+        .filter_map(|s| serde_json::to_value(s).ok())
+        .collect();
+    if samples.is_empty() && !account_id.is_empty() {
         for r in rooms.iter().take(5) {
             if let Ok(msgs) = state.store.list_inbox_messages(&r.chatroom_id, None, 2).await {
                 for m in msgs {
@@ -3496,18 +3455,20 @@ async fn build_automation_metadata(state: &WebUiState) -> Value {
             }
         }
     }
+    let mut runs = snap.runs;
+    runs.reverse();
     json!({
-        "revision": persisted.get("revision").and_then(Value::as_str).unwrap_or("1"),
-        "scripts": persisted.get("scripts").cloned().unwrap_or_else(|| json!([])),
-        "rules": persisted.get("rules").cloned().unwrap_or_else(|| json!([])),
-        "runs": persisted.get("runs").cloned().unwrap_or_else(|| json!([])),
+        "revision": state.automation.revision(),
+        "scripts": snap.scripts,
+        "rules": snap.rules,
+        "runs": runs,
         "samples": samples,
         "scopes": scopes,
         "available": session.is_some(),
-        "prompt": AUTOMATION_AI_PROMPT,
+        "prompt": bridge_automation::AUTOMATION_AI_PROMPT,
         "templates": {
-            "solitaire": AUTOMATION_TEMPLATE_SOLITAIRE,
-            "reply": AUTOMATION_TEMPLATE_REPLY,
+            "solitaire": bridge_automation::AUTOMATION_TEMPLATE_SOLITAIRE,
+            "reply": bridge_automation::AUTOMATION_TEMPLATE_REPLY,
         },
     })
 }
@@ -3532,123 +3493,21 @@ async fn handle_automation_post(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let mut persisted = load_automation_state_json(&state).await;
-    let op = body.get("operation").and_then(Value::as_str).unwrap_or("");
-    let now_ms = Utc::now().timestamp_millis();
-
-    match op {
-        "saveScript" => {
-            let Some(script) = body.get("script") else {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "automationValidation" }))).into_response();
-            };
-            let name = script.get("name").and_then(Value::as_str).unwrap_or("新函数").trim();
-            let source = script.get("source").and_then(Value::as_str).unwrap_or("");
-            let id = script
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| format!("scr_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
-            let scripts = persisted["scripts"].as_array_mut();
-            if let Some(arr) = scripts {
-                if let Some(existing) = arr.iter_mut().find(|s| s.get("id").and_then(Value::as_str) == Some(id.as_str())) {
-                    existing["name"] = json!(name);
-                    existing["draft"] = json!(source);
-                    existing["updatedAt"] = json!(now_ms);
-                } else {
-                    arr.push(json!({
-                        "id": id,
-                        "name": name,
-                        "draft": source,
-                        "versions": [],
-                        "createdAt": now_ms,
-                        "updatedAt": now_ms,
-                    }));
-                }
-            }
-        }
-        "publishScript" => {
-            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
-            if let Some(arr) = persisted["scripts"].as_array_mut()
-                && let Some(existing) = arr.iter_mut().find(|s| s.get("id").and_then(Value::as_str) == Some(id))
-            {
-                let draft = existing.get("draft").and_then(Value::as_str).unwrap_or("").to_string();
-                if let Some(versions) = existing["versions"].as_array_mut() {
-                    let next_ver = (versions.len() + 1) as i64;
-                    versions.push(json!({
-                        "version": next_ver,
-                        "source": draft,
-                        "publishedAt": now_ms,
-                    }));
-                }
-                existing["updatedAt"] = json!(now_ms);
-            }
-            // Pause & switch referencing rules back to preview mode
-            if let Some(rules) = persisted["rules"].as_array_mut() {
-                for r in rules.iter_mut() {
-                    if r.get("scriptId").and_then(Value::as_str) == Some(id) {
-                        r["enabled"] = json!(false);
-                        r["mode"] = json!("preview");
-                    }
-                }
-            }
-        }
-        "deleteScript" => {
-            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
-            let in_use = persisted["rules"]
-                .as_array()
-                .is_some_and(|rules| rules.iter().any(|r| r.get("scriptId").and_then(Value::as_str) == Some(id)));
-            if in_use {
-                return (StatusCode::CONFLICT, Json(json!({ "error": "scriptInUse" }))).into_response();
-            }
-            if let Some(arr) = persisted["scripts"].as_array_mut() {
-                arr.retain(|s| s.get("id").and_then(Value::as_str) != Some(id));
-            }
-        }
-        "saveRule" => {
-            let Some(rule_in) = body.get("rule").cloned() else {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "automationValidation" }))).into_response();
-            };
-            let enabled = rule_in.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-            let mode = rule_in.get("mode").and_then(Value::as_str).unwrap_or("preview");
-            let confirm_live = body.get("confirmLive").and_then(Value::as_bool).unwrap_or(false);
-            if enabled && mode == "live" && !confirm_live {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "liveConfirmationRequired" }))).into_response();
-            }
-            let id = body
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| format!("rul_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
-            let mut stored = rule_in;
-            stored["id"] = json!(id.clone());
-            stored["version"] = json!(1);
-            stored["failures"] = json!(0);
-            if let Some(rules) = persisted["rules"].as_array_mut() {
-                if let Some(existing) = rules.iter_mut().find(|r| r.get("id").and_then(Value::as_str) == Some(id.as_str())) {
-                    *existing = stored;
-                } else {
-                    rules.push(stored);
-                }
-            }
-        }
-        "deleteRule" => {
-            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
-            if let Some(rules) = persisted["rules"].as_array_mut() {
-                rules.retain(|r| r.get("id").and_then(Value::as_str) != Some(id));
-            }
-        }
-        _ => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalidOperation" }))).into_response();
-        }
+    state.hydrate_automation().await;
+    if let Err((code, msg)) = state.automation.apply_webui_operation(&body) {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
+        return (status, Json(json!({ "error": msg }))).into_response();
     }
-
-    persisted["revision"] = json!(now_ms.to_string());
-    if let Ok(raw) = serde_json::to_string(&persisted)
-        && let Err(e) = state.store.set_app_setting("automation-state-v6", &raw).await
-    {
-        return internal_err(e);
+    match state.automation.export_json() {
+        Ok(raw) => {
+            if let Err(e) = state.store.set_app_setting("automations", &raw).await {
+                return internal_err(e);
+            }
+            state
+                .automation
+                .write_mirror_file(std::path::Path::new("storage/automations.json"));
+        }
+        Err(e) => return internal_err(e),
     }
     Json(build_automation_metadata(&state).await).into_response()
 }
@@ -3662,73 +3521,23 @@ async fn handle_automation_test(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
+    state.hydrate_automation().await;
     let rule = body.get("rule").cloned().unwrap_or_else(|| json!({}));
     let event = body.get("event").cloned().unwrap_or_else(|| json!({}));
     let source = body.get("source").and_then(Value::as_str).unwrap_or("");
-    let trigger = rule.get("trigger").and_then(Value::as_str).unwrap_or("all");
-    let event_type = event.get("type").and_then(Value::as_str).unwrap_or("message.received");
-    let text = event.get("text").and_then(Value::as_str).unwrap_or("");
-    let is_self = event.get("self").and_then(Value::as_bool).unwrap_or(false);
-    let rule_keyword = rule.get("keyword").and_then(Value::as_str).unwrap_or("").trim();
-    let param_keyword = rule
-        .pointer("/params/keyword")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-
-    let mut logs = Vec::<String>::new();
-    let mut actions = Vec::<Value>::new();
-    let mut matched = true;
-
-    if is_self {
-        matched = false;
-        logs.push("事件来自自身（self=true），已跳过。".into());
+    let rule_id = body.get("id").and_then(Value::as_str);
+    match state
+        .automation
+        .dry_run_test(&rule, source, &event, rule_id)
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
     }
-    if matched && trigger != "all" && trigger != event_type {
-        matched = false;
-        logs.push(format!("触发条件不匹配：规则要求 {trigger}，事件为 {event_type}。"));
-    }
-    if matched && !rule_keyword.is_empty() && !text.contains(rule_keyword) {
-        matched = false;
-        logs.push(format!("消息内容未包含规则筛选关键词「{rule_keyword}」。"));
-    }
-    if matched && !param_keyword.is_empty() && !text.contains(param_keyword) {
-        matched = false;
-        logs.push(format!("消息内容未包含参数关键词「{param_keyword}」。"));
-    }
-    if matched {
-        let perms: Vec<&str> = rule
-            .get("permissions")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        if source.contains("api.solitaire.join") || perms.contains(&"solitaire.join") {
-            let entry = rule
-                .pointer("/params/entry")
-                .and_then(Value::as_str)
-                .unwrap_or("报名");
-            actions.push(json!({ "type": "solitaire.join", "entry": entry, "dryRun": true }));
-            logs.push(format!("模拟执行：参加微信接龙（entry={entry}）"));
-        } else if source.contains("api.reply") || perms.contains(&"reply") {
-            let reply = rule
-                .pointer("/params/reply")
-                .and_then(Value::as_str)
-                .unwrap_or("收到");
-            actions.push(json!({ "type": "reply", "text": reply, "dryRun": true }));
-            logs.push(format!("模拟执行：回复当前群（text={reply}）"));
-        } else {
-            logs.push("规则匹配成功（当前未授予发送权限，仅记录日志）。".into());
-        }
-    }
-
-    Json(json!({
-        "ok": true,
-        "dryRun": true,
-        "matched": matched,
-        "actions": actions,
-        "logs": logs,
-    }))
-    .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3772,7 +3581,7 @@ async fn handle_automation_generate(
             "model": model,
             "messages": [
                 { "role": "system", "content": "你是一个严谨的 JavaScript 自动化脚本生成器。仅输出 ES Module 函数代码，不要包含 Markdown 代码围栏或额外解释。" },
-                { "role": "user", "content": format!("{AUTOMATION_AI_PROMPT}{requirement}") }
+                { "role": "user", "content": format!("{}{requirement}", bridge_automation::AUTOMATION_AI_PROMPT) }
             ]
         }))
         .send()
@@ -3806,20 +3615,32 @@ async fn handle_automation_put(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
     Query(auth): Query<TokenOnly>,
-    Json(rules): Json<Vec<bridge_automation::AutomationRule>>,
+    Json(body): Json<Value>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let raw = match serde_json::to_string(&rules) {
+    let raw = match serde_json::to_string(&body) {
         Ok(s) => s,
         Err(e) => return internal_err(e.into()),
+    };
+    let count = match state.automation.load_state_json(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
     };
     if let Err(e) = state.store.set_app_setting("automations", &raw).await {
         return internal_err(e);
     }
-    state.automation.set_rules(rules.clone());
-    Json(json!({ "ok": true, "count": rules.len() })).into_response()
+    state
+        .automation
+        .write_mirror_file(std::path::Path::new("storage/automations.json"));
+    Json(json!({ "ok": true, "count": count })).into_response()
 }
 
 async fn build_mcp_metadata(state: &WebUiState) -> Value {

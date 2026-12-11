@@ -1,0 +1,104 @@
+name: Build and Push Rust Dev Docker Image
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'wechat2tg-rs-v6'
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: finalpi/wechat2tg
+
+concurrency:
+  group: rs-dev-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  meta:
+    name: Prepare Rust dev tag
+    runs-on: ubuntu-24.04
+    outputs:
+      dev_tag: ${{ steps.info.outputs.dev_tag }}
+    steps:
+      - name: Compute dev version tag
+        id: info
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          echo "dev_tag=rs-dev-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Rust (${{ matrix.arch }})
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    env:
+      DEV_TAG: ${{ needs.meta.outputs.dev_tag }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build and push architecture image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          outputs: type=registry,compression=gzip,compression-level=9
+          platforms: ${{ matrix.platform }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.DEV_TAG }}-${{ matrix.arch }}
+            ${{ env.IMAGE }}:rs-dev-${{ matrix.arch }}
+          cache-from: type=gha,scope=wx2tg-rs-dev-${{ matrix.arch }}
+          cache-to: type=gha,scope=wx2tg-rs-dev-${{ matrix.arch }},mode=max,ignore-error=true
+
+  publish:
+    name: Publish multi-arch rs-dev manifest
+    needs: [meta, build]
+    runs-on: ubuntu-24.04
+    env:
+      DEV_TAG: ${{ needs.meta.outputs.dev_tag }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Combine multi-architecture dev manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "$IMAGE:$DEV_TAG" \
+            -t "$IMAGE:rs-dev" \
+            "$IMAGE:$DEV_TAG-amd64" \
+            "$IMAGE:$DEV_TAG-arm64"
+          docker buildx imagetools inspect "$IMAGE:rs-dev"

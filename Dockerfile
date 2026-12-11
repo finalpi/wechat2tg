@@ -8,6 +8,7 @@ COPY webui ./
 RUN npm run build
 
 FROM rust:1-alpine3.21 AS rust-builder
+ARG TARGETARCH
 RUN apk add --no-cache musl-dev gcc clang-dev
 ENV RUSTFLAGS="-C target-feature=-crt-static"
 WORKDIR /build
@@ -15,14 +16,14 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/build/target \
     cargo build --release --bin wechat2tg-rs --bin wechat-webui && \
     cp /build/target/release/wechat2tg-rs /usr/local/bin/wechat2tg-rs && \
     cp /build/target/release/wechat-webui /usr/local/bin/wechat-webui
 
 FROM alpine:3.21 AS runtime
-RUN apk add --no-cache ca-certificates tzdata ffmpeg
+RUN apk add --no-cache ca-certificates tzdata ffmpeg libgcc
 ENV TZ=Asia/Shanghai \
     RUST_LOG=info \
     WEBUI_STATIC_DIR=/app/webui/dist \

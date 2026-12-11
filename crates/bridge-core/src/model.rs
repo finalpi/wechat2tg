@@ -321,6 +321,8 @@ pub enum MessageContent {
         title: String,
         items: Vec<String>,
         raw_text: String,
+        #[serde(default)]
+        raw_xml: String,
     },
     CallStatus {
         text: String,

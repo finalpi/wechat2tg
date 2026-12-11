@@ -832,6 +832,233 @@ pub fn parse_solitaire(text: &str) -> Option<ParsedSolitaire> {
     Some(ParsedSolitaire { title, items })
 }
 
+/// Native WeChat solitaire (`MsgType=49 app_type=53`) metadata parsed from `<solitaire_info>`,
+/// matching `v6` `src/automation/solitaire.ts` byte-for-byte so existing round claims match.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeSolitaire {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub joined: bool,
+    #[serde(rename = "entryCount", skip_serializing_if = "Option::is_none")]
+    pub entry_count: Option<usize>,
+}
+
+pub fn parse_native_solitaire(xml: &str, account_id: &str) -> NativeSolitaire {
+    use sha2::{Digest, Sha256};
+
+    let empty = NativeSolitaire::default();
+    if xml.len() > 524_288
+        || xml.to_ascii_lowercase().contains("<!doctype")
+        || xml.to_ascii_lowercase().contains("<!entity")
+    {
+        return empty;
+    }
+    let source = if let Some((prefix, rest)) = xml.split_once(":\n")
+        && prefix.len() <= 200
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'-'))
+    {
+        rest.trim()
+    } else {
+        xml.trim()
+    };
+
+    let mut envelopes: Vec<String> = Vec::new();
+    {
+        let mut reader = Reader::from_str(source);
+        reader.config_mut().trim_text(false);
+        let mut buf = Vec::new();
+        let mut in_env = false;
+        let mut current = String::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) => {
+                    let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    if name == "solitaire_info" {
+                        in_env = true;
+                        current.clear();
+                    }
+                }
+                Ok(Event::End(e)) => {
+                    let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    if name == "solitaire_info" && in_env {
+                        envelopes.push(current.trim().to_string());
+                        in_env = false;
+                    }
+                }
+                Ok(Event::Text(t)) if in_env => {
+                    if let Ok(u) = t.unescape() {
+                        current.push_str(&u);
+                    }
+                }
+                Ok(Event::CData(c)) if in_env => {
+                    current.push_str(&String::from_utf8_lossy(c.as_ref()));
+                }
+                Ok(Event::Eof) => break,
+                Err(_) => return empty,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+    if envelopes.len() != 1 {
+        return empty;
+    }
+    let inner = envelopes[0].as_str();
+    if inner.is_empty()
+        || inner.len() > 262_144
+        || inner.to_ascii_lowercase().contains("<!doctype")
+        || inner.to_ascii_lowercase().contains("<!entity")
+    {
+        return empty;
+    }
+
+    let mut author = String::new();
+    let mut explicit_ids: Vec<String> = Vec::new();
+    let mut items: Vec<(String, String)> = Vec::new(); // (u, t)
+    {
+        let mut reader = Reader::from_str(inner);
+        reader.config_mut().trim_text(false);
+        let mut buf = Vec::new();
+        let mut stack: Vec<String> = Vec::new();
+        let mut in_item = false;
+        let mut cur_u = String::new();
+        let mut cur_t = String::new();
+        let mut seen_root = false;
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) => {
+                    let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    if stack.is_empty() {
+                        if seen_root || name != "solitaire" {
+                            return empty;
+                        }
+                        seen_root = true;
+                    }
+                    if stack.len() == 2 && stack[1] == "content" && name == "i" {
+                        in_item = true;
+                        cur_u.clear();
+                        cur_t.clear();
+                    }
+                    stack.push(name);
+                }
+                Ok(Event::End(e)) => {
+                    let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    if in_item && stack.len() == 3 && name == "i" {
+                        items.push((cur_u.trim().to_string(), cur_t.trim().to_string()));
+                        in_item = false;
+                    }
+                    stack.pop();
+                }
+                Ok(Event::Text(t)) => {
+                    let val = t.unescape().unwrap_or_default();
+                    let path = stack.join("/");
+                    if in_item && path == "solitaire/content/i/u" {
+                        cur_u.push_str(&val);
+                    } else if in_item && path == "solitaire/content/i/t" {
+                        cur_t.push_str(&val);
+                    } else if path == "solitaire/au" {
+                        author.push_str(&val);
+                    } else if matches!(
+                        path.as_str(),
+                        "solitaire/id" | "solitaire/solitaire_id" | "solitaire/solitaireid"
+                    ) {
+                        explicit_ids.push(val.trim().to_string());
+                    }
+                }
+                Ok(Event::CData(c)) => {
+                    let val = String::from_utf8_lossy(c.as_ref());
+                    let path = stack.join("/");
+                    if in_item && path == "solitaire/content/i/u" {
+                        cur_u.push_str(&val);
+                    } else if in_item && path == "solitaire/content/i/t" {
+                        cur_t.push_str(&val);
+                    } else if path == "solitaire/au" {
+                        author.push_str(&val);
+                    } else if matches!(
+                        path.as_str(),
+                        "solitaire/id" | "solitaire/solitaire_id" | "solitaire/solitaireid"
+                    ) {
+                        explicit_ids.push(val.trim().to_string());
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(_) => return empty,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    if items.is_empty() || items.len() > 4096 {
+        return empty;
+    }
+    let joined = !account_id.is_empty() && items.iter().any(|(u, _)| u == account_id);
+    if items.iter().any(|(u, _)| u.is_empty() || u.len() > 200) {
+        return NativeSolitaire {
+            id: None,
+            joined,
+            entry_count: None,
+        };
+    }
+
+    let entry_count = Some(items.len());
+    if !explicit_ids.is_empty() {
+        let valid_id = if explicit_ids.len() == 1 {
+            let candidate = &explicit_ids[0];
+            (!candidate.is_empty()
+                && candidate.len() <= 160
+                && candidate
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')))
+            .then(|| candidate.clone())
+        } else {
+            None
+        };
+        return NativeSolitaire {
+            id: valid_id,
+            joined,
+            entry_count,
+        };
+    }
+
+    let author = author.trim();
+    let author_items: Vec<&(String, String)> =
+        items.iter().filter(|(u, _)| u == author).collect();
+    let all_times_valid = items
+        .iter()
+        .all(|(_, t)| t.len() == 10 && t.bytes().all(|b| b.is_ascii_digit()) && t.parse::<u64>().unwrap_or(0) > 0);
+    if author.is_empty() || author.len() > 200 || author_items.len() != 1 || !all_times_valid {
+        return NativeSolitaire {
+            id: None,
+            joined,
+            entry_count,
+        };
+    }
+    let origin_str = &author_items[0].1;
+    let origin_num = origin_str.parse::<u64>().unwrap_or(0);
+    if items
+        .iter()
+        .any(|(_, t)| t.parse::<u64>().unwrap_or(0) < origin_num)
+    {
+        return NativeSolitaire {
+            id: None,
+            joined,
+            entry_count,
+        };
+    }
+
+    let payload = serde_json::to_string(&[author, origin_str.as_str()]).unwrap_or_default();
+    let digest = Sha256::digest(payload.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    NativeSolitaire {
+        id: Some(format!("author-time-v1:{hex}")),
+        joined,
+        entry_count,
+    }
+}
+
 /// Formats custom naming/message templates safely (preserves literal `$` patterns,
 /// supports `#[alias_first]`, `#[alias]`, `#[name]`, `#[identity]`, `#[body]`,
 /// `#[member_name]`, `#[member_tag]`).

@@ -20,6 +20,11 @@ pub enum PendingCallbackAction {
         room_wxid: String,
         title: String,
     },
+    SolitaireJoin {
+        to_wxid: String,
+        new_msg_id: String,
+        title: String,
+    },
     VoiceTranscript {
         talker: String,
         new_msg_id: String,
@@ -55,6 +60,11 @@ pub enum PendingTextPrompt {
     MyGroupNickname { room_wxid: String },
     AnnounceGroup { room_wxid: String },
     RemarkFriend { target_wxid: String },
+    SolitaireJoinCustom {
+        to_wxid: String,
+        new_msg_id: String,
+        title: String,
+    },
 }
 
 #[derive(Default)]
@@ -62,6 +72,8 @@ pub struct InteractionStore {
     pub callbacks: HashMap<String, PendingCallbackAction>,
     pub pending_mentions: HashMap<(i64, Option<i64>), PendingMentionSend>,
     pub pending_prompts: HashMap<(i64, Option<i64>), PendingTextPrompt>,
+    /// Latest solitaire `(to_wxid, new_msg_id, title)` per `(chat_id, topic_id)` for `/join`.
+    pub latest_solitaire: HashMap<(i64, Option<i64>), (String, String, String)>,
 }
 
 impl InteractionStore {

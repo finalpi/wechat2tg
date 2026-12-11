@@ -1727,6 +1727,131 @@ impl WechatPadClient {
             .await?;
         extract_base64_payload(&resp, &["QrCode/buffer", "buffer", "Base64", "Data"])
     }
+
+    /// Joins an existing WeChat native solitaire via `/Msg/SendSolitaire`.
+    /// Sends `NewMsgID` as a raw unquoted int64 JSON number (matching `v6` `SolitaireService.ts`)
+    /// and NEVER retries on unknown outcome so a lunch solitaire is never double-joined.
+    pub async fn send_solitaire_join(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        content: &str,
+        new_msg_id: &str,
+    ) -> SolitaireOutcome {
+        let trimmed_id = new_msg_id.trim();
+        let Ok(numeric_id) = trimmed_id.parse::<u64>() else {
+            return SolitaireOutcome::Rejected {
+                reason: "invalid solitaire NewMsgID".into(),
+            };
+        };
+        if numeric_id == 0 || wxid.trim().is_empty() || to_wxid.trim().is_empty() || content.trim().is_empty() {
+            return SolitaireOutcome::Rejected {
+                reason: "invalid solitaire parameters".into(),
+            };
+        }
+        let body = format!(
+            "{{\"Wxid\":{},\"ToWxid\":{},\"Content\":{},\"NewMsgID\":{numeric_id}}}",
+            serde_json::to_string(wxid.trim()).unwrap_or_default(),
+            serde_json::to_string(to_wxid.trim()).unwrap_or_default(),
+            serde_json::to_string(content.replace("\r\n", "\n").trim()).unwrap_or_default(),
+        );
+        self.post_solitaire_raw(body).await
+    }
+
+    /// Creates a new WeChat native solitaire via `/Msg/SendSolitaire`.
+    pub async fn send_solitaire_create(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        title: &str,
+        content: &str,
+        tail: Option<&str>,
+    ) -> SolitaireOutcome {
+        if wxid.trim().is_empty()
+            || to_wxid.trim().is_empty()
+            || title.trim().is_empty()
+            || content.trim().is_empty()
+        {
+            return SolitaireOutcome::Rejected {
+                reason: "invalid solitaire create parameters".into(),
+            };
+        }
+        let mut fields = vec![
+            format!("\"Wxid\":{}", serde_json::to_string(wxid.trim()).unwrap_or_default()),
+            format!("\"ToWxid\":{}", serde_json::to_string(to_wxid.trim()).unwrap_or_default()),
+            format!(
+                "\"Title\":{}",
+                serde_json::to_string(title.replace("\r\n", "\n").trim()).unwrap_or_default()
+            ),
+            format!(
+                "\"Content\":{}",
+                serde_json::to_string(content.replace("\r\n", "\n").trim()).unwrap_or_default()
+            ),
+        ];
+        if let Some(t) = tail.map(str::trim).filter(|s| !s.is_empty()) {
+            fields.push(format!(
+                "\"Tail\":{}",
+                serde_json::to_string(t).unwrap_or_default()
+            ));
+        }
+        self.post_solitaire_raw(format!("{{{}}}", fields.join(","))).await
+    }
+
+    async fn post_solitaire_raw(&self, body: String) -> SolitaireOutcome {
+        let resp = match self
+            .http
+            .post(self.url("/Msg/SendSolitaire"))
+            .timeout(Duration::from_secs(20))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return SolitaireOutcome::Unknown,
+        };
+        let status = resp.status().as_u16();
+        if (400..500).contains(&status) && status != 408 {
+            return SolitaireOutcome::Rejected {
+                reason: format!("HTTP {status}"),
+            };
+        }
+        let Ok(parsed) = resp.json::<ApiResponse<Value>>().await else {
+            return SolitaireOutcome::Unknown;
+        };
+        if parsed.success && parsed.code == 0 {
+            let new_msg_id = parsed
+                .data
+                .as_ref()
+                .and_then(|d| d.get("SendResult"))
+                .and_then(|sr| {
+                    sr.get("newMsgId")
+                        .or_else(|| sr.get("NewMsgId"))
+                        .or_else(|| sr.get("msgId"))
+                        .or_else(|| sr.get("MsgId"))
+                })
+                .and_then(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .or_else(|| v.as_i64().filter(|&n| n > 0).map(|n| n.to_string()))
+                        .or_else(|| v.as_u64().filter(|&n| n > 0).map(|n| n.to_string()))
+                });
+            return SolitaireOutcome::Joined { new_msg_id };
+        }
+        if parsed.code == -8 {
+            return SolitaireOutcome::Rejected {
+                reason: parsed.message.chars().take(300).collect(),
+            };
+        }
+        SolitaireOutcome::Unknown
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SolitaireOutcome {
+    Joined { new_msg_id: Option<String> },
+    Rejected { reason: String },
+    Unknown,
 }
 
 fn decode_tenpay_error(raw: &str) -> String {

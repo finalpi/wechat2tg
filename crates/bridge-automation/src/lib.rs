@@ -1,111 +1,649 @@
-use anyhow::{Result, bail};
-use bridge_core::parse_solitaire;
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
 
 const FORBIDDEN_STATE_KEYS: &[&str] = &["__proto__", "constructor", "prototype"];
+const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+const SANDBOX_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
+const SANDBOX_STACK_LIMIT: usize = 1024 * 1024;
+const SANDBOX_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub const AUTOMATION_TEMPLATE_SOLITAIRE: &str = r#"// Preview first. The host deduplicates account/group/round across rules and restarts.
+export default async function handler(event, api, params) {
+  if (event.type !== 'solitaire.received' || !event.solitaire) return
+  const title = event.solitaire.title || ''
+  if (params.keyword && !title.includes(params.keyword)) return
+  if (!event.solitaire.id) {
+    api.log('缺少稳定接龙标识，停止自动报名')
+    return
+  }
+  const entry = String(params.entry || '').trim()
+  await api.solitaire.join({solitaireId: event.solitaire.id, ...(entry ? {entry} : {})})
+}"#;
+
+pub const AUTOMATION_TEMPLATE_REPLY: &str = r#"export default async function handler(event, api, params) {
+  if (event.type !== 'message.received' || event.self) return
+  const keyword = String(params.keyword || '').trim()
+  const reply = String(params.reply || '').trim()
+  if (!keyword || !reply) return
+  if (String(event.text || '').includes(keyword)) {
+    await api.reply(reply)
+  }
+}"#;
+
+pub const AUTOMATION_AI_PROMPT: &str = "请编写一个 ES Module 群消息自动化函数：\n\
+export default async function handler(event, api, params) { ... }\n\
+可用接口：\n\
+- event: { source: 'wechat'|'telegram', accountId, groupId, topicId?, id, type: 'message.received'|'solitaire.received', text, sender: { id, name }, timestamp, self, solitaire?: { id?, title, messageId, entryCount?, joined? } }\n\
+- api.log(msg), api.reply(text), api.send(scope, text), api.solitaire.join({ solitaireId, entry? }), api.solitaire.create({ title, entry, tail? }), api.state.get(k), api.state.set(k, v)\n\
+严禁访问文件系统、网络、环境变量或外部 npm 包。只返回纯 JavaScript 代码。\n\n用户需求：\n";
+
+// -----------------------------------------------------------------------------
+// Exact `v6` `automations.json` compatible schema
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct V6Scope {
+    pub source: String,
+    #[serde(rename = "accountId")]
+    pub account_id: String,
+    #[serde(rename = "groupId")]
+    pub group_id: String,
+    #[serde(rename = "topicId", default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<String>,
+}
+
+impl V6Scope {
+    pub fn key(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.source,
+            self.account_id,
+            self.group_id,
+            self.topic_id.as_deref().unwrap_or("")
+        )
+    }
+
+    pub fn is_complete(&self) -> bool {
+        matches!(self.source.as_str(), "wechat" | "telegram")
+            && !self.account_id.trim().is_empty()
+            && !self.group_id.trim().is_empty()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AutomationRule {
+pub struct V6ScriptVersion {
+    pub version: i64,
+    pub source: String,
+    #[serde(rename = "publishedAt", alias = "time", default)]
+    pub published_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6Script {
     pub id: String,
     pub name: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Optional target conversation wxid filter (`None` or empty = all conversations).
     #[serde(default)]
-    pub conversation_wxid: Option<String>,
-    /// Optional sender wxid filter.
+    pub draft: String,
     #[serde(default)]
-    pub sender_wxid: Option<String>,
-    /// Trigger kind: `"keyword"` | `"prefix"` | `"solitaire"`.
-    #[serde(default = "default_trigger_kind")]
-    pub trigger_kind: String,
-    /// Keyword / prefix / solitaire title pattern.
-    #[serde(default)]
-    pub pattern: String,
-    /// Reply template (`{{sender}}`, `{{text}}`, `{{solitaire_title}}`).
-    #[serde(default)]
-    pub reply_template: String,
-    /// Minimum seconds between triggers per rule+conversation.
-    #[serde(default = "default_cooldown")]
-    pub cooldown_secs: i64,
+    pub versions: Vec<V6ScriptVersion>,
+    #[serde(rename = "createdAt", default)]
+    pub created_at: i64,
+    #[serde(rename = "updatedAt", default)]
+    pub updated_at: i64,
 }
 
-fn default_true() -> bool {
-    true
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyCounter {
+    pub day: String,
+    pub count: u32,
 }
-fn default_trigger_kind() -> String {
-    "keyword".into()
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6Rule {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "scriptId")]
+    pub script_id: String,
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_preview")]
+    pub mode: String,
+    #[serde(default)]
+    pub scopes: Vec<V6Scope>,
+    #[serde(default)]
+    pub targets: Vec<V6Scope>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default = "default_all")]
+    pub trigger: String,
+    #[serde(default)]
+    pub keyword: String,
+    #[serde(default)]
+    pub senders: Vec<String>,
+    #[serde(default = "default_empty_obj")]
+    pub params: Value,
+    #[serde(rename = "cooldownSeconds", default = "default_cooldown_u64")]
+    pub cooldown_seconds: u64,
+    #[serde(rename = "maxActionsPerDay", default = "default_max_actions")]
+    pub max_actions_per_day: u32,
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(rename = "lastRun", default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<DailyCounter>,
 }
-fn default_cooldown() -> i64 {
+
+fn default_preview() -> String {
+    "preview".into()
+}
+fn default_all() -> String {
+    "all".into()
+}
+fn default_empty_obj() -> Value {
+    json!({})
+}
+fn default_cooldown_u64() -> u64 {
     10
 }
+fn default_max_actions() -> u32 {
+    20
+}
 
-#[derive(Debug, Clone)]
-pub struct AutomationEvent {
-    pub event_id: String,
-    pub conversation_wxid: String,
-    pub sender_wxid: String,
-    pub sender_name: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6Sender {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6SolitaireInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub title: String,
+    #[serde(rename = "messageId")]
+    pub message_id: String,
+    #[serde(rename = "entryCount", default, skip_serializing_if = "Option::is_none")]
+    pub entry_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6Event {
+    pub id: String,
+    pub source: String,
+    #[serde(rename = "accountId")]
+    pub account_id: String,
+    #[serde(rename = "groupId")]
+    pub group_id: String,
+    #[serde(rename = "topicId", default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<String>,
+    #[serde(rename = "type")]
+    pub event_type: String,
     pub text: String,
+    pub sender: V6Sender,
+    pub timestamp: i64,
+    #[serde(rename = "self", default)]
     pub is_self: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solitaire: Option<V6SolitaireInfo>,
+}
+
+impl V6Event {
+    pub fn scope_key(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.source,
+            self.account_id,
+            self.group_id,
+            self.topic_id.as_deref().unwrap_or("")
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind")]
+pub enum PlannedAction {
+    #[serde(rename = "reply")]
+    Reply { text: String },
+    #[serde(rename = "send")]
+    Send { target: V6Scope, text: String },
+    #[serde(rename = "solitaire.join")]
+    SolitaireJoin {
+        #[serde(rename = "solitaireId")]
+        solitaire_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry: Option<String>,
+    },
+    #[serde(rename = "solitaire.create")]
+    SolitaireCreate {
+        title: String,
+        entry: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6Run {
+    pub id: String,
+    #[serde(rename = "ruleId")]
+    pub rule_id: String,
+    #[serde(rename = "ruleName")]
+    pub rule_name: String,
+    pub time: i64,
+    pub mode: String,
+    pub status: String,
+    pub event: V6Event,
+    #[serde(default)]
+    pub actions: Vec<PlannedAction>,
+    #[serde(default)]
+    pub logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimEntry {
+    pub status: String,
+    pub time: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutomationStateFile {
+    #[serde(default = "default_format")]
+    pub format: u32,
+    #[serde(default)]
+    pub scripts: Vec<V6Script>,
+    #[serde(default)]
+    pub rules: Vec<V6Rule>,
+    #[serde(default)]
+    pub runs: Vec<V6Run>,
+    #[serde(default)]
+    pub samples: Vec<V6Event>,
+    #[serde(default)]
+    pub claims: HashMap<String, ClaimEntry>,
+    #[serde(default)]
+    pub values: HashMap<String, Value>,
+}
+
+fn default_format() -> u32 {
+    1
+}
+
+impl Default for AutomationStateFile {
+    fn default() -> Self {
+        Self {
+            format: 1,
+            scripts: Vec::new(),
+            rules: Vec::new(),
+            runs: Vec::new(),
+            samples: Vec::new(),
+            claims: HashMap::new(),
+            values: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AutomationAction {
-    pub rule_id: String,
-    pub target_wxid: String,
-    pub reply_text: String,
+pub enum ActionOutcome {
+    Success,
+    Rejected(String),
+    Unknown,
 }
 
-/// Safe, Telegram-independent automation engine compatible with `v6` `app_settings['automations']`.
-/// Guards against duplicate event claims, cooldown storms, and prototype-pollution state keys.
+#[async_trait]
+pub trait AutomationExecutor: Send + Sync {
+    async fn execute(&self, action: &PlannedAction, event: &V6Event) -> ActionOutcome;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxOutput {
+    pub actions: Vec<PlannedAction>,
+    pub logs: Vec<String>,
+    pub state: Value,
+}
+
+// -----------------------------------------------------------------------------
+// Sandboxed QuickJS Executor (`export default async function handler(event, api, params)`)
+// -----------------------------------------------------------------------------
+
+/// Transforms an ES module default export handler into a callable JS expression.
+fn strip_export_default(source: &str) -> String {
+    let mut out = String::with_capacity(source.len() + 16);
+    let mut replaced = false;
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if !replaced && let Some(rest) = trimmed.strip_prefix("export default ") {
+            out.push_str("const __handler = ");
+            out.push_str(rest);
+            out.push('\n');
+            replaced = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !replaced {
+        // Fallback: if user wrote `async function handler(...)` without `export default`
+        out.push_str("\nconst __handler = typeof handler === 'function' ? handler : null;\n");
+    }
+    out
+}
+
+/// Runs a user-supplied automation JS script inside a fresh, strictly sandboxed QuickJS VM
+/// (16 MiB memory cap, 1 MiB stack cap, 2s wall-clock deadline, zero fs/net/env/process globals).
+pub fn run_js_sandbox(
+    source: &str,
+    event: &V6Event,
+    params: &Value,
+    permissions: &[String],
+    initial_state: &Value,
+) -> Result<SandboxOutput> {
+    let runtime = rquickjs::Runtime::new().context("failed to init QuickJS runtime")?;
+    runtime.set_memory_limit(SANDBOX_MEMORY_LIMIT);
+    runtime.set_max_stack_size(SANDBOX_STACK_LIMIT);
+    let started = Instant::now();
+    runtime.set_interrupt_handler(Some(Box::new(move || started.elapsed() > SANDBOX_TIMEOUT)));
+
+    let context = rquickjs::Context::full(&runtime).context("failed to init QuickJS context")?;
+    let event_json = serde_json::to_string(event)?;
+    let params_json = serde_json::to_string(params)?;
+    let perms_json = serde_json::to_string(permissions)?;
+    let empty_obj = json!({});
+    let state_json = serde_json::to_string(if initial_state.is_object() {
+        initial_state
+    } else {
+        &empty_obj
+    })?;
+    let handler_code = strip_export_default(source);
+
+    let wrapper = format!(
+        r#"(function() {{
+  const __event = {event_json};
+  const __params = {params_json};
+  const __perms = new Set({perms_json});
+  const __state = Object.assign(Object.create(null), {state_json});
+  const __forbidden = new Set(['__proto__', 'constructor', 'prototype']);
+  const __actions = [];
+  const __logs = [];
+  function __requirePerm(p) {{
+    if (!__perms.has(p)) throw new Error('permissionDenied:' + p);
+  }}
+  function __pushAction(a) {{
+    if (__actions.length >= 5) throw new Error('tooManyActions');
+    __actions.push(a);
+  }}
+  const __api = Object.freeze({{
+    log(...args) {{
+      if (__logs.length < 20) {{
+        __logs.push(args.map(v => typeof v === 'string' ? v : JSON.stringify(v)).join(' ').slice(0, 500));
+      }}
+    }},
+    async reply(text) {{
+      __requirePerm('reply');
+      const s = String(text ?? '').trim();
+      if (!s || s.length > 4000) throw new Error('invalidReplyText');
+      __pushAction({{ kind: 'reply', text: s }});
+    }},
+    async send(target, text) {{
+      __requirePerm('send');
+      const s = String(text ?? '').trim();
+      if (!target || typeof target !== 'object' || !s || s.length > 4000) throw new Error('invalidSendArgs');
+      __pushAction({{ kind: 'send', target: {{
+        source: String(target.source || ''),
+        accountId: String(target.accountId || ''),
+        groupId: String(target.groupId || ''),
+        ...(target.topicId ? {{ topicId: String(target.topicId) }} : {{}}),
+      }}, text: s }});
+    }},
+    solitaire: Object.freeze({{
+      async join(arg) {{
+        __requirePerm('solitaire.join');
+        let solitaireId = '';
+        let entry = undefined;
+        if (typeof arg === 'string') {{
+          solitaireId = String(__event?.solitaire?.id || '').trim();
+          entry = arg.trim();
+        }} else if (arg && typeof arg === 'object') {{
+          solitaireId = String(arg.solitaireId || __event?.solitaire?.id || '').trim();
+          if (arg.entry !== undefined && arg.entry !== null) {{
+            const e = String(arg.entry).trim();
+            if (e) entry = e;
+          }}
+        }} else {{
+          solitaireId = String(__event?.solitaire?.id || '').trim();
+        }}
+        if (!solitaireId || solitaireId.length > 200) throw new Error('missingSolitaireId');
+        if (entry !== undefined && entry.length > 4000) throw new Error('invalidSolitaireEntry');
+        __pushAction({{ kind: 'solitaire.join', solitaireId, ...(entry !== undefined ? {{ entry }} : {{}}) }});
+      }},
+      async create(argOrTitle, maybeEntry, maybeTail) {{
+        __requirePerm('solitaire.create');
+        let title = '', entry = '', tail = undefined;
+        if (argOrTitle && typeof argOrTitle === 'object') {{
+          title = String(argOrTitle.title || '').trim();
+          entry = String(argOrTitle.entry || '').trim();
+          if (argOrTitle.tail !== undefined) tail = String(argOrTitle.tail).slice(0, 500);
+        }} else {{
+          title = String(argOrTitle || '').trim();
+          entry = String(maybeEntry || '').trim();
+          if (maybeTail !== undefined) tail = String(maybeTail).slice(0, 500);
+        }}
+        if (!title || !entry) throw new Error('invalidSolitaireCreate');
+        __pushAction({{ kind: 'solitaire.create', title: title.slice(0, 500), entry: entry.slice(0, 4000), ...(tail ? {{ tail }} : {{}}) }});
+      }},
+    }}),
+    state: Object.freeze({{
+      async get(key) {{
+        __requirePerm('state');
+        const k = String(key || '').trim();
+        if (!k || __forbidden.has(k)) throw new Error('forbiddenStateKey');
+        return __state[k];
+      }},
+      async set(key, value) {{
+        __requirePerm('state');
+        const k = String(key || '').trim();
+        if (!k || __forbidden.has(k)) throw new Error('forbiddenStateKey');
+        __state[k] = value === undefined ? null : JSON.parse(JSON.stringify(value));
+      }},
+    }}),
+  }});
+
+  {handler_code}
+
+  if (typeof __handler !== 'function') {{
+    throw new Error('missingDefaultExportHandler');
+  }}
+
+  globalThis.__automation_done = false;
+  globalThis.__automation_err = null;
+  globalThis.__automation_out = null;
+
+  Promise.resolve(__handler(__event, __api, __params)).then(
+    () => {{
+      const plainState = {{}};
+      for (const k of Object.keys(__state)) {{
+        if (!__forbidden.has(k)) plainState[k] = __state[k];
+      }}
+      globalThis.__automation_out = JSON.stringify({{
+        actions: __actions,
+        logs: __logs,
+        state: plainState,
+      }});
+      globalThis.__automation_done = true;
+    }},
+    (err) => {{
+      globalThis.__automation_err = String(err && err.message ? err.message : err);
+      globalThis.__automation_done = true;
+    }}
+  );
+}})();"#
+    );
+
+    let out_json: String = context.with(|ctx| -> Result<String> {
+        ctx.eval::<(), _>(wrapper.as_bytes()).map_err(|e| {
+            let detail = ctx.catch();
+            if let Some(exc) = detail.as_exception() {
+                anyhow!(
+                    "scriptError: {}",
+                    exc.message().unwrap_or_else(|| e.to_string())
+                )
+            } else {
+                anyhow!("scriptError: {e}")
+            }
+        })?;
+        if let Err(err) = ctx.drain_jobs() {
+            bail!("scriptPromiseError: {err}");
+        }
+        let done: bool = ctx
+            .globals()
+            .get("__automation_done")
+            .unwrap_or(false);
+        if !done {
+            bail!("scriptDidNotSettle");
+        }
+        let err_val: Option<String> = ctx
+            .globals()
+            .get::<_, rquickjs::Value>("__automation_err")
+            .ok()
+            .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()));
+        if let Some(err_msg) = err_val {
+            bail!("{err_msg}");
+        }
+        let out_str: String = ctx
+            .globals()
+            .get("__automation_out")
+            .context("sandbox returned empty output")?;
+        Ok(out_str)
+    })?;
+
+    let parsed: SandboxOutput =
+        serde_json::from_str(&out_json).context("invalid sandbox output JSON")?;
+    Ok(parsed)
+}
+
+// -----------------------------------------------------------------------------
+// Unified `AutomationEngine` (shared by `bridge-webui` and `bridge-app`)
+// -----------------------------------------------------------------------------
+
 pub struct AutomationEngine {
-    rules: Mutex<Vec<AutomationRule>>,
-    claimed_events: Mutex<HashMap<String, i64>>,
-    cooldowns: Mutex<HashMap<(String, String), i64>>,
+    state: Mutex<AutomationStateFile>,
+    revision: AtomicI64,
     kv_state: Mutex<HashMap<String, Value>>,
 }
 
 impl Default for AutomationEngine {
     fn default() -> Self {
-        Self::new(Vec::new())
+        Self::new()
     }
 }
 
 impl AutomationEngine {
-    pub fn new(rules: Vec<AutomationRule>) -> Self {
+    pub fn new() -> Self {
         Self {
-            rules: Mutex::new(rules),
-            claimed_events: Mutex::new(HashMap::new()),
-            cooldowns: Mutex::new(HashMap::new()),
+            state: Mutex::new(AutomationStateFile::default()),
+            revision: AtomicI64::new(Utc::now().timestamp_millis()),
             kv_state: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn load_rules_json(&self, raw: &str) -> Result<usize> {
-        let parsed: Vec<AutomationRule> = serde_json::from_str(raw)?;
-        let count = parsed.len();
-        if let Ok(mut guard) = self.rules.lock() {
+    pub fn revision(&self) -> String {
+        self.revision.load(Ordering::Relaxed).to_string()
+    }
+
+    fn bump_revision(&self) {
+        self.revision
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> AutomationStateFile {
+        self.state.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn export_json(&self) -> Result<String> {
+        let data = self.snapshot();
+        let raw = serde_json::to_string(&data)?;
+        if raw.len() > MAX_STATE_BYTES {
+            bail!("automationStorageFull");
+        }
+        Ok(raw)
+    }
+
+    /// Loads `v6` `automations.json` payload, converting any crashed `pending` claims to `unknown`.
+    pub fn load_state_json(&self, raw: &str) -> Result<usize> {
+        let mut parsed: AutomationStateFile = serde_json::from_str(raw)?;
+        for claim in parsed.claims.values_mut() {
+            if claim.status == "pending" {
+                claim.status = "unknown".into();
+            }
+        }
+        let rule_count = parsed.rules.len();
+        if let Ok(mut guard) = self.state.lock() {
             *guard = parsed;
         }
-        Ok(count)
+        self.bump_revision();
+        Ok(rule_count)
     }
 
-    pub fn list_rules(&self) -> Vec<AutomationRule> {
-        self.rules.lock().map(|g| g.clone()).unwrap_or_default()
+    /// Hydrates from DB `app_settings` if present, otherwise auto-imports legacy `v6`
+    /// `storage/automations.json` (preserving all scripts, versions, rules, runs, samples & claims).
+    /// Returns `Ok(Some(json_to_persist))` if imported from disk so the caller persists it to DB.
+    pub fn hydrate_from_db_or_file(
+        &self,
+        db_raw: Option<&str>,
+        legacy_file: &Path,
+    ) -> Result<Option<String>> {
+        if let Some(raw) = db_raw
+            && !raw.trim().is_empty()
+            && let Ok(parsed) = serde_json::from_str::<AutomationStateFile>(raw)
+            && (!parsed.scripts.is_empty() || !parsed.rules.is_empty() || !parsed.claims.is_empty())
+        {
+            self.load_state_json(raw)?;
+            return Ok(None);
+        }
+        if legacy_file.is_file() {
+            let meta = std::fs::metadata(legacy_file)?;
+            if meta.len() <= MAX_STATE_BYTES as u64 {
+                let raw = std::fs::read_to_string(legacy_file)?;
+                self.load_state_json(&raw)?;
+                return Ok(Some(self.export_json()?));
+            }
+        }
+        if let Some(raw) = db_raw
+            && !raw.trim().is_empty()
+        {
+            let _ = self.load_state_json(raw);
+        }
+        Ok(None)
     }
 
-    pub fn set_rules(&self, rules: Vec<AutomationRule>) {
-        if let Ok(mut g) = self.rules.lock() {
-            *g = rules;
+    /// Persists the current state atomically to `storage/automations.json` (best-effort mirror).
+    pub fn write_mirror_file(&self, path: &Path) {
+        if let Ok(raw) = self.export_json() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+            if std::fs::write(&tmp, raw.as_bytes()).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
         }
     }
 
-    /// Sets a host-scoped rule state key while rejecting forbidden prototype keys.
+    /// Sets a host-scoped state key while rejecting prototype-pollution keys.
     pub fn set_state(&self, key: &str, value: Value) -> Result<()> {
         if key.trim().is_empty() || FORBIDDEN_STATE_KEYS.contains(&key.trim()) {
             bail!("forbidden automation state key: {key}");
@@ -123,142 +661,853 @@ impl AutomationEngine {
         self.kv_state.lock().ok()?.get(key.trim()).cloned()
     }
 
-    /// Evaluates an inbound WeChat message against enabled rules and returns actions to execute.
-    pub fn evaluate(&self, ev: &AutomationEvent) -> Vec<AutomationAction> {
-        if ev.is_self || ev.text.trim().is_empty() {
-            return Vec::new();
-        }
-        let now = Utc::now().timestamp();
-        // Prune expired claims (> 10 min) and guard against duplicate delivery of the same event.
-        if let Ok(mut claims) = self.claimed_events.lock() {
-            claims.retain(|_, ts| now - *ts <= 600);
-            if !ev.event_id.is_empty() && claims.contains_key(&ev.event_id) {
-                return Vec::new();
-            }
-            if !ev.event_id.is_empty() {
-                claims.insert(ev.event_id.clone(), now);
-            }
-        }
+    /// Applies a WebUI mutation (`saveScript`, `publishScript`, `deleteScript`, `saveRule`, `deleteRule`).
+    pub fn apply_webui_operation(&self, body: &Value) -> Result<(), (u16, &'static str)> {
+        let op = body.get("operation").and_then(Value::as_str).unwrap_or("");
+        let now_ms = Utc::now().timestamp_millis();
+        let mut guard = self.state.lock().map_err(|_| (500, "lockPoisoned"))?;
 
-        let rules = self.list_rules();
-        let mut actions = Vec::new();
-
-        for rule in rules {
-            if !rule.enabled || rule.reply_template.trim().is_empty() {
-                continue;
+        match op {
+            "saveScript" => {
+                let Some(script) = body.get("script") else {
+                    return Err((400, "automationValidation"));
+                };
+                let name = script
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("新函数")
+                    .trim();
+                let source = script.get("source").and_then(Value::as_str).unwrap_or("");
+                let id = script
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                if let Some(existing) = guard.scripts.iter_mut().find(|s| s.id == id) {
+                    existing.name = name.to_string();
+                    existing.draft = source.to_string();
+                    existing.updated_at = now_ms;
+                } else {
+                    guard.scripts.push(V6Script {
+                        id,
+                        name: name.to_string(),
+                        draft: source.to_string(),
+                        versions: Vec::new(),
+                        created_at: now_ms,
+                        updated_at: now_ms,
+                    });
+                }
             }
-            if let Some(conv) = rule.conversation_wxid.as_deref().filter(|s| !s.is_empty())
-                && conv != ev.conversation_wxid
-            {
-                continue;
-            }
-            if let Some(sender) = rule.sender_wxid.as_deref().filter(|s| !s.is_empty())
-                && sender != ev.sender_wxid
-            {
-                continue;
-            }
-
-            let mut solitaire_title = String::new();
-            let matched = match rule.trigger_kind.as_str() {
-                "prefix" => !rule.pattern.is_empty() && ev.text.trim().starts_with(&rule.pattern),
-                "solitaire" => {
-                    if let Some(sol) = parse_solitaire(&ev.text) {
-                        solitaire_title = sol.title.clone();
-                        rule.pattern.is_empty() || sol.title.contains(&rule.pattern)
-                    } else {
-                        false
+            "publishScript" => {
+                let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+                let Some(existing) = guard.scripts.iter_mut().find(|s| s.id == id) else {
+                    return Err((404, "scriptRequired"));
+                };
+                let next_ver = existing
+                    .versions
+                    .last()
+                    .map(|v| v.version + 1)
+                    .unwrap_or(1);
+                let draft = existing.draft.clone();
+                existing.versions.push(V6ScriptVersion {
+                    version: next_ver,
+                    source: draft,
+                    published_at: now_ms,
+                });
+                existing.updated_at = now_ms;
+                // Pause & switch referencing rules back to preview mode (exact v6 safety policy)
+                for r in &mut guard.rules {
+                    if r.script_id == id {
+                        r.enabled = false;
+                        r.mode = "preview".into();
                     }
                 }
-                _ => !rule.pattern.is_empty() && ev.text.contains(&rule.pattern),
-            };
-            if !matched {
-                continue;
             }
-
-            let cd_key = (rule.id.clone(), ev.conversation_wxid.clone());
-            if let Ok(mut cds) = self.cooldowns.lock() {
-                if let Some(&last) = cds.get(&cd_key)
-                    && now - last < rule.cooldown_secs.max(0)
-                {
-                    continue;
+            "deleteScript" => {
+                let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+                if guard.rules.iter().any(|r| r.script_id == id) {
+                    return Err((409, "scriptInUse"));
                 }
-                cds.insert(cd_key, now);
+                guard.scripts.retain(|s| s.id != id);
             }
-
-            let reply = rule
-                .reply_template
-                .replace("{{sender}}", &ev.sender_name)
-                .replace("{{text}}", ev.text.trim())
-                .replace("{{solitaire_title}}", &solitaire_title);
-            actions.push(AutomationAction {
-                rule_id: rule.id,
-                target_wxid: ev.conversation_wxid.clone(),
-                reply_text: reply,
-            });
+            "saveRule" => {
+                let Some(rule_in) = body.get("rule") else {
+                    return Err((400, "automationValidation"));
+                };
+                let mut rule: V6Rule = serde_json::from_value(rule_in.clone())
+                    .map_err(|_| (400, "automationValidation"))?;
+                if rule.scopes.is_empty() {
+                    return Err((400, "scopeRequired"));
+                }
+                if rule.scopes.iter().any(|s| !s.is_complete()) {
+                    return Err((400, "scopeIncomplete"));
+                }
+                if rule.targets.iter().any(|s| !s.is_complete()) {
+                    return Err((400, "targetScopeIncomplete"));
+                }
+                let Some(script) = guard.scripts.iter().find(|s| s.id == rule.script_id) else {
+                    return Err((400, "scriptRequired"));
+                };
+                let Some(latest_ver) = script.versions.last().map(|v| v.version) else {
+                    return Err((400, "scriptNotPublished"));
+                };
+                let confirm_live = body
+                    .get("confirmLive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if rule.enabled && rule.mode == "live" && !confirm_live {
+                    return Err((400, "liveConfirmationRequired"));
+                }
+                let id = body
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                rule.id = id.clone();
+                rule.version = latest_ver;
+                if let Some(existing) = guard.rules.iter_mut().find(|r| r.id == id) {
+                    rule.last_run = existing.last_run;
+                    rule.daily = existing.daily.clone();
+                    rule.failures = 0;
+                    *existing = rule;
+                } else {
+                    rule.failures = 0;
+                    guard.rules.push(rule);
+                }
+            }
+            "deleteRule" => {
+                let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+                guard.rules.retain(|r| r.id != id);
+            }
+            _ => return Err((400, "invalidOperation")),
         }
-        actions
+        drop(guard);
+        self.bump_revision();
+        Ok(())
     }
+
+    /// Runs a real QuickJS dry-run test for WebUI `POST /api/automation/test`.
+    pub async fn dry_run_test(
+        &self,
+        rule_val: &Value,
+        source: &str,
+        event_val: &Value,
+        rule_id: Option<&str>,
+    ) -> Result<Value> {
+        let event: V6Event =
+            serde_json::from_value(event_val.clone()).context("invalid test event JSON")?;
+        let permissions: Vec<String> = rule_val
+            .get("permissions")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let params = rule_val.get("params").cloned().unwrap_or_else(|| json!({}));
+        let trigger = rule_val
+            .get("trigger")
+            .and_then(Value::as_str)
+            .unwrap_or("all");
+        let keyword = rule_val
+            .get("keyword")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let senders: Vec<String> = rule_val
+            .get("senders")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if event.is_self {
+            return Ok(json!({
+                "ok": true,
+                "dryRun": true,
+                "matched": false,
+                "actions": [],
+                "logs": ["事件来自自身（self=true），规则不会触发。"],
+            }));
+        }
+        if trigger != "all" && trigger != event.event_type {
+            return Ok(json!({
+                "ok": true,
+                "dryRun": true,
+                "matched": false,
+                "actions": [],
+                "logs": [format!("触发类型不匹配：规则要求 {trigger}，测试事件为 {}。", event.event_type)],
+            }));
+        }
+        if !keyword.is_empty()
+            && !event.text.contains(keyword)
+            && !event
+                .solitaire
+                .as_ref()
+                .is_some_and(|s| s.title.contains(keyword))
+        {
+            return Ok(json!({
+                "ok": true,
+                "dryRun": true,
+                "matched": false,
+                "actions": [],
+                "logs": [format!("消息或接龙标题未包含筛选关键词「{keyword}」。")],
+            }));
+        }
+        if !senders.is_empty() && !senders.iter().any(|s| s == &event.sender.id) {
+            return Ok(json!({
+                "ok": true,
+                "dryRun": true,
+                "matched": false,
+                "actions": [],
+                "logs": ["发送者不在指定发送者白名单中。"],
+            }));
+        }
+
+        let initial_state = rule_id
+            .and_then(|rid| self.snapshot().values.get(rid).cloned())
+            .unwrap_or_else(|| json!({}));
+        let src = source.to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            run_js_sandbox(&src, &event, &params, &permissions, &initial_state)
+        })
+        .await
+        .context("sandbox worker panicked")??;
+
+        Ok(json!({
+            "ok": true,
+            "dryRun": true,
+            "matched": true,
+            "actions": out.actions,
+            "logs": out.logs,
+            "state": out.state,
+        }))
+    }
+
+    /// Processes a live inbound event (`message.received` or `solitaire.received`),
+    /// enforcing exact `v6` claim deduplication, cooldown, daily quota, 3-failure auto-pause,
+    /// and running published JS scripts in the QuickJS sandbox.
+    pub async fn receive_event<F, Fut>(
+        &self,
+        event: V6Event,
+        executor: &dyn AutomationExecutor,
+        persist: F,
+    ) where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        if event.is_self {
+            return;
+        }
+        let ev_scope = event.scope_key();
+
+        // 1. Record recent sample & collect matching enabled rules
+        let matching_rule_ids: Vec<String> = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            let any_scope_match = guard
+                .rules
+                .iter()
+                .any(|r| r.scopes.iter().any(|s| s.key() == ev_scope));
+            if any_scope_match {
+                let mut sample = event.clone();
+                sample.text = sample.text.chars().take(1000).collect();
+                guard.samples.push(sample);
+                if guard.samples.len() > 20 {
+                    let drop_n = guard.samples.len() - 20;
+                    guard.samples.drain(..drop_n);
+                }
+            }
+            guard
+                .rules
+                .iter()
+                .filter(|r| r.enabled && rule_matches_event(r, &event, &ev_scope))
+                .map(|r| r.id.clone())
+                .collect()
+        };
+
+        if matching_rule_ids.is_empty() {
+            return;
+        }
+
+        for rule_id in matching_rule_ids {
+            self.run_single_rule(&rule_id, &event, executor, &persist)
+                .await;
+        }
+    }
+
+    async fn run_single_rule<F, Fut>(
+        &self,
+        rule_id: &str,
+        event: &V6Event,
+        executor: &dyn AutomationExecutor,
+        persist: &F,
+    ) where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let now_ms = Utc::now().timestamp_millis();
+        let ev_key = format!(
+            "event:{}",
+            sha256_json(&json!([
+                rule_id,
+                event.source,
+                event.account_id,
+                event.group_id,
+                event.topic_id,
+                event.id
+            ]))
+        );
+
+        // Snapshot rule, script source & state; check dedup + cooldown
+        let (rule_snapshot, source, initial_state) = {
+            let Ok(guard) = self.state.lock() else {
+                return;
+            };
+            if guard.claims.contains_key(&ev_key) {
+                return;
+            }
+            let Some(rule) = guard.rules.iter().find(|r| r.id == rule_id && r.enabled) else {
+                return;
+            };
+            if let Some(last) = rule.last_run
+                && now_ms - last < (rule.cooldown_seconds as i64) * 1000
+            {
+                return;
+            }
+            let script_source = guard
+                .scripts
+                .iter()
+                .find(|s| s.id == rule.script_id)
+                .and_then(|s| s.versions.iter().find(|v| v.version == rule.version))
+                .map(|v| v.source.clone());
+            let state_val = guard
+                .values
+                .get(rule_id)
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            (rule.clone(), script_source, state_val)
+        };
+
+        let mut record = V6Run {
+            id: uuid::Uuid::new_v4().to_string(),
+            rule_id: rule_snapshot.id.clone(),
+            rule_name: rule_snapshot.name.clone(),
+            time: now_ms,
+            mode: rule_snapshot.mode.clone(),
+            status: if rule_snapshot.mode == "preview" {
+                "preview".into()
+            } else {
+                "success".into()
+            },
+            event: {
+                let mut ev = event.clone();
+                ev.text = ev.text.chars().take(1000).collect();
+                ev
+            },
+            actions: Vec::new(),
+            logs: Vec::new(),
+            error: None,
+        };
+
+        let Some(src) = source else {
+            record.status = "failed".into();
+            record.error = Some("scriptVersionUnavailable".into());
+            self.finish_run(rule_id, &ev_key, record, None, persist).await;
+            return;
+        };
+
+        // Execute JS in blocking thread pool
+        let ev_for_js = event.clone();
+        let params_for_js = rule_snapshot.params.clone();
+        let perms_for_js = rule_snapshot.permissions.clone();
+        let state_for_js = initial_state.clone();
+        let sandbox_res = tokio::task::spawn_blocking(move || {
+            run_js_sandbox(&src, &ev_for_js, &params_for_js, &perms_for_js, &state_for_js)
+        })
+        .await;
+
+        let plan = match sandbox_res {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                record.status = "failed".into();
+                record.error = Some(redact(&e.to_string()));
+                self.finish_run(rule_id, &ev_key, record, None, persist).await;
+                return;
+            }
+            Err(_) => {
+                record.status = "failed".into();
+                record.error = Some("sandboxWorkerPanicked".into());
+                self.finish_run(rule_id, &ev_key, record, None, persist).await;
+                return;
+            }
+        };
+
+        record.actions = plan.actions.clone();
+        record.logs = plan.logs.iter().map(|s| redact(s)).collect();
+
+        // Validate target scopes for `send` actions
+        for action in &plan.actions {
+            if let PlannedAction::Send { target, .. } = action
+                && !rule_snapshot.targets.iter().any(|t| t.key() == target.key())
+            {
+                record.status = "failed".into();
+                record.error = Some("targetScopeUnauthorized".into());
+                self.finish_run(rule_id, &ev_key, record, None, persist).await;
+                return;
+            }
+        }
+
+        // Check daily quota and write pending event claim BEFORE invoking external actions
+        let day = Utc::now().format("%Y-%m-%d").to_string();
+        let pre_check: Result<Option<String>, &'static str> = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            if guard.claims.len() >= 18_000 {
+                prune_old_claims(&mut guard.claims, now_ms);
+            }
+            if guard.claims.len() >= 20_000 {
+                Err("claimStoreFull")
+            } else {
+                let mut quota_exceeded = false;
+                if let Some(r) = guard.rules.iter_mut().find(|r| r.id == rule_id) {
+                    if r.daily.as_ref().map(|d| d.day.as_str()) != Some(day.as_str()) {
+                        r.daily = Some(DailyCounter {
+                            day: day.clone(),
+                            count: 0,
+                        });
+                    }
+                    let current_count = r.daily.as_ref().map(|d| d.count).unwrap_or(0);
+                    if current_count + (plan.actions.len() as u32) > r.max_actions_per_day {
+                        quota_exceeded = true;
+                    } else if !plan.actions.is_empty() {
+                        r.last_run = Some(now_ms);
+                    } else if r.mode == "live" && plan.state == initial_state {
+                        record.status = "skipped".into();
+                    }
+                }
+                if quota_exceeded {
+                    Err("dailyActionLimit")
+                } else {
+                    guard.claims.insert(
+                        ev_key.clone(),
+                        ClaimEntry {
+                            status: "pending".into(),
+                            time: now_ms,
+                        },
+                    );
+                    Ok(serde_json::to_string(&*guard).ok())
+                }
+            }
+        };
+        match pre_check {
+            Err(code) => {
+                record.status = "failed".into();
+                record.error = Some(code.into());
+                self.finish_run(rule_id, &ev_key, record, None, persist).await;
+                return;
+            }
+            Ok(Some(raw)) => {
+                persist(raw).await;
+            }
+            Ok(None) => {}
+        }
+
+        // Execute actions in live mode
+        let mut final_state_to_save: Option<Value> = None;
+        if rule_snapshot.mode == "live" {
+            let mut failed = false;
+            for action in &plan.actions {
+                // Solitaire join host-level deduplication (exact v6 claim key formula!)
+                let join_key = match action {
+                    PlannedAction::SolitaireJoin { solitaire_id, .. } => {
+                        if event.solitaire.as_ref().and_then(|s| s.joined) == Some(true) {
+                            record
+                                .logs
+                                .push("当前账号已在该接龙名单中，已跳过。".into());
+                            continue;
+                        }
+                        let sid = event
+                            .solitaire
+                            .as_ref()
+                            .and_then(|s| s.id.as_deref())
+                            .unwrap_or(solitaire_id.as_str());
+                        Some(format!(
+                            "join:{}",
+                            sha256_json(&json!([
+                                event.source,
+                                event.account_id,
+                                event.group_id,
+                                sid
+                            ]))
+                        ))
+                    }
+                    _ => None,
+                };
+
+                if let Some(ref jk) = join_key {
+                    let already_claimed = self
+                        .state
+                        .lock()
+                        .map(|g| g.claims.contains_key(jk))
+                        .unwrap_or(true);
+                    if already_claimed {
+                        record.logs.push(
+                            "该账号/群/轮次已有参加尝试，已跳过；不确定结果需人工确认。".into(),
+                        );
+                        continue;
+                    }
+                }
+
+                // Mark pending join claim + increment daily count and flush BEFORE sending!
+                let pre_action_json = {
+                    let Ok(mut guard) = self.state.lock() else {
+                        return;
+                    };
+                    if let Some(ref jk) = join_key {
+                        guard.claims.insert(
+                            jk.clone(),
+                            ClaimEntry {
+                                status: "pending".into(),
+                                time: now_ms,
+                            },
+                        );
+                    }
+                    if let Some(r) = guard.rules.iter_mut().find(|r| r.id == rule_id)
+                        && let Some(d) = r.daily.as_mut()
+                    {
+                        d.count += 1;
+                    }
+                    serde_json::to_string(&*guard).ok()
+                };
+                if let Some(raw) = pre_action_json {
+                    persist(raw).await;
+                }
+
+                let outcome = executor.execute(action, event).await;
+                let status_str = match &outcome {
+                    ActionOutcome::Success => "success",
+                    ActionOutcome::Rejected(_) => "rejected",
+                    ActionOutcome::Unknown => "unknown",
+                };
+                if let Some(ref jk) = join_key
+                    && let Ok(mut guard) = self.state.lock()
+                {
+                    guard.claims.insert(
+                        jk.clone(),
+                        ClaimEntry {
+                            status: status_str.into(),
+                            time: now_ms,
+                        },
+                    );
+                }
+
+                match outcome {
+                    ActionOutcome::Success => {}
+                    ActionOutcome::Rejected(reason) => {
+                        record.status = "failed".into();
+                        record.error = Some(redact(&format!("actionRejected:{reason}")));
+                        failed = true;
+                        break;
+                    }
+                    ActionOutcome::Unknown => {
+                        record.status = "unknown".into();
+                        record.error = Some("actionOutcomeUnknown:noAutomaticRetry".into());
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if !failed {
+                final_state_to_save = Some(plan.state);
+            }
+        } else if rule_snapshot.mode == "preview" {
+            record
+                .logs
+                .push("模拟模式：动作与状态均未写入真实账号。".into());
+        }
+
+        self.finish_run(rule_id, &ev_key, record, final_state_to_save, persist)
+            .await;
+    }
+
+    async fn finish_run<F, Fut>(
+        &self,
+        rule_id: &str,
+        ev_key: &str,
+        mut record: V6Run,
+        new_state: Option<Value>,
+        persist: &F,
+    ) where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let now_ms = Utc::now().timestamp_millis();
+        let final_json = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            if let Some(r) = guard.rules.iter_mut().find(|r| r.id == rule_id) {
+                if record.status == "failed" || record.status == "unknown" {
+                    r.failures += 1;
+                    if r.failures >= 3 || record.status == "unknown" {
+                        r.enabled = false;
+                        record
+                            .logs
+                            .push("规则已自动暂停，请检查后手动启用。".into());
+                    }
+                } else {
+                    r.failures = 0;
+                }
+            }
+            if let Some(st) = new_state {
+                guard.values.insert(rule_id.to_string(), st);
+            }
+            if record.error.as_deref() != Some("claimStoreFull") {
+                guard.claims.insert(
+                    ev_key.to_string(),
+                    ClaimEntry {
+                        status: record.status.clone(),
+                        time: now_ms,
+                    },
+                );
+            }
+            guard.runs.push(record);
+            if guard.runs.len() > 200 {
+                let drop_n = guard.runs.len() - 200;
+                guard.runs.drain(..drop_n);
+            }
+            serde_json::to_string(&*guard).ok()
+        };
+        self.bump_revision();
+        if let Some(raw) = final_json {
+            persist(raw).await;
+        }
+    }
+}
+
+fn rule_matches_event(rule: &V6Rule, event: &V6Event, ev_scope: &str) -> bool {
+    if !rule.scopes.iter().any(|s| s.key() == ev_scope) {
+        return false;
+    }
+    if rule.trigger != "all" && rule.trigger != event.event_type {
+        return false;
+    }
+    let kw = rule.keyword.trim();
+    if !kw.is_empty()
+        && !event.text.contains(kw)
+        && !event
+            .solitaire
+            .as_ref()
+            .is_some_and(|s| s.title.contains(kw))
+    {
+        return false;
+    }
+    if !rule.senders.is_empty() && !rule.senders.iter().any(|s| s == &event.sender.id) {
+        return false;
+    }
+    true
+}
+
+fn sha256_json(val: &Value) -> String {
+    let raw = serde_json::to_string(val).unwrap_or_default();
+    let digest = Sha256::digest(raw.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn prune_old_claims(claims: &mut HashMap<String, ClaimEntry>, now_ms: i64) {
+    let cutoff = now_ms - 30 * 24 * 3600 * 1000;
+    claims.retain(|k, v| !k.starts_with("event:") || v.time >= cutoff);
+}
+
+fn redact(raw: &str) -> String {
+    raw.chars().take(500).collect()
+}
+
+/// Ensures `Map<String, Value>` strips any prototype-pollution keys.
+pub fn sanitize_json_object(obj: Map<String, Value>) -> Map<String, Value> {
+    obj.into_iter()
+        .filter(|(k, _)| !FORBIDDEN_STATE_KEYS.contains(&k.as_str()))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    struct MockExec {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AutomationExecutor for MockExec {
+        async fn execute(&self, _action: &PlannedAction, _event: &V6Event) -> ActionOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ActionOutcome::Success
+        }
+    }
+
+    #[tokio::test]
+    async fn executes_real_v6_lunch_solitaire_fifth_position_script_and_deduplicates() {
+        let script_source = r#"
+// Preview first. The host deduplicates account/group/round across rules and restarts.
+export default async function handler(event, api, params) {
+  if (event.type !== 'solitaire.received' || !event.solitaire) return
+  const title = event.solitaire.title || ''
+  if (!title.includes(params.targetTitle || '用餐接龙')) return
+  const position = Number(params.targetPosition ?? 5)
+  if (!Number.isSafeInteger(position) || position < 2 || position > 4097) {
+    api.log('targetPosition 必须是 2～4097 的整数')
+    return
+  }
+  const count = event.solitaire.entryCount
+  if (!Number.isSafeInteger(count) || count < 1) {
+    api.log('缺少原生报名条数')
+    return
+  }
+  if (!event.solitaire.id) {
+    api.log('缺少可靠轮次标识')
+    return
+  }
+  if (count !== position - 1) {
+    api.log(`当前 ${count} 条报名，目标第 ${position} 位，本次不操作`)
+    return
+  }
+  const entry = String(params.myEntry || '研发部-测试').trim()
+  api.log(`观察到 ${count} 条报名，计划参加`)
+  await api.solitaire.join({solitaireId: event.solitaire.id, ...(entry ? {entry} : {})})
+}
+"#;
+        let state = AutomationStateFile {
+            format: 1,
+            scripts: vec![V6Script {
+                id: "s1".into(),
+                name: "午餐接龙第五个".into(),
+                draft: script_source.into(),
+                versions: vec![V6ScriptVersion {
+                    version: 12,
+                    source: script_source.into(),
+                    published_at: 1,
+                }],
+                created_at: 1,
+                updated_at: 1,
+            }],
+            rules: vec![V6Rule {
+                id: "r1".into(),
+                name: "中科数智公司群 · 午餐接龙第五个".into(),
+                script_id: "s1".into(),
+                version: 12,
+                enabled: true,
+                mode: "live".into(),
+                scopes: vec![V6Scope {
+                    source: "wechat".into(),
+                    account_id: "wxid_me".into(),
+                    group_id: "58095805476@chatroom".into(),
+                    topic_id: None,
+                }],
+                targets: vec![],
+                permissions: vec!["reply".into(), "solitaire.join".into()],
+                trigger: "solitaire.received".into(),
+                keyword: String::new(),
+                senders: vec![],
+                params: json!({ "targetPosition": 5 }),
+                cooldown_seconds: 10,
+                max_actions_per_day: 20,
+                failures: 0,
+                last_run: None,
+                daily: None,
+            }],
+            ..Default::default()
+        };
+
+        let engine = AutomationEngine::new();
+        engine
+            .load_state_json(&serde_json::to_string(&state).unwrap())
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let exec = MockExec {
+            calls: calls.clone(),
+        };
+
+        // 1. Entry count 3 -> observes and skips (must NOT set cooldown so #4 fires immediately!)
+        let ev3 = V6Event {
+            id: "msg_3".into(),
+            source: "wechat".into(),
+            account_id: "wxid_me".into(),
+            group_id: "58095805476@chatroom".into(),
+            topic_id: None,
+            event_type: "solitaire.received".into(),
+            text: "#接龙\n今日用餐接龙\n1. A\n2. B\n3. C".into(),
+            sender: V6Sender {
+                id: "wxid_c".into(),
+                name: "C".into(),
+            },
+            timestamp: 1000,
+            is_self: false,
+            solitaire: Some(V6SolitaireInfo {
+                id: Some("author-time-v1:round1".into()),
+                title: "#接龙\n今日用餐接龙".into(),
+                message_id: "90001".into(),
+                entry_count: Some(3),
+                joined: Some(false),
+            }),
+        };
+        engine.receive_event(ev3, &exec, |_| async {}).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 2. Entry count 4 immediately after -> joins as #5!
+        let ev4 = V6Event {
+            id: "msg_4".into(),
+            source: "wechat".into(),
+            account_id: "wxid_me".into(),
+            group_id: "58095805476@chatroom".into(),
+            topic_id: None,
+            event_type: "solitaire.received".into(),
+            text: "#接龙\n今日用餐接龙\n1. A\n2. B\n3. C\n4. D".into(),
+            sender: V6Sender {
+                id: "wxid_d".into(),
+                name: "D".into(),
+            },
+            timestamp: 1001,
+            is_self: false,
+            solitaire: Some(V6SolitaireInfo {
+                id: Some("author-time-v1:round1".into()),
+                title: "#接龙\n今日用餐接龙".into(),
+                message_id: "90002".into(),
+                entry_count: Some(4),
+                joined: Some(false),
+            }),
+        };
+        engine.receive_event(ev4.clone(), &exec, |_| async {}).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Another message for the SAME round even with a new msg_id & no cooldown -> dedup blocks double-join!
+        let mut ev4_dup = ev4;
+        ev4_dup.id = "msg_4_dup".into();
+        if let Ok(mut g) = engine.state.lock() {
+            g.rules[0].last_run = None;
+        }
+        engine.receive_event(ev4_dup, &exec, |_| async {}).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
-    fn rejects_forbidden_keys_deduplicates_events_and_matches_solitaire() {
-        let engine = AutomationEngine::new(vec![
-            AutomationRule {
-                id: "r1".into(),
-                name: "ping".into(),
-                enabled: true,
-                conversation_wxid: None,
-                sender_wxid: None,
-                trigger_kind: "keyword".into(),
-                pattern: "报数".into(),
-                reply_template: "收到 {{sender}}".into(),
-                cooldown_secs: 60,
-            },
-            AutomationRule {
-                id: "r2".into(),
-                name: "sol".into(),
-                enabled: true,
-                conversation_wxid: None,
-                sender_wxid: None,
-                trigger_kind: "solitaire".into(),
-                pattern: "聚餐".into(),
-                reply_template: "接龙主题：{{solitaire_title}}".into(),
-                cooldown_secs: 0,
-            },
-        ]);
-
+    fn rejects_forbidden_state_keys() {
+        let engine = AutomationEngine::new();
         assert!(engine.set_state("__proto__", Value::Bool(true)).is_err());
         assert!(engine.set_state("constructor", Value::Bool(true)).is_err());
         assert!(engine.set_state("count", Value::from(1)).is_ok());
-
-        let ev = AutomationEvent {
-            event_id: "m1".into(),
-            conversation_wxid: "room@chatroom".into(),
-            sender_wxid: "wx_a".into(),
-            sender_name: "Alice".into(),
-            text: "大家报数".into(),
-            is_self: false,
-        };
-        let a1 = engine.evaluate(&ev);
-        assert_eq!(a1.len(), 1);
-        assert_eq!(a1[0].reply_text, "收到 Alice");
-        // Duplicate event_id is ignored
-        assert!(engine.evaluate(&ev).is_empty());
-
-        let sol_ev = AutomationEvent {
-            event_id: "m2".into(),
-            conversation_wxid: "room@chatroom".into(),
-            sender_wxid: "wx_b".into(),
-            sender_name: "Bob".into(),
-            text: "#接龙\n周五聚餐报名\n\n1. Bob".into(),
-            is_self: false,
-        };
-        let a2 = engine.evaluate(&sol_ev);
-        assert_eq!(a2.len(), 1);
-        assert_eq!(a2[0].reply_text, "接龙主题：周五聚餐报名");
     }
 }

@@ -141,6 +141,63 @@ impl WebUiState {
     pub fn publish_event(&self, event: WebUiEvent) {
         let _ = self.events_tx.send(event);
     }
+
+    /// Hydrates the shared `AutomationEngine` from `app_settings["automations"]` or
+    /// auto-migrates legacy `v6` `storage/automations.json` on first startup.
+    pub async fn hydrate_automation(&self) {
+        let already = self.automation.snapshot();
+        if !already.scripts.is_empty() || !already.rules.is_empty() || !already.claims.is_empty() {
+            return;
+        }
+        let db_raw = match self.store.get_app_setting("automations").await {
+            Ok(Some(s)) if !s.trim().is_empty() => Some(s),
+            _ => self
+                .store
+                .get_app_setting("automation-state-v6")
+                .await
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty()),
+        };
+        let legacy_path = std::path::Path::new("storage/automations.json");
+        match self
+            .automation
+            .hydrate_from_db_or_file(db_raw.as_deref(), legacy_path)
+        {
+            Ok(Some(migrated_json)) => {
+                if let Err(err) = self
+                    .store
+                    .set_app_setting("automations", &migrated_json)
+                    .await
+                {
+                    tracing::warn!(%err, "failed to persist migrated automations.json to DB");
+                } else {
+                    let snap = self.automation.snapshot();
+                    info!(
+                        scripts = snap.scripts.len(),
+                        rules = snap.rules.len(),
+                        claims = snap.claims.len(),
+                        runs = snap.runs.len(),
+                        "migrated legacy storage/automations.json into database"
+                    );
+                }
+            }
+            Ok(None) => {
+                let snap = self.automation.snapshot();
+                if !snap.scripts.is_empty() || !snap.rules.is_empty() {
+                    info!(
+                        scripts = snap.scripts.len(),
+                        rules = snap.rules.len(),
+                        claims = snap.claims.len(),
+                        "hydrated automation engine from database"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to hydrate automation state");
+            }
+        }
+    }
 }
 
 /// Builds the decoupled WebUI `axum::Router`. Can be mounted inside `bridge-app` (coexist mode)
@@ -223,6 +280,7 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
 
 /// Binds and serves the WebUI HTTP server until shutdown.
 pub async fn serve(bind_addr: SocketAddr, state: Arc<WebUiState>) -> Result<()> {
+    state.hydrate_automation().await;
     let mode = state.mode();
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;

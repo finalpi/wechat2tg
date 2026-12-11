@@ -71,6 +71,7 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
                     title: sol.title,
                     items: sol.items,
                     raw_text: body.to_string(),
+                    raw_xml: String::new(),
                 }
             } else {
                 MessageContent::Text {
@@ -339,6 +340,7 @@ fn parse_app_content(body: &str) -> MessageContent {
                         title: sol.title,
                         items: sol.items,
                         raw_text: app.title,
+                        raw_xml: body.to_string(),
                     }
                 } else if !app.title.trim().is_empty() {
                     MessageContent::Text { text: app.title }

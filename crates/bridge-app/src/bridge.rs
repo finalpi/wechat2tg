@@ -115,6 +115,9 @@ impl Bridge {
             );
             *self.runtime_cfg.write().await = loaded;
         }
+        if let Some(wui) = &self.webui_state {
+            wui.hydrate_automation().await;
+        }
         let commands = vec![
             BotCommand { command: "help".into(), description: "查看帮助".into() },
             BotCommand { command: "status".into(), description: "运行状态".into() },
@@ -526,30 +529,80 @@ impl Bridge {
             .record_inbox_message(&msg, &sender_display, false, None)
             .await;
 
-        // Evaluate Automation rules on inbound text/solitaire messages (Telegram-independent)
+        // Evaluate Automation rules on inbound text/solitaire messages (Telegram-independent, v6 JS sandbox)
         if !msg.is_self
             && let Some(wui) = &self.webui_state
-            && let Some(plain_text) = match &msg.content {
-                MessageContent::Text { text } => Some(text.as_str()),
-                MessageContent::Solitaire { raw_text, .. } => Some(raw_text.as_str()),
-                _ => None,
-            }
         {
-            let actions = wui.automation.evaluate(&bridge_automation::AutomationEvent {
-                event_id: msg.new_msg_id.clone(),
-                conversation_wxid: msg.conversation_id.clone(),
-                sender_wxid: msg.sender_id.clone(),
-                sender_name: sender_display.clone(),
-                text: plain_text.to_string(),
-                is_self: msg.is_self,
-            });
-            for act in actions {
-                let wx = self.wx.clone();
-                let me_wxid = self_wxid.to_string();
+            let v6_event = match &msg.content {
+                MessageContent::Text { text } => Some(bridge_automation::V6Event {
+                    id: msg.new_msg_id.clone(),
+                    source: "wechat".into(),
+                    account_id: self_wxid.to_string(),
+                    group_id: msg.conversation_id.clone(),
+                    topic_id: None,
+                    event_type: "message.received".into(),
+                    text: text.clone(),
+                    sender: bridge_automation::V6Sender {
+                        id: msg.sender_id.clone(),
+                        name: sender_display.clone(),
+                    },
+                    timestamp: msg.create_time * 1000,
+                    is_self: false,
+                    solitaire: None,
+                }),
+                MessageContent::Solitaire {
+                    raw_text, raw_xml, ..
+                } => {
+                    let native = bridge_core::parse_native_solitaire(raw_xml, self_wxid);
+                    Some(bridge_automation::V6Event {
+                        id: msg.new_msg_id.clone(),
+                        source: "wechat".into(),
+                        account_id: self_wxid.to_string(),
+                        group_id: msg.conversation_id.clone(),
+                        topic_id: None,
+                        event_type: "solitaire.received".into(),
+                        text: raw_text.clone(),
+                        sender: bridge_automation::V6Sender {
+                            id: msg.sender_id.clone(),
+                            name: sender_display.clone(),
+                        },
+                        timestamp: msg.create_time * 1000,
+                        is_self: false,
+                        solitaire: Some(bridge_automation::V6SolitaireInfo {
+                            id: native.id,
+                            title: raw_text.clone(),
+                            message_id: msg.new_msg_id.clone(),
+                            entry_count: native.entry_count,
+                            joined: Some(native.joined),
+                        }),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(ev) = v6_event {
+                let wui_bg = Arc::clone(wui);
+                let exec = WechatAutomationExecutor {
+                    wx: self.wx.clone(),
+                    store: Arc::clone(&self.store),
+                    self_wxid: self_wxid.to_string(),
+                };
                 tokio::spawn(async move {
-                    if let Err(err) = wx.send_text(&me_wxid, &act.target_wxid, &act.reply_text, "").await {
-                        warn!(rule_id = %act.rule_id, %err, "automation auto-reply failed");
-                    }
+                    wui_bg.hydrate_automation().await;
+                    let store_bg = Arc::clone(&wui_bg.store);
+                    let auto_bg = Arc::clone(&wui_bg.automation);
+                    wui_bg
+                        .automation
+                        .receive_event(ev, &exec, move |raw_json| {
+                            let s = Arc::clone(&store_bg);
+                            let a = Arc::clone(&auto_bg);
+                            async move {
+                                if let Err(err) = s.set_app_setting("automations", &raw_json).await {
+                                    warn!(%err, "failed to persist automation state to DB");
+                                }
+                                a.write_mirror_file(std::path::Path::new("storage/automations.json"));
+                            }
+                        })
+                        .await;
                 });
             }
         }
@@ -614,12 +667,49 @@ impl Bridge {
                 enable_link_preview: text.contains("http://") || text.contains("https://"),
                 raw_wechat_content: true,
             },
-            MessageContent::Solitaire { raw_text, .. } => TelegramDeliveryPayload::HtmlText {
-                html: with_prefix(&escape_html(raw_text)),
-                buttons: Vec::new(),
-                enable_link_preview: false,
-                raw_wechat_content: true,
-            },
+            MessageContent::Solitaire {
+                title, raw_text, ..
+            } => {
+                let mut buttons = Vec::new();
+                if !msg.new_msg_id.trim().is_empty() && msg.new_msg_id.trim().parse::<u64>().is_ok() {
+                    let mut guard = self.interactions.lock().await;
+                    let tok = guard.register_callback(PendingCallbackAction::SolitaireJoin {
+                        to_wxid: msg.conversation_id.clone(),
+                        new_msg_id: msg.new_msg_id.clone(),
+                        title: title.clone(),
+                    });
+                    guard.latest_solitaire.insert(
+                        (binding.tg_chat_id, binding.tg_topic_id),
+                        (
+                            msg.conversation_id.clone(),
+                            msg.new_msg_id.clone(),
+                            title.clone(),
+                        ),
+                    );
+                    buttons.push(vec![
+                        OutboxButton {
+                            text: "✋ 一键参加接龙".into(),
+                            callback_data: Some(format!("sj:{tok}")),
+                            url: None,
+                            copy_text: None,
+                            style: Some("success".into()),
+                        },
+                        OutboxButton {
+                            text: "✏️ 自定义参加".into(),
+                            callback_data: Some(format!("sjc:{tok}")),
+                            url: None,
+                            copy_text: None,
+                            style: None,
+                        },
+                    ]);
+                }
+                TelegramDeliveryPayload::HtmlText {
+                    html: with_prefix(&escape_html(raw_text)),
+                    buttons,
+                    enable_link_preview: false,
+                    raw_wechat_content: true,
+                }
+            }
             MessageContent::Quote {
                 text,
                 refer_msg_id,
@@ -2527,6 +2617,29 @@ impl Bridge {
                         Err(e) => format!("修改好友备注失败：{}", escape_html(&e.to_string())),
                     }
                 }
+                PendingTextPrompt::SolitaireJoinCustom {
+                    to_wxid,
+                    new_msg_id,
+                    title,
+                } => {
+                    match self
+                        .wx
+                        .send_solitaire_join(&wxid, &to_wxid, text.trim(), &new_msg_id)
+                        .await
+                    {
+                        wechat_pad::SolitaireOutcome::Joined { .. } => format!(
+                            "已参加接龙「{}」：<b>{}</b>",
+                            escape_html(&title),
+                            escape_html(text.trim())
+                        ),
+                        wechat_pad::SolitaireOutcome::Rejected { reason } => {
+                            format!("参加接龙失败：{}", escape_html(&reason))
+                        }
+                        wechat_pad::SolitaireOutcome::Unknown => {
+                            "接龙结果待确认，请在微信客户端核实（未自动重试）。".into()
+                        }
+                    }
+                }
             };
             let _ = self
                 .tg
@@ -3122,6 +3235,117 @@ impl Bridge {
             }
         }
 
+        // 3d. Solitaire one-click join (`sj:<token>`) & custom join (`sjc:<token>`)
+        if let Some(tok) = data.strip_prefix("sj:") {
+            let action = self.interactions.lock().await.callbacks.remove(tok);
+            if let Some(PendingCallbackAction::SolitaireJoin {
+                to_wxid,
+                new_msg_id,
+                title,
+            }) = action
+            {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.answer_callback_query(&cb.id, Some("微信未登录"), true).await;
+                    return;
+                };
+                let entry = resolve_self_solitaire_entry(self.store.as_ref(), &wxid, &to_wxid).await;
+                if entry.trim().is_empty() {
+                    let _ = self
+                        .tg
+                        .answer_callback_query(&cb.id, Some("无法获取当前昵称，请使用「自定义参加」"), true)
+                        .await;
+                    return;
+                }
+                match self
+                    .wx
+                    .send_solitaire_join(&wxid, &to_wxid, &entry, &new_msg_id)
+                    .await
+                {
+                    wechat_pad::SolitaireOutcome::Joined { .. } => {
+                        let _ = self
+                            .tg
+                            .answer_callback_query(
+                                &cb.id,
+                                Some(&format!("已参加「{title}」：{entry}")),
+                                false,
+                            )
+                            .await;
+                        if let Some(m) = msg {
+                            let _ = self
+                                .tg
+                                .edit_message_reply_markup(
+                                    m.chat.id,
+                                    m.message_id,
+                                    Some(&InlineKeyboardMarkup::single_row(vec![
+                                        InlineButton::callback(format!("已参加 · {entry}"), "noop"),
+                                    ])),
+                                )
+                                .await;
+                        }
+                    }
+                    wechat_pad::SolitaireOutcome::Rejected { reason } => {
+                        let _ = self
+                            .tg
+                            .answer_callback_query(&cb.id, Some(&format!("参加失败：{reason}")), true)
+                            .await;
+                    }
+                    wechat_pad::SolitaireOutcome::Unknown => {
+                        let _ = self
+                            .tg
+                            .answer_callback_query(
+                                &cb.id,
+                                Some("结果待核实 · 请在微信查看（未重试）"),
+                                true,
+                            )
+                            .await;
+                    }
+                }
+                return;
+            }
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("该接龙按钮已处理或过期"), false)
+                .await;
+            return;
+        }
+        if let Some(tok) = data.strip_prefix("sjc:") {
+            let action = self.interactions.lock().await.callbacks.get(tok).cloned();
+            if let (
+                Some(PendingCallbackAction::SolitaireJoin {
+                    to_wxid,
+                    new_msg_id,
+                    title,
+                }),
+                Some(m),
+            ) = (action, msg)
+            {
+                self.interactions.lock().await.pending_prompts.insert(
+                    (m.chat.id, m.message_thread_id),
+                    PendingTextPrompt::SolitaireJoinCustom {
+                        to_wxid,
+                        new_msg_id,
+                        title: title.clone(),
+                    },
+                );
+                let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+                let _ = self
+                    .tg
+                    .send_message(
+                        m.chat.id,
+                        &format!(
+                            "请直接发送你要参加接龙「<b>{}</b>」的报名内容（发送 /cancel 取消）：",
+                            escape_html(&title)
+                        ),
+                        &SendOptions {
+                            topic_id: m.message_thread_id,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                return;
+            }
+        }
+
         // 4. Group management prompts (`gm:rename|remark|nick|announce|quit|fremark:<room_wxid>`)
         if let Some(rest) = data.strip_prefix("gm:")
             && let Some((action, room_wxid)) = rest.split_once(':')
@@ -3460,6 +3684,7 @@ impl Bridge {
                  /group / /info — 查看并管理当前群或联系人（改群名/备注/群昵称/群公告/退群）\n\
                  /at — 在绑定群聊中多选 @ 成员\n\
                  /revoke — 回复某条自己发出的消息以撤回微信端消息\n\
+                 /join [报名内容] — 参加本群最近一条微信接龙\n\
                  /ai [指令] — 基于当前聊天记录生成 AI 回复建议\n\
                  /cancel — 取消当前待输入操作\n\n\
                  <b>快捷群与好友管理</b>\n\
@@ -3753,6 +3978,52 @@ impl Bridge {
                     return;
                 } else {
                     "当前会话尚未绑定微信群。".into()
+                }
+            }
+            "/join" => {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.send_message(msg.chat.id, "微信未登录。", &opts).await;
+                    return;
+                };
+                let target = self
+                    .interactions
+                    .lock()
+                    .await
+                    .latest_solitaire
+                    .get(&(msg.chat.id, msg.message_thread_id))
+                    .cloned();
+                let Some((to_wxid, new_msg_id, title)) = target else {
+                    let _ = self
+                        .tg
+                        .send_message(msg.chat.id, "当前会话暂无最近收到的微信接龙。", &opts)
+                        .await;
+                    return;
+                };
+                let entry = if arg.is_empty() {
+                    resolve_self_solitaire_entry(self.store.as_ref(), &wxid, &to_wxid).await
+                } else {
+                    arg.to_string()
+                };
+                if entry.trim().is_empty() {
+                    "请提供报名内容，例如：<code>/join 研发部-张三</code>".into()
+                } else {
+                    match self
+                        .wx
+                        .send_solitaire_join(&wxid, &to_wxid, &entry, &new_msg_id)
+                        .await
+                    {
+                        wechat_pad::SolitaireOutcome::Joined { .. } => format!(
+                            "已参加接龙「{}」：<b>{}</b>",
+                            escape_html(&title),
+                            escape_html(&entry)
+                        ),
+                        wechat_pad::SolitaireOutcome::Rejected { reason } => {
+                            format!("参加接龙失败：{}", escape_html(&reason))
+                        }
+                        wechat_pad::SolitaireOutcome::Unknown => {
+                            "接龙结果待核实，请在微信客户端查看（未自动重试）。".into()
+                        }
+                    }
                 }
             }
             "/revoke" => {
@@ -4390,6 +4661,165 @@ impl Bridge {
 
         let _ = self.tg.send_message(msg.chat.id, &reply_text, &opts).await;
     }
+}
+
+struct WechatAutomationExecutor {
+    wx: WechatPadClient,
+    store: Arc<dyn BridgeStore>,
+    self_wxid: String,
+}
+
+#[async_trait::async_trait]
+impl bridge_automation::AutomationExecutor for WechatAutomationExecutor {
+    async fn execute(
+        &self,
+        action: &bridge_automation::PlannedAction,
+        event: &bridge_automation::V6Event,
+    ) -> bridge_automation::ActionOutcome {
+        match action {
+            bridge_automation::PlannedAction::Reply { text } => {
+                if event.source != "wechat" || event.account_id != self.self_wxid {
+                    return bridge_automation::ActionOutcome::Rejected("accountMismatch".into());
+                }
+                match self
+                    .wx
+                    .send_text(&self.self_wxid, &event.group_id, text, "")
+                    .await
+                {
+                    Ok(_) => bridge_automation::ActionOutcome::Success,
+                    Err(e) => {
+                        warn!(group = %event.group_id, %e, "automation reply failed");
+                        bridge_automation::ActionOutcome::Unknown
+                    }
+                }
+            }
+            bridge_automation::PlannedAction::Send { target, text } => {
+                if target.source != "wechat" || target.account_id != self.self_wxid {
+                    return bridge_automation::ActionOutcome::Rejected("targetUnsupported".into());
+                }
+                match self
+                    .wx
+                    .send_text(&self.self_wxid, &target.group_id, text, "")
+                    .await
+                {
+                    Ok(_) => bridge_automation::ActionOutcome::Success,
+                    Err(e) => {
+                        warn!(group = %target.group_id, %e, "automation send failed");
+                        bridge_automation::ActionOutcome::Unknown
+                    }
+                }
+            }
+            bridge_automation::PlannedAction::SolitaireJoin { entry, .. } => {
+                if event.source != "wechat"
+                    || event.account_id != self.self_wxid
+                    || !event.group_id.ends_with("@chatroom")
+                {
+                    return bridge_automation::ActionOutcome::Rejected("invalidSolitaireScope".into());
+                }
+                let Some(ref sol) = event.solitaire else {
+                    return bridge_automation::ActionOutcome::Rejected("missingSolitaireEvent".into());
+                };
+                let resolved_entry = match entry.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(e) => e.to_string(),
+                    None => {
+                        resolve_self_solitaire_entry(
+                            self.store.as_ref(),
+                            &self.self_wxid,
+                            &event.group_id,
+                        )
+                        .await
+                    }
+                };
+                if resolved_entry.trim().is_empty() {
+                    return bridge_automation::ActionOutcome::Rejected("emptySolitaireEntry".into());
+                }
+                match self
+                    .wx
+                    .send_solitaire_join(
+                        &self.self_wxid,
+                        &event.group_id,
+                        &resolved_entry,
+                        &sol.message_id,
+                    )
+                    .await
+                {
+                    wechat_pad::SolitaireOutcome::Joined { .. } => {
+                        info!(
+                            group = %event.group_id,
+                            entry = %resolved_entry,
+                            "automation auto-joined WeChat solitaire"
+                        );
+                        bridge_automation::ActionOutcome::Success
+                    }
+                    wechat_pad::SolitaireOutcome::Rejected { reason } => {
+                        warn!(group = %event.group_id, %reason, "automation solitaire join rejected");
+                        bridge_automation::ActionOutcome::Rejected(reason)
+                    }
+                    wechat_pad::SolitaireOutcome::Unknown => {
+                        warn!(group = %event.group_id, "automation solitaire join outcome unknown");
+                        bridge_automation::ActionOutcome::Unknown
+                    }
+                }
+            }
+            bridge_automation::PlannedAction::SolitaireCreate { title, entry, tail } => {
+                if event.source != "wechat"
+                    || event.account_id != self.self_wxid
+                    || !event.group_id.ends_with("@chatroom")
+                {
+                    return bridge_automation::ActionOutcome::Rejected("invalidSolitaireScope".into());
+                }
+                match self
+                    .wx
+                    .send_solitaire_create(
+                        &self.self_wxid,
+                        &event.group_id,
+                        title,
+                        entry,
+                        tail.as_deref(),
+                    )
+                    .await
+                {
+                    wechat_pad::SolitaireOutcome::Joined { .. } => {
+                        bridge_automation::ActionOutcome::Success
+                    }
+                    wechat_pad::SolitaireOutcome::Rejected { reason } => {
+                        bridge_automation::ActionOutcome::Rejected(reason)
+                    }
+                    wechat_pad::SolitaireOutcome::Unknown => {
+                        bridge_automation::ActionOutcome::Unknown
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn resolve_self_solitaire_entry(
+    store: &dyn BridgeStore,
+    self_wxid: &str,
+    room_wxid: &str,
+) -> String {
+    if room_wxid.ends_with("@chatroom")
+        && let Ok(Some(member)) = store.get_room_member(room_wxid, self_wxid).await
+    {
+        let name = member.best_name().trim();
+        if !name.is_empty() && name != self_wxid {
+            return name.to_string();
+        }
+    }
+    if let Ok(Some(session)) = store.get_session().await {
+        let nick = session.nickname.trim();
+        if !nick.is_empty() {
+            return nick.to_string();
+        }
+    }
+    if let Ok(Some(contact)) = store.get_contact(self_wxid).await {
+        let name = contact.display_name().trim();
+        if !name.is_empty() && name != self_wxid {
+            return name.to_string();
+        }
+    }
+    String::new()
 }
 
 fn outbox_buttons_to_markup(rows: &[Vec<OutboxButton>]) -> Option<InlineKeyboardMarkup> {
