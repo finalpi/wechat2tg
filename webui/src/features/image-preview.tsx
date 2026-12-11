@@ -34,17 +34,17 @@ export function ImagePreview({url, name, emoji = false, onError}: {url: string; 
   const reset = () => {setZoom(1); setRotation(0); setPan({x: 0, y: 0})}
   return <Dialog open={open} onOpenChange={value => {setOpen(value); if (value) reset()}}>
     <DialogTrigger asChild>
-      <button type="button" className={cn('block w-fit max-w-full cursor-zoom-in overflow-hidden rounded-[6px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', !emoji && 'ring-1 ring-black/[0.06] dark:ring-white/[0.08]')} aria-label={`预览 ${name}`}>
+      <button type="button" className={cn('block w-fit max-w-full cursor-zoom-in overflow-hidden rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', !emoji && 'ring-1 ring-border/70')} aria-label={`预览 ${name}`}>
         <img src={url} alt={name} onError={onError} onLoad={event => setSize({width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight})}
           className={cn('block h-auto max-h-80 max-w-full object-contain', emoji ? 'max-h-40 max-w-40' : 'max-w-[min(100%,24rem)]')} />
       </button>
     </DialogTrigger>
     <DialogContent showCloseButton={false} aria-describedby={undefined} data-slot="image-viewer"
       className="flex h-[92dvh] max-w-[calc(100vw-1rem)] flex-col gap-0 overflow-hidden rounded-2xl border-border/80 bg-popover p-0 text-popover-foreground sm:max-w-[94vw]">
-      <header className="flex min-w-0 items-center gap-3 border-b border-white/10 px-4 py-3">
+      <header className="flex min-w-0 items-center gap-3 border-b border-border/75 px-4 py-3">
         <DialogTitle className="min-w-0 flex-1 truncate text-sm">{name}</DialogTitle>
-        <Button variant="ghost" size="icon" asChild className="shrink-0 hover:bg-white/10 hover:text-white"><a href={url} download={name} aria-label="下载图片"><Download /></a></Button>
-        <DialogClose asChild><Button variant="ghost" size="icon" aria-label="关闭预览" className="shrink-0 rounded-full hover:bg-white/10 hover:text-white"><X /></Button></DialogClose>
+        <Button variant="ghost" size="icon" asChild className="shrink-0 hover:bg-accent hover:text-foreground"><a href={url} download={name} aria-label="下载图片"><Download /></a></Button>
+        <DialogClose asChild><Button variant="ghost" size="icon" aria-label="关闭预览" className="shrink-0 rounded-full hover:bg-accent hover:text-foreground"><X /></Button></DialogClose>
       </header>
       <div ref={setStage} data-slot="image-viewer-stage" className="relative min-h-0 flex-1 overflow-hidden" style={{touchAction: 'none', cursor: canPan ? 'grab' : 'default'}}
         onDoubleClick={() => setZoom(value => value === 1 ? 2 : 1)}
@@ -62,11 +62,11 @@ export function ImagePreview({url, name, emoji = false, onError}: {url: string; 
             style={{width: layout.width, height: layout.height, transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px)) rotate(${rotation}deg)`}} />
         </div>
       </div>
-      <footer className="flex shrink-0 items-center justify-center gap-1 border-t border-white/10 px-2 py-3">
+      <footer className="flex shrink-0 items-center justify-center gap-1 border-t border-border/75 px-2 py-3">
         <Button variant="ghost" size="icon" aria-label="缩小" disabled={zoom <= 0.25} onClick={() => setZoom(value => Math.max(0.25, value - 0.25))}><ZoomOut /></Button>
         <span className="w-16 text-center text-xs tabular-nums" aria-live="polite">{Math.round(zoom * 100)}%</span>
         <Button variant="ghost" size="icon" aria-label="放大" disabled={zoom >= 4} onClick={() => setZoom(value => Math.min(4, value + 0.25))}><ZoomIn /></Button>
-        <span className="mx-2 h-5 w-px bg-white/15" />
+        <span className="mx-2 h-5 w-px bg-border" />
         <Button variant="ghost" size="icon" aria-label="旋转" onClick={() => {setRotation(value => (value + 90) % 360); setPan({x: 0, y: 0})}}><RotateCw /></Button>
         <Button variant="ghost" size="icon" aria-label="适应窗口" onClick={reset}><Maximize /></Button>
       </footer>

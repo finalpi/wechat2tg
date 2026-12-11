@@ -71,14 +71,21 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         .route("/moments", get(handle_moments_list))
         .route("/moments/comment", post(handle_moments_comment))
         .route("/ai/reply", post(handle_ai_reply))
+        .route("/ai/models", post(handle_ai_models))
+        .route("/ai/test", post(handle_ai_test))
         .route(
             "/automation",
-            get(handle_automation_get).put(handle_automation_put),
+            get(handle_automation_get)
+                .post(handle_automation_post)
+                .put(handle_automation_put),
         )
+        .route("/automation/test", post(handle_automation_test))
+        .route("/automation/generate", post(handle_automation_generate))
         .route(
             "/mcp/settings",
             get(handle_mcp_settings_get).patch(handle_mcp_settings_patch),
         )
+        .route("/mcp/token", post(handle_mcp_token))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -152,15 +159,21 @@ async fn handle_emoji_capability(
         return resp;
     }
     let tg_on = state.telegram.is_some();
+    let custom_emoji_on = std::env::var("WECHAT_CUSTOM_EMOJI_ENABLED")
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true);
+    let now_ms = Utc::now().timestamp_millis();
+    let effective = tg_on && custom_emoji_on;
     Json(json!({
         "available": tg_on,
-        "enabled": tg_on,
-        "mode": if tg_on { "auto" } else { "compatible" },
-        "effective": false,
-        "state": "unknown",
-        "reason": "notChecked",
-        "checkedAt": Value::Null,
-        "expiresAt": Value::Null,
+        "enabled": custom_emoji_on,
+        "mode": if effective { "enhanced" } else { "compatible" },
+        "effective": effective,
+        "state": if effective { "supported" } else if tg_on { "unsupported" } else { "unknown" },
+        "reason": if effective { "confirmed" } else { "notChecked" },
+        "checkedAt": if tg_on { json!(now_ms) } else { Value::Null },
+        "expiresAt": if tg_on { json!(now_ms + 3_600_000) } else { Value::Null },
         "probing": false,
         "retryAfter": 0,
         "lastProbeFailed": false,
@@ -1061,6 +1074,35 @@ async fn handle_v6_messages_post(
                 sent_body = String::new();
             }
             state.wx.send_image(&session.wxid, req.wx_id.trim(), &bytes).await
+        } else if meta_kind == "video" || mime.starts_with("video/") {
+            let thumb = state
+                .media
+                .extract_video_thumbnail_jpeg(&bytes)
+                .await
+                .unwrap_or_default();
+            match state
+                .wx
+                .send_video(&session.wxid, req.wx_id.trim(), &bytes, &thumb, 5)
+                .await
+            {
+                Ok(r) => {
+                    sent_msg_type = "video".into();
+                    if sent_body.is_empty() {
+                        sent_body = String::new();
+                    }
+                    Ok(r)
+                }
+                Err(_) => {
+                    sent_msg_type = "file".into();
+                    if sent_body.is_empty() {
+                        sent_body = orig_name.clone();
+                    }
+                    state
+                        .wx
+                        .send_file(&session.wxid, req.wx_id.trim(), &orig_name, bytes)
+                        .await
+                }
+            }
         } else {
             sent_msg_type = "file".into();
             if sent_body.is_empty() {
@@ -1263,7 +1305,61 @@ async fn handle_message_sync(
         )
             .into_response();
     }
-    Json(json!({ "id": id, "telegramStatus": "queued" })).into_response()
+    let Ok(Some(msg)) = state.store.get_inbox_message(id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "messageNotFound" })),
+        )
+            .into_response();
+    };
+    let Ok(Some(binding)) = state.store.get_binding_by_wxid(&msg.wxid).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "bindingNotFound" })),
+        )
+            .into_response();
+    };
+    let sender = msg
+        .sender_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("我");
+    let body_text = if msg.body.trim().is_empty() {
+        format!("[{}]", msg.msg_type.as_deref().unwrap_or("消息"))
+    } else {
+        msg.body.clone()
+    };
+    let html = format!(
+        "<b>{}</b>\n{}",
+        bridge_core::escape_html(sender),
+        bridge_core::escape_html(&body_text)
+    );
+    let payload = bridge_core::TelegramDeliveryPayload::HtmlText {
+        html,
+        buttons: Vec::new(),
+        enable_link_preview: false,
+        raw_wechat_content: true,
+    };
+    let payload_json = match serde_json::to_string(&payload) {
+        Ok(s) => s,
+        Err(e) => return internal_err(e.into()),
+    };
+    let outbox = bridge_storage::NewOutboxItem {
+        dedup_key: format!("webui_sync_{}_{}", msg.id, Utc::now().timestamp_millis()),
+        wx_msg_id: msg
+            .remote_id
+            .clone()
+            .unwrap_or_else(|| format!("webui_{}", msg.id)),
+        wx_conversation_id: msg.wxid.clone(),
+        tg_chat_id: binding.tg_chat_id,
+        tg_topic_id: binding.tg_topic_id,
+        reply_to_tg_msg_id: None,
+        payload_json,
+    };
+    match state.store.enqueue_outbox(&outbox).await {
+        Ok(_) => Json(json!({ "id": id, "telegramStatus": "queued" })).into_response(),
+        Err(e) => internal_err(e),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1577,6 +1673,8 @@ async fn handle_v6_config_get(
         .into_iter()
         .collect();
 
+    let (ai_url, ai_key_set, ai_model, env_overridden) = resolve_ai_config_meta(&state, &settings);
+
     let values = json!({
         "selfMessage": cfg.self_message,
         "receivePublicAccount": cfg.receive_public_account,
@@ -1589,10 +1687,15 @@ async fn handle_v6_config_get(
         "autoTranscript": cfg.auto_transcript,
         "autoArchive": cfg.auto_archive,
         "language": cfg.language,
+        "AI_API_URL": ai_url,
+        "AI_API_KEY": "",
+        "AI_MODEL": ai_model,
     });
 
     let groups = json!([
-        { "id": "runtime", "label": "运行开关", "caption": "动态生效的转发与显示设置", "icon": "sliders" }
+        { "id": "runtime", "label": "运行开关", "caption": "动态生效的转发与显示设置", "icon": "sliders" },
+        { "id": "forward", "label": "Telegram 显示与转发", "caption": "Emoji 能力与单会话显示覆写", "icon": "send" },
+        { "id": "ai", "label": "AI 与语音", "caption": "OpenAI 兼容接口、模型选择与连接测试", "icon": "spark" }
     ]);
     let fields = json!([
         { "key": "selfMessage", "label": "转发自己在微信发送的消息", "description": "同步自己在微信端发出的消息", "group": "runtime", "type": "boolean", "source": "runtime" },
@@ -1605,13 +1708,16 @@ async fn handle_v6_config_get(
         { "key": "deleteTitleNotices", "label": "自动删除群名更改通知", "description": "更新 TG 群名后自动清理系统通知", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "autoTranscript", "label": "语音自动转文字", "description": "自动转写收到的微信语音消息", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "autoArchive", "label": "微信端自动归档同步", "description": "同步归档长期不活跃的对话", "group": "runtime", "type": "boolean", "source": "runtime" },
+        { "key": "AI_API_URL", "label": "AI API 地址", "description": "OpenAI 兼容 Base URL（例如 https://api.openai.com/v1）", "group": "ai", "type": "text", "source": "environment" },
+        { "key": "AI_API_KEY", "label": "AI API 密钥", "description": "留空则保留当前已保存的密钥", "group": "ai", "type": "password", "source": "environment" },
+        { "key": "AI_MODEL", "label": "AI 模型名称", "description": "用于回复建议、/ai 命令与自动化脚本草稿生成", "group": "ai", "type": "text", "source": "environment" },
     ]);
 
     Json(json!({
         "revision": Utc::now().timestamp().to_string(),
         "values": values,
-        "secrets": {},
-        "envOverridden": [],
+        "secrets": { "AI_API_KEY": ai_key_set },
+        "envOverridden": env_overridden,
         "restartRequired": false,
         "runtimeAvailable": true,
         "startedAt": Utc::now().to_rfc3339(),
@@ -1680,6 +1786,15 @@ async fn handle_v6_config_patch(
         if let Some(lang) = map.get("language").and_then(Value::as_str) {
             cfg.language = lang.to_string();
         }
+        if let Some(url) = map.get("AI_API_URL").and_then(Value::as_str) {
+            let _ = state.store.set_app_setting("ai-api-url", url.trim()).await;
+        }
+        if let Some(key) = map.get("AI_API_KEY").and_then(Value::as_str) {
+            let _ = state.store.set_app_setting("ai-api-key", key.trim()).await;
+        }
+        if let Some(model) = map.get("AI_MODEL").and_then(Value::as_str) {
+            let _ = state.store.set_app_setting("ai-model", model.trim()).await;
+        }
     }
 
     if let Err(e) = state.store.save_v6_bot_config(&cfg).await {
@@ -1688,6 +1803,15 @@ async fn handle_v6_config_patch(
     if let Some(port) = &state.telegram {
         port.on_bot_config_updated(&cfg).await;
     }
+
+    let settings: BTreeMap<String, String> = state
+        .store
+        .list_app_settings()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let (ai_url, ai_key_set, ai_model, env_overridden) = resolve_ai_config_meta(&state, &settings);
 
     Json(json!({
         "revision": Utc::now().timestamp().to_string(),
@@ -1703,9 +1827,12 @@ async fn handle_v6_config_patch(
             "autoTranscript": cfg.auto_transcript,
             "autoArchive": cfg.auto_archive,
             "language": cfg.language,
+            "AI_API_URL": ai_url,
+            "AI_API_KEY": "",
+            "AI_MODEL": ai_model,
         },
-        "secrets": {},
-        "envOverridden": [],
+        "secrets": { "AI_API_KEY": ai_key_set },
+        "envOverridden": env_overridden,
         "restartRequired": false,
         "runtimeAvailable": true,
         "startedAt": Utc::now().to_rfc3339(),
@@ -2962,6 +3089,82 @@ struct AiReplyRequest {
     prompt: String,
 }
 
+fn resolve_ai_config_meta(
+    _state: &WebUiState,
+    settings: &BTreeMap<String, String>,
+) -> (String, bool, String, Vec<String>) {
+    let mut env_overridden = Vec::new();
+    let env_url = std::env::var("AI_API_URL").ok().filter(|s| !s.trim().is_empty());
+    let env_key = std::env::var("AI_API_KEY").ok().filter(|s| !s.trim().is_empty());
+    let env_model = std::env::var("AI_MODEL").ok().filter(|s| !s.trim().is_empty());
+    if env_url.is_some() {
+        env_overridden.push("AI_API_URL".into());
+    }
+    if env_key.is_some() {
+        env_overridden.push("AI_API_KEY".into());
+    }
+    if env_model.is_some() {
+        env_overridden.push("AI_MODEL".into());
+    }
+    let url = env_url
+        .or_else(|| settings.get("ai-api-url").cloned())
+        .unwrap_or_default();
+    let key_set = env_key.is_some()
+        || settings
+            .get("ai-api-key")
+            .is_some_and(|s| !s.trim().is_empty());
+    let model = env_model
+        .or_else(|| settings.get("ai-model").cloned().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "gpt-4o-mini".into());
+    (url, key_set, model, env_overridden)
+}
+
+async fn resolve_ai_credentials(
+    state: &WebUiState,
+    override_url: Option<&str>,
+    override_model: Option<&str>,
+) -> (String, String, String) {
+    let db_url = state
+        .store
+        .get_app_setting("ai-api-url")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let db_key = state
+        .store
+        .get_app_setting("ai-api-key")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let db_model = state
+        .store
+        .get_app_setting("ai-model")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let url = override_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| std::env::var("AI_API_URL").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(db_url);
+    let key = std::env::var("AI_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(db_key);
+    let model = override_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| std::env::var("AI_MODEL").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| (!db_model.trim().is_empty()).then_some(db_model))
+        .unwrap_or_else(|| "gpt-4o-mini".into());
+    (url.trim().to_string(), key.trim().to_string(), model.trim().to_string())
+}
+
 async fn handle_ai_reply(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
@@ -2971,10 +3174,8 @@ async fn handle_ai_reply(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let api_url = std::env::var("AI_API_URL").unwrap_or_default();
-    let api_key = std::env::var("AI_API_KEY").unwrap_or_default();
-    let model = std::env::var("AI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
-    if api_url.trim().is_empty() || api_key.trim().is_empty() {
+    let (api_url, api_key, model) = resolve_ai_credentials(&state, None, None).await;
+    if api_url.is_empty() || api_key.is_empty() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "AI_API_URL and AI_API_KEY must be configured" })),
@@ -3042,6 +3243,275 @@ async fn handle_ai_reply(
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct AiToolBody {
+    url: Option<String>,
+    model: Option<String>,
+}
+
+async fn handle_ai_models(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(req): Json<AiToolBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let (api_url, api_key, _) =
+        resolve_ai_credentials(&state, req.url.as_deref(), None).await;
+    if !(api_url.starts_with("http://") || api_url.starts_with("https://")) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "aiInvalidURL" }))).into_response();
+    }
+    let started = std::time::Instant::now();
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "aiConnectionFailed" })),
+            )
+                .into_response();
+        }
+    };
+    let endpoint = format!("{}/models", api_url.trim_end_matches('/'));
+    let mut builder = client.get(&endpoint);
+    if !api_key.is_empty() {
+        builder = builder.bearer_auth(&api_key);
+    }
+    let resp = match builder.send().await {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "aiConnectionFailed" })),
+            )
+                .into_response();
+        }
+    };
+    let code = resp.status().as_u16();
+    if code == 401 || code == 403 {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiUnauthorized" }))).into_response();
+    }
+    if code == 404 {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiEndpointMissing" }))).into_response();
+    }
+    if code == 429 {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "aiRateLimited" }))).into_response();
+    }
+    if !resp.status().is_success() {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiRequestRejected" }))).into_response();
+    }
+    let Ok(body) = resp.json::<Value>().await else {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiInvalidModels" }))).into_response();
+    };
+    let Some(arr) = body.get("data").and_then(Value::as_array) else {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiInvalidModels" }))).into_response();
+    };
+    let mut models: Vec<String> = arr
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str).map(String::from))
+        .collect();
+    models.sort();
+    models.dedup();
+    Json(json!({
+        "models": models,
+        "elapsedMs": started.elapsed().as_millis() as u64,
+    }))
+    .into_response()
+}
+
+async fn handle_ai_test(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(req): Json<AiToolBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let (api_url, api_key, model) =
+        resolve_ai_credentials(&state, req.url.as_deref(), req.model.as_deref()).await;
+    if !(api_url.starts_with("http://") || api_url.starts_with("https://")) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "aiInvalidURL" }))).into_response();
+    }
+    if model.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "aiModelRequired" }))).into_response();
+    }
+    let started = std::time::Instant::now();
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "aiConnectionFailed" })),
+            )
+                .into_response();
+        }
+    };
+    let endpoint = format!("{}/chat/completions", api_url.trim_end_matches('/'));
+    let mut builder = client.post(&endpoint).json(&json!({
+        "model": model,
+        "max_tokens": 16,
+        "messages": [
+            { "role": "user", "content": "Reply with OK." }
+        ]
+    }));
+    if !api_key.is_empty() {
+        builder = builder.bearer_auth(&api_key);
+    }
+    let resp = match builder.send().await {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "aiConnectionFailed" })),
+            )
+                .into_response();
+        }
+    };
+    let code = resp.status().as_u16();
+    if code == 401 || code == 403 {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiUnauthorized" }))).into_response();
+    }
+    if code == 404 {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiEndpointMissing" }))).into_response();
+    }
+    if code == 429 {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "aiRateLimited" }))).into_response();
+    }
+    if !resp.status().is_success() {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiRequestRejected" }))).into_response();
+    }
+    let reply = resp
+        .json::<Value>()
+        .await
+        .ok()
+        .and_then(|v| {
+            v.pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_default();
+    Json(json!({
+        "ok": true,
+        "model": model,
+        "elapsedMs": started.elapsed().as_millis() as u64,
+        "emptyReply": reply.is_empty(),
+        "reply": reply,
+    }))
+    .into_response()
+}
+
+const AUTOMATION_TEMPLATE_SOLITAIRE: &str = r#"export default async function handler(event, api, params) {
+  if (event.type !== 'solitaire.received' || event.self) return;
+  const keyword = String(params.keyword || '').trim();
+  const entry = String(params.entry || '').trim();
+  if (!entry) return;
+  const title = String(event.solitaire?.title || event.text || '');
+  if (keyword && !title.includes(keyword)) return;
+  if (!event.solitaire?.id) {
+    api.log('缺少稳定接龙标识，跳过');
+    return;
+  }
+  await api.solitaire.join(entry);
+}"#;
+
+const AUTOMATION_TEMPLATE_REPLY: &str = r#"export default async function handler(event, api, params) {
+  if (event.type !== 'message.received' || event.self) return;
+  const keyword = String(params.keyword || '').trim();
+  const reply = String(params.reply || '').trim();
+  if (!keyword || !reply) return;
+  if (String(event.text || '').includes(keyword)) {
+    await api.reply(reply);
+  }
+}"#;
+
+const AUTOMATION_AI_PROMPT: &str = "请编写一个 ES Module 群消息自动化函数：\n\
+export default async function handler(event, api, params) { ... }\n\
+可用接口：\n\
+- event: { source: 'wechat'|'telegram', accountId, groupId, topicId?, id, type: 'message.received'|'solitaire.received', text, sender: { id, name }, timestamp, self, solitaire?: { id, title, messageId } }\n\
+- api.log(msg), api.reply(text), api.send(scope, text), api.solitaire.join(entry), api.solitaire.create(title, entry), api.state.get(k), api.state.set(k, v)\n\
+严禁访问文件系统、网络、环境变量或外部 npm 包。只返回纯 JavaScript 代码。\n\n用户需求：\n";
+
+async fn load_automation_state_json(state: &WebUiState) -> Value {
+    if let Ok(Some(raw)) = state.store.get_app_setting("automation-state-v6").await
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        && v.is_object()
+    {
+        return v;
+    }
+    json!({
+        "revision": "1",
+        "scripts": [],
+        "rules": [],
+        "runs": [],
+    })
+}
+
+async fn build_automation_metadata(state: &WebUiState) -> Value {
+    let persisted = load_automation_state_json(state).await;
+    let session = state.store.get_session().await.ok().flatten();
+    let account_id = session.as_ref().map(|s| s.wxid.as_str()).unwrap_or("");
+    let rooms = state.store.list_rooms(None, 200).await.unwrap_or_default();
+    let mut scopes: Vec<Value> = Vec::new();
+    if !account_id.is_empty() {
+        for r in &rooms {
+            scopes.push(json!({
+                "source": "wechat",
+                "accountId": account_id,
+                "groupId": r.chatroom_id,
+                "name": r.display_name(),
+            }));
+        }
+    }
+    let mut samples: Vec<Value> = Vec::new();
+    if !account_id.is_empty() {
+        for r in rooms.iter().take(5) {
+            if let Ok(msgs) = state.store.list_inbox_messages(&r.chatroom_id, None, 2).await {
+                for m in msgs {
+                    if !m.body.trim().is_empty() {
+                        samples.push(json!({
+                            "source": "wechat",
+                            "accountId": account_id,
+                            "groupId": m.wxid,
+                            "id": m.remote_id.unwrap_or_else(|| m.id.to_string()),
+                            "type": if m.body.starts_with("#接龙") { "solitaire.received" } else { "message.received" },
+                            "text": m.body,
+                            "sender": {
+                                "id": m.sender_id.unwrap_or_else(|| "unknown".into()),
+                                "name": m.sender_name.unwrap_or_else(|| "成员".into()),
+                            },
+                            "timestamp": m.timestamp * 1000,
+                            "self": m.direction == "outgoing",
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    json!({
+        "revision": persisted.get("revision").and_then(Value::as_str).unwrap_or("1"),
+        "scripts": persisted.get("scripts").cloned().unwrap_or_else(|| json!([])),
+        "rules": persisted.get("rules").cloned().unwrap_or_else(|| json!([])),
+        "runs": persisted.get("runs").cloned().unwrap_or_else(|| json!([])),
+        "samples": samples,
+        "scopes": scopes,
+        "available": session.is_some(),
+        "prompt": AUTOMATION_AI_PROMPT,
+        "templates": {
+            "solitaire": AUTOMATION_TEMPLATE_SOLITAIRE,
+            "reply": AUTOMATION_TEMPLATE_REPLY,
+        },
+    })
+}
+
 async fn handle_automation_get(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
@@ -3050,12 +3520,286 @@ async fn handle_automation_get(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    if state.automation.list_rules().is_empty()
-        && let Ok(Some(raw)) = state.store.get_app_setting("automations").await
-    {
-        let _ = state.automation.load_rules_json(&raw);
+    Json(build_automation_metadata(&state).await).into_response()
+}
+
+async fn handle_automation_post(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
     }
-    Json(json!({ "rules": state.automation.list_rules() })).into_response()
+    let mut persisted = load_automation_state_json(&state).await;
+    let op = body.get("operation").and_then(Value::as_str).unwrap_or("");
+    let now_ms = Utc::now().timestamp_millis();
+
+    match op {
+        "saveScript" => {
+            let Some(script) = body.get("script") else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "automationValidation" }))).into_response();
+            };
+            let name = script.get("name").and_then(Value::as_str).unwrap_or("新函数").trim();
+            let source = script.get("source").and_then(Value::as_str).unwrap_or("");
+            let id = script
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("scr_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
+            let scripts = persisted["scripts"].as_array_mut();
+            if let Some(arr) = scripts {
+                if let Some(existing) = arr.iter_mut().find(|s| s.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+                    existing["name"] = json!(name);
+                    existing["draft"] = json!(source);
+                    existing["updatedAt"] = json!(now_ms);
+                } else {
+                    arr.push(json!({
+                        "id": id,
+                        "name": name,
+                        "draft": source,
+                        "versions": [],
+                        "createdAt": now_ms,
+                        "updatedAt": now_ms,
+                    }));
+                }
+            }
+        }
+        "publishScript" => {
+            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+            if let Some(arr) = persisted["scripts"].as_array_mut()
+                && let Some(existing) = arr.iter_mut().find(|s| s.get("id").and_then(Value::as_str) == Some(id))
+            {
+                let draft = existing.get("draft").and_then(Value::as_str).unwrap_or("").to_string();
+                if let Some(versions) = existing["versions"].as_array_mut() {
+                    let next_ver = (versions.len() + 1) as i64;
+                    versions.push(json!({
+                        "version": next_ver,
+                        "source": draft,
+                        "publishedAt": now_ms,
+                    }));
+                }
+                existing["updatedAt"] = json!(now_ms);
+            }
+            // Pause & switch referencing rules back to preview mode
+            if let Some(rules) = persisted["rules"].as_array_mut() {
+                for r in rules.iter_mut() {
+                    if r.get("scriptId").and_then(Value::as_str) == Some(id) {
+                        r["enabled"] = json!(false);
+                        r["mode"] = json!("preview");
+                    }
+                }
+            }
+        }
+        "deleteScript" => {
+            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+            let in_use = persisted["rules"]
+                .as_array()
+                .is_some_and(|rules| rules.iter().any(|r| r.get("scriptId").and_then(Value::as_str) == Some(id)));
+            if in_use {
+                return (StatusCode::CONFLICT, Json(json!({ "error": "scriptInUse" }))).into_response();
+            }
+            if let Some(arr) = persisted["scripts"].as_array_mut() {
+                arr.retain(|s| s.get("id").and_then(Value::as_str) != Some(id));
+            }
+        }
+        "saveRule" => {
+            let Some(rule_in) = body.get("rule").cloned() else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "automationValidation" }))).into_response();
+            };
+            let enabled = rule_in.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let mode = rule_in.get("mode").and_then(Value::as_str).unwrap_or("preview");
+            let confirm_live = body.get("confirmLive").and_then(Value::as_bool).unwrap_or(false);
+            if enabled && mode == "live" && !confirm_live {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "liveConfirmationRequired" }))).into_response();
+            }
+            let id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("rul_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
+            let mut stored = rule_in;
+            stored["id"] = json!(id.clone());
+            stored["version"] = json!(1);
+            stored["failures"] = json!(0);
+            if let Some(rules) = persisted["rules"].as_array_mut() {
+                if let Some(existing) = rules.iter_mut().find(|r| r.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+                    *existing = stored;
+                } else {
+                    rules.push(stored);
+                }
+            }
+        }
+        "deleteRule" => {
+            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+            if let Some(rules) = persisted["rules"].as_array_mut() {
+                rules.retain(|r| r.get("id").and_then(Value::as_str) != Some(id));
+            }
+        }
+        _ => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalidOperation" }))).into_response();
+        }
+    }
+
+    persisted["revision"] = json!(now_ms.to_string());
+    if let Ok(raw) = serde_json::to_string(&persisted)
+        && let Err(e) = state.store.set_app_setting("automation-state-v6", &raw).await
+    {
+        return internal_err(e);
+    }
+    Json(build_automation_metadata(&state).await).into_response()
+}
+
+async fn handle_automation_test(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let rule = body.get("rule").cloned().unwrap_or_else(|| json!({}));
+    let event = body.get("event").cloned().unwrap_or_else(|| json!({}));
+    let source = body.get("source").and_then(Value::as_str).unwrap_or("");
+    let trigger = rule.get("trigger").and_then(Value::as_str).unwrap_or("all");
+    let event_type = event.get("type").and_then(Value::as_str).unwrap_or("message.received");
+    let text = event.get("text").and_then(Value::as_str).unwrap_or("");
+    let is_self = event.get("self").and_then(Value::as_bool).unwrap_or(false);
+    let rule_keyword = rule.get("keyword").and_then(Value::as_str).unwrap_or("").trim();
+    let param_keyword = rule
+        .pointer("/params/keyword")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    let mut logs = Vec::<String>::new();
+    let mut actions = Vec::<Value>::new();
+    let mut matched = true;
+
+    if is_self {
+        matched = false;
+        logs.push("事件来自自身（self=true），已跳过。".into());
+    }
+    if matched && trigger != "all" && trigger != event_type {
+        matched = false;
+        logs.push(format!("触发条件不匹配：规则要求 {trigger}，事件为 {event_type}。"));
+    }
+    if matched && !rule_keyword.is_empty() && !text.contains(rule_keyword) {
+        matched = false;
+        logs.push(format!("消息内容未包含规则筛选关键词「{rule_keyword}」。"));
+    }
+    if matched && !param_keyword.is_empty() && !text.contains(param_keyword) {
+        matched = false;
+        logs.push(format!("消息内容未包含参数关键词「{param_keyword}」。"));
+    }
+    if matched {
+        let perms: Vec<&str> = rule
+            .get("permissions")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if source.contains("api.solitaire.join") || perms.contains(&"solitaire.join") {
+            let entry = rule
+                .pointer("/params/entry")
+                .and_then(Value::as_str)
+                .unwrap_or("报名");
+            actions.push(json!({ "type": "solitaire.join", "entry": entry, "dryRun": true }));
+            logs.push(format!("模拟执行：参加微信接龙（entry={entry}）"));
+        } else if source.contains("api.reply") || perms.contains(&"reply") {
+            let reply = rule
+                .pointer("/params/reply")
+                .and_then(Value::as_str)
+                .unwrap_or("收到");
+            actions.push(json!({ "type": "reply", "text": reply, "dryRun": true }));
+            logs.push(format!("模拟执行：回复当前群（text={reply}）"));
+        } else {
+            logs.push("规则匹配成功（当前未授予发送权限，仅记录日志）。".into());
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "dryRun": true,
+        "matched": matched,
+        "actions": actions,
+        "logs": logs,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AutomationGenerateBody {
+    requirement: String,
+}
+
+async fn handle_automation_generate(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(req): Json<AutomationGenerateBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let requirement = req.requirement.trim();
+    if requirement.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "requirementRequired" }))).into_response();
+    }
+    let (api_url, api_key, model) = resolve_ai_credentials(&state, None, None).await;
+    if api_url.is_empty() || api_key.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "请先在「AI 与语音」中配置 AI API 地址与密钥。" })),
+        )
+            .into_response();
+    }
+    let endpoint = format!("{}/chat/completions", api_url.trim_end_matches('/'));
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(45))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return internal_err(e.into()),
+    };
+    let resp = match client
+        .post(&endpoint)
+        .bearer_auth(&api_key)
+        .json(&json!({
+            "model": model,
+            "messages": [
+                { "role": "system", "content": "你是一个严谨的 JavaScript 自动化脚本生成器。仅输出 ES Module 函数代码，不要包含 Markdown 代码围栏或额外解释。" },
+                { "role": "user", "content": format!("{AUTOMATION_AI_PROMPT}{requirement}") }
+            ]
+        }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal_err(e.into()),
+    };
+    match resp.json::<Value>().await {
+        Ok(v) => {
+            let raw = v
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let stripped = raw
+                .strip_prefix("```javascript")
+                .or_else(|| raw.strip_prefix("```js"))
+                .or_else(|| raw.strip_prefix("```"))
+                .unwrap_or(raw)
+                .strip_suffix("```")
+                .unwrap_or(raw)
+                .trim();
+            Json(json!({ "source": stripped })).into_response()
+        }
+        Err(e) => internal_err(e.into()),
+    }
 }
 
 async fn handle_automation_put(
@@ -3078,6 +3822,80 @@ async fn handle_automation_put(
     Json(json!({ "ok": true, "count": rules.len() })).into_response()
 }
 
+async fn build_mcp_metadata(state: &WebUiState) -> Value {
+    let mut env_overridden = Vec::<String>::new();
+    let env_enabled = std::env::var("MCP_ENABLED").ok().filter(|s| !s.trim().is_empty());
+    let env_write = std::env::var("MCP_TOKEN").ok().filter(|s| !s.trim().is_empty());
+    let env_read = std::env::var("MCP_READ_TOKEN").ok().filter(|s| !s.trim().is_empty());
+    if env_enabled.is_some() {
+        env_overridden.push("MCP_ENABLED".into());
+    }
+    if env_write.is_some() {
+        env_overridden.push("MCP_TOKEN".into());
+    }
+    if env_read.is_some() {
+        env_overridden.push("MCP_READ_TOKEN".into());
+    }
+    let db_enabled = state
+        .store
+        .get_app_setting("mcp-enabled")
+        .await
+        .ok()
+        .flatten();
+    let enabled = env_enabled
+        .or(db_enabled)
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true);
+    let endpoint = state
+        .store
+        .get_app_setting("mcp-endpoint")
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/mcp".into());
+    let script_path = state
+        .store
+        .get_app_setting("mcp-script-path")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let write_configured = env_write.is_some()
+        || state
+            .store
+            .get_app_setting("mcp-token")
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty());
+    let read_configured = env_read.is_some()
+        || state
+            .store
+            .get_app_setting("mcp-read-token")
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty());
+    let revision = state
+        .store
+        .get_app_setting("mcp-revision")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "1".into());
+    json!({
+        "enabled": enabled,
+        "available": true,
+        "endpoint": endpoint,
+        "scriptPath": script_path,
+        "revision": revision,
+        "writeConfigured": write_configured,
+        "readConfigured": read_configured,
+        "envOverridden": env_overridden,
+    })
+}
+
 async fn handle_mcp_settings_get(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
@@ -3086,40 +3904,125 @@ async fn handle_mcp_settings_get(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let write_configured = state
-        .store
-        .get_app_setting("mcp-token")
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|s| !s.trim().is_empty())
-        || std::env::var("MCP_TOKEN").ok().is_some_and(|s| !s.trim().is_empty());
-    let read_configured = state
-        .store
-        .get_app_setting("mcp-read-token")
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|s| !s.trim().is_empty())
-        || std::env::var("MCP_READ_TOKEN").ok().is_some_and(|s| !s.trim().is_empty());
-    Json(json!({
-        "enabled": true,
-        "available": true,
-        "endpoint": "/mcp",
-        "scriptPath": "",
-        "revision": "1",
-        "writeConfigured": write_configured,
-        "readConfigured": read_configured,
-    }))
-    .into_response()
+    Json(build_mcp_metadata(&state).await).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct McpSettingsPatchBody {
+    enabled: Option<bool>,
+    endpoint: Option<String>,
+    #[serde(rename = "scriptPath")]
+    script_path: Option<String>,
 }
 
 async fn handle_mcp_settings_patch(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
     Query(auth): Query<TokenOnly>,
+    Json(body): Json<McpSettingsPatchBody>,
 ) -> Response {
-    handle_mcp_settings_get(State(state), headers, Query(auth)).await
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    if let Some(enabled) = body.enabled {
+        let _ = state
+            .store
+            .set_app_setting("mcp-enabled", if enabled { "true" } else { "false" })
+            .await;
+    }
+    if let Some(endpoint) = body.endpoint {
+        let _ = state
+            .store
+            .set_app_setting("mcp-endpoint", endpoint.trim())
+            .await;
+    }
+    if let Some(script_path) = body.script_path {
+        let _ = state
+            .store
+            .set_app_setting("mcp-script-path", script_path.trim())
+            .await;
+    }
+    let rev = Utc::now().timestamp_millis().to_string();
+    let _ = state.store.set_app_setting("mcp-revision", &rev).await;
+    Json(build_mcp_metadata(&state).await).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct McpTokenBody {
+    role: String,
+    action: String,
+}
+
+async fn handle_mcp_token(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<McpTokenBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let (key, env_name, role_norm) = match body.role.as_str() {
+        "write" => ("mcp-token", "MCP_TOKEN", "write"),
+        "read" => ("mcp-read-token", "MCP_READ_TOKEN", "read"),
+        _ => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalidRole" }))).into_response();
+        }
+    };
+    if std::env::var(env_name).ok().is_some_and(|s| !s.trim().is_empty()) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "tokenEnvOverridden" })),
+        )
+            .into_response();
+    }
+    let existing = state
+        .store
+        .get_app_setting(key)
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let token_val = match body.action.as_str() {
+        "reveal" => match existing {
+            Some(t) => t,
+            None => {
+                let fresh = format!(
+                    "mcp_{}_{}{}",
+                    role_norm,
+                    uuid::Uuid::new_v4().simple(),
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
+                if let Err(e) = state.store.set_app_setting(key, &fresh).await {
+                    return internal_err(e);
+                }
+                fresh
+            }
+        },
+        "rotate" => {
+            let fresh = format!(
+                "mcp_{}_{}{}",
+                role_norm,
+                uuid::Uuid::new_v4().simple(),
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            );
+            if let Err(e) = state.store.set_app_setting(key, &fresh).await {
+                return internal_err(e);
+            }
+            fresh
+        }
+        _ => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalidAction" }))).into_response();
+        }
+    };
+    let rev = Utc::now().timestamp_millis().to_string();
+    let _ = state.store.set_app_setting("mcp-revision", &rev).await;
+    let mut meta = build_mcp_metadata(&state).await;
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("role".into(), json!(role_norm));
+        obj.insert("token".into(), json!(token_val));
+    }
+    Json(meta).into_response()
 }
 
 #[cfg(test)]

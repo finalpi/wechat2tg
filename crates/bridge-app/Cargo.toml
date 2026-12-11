@@ -19,6 +19,7 @@ bridge-storage = { path = "../bridge-storage" }
 bridge-webui = { path = "../bridge-webui" }
 chrono.workspace = true
 dotenvy.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
 telegram = { path = "../telegram" }
 telegram-mtproto = { path = "../telegram-mtproto" }

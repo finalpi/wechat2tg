@@ -176,7 +176,7 @@ export function AutomationPanel({token}:{token:string}) {
     setEvent(JSON.stringify({...cleanScope(scope),id:'sample-message',type:solitaire?'solitaire.received':'message.received',text:String(parseParams(params)?.keyword || rule.keyword || (solitaire?'#接龙 午餐':'帮助')),sender:{id:'sample-user',name:'测试成员'},timestamp:Date.now(),self:false,...(solitaire?{solitaire:{id:'sample-round',title:String(parseParams(params)?.keyword || rule.keyword || '#接龙 午餐'),messageId:'9007199254740993123'}}:{})},null,2))
   }
   if(!meta)return <div className="flex flex-col gap-3">{error?<><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert><Button variant="outline" className="self-start" onClick={()=>setLoadNonce(v=>v+1)}>重试</Button></>:<Spinner />}</div>
-  return <Card>
+  return <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
     <CardHeader><div className="flex flex-wrap items-center justify-between gap-2"><CardTitle>群消息自动化 <Badge variant="outline">开发版</Badge></CardTitle><Button variant="outline" disabled={busy} onClick={()=>void reload()}>刷新配置与记录</Button></div><CardDescription>选群 → 选择触发条件 → 执行函数。默认只预览，确认后再开启实际执行。</CardDescription></CardHeader>
     <CardContent className="flex min-w-0 flex-col gap-4">
       {!meta.available && <Alert><AlertDescription>当前为离线编辑：可以编写、发布函数和模拟，不能启用实际执行。请在 Bot 登录后刷新目录。</AlertDescription></Alert>}

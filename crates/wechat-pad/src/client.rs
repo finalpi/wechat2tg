@@ -169,6 +169,23 @@ impl WechatPadClient {
         Ok(resp)
     }
 
+    /// Logs out the WeChat session (`/Login/LogOut`).
+    pub async fn logout(&self, wxid: &str) -> Result<()> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Login/LogOut"))
+            .query(&[("wxid", wxid)])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 && !resp.success {
+            bail!("LogOut failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(())
+    }
+
     pub async fn sync_messages(&self, wxid: &str) -> Result<ApiResponse<SyncData>> {
         let resp: ApiResponse<SyncData> = self
             .http
@@ -1500,6 +1517,43 @@ impl WechatPadClient {
             bail!("{msg}");
         }
         Ok(resp.data.unwrap_or_else(|| json!({})))
+    }
+
+    /// Accepts an incoming WeChat transfer (`/TenPay/Collectmoney`, matching `v6` `TransferService`).
+    pub async fn confirm_transfer(
+        &self,
+        wxid: &str,
+        payer: &str,
+        transfer_id: &str,
+        transaction_id: &str,
+        invalid_time: &str,
+    ) -> Result<()> {
+        let resp = self
+            .http
+            .post(self.url("/TenPay/Collectmoney"))
+            .timeout(Duration::from_secs(15))
+            .json(&json!({
+                "Wxid": wxid,
+                "ToUserName": payer,
+                "TransFerId": transfer_id,
+                "TransactionId": transaction_id,
+                "InvalidTime": invalid_time,
+            }))
+            .send()
+            .await?;
+        if matches!(resp.status().as_u16(), 404 | 405) {
+            bail!("当前 wx2tg-server 服务端未提供 /TenPay/Collectmoney 接口");
+        }
+        let parsed: ApiResponse<Value> = resp.json().await?;
+        if parsed.code != 0 || !parsed.success {
+            let msg = if parsed.message.trim().is_empty() {
+                "接收转账失败，请在微信客户端查看".to_string()
+            } else {
+                parsed.message.trim().to_string()
+            };
+            bail!("{msg}");
+        }
+        Ok(())
     }
 
     /// Fetches Moments timeline (`/FriendCircle/GetList`).

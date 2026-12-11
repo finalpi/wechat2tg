@@ -240,7 +240,7 @@ export function CreateGroupDialog({
               {Array.from(selected.values()).map(item => (
                 <Badge key={item.wxId} variant="secondary" className="gap-1 pr-1 text-xs font-normal">
                   <span className="max-w-[100px] truncate">{item.name || item.wxId}</span>
-                  <button type="button" aria-label={`移除 ${item.name}`} onClick={() => toggle(item)} className="rounded hover:bg-black/10 dark:hover:bg-white/10">
+                  <button type="button" aria-label={`移除 ${item.name}`} onClick={() => toggle(item)} className="rounded hover:bg-accent">
                     <X className="size-3" />
                   </button>
                 </Badge>
@@ -436,7 +436,7 @@ export function ChatInfoDialog({
         <Button
           variant="ghost"
           size="icon"
-          className="size-8 rounded-md text-foreground/70 hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08]"
+          className="size-8 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
           aria-label={isGroup ? '群聊管理' : '好友信息'}
           title={isGroup ? '群聊信息与管理' : '好友信息与管理'}
         >

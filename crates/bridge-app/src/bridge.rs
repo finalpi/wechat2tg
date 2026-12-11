@@ -120,9 +120,12 @@ impl Bridge {
             BotCommand { command: "status".into(), description: "运行状态".into() },
             BotCommand { command: "settings".into(), description: "程序设置".into() },
             BotCommand { command: "sync".into(), description: "同步微信联系人与群成员".into() },
-            BotCommand { command: "info".into(), description: "查看/管理当前群或联系人".into() },
+            BotCommand { command: "group".into(), description: "查看/管理当前群或联系人".into() },
             BotCommand { command: "at".into(), description: "在微信群中 @ 成员".into() },
+            BotCommand { command: "revoke".into(), description: "回复某条消息以撤回微信消息".into() },
+            BotCommand { command: "ai".into(), description: "AI 回复建议".into() },
             BotCommand { command: "login".into(), description: "微信扫码登录".into() },
+            BotCommand { command: "logout".into(), description: "退出微信登录".into() },
             BotCommand { command: "contacts".into(), description: "搜索联系人".into() },
             BotCommand { command: "rooms".into(), description: "搜索微信群".into() },
             BotCommand { command: "bind".into(), description: "绑定当前群".into() },
@@ -691,6 +694,18 @@ impl Bridge {
                     .wx
                     .download_image(self_wxid, &msg.conversation_id, msg.msg_id, *length)
                     .await;
+                if let Err(ref err) = downloaded
+                    && err.to_string().contains("(-13)")
+                    && let Ok(reauth) = self.wx.twice_auto_auth(self_wxid).await
+                    && reauth.code == 0
+                    && reauth.success
+                {
+                    info!(wxid = %self_wxid, "recovered -13 session via TwiceAutoAuth, retrying image download");
+                    downloaded = self
+                        .wx
+                        .download_image(self_wxid, &msg.conversation_id, msg.msg_id, *length)
+                        .await;
+                }
                 if downloaded.is_err() && msg.is_self && msg.conversation_id != self_wxid {
                     downloaded = self
                         .wx
@@ -1145,27 +1160,68 @@ impl Bridge {
                 }
             }
             MessageContent::Transfer {
+                transfer_id,
+                transaction_id,
                 fee_desc,
                 pay_memo,
-                ..
+                pay_sub_type,
+                invalid_time,
+                payer_username,
             } => {
-                let mut text = format!("<b>转账 {}</b>", escape_html(fee_desc));
+                let title = match *pay_sub_type {
+                    3 => format!("已收款 {}", escape_html(fee_desc)),
+                    4 => format!("已退还转账 {}", escape_html(fee_desc)),
+                    _ => format!("转账 {}", escape_html(fee_desc)),
+                };
+                let mut text = format!("<b>{title}</b>");
                 if !pay_memo.is_empty() {
                     text.push_str(&format!("\n<i>{}</i>", escape_html(pay_memo)));
                 }
+                let mut buttons = Vec::new();
+                if *pay_sub_type == 1
+                    && !msg.is_self
+                    && !transfer_id.trim().is_empty()
+                    && !transaction_id.trim().is_empty()
+                {
+                    let payer = if !payer_username.trim().is_empty() {
+                        payer_username.trim().to_string()
+                    } else if msg.is_room {
+                        msg.sender_id.clone()
+                    } else {
+                        msg.conversation_id.clone()
+                    };
+                    if !payer.is_empty() && payer != self_wxid {
+                        let token = self.interactions.lock().await.register_callback(
+                            PendingCallbackAction::Transfer {
+                                payer,
+                                transfer_id: transfer_id.clone(),
+                                transaction_id: transaction_id.clone(),
+                                invalid_time: invalid_time.clone(),
+                                fee_desc: fee_desc.clone(),
+                            },
+                        );
+                        buttons.push(vec![OutboxButton {
+                            text: format!("✅ 接收转账 {fee_desc}"),
+                            callback_data: Some(format!("tr:{token}")),
+                            url: None,
+                            copy_text: None,
+                            style: Some("success".into()),
+                        }]);
+                    }
+                }
                 TelegramDeliveryPayload::HtmlText {
                     html: with_prefix(&text),
-                    buttons: Vec::new(),
+                    buttons,
                     enable_link_preview: false,
                     raw_wechat_content: true,
                 }
             }
             MessageContent::FriendCard {
+                username,
                 nickname,
                 alias,
                 province,
                 city,
-                ..
             } => {
                 let mut lines = vec![format!("<b>{}</b>", escape_html(nickname))];
                 if !alias.is_empty() {
@@ -1175,9 +1231,25 @@ impl Bridge {
                 if !region.is_empty() {
                     lines.push(escape_html(&region));
                 }
+                let copy_id = if !alias.trim().is_empty() {
+                    alias.trim()
+                } else {
+                    username.trim()
+                };
+                let buttons = if !copy_id.is_empty() {
+                    vec![vec![OutboxButton {
+                        text: "📋 复制微信号".into(),
+                        callback_data: None,
+                        url: None,
+                        copy_text: Some(copy_id.to_string()),
+                        style: None,
+                    }]]
+                } else {
+                    Vec::new()
+                };
                 TelegramDeliveryPayload::HtmlText {
                     html: with_prefix(&lines.join("\n")),
-                    buttons: Vec::new(),
+                    buttons,
                     enable_link_preview: false,
                     raw_wechat_content: true,
                 }
@@ -2439,6 +2511,16 @@ impl Bridge {
                         Err(e) => format!("修改我的群昵称失败：{}", escape_html(&e.to_string())),
                     }
                 }
+                PendingTextPrompt::AnnounceGroup { room_wxid } => {
+                    match self
+                        .wx
+                        .set_chatroom_announcement(&wxid, &room_wxid, text.trim())
+                        .await
+                    {
+                        Ok(()) => format!("已发布群公告：\n{}", escape_html(text.trim())),
+                        Err(e) => format!("发布群公告失败：{}", escape_html(&e.to_string())),
+                    }
+                }
                 PendingTextPrompt::RemarkFriend { target_wxid } => {
                     match self.wx.set_friend_remark(&wxid, &target_wxid, text.trim()).await {
                         Ok(()) => format!("已修改好友备注为：<b>{}</b>", escape_html(text.trim())),
@@ -2909,11 +2991,181 @@ impl Bridge {
             }
         }
 
-        // 4. Group management prompts (`gm:rename|remark|nick:<room_wxid>`)
+        // 3b. Transfer accept (`tr:<token>`)
+        if let Some(tok) = data.strip_prefix("tr:") {
+            let action = self.interactions.lock().await.callbacks.remove(tok);
+            if let Some(PendingCallbackAction::Transfer {
+                payer,
+                transfer_id,
+                transaction_id,
+                invalid_time,
+                fee_desc,
+            }) = action
+            {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.answer_callback_query(&cb.id, Some("微信未登录"), true).await;
+                    return;
+                };
+                if let Ok(exp) = invalid_time.trim().parse::<i64>()
+                    && exp > 0
+                    && exp <= Utc::now().timestamp()
+                {
+                    let _ = self
+                        .tg
+                        .answer_callback_query(&cb.id, Some("该转账已过期"), true)
+                        .await;
+                    if let Some(m) = msg {
+                        let _ = self
+                            .tg
+                            .edit_message_reply_markup(
+                                m.chat.id,
+                                m.message_id,
+                                Some(&InlineKeyboardMarkup::single_row(vec![
+                                    InlineButton::callback("转账已过期", "noop"),
+                                ])),
+                            )
+                            .await;
+                    }
+                    return;
+                }
+                match self
+                    .wx
+                    .confirm_transfer(&wxid, &payer, &transfer_id, &transaction_id, &invalid_time)
+                    .await
+                {
+                    Ok(()) => {
+                        let summary = format!("已收款 {fee_desc}");
+                        let _ = self
+                            .tg
+                            .answer_callback_query(&cb.id, Some(&summary), true)
+                            .await;
+                        if let Some(m) = msg {
+                            let _ = self
+                                .tg
+                                .edit_message_reply_markup(
+                                    m.chat.id,
+                                    m.message_id,
+                                    Some(&InlineKeyboardMarkup::single_row(vec![
+                                        InlineButton::callback(summary, "noop"),
+                                    ])),
+                                )
+                                .await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .tg
+                            .answer_callback_query(&cb.id, Some(&format!("接收失败：{e}")), true)
+                            .await;
+                        if let Some(m) = msg {
+                            let _ = self
+                                .tg
+                                .edit_message_reply_markup(
+                                    m.chat.id,
+                                    m.message_id,
+                                    Some(&InlineKeyboardMarkup::single_row(vec![
+                                        InlineButton::callback("结果待核实 · 请在微信查看", "noop"),
+                                    ])),
+                                )
+                                .await;
+                        }
+                    }
+                }
+                return;
+            }
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("转账操作已处理或已过期"), false)
+                .await;
+            return;
+        }
+
+        // 3c. Quit WeChat group confirm (`qg:<token>`)
+        if let Some(tok) = data.strip_prefix("qg:") {
+            let action = self.interactions.lock().await.callbacks.remove(tok);
+            if let Some(PendingCallbackAction::QuitGroupConfirm { room_wxid, title }) = action {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.answer_callback_query(&cb.id, Some("微信未登录"), true).await;
+                    return;
+                };
+                match self.wx.quit_chatroom(&wxid, &room_wxid).await {
+                    Ok(()) => {
+                        let _ = self.store.delete_binding(&room_wxid).await;
+                        let _ = self
+                            .tg
+                            .answer_callback_query(&cb.id, Some("已退出微信群并解除绑定"), false)
+                            .await;
+                        if let Some(m) = msg {
+                            let _ = self
+                                .tg
+                                .edit_message_text(
+                                    m.chat.id,
+                                    m.message_id,
+                                    &format!(
+                                        "已退出微信群 <b>{}</b> (<code>{}</code>) 并解除绑定。",
+                                        escape_html(&title),
+                                        escape_html(&room_wxid)
+                                    ),
+                                    &SendOptions::default(),
+                                )
+                                .await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .tg
+                            .answer_callback_query(&cb.id, Some(&format!("退群失败：{e}")), true)
+                            .await;
+                    }
+                }
+                return;
+            }
+        }
+
+        // 4. Group management prompts (`gm:rename|remark|nick|announce|quit|fremark:<room_wxid>`)
         if let Some(rest) = data.strip_prefix("gm:")
             && let Some((action, room_wxid)) = rest.split_once(':')
             && let Some(m) = msg
         {
+            if action == "quit" {
+                let title = self
+                    .store
+                    .get_room(room_wxid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.display_name().to_string())
+                    .unwrap_or_else(|| room_wxid.to_string());
+                let token = self.interactions.lock().await.register_callback(
+                    PendingCallbackAction::QuitGroupConfirm {
+                        room_wxid: room_wxid.into(),
+                        title: title.clone(),
+                    },
+                );
+                let kb = InlineKeyboardMarkup::single_row(vec![
+                    InlineButton::callback("⚠️ 确认退出群聊", format!("qg:{token}"))
+                        .with_style("danger"),
+                    InlineButton::callback("❌ 取消", format!("atx:{token}")),
+                ]);
+                let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+                let _ = self
+                    .tg
+                    .send_message(
+                        m.chat.id,
+                        &format!(
+                            "确认要退出微信群 <b>{}</b> (<code>{}</code>) 吗？退出后将自动解除当前会话绑定。",
+                            escape_html(&title),
+                            escape_html(room_wxid)
+                        ),
+                        &SendOptions {
+                            topic_id: m.message_thread_id,
+                            reply_markup: Some(kb),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                return;
+            }
             let (prompt, hint) = match action {
                 "rename" => (
                     PendingTextPrompt::RenameGroup { room_wxid: room_wxid.into() },
@@ -2926,6 +3178,10 @@ impl Bridge {
                 "nick" => (
                     PendingTextPrompt::MyGroupNickname { room_wxid: room_wxid.into() },
                     "请直接发送你在本群的新<b>群昵称</b>（发送 /cancel 取消）：",
+                ),
+                "announce" => (
+                    PendingTextPrompt::AnnounceGroup { room_wxid: room_wxid.into() },
+                    "请直接发送新的<b>群公告</b>内容（需群主/管理员权限，发送 /cancel 取消）：",
                 ),
                 "fremark" => (
                     PendingTextPrompt::RemarkFriend { target_wxid: room_wxid.into() },
@@ -3201,19 +3457,27 @@ impl Bridge {
                  /status — 查看微信 + Telegram MTProto 运行状态\n\
                  /settings — 程序设置（动态生效）\n\
                  /sync — 同步微信联系人、群组与群成员信息\n\
-                 /info — 查看并管理当前群或联系人（改群名/备注/群昵称）\n\
+                 /group / /info — 查看并管理当前群或联系人（改群名/备注/群昵称/群公告/退群）\n\
                  /at — 在绑定群聊中多选 @ 成员\n\
+                 /revoke — 回复某条自己发出的消息以撤回微信端消息\n\
+                 /ai [指令] — 基于当前聊天记录生成 AI 回复建议\n\
                  /cancel — 取消当前待输入操作\n\n\
+                 <b>快捷群与好友管理</b>\n\
+                 /rename &lt;新群名&gt; — 修改群实际名称\n\
+                 /remark &lt;新备注&gt; — 修改群备注或好友备注\n\
+                 /nick &lt;新昵称&gt; — 修改我在本群的昵称\n\
+                 /announce &lt;公告&gt; — 发布群公告\n\
+                 /quitgroup — 退出当前微信群\n\n\
                  <b>微信与会话</b>\n\
-                 /login — 获取微信扫码登录二维码\n\
-                 /contacts [关键词] — 查询联系人\n\
-                 /rooms [关键词] — 查询微信群\n\
+                 /login / /logout — 微信扫码登录 / 退出登录\n\
+                 /contacts [关键词] — 查询联系人（别名 /user）\n\
+                 /rooms [关键词] — 查询微信群（别名 /room）\n\
                  /bind &lt;wxid&gt; — 绑定当前会话\n\
                  /unbind [delete] — 解绑当前会话\n\
                  /forwardothers &lt;on|off&gt; — 转发群内他人消息到微信\n\
                  /blacklist [add|del|list] — 黑名单管理\n\
                  /moments — 查看最近朋友圈动态\n\
-                 /qrcode — 获取我的微信二维码\n\n\
+                 /qrcode — 获取我的微信二维码（别名 /getqr）\n\n\
                  <b>Telegram MTProto</b>\n\
                  /tglogin &lt;手机号&gt; / /tgcode / /tg2fa / /tglogout\n\
                  /creategroup &lt;wxid&gt; / /createforum [名称]"
@@ -3250,7 +3514,7 @@ impl Bridge {
                 self.spawn_background_directory_sync(wxid);
                 "已启动微信通讯录、群组与群成员同步（含企业微信 @openim 兼容）。".into()
             }
-            "/info" => {
+            "/info" | "/group" | "/members" => {
                 let Ok(Some(b)) = self
                     .store
                     .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
@@ -3263,11 +3527,29 @@ impl Bridge {
                     return;
                 };
                 if b.is_room {
+                    let room = self.store.get_room(&b.wxid).await.ok().flatten();
                     let members = self
                         .store
                         .list_room_members(&b.wxid)
                         .await
                         .unwrap_or_default();
+                    let self_wxid = self.active_wxid().await.unwrap_or_default();
+                    let my_nick = members
+                        .iter()
+                        .find(|m| m.wxid == self_wxid)
+                        .map(|m| m.display_name.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("未设置");
+                    let real_name = room
+                        .as_ref()
+                        .map(|r| r.name.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&b.title);
+                    let remark = room
+                        .as_ref()
+                        .map(|r| r.remark.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("未设置");
                     let preview: Vec<String> = members
                         .iter()
                         .take(30)
@@ -3275,9 +3557,12 @@ impl Bridge {
                         .map(|(i, m)| format!("{}. {}", i + 1, escape_html(m.best_name())))
                         .collect();
                     let body = format!(
-                        "<b>{}</b>\n<code>{}</code>\n群成员（共 {} 人）：\n{}",
+                        "<b>{}</b>\n<code>{}</code>\n群实际名称：{}\n群备注：{}\n我的群昵称：{}\n群成员（共 {} 人）：\n{}",
                         escape_html(&b.title),
                         escape_html(&b.wxid),
+                        escape_html(real_name),
+                        escape_html(remark),
+                        escape_html(my_nick),
                         members.len(),
                         if preview.is_empty() {
                             "暂无缓存，请执行 /sync 同步".into()
@@ -3286,11 +3571,18 @@ impl Bridge {
                         }
                     );
                     let kb = InlineKeyboardMarkup {
-                        rows: vec![vec![
-                            InlineButton::callback("修改群名称", format!("gm:rename:{}", b.wxid)),
-                            InlineButton::callback("修改群备注", format!("gm:remark:{}", b.wxid)),
-                            InlineButton::callback("我的群昵称", format!("gm:nick:{}", b.wxid)),
-                        ]],
+                        rows: vec![
+                            vec![
+                                InlineButton::callback("修改群名称", format!("gm:rename:{}", b.wxid)),
+                                InlineButton::callback("修改群备注", format!("gm:remark:{}", b.wxid)),
+                                InlineButton::callback("我的群昵称", format!("gm:nick:{}", b.wxid)),
+                            ],
+                            vec![
+                                InlineButton::callback("修改群公告", format!("gm:announce:{}", b.wxid)),
+                                InlineButton::callback("退出微信群", format!("gm:quit:{}", b.wxid))
+                                    .with_style("danger"),
+                            ],
+                        ],
                     };
                     let _ = self
                         .tg
@@ -3305,10 +3597,17 @@ impl Bridge {
                         )
                         .await;
                 } else {
+                    let contact = self.store.get_contact(&b.wxid).await.ok().flatten();
+                    let remark = contact
+                        .as_ref()
+                        .map(|c| c.remark.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("未设置");
                     let body = format!(
-                        "<b>{}</b>\n<code>{}</code>",
+                        "<b>{}</b>\n<code>{}</code>\n好友备注：{}",
                         escape_html(&b.title),
-                        escape_html(&b.wxid)
+                        escape_html(&b.wxid),
+                        escape_html(remark),
                     );
                     let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
                         "修改好友备注",
@@ -3328,6 +3627,293 @@ impl Bridge {
                         .await;
                 }
                 return;
+            }
+            "/rename" => {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.send_message(msg.chat.id, "微信未登录。", &opts).await;
+                    return;
+                };
+                if arg.is_empty() {
+                    "用法：<code>/rename 新群名称</code>".into()
+                } else if let Ok(Some(b)) = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await
+                    && b.is_room
+                {
+                    match self.wx.set_chatroom_name(&wxid, &b.wxid, arg).await {
+                        Ok(()) => format!("已修改群实际名称为：<b>{}</b>", escape_html(arg)),
+                        Err(e) => format!("修改群名称失败：{}", escape_html(&e.to_string())),
+                    }
+                } else {
+                    "当前会话尚未绑定微信群。".into()
+                }
+            }
+            "/remark" => {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.send_message(msg.chat.id, "微信未登录。", &opts).await;
+                    return;
+                };
+                if arg.is_empty() {
+                    "用法：<code>/remark 新备注</code>".into()
+                } else if let Ok(Some(b)) = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await
+                {
+                    let res = if b.is_room {
+                        self.wx.set_chatroom_remarks(&wxid, &b.wxid, arg).await
+                    } else {
+                        self.wx.set_friend_remark(&wxid, &b.wxid, arg).await
+                    };
+                    match res {
+                        Ok(()) => format!("已修改备注为：<b>{}</b>", escape_html(arg)),
+                        Err(e) => format!("修改备注失败：{}", escape_html(&e.to_string())),
+                    }
+                } else {
+                    "当前会话尚未绑定微信对象。".into()
+                }
+            }
+            "/nick" => {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.send_message(msg.chat.id, "微信未登录。", &opts).await;
+                    return;
+                };
+                if arg.is_empty() {
+                    "用法：<code>/nick 我的新群昵称</code>".into()
+                } else if let Ok(Some(b)) = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await
+                    && b.is_room
+                {
+                    match self.wx.set_chatroom_nickname(&wxid, &b.wxid, arg).await {
+                        Ok(()) => format!("已修改我的群昵称为：<b>{}</b>", escape_html(arg)),
+                        Err(e) => format!("修改我的群昵称失败：{}", escape_html(&e.to_string())),
+                    }
+                } else {
+                    "当前会话尚未绑定微信群。".into()
+                }
+            }
+            "/announce" => {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.send_message(msg.chat.id, "微信未登录。", &opts).await;
+                    return;
+                };
+                if arg.is_empty() {
+                    "用法：<code>/announce 群公告内容</code>".into()
+                } else if let Ok(Some(b)) = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await
+                    && b.is_room
+                {
+                    match self.wx.set_chatroom_announcement(&wxid, &b.wxid, arg).await {
+                        Ok(()) => format!("已发布群公告：\n{}", escape_html(arg)),
+                        Err(e) => format!("发布群公告失败：{}", escape_html(&e.to_string())),
+                    }
+                } else {
+                    "当前会话尚未绑定微信群。".into()
+                }
+            }
+            "/quitgroup" => {
+                if let Ok(Some(b)) = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await
+                    && b.is_room
+                {
+                    let token = self.interactions.lock().await.register_callback(
+                        PendingCallbackAction::QuitGroupConfirm {
+                            room_wxid: b.wxid.clone(),
+                            title: b.title.clone(),
+                        },
+                    );
+                    let kb = InlineKeyboardMarkup::single_row(vec![
+                        InlineButton::callback("⚠️ 确认退出群聊", format!("qg:{token}"))
+                            .with_style("danger"),
+                        InlineButton::callback("❌ 取消", format!("atx:{token}")),
+                    ]);
+                    let _ = self
+                        .tg
+                        .send_message(
+                            msg.chat.id,
+                            &format!(
+                                "确认要退出微信群 <b>{}</b> (<code>{}</code>) 吗？退出后将自动解除当前会话绑定。",
+                                escape_html(&b.title),
+                                escape_html(&b.wxid)
+                            ),
+                            &SendOptions {
+                                topic_id: msg.message_thread_id,
+                                reply_markup: Some(kb),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    return;
+                } else {
+                    "当前会话尚未绑定微信群。".into()
+                }
+            }
+            "/revoke" => {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.send_message(msg.chat.id, "微信未登录。", &opts).await;
+                    return;
+                };
+                let Some(reply) = msg.reply_to_message.as_deref() else {
+                    let _ = self
+                        .tg
+                        .send_message(
+                            msg.chat.id,
+                            "请回复需要撤回的那条消息后发送 <code>/revoke</code>。",
+                            &opts,
+                        )
+                        .await;
+                    return;
+                };
+                match self.store.find_link_by_tg(msg.chat.id, reply.message_id).await {
+                    Ok(Some(link)) => {
+                        let client_msg_id = link.wx_client_msg_id.unwrap_or(0);
+                        match self
+                            .wx
+                            .revoke_msg(
+                                &wxid,
+                                &link.wx_conversation_id,
+                                &link.wx_msg_id,
+                                client_msg_id,
+                                link.created_at,
+                            )
+                            .await
+                        {
+                            Ok(()) => "已撤回该条微信消息。".into(),
+                            Err(e) => format!("撤回失败（可能超过 2 分钟或非自己发送）：{}", escape_html(&e.to_string())),
+                        }
+                    }
+                    _ => "未找到该消息对应的微信消息记录，无法撤回。".into(),
+                }
+            }
+            "/logout" => {
+                let Some(wxid) = self.active_wxid().await else {
+                    let _ = self.tg.send_message(msg.chat.id, "当前微信未登录。", &opts).await;
+                    return;
+                };
+                let logout_res = self.wx.logout(&wxid).await;
+                let _ = self.store.clear_session().await;
+                *self.active_wxid.write().await = None;
+                match logout_res {
+                    Ok(()) => format!("已退出微信账号 <code>{}</code> 并清理本地会话。", escape_html(&wxid)),
+                    Err(e) => format!(
+                        "已清理本地微信会话（服务端提示：{}）。如需重新登录请执行 /login。",
+                        escape_html(&e.to_string())
+                    ),
+                }
+            }
+            "/ai" => {
+                let api_url = match std::env::var("AI_API_URL").ok().filter(|s| !s.trim().is_empty()) {
+                    Some(v) => v,
+                    None => self
+                        .store
+                        .get_app_setting("ai-api-url")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                };
+                let api_key = match std::env::var("AI_API_KEY").ok().filter(|s| !s.trim().is_empty()) {
+                    Some(v) => v,
+                    None => self
+                        .store
+                        .get_app_setting("ai-api-key")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                };
+                let model = match std::env::var("AI_MODEL").ok().filter(|s| !s.trim().is_empty()) {
+                    Some(v) => v,
+                    None => self
+                        .store
+                        .get_app_setting("ai-model")
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "gpt-4o-mini".into()),
+                };
+                if api_url.trim().is_empty() || api_key.trim().is_empty() {
+                    "未配置 AI_API_URL 或 AI_API_KEY（可在 WebUI「设置 → AI 与语音」中配置）。".into()
+                } else {
+                    let history = if let Ok(Some(b)) = self
+                        .store
+                        .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                        .await
+                    {
+                        self.store
+                            .list_inbox_messages(&b.wxid, None, 15)
+                            .await
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|m| {
+                                format!(
+                                    "{}: {}",
+                                    m.sender_name.as_deref().unwrap_or(&m.direction),
+                                    m.body
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        String::new()
+                    };
+                    let user_prompt = if !history.is_empty() && arg.is_empty() {
+                        format!("以下是最近的微信聊天记录，请给出简短自然的中文回复建议：\n\n{history}")
+                    } else if !history.is_empty() {
+                        format!("{arg}\n\n聊天记录：\n{history}")
+                    } else if !arg.is_empty() {
+                        arg.to_string()
+                    } else {
+                        let _ = self
+                            .tg
+                            .send_message(msg.chat.id, "用法：在绑定会话中直接发送 /ai，或输入 <code>/ai 你的问题</code>", &opts)
+                            .await;
+                        return;
+                    };
+                    let endpoint = format!("{}/chat/completions", api_url.trim_end_matches('/'));
+                    let http = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(30))
+                        .build()
+                        .unwrap_or_default();
+                    match http
+                        .post(&endpoint)
+                        .bearer_auth(api_key.trim())
+                        .json(&serde_json::json!({
+                            "model": model,
+                            "messages": [
+                                { "role": "system", "content": "你是一个简洁、自然的中文聊天助手。" },
+                                { "role": "user", "content": user_prompt }
+                            ]
+                        }))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => match resp.json::<serde_json::Value>().await {
+                            Ok(v) => {
+                                let reply = v
+                                    .pointer("/choices/0/message/content")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .trim();
+                                if reply.is_empty() {
+                                    "AI 未返回文本内容。".into()
+                                } else {
+                                    escape_html(reply)
+                                }
+                            }
+                            Err(e) => format!("解析 AI 响应失败：{}", escape_html(&e.to_string())),
+                        },
+                        Err(e) => format!("请求 AI 失败：{}", escape_html(&e.to_string())),
+                    }
+                }
             }
             "/at" => {
                 let Ok(Some(b)) = self
@@ -3440,7 +4026,7 @@ impl Bridge {
                     Err(e) => format!("拉取朋友圈失败：{}", escape_html(&e.to_string())),
                 }
             }
-            "/qrcode" => {
+            "/qrcode" | "/getqr" => {
                 let Some(wxid) = self.active_wxid().await else {
                     let _ = self.tg.send_message(msg.chat.id, "微信未登录。", &opts).await;
                     return;
@@ -3713,7 +4299,7 @@ impl Bridge {
                     _ => "当前会话尚未绑定微信对象。".into(),
                 }
             }
-            "/contacts" => {
+            "/contacts" | "/user" => {
                 let q = (!arg.is_empty()).then_some(arg);
                 match self.store.list_contacts(q, 20).await {
                     Ok(list) if !list.is_empty() => {
@@ -3732,7 +4318,7 @@ impl Bridge {
                     _ => "未找到匹配的联系人。".into(),
                 }
             }
-            "/rooms" => {
+            "/rooms" | "/room" => {
                 let q = (!arg.is_empty()).then_some(arg);
                 match self.store.list_rooms(q, 20).await {
                     Ok(list) if !list.is_empty() => {

@@ -61,7 +61,7 @@ export function AITools({token, url, model, onModel}: {
   }
 
   return (
-    <div className="flex flex-col gap-3 rounded-md border p-4">
+    <div className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/45 p-4">
       <div className="flex items-center gap-2">
         <span className="text-sm font-medium">连接测试</span>
         <Button variant="outline" size="sm" onClick={readModels} disabled={busy !== ''}>

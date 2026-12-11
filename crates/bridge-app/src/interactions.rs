@@ -9,6 +9,17 @@ pub enum PendingCallbackAction {
         scene_id: String,
         wishing: String,
     },
+    Transfer {
+        payer: String,
+        transfer_id: String,
+        transaction_id: String,
+        invalid_time: String,
+        fee_desc: String,
+    },
+    QuitGroupConfirm {
+        room_wxid: String,
+        title: String,
+    },
     VoiceTranscript {
         talker: String,
         new_msg_id: String,
@@ -42,6 +53,7 @@ pub enum PendingTextPrompt {
     RenameGroup { room_wxid: String },
     RemarkGroup { room_wxid: String },
     MyGroupNickname { room_wxid: String },
+    AnnounceGroup { room_wxid: String },
     RemarkFriend { target_wxid: String },
 }
 

@@ -17,7 +17,7 @@ function TokenRow({role, configured, envOverride, onAction}: {
 }) {
   const label = role === 'write' ? '读写 Token' : '只读 Token'
   return (
-    <div className="flex items-center justify-between rounded-md border p-3">
+    <div className="flex items-center justify-between rounded-xl border border-border/70 bg-background/45 p-3">
       <div className="flex items-center gap-2">
         <span className="text-sm font-medium">{label}</span>
         {configured ? <Badge variant="secondary">已配置</Badge> : <Badge variant="outline">未配置</Badge>}
@@ -101,7 +101,7 @@ export function McpPanel({token}: {token: string}) {
   }
 
   return (
-    <Card>
+    <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
       <CardHeader>
         <CardTitle>MCP 接入</CardTitle>
         <CardDescription>供 AI 客户端调用微信功能的接口。</CardDescription>

@@ -88,6 +88,31 @@ async fn handle_mcp_rpc(
     headers: HeaderMap,
     Json(req): Json<JsonRpcReq>,
 ) -> Response {
+    let mcp_enabled = std::env::var("MCP_ENABLED")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let enabled = match mcp_enabled {
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        None => state
+            .store
+            .get_app_setting("mcp-enabled")
+            .await
+            .ok()
+            .flatten()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true),
+    };
+    if !enabled {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "error": { "code": -32001, "message": "MCP endpoint is disabled in settings" }
+            })),
+        )
+            .into_response();
+    }
     // 1. DNS-rebinding Origin/Host guard (matching v6 audit fix)
     if !is_safe_host_and_origin(&headers) {
         return (

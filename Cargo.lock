@@ -230,6 +230,7 @@ dependencies = [
  "bridge-webui",
  "chrono",
  "dotenvy",
+ "reqwest",
  "serde_json",
  "telegram",
  "telegram-mtproto",

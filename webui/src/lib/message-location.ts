@@ -30,10 +30,10 @@ export function revealMessage(location: MessageLocation, viewport: HTMLElement, 
       return
     }
     animation = highlighted.animate([
-      {boxShadow: '0 0 0 0 hsl(var(--primary) / 0)'},
-      {boxShadow: '0 0 0 5px hsl(var(--primary) / .22)', offset: .2},
-      {boxShadow: '0 0 0 5px hsl(var(--primary) / .12)', offset: .6},
-      {boxShadow: '0 0 0 8px hsl(var(--primary) / 0)'},
+      {boxShadow: '0 0 0 0 transparent'},
+      {boxShadow: '0 0 0 5px color-mix(in oklch, var(--primary) 24%, transparent)', offset: .2},
+      {boxShadow: '0 0 0 5px color-mix(in oklch, var(--primary) 14%, transparent)', offset: .6},
+      {boxShadow: '0 0 0 8px transparent'},
     ], {duration: 1700, easing: 'cubic-bezier(.2,.7,.25,1)'})
     void animation.finished.then(() => {if (!disposed) highlighted?.removeAttribute('data-locate-active')}, () => {})
   }
