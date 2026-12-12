@@ -311,6 +311,7 @@ impl TelegramClient {
         opts: &SendOptions,
     ) -> Result<TgMessage, TelegramError> {
         self.pace_chat(chat_id).await;
+        let rich_html = format_outgoing_text(rich_html, opts.raw_wechat_content);
         if attachments.is_empty() {
             let mut body = json!({
                 "chat_id": chat_id,
@@ -327,6 +328,13 @@ impl TelegramClient {
                     "message_id": reply_id,
                     "allow_sending_without_reply": true
                 });
+            }
+            if let Some(markup) = opts
+                .reply_markup
+                .as_ref()
+                .and_then(InlineKeyboardMarkup::to_telegram_json)
+            {
+                body["reply_markup"] = markup;
             }
             return self.post_json("sendRichMessage", &body).await;
         }
@@ -364,6 +372,13 @@ impl TelegramClient {
                 .to_string(),
             );
         }
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(InlineKeyboardMarkup::to_telegram_json)
+        {
+            form = form.text("reply_markup", markup.to_string());
+        }
         for a in attachments {
             let field = format!("img_{}", a.id);
             let part = Part::bytes(a.bytes.clone())
@@ -373,6 +388,120 @@ impl TelegramClient {
             form = form.part(field, part);
         }
         self.post_multipart("sendRichMessage", form).await
+    }
+
+    /// Sends a Bot API 10.1+ Rich Message using a raw `rich_message` JSON object (e.g. `{ blocks: [...] }`).
+    pub async fn send_rich_payload(
+        &self,
+        chat_id: i64,
+        rich_message: &Value,
+        opts: &SendOptions,
+    ) -> Result<TgMessage, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let mut body = json!({
+            "chat_id": chat_id,
+            "rich_message": rich_message,
+        });
+        if let Some(tid) = opts.topic_id {
+            body["message_thread_id"] = json!(tid);
+        }
+        if let Some(reply_id) = opts.reply_to_message_id {
+            body["reply_parameters"] = json!({
+                "message_id": reply_id,
+                "allow_sending_without_reply": true
+            });
+        }
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(InlineKeyboardMarkup::to_telegram_json)
+        {
+            body["reply_markup"] = markup;
+        }
+        self.post_json("sendRichMessage", &body).await
+    }
+
+    /// Edits a Bot API 10.1+ Rich Message in-place via `editMessageText({ rich_message })`.
+    pub async fn edit_rich_payload(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        rich_message: &Value,
+        opts: &SendOptions,
+    ) -> Result<Value, TelegramError> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "rich_message": rich_message,
+        });
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(InlineKeyboardMarkup::to_telegram_json)
+        {
+            body["reply_markup"] = markup;
+        }
+        self.post_json("editMessageText", &body).await
+    }
+
+    /// Rich-first Bot UI card delivery matching `origin/v6:src/util/TelegramRichCard.ts`.
+    /// Tries `sendRichMessage` / `editMessageText({ rich_message })`, transparently falling back
+    /// to standard HTML `sendMessage` / `editMessageText` if rich messages are unsupported.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn deliver_rich_card(
+        &self,
+        chat_id: i64,
+        html: &str,
+        rich_html: Option<&str>,
+        rich_payload: Option<&Value>,
+        edit_message_id: Option<i64>,
+        opts: &SendOptions,
+        compatibility: bool,
+    ) -> Result<i64, TelegramError> {
+        if !compatibility {
+            let rich_val = if let Some(p) = rich_payload {
+                Some(p.clone())
+            } else {
+                rich_html.map(|rh| {
+                    json!({
+                        "html": format_outgoing_text(rh, opts.raw_wechat_content),
+                        "skip_entity_detection": true,
+                    })
+                })
+            };
+            if let Some(rv) = rich_val {
+                if let Some(mid) = edit_message_id {
+                    match self.edit_rich_payload(chat_id, mid, &rv, opts).await {
+                        Ok(_) => return Ok(mid),
+                        Err(TelegramError::Api { description, .. })
+                            if description.to_ascii_lowercase().contains("message is not modified") =>
+                        {
+                            return Ok(mid);
+                        }
+                        Err(_) => {
+                            // Fall through to HTML edit / send below.
+                        }
+                    }
+                } else if let Ok(sent) = self.send_rich_payload(chat_id, &rv, opts).await {
+                    return Ok(sent.message_id);
+                }
+            }
+        }
+        if let Some(mid) = edit_message_id {
+            match self.edit_message_text(chat_id, mid, html, opts).await {
+                Ok(_) => return Ok(mid),
+                Err(TelegramError::Api { description, .. })
+                    if description.to_ascii_lowercase().contains("message is not modified") =>
+                {
+                    return Ok(mid);
+                }
+                Err(_) => {
+                    // Fall through to sending a fresh message if the original cannot be edited.
+                }
+            }
+        }
+        let sent = self.send_message(chat_id, html, opts).await?;
+        Ok(sent.message_id)
     }
 
     pub async fn send_photo(

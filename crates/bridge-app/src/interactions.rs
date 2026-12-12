@@ -1,6 +1,9 @@
-use bridge_core::{BotRuntimeConfig, escape_html};
+use bridge_core::{
+    BotRuntimeConfig, build_rich_status_card_html, escape_html,
+};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use telegram::{InlineButton, InlineKeyboardMarkup};
+use telegram::{BotCommand, InlineButton, InlineKeyboardMarkup};
 
 #[derive(Debug, Clone)]
 pub enum PendingCallbackAction {
@@ -26,6 +29,10 @@ pub enum PendingCallbackAction {
     QuitGroupConfirm {
         room_wxid: String,
         title: String,
+    },
+    DeleteFriendConfirm {
+        wxid: String,
+        display_name: String,
     },
     SolitaireJoin {
         to_wxid: String,
@@ -67,11 +74,147 @@ pub enum PendingTextPrompt {
     MyGroupNickname { room_wxid: String },
     AnnounceGroup { room_wxid: String },
     RemarkFriend { target_wxid: String },
+    BlacklistAdd,
+    BlacklistSearch,
     SolitaireJoinCustom {
         to_wxid: String,
         new_msg_id: String,
         title: String,
     },
+}
+
+// -----------------------------------------------------------------------------
+// Exact `origin/v6` DirectoryPager (`src/util/DirectoryPager.ts`)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryKind {
+    /// `/user` — bind/create personal contact
+    Us,
+    /// `/official` — bind/create official account
+    Of,
+    /// `/room` — bind/create WeChat room
+    Ro,
+    /// `/contacts` — read-only contact directory
+    Ct,
+    /// `/members` — read-only group picker
+    Gr,
+    /// `/info` / `/members` — read-only room member directory
+    Gm,
+}
+
+impl DirectoryKind {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Us | Self::Ct => "联系人",
+            Self::Of => "公众号",
+            Self::Ro | Self::Gr => "微信群",
+            Self::Gm => "群成员",
+        }
+    }
+
+    pub fn prompt(self, in_group: bool) -> &'static str {
+        match (self, in_group) {
+            (Self::Us, true) => "请选择要绑定当前群的联系人：",
+            (Self::Us, false) => "请选择要创建会话的联系人：",
+            (Self::Of, true) => "请选择要绑定当前群的公众号：",
+            (Self::Of, false) => "请选择要创建会话的公众号：",
+            (Self::Ro, true) => "请选择要绑定当前群的微信群：",
+            (Self::Ro, false) => "请选择要创建会话的微信群：",
+            (Self::Ct, _) => "点击联系人查看资料。",
+            (Self::Gr, _) => "点击微信群查看成员。",
+            (Self::Gm, _) => "点击成员查看资料。",
+        }
+    }
+
+    pub fn empty_text(self) -> &'static str {
+        match self {
+            Self::Us | Self::Ct => "未找到匹配的联系人。",
+            Self::Of => "未找到已确认的公众号（可先执行 /sync 同步联系人资料）。",
+            Self::Ro | Self::Gr => "未找到匹配的微信群。",
+            Self::Gm => "当前群暂无缓存成员，请先执行 /sync 同步。",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryScope {
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub thread_id: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirectoryItem {
+    pub remark: String,
+    pub action: String,
+    #[allow(dead_code)]
+    pub avatar_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirectoryState {
+    pub token: String,
+    pub scope: DirectoryScope,
+    pub kind: DirectoryKind,
+    pub query: String,
+    pub page: usize,
+    pub room_id: Option<String>,
+    pub bound_name: Option<String>,
+    pub parent_token: Option<String>,
+    pub items: Vec<DirectoryItem>,
+    pub compatibility: bool,
+    pub expires_at: i64,
+}
+
+pub struct DirectoryView {
+    pub rich_message: Value,
+    pub rich_reply_markup: InlineKeyboardMarkup,
+    pub html: String,
+    pub reply_markup: InlineKeyboardMarkup,
+    #[allow(dead_code)]
+    pub state: DirectoryState,
+}
+
+#[derive(Debug, Clone)]
+pub enum DirectoryResolution {
+    Page { state: DirectoryState, page: usize },
+    Select { state: DirectoryState, item: DirectoryItem },
+    Back { state: DirectoryState },
+    Home { state: DirectoryState },
+    All { state: DirectoryState },
+    Compat { state: DirectoryState },
+}
+
+const DIRECTORY_PAGE_SIZE: usize = 30;
+const DIRECTORY_TTL_SECS: i64 = 30 * 60;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = chars.into_iter().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BlacklistViewState {
+    pub filter: String, // all | friend | room | official
+    pub page: usize,
+    pub query: String,
+}
+
+impl Default for BlacklistViewState {
+    fn default() -> Self {
+        Self {
+            filter: "all".into(),
+            page: 1,
+            query: String::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +224,10 @@ pub struct InteractionStore {
     pub pending_prompts: HashMap<(i64, Option<i64>), PendingTextPrompt>,
     /// Latest solitaire `(to_wxid, new_msg_id, title)` per `(chat_id, topic_id)` for `/join`.
     pub latest_solitaire: HashMap<(i64, Option<i64>), (String, String, String)>,
+    /// Active paginated directory cards (`dl:<token>:...`).
+    pub directories: HashMap<String, DirectoryState>,
+    /// Active `/blacklist` view state per `(chat_id, topic_id)`.
+    pub blacklist_views: HashMap<(i64, Option<i64>), BlacklistViewState>,
 }
 
 impl InteractionStore {
@@ -92,42 +239,437 @@ impl InteractionStore {
         self.callbacks.insert(token.clone(), action);
         token
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_directory(
+        &mut self,
+        scope: DirectoryScope,
+        kind: DirectoryKind,
+        query: &str,
+        requested_page: usize,
+        in_group: bool,
+        all_items: &[DirectoryItem],
+        notice: Option<&str>,
+        room_id: Option<String>,
+        bound_name: Option<String>,
+        parent_token: Option<String>,
+        compatibility: bool,
+    ) -> DirectoryView {
+        let now = chrono::Utc::now().timestamp();
+        self.directories.retain(|_, v| v.expires_at > now);
+        if self.directories.len() >= 256 {
+            self.directories.clear();
+        }
+
+        let total = all_items.len();
+        let page_count = (total.div_ceil(DIRECTORY_PAGE_SIZE)).max(1);
+        let page = requested_page.clamp(1, page_count);
+        let start = (page - 1) * DIRECTORY_PAGE_SIZE;
+        let visible: Vec<DirectoryItem> = all_items
+            .iter()
+            .skip(start)
+            .take(DIRECTORY_PAGE_SIZE)
+            .cloned()
+            .collect();
+
+        let token = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let state = DirectoryState {
+            token: token.clone(),
+            scope,
+            kind,
+            query: query.to_string(),
+            page,
+            room_id,
+            bound_name,
+            parent_token: parent_token.clone(),
+            items: visible.clone(),
+            compatibility,
+            expires_at: now + DIRECTORY_TTL_SECS,
+        };
+
+        let title = kind.title();
+        let meta = format!("第 {page}/{page_count} 页 · 共 {total} 条");
+        let prompt = kind.prompt(in_group);
+
+        let mut html_lines = vec![
+            format!("<b>{}</b>", escape_html(title)),
+            escape_html(&meta),
+        ];
+        let mut blocks: Vec<Value> = vec![
+            json!({ "type": "paragraph", "text": { "type": "bold", "text": title } }),
+            json!({ "type": "paragraph", "text": meta }),
+        ];
+
+        if !query.is_empty() {
+            let search_line = format!("搜索：{query}");
+            html_lines.push(escape_html(&search_line));
+            blocks.push(json!({ "type": "paragraph", "text": search_line }));
+        }
+        if let Some(n) = notice
+            && !n.trim().is_empty()
+        {
+            html_lines.push(escape_html(n));
+            blocks.push(json!({ "type": "paragraph", "text": n }));
+        }
+        html_lines.push(escape_html(prompt));
+        blocks.push(json!({ "type": "paragraph", "text": prompt }));
+
+        let mut item_buttons: Vec<InlineButton> = Vec::with_capacity(visible.len());
+        for (idx, item) in visible.iter().enumerate() {
+            let label = if item.remark.trim().is_empty() {
+                item.action.as_str()
+            } else {
+                item.remark.as_str()
+            };
+            let cb = format!("dl:{token}:s:{idx}");
+            let num = start + idx + 1;
+            let rich_btn = json!({
+                "type": "button",
+                "button": {
+                    "text": truncate_chars(label, 48),
+                    "callback_data": cb,
+                    "style": "link"
+                }
+            });
+            if idx % 2 == 0 {
+                blocks.push(json!({
+                    "type": "paragraph",
+                    "text": [format!("{num}. "), rich_btn]
+                }));
+            } else if let Some(last) = blocks.last_mut()
+                && let Some(arr) = last.get_mut("text").and_then(Value::as_array_mut)
+            {
+                arr.push(json!(format!("    {num}. ")));
+                arr.push(rich_btn);
+            }
+            item_buttons.push(InlineButton::callback(truncate_chars(label, 36), cb));
+        }
+
+        if visible.is_empty() {
+            let empty = kind.empty_text();
+            html_lines.push(escape_html(empty));
+            blocks.push(json!({ "type": "paragraph", "text": empty }));
+        }
+
+        let mut rows: Vec<Vec<InlineButton>> = item_buttons
+            .chunks(2)
+            .map(|c| c.to_vec())
+            .collect();
+
+        let mut nav: Vec<(String, String)> = Vec::new();
+        if page > 1 {
+            nav.push(("‹ 上一页".into(), format!("dl:{token}:p:{}", page - 1)));
+        }
+        if page < page_count {
+            nav.push(("下一页 ›".into(), format!("dl:{token}:p:{}", page + 1)));
+        }
+        let mut shortcuts: Vec<(String, String)> = Vec::new();
+        if page > 1 {
+            shortcuts.push(("« 首页".into(), format!("dl:{token}:h")));
+        }
+        if !query.is_empty() {
+            shortcuts.push(("📋 返回完整列表".into(), format!("dl:{token}:a")));
+        }
+        let parent_row: Vec<(String, String)> = parent_token
+            .map(|pt| vec![("‹ 返回群列表".into(), format!("dl:{pt}:b"))])
+            .unwrap_or_default();
+
+        for ctrl_row in [&nav, &shortcuts, &parent_row] {
+            if ctrl_row.is_empty() {
+                continue;
+            }
+            rows.push(
+                ctrl_row
+                    .iter()
+                    .map(|(text, cb)| InlineButton::callback(text.clone(), cb.clone()))
+                    .collect(),
+            );
+            let mut rich_row: Vec<Value> = Vec::new();
+            for (i, (text, cb)) in ctrl_row.iter().enumerate() {
+                if i > 0 {
+                    rich_row.push(json!("    "));
+                }
+                rich_row.push(json!({
+                    "type": "button",
+                    "button": {
+                        "text": text,
+                        "callback_data": cb,
+                        "style": "link"
+                    }
+                }));
+            }
+            blocks.push(json!({ "type": "paragraph", "text": rich_row }));
+        }
+
+        self.directories.insert(token.clone(), state.clone());
+
+        DirectoryView {
+            rich_message: json!({ "blocks": blocks, "skip_entity_detection": true }),
+            rich_reply_markup: InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
+                "🔁 兼容模式",
+                format!("dl:{token}:c"),
+            )]),
+            html: html_lines.join("\n"),
+            reply_markup: InlineKeyboardMarkup { rows },
+            state,
+        }
+    }
+
+    pub fn resolve_directory(
+        &mut self,
+        scope: &DirectoryScope,
+        data: &str,
+    ) -> Option<DirectoryResolution> {
+        let now = chrono::Utc::now().timestamp();
+        self.directories.retain(|_, v| v.expires_at > now);
+        let rest = data.strip_prefix("dl:")?;
+        let mut parts = rest.split(':');
+        let token = parts.next()?;
+        let op = parts.next()?;
+        let state = self.directories.get(token)?.clone();
+        if state.scope.chat_id != scope.chat_id || state.scope.thread_id != scope.thread_id {
+            return None;
+        }
+        match op {
+            "p" => {
+                let page = parts.next()?.parse::<usize>().ok()?;
+                (page >= 1).then_some(DirectoryResolution::Page { state, page })
+            }
+            "s" => {
+                let idx = parts.next()?.parse::<usize>().ok()?;
+                let item = state.items.get(idx)?.clone();
+                Some(DirectoryResolution::Select { state, item })
+            }
+            "b" => Some(DirectoryResolution::Back { state }),
+            "h" => Some(DirectoryResolution::Home { state }),
+            "a" => Some(DirectoryResolution::All { state }),
+            "c" => Some(DirectoryResolution::Compat { state }),
+            _ => None,
+        }
+    }
 }
 
-pub fn render_settings_keyboard(cfg: &BotRuntimeConfig) -> InlineKeyboardMarkup {
-    let toggle = |label: &str, on: bool, key: &str| {
-        let state = if on { "开启" } else { "关闭" };
-        vec![InlineButton::callback(
-            format!("{label} · {state}"),
-            format!("cfg:{key}"),
-        )]
-    };
-    InlineKeyboardMarkup {
-        rows: vec![
-            toggle("接收公众号消息", cfg.receive_public_account, "receive_public_account"),
-            toggle("公众号仅接收通知消息", cfg.only_receive_official_notify, "only_receive_official_notify"),
-            toggle("公众号 Topics 模式", cfg.forum_topics_mode != "off", "forum_topics_mode"),
-            toggle("转发自己在微信发送的消息", cfg.self_message, "self_message"),
-            toggle("连续同人消息折叠名称", cfg.collapse_consecutive_sender, "collapse_consecutive_sender"),
-            toggle("Bot 界面展示 Emoji", cfg.bot_ui_emoji, "bot_ui_emoji"),
-            toggle("启动时同步群组信息", cfg.sync_wechat, "sync_wechat"),
-            toggle("自动删除头像更换通知", cfg.delete_avatar_notices, "delete_avatar_notices"),
-            toggle("自动删除群名更改通知", cfg.delete_title_notices, "delete_title_notices"),
-            toggle("语音自动转文字", cfg.auto_transcript, "auto_transcript"),
-            toggle("微信端自动归档同步", cfg.auto_archive, "auto_archive"),
+// -----------------------------------------------------------------------------
+// Exact `origin/v6` Telegram Command Menu & `/help` (`TelegramCommandHelper.ts`)
+// -----------------------------------------------------------------------------
+
+const V6_COMMAND_SECTIONS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "只读查询",
+        &[
+            ("info", "查看当前绑定的微信资料；群聊附成员列表"),
+            ("contacts", "查看联系人详情（含企业微信，只读）"),
+            ("members", "查看微信群成员（只读）"),
         ],
+    ),
+    (
+        "查找与绑定",
+        &[
+            ("user", "选择微信联系人：绑定当前群或创建 Telegram 群"),
+            ("room", "选择微信群：绑定当前群或创建 Telegram 群"),
+            ("official", "选择微信公众号并绑定或创建会话"),
+            ("sync", "从微信接口同步联系人、群组及群成员最新信息"),
+        ],
+    ),
+    (
+        "消息转发",
+        &[
+            ("message", "设置是否接收微信 → Telegram 的消息"),
+            ("blacklist", "黑名单管理（增删改查屏蔽列表，含群内已屏蔽会话）"),
+            ("forward", "设置是否将其他 Telegram 群成员的消息转发到微信"),
+            ("revoke", "撤回消息"),
+            ("location", "回复旧位置卡片，恢复可转发的地点"),
+        ],
+    ),
+    (
+        "互动与工具",
+        &[
+            ("add", "根据手机号添加好友，在后面加上你需要添加用户的手机号"),
+            ("creategroup", "选择好友创建微信群聊"),
+            ("group", "群/好友管理面板（改群名/群公告/群备注/邀人/退群/删好友）"),
+            ("invite", "邀请好友加入当前微信群聊"),
+            ("announce", "修改当前微信群公告（仅群主/管理员）"),
+            ("quitgroup", "退出当前微信群聊（二次确认）"),
+            ("remark", "修改当前好友备注（传 - 清空）"),
+            ("nick", "修改我在当前微信群的昵称（传 - 清空）"),
+            ("at", "在微信群聊中 @ 群成员或 @所有人"),
+            ("follow", "扫码关注公众号"),
+            ("getqr", "获取我的二维码名片"),
+            ("ai", "AI 回复建议"),
+            ("solitaire", "发起微信群接龙"),
+            ("join", "用自定义内容参与接龙"),
+            ("moments", "查看联系人朋友圈与本地归档"),
+            ("savemoments", "保存指定联系人当前可见的朋友圈"),
+        ],
+    ),
+    (
+        "登录、设置与帮助",
+        &[
+            ("start", "开始"),
+            ("login", "登录"),
+            ("relogin", "二次登录（意外掉线时使用）"),
+            ("settings", "程序设置"),
+            ("forum", "全量话题聚合模式、双向记录迁移与当前会话切换"),
+            ("popout", "将当前话题提取为独立群（复用原归档群并增量同步）"),
+            ("fold", "将当前独立群收进话题群（支持增量同步或仅留链接）"),
+            ("display", "Telegram 展示模式与会员状态"),
+            ("help", "帮助"),
+        ],
+    ),
+    (
+        "解绑、解散与退出",
+        &[
+            ("unbind", "解绑群组"),
+            ("quit", "解散当前 Telegram 群并解绑（不会解散微信群）"),
+            ("orphans", "扫描并清理未绑定的双人孤儿群"),
+            ("logout", "退出登录并清空缓存"),
+        ],
+    ),
+];
+
+pub fn v6_bot_commands() -> Vec<BotCommand> {
+    V6_COMMAND_SECTIONS
+        .iter()
+        .flat_map(|(_, items)| {
+            items.iter().map(|(cmd, desc)| BotCommand {
+                command: (*cmd).to_string(),
+                description: (*desc).to_string(),
+            })
+        })
+        .collect()
+}
+
+pub fn v6_help_html() -> String {
+    V6_COMMAND_SECTIONS
+        .iter()
+        .map(|(section, items)| {
+            let mut lines = Vec::with_capacity(items.len() + 1);
+            lines.push(format!("<b>{}</b>", escape_html(section)));
+            for (cmd, desc) in *items {
+                lines.push(format!("/{cmd} — {}", escape_html(desc)));
+            }
+            lines.join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+// -----------------------------------------------------------------------------
+// Exact `origin/v6` `/settings`, `/message`, `/forward` cards
+// -----------------------------------------------------------------------------
+
+/// Returns `(html, rich_html, reply_markup)` matching `origin/v6:renderSettingsCard`.
+pub fn render_settings_card(cfg: &BotRuntimeConfig) -> (String, String, InlineKeyboardMarkup) {
+    let entries: &[(&str, &str, bool)] = &[
+        ("receivePublicAccount", "公众号消息", cfg.receive_public_account),
+        (
+            "onlyReceiveOfficialNotify",
+            "仅公众号通知",
+            cfg.only_receive_official_notify,
+        ),
+        ("emojiPicture", "表情图片链接", cfg.emoji_picture),
+        ("selfMessage", "转发自己消息", cfg.self_message),
+        ("syncWechat", "启动同步群组", cfg.sync_wechat),
+        (
+            "deleteAvatarNotices",
+            "删头像通知",
+            cfg.delete_avatar_notices,
+        ),
+        ("deleteTitleNotices", "删改名通知", cfg.delete_title_notices),
+        ("autoTranscript", "语音转文字", cfg.auto_transcript),
+        ("botUiEmoji", "界面 Emoji", cfg.bot_ui_emoji),
+        (
+            "collapseConsecutiveSender",
+            "折叠重复名称",
+            cfg.collapse_consecutive_sender,
+        ),
+        ("autoArchive", "7天自动归档", cfg.auto_archive),
+    ];
+
+    let enabled = entries.iter().filter(|(_, _, on)| *on).count();
+    let total = entries.len();
+    let summary = format!("已开启 {enabled} / {total} 项 · 点击开关即时生效");
+
+    let mut cells: Vec<InlineButton> = entries
+        .iter()
+        .map(|(key, short_label, on)| {
+            let mark = if *on { "✓ " } else { "○ " };
+            InlineButton::callback(format!("{mark}{short_label}"), format!("st:{key}"))
+        })
+        .collect();
+
+    let lang_label = if cfg.language.starts_with("en") {
+        "语言 · English"
+    } else {
+        "语言 · 中文"
+    };
+    let lang_btn = InlineButton::callback(lang_label, "lang:switch");
+    let done_btn = InlineButton::callback("完成", "st:close").with_style("primary");
+
+    let mut rows: Vec<Vec<InlineButton>> = Vec::new();
+    if cells.len().is_multiple_of(2) {
+        for chunk in cells.chunks(2) {
+            rows.push(chunk.to_vec());
+        }
+        rows.push(vec![lang_btn, done_btn]);
+    } else {
+        cells.push(lang_btn);
+        for chunk in cells.chunks(2) {
+            rows.push(chunk.to_vec());
+        }
+        rows.push(vec![done_btn]);
     }
+
+    let html = format!("<b>程序设置</b>\n{}", escape_html(&summary));
+    let rich_html = format!("<h4><b>程序设置</b></h4>\n<footer>{}</footer>", escape_html(&summary));
+    (html, rich_html, InlineKeyboardMarkup { rows })
 }
 
 pub fn apply_settings_toggle(cfg: &mut BotRuntimeConfig, key: &str) -> Option<&'static str> {
     match key {
-        "receive_public_account" => {
+        "receivePublicAccount" | "receive_public_account" => {
             cfg.receive_public_account = !cfg.receive_public_account;
             Some("接收公众号消息")
         }
-        "only_receive_official_notify" => {
+        "onlyReceiveOfficialNotify" | "only_receive_official_notify" => {
             cfg.only_receive_official_notify = !cfg.only_receive_official_notify;
             Some("公众号仅接收通知消息")
+        }
+        "emojiPicture" | "emoji_picture" => {
+            cfg.emoji_picture = !cfg.emoji_picture;
+            Some("微信emoji以图片链接显示")
+        }
+        "selfMessage" | "self_message" => {
+            cfg.self_message = !cfg.self_message;
+            Some("转发自己在微信发送的消息")
+        }
+        "syncWechat" | "sync_wechat" => {
+            cfg.sync_wechat = !cfg.sync_wechat;
+            Some("启动时同步群组信息")
+        }
+        "deleteAvatarNotices" | "delete_avatar_notices" => {
+            cfg.delete_avatar_notices = !cfg.delete_avatar_notices;
+            Some("自动删除联系人头像更换通知")
+        }
+        "deleteTitleNotices" | "delete_title_notices" => {
+            cfg.delete_title_notices = !cfg.delete_title_notices;
+            Some("自动删除名称更改通知")
+        }
+        "autoTranscript" | "auto_transcript" => {
+            cfg.auto_transcript = !cfg.auto_transcript;
+            Some("语音转文字")
+        }
+        "botUiEmoji" | "bot_ui_emoji" => {
+            cfg.bot_ui_emoji = !cfg.bot_ui_emoji;
+            Some("Bot 界面展示 Emoji")
+        }
+        "collapseConsecutiveSender" | "collapse_consecutive_sender" => {
+            cfg.collapse_consecutive_sender = !cfg.collapse_consecutive_sender;
+            Some("折叠连续发言人名称")
+        }
+        "autoArchive" | "auto_archive" => {
+            cfg.auto_archive = !cfg.auto_archive;
+            Some("7 天无消息自动归档")
         }
         "forum_topics_mode" => {
             cfg.forum_topics_mode = if cfg.forum_topics_mode == "off" {
@@ -137,40 +679,61 @@ pub fn apply_settings_toggle(cfg: &mut BotRuntimeConfig, key: &str) -> Option<&'
             };
             Some("公众号 Topics 模式")
         }
-        "self_message" => {
-            cfg.self_message = !cfg.self_message;
-            Some("转发自己在微信发送的消息")
-        }
-        "collapse_consecutive_sender" => {
-            cfg.collapse_consecutive_sender = !cfg.collapse_consecutive_sender;
-            Some("连续同人消息折叠名称")
-        }
-        "bot_ui_emoji" => {
-            cfg.bot_ui_emoji = !cfg.bot_ui_emoji;
-            Some("Bot 界面展示 Emoji")
-        }
-        "sync_wechat" => {
-            cfg.sync_wechat = !cfg.sync_wechat;
-            Some("启动时同步群组信息")
-        }
-        "delete_avatar_notices" => {
-            cfg.delete_avatar_notices = !cfg.delete_avatar_notices;
-            Some("自动删除头像更换通知")
-        }
-        "delete_title_notices" => {
-            cfg.delete_title_notices = !cfg.delete_title_notices;
-            Some("自动删除群名更改通知")
-        }
-        "auto_transcript" => {
-            cfg.auto_transcript = !cfg.auto_transcript;
-            Some("语音自动转文字")
-        }
-        "auto_archive" => {
-            cfg.auto_archive = !cfg.auto_archive;
-            Some("微信端自动归档同步")
-        }
         _ => None,
     }
+}
+
+/// Exact `origin/v6` `/message` receive status toggle card.
+pub fn render_receive_status_card(is_receive: bool) -> (String, String, InlineKeyboardMarkup) {
+    let status = if is_receive { "接收消息" } else { "屏蔽消息" };
+    let next_status = if is_receive { "屏蔽消息" } else { "接收消息" };
+    let note = if is_receive {
+        "当前会正常将此会话的微信消息转发到本群。"
+    } else {
+        "当前已屏蔽此会话的微信消息转发。"
+    };
+    let title = "是否接收该群组消息";
+    let html = format!(
+        "<b>{}</b>\n当前状态：<b>{}</b>",
+        escape_html(title),
+        escape_html(status)
+    );
+    let rich_html = build_rich_status_card_html(title, None, "当前状态", status, Some(note));
+    let btn = InlineButton::callback(
+        format!("{} 切换为{next_status}", if is_receive { "🔕" } else { "🔔" }),
+        "message",
+    )
+    .with_style(if is_receive { "danger" } else { "primary" });
+    (html, rich_html, InlineKeyboardMarkup::single_row(vec![btn]))
+}
+
+/// Exact `origin/v6` `/forward` forward-others toggle card.
+pub fn render_forward_status_card(
+    is_forward_others: bool,
+) -> (String, String, InlineKeyboardMarkup) {
+    let status = if is_forward_others { "开启转发" } else { "关闭转发" };
+    let next_status = if is_forward_others { "关闭转发" } else { "开启转发" };
+    let note = if is_forward_others {
+        "当前会转发本群其他 Telegram 成员的消息到微信。"
+    } else {
+        "当前仅转发你自己的消息到微信。"
+    };
+    let title = "是否转发群组内其他人的消息";
+    let html = format!(
+        "<b>{}</b>\n当前状态：<b>{}</b>",
+        escape_html(title),
+        escape_html(status)
+    );
+    let rich_html = build_rich_status_card_html(title, None, "当前状态", status, Some(note));
+    let btn = InlineButton::callback(
+        format!(
+            "{} 切换为{next_status}",
+            if is_forward_others { "🚫" } else { "➡️" }
+        ),
+        "forward",
+    )
+    .with_style(if is_forward_others { "danger" } else { "primary" });
+    (html, rich_html, InlineKeyboardMarkup::single_row(vec![btn]))
 }
 
 pub fn render_mention_keyboard(

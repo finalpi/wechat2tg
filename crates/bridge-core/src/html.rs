@@ -431,6 +431,147 @@ pub fn render_record_compat_html(record: &ChatRecord) -> String {
     format!("<blockquote expandable>{inner}</blockquote>")
 }
 
+/// One key-value row in a Bot API 10.1+ Rich Table card (`origin/v6:src/util/TelegramRichBlocks.ts`).
+#[derive(Debug, Clone)]
+pub struct RichTableRow {
+    pub label: String,
+    pub value: String,
+    pub raw_value_html: bool,
+}
+
+impl RichTableRow {
+    pub fn plain(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            raw_value_html: false,
+        }
+    }
+
+    pub fn raw(label: impl Into<String>, value_html: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            value: value_html.into(),
+            raw_value_html: true,
+        }
+    }
+}
+
+/// Builds a Bot API 10.1+ Rich HTML table card matching `origin/v6:buildRichTableCardHtml`.
+pub fn build_rich_table_card_html(
+    rows: &[RichTableRow],
+    title: Option<&str>,
+    subtitle: Option<&str>,
+    footer: Option<&str>,
+    photo_id: Option<&str>,
+) -> String {
+    let mut blocks = Vec::new();
+    if let Some(pid) = photo_id
+        && !pid.is_empty()
+    {
+        blocks.push(format!("<img src=\"tg://photo?id={}\"/>", escape_html(pid)));
+    }
+    if let Some(t) = title
+        && !t.is_empty()
+    {
+        blocks.push(format!("<h4><b>{}</b></h4>", escape_html(t)));
+    }
+    if let Some(sub) = subtitle
+        && !sub.is_empty()
+    {
+        blocks.push(format!("<footer>{}</footer>", escape_html(sub)));
+    }
+    let valid: Vec<&RichTableRow> = rows
+        .iter()
+        .filter(|r| !r.label.is_empty() && !r.value.is_empty())
+        .collect();
+    if !valid.is_empty() {
+        let striped = if valid.len() >= 3 { " striped" } else { "" };
+        let trs: String = valid
+            .iter()
+            .map(|r| {
+                let val = if r.raw_value_html {
+                    r.value.clone()
+                } else {
+                    escape_html(&r.value)
+                };
+                format!("<tr><th>{}</th><td>{val}</td></tr>", escape_html(&r.label))
+            })
+            .collect();
+        blocks.push(format!("<table bordered{striped} compact>{trs}</table>"));
+    }
+    if let Some(f) = footer
+        && !f.is_empty()
+    {
+        blocks.push(format!("<footer>{}</footer>", escape_html(f)));
+    }
+    blocks.join("\n")
+}
+
+/// Builds a lightweight Bot API 10.1+ Rich HTML status toggle card (`/message`, `/forward`)
+/// matching `origin/v6:buildRichStatusCardHtml`.
+pub fn build_rich_status_card_html(
+    title: &str,
+    subtitle: Option<&str>,
+    status_label: &str,
+    status_value: &str,
+    note: Option<&str>,
+) -> String {
+    let mut blocks = vec![format!("<h4><b>{}</b></h4>", escape_html(title))];
+    if let Some(sub) = subtitle
+        && !sub.is_empty()
+    {
+        blocks.push(format!("<footer>{}</footer>", escape_html(sub)));
+    }
+    blocks.push("<hr/>".to_string());
+    blocks.push(format!(
+        "<p>{}：<b>{}</b></p>",
+        escape_html(status_label),
+        escape_html(status_value)
+    ));
+    if let Some(n) = note
+        && !n.is_empty()
+    {
+        blocks.push(format!("<footer>{}</footer>", escape_html(n)));
+    }
+    blocks.join("\n")
+}
+
+/// Converts standard Telegram HTML paragraphs (`<b>`, `<i>`, `<code>`, `<blockquote>`) into
+/// Bot API 10.1+ Rich HTML (`<h4>`, `<p>`, `<footer>`, `<blockquote>`), matching `origin/v6:htmlToRichHtml`.
+pub fn html_to_rich_html(html: &str) -> String {
+    let normalized = html.replace("\r\n", "\n").replace('\r', "\n");
+    let parts: Vec<&str> = normalized
+        .trim()
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut blocks = Vec::with_capacity(parts.len());
+    for (idx, chunk) in parts.iter().enumerate() {
+        let lower = chunk.to_ascii_lowercase();
+        if lower.starts_with("<blockquote") && lower.ends_with("</blockquote>") {
+            blocks.push(chunk.replace('\n', "<br>"));
+        } else if idx == 0
+            && !chunk.contains('\n')
+            && chunk.starts_with("<b>")
+            && chunk.ends_with("</b>")
+        {
+            blocks.push(format!("<h4>{chunk}</h4>"));
+        } else if idx + 1 == parts.len()
+            && parts.len() > 1
+            && !chunk.contains('\n')
+            && chunk.starts_with("<i>")
+            && chunk.ends_with("</i>")
+        {
+            blocks.push(format!("<footer>{}</footer>", &chunk[3..chunk.len() - 4]));
+        } else {
+            blocks.push(format!("<p>{}</p>", chunk.replace('\n', "<br>")));
+        }
+    }
+    blocks.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

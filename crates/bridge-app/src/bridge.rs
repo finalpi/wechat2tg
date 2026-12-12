@@ -1,7 +1,8 @@
 use crate::config::AppConfig;
 use crate::interactions::{
-    InteractionStore, PendingCallbackAction, PendingMentionSend, PendingTextPrompt,
-    apply_settings_toggle, render_mention_keyboard, render_settings_keyboard,
+    DirectoryKind, InteractionStore, PendingCallbackAction, PendingMentionSend, PendingTextPrompt,
+    render_forward_status_card, render_mention_keyboard, render_receive_status_card,
+    render_settings_card, v6_bot_commands, v6_help_html,
 };
 use anyhow::Result;
 use base64::Engine;
@@ -9,9 +10,10 @@ use base64::engine::general_purpose::STANDARD as B64;
 use bridge_core::{
     AccountSession, Binding, BlacklistEntry, BotRuntimeConfig, CanonicalMessage, Contact,
     ContactKind, InboxMessage, InlinePhotoPayload, MessageContent, MessageLink, OutboxButton,
-    OutboxItem, ParsedMiniProgram, TelegramDeliveryPayload, TelegramSenderStreak, escape_html,
-    format_quote_html, is_official_verify_flag, render_mini_program_html,
-    render_record_compat_html, render_record_rich_html, split_telegram_html,
+    OutboxItem, ParsedMiniProgram, RichTableRow, TelegramDeliveryPayload, TelegramSenderStreak,
+    build_rich_table_card_html, escape_html, format_quote_html, is_official_verify_flag,
+    render_mini_program_html, render_record_compat_html, render_record_rich_html,
+    split_telegram_html,
 };
 use bridge_media::{
     MediaConverter, compute_avatar_dhash, dhash_distance, pad_small_image_for_wechat,
@@ -24,8 +26,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use telegram::{
-    BotCommand, InlineButton, InlineKeyboardMarkup, InlineQueryResultArticle, RichMediaAttachment,
-    SendOptions, TelegramClient, TelegramError, TgCallbackQuery, TgInlineQuery, TgMessage,
+    InlineButton, InlineKeyboardMarkup, InlineQueryResultArticle, RichMediaAttachment, SendOptions,
+    TelegramClient, TelegramError, TgCallbackQuery, TgInlineQuery, TgMessage,
     set_bot_ui_emoji_enabled,
 };
 use telegram_mtproto::{BotMtprotoClient, MtprotoEvent, UserAuthStep, UserMtprotoClient};
@@ -63,9 +65,9 @@ pub struct Bridge {
     pub user_mtproto: Option<UserMtprotoClient>,
     pub media: MediaConverter,
     pub webui_state: Option<Arc<WebUiState>>,
-    runtime_cfg: Arc<RwLock<BotRuntimeConfig>>,
+    pub(crate) runtime_cfg: Arc<RwLock<BotRuntimeConfig>>,
     sender_streak: TelegramSenderStreak,
-    interactions: Mutex<InteractionStore>,
+    pub(crate) interactions: Mutex<InteractionStore>,
     active_wxid: RwLock<Option<String>>,
     recent_ids: Mutex<(HashSet<String>, VecDeque<String>)>,
     group_create_lock: Mutex<()>,
@@ -129,25 +131,7 @@ impl Bridge {
         if let Some(wui) = &self.webui_state {
             wui.hydrate_automation().await;
         }
-        let commands = vec![
-            BotCommand { command: "help".into(), description: "查看帮助".into() },
-            BotCommand { command: "status".into(), description: "运行状态".into() },
-            BotCommand { command: "settings".into(), description: "程序设置".into() },
-            BotCommand { command: "sync".into(), description: "同步微信联系人与群成员".into() },
-            BotCommand { command: "group".into(), description: "查看/管理当前群或联系人".into() },
-            BotCommand { command: "at".into(), description: "在微信群中 @ 成员".into() },
-            BotCommand { command: "revoke".into(), description: "回复某条消息以撤回微信消息".into() },
-            BotCommand { command: "ai".into(), description: "AI 回复建议".into() },
-            BotCommand { command: "login".into(), description: "微信扫码登录".into() },
-            BotCommand { command: "logout".into(), description: "退出微信登录".into() },
-            BotCommand { command: "contacts".into(), description: "搜索联系人".into() },
-            BotCommand { command: "rooms".into(), description: "搜索微信群".into() },
-            BotCommand { command: "bind".into(), description: "绑定当前群".into() },
-            BotCommand { command: "unbind".into(), description: "解绑当前群".into() },
-            BotCommand { command: "blacklist".into(), description: "黑名单管理".into() },
-            BotCommand { command: "moments".into(), description: "查看朋友圈动态".into() },
-            BotCommand { command: "qrcode".into(), description: "获取我的微信二维码".into() },
-        ];
+        let commands = v6_bot_commands();
         let _ = self.tg.set_my_commands(&commands).await;
     }
 
@@ -363,63 +347,15 @@ impl Bridge {
         Ok(())
     }
 
+    pub(crate) async fn run_directory_sync_now(&self, wxid: &str) {
+        sync_directory_task(&self.wx, &self.store, wxid).await;
+    }
+
     pub fn spawn_background_directory_sync(&self, wxid: String) {
         let wx = self.wx.clone();
         let store = Arc::clone(&self.store);
         tokio::spawn(async move {
-            let mut wx_seq = 0i64;
-            let mut room_seq = 0i64;
-            for page in 0..50 {
-                let Ok(resp) = wx.get_contact_list(&wxid, wx_seq, room_seq).await else {
-                    break;
-                };
-                if resp.code != 0 || !resp.success {
-                    break;
-                }
-                let Some(data) = resp.data else { break };
-                let ids: Vec<String> = data
-                    .get("ContactUsernameList")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if ids.is_empty() {
-                    break;
-                }
-                for chunk in ids.chunks(20) {
-                    if let Ok((contacts, rooms)) = wx.get_contact_details(&wxid, chunk).await {
-                        for c in contacts {
-                            let _ = store.upsert_contact(&c).await;
-                        }
-                        for r in rooms {
-                            let _ = store.upsert_room(&r).await;
-                        }
-                    }
-                }
-                let next_wx = data
-                    .get("CurrentWxcontactSeq")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(wx_seq);
-                let next_room = data
-                    .get("CurrentChatRoomContactSeq")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(room_seq);
-                let cont = data
-                    .get("CountinueFlag")
-                    .or_else(|| data.get("ContinueFlag"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                debug!(page, count = ids.len(), next_wx, next_room, cont, "contact sync batch done");
-                if cont == 0 || (next_wx == wx_seq && next_room == room_seq) {
-                    break;
-                }
-                wx_seq = next_wx;
-                room_seq = next_room;
-            }
-            info!(%wxid, "background contact/room directory sync finished");
+            sync_directory_task(&wx, &store, &wxid).await;
         });
     }
 
@@ -1885,7 +1821,7 @@ impl Bridge {
         None
     }
 
-    fn official_topics_enabled(&self, rt_cfg: &BotRuntimeConfig) -> bool {
+    pub(crate) fn official_topics_enabled(&self, rt_cfg: &BotRuntimeConfig) -> bool {
         self.cfg.official_account_forum_enabled || rt_cfg.forum_topics_mode != "off"
     }
 
@@ -2091,7 +2027,7 @@ impl Bridge {
         Ok(Some(binding))
     }
 
-    async fn conversation_meta(&self, wxid: &str, is_room: bool) -> (String, String) {
+    pub(crate) async fn conversation_meta(&self, wxid: &str, is_room: bool) -> (String, String) {
         if is_room {
             match self.store.get_room(wxid).await.ok().flatten() {
                 Some(r) => (r.display_name().to_string(), r.avatar_url),
@@ -2105,7 +2041,7 @@ impl Bridge {
         }
     }
 
-    async fn ensure_official_forum_chat_id(&self, user_mtp: &UserMtprotoClient) -> Result<i64> {
+    pub(crate) async fn ensure_official_forum_chat_id(&self, user_mtp: &UserMtprotoClient) -> Result<i64> {
         if let Ok(raw) = std::env::var("OFFICIAL_ACCOUNT_FORUM_CHAT_ID")
             && let Ok(chat_id) = raw.trim().parse::<i64>()
             && chat_id != 0
@@ -2894,6 +2830,62 @@ impl Bridge {
                         Err(e) => format!("修改好友备注失败：{}", escape_html(&e.to_string())),
                     }
                 }
+                PendingTextPrompt::BlacklistAdd => {
+                    let target = text.trim();
+                    if target.is_empty() {
+                        "微信 ID 不能为空。".into()
+                    } else {
+                        let is_room =
+                            target.ends_with("@chatroom") || target.ends_with("@im.chatroom");
+                        let (title, _) = self.conversation_meta(target, is_room).await;
+                        let kind = if is_room {
+                            1
+                        } else if self
+                            .store
+                            .get_contact(target)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|c| is_official_verify_flag(c.verify_flag))
+                            == Some(true)
+                        {
+                            2
+                        } else {
+                            0
+                        };
+                        let now = Utc::now().timestamp_millis();
+                        let _ = self
+                            .store
+                            .upsert_blacklist(&BlacklistEntry {
+                                wxid: target.to_string(),
+                                name: title.clone(),
+                                kind,
+                                note: String::new(),
+                                source: "telegram".into(),
+                                created_at: now,
+                                updated_at: now,
+                            })
+                            .await;
+                        self.show_blacklist_card(msg.chat.id, msg.message_thread_id, None)
+                            .await;
+                        return;
+                    }
+                }
+                PendingTextPrompt::BlacklistSearch => {
+                    let q = text.trim();
+                    {
+                        let mut guard = self.interactions.lock().await;
+                        let st = guard
+                            .blacklist_views
+                            .entry((msg.chat.id, msg.message_thread_id))
+                            .or_default();
+                        st.query = if q == "-" { String::new() } else { q.to_string() };
+                        st.page = 1;
+                    }
+                    self.show_blacklist_card(msg.chat.id, msg.message_thread_id, None)
+                        .await;
+                    return;
+                }
                 PendingTextPrompt::SolitaireJoinCustom {
                     to_wxid,
                     new_msg_id,
@@ -3201,27 +3193,24 @@ impl Bridge {
         let data = cb.data.as_deref().unwrap_or("");
         let msg = cb.message.as_ref();
 
-        // 1. Settings toggles (`cfg:<field>`)
-        if let Some(key) = data.strip_prefix("cfg:") {
-            let mut cfg = self.runtime_cfg.write().await;
-            if let Some(label) = apply_settings_toggle(&mut cfg, key) {
-                set_bot_ui_emoji_enabled(cfg.bot_ui_emoji);
-                let snapshot = cfg.clone();
-                drop(cfg);
-                let _ = self.store.save_v6_bot_config(&snapshot).await;
-                let kb = render_settings_keyboard(&snapshot);
-                if let Some(m) = msg {
-                    let _ = self
-                        .tg
-                        .edit_message_reply_markup(m.chat.id, m.message_id, Some(&kb))
-                        .await;
-                }
-                let _ = self
-                    .tg
-                    .answer_callback_query(&cb.id, Some(&format!("已更新：{label}")), false)
-                    .await;
-                return;
-            }
+        // 1. Settings (`st:` / `cfg:` / `lang:switch`), `/message`, `/forward`, and Delete Friend (`df:`/`dfc:`)
+        if self.handle_v6_toggle_callback(&cb, data).await {
+            return;
+        }
+        // 1b. Paginated directory callbacks (`dl:<token>:...`)
+        if data.starts_with("dl:") {
+            self.handle_directory_callback(&cb, data).await;
+            return;
+        }
+        // 1c. Forum mode card callbacks (`fm:...`)
+        if data.starts_with("fm:") {
+            self.handle_forum_callback(&cb, data).await;
+            return;
+        }
+        // 1d. Blacklist interactive card callbacks (`bl:...`)
+        if data.starts_with("bl:") {
+            self.handle_blacklist_callback(&cb, data).await;
+            return;
         }
 
         // 2. WeChat native Voice-to-Text (`wvt:<token>`)
@@ -3729,11 +3718,48 @@ impl Bridge {
             return;
         }
 
-        // 4. Group management prompts (`gm:rename|remark|nick|announce|quit|fremark:<room_wxid>`)
+        // 4. Group management prompts (`gm:at|refresh|rename|remark|nick|announce|quit|fremark:<room_wxid>`)
         if let Some(rest) = data.strip_prefix("gm:")
             && let Some((action, room_wxid)) = rest.split_once(':')
             && let Some(m) = msg
         {
+            if action == "at" {
+                let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+                self.open_at_picker_for_room(m.chat.id, m.message_thread_id, room_wxid)
+                    .await;
+                return;
+            }
+            if action == "refresh" {
+                if let Some(self_wxid) = self.active_wxid().await
+                    && room_wxid.ends_with("@chatroom")
+                {
+                    if let Ok((_, rooms)) = self
+                        .wx
+                        .get_contact_details(&self_wxid, &[room_wxid.to_string()])
+                        .await
+                    {
+                        for r in rooms {
+                            let _ = self.store.upsert_room(&r).await;
+                        }
+                    }
+                    if let Ok((members, _)) = self
+                        .wx
+                        .get_chatroom_members_with_avatars(&self_wxid, room_wxid)
+                        .await
+                    {
+                        let _ = self.store.upsert_room_members(&members).await;
+                    }
+                }
+                let _ = self.tg.answer_callback_query(&cb.id, Some("已刷新群信息"), false).await;
+                self.show_group_panel_card(
+                    m.chat.id,
+                    m.message_thread_id,
+                    Some(m.message_id),
+                    Some("已从微信刷新最新群资料与成员信息"),
+                )
+                .await;
+                return;
+            }
             if action == "quit" {
                 let title = self
                     .store
@@ -4058,40 +4084,7 @@ impl Bridge {
         };
 
         let reply_text = match cmd {
-            "/start" | "/help" => {
-                "<b>wechat2tg-rs</b>\n\n\
-                 <b>常用命令</b>\n\
-                 /status — 查看微信 + Telegram MTProto 运行状态\n\
-                 /settings — 程序设置（动态生效）\n\
-                 /sync — 同步微信联系人、群组与群成员信息\n\
-                 /group / /info — 查看并管理当前群或联系人（改群名/备注/群昵称/群公告/退群）\n\
-                 /at — 在绑定群聊中多选 @ 成员\n\
-                 /revoke — 回复某条自己发出的消息以撤回微信端消息\n\
-                 /join [报名内容] — 参与本群最近一条微信接龙\n\
-                 /solitaire 标题 | 首条 | 尾注 — 在当前微信群发起新接龙\n\
-                 /ai [指令] — 基于当前聊天记录生成 AI 回复建议\n\
-                 /cancel — 取消当前待输入操作\n\n\
-                 <b>快捷群与好友管理</b>\n\
-                 /rename &lt;新群名&gt; — 修改群实际名称\n\
-                 /remark &lt;新备注&gt; — 修改群备注或好友备注\n\
-                 /nick &lt;新昵称&gt; — 修改我在本群的昵称\n\
-                 /announce &lt;公告&gt; — 发布群公告\n\
-                 /quitgroup — 退出当前微信群\n\n\
-                 <b>微信与会话</b>\n\
-                 /login / /logout — 微信扫码登录 / 退出登录\n\
-                 /contacts [关键词] — 查询联系人（别名 /user）\n\
-                 /rooms [关键词] — 查询微信群（别名 /room）\n\
-                 /bind &lt;wxid&gt; — 绑定当前会话\n\
-                 /unbind [delete] — 解绑当前会话\n\
-                 /forwardothers &lt;on|off&gt; — 转发群内他人消息到微信\n\
-                 /blacklist [add|del|list] — 黑名单管理\n\
-                 /moments — 查看最近朋友圈动态\n\
-                 /qrcode — 获取我的微信二维码（别名 /getqr）\n\n\
-                 <b>Telegram MTProto</b>\n\
-                 /tglogin &lt;手机号&gt; / /tgcode / /tg2fa / /tglogout\n\
-                 /creategroup &lt;wxid&gt; / /createforum [名称]"
-                    .to_string()
-            }
+            "/start" | "/help" => v6_help_html(),
             "/cancel" => {
                 let mut g = self.interactions.lock().await;
                 g.pending_mentions.remove(&(msg.chat.id, msg.message_thread_id));
@@ -4100,30 +4093,30 @@ impl Bridge {
             }
             "/settings" => {
                 let cfg = self.runtime_cfg.read().await.clone();
-                let kb = render_settings_keyboard(&cfg);
+                let (html, rich_html, kb) = render_settings_card(&cfg);
                 let _ = self
                     .tg
-                    .send_message(
+                    .deliver_rich_card(
                         msg.chat.id,
-                        "<b>程序设置</b>",
+                        &html,
+                        Some(&rich_html),
+                        None,
+                        None,
                         &SendOptions {
                             topic_id: msg.message_thread_id,
                             reply_markup: Some(kb),
                             ..Default::default()
                         },
+                        false,
                     )
                     .await;
                 return;
             }
             "/sync" => {
-                let Some(wxid) = self.active_wxid().await else {
-                    let _ = self.tg.send_message(msg.chat.id, "微信未登录，无法同步。", &opts).await;
-                    return;
-                };
-                self.spawn_background_directory_sync(wxid);
-                "已启动微信通讯录、群组与群成员同步（含企业微信 @openim 兼容）。".into()
+                self.handle_sync_command(msg, arg).await;
+                return;
             }
-            "/info" | "/group" | "/members" => {
+            "/info" | "/member" => {
                 let Ok(Some(b)) = self
                     .store
                     .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
@@ -4131,111 +4124,266 @@ impl Bridge {
                 else {
                     let _ = self
                         .tg
-                        .send_message(msg.chat.id, "当前会话尚未绑定微信对象。", &opts)
+                        .send_message(msg.chat.id, "当前群组或话题没有绑定微信联系人或微信群。", &opts)
                         .await;
                     return;
                 };
                 if b.is_room {
-                    let room = self.store.get_room(&b.wxid).await.ok().flatten();
-                    let members = self
-                        .store
-                        .list_room_members(&b.wxid)
-                        .await
-                        .unwrap_or_default();
-                    let self_wxid = self.active_wxid().await.unwrap_or_default();
-                    let my_nick = members
-                        .iter()
-                        .find(|m| m.wxid == self_wxid)
-                        .map(|m| m.display_name.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("未设置");
-                    let real_name = room
-                        .as_ref()
-                        .map(|r| r.name.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(&b.title);
-                    let remark = room
-                        .as_ref()
-                        .map(|r| r.remark.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("未设置");
-                    let preview: Vec<String> = members
-                        .iter()
-                        .take(30)
-                        .enumerate()
-                        .map(|(i, m)| format!("{}. {}", i + 1, escape_html(m.best_name())))
-                        .collect();
-                    let body = format!(
-                        "<b>{}</b>\n<code>{}</code>\n群实际名称：{}\n群备注：{}\n我的群昵称：{}\n群成员（共 {} 人）：\n{}",
-                        escape_html(&b.title),
-                        escape_html(&b.wxid),
-                        escape_html(real_name),
-                        escape_html(remark),
-                        escape_html(my_nick),
-                        members.len(),
-                        if preview.is_empty() {
-                            "暂无缓存，请执行 /sync 同步".into()
-                        } else {
-                            preview.join("  ")
-                        }
-                    );
-                    let kb = InlineKeyboardMarkup {
-                        rows: vec![
-                            vec![
-                                InlineButton::callback("修改群名称", format!("gm:rename:{}", b.wxid)),
-                                InlineButton::callback("修改群备注", format!("gm:remark:{}", b.wxid)),
-                                InlineButton::callback("我的群昵称", format!("gm:nick:{}", b.wxid)),
-                            ],
-                            vec![
-                                InlineButton::callback("修改群公告", format!("gm:announce:{}", b.wxid)),
-                                InlineButton::callback("退出微信群", format!("gm:quit:{}", b.wxid))
-                                    .with_style("danger"),
-                            ],
-                        ],
-                    };
-                    let _ = self
-                        .tg
-                        .send_message(
-                            msg.chat.id,
-                            &body,
-                            &SendOptions {
-                                topic_id: msg.message_thread_id,
-                                reply_markup: Some(kb),
-                                ..Default::default()
-                            },
-                        )
-                        .await;
+                    self.show_directory_page(
+                        msg.chat.id,
+                        msg.from.as_ref().map(|u| u.id).unwrap_or(0),
+                        msg.message_thread_id,
+                        DirectoryKind::Gm,
+                        arg,
+                        1,
+                        None,
+                        false,
+                        Some(b.wxid),
+                        Some(b.title),
+                        None,
+                    )
+                    .await;
                 } else {
-                    let contact = self.store.get_contact(&b.wxid).await.ok().flatten();
-                    let remark = contact
-                        .as_ref()
-                        .map(|c| c.remark.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("未设置");
-                    let body = format!(
-                        "<b>{}</b>\n<code>{}</code>\n好友备注：{}",
-                        escape_html(&b.title),
-                        escape_html(&b.wxid),
-                        escape_html(remark),
-                    );
-                    let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
-                        "修改好友备注",
-                        format!("gm:fremark:{}", b.wxid),
-                    )]);
-                    let _ = self
-                        .tg
-                        .send_message(
-                            msg.chat.id,
-                            &body,
-                            &SendOptions {
-                                topic_id: msg.message_thread_id,
-                                reply_markup: Some(kb),
-                                ..Default::default()
-                            },
-                        )
-                        .await;
+                    self.show_contact_detail_card(
+                        msg.chat.id,
+                        msg.message_thread_id,
+                        &b.wxid,
+                        Some(&b.title),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
                 }
                 return;
+            }
+            "/members" => {
+                let user_id = msg.from.as_ref().map(|u| u.id).unwrap_or(0);
+                if msg.chat.id < 0
+                    && let Ok(Some(b)) = self
+                        .store
+                        .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                        .await
+                    && b.is_room
+                {
+                    self.show_directory_page(
+                        msg.chat.id,
+                        user_id,
+                        msg.message_thread_id,
+                        DirectoryKind::Gm,
+                        arg,
+                        1,
+                        None,
+                        false,
+                        Some(b.wxid),
+                        Some(b.title),
+                        None,
+                    )
+                    .await;
+                } else {
+                    self.show_directory_page(
+                        msg.chat.id,
+                        user_id,
+                        msg.message_thread_id,
+                        DirectoryKind::Gr,
+                        arg,
+                        1,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+                return;
+            }
+            "/group" => {
+                self.show_group_panel_card(msg.chat.id, msg.message_thread_id, None, None)
+                    .await;
+                return;
+            }
+            "/message" => {
+                if msg.chat.id >= 0 {
+                    "仅支持群组中使用".into()
+                } else if let Ok(Some(b)) = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await
+                {
+                    let (html, rich_html, kb) = render_receive_status_card(b.enabled);
+                    let _ = self
+                        .tg
+                        .deliver_rich_card(
+                            msg.chat.id,
+                            &html,
+                            Some(&rich_html),
+                            None,
+                            None,
+                            &SendOptions {
+                                topic_id: msg.message_thread_id,
+                                reply_markup: Some(kb),
+                                ..Default::default()
+                            },
+                            false,
+                        )
+                        .await;
+                    return;
+                } else {
+                    "该群组暂未绑定".into()
+                }
+            }
+            "/forward" => {
+                if msg.chat.id >= 0 {
+                    "仅支持群组中使用".into()
+                } else if let Ok(Some(b)) = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await
+                {
+                    let (html, rich_html, kb) = render_forward_status_card(b.forward_others);
+                    let _ = self
+                        .tg
+                        .deliver_rich_card(
+                            msg.chat.id,
+                            &html,
+                            Some(&rich_html),
+                            None,
+                            None,
+                            &SendOptions {
+                                topic_id: msg.message_thread_id,
+                                reply_markup: Some(kb),
+                                ..Default::default()
+                            },
+                            false,
+                        )
+                        .await;
+                    return;
+                } else {
+                    "该群组暂未绑定".into()
+                }
+            }
+            "/display" => {
+                let rows = vec![
+                    RichTableRow::plain("当前模式", "原生 Rich Message（自动回退 HTML）"),
+                    RichTableRow::plain("Bot API", "支持 10.1+ 表格卡片 / 按钮链接 / 折叠引用"),
+                    RichTableRow::plain(
+                        "MTProto 通道",
+                        if self.bot_mtproto.is_some() {
+                            "已启用（2GB 大文件与撤回同步）"
+                        } else {
+                            "未启用"
+                        },
+                    ),
+                ];
+                let rich_html = build_rich_table_card_html(
+                    &rows,
+                    Some("Telegram 展示模式"),
+                    Some("运行中"),
+                    Some("目录卡片底部提供「兼容模式」切换按钮，遇旧客户端可一键降级。"),
+                    None,
+                );
+                let html = "<b>Telegram 展示模式</b>\n当前模式：原生 Rich Message（自动回退 HTML）";
+                let _ = self
+                    .tg
+                    .deliver_rich_card(
+                        msg.chat.id,
+                        html,
+                        Some(&rich_html),
+                        None,
+                        None,
+                        &opts,
+                        false,
+                    )
+                    .await;
+                return;
+            }
+            "/relogin" => {
+                if msg.chat.id < 0 {
+                    "该命令无法在群组中使用".into()
+                } else if let Some(wxid) = self.active_wxid().await {
+                    match self.wx.twice_auto_auth(&wxid).await {
+                        Ok(r) if r.code == 0 && r.success => "二次登录成功，微信连接已恢复。".into(),
+                        _ => {
+                            let _ = self
+                                .tg
+                                .send_message(
+                                    msg.chat.id,
+                                    "二次登录失败，正在重新获取登录二维码…",
+                                    &opts,
+                                )
+                                .await;
+                            if let Err(e) = self.start_qr_login(msg.chat.id).await {
+                                format!("获取登录二维码失败：{}", escape_html(&e.to_string()))
+                            } else {
+                                return;
+                            }
+                        }
+                    }
+                } else if let Err(e) = self.start_qr_login(msg.chat.id).await {
+                    format!("获取登录二维码失败：{}", escape_html(&e.to_string()))
+                } else {
+                    return;
+                }
+            }
+            "/quit" => {
+                if msg.chat.id >= 0 {
+                    "仅支持群组中使用".into()
+                } else if let Ok(Some(b)) = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await
+                {
+                    let _ = self.store.delete_binding(&b.wxid).await;
+                    if msg.message_thread_id.is_none()
+                        && let Some(u) = &self.user_mtproto
+                        && u.is_authorized().await
+                    {
+                        let _ = u.delete_or_quit_group(msg.chat.id).await;
+                        return;
+                    }
+                    "已解绑当前会话。".into()
+                } else {
+                    "该群组暂未绑定".into()
+                }
+            }
+            "/popout" | "/fold" => {
+                let (html, rich_html, kb) = self.render_forum_mode_card().await;
+                let _ = self
+                    .tg
+                    .deliver_rich_card(
+                        msg.chat.id,
+                        &html,
+                        Some(&rich_html),
+                        None,
+                        None,
+                        &SendOptions {
+                            topic_id: msg.message_thread_id,
+                            reply_markup: Some(kb),
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                    .await;
+                return;
+            }
+            "/add" => {
+                if arg.is_empty() {
+                    "用法：<code>/add 手机号或微信号</code>".into()
+                } else {
+                    "请通过微信名片卡片点击「添加为好友」按钮，或在微信客户端添加联系人。".into()
+                }
+            }
+            "/invite" => {
+                self.show_group_panel_card(msg.chat.id, msg.message_thread_id, None, None)
+                    .await;
+                return;
+            }
+            "/follow" | "/location" | "/orphans" | "/savemoments" => {
+                format!(
+                    "<code>{}</code> 正在迁移中；当前已可通过 WebUI 或其他快捷命令操作。",
+                    escape_html(cmd)
+                )
             }
             "/rename" => {
                 let Some(wxid) = self.active_wxid().await else {
@@ -4701,36 +4849,51 @@ impl Bridge {
                 let target = sub.next().unwrap_or("").trim();
                 match action {
                     "add" if !target.is_empty() => {
+                        let is_room =
+                            target.ends_with("@chatroom") || target.ends_with("@im.chatroom");
+                        let (title, _) = self.conversation_meta(target, is_room).await;
+                        let kind = if is_room {
+                            1
+                        } else if self
+                            .store
+                            .get_contact(target)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|c| is_official_verify_flag(c.verify_flag))
+                            == Some(true)
+                        {
+                            2
+                        } else {
+                            0
+                        };
                         let now = Utc::now().timestamp_millis();
                         let _ = self
                             .store
                             .upsert_blacklist(&BlacklistEntry {
                                 wxid: target.to_string(),
-                                name: target.to_string(),
-                                kind: i32::from(target.ends_with("@chatroom")),
+                                name: title,
+                                kind,
                                 note: String::new(),
                                 source: "telegram".into(),
                                 created_at: now,
                                 updated_at: now,
                             })
                             .await;
-                        format!("已加入黑名单：<code>{}</code>", escape_html(target))
+                        self.show_blacklist_card(msg.chat.id, msg.message_thread_id, None)
+                            .await;
+                        return;
                     }
                     "del" | "remove" if !target.is_empty() => {
                         let _ = self.store.delete_blacklist(target).await;
-                        format!("已移出黑名单：<code>{}</code>", escape_html(target))
+                        self.show_blacklist_card(msg.chat.id, msg.message_thread_id, None)
+                            .await;
+                        return;
                     }
                     _ => {
-                        let list = self.store.list_blacklist().await.unwrap_or_default();
-                        if list.is_empty() {
-                            "黑名单为空。\n用法：<code>/blacklist add wxid</code> 或 <code>/blacklist del wxid</code>".into()
-                        } else {
-                            let lines: Vec<String> = list
-                                .iter()
-                                .map(|b| format!("• {} (<code>{}</code>)", escape_html(&b.name), escape_html(&b.wxid)))
-                                .collect();
-                            format!("<b>黑名单（{}）</b>\n{}", list.len(), lines.join("\n"))
-                        }
+                        self.show_blacklist_card(msg.chat.id, msg.message_thread_id, None)
+                            .await;
+                        return;
                     }
                 }
             }
@@ -4960,39 +5123,40 @@ impl Bridge {
                 }
             },
             "/forum" => {
-                let forum_chat_id = self.store.get_official_forum_chat_id().await.ok().flatten();
-                let mut rt = self.runtime_cfg.write().await;
-                match arg.to_ascii_lowercase().as_str() {
-                    "on" | "official" | "official_only" => {
-                        rt.forum_topics_mode = "official_only".into();
-                        let _ = self.store.save_v6_bot_config(&rt).await;
-                        format!(
-                            "已开启<b>公众号 Topics 模式</b>（<code>official_only</code>）。\nForum 群 ID：<code>{}</code>",
-                            forum_chat_id
-                                .map(|id| id.to_string())
-                                .unwrap_or_else(|| "首次收到公众号消息时自动创建".into())
-                        )
-                    }
-                    "off" => {
-                        rt.forum_topics_mode = "off".into();
-                        let _ = self.store.save_v6_bot_config(&rt).await;
-                        "已关闭数据库中的 <b>公众号 Topics 模式</b>（如环境变量 <code>OFFICIAL_ACCOUNT_TOPICS_ENABLED=true</code> 仍开启，将按环境变量生效）。".into()
-                    }
-                    _ => {
-                        let effective = self.official_topics_enabled(&rt);
-                        format!(
-                            "<b>公众号 Topics 状态</b>\n• 生效状态：{}\n• 配置模式：<code>{}</code>\n• 环境变量：<code>OFFICIAL_ACCOUNT_TOPICS_ENABLED={}</code>\n• 接收公众号消息：{}\n• 仅接收通知：{}\n• Forum 群 ID：<code>{}</code>\n\n用法：<code>/forum on</code> 或 <code>/forum off</code>",
-                            if effective { "开启" } else { "关闭" },
-                            escape_html(&rt.forum_topics_mode),
-                            self.cfg.official_account_forum_enabled,
-                            if rt.receive_public_account { "开启" } else { "关闭" },
-                            if rt.only_receive_official_notify { "开启" } else { "关闭" },
-                            forum_chat_id
-                                .map(|id| id.to_string())
-                                .unwrap_or_else(|| "未创建".into()),
-                        )
+                if !arg.is_empty() {
+                    let lower = arg.to_ascii_lowercase();
+                    if let Some(next_mode) = match lower.as_str() {
+                        "on" | "official" | "official_only" => Some("official_only"),
+                        "off" => Some("off"),
+                        "categorized" => Some("categorized"),
+                        "unified" => Some("unified"),
+                        _ => None,
+                    } {
+                        let mut rt = self.runtime_cfg.write().await;
+                        rt.forum_topics_mode = next_mode.into();
+                        let snap = rt.clone();
+                        drop(rt);
+                        let _ = self.store.save_v6_bot_config(&snap).await;
                     }
                 }
+                let (html, rich_html, kb) = self.render_forum_mode_card().await;
+                let _ = self
+                    .tg
+                    .deliver_rich_card(
+                        msg.chat.id,
+                        &html,
+                        Some(&rich_html),
+                        None,
+                        None,
+                        &SendOptions {
+                            topic_id: msg.message_thread_id,
+                            reply_markup: Some(kb),
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                    .await;
+                return;
             }
             "/createforum" => match &self.user_mtproto {
                 None => "未配置 TG_API_ID / TG_API_HASH。".into(),
@@ -5056,86 +5220,73 @@ impl Bridge {
                     _ => "当前会话尚未绑定微信对象。".into(),
                 }
             }
-            "/contacts" | "/user" => {
-                let q = (!arg.is_empty()).then_some(arg);
-                match self.store.list_contacts(q, 200).await {
-                    Ok(list) => {
-                        let confirmed: Vec<_> = list
-                            .into_iter()
-                            .filter(|c| {
-                                c.wxid.ends_with("@openim")
-                                    || is_official_verify_flag(c.verify_flag) == Some(false)
-                            })
-                            .take(20)
-                            .collect();
-                        if confirmed.is_empty() {
-                            "未找到匹配的普通联系人。".into()
-                        } else {
-                            let lines: Vec<String> = confirmed
-                                .iter()
-                                .map(|c| {
-                                    format!(
-                                        "• <b>{}</b>  <code>{}</code>",
-                                        escape_html(c.display_name()),
-                                        escape_html(&c.wxid)
-                                    )
-                                })
-                                .collect();
-                            format!("<b>联系人（已确认，最多 20 条）</b>\n{}", lines.join("\n"))
-                        }
-                    }
-                    Err(_) => "未找到匹配的联系人。".into(),
-                }
+            "/user" => {
+                self.show_directory_page(
+                    msg.chat.id,
+                    msg.from.as_ref().map(|u| u.id).unwrap_or(0),
+                    msg.message_thread_id,
+                    DirectoryKind::Us,
+                    arg,
+                    1,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                return;
+            }
+            "/contacts" => {
+                self.show_directory_page(
+                    msg.chat.id,
+                    msg.from.as_ref().map(|u| u.id).unwrap_or(0),
+                    msg.message_thread_id,
+                    DirectoryKind::Ct,
+                    arg,
+                    1,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                return;
             }
             "/official" => {
-                let q = (!arg.is_empty()).then_some(arg);
-                match self.store.list_contacts(q, 500).await {
-                    Ok(list) => {
-                        let confirmed: Vec<_> = list
-                            .into_iter()
-                            .filter(|c| {
-                                !c.wxid.ends_with("@openim")
-                                    && is_official_verify_flag(c.verify_flag) == Some(true)
-                            })
-                            .take(20)
-                            .collect();
-                        if confirmed.is_empty() {
-                            "未找到已确认的公众号（可先执行 /sync 同步联系人资料）。".into()
-                        } else {
-                            let lines: Vec<String> = confirmed
-                                .iter()
-                                .map(|c| {
-                                    format!(
-                                        "• <b>{}</b>  <code>{}</code>",
-                                        escape_html(c.display_name()),
-                                        escape_html(&c.wxid)
-                                    )
-                                })
-                                .collect();
-                            format!("<b>公众号（已确认，最多 20 条）</b>\n{}", lines.join("\n"))
-                        }
-                    }
-                    Err(_) => "未找到匹配的公众号。".into(),
-                }
+                self.show_directory_page(
+                    msg.chat.id,
+                    msg.from.as_ref().map(|u| u.id).unwrap_or(0),
+                    msg.message_thread_id,
+                    DirectoryKind::Of,
+                    arg,
+                    1,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                return;
             }
             "/rooms" | "/room" => {
-                let q = (!arg.is_empty()).then_some(arg);
-                match self.store.list_rooms(q, 20).await {
-                    Ok(list) if !list.is_empty() => {
-                        let lines: Vec<String> = list
-                            .iter()
-                            .map(|r| {
-                                format!(
-                                    "• <b>{}</b>  <code>{}</code>",
-                                    escape_html(r.display_name()),
-                                    escape_html(&r.chatroom_id)
-                                )
-                            })
-                            .collect();
-                        format!("<b>微信群（最多 20 条）</b>\n{}", lines.join("\n"))
-                    }
-                    _ => "未找到匹配的微信群。".into(),
-                }
+                self.show_directory_page(
+                    msg.chat.id,
+                    msg.from.as_ref().map(|u| u.id).unwrap_or(0),
+                    msg.message_thread_id,
+                    DirectoryKind::Ro,
+                    arg,
+                    1,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                return;
             }
             "/bind" => {
                 if arg.is_empty() {
@@ -5233,6 +5384,72 @@ impl Bridge {
             )
             .await;
     }
+}
+
+async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn BridgeStore>, wxid: &str) {
+    let mut wx_seq = 0i64;
+    let mut room_seq = 0i64;
+    for page in 0..50 {
+        let Ok(resp) = wx.get_contact_list(wxid, wx_seq, room_seq).await else {
+            break;
+        };
+        if resp.code != 0 || !resp.success {
+            break;
+        }
+        let Some(data) = resp.data else { break };
+        let ids: Vec<String> = data
+            .get("ContactUsernameList")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            break;
+        }
+        for chunk in ids.chunks(20) {
+            if let Ok((contacts, rooms)) = wx.get_contact_details(wxid, chunk).await {
+                for c in contacts {
+                    let _ = store.upsert_contact(&c).await;
+                }
+                for r in rooms {
+                    let _ = store.upsert_room(&r).await;
+                }
+            }
+        }
+        let next_wx = data
+            .get("CurrentWxcontactSeq")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(wx_seq);
+        let next_room = data
+            .get("CurrentChatRoomContactSeq")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(room_seq);
+        let cont = data
+            .get("CountinueFlag")
+            .or_else(|| data.get("ContinueFlag"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        debug!(page, count = ids.len(), next_wx, next_room, cont, "contact sync batch done");
+        if cont == 0 || (next_wx == wx_seq && next_room == room_seq) {
+            break;
+        }
+        wx_seq = next_wx;
+        room_seq = next_room;
+    }
+    if let Ok(bindings) = store.list_bindings().await {
+        for b in bindings {
+            if b.is_room
+                && b.wxid.ends_with("@chatroom")
+                && let Ok((members, _)) = wx.get_chatroom_members_with_avatars(wxid, &b.wxid).await
+            {
+                let _ = store.upsert_room_members(&members).await;
+            }
+        }
+    }
+    info!(%wxid, "contact/room/member directory sync finished");
 }
 
 /// Exact mirror of `v6` `TelegramBotClient.formatSolitaireHtml`.

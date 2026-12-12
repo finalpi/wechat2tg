@@ -7,7 +7,8 @@ pub mod xml;
 
 pub use cards::*;
 pub use html::{
-    RenderedRecord, escape_html, format_quote_html, render_record_compat_html,
+    RenderedRecord, RichTableRow, build_rich_status_card_html, build_rich_table_card_html,
+    escape_html, format_quote_html, html_to_rich_html, render_record_compat_html,
     render_record_rich_html, split_telegram_html,
 };
 pub use model::*;
