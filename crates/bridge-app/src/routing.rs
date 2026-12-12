@@ -169,13 +169,26 @@ impl Bridge {
         delete: bool,
     ) -> Result<Option<String>> {
         let _guard = self.group_create_lock.write().await;
+        let en = self.runtime_cfg.read().await.language.starts_with("en");
         let id = msg.chat.id;
-        ensure!(id < 0, "仅限群组");
+        ensure!(
+            id < 0,
+            if en {
+                "Only supported in group chats"
+            } else {
+                "仅支持群组中使用"
+            }
+        );
         let current = self
             .store
             .get_binding_by_tg(id, msg.message_thread_id)
             .await?
-            .context("当前会话没有绑定")?;
+            .context(if en {
+                "This group is not bound yet"
+            } else {
+                "该群组暂未绑定"
+            })?;
+        let remove_topic = delete && msg.message_thread_id.is_some();
         let remove_group = delete && msg.message_thread_id.is_none();
         if remove_group {
             ensure!(
@@ -186,21 +199,43 @@ impl Bridge {
                         .await?
                         .iter()
                         .any(|b| b.tg_chat_id == id && b.tg_topic_id.is_some()),
-                "不能删除共享话题群"
+                if en {
+                    "Cannot delete a shared Forum Topics group. Use /official or run inside a specific topic."
+                } else {
+                    "公众号/共享话题群不支持整群解绑或解散，请在具体话题内操作或在私聊中使用 /official。"
+                }
             );
-            let user = self
-                .user_mtproto
-                .as_ref()
-                .context("请先登录 Telegram 个人账号")?;
-            ensure!(user.is_authorized().await, "请先登录 Telegram 个人账号");
+            let login_hint = if en {
+                "Please log in to your Telegram user account first."
+            } else {
+                "请先登录 Telegram 个人账号"
+            };
+            let user = self.user_mtproto.as_ref().context(login_hint)?;
+            ensure!(user.is_authorized().await, "{login_hint}");
             user.delete_or_quit_group(id).await?;
         }
         ensure!(
             self.store.delete_binding(&current.wxid).await?,
-            "绑定已变化，请刷新"
+            if en {
+                "Binding changed, please refresh"
+            } else {
+                "绑定已变化，请刷新"
+            }
         );
         self.forget_route(&current).await;
-        Ok((!remove_group).then(|| format!("已解绑 <code>{}</code>", escape_html(&current.wxid))))
+        if remove_topic
+            && let Some(tid) = msg.message_thread_id
+        {
+            let _ = self.tg.delete_forum_topic(id, tid).await;
+            return Ok(None);
+        }
+        Ok((!remove_group).then(|| {
+            if en {
+                "Unbound successfully".to_string()
+            } else {
+                "解绑成功".to_string()
+            }
+        }))
     }
 
     pub(crate) async fn switch_route(

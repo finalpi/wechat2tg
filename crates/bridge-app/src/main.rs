@@ -130,12 +130,17 @@ impl TelegramBridgePort for AttachedTelegramPort {
 
     async fn on_bot_config_updated(&self, cfg: &bridge_core::BotRuntimeConfig) {
         telegram::set_bot_ui_emoji_enabled(cfg.bot_ui_emoji);
-        let enabled_now = {
+        let (enabled_now, lang_changed) = {
             let mut guard = self.runtime_cfg.write().await;
-            let was = guard.auto_archive;
+            let was_archive = guard.auto_archive;
+            let was_lang = guard.language.clone();
             *guard = cfg.clone();
-            !was && cfg.auto_archive
+            (!was_archive && cfg.auto_archive, was_lang != cfg.language)
         };
+        if lang_changed {
+            let cmds = crate::commands::welcome::commands_for(&cfg.language);
+            let _ = self.tg.set_my_commands(&cmds).await;
+        }
         if enabled_now {
             self.archive_trigger.notify_one();
         }

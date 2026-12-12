@@ -267,20 +267,55 @@ impl Bridge {
             .answer_callback_query(&cb.id, Some("正在解析视频号…"), false)
             .await;
         let is_photo_card = msg.photo.is_some();
-        let base_caption = msg
-            .caption
-            .as_deref()
-            .or(msg.text.as_deref())
-            .unwrap_or("")
-            .to_string();
+        // Rebuild formatted HTML caption from stored XML so progress & final editMessageMedia
+        // never strip <b>author</b> · <code>duration</code> or <blockquote expandable> (v6 parity).
+        let base_caption_html = {
+            let mut lines = Vec::new();
+            let author = feed.nickname.trim();
+            let dur_badge = if feed.duration_sec > 0 {
+                let m = feed.duration_sec / 60;
+                let s = feed.duration_sec % 60;
+                format!("<code>{m}:{s:02}</code>")
+            } else {
+                String::new()
+            };
+            if !author.is_empty() && !dur_badge.is_empty() {
+                lines.push(format!("<b>{}</b> · {dur_badge}", bridge_core::escape_html(author)));
+            } else if !author.is_empty() {
+                lines.push(format!("<b>{}</b>", bridge_core::escape_html(author)));
+            } else if !dur_badge.is_empty() {
+                lines.push(dur_badge);
+            }
+            let desc = feed.description.trim();
+            if !desc.is_empty() {
+                if desc.chars().count() > 140 {
+                    lines.push(format!(
+                        "<blockquote expandable>{}</blockquote>",
+                        bridge_core::escape_html(desc)
+                    ));
+                } else {
+                    lines.push(bridge_core::escape_html(desc));
+                }
+            }
+            if lines.is_empty() {
+                bridge_core::escape_html(
+                    msg.caption
+                        .as_deref()
+                        .or(msg.text.as_deref())
+                        .unwrap_or(""),
+                )
+            } else {
+                lines.join("\n")
+            }
+        };
         let update_progress = |stage: &str| {
             let tg = self.tg.clone();
             let chat_id = msg.chat.id;
             let message_id = msg.message_id;
-            let cap = if base_caption.is_empty() {
+            let cap = if base_caption_html.is_empty() {
                 stage.to_string()
             } else {
-                format!("{}\n\n{stage}", bridge_core::escape_html(&base_caption))
+                format!("{base_caption_html}\n\n{stage}")
             };
             async move {
                 let opts = SendOptions {
@@ -350,7 +385,7 @@ impl Bridge {
         ensure!(bytes.get(4..8) == Some(b"ftyp"), "invalid MP4");
         update_progress("⏳ 正在上传到 Telegram…").await;
         let duration = media["videoPlayLen"].as_u64().map(|n| n as u32);
-        let final_caption = (!base_caption.is_empty()).then(|| bridge_core::escape_html(&base_caption));
+        let final_caption = (!base_caption_html.is_empty()).then_some(base_caption_html.clone());
         let opts = SendOptions {
             topic_id: msg.message_thread_id,
             reply_to_message_id: Some(msg.message_id),

@@ -316,7 +316,9 @@ fn parse_app_content(body: &str) -> MessageContent {
             }
             5 => {
                 let articles = parse_official_articles_xml(body);
-                if articles.len() > 1 {
+                if articles.len() > 1
+                    || (articles.len() == 1 && !articles[0].cover_url.trim().is_empty())
+                {
                     MessageContent::OfficialArticles { articles }
                 } else {
                     MessageContent::Link {

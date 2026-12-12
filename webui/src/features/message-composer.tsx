@@ -250,7 +250,7 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
 
   return <div ref={composer} className="relative shrink-0 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 md:px-4 md:pb-4">
     {showEmoji && <EmojiPicker onClose={() => {setShowEmoji(false); textarea.current?.focus()}} onPick={text => {insertText(text); setShowEmoji(false)}} />}
-    {showMembers && <div className="absolute bottom-full left-3 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground shadow-xl md:left-4" aria-label="群成员候选">
+    {showMembers && <div className="absolute bottom-full left-3 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground shadow-xl md:left-4" aria-label="群成员候选">
       <header className="flex items-center gap-2 border-b border-border/75 px-3 py-2"><span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{memberQuery ? `搜索“${memberQuery}”` : '选择要 @ 的成员'}</span><Button variant="ghost" size="icon" className="size-7 rounded-lg" aria-label="关闭成员候选" onClick={closeMembers}><X className="size-3.5" /></Button></header>
       <div id={listId} role="listbox" aria-label="群成员" aria-busy={membersBusy} className="wx-scroll min-h-0 overflow-y-auto overscroll-contain p-1.5">
         {memberOptions.map((member, index) => <button key={member.wxId} id={`${listId}-${index}`} type="button" role="option" aria-selected={activeMember === index}

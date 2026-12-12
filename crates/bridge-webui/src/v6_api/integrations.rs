@@ -405,7 +405,24 @@ async fn resolve(s: &WebUiState, q: &Official) -> Result<bridge_core::Contact, R
     match matches.len() {
         0 => Err(error(StatusCode::NOT_FOUND, "officialNotFound")),
         1 => Ok(matches.into_iter().next().unwrap()),
-        _ => Err(error(StatusCode::CONFLICT, "ambiguousAccount")),
+        _ => {
+            let candidates: Vec<Value> = matches
+                .into_iter()
+                .take(10)
+                .map(|c| {
+                    json!({
+                        "username": c.wxid,
+                        "name": c.display_name(),
+                        "nickname": c.nickname,
+                    })
+                })
+                .collect();
+            Err((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "officialAmbiguous", "candidates": candidates })),
+            )
+                .into_response())
+        }
     }
 }
 pub(super) async fn open_accounts(

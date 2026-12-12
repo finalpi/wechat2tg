@@ -14,9 +14,14 @@ fn valid_official_url(input: &str) -> bool {
             && url.username().is_empty()
             && url.password().is_none()
             && url.port().is_none()
-            && url.host_str() == Some("weixin.qq.com")
-            && (url.path().starts_with("/r/") || url.path().starts_with("/q/"))
-            && !url.path()[3..].is_empty()
+            && match url.host_str() {
+                Some("weixin.qq.com") => {
+                    (url.path().starts_with("/r/") || url.path().starts_with("/q/"))
+                        && !url.path()[3..].is_empty()
+                }
+                Some("u.wechat.com") => url.path().len() > 1,
+                _ => false,
+            }
     })
 }
 

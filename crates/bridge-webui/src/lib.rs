@@ -77,6 +77,7 @@ pub trait TelegramBridgePort: Send + Sync {
 pub enum WebUiEvent {
     Message { message: Box<InboxMessage> },
     StatusChanged { wechat_logged_in: bool },
+    Contacts,
 }
 
 pub struct WebUiState {
@@ -91,6 +92,8 @@ pub struct WebUiState {
     pub automation: Arc<AutomationEngine>,
     pub media: MediaConverter,
     config_write: tokio::sync::Mutex<()>,
+    pub started_at: String,
+    pub restart_required: std::sync::atomic::AtomicBool,
     pub avatar_urls: RwLock<HashMap<String, String>>,
     pub avatar_bytes: RwLock<HashMap<String, (Vec<u8>, String)>>,
     pub red_packet_confirmations: RwLock<HashMap<i64, (String, i64)>>,
@@ -148,6 +151,8 @@ impl WebUiState {
                 "silk_v3_encoder".into(),
             ),
             config_write: tokio::sync::Mutex::new(()),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            restart_required: std::sync::atomic::AtomicBool::new(false),
             avatar_urls: RwLock::new(HashMap::new()),
             avatar_bytes: RwLock::new(HashMap::new()),
             red_packet_confirmations: RwLock::new(HashMap::new()),
@@ -361,7 +366,8 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
         .with_state(state)
         .merge(build_mcp_router(mcp_state))
         .layer(axum::middleware::from_fn(
-            move |req, next: axum::middleware::Next| async move {
+            move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| async move {
+                let is_api = req.uri().path().starts_with("/api/");
                 let mut resp = next.run(req).await;
                 let frame_ancestors = if mini_app_enabled {
                     "frame-ancestors https://web.telegram.org https://*.web.telegram.org"
@@ -371,6 +377,20 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
                 if let Ok(val) = axum::http::HeaderValue::from_str(frame_ancestors) {
                     resp.headers_mut()
                         .insert(axum::http::header::CONTENT_SECURITY_POLICY, val);
+                }
+                resp.headers_mut().insert(
+                    axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                resp.headers_mut().insert(
+                    axum::http::header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                );
+                if is_api && !resp.headers().contains_key(axum::http::header::CACHE_CONTROL) {
+                    resp.headers_mut().insert(
+                        axum::http::header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store"),
+                    );
                 }
                 resp
             },
@@ -807,9 +827,18 @@ pub(crate) async fn handle_sse_events(
     }
     let rx = state.events_tx.subscribe();
     let stream = async_stream_from_broadcast(rx, state, headers, auth.token);
-    Sse::new(stream)
+    let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
-        .into_response()
+        .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, no-transform"),
+    );
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp
 }
 
 fn async_stream_from_broadcast(
@@ -857,6 +886,9 @@ fn async_stream_from_broadcast(
                         }),
                         WebUiEvent::StatusChanged { .. } => json!({
                             "type": "status",
+                        }),
+                        WebUiEvent::Contacts => json!({
+                            "type": "contacts",
                         }),
                     };
                     if let Ok(payload) = serde_json::to_string(&change_json)
@@ -962,6 +994,12 @@ async fn handle_static_fallback(
             let mut resp = bytes.into_response();
             resp.headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            if rel_path == "sw.js" {
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+                );
+            }
             resp
         }
         Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),

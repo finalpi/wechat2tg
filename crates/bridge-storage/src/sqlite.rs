@@ -762,6 +762,26 @@ impl BridgeStore for SqliteStore {
         Ok(row.map(map_binding))
     }
 
+    async fn delete_contact(&self, wxid: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM contacts WHERE wxid = ?")
+            .bind(wxid)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn delete_room(&self, chatroom_id: &str) -> Result<bool> {
+        let _ = sqlx::query("DELETE FROM room_members WHERE chatroom_id = ?")
+            .bind(chatroom_id)
+            .execute(&self.pool)
+            .await;
+        let res = sqlx::query("DELETE FROM rooms WHERE chatroom_id = ?")
+            .bind(chatroom_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     async fn delete_binding(&self, wxid: &str) -> Result<bool> {
         durable::delete_binding(&self.pool, wxid).await
     }

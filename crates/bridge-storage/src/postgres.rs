@@ -737,6 +737,26 @@ impl BridgeStore for PostgresStore {
         Ok(row.map(map_binding))
     }
 
+    async fn delete_contact(&self, wxid: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM wechat2tg_rs.contacts WHERE wxid = $1")
+            .bind(wxid)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn delete_room(&self, chatroom_id: &str) -> Result<bool> {
+        let _ = sqlx::query("DELETE FROM wechat2tg_rs.room_members WHERE chatroom_id = $1")
+            .bind(chatroom_id)
+            .execute(&self.pool)
+            .await;
+        let res = sqlx::query("DELETE FROM wechat2tg_rs.rooms WHERE chatroom_id = $1")
+            .bind(chatroom_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     async fn delete_binding(&self, wxid: &str) -> Result<bool> {
         durable::delete_binding(&self.pool, wxid).await
     }

@@ -113,7 +113,26 @@ pub(super) async fn file_response(
         .bytes()
         .map(|b| format!("%{b:02X}"))
         .collect::<String>();
-    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename*=UTF-8''{escaped}")) {
+    let disposition = if matches!(
+        mime,
+        "image/jpeg"
+            | "image/png"
+            | "image/gif"
+            | "image/webp"
+            | "video/mp4"
+            | "video/webm"
+            | "audio/mpeg"
+            | "audio/ogg"
+            | "audio/mp4"
+            | "audio/wav"
+    ) {
+        "inline"
+    } else {
+        "attachment"
+    };
+    if let Ok(value) =
+        HeaderValue::from_str(&format!("{disposition}; filename*=UTF-8''{escaped}"))
+    {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
     resp

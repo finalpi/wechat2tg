@@ -143,7 +143,7 @@ function FriendPickerList({
                 >
                   {checked && <Check className="size-3" />}
                 </span>
-                <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} className="size-8 rounded-[4px]" />
+                <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} className="size-8 rounded-xl" />
                 <span className="min-w-0 flex-1 truncate text-[13.5px]">{contact.name || contact.wxId}</span>
               </button>
             )
@@ -518,7 +518,7 @@ export function ChatInfoDialog({
                   <div className="grid grid-cols-5 gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3">
                     {members.slice(0, 9).map(member => (
                       <div key={member.wxId} className="flex flex-col items-center gap-1">
-                        <ContactAvatar token={token} wxId={member.wxId} name={member.displayName || member.name} available={member.hasAvatar} roomId={contact.wxId} className="size-10 rounded-[4px]" />
+                        <ContactAvatar token={token} wxId={member.wxId} name={member.displayName || member.name} available={member.hasAvatar} roomId={contact.wxId} className="size-10 rounded-xl" />
                         <span className="w-full truncate text-center text-[11px] text-muted-foreground">{member.displayName || member.name}</span>
                       </div>
                     ))}
@@ -639,7 +639,7 @@ export function ChatInfoDialog({
             </DialogHeader>
             <div className="flex flex-col gap-4">
               <div className="flex items-center gap-3 rounded-xl border border-border/70 bg-background/45 p-3">
-                <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} className="size-12 rounded-[5px]" />
+                <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} className="size-12 rounded-xl" />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[15px] font-medium text-foreground">{contact.name || contact.wxId}</p>
                   {contact.nickname && contact.nickname !== contact.name && (

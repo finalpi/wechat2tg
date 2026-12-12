@@ -140,6 +140,21 @@ pub fn prepare_static_sticker_png(raw: &[u8]) -> Option<Vec<u8>> {
     (out.len() <= 5 * 1024 * 1024).then_some(out)
 }
 
+/// Converts an arbitrary decoded image (e.g., WebP/BMP) into full-resolution PNG bytes
+/// suitable for WeChat `/Msg/UploadImg` without degrading image sharpness.
+pub fn convert_image_to_png(raw: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(raw).context("failed to decode image for PNG conversion")?;
+    let rgba = img.to_rgba8();
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out).write_image(
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        ColorType::Rgba8.into(),
+    )?;
+    Ok(out)
+}
+
 /// Resizes an image to fit within 1280x1280 and encodes it as JPEG (q=82) for inline Telegram rich cards.
 pub fn prepare_record_preview_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
     let img = image::load_from_memory(raw).context("failed to decode preview image")?;
@@ -556,6 +571,48 @@ impl MediaConverter {
         };
         let _ = tokio::fs::remove_dir_all(&dir).await;
         res
+    }
+
+    /// Probes the duration in milliseconds of an audio/video buffer via `ffmpeg -i` stderr parsing.
+    pub async fn probe_duration_ms(&self, bytes: &[u8], ext: &str) -> Option<u64> {
+        let dir = temp_job_dir().ok()?;
+        let safe_ext = ext
+            .trim_start_matches('.')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .collect::<String>();
+        let file = dir.join(format!(
+            "probe.{}",
+            if safe_ext.is_empty() { "bin" } else { &safe_ext }
+        ));
+        if tokio::fs::write(&file, bytes).await.is_err() {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return None;
+        }
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            Command::new(&self.ffmpeg_bin)
+                .kill_on_drop(true)
+                .args(["-hide_banner", "-i"])
+                .arg(&file)
+                .output(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let output = output?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let idx = stderr.find("Duration:")?;
+        let rest = stderr[idx + "Duration:".len()..].trim_start();
+        let token = rest.split([',', ' ', '\r', '\n']).next()?;
+        let mut parts = token.split(':');
+        let hours: f64 = parts.next()?.parse().ok()?;
+        let mins: f64 = parts.next()?.parse().ok()?;
+        let secs: f64 = parts.next()?.parse().ok()?;
+        let total_ms = ((hours * 3600.0 + mins * 60.0 + secs) * 1000.0).round() as u64;
+        (total_ms > 0).then_some(total_ms)
     }
 
     /// Converts an animated WebP WeChat sticker into a Telegram-playable MP4 (or GIF fallback)

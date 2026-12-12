@@ -217,7 +217,7 @@ pub fn link_wechat_self_mentions_html(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty() && seen.insert(*s))
             .collect();
-        unique_names.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+        unique_names.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
 
         for name in unique_names {
             let escaped = escape_html(name);
@@ -260,7 +260,7 @@ pub fn link_wechat_self_mentions_html(
                     let mut matched_end = None;
                     for (byte_idx, ch) in tail.char_indices() {
                         if ch == WECHAT_MENTION_SPACE {
-                            if len_chars >= 1 && len_chars <= 64 {
+                            if (1..=64).contains(&len_chars) {
                                 matched_end = Some(start + 1 + byte_idx);
                             }
                             break;

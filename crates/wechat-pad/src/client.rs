@@ -21,6 +21,19 @@ pub struct DirectoryContactsPage {
     pub flags: Vec<(String, i32)>,
 }
 
+/// Extended profile fields returned by `/Friend/GetContractDetail` for Contact Detail & New-Friend cards.
+#[derive(Debug, Clone, Default)]
+pub struct ContactProfile {
+    pub sex: i32,
+    pub region: String,
+    pub signature: String,
+    pub description: String,
+    pub nickname: String,
+    pub remark: String,
+    pub alias: String,
+    pub avatar_url: String,
+}
+
 #[derive(Clone)]
 pub struct WechatPadClient {
     base_url: String,
@@ -642,8 +655,8 @@ impl WechatPadClient {
             .take(20)
             .map(|m| m.wxid.clone())
             .collect();
-        if !missing_ids.is_empty() {
-            if let Ok(detail_resp) = self
+        if !missing_ids.is_empty()
+            && let Ok(detail_resp) = self
                 .http
                 .post(self.url("/Friend/GetContractDetail"))
                 .timeout(Duration::from_secs(10))
@@ -654,54 +667,53 @@ impl WechatPadClient {
                 }))
                 .send()
                 .await
-                && let Ok(parsed) = detail_resp.json::<ApiResponse<Value>>().await
-                && let Some(data) = parsed.data
-            {
-                let mut resolved: std::collections::HashMap<String, (String, Option<String>)> =
-                    std::collections::HashMap::new();
-                if let Some(list) = data.get("ContactList").and_then(Value::as_array) {
-                    for raw in list {
-                        let Some(id) = json_string_field(raw, "UserName") else {
-                            continue;
-                        };
-                        let nick = json_string_field(raw, "NickName")
-                            .filter(|s| !s.is_empty() && s != "no name" && s != &id);
-                        let avatar = json_string_field(raw, "SmallHeadImgUrl")
-                            .or_else(|| json_string_field(raw, "BigHeadImgUrl"))
-                            .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
-                        if let Some(n) = nick {
-                            resolved.insert(id, (n, avatar));
-                        }
+            && let Ok(parsed) = detail_resp.json::<ApiResponse<Value>>().await
+            && let Some(data) = parsed.data
+        {
+            let mut resolved: std::collections::HashMap<String, (String, Option<String>)> =
+                std::collections::HashMap::new();
+            if let Some(list) = data.get("ContactList").and_then(Value::as_array) {
+                for raw in list {
+                    let Some(id) = json_string_field(raw, "UserName") else {
+                        continue;
+                    };
+                    let nick = json_string_field(raw, "NickName")
+                        .filter(|s| !s.is_empty() && s != "no name" && s != &id);
+                    let avatar = json_string_field(raw, "SmallHeadImgUrl")
+                        .or_else(|| json_string_field(raw, "BigHeadImgUrl"))
+                        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+                    if let Some(n) = nick {
+                        resolved.insert(id, (n, avatar));
                     }
                 }
-                if let Some(list) = data.get("OpenIMContactList").and_then(Value::as_array) {
-                    for raw in list {
-                        let Some(id) = json_string_field(raw, "tpUserName")
-                            .or_else(|| json_string_field(raw, "UserName"))
-                        else {
-                            continue;
-                        };
-                        let nick = json_string_field(raw, "nickname")
-                            .or_else(|| json_string_field(raw, "NickName"))
-                            .filter(|s| !s.is_empty() && s != "no name" && s != &id);
-                        let avatar = json_string_field(raw, "smallHeadimg")
-                            .or_else(|| json_string_field(raw, "bigHeadimg"))
-                            .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
-                        if let Some(n) = nick {
-                            resolved.entry(id).or_insert((n, avatar));
-                        }
+            }
+            if let Some(list) = data.get("OpenIMContactList").and_then(Value::as_array) {
+                for raw in list {
+                    let Some(id) = json_string_field(raw, "tpUserName")
+                        .or_else(|| json_string_field(raw, "UserName"))
+                    else {
+                        continue;
+                    };
+                    let nick = json_string_field(raw, "nickname")
+                        .or_else(|| json_string_field(raw, "NickName"))
+                        .filter(|s| !s.is_empty() && s != "no name" && s != &id);
+                    let avatar = json_string_field(raw, "smallHeadimg")
+                        .or_else(|| json_string_field(raw, "bigHeadimg"))
+                        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+                    if let Some(n) = nick {
+                        resolved.entry(id).or_insert((n, avatar));
                     }
                 }
-                for m in &mut members {
-                    if m.nickname.is_empty()
-                        && let Some((nick, avatar)) = resolved.get(&m.wxid)
+            }
+            for m in &mut members {
+                if m.nickname.is_empty()
+                    && let Some((nick, avatar)) = resolved.get(&m.wxid)
+                {
+                    m.nickname = nick.clone();
+                    if !avatars.contains_key(&m.wxid)
+                        && let Some(url) = avatar
                     {
-                        m.nickname = nick.clone();
-                        if !avatars.contains_key(&m.wxid)
-                            && let Some(url) = avatar
-                        {
-                            avatars.insert(m.wxid.clone(), url.clone());
-                        }
+                        avatars.insert(m.wxid.clone(), url.clone());
                     }
                 }
             }
@@ -1717,6 +1729,86 @@ impl WechatPadClient {
         Ok(())
     }
 
+    /// Fetches extended profile fields (sex, region, signature, description) for a single contact.
+    pub async fn get_contact_profile(
+        &self,
+        wxid: &str,
+        target_wxid: &str,
+    ) -> Result<Option<ContactProfile>> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Friend/GetContractDetail"))
+            .timeout(Duration::from_secs(12))
+            .json(&json!({
+                "Wxid": wxid,
+                "ChatRoom": "",
+                "Towxids": target_wxid,
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if resp.code != 0 {
+            return Ok(None);
+        }
+        let Some(data) = resp.data else {
+            return Ok(None);
+        };
+        let raw = data
+            .get("ContactList")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .or_else(|| {
+                data.get("OpenIMContactList")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+            });
+        let Some(item) = raw else {
+            return Ok(None);
+        };
+        let sex = item
+            .get("Sex")
+            .or_else(|| item.get("sex"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        let region = ["Country", "Province", "City"]
+            .into_iter()
+            .filter_map(|k| json_string_field(item, k))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let signature = json_string_field(item, "Signature")
+            .or_else(|| json_string_field(item, "signature"))
+            .unwrap_or_default();
+        let description = json_string_field(item, "Description")
+            .or_else(|| json_string_field(item, "description"))
+            .unwrap_or_default();
+        let nickname = json_string_field(item, "NickName")
+            .or_else(|| json_string_field(item, "nickname"))
+            .unwrap_or_default();
+        let remark = json_string_field(item, "Remark")
+            .or_else(|| json_string_field(item, "remark"))
+            .unwrap_or_default();
+        let alias = json_string_field(item, "Alias")
+            .or_else(|| json_string_field(item, "alias"))
+            .unwrap_or_default();
+        let avatar_url = json_string_field(item, "BigHeadImgUrl")
+            .or_else(|| json_string_field(item, "SmallHeadImgUrl"))
+            .or_else(|| json_string_field(item, "bigHeadimg"))
+            .or_else(|| json_string_field(item, "smallHeadimg"))
+            .unwrap_or_default();
+        Ok(Some(ContactProfile {
+            sex,
+            region,
+            signature,
+            description,
+            nickname,
+            remark,
+            alias,
+            avatar_url,
+        }))
+    }
+
     /// Renames a WeChat group (`/Group/SetChatRoomName`).
     pub async fn set_chatroom_name(&self, wxid: &str, chatroom_id: &str, name: &str) -> Result<()> {
         let name = name.trim();
@@ -1752,18 +1844,20 @@ impl WechatPadClient {
     ) -> Result<()> {
         anyhow::ensure!(group_management::valid_room(chatroom_id), "不支持的群聊");
         let remark = group_management::clearable(remark, 100)?;
-        let resp: ApiResponse<Value> = self
+        let http_resp = self
             .http
             .post(self.url("/Group/SetChatRoomRemarks"))
             .json(&json!({
                 "Wxid": wxid,
                 "QID": chatroom_id,
-                "Remarks": remark
+                "Content": remark
             }))
             .send()
-            .await?
-            .json()
             .await?;
+        if matches!(http_resp.status().as_u16(), 404 | 405) {
+            bail!("endpointUnsupported: /Group/SetChatRoomRemarks");
+        }
+        let resp: ApiResponse<Value> = http_resp.json().await?;
         if !group_management::accepted(&resp) {
             bail!(
                 "SetChatRoomRemarks failed ({}): {}",
@@ -1783,18 +1877,20 @@ impl WechatPadClient {
     ) -> Result<()> {
         anyhow::ensure!(group_management::valid_room(chatroom_id), "不支持的群聊");
         let nickname = group_management::clearable(nickname, 64)?;
-        let resp: ApiResponse<Value> = self
+        let http_resp = self
             .http
             .post(self.url("/Group/SetNickname"))
             .json(&json!({
                 "Wxid": wxid,
                 "QID": chatroom_id,
-                "Nickname": nickname
+                "Content": nickname
             }))
             .send()
-            .await?
-            .json()
             .await?;
+        if matches!(http_resp.status().as_u16(), 404 | 405) {
+            bail!("endpointUnsupported: /Group/SetNickname");
+        }
+        let resp: ApiResponse<Value> = http_resp.json().await?;
         if !group_management::accepted(&resp) {
             bail!("SetNickname failed ({}): {}", resp.code, resp.message);
         }
@@ -1983,43 +2079,47 @@ impl WechatPadClient {
         Ok(room_id)
     }
 
-    /// Quits a WeChat group (`/Group/QuitChatRoom`).
+    /// Quits a WeChat group (`/Group/Quit`, matching `wx2tg-puppet` `GroupApi.Quit`).
     pub async fn quit_chatroom(&self, wxid: &str, chatroom_id: &str) -> Result<()> {
         anyhow::ensure!(group_management::valid_room(chatroom_id), "不支持的群聊");
-        let resp: ApiResponse<Value> = self
+        let http_resp = self
             .http
-            .post(self.url("/Group/QuitChatRoom"))
+            .post(self.url("/Group/Quit"))
             .timeout(Duration::from_secs(15))
             .json(&json!({
                 "Wxid": wxid,
                 "QID": chatroom_id,
             }))
             .send()
-            .await?
-            .json()
             .await?;
+        if matches!(http_resp.status().as_u16(), 404 | 405) {
+            bail!("endpointUnsupported: /Group/Quit");
+        }
+        let resp: ApiResponse<Value> = http_resp.json().await?;
         if !group_management::accepted(&resp) {
-            bail!("QuitChatRoom failed ({}): {}", resp.code, resp.message);
+            bail!("Quit failed ({}): {}", resp.code, resp.message);
         }
         Ok(())
     }
 
-    /// Deletes a WeChat friend (`/Friend/DeleteFriend`).
+    /// Deletes a WeChat friend (`/Friend/Delete`, matching `wx2tg-puppet` `FriendApi.Delete`).
     pub async fn delete_friend(&self, wxid: &str, target_wxid: &str) -> Result<()> {
-        let resp: ApiResponse<Value> = self
+        let http_resp = self
             .http
-            .post(self.url("/Friend/DeleteFriend"))
+            .post(self.url("/Friend/Delete"))
             .timeout(Duration::from_secs(15))
             .json(&json!({
                 "Wxid": wxid,
                 "ToWxid": target_wxid,
             }))
             .send()
-            .await?
-            .json()
             .await?;
+        if matches!(http_resp.status().as_u16(), 404 | 405) {
+            bail!("endpointUnsupported: /Friend/Delete");
+        }
+        let resp: ApiResponse<Value> = http_resp.json().await?;
         if !group_management::accepted(&resp) {
-            bail!("DeleteFriend failed ({}): {}", resp.code, resp.message);
+            bail!("Delete failed ({}): {}", resp.code, resp.message);
         }
         Ok(())
     }

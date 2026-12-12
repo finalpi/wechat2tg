@@ -11,7 +11,10 @@ impl PendingTextPrompt {
             Self::SolitaireJoinCustom { to_wxid, .. } => {
                 binding.is_room && &binding.wxid == to_wxid
             }
-            Self::BlacklistAdd | Self::BlacklistSearch => true,
+            Self::BlacklistAdd { .. }
+            | Self::BlacklistSearch { .. }
+            | Self::BlacklistEditNote { .. }
+            | Self::BlacklistEditName { .. } => true,
         }
     }
 }
@@ -33,6 +36,7 @@ impl InteractionStore {
             PendingCallbackAction::DeleteFriendConfirm { wxid, .. } => *wxid != b.wxid,
             PendingCallbackAction::RedPacket { conversation, .. } => *conversation != b.wxid,
             PendingCallbackAction::VoiceTranscript { talker, .. } => *talker != b.wxid,
+            PendingCallbackAction::MediaRetry { conversation, .. } => *conversation != b.wxid,
             _ => true,
         });
     }

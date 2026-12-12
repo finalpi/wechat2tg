@@ -5,7 +5,8 @@ pub mod types;
 
 pub use callback::{CallbackEvent, run_callback_server};
 pub use client::{
-    DirectoryContactsPage, RedPacketOpenOutcome, SolitaireOutcome, WechatPadClient, extract_qr_link,
+    ContactProfile, DirectoryContactsPage, RedPacketOpenOutcome, SolitaireOutcome, WechatPadClient,
+    extract_qr_link,
 };
 pub use parser::{extract_openim_push_nick, normalize_add_msg};
 pub use types::*;

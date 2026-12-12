@@ -88,9 +88,9 @@ export function ChatInfoDrawer({
             <span className="truncate text-sm font-semibold text-foreground">{contact.name || contact.wxId}</span>
             <span className="truncate text-[11px] text-muted-foreground">{contact.wxId}</span>
           </div>
-          {info?.isOwner && (
+          {(info?.isOwner || info?.isAdmin) && (
             <Badge variant="secondary" className="bg-primary/15 text-primary">
-              群主
+              {info.isOwner ? '群主' : '群管理员'}
             </Badge>
           )}
         </div>

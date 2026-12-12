@@ -4,59 +4,59 @@ use bridge_core::BotRuntimeConfig;
 
 pub(crate) fn english(key: &str) -> &'static str {
     match key {
-        "receivePublicAccount" => "Official accounts",
-        "onlyReceiveOfficialNotify" => "Alerts only",
-        "emojiPicture" => "Emoji links",
-        "selfMessage" => "Own messages",
-        "syncWechat" => "Sync on startup",
-        "deleteAvatarNotices" => "Hide avatar changes",
-        "deleteTitleNotices" => "Hide name changes",
-        "autoTranscript" => "Speech to text",
-        "botUiEmoji" => "UI emoji",
-        "collapseConsecutiveSender" => "Collapse names",
-        "autoArchive" => "Auto archive",
-        "info" => "Current binding",
-        "contacts" => "Contact details",
-        "members" => "Group members",
-        "user" => "Find or bind a contact",
-        "room" => "Find or bind a group",
-        "official" => "Find or bind an official account",
-        "sync" => "Sync contacts, groups and members",
-        "message" => "Receive messages from WeChat",
-        "blacklist" => "Manage blocked accounts",
-        "forward" => "Forward others' Telegram messages",
-        "revoke" => "Revoke a message",
-        "location" => "Restore a venue from a reply",
-        "collect" => "Save an image to a sticker pack",
-        "add" => "Request friendship",
-        "creategroup" => "Create a WeChat group",
-        "group" => "Group and contact actions",
-        "invite" => "Invite contacts",
-        "announce" => "Change group announcement",
-        "quitgroup" => "Leave a WeChat group",
-        "remark" => "Set contact remark",
-        "nick" => "Set your group nickname",
-        "at" => "Mention group members",
-        "follow" => "Follow an official account",
-        "getqr" => "Personal QR code",
-        "ai" => "Suggest a reply",
-        "solitaire" => "Start a sign-up sheet",
-        "join" => "Join a sign-up sheet",
-        "moments" => "Read Moments",
-        "savemoments" => "Archive Moments",
-        "start" => "Get started",
-        "login" => "Log in",
-        "relogin" => "Restore login",
-        "settings" => "Settings",
-        "forum" => "Topic mode",
-        "fold" => "Move this conversation into a topic",
-        "popout" => "Move this topic to a separate group",
-        "display" => "Telegram display options",
+        "receivePublicAccount" => "Official Msgs",
+        "onlyReceiveOfficialNotify" => "Notify Only",
+        "emojiPicture" => "Emoji Links",
+        "selfMessage" => "Self Messages",
+        "syncWechat" => "Startup Sync",
+        "deleteAvatarNotices" => "Del Avatar Note",
+        "deleteTitleNotices" => "Del Name Note",
+        "autoTranscript" => "Voice to Text",
+        "botUiEmoji" => "Bot UI Emoji",
+        "collapseConsecutiveSender" => "Collapse Sender",
+        "autoArchive" => "7d Auto-Archive",
+        "info" => "Show the bound WeChat profile and, for groups, its members",
+        "contacts" => "View contact details (including WeCom, read-only)",
+        "members" => "View WeChat group members (read-only)",
+        "user" => "Select a WeChat contact to bind or create a Telegram chat",
+        "room" => "Select a WeChat group to bind or create a Telegram chat",
+        "official" => "Select an official account to bind or create a chat",
+        "sync" => "Sync WeChat contacts, groups, and group members from API",
+        "message" => "Set whether to forward WeChat messages to Telegram",
+        "blacklist" => "Manage blacklist (add/edit/remove/search blocked chats)",
+        "forward" => "Set whether to relay other Telegram group members to WeChat",
+        "revoke" => "Revoke message",
+        "location" => "Reply to a location card to restore a forwardable venue",
+        "collect" => "Reply to an image or sticker to save it to your Telegram sticker pack",
+        "add" => "Add friend by phone number, add the phone number after the command",
+        "creategroup" => "Create a WeChat group chat by picking friends",
+        "group" => "Group/friend management (name, announcement, invite, quit, delete)",
+        "invite" => "Invite friends to the current WeChat group",
+        "announce" => "Edit group announcement (owner/admin only)",
+        "quitgroup" => "Quit the current WeChat group (with confirmation)",
+        "remark" => "Set or clear remark for the bound friend (use - to clear)",
+        "nick" => "Set or clear your nickname in the current WeChat group (use - to clear)",
+        "at" => "Mention group members or @all in a WeChat group",
+        "follow" => "Follow official account via QR code",
+        "getqr" => "Get my QR code card",
+        "ai" => "AI reply suggestions",
+        "solitaire" => "Start a WeChat group solitaire",
+        "join" => "Join a solitaire with custom text",
+        "moments" => "Browse contact Moments and local archives",
+        "savemoments" => "Save all currently visible Moments for a contact",
+        "start" => "Start",
+        "login" => "Login",
+        "relogin" => "Re-login (use when disconnected unexpectedly)",
+        "settings" => "Program settings",
+        "forum" => "Full Forum Topics mode, bidirectional migration & chat switch",
+        "fold" => "Fold current standalone group into Forum Topics (delta sync or link-only)",
+        "popout" => "Extract current topic into a standalone group (reuses archived group)",
+        "display" => "Telegram display mode and owner membership",
         "help" => "Help",
-        "unbind" => "Unbind this chat",
-        "quit" => "Delete and unbind the Telegram group",
-        "orphans" => "Review unbound groups",
-        "logout" => "Log out",
+        "unbind" => "Unbind group",
+        "quit" => "Delete and unbind the Telegram group, not the WeChat group",
+        "orphans" => "Scan and clean up unbound 2-member orphan groups",
+        "logout" => "Logout and clear cache",
         _ => "WeChat",
     }
 }
@@ -76,13 +76,13 @@ pub(crate) fn help_for(lang: &str) -> String {
     }
     let sections: &[(&str, &[&str])] = &[
         ("Read-only lookup", &["info", "contacts", "members"]),
-        ("Search & Bind", &["user", "room", "official", "sync"]),
+        ("Find and bind", &["user", "room", "official", "sync"]),
         (
-            "Message Forwarding",
-            &["message", "blacklist", "forward", "revoke", "location", "collect"],
+            "Message forwarding",
+            &["message", "blacklist", "forward", "revoke", "location"],
         ),
         (
-            "Actions & Tools",
+            "Interactions and tools",
             &[
                 "add",
                 "creategroup",
@@ -103,14 +103,14 @@ pub(crate) fn help_for(lang: &str) -> String {
             ],
         ),
         (
-            "Login, Settings & Help",
+            "Login, settings and help",
             &[
                 "start", "login", "relogin", "settings", "forum", "popout", "fold", "display",
                 "help",
             ],
         ),
         (
-            "Unbind, Disband & Logout",
+            "Unbind, delete or log out",
             &["unbind", "quit", "orphans", "logout"],
         ),
     ];
@@ -131,16 +131,16 @@ fn mode_display(mode: &str, en: bool) -> &'static str {
     match mode {
         "official_only" => {
             if en {
-                "Official Topics Only"
+                "Official Accounts Topics Only"
             } else {
-                "仅公众号话题"
+                "仅公众号/服务号话题"
             }
         }
         "categorized" => {
             if en {
                 "3 Categorized Forums"
             } else {
-                "分类 3 群"
+                "分类 3 话题群"
             }
         }
         "unified" => {
@@ -152,9 +152,9 @@ fn mode_display(mode: &str, en: bool) -> &'static str {
         }
         _ => {
             if en {
-                "Standalone Groups (Default)"
+                "Standalone Private Groups"
             } else {
-                "独立群模式（默认）"
+                "独立私人群组"
             }
         }
     }
@@ -195,14 +195,21 @@ fn render_step2_preferences_card(cfg: &BotRuntimeConfig) -> (String, String, Inl
         vec![btn(items[2]), btn(items[3])],
         vec![
             InlineButton::callback(if en { "‹ Back" } else { "‹ 返回首页" }, "ob:home"),
-            InlineButton::callback(if en { "Finish" } else { "完成配置" }, "ob:done")
-                .with_style("primary"),
+            InlineButton::callback(
+                if en {
+                    "Next: Sign In ›"
+                } else {
+                    "下一步：登录账号 ›"
+                },
+                "ob:step:3",
+            )
+            .with_style("primary"),
         ],
     ];
     let html = if en {
-        "<b>Step 1 / 2 · Common Preferences</b>\n\nTap any toggle below to switch immediately. More options (including optional topic modes via /forum) can be changed anytime."
+        "<b>Step 1 / 2 · Common Preferences</b>\nTap any toggle below to switch immediately. More options (including optional topic modes via /forum) can be changed anytime."
     } else {
-        "<b>第 1 / 2 步 · 常用偏好设置</b>\n\n点击下方开关即时生效；其余细节随时可发 /settings 调整（如需话题模式可在 /forum 自定义开启）。"
+        "<b>第 1 / 2 步 · 常用偏好设置</b>\n点击下方开关即时生效；其余细节随时可发 /settings 调整（如需话题模式可在 /forum 自定义开启）。"
     }
     .to_string();
     let rich_html = bridge_core::html_to_rich_html(&html);
@@ -441,7 +448,7 @@ impl Bridge {
                     ),
                     InlineButton::callback(
                         if en { "Re-run Setup" } else { "重新运行引导" },
-                        "ob:start",
+                        "ob:step:2",
                     ),
                 ],
                 vec![InlineButton::callback(
@@ -453,13 +460,172 @@ impl Bridge {
         (html, rich_html, kb)
     }
 
+    async fn render_step3_login_card(
+        &self,
+        cfg: &BotRuntimeConfig,
+    ) -> (String, String, InlineKeyboardMarkup) {
+        let en = cfg.language.starts_with("en");
+        let tg_ok = match &self.user_mtproto {
+            Some(u) => u.is_authorized().await,
+            None => true,
+        };
+        let wx_ok = self.active_wxid().await.is_some();
+        let pref_val = if en {
+            format!(
+                "Official {} · Voice {} · Auto-Archive {}",
+                if cfg.receive_public_account { "On" } else { "Off" },
+                if cfg.auto_transcript { "On" } else { "Off" },
+                if cfg.auto_archive { "On" } else { "Off" }
+            )
+        } else {
+            format!(
+                "公众号 {} · 语音转文字 {} · 7天归档 {}",
+                if cfg.receive_public_account { "开" } else { "关" },
+                if cfg.auto_transcript { "开" } else { "关" },
+                if cfg.auto_archive { "开" } else { "关" }
+            )
+        };
+        let rows = vec![
+            bridge_core::RichTableRow::plain(
+                if en { "Preferences" } else { "常用偏好" },
+                pref_val,
+            ),
+            bridge_core::RichTableRow::plain(
+                if en {
+                    "Telegram User Bot"
+                } else {
+                    "Telegram 账号"
+                },
+                if tg_ok {
+                    if en { "✓ Logged in" } else { "✓ 已登录" }
+                } else if en {
+                    "○ Not logged in"
+                } else {
+                    "○ 待登录"
+                },
+            ),
+            bridge_core::RichTableRow::plain(
+                if en { "WeChat Account" } else { "微信账号" },
+                if wx_ok {
+                    if en { "✓ Logged in" } else { "✓ 已登录" }
+                } else if en {
+                    "○ Waiting QR scan"
+                } else {
+                    "○ 待扫码登录"
+                },
+            ),
+        ];
+        let title = if en {
+            "Step 2 / 2 · Connect Accounts"
+        } else {
+            "第 2 / 2 步 · 登录账号"
+        };
+        let subtitle = if tg_ok && wx_ok {
+            if en { "All connected" } else { "全部就绪" }
+        } else if !tg_ok {
+            if en {
+                "Next: Telegram sign-in"
+            } else {
+                "下一步：登录 Telegram 账号"
+            }
+        } else if en {
+            "Next: WeChat QR scan"
+        } else {
+            "下一步：微信扫码登录"
+        };
+        let footer = if !tg_ok {
+            if en {
+                "After Telegram signs in, the WeChat QR code will appear automatically."
+            } else {
+                "Telegram 登录完成后会自动弹出微信登录二维码，全程无需重复输命令。"
+            }
+        } else if !wx_ok {
+            if en {
+                "Tap below to receive your WeChat login QR code."
+            } else {
+                "点击下方即可获取微信登录二维码。"
+            }
+        } else if en {
+            "Both accounts are online — tap Finish to start chatting!"
+        } else {
+            "双端已在线，点击完成即可开始使用。"
+        };
+        let rich_html = bridge_core::build_rich_table_card_html(
+            &rows,
+            Some(title),
+            Some(subtitle),
+            Some(footer),
+            None,
+        );
+        let html = format!(
+            "<b>{}</b> · {}\n\n{}\n\n{}",
+            escape_html(title),
+            escape_html(subtitle),
+            rows.iter()
+                .map(|r| format!("{}：{}", escape_html(&r.label), escape_html(&r.value)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            escape_html(footer)
+        );
+        let mut kb_rows = Vec::new();
+        if !tg_ok {
+            kb_rows.push(vec![
+                InlineButton::callback(
+                    if en {
+                        "Sign In to Telegram Account"
+                    } else {
+                        "开始登录 Telegram 账号"
+                    },
+                    "ob:login:tg",
+                )
+                .with_style("primary"),
+            ]);
+        } else if !wx_ok {
+            kb_rows.push(vec![
+                InlineButton::callback(
+                    if en {
+                        "Get WeChat Login QR Code"
+                    } else {
+                        "获取微信登录二维码"
+                    },
+                    "ob:login:wx",
+                )
+                .with_style("primary"),
+            ]);
+        } else {
+            kb_rows.push(vec![
+                InlineButton::callback(
+                    if en { "Finish Setup" } else { "完成初始化" },
+                    "ob:done",
+                )
+                .with_style("primary"),
+            ]);
+        }
+        kb_rows.push(vec![InlineButton::callback(
+            if en {
+                "‹ Preferences"
+            } else {
+                "‹ 返回偏好设置"
+            },
+            "ob:step:2",
+        )]);
+        (html, rich_html, InlineKeyboardMarkup { rows: kb_rows })
+    }
+
     pub(crate) async fn welcome(&self, msg: &TgMessage) -> bool {
+        let cfg = self.runtime_cfg.read().await.clone();
+        let en = cfg.language.starts_with("en");
         if msg.chat.id < 0 {
+            let notice = if en {
+                "Please send /start in a private chat with the bot to open setup & status."
+            } else {
+                "请在机器人私聊中发送 /start 打开初始化向导与状态面板。"
+            };
             let _ = self
                 .tg
                 .send_message(
                     msg.chat.id,
-                    "请在机器人私聊中发送 /start 打开初始化向导与状态面板。",
+                    notice,
                     &SendOptions {
                         topic_id: msg.message_thread_id,
                         ..Default::default()
@@ -469,19 +635,28 @@ impl Bridge {
             return true;
         }
         if msg.chat.id != self.cfg.tg_owner_id {
-            return false;
+            let notice = if en {
+                "This bot is already bound to another owner."
+            } else {
+                "此机器人已绑定管理员，无法重复初始化。"
+            };
+            let _ = self
+                .tg
+                .send_message(msg.chat.id, notice, &SendOptions::default())
+                .await;
+            return true;
         }
-        let cfg = self.runtime_cfg.read().await.clone();
         let tg_ok = match &self.user_mtproto {
             Some(u) => u.is_authorized().await,
-            None => false,
+            None => true,
         };
         let wx_ok = self.active_wxid().await.is_some();
-        let (html, rich_html, kb) = if cfg.onboarding_completed || (tg_ok && wx_ok) {
+        let (html, rich_html, kb) = if tg_ok && wx_ok {
             self.render_status_dashboard(&cfg).await
         } else {
             self.render_welcome_card(&cfg).await
         };
+        let compat = self.compatible_display(msg.chat.id).await || !self.cfg.rich_messages_enabled;
         self.tg
             .deliver_rich_card_ref(
                 msg.chat.id,
@@ -493,22 +668,30 @@ impl Bridge {
                     reply_markup: Some(kb),
                     ..Default::default()
                 },
-                false,
+                compat,
             )
             .await
             .is_ok()
     }
 
-    pub(crate) async fn onboarding_action(&self, cb: &TgCallbackQuery, action: &str) {
+    pub(crate) async fn onboarding_action(
+        self: &Arc<Self>,
+        cb: &TgCallbackQuery,
+        action: &str,
+    ) {
         let Some(m) = cb
             .message
             .as_ref()
             .filter(|m| m.chat.id == self.cfg.tg_owner_id)
         else {
-            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("仅机器人管理员可操作。"), true)
+                .await;
             return;
         };
         let card_ref = m.card_ref(Some(cb.from.id));
+        let compat = self.compatible_display(m.chat.id).await || !self.cfg.rich_messages_enabled;
         if action == "close" {
             let _ = self.tg.dismiss_rich_card(m, Some(cb.from.id), None).await;
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
@@ -529,7 +712,7 @@ impl Bridge {
                         reply_markup: Some(kb),
                         ..Default::default()
                     },
-                    false,
+                    compat,
                 )
                 .await;
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
@@ -549,7 +732,7 @@ impl Bridge {
                         reply_markup: Some(kb),
                         ..Default::default()
                     },
-                    false,
+                    compat,
                 )
                 .await;
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
@@ -557,7 +740,7 @@ impl Bridge {
         }
         if action == "open:blacklist" {
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
-            self.show_blacklist_card(m.chat.id, m.message_thread_id, Some(m.message_id))
+            self.show_blacklist_card(m.chat.id, m.message_thread_id, None)
                 .await;
             return;
         }
@@ -583,7 +766,16 @@ impl Bridge {
             };
             let _ = self.store.save_v6_bot_config(&snapshot).await;
             let _ = self.tg.set_my_commands(&commands_for(&snapshot.language)).await;
-            let (html, rich_html, kb) = self.render_welcome_card(&snapshot).await;
+            let tg_ok = match &self.user_mtproto {
+                Some(u) => u.is_authorized().await,
+                None => true,
+            };
+            let wx_ok = self.active_wxid().await.is_some();
+            let (html, rich_html, kb) = if tg_ok && wx_ok {
+                self.render_status_dashboard(&snapshot).await
+            } else {
+                self.render_welcome_card(&snapshot).await
+            };
             let _ = self
                 .tg
                 .deliver_rich_card_ref(
@@ -596,10 +788,15 @@ impl Bridge {
                         reply_markup: Some(kb),
                         ..Default::default()
                     },
-                    false,
+                    compat,
                 )
                 .await;
-            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            let toast = if snapshot.language.starts_with("en") {
+                "Switched to English"
+            } else {
+                "已切换为中文"
+            };
+            let _ = self.tg.answer_callback_query(&cb.id, Some(toast), false).await;
             return;
         }
         if action == "home" {
@@ -617,7 +814,7 @@ impl Bridge {
                         reply_markup: Some(kb),
                         ..Default::default()
                     },
-                    false,
+                    compat,
                 )
                 .await;
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
@@ -625,6 +822,7 @@ impl Bridge {
         }
         if action == "start" || action == "step:2" {
             let cfg = self.runtime_cfg.read().await.clone();
+            let en = cfg.language.starts_with("en");
             let (html, rich_html, kb) = render_step2_preferences_card(&cfg);
             let _ = self
                 .tg
@@ -638,20 +836,138 @@ impl Bridge {
                         reply_markup: Some(kb),
                         ..Default::default()
                     },
-                    false,
+                    compat,
+                )
+                .await;
+            let toast = if action == "start" {
+                Some(if en {
+                    "Setup started"
+                } else {
+                    "已绑定管理员，请确认常用偏好"
+                })
+            } else {
+                None
+            };
+            let _ = self.tg.answer_callback_query(&cb.id, toast, false).await;
+            return;
+        }
+        if action == "step:3" {
+            let cfg = self.runtime_cfg.read().await.clone();
+            let (html, rich_html, kb) = self.render_step3_login_card(&cfg).await;
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(
+                    m.chat.id,
+                    &html,
+                    Some(&rich_html),
+                    None,
+                    Some(&card_ref),
+                    &SendOptions {
+                        reply_markup: Some(kb),
+                        ..Default::default()
+                    },
+                    compat,
                 )
                 .await;
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             return;
         }
+        if action == "login:tg" {
+            let en = self.runtime_cfg.read().await.language.starts_with("en");
+            let html = if en {
+                "<b>Step 2 / 2 · Signing in to Telegram…</b>\nFollow the prompt below to enter your phone number and verification code. Your WeChat login QR code will appear automatically once Telegram connects."
+            } else {
+                "<b>第 2 / 2 步 · 正在启动 Telegram 账号登录…</b>\n请按下方提示依次输入手机号与验证码（若开启两步验证再输入密码）；登录成功后会自动弹出微信扫码二维码。"
+            };
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(
+                    m.chat.id,
+                    html,
+                    None,
+                    None,
+                    Some(&card_ref),
+                    &SendOptions::default(),
+                    compat,
+                )
+                .await;
+            let _ = self
+                .tg
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Starting Telegram login…"
+                    } else {
+                        "正在启动 Telegram 登录…"
+                    }),
+                    false,
+                )
+                .await;
+            self.start_interactive_tg_login(m.chat.id, true).await;
+            return;
+        }
+        if action == "login:wx" {
+            let en = self.runtime_cfg.read().await.language.starts_with("en");
+            let html = if en {
+                "<b>Step 2 / 2 · Fetching WeChat QR Code…</b>\nPlease open WeChat on your phone and scan the QR code that appears below."
+            } else {
+                "<b>第 2 / 2 步 · 正在获取微信登录二维码…</b>\n请打开手机微信扫描下方即将发送的二维码确认登录。"
+            };
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(
+                    m.chat.id,
+                    html,
+                    None,
+                    None,
+                    Some(&card_ref),
+                    &SendOptions::default(),
+                    compat,
+                )
+                .await;
+            let _ = self
+                .tg
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Fetching WeChat QR…"
+                    } else {
+                        "正在获取微信二维码…"
+                    }),
+                    false,
+                )
+                .await;
+            if let Err(e) = self.start_qr_login(m.chat.id).await {
+                let _ = self
+                    .tg
+                    .send_message(
+                        m.chat.id,
+                        &format!("获取登录二维码失败：{}", escape_html(&e.to_string())),
+                        &SendOptions::default(),
+                    )
+                    .await;
+            }
+            return;
+        }
         if let Some(key) = action.strip_prefix("tog:") {
-            let snapshot = {
+            let (snapshot, now_on) = {
                 let mut cfg = self.runtime_cfg.write().await;
-                if apply_settings_toggle(&mut cfg, key).is_none() {
+                if !matches!(
+                    key,
+                    "receivePublicAccount" | "autoTranscript" | "selfMessage" | "autoArchive"
+                ) || apply_settings_toggle(&mut cfg, key).is_none()
+                {
                     let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
                     return;
                 }
-                cfg.clone()
+                let on = match key {
+                    "receivePublicAccount" => cfg.receive_public_account,
+                    "autoTranscript" => cfg.auto_transcript,
+                    "selfMessage" => cfg.self_message,
+                    "autoArchive" => cfg.auto_archive,
+                    _ => false,
+                };
+                (cfg.clone(), on)
             };
             let _ = self.store.save_v6_bot_config(&snapshot).await;
             if key == "autoArchive" && snapshot.auto_archive {
@@ -670,10 +986,16 @@ impl Bridge {
                         reply_markup: Some(kb),
                         ..Default::default()
                     },
-                    false,
+                    compat,
                 )
                 .await;
-            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            let toast = match (snapshot.language.starts_with("en"), now_on) {
+                (true, true) => "Enabled",
+                (true, false) => "Disabled",
+                (false, true) => "已开启",
+                (false, false) => "已关闭",
+            };
+            let _ = self.tg.answer_callback_query(&cb.id, Some(toast), false).await;
             return;
         }
         if action == "done" {
@@ -696,7 +1018,7 @@ impl Bridge {
                         reply_markup: Some(kb),
                         ..Default::default()
                     },
-                    false,
+                    compat,
                 )
                 .await;
             let _ = self
@@ -704,9 +1026,9 @@ impl Bridge {
                 .answer_callback_query(
                     &cb.id,
                     Some(if snapshot.language.starts_with("en") {
-                        "Setup saved"
+                        "Setup completed!"
                     } else {
-                        "配置已保存"
+                        "初始化完成！"
                     }),
                     false,
                 )
@@ -777,6 +1099,7 @@ impl Bridge {
         if key == "lang" {
             let _ = self.tg.set_my_commands(&commands_for(&cfg.language)).await;
         }
+        let compat = self.is_compat_mode(m.chat.id).await;
         if cfg.onboarding_completed {
             let (html, rich_html, kb) = self.render_status_dashboard(&cfg).await;
             let _ = self
@@ -791,7 +1114,7 @@ impl Bridge {
                         reply_markup: Some(kb),
                         ..Default::default()
                     },
-                    false,
+                    compat,
                 )
                 .await;
         } else {
@@ -808,7 +1131,7 @@ impl Bridge {
                         reply_markup: Some(kb),
                         ..Default::default()
                     },
-                    false,
+                    compat,
                 )
                 .await;
         }
@@ -827,6 +1150,7 @@ mod tests {
                 .zip(&en)
                 .all(|(x, y)| x.command == y.command && x.description != y.description)
         );
-        assert!(help_for("en-US").contains("/collect"));
+        assert!(help_for("en-US").contains("/blacklist"));
+        assert!(!help_for("en-US").contains("/collect"));
     }
 }

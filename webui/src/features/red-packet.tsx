@@ -61,7 +61,9 @@ export function RedPacket({token,message}:{token:string;message:ChatMessage}) {
       onClick={()=>void inspect(true)}
       className={cn(
         'flex w-full items-center gap-3 px-3.5 py-3 text-left transition-opacity disabled:cursor-default',
-        dimmed ? 'bg-warning/25 text-foreground' : 'bg-warning text-warning-foreground hover:opacity-95',
+        dimmed
+          ? 'bg-[#FA9D3B]/35 text-foreground dark:bg-[#F38629]/30 dark:text-foreground'
+          : 'bg-[#FA9D3B] text-white hover:bg-[#F38629]',
       )}
     >
       {image ? (

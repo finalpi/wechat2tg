@@ -1034,9 +1034,13 @@ pub(crate) fn inbox_to_chat_message(m: InboxMessage) -> Value {
                         "canOpen": can_open,
                     });
                     if rp.cover_url.is_some()
+                        && !article_revoked
                         && let Some(map) = rp_obj.as_object_mut()
                     {
-                        map.insert("coverPath".into(), json!(true));
+                        map.insert(
+                            "coverPath".into(),
+                            json!(format!("/api/media/red-packet/{}", m.id)),
+                        );
                     }
                     let mut obj = details
                         .and_then(|v| v.as_object().cloned())
@@ -1166,17 +1170,27 @@ async fn handle_v6_messages_get(
                 if has_more {
                     rows.remove(0);
                 }
-                // Enrich group sender names from cached room_members so raw wxids / "undefined" never leak.
-                if wxid.ends_with("@chatroom")
-                    && let Ok(members) = state.store.list_room_members(wxid).await
-                {
-                    let member_map: HashMap<String, String> = members
-                        .into_iter()
-                        .filter_map(|mb| {
-                            let best = clean_name(Some(mb.best_name()))?;
-                            Some((mb.wxid, best))
-                        })
+                // Enrich group sender names from cached contacts remarks & room_members so raw wxids / "undefined" never leak.
+                if wxid.ends_with("@chatroom") {
+                    let mut member_map: HashMap<String, String> = HashMap::new();
+                    if let Ok(members) = state.store.list_room_members(wxid).await {
+                        for mb in members {
+                            if let Some(best) = clean_name(Some(mb.best_name())) {
+                                member_map.insert(mb.wxid, best);
+                            }
+                        }
+                    }
+                    let sender_ids: std::collections::HashSet<String> = rows
+                        .iter()
+                        .filter_map(|r| r.sender_id.clone())
                         .collect();
+                    for sid in sender_ids {
+                        if let Ok(Some(c)) = state.store.get_contact(&sid).await
+                            && let Some(rem) = clean_name(Some(&c.remark))
+                        {
+                            member_map.insert(sid, rem);
+                        }
+                    }
                     for row in &mut rows {
                         if let Some(sid) = row.sender_id.as_deref()
                             && let Some(best) = member_map.get(sid)
@@ -1248,6 +1262,16 @@ async fn handle_messages_updates(
     if ids.len() > 100 || filter.chars().count() > 100 {
         return error(StatusCode::BAD_REQUEST, "invalidRequest");
     }
+    let mut member_map: HashMap<String, String> = HashMap::new();
+    if wxid.ends_with("@chatroom")
+        && let Ok(members) = state.store.list_room_members(wxid).await
+    {
+        for mb in members {
+            if let Some(best) = clean_name(Some(mb.best_name())) {
+                member_map.insert(mb.wxid, best);
+            }
+        }
+    }
     let mut messages = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for raw in ids {
@@ -1259,20 +1283,33 @@ async fn handle_messages_updates(
             return error(StatusCode::BAD_REQUEST, "invalidRequest");
         };
         if seen.insert(id)
-            && let Some(row) = match state.store.get_inbox_message(id).await {
+            && let Some(mut row) = match state.store.get_inbox_message(id).await {
                 Ok(v) => v,
                 Err(e) => return internal_err(e),
             }
             && row.hidden == 0
             && row.wxid == wxid
-            && (filter.is_empty()
+        {
+            if wxid.ends_with("@chatroom")
+                && let Some(sid) = row.sender_id.as_deref()
+            {
+                if let Ok(Some(c)) = state.store.get_contact(sid).await
+                    && let Some(rem) = clean_name(Some(&c.remark))
+                {
+                    row.sender_name = Some(rem);
+                } else if let Some(best) = member_map.get(sid) {
+                    row.sender_name = Some(best.clone());
+                }
+            }
+            if filter.is_empty()
                 || row.body.to_lowercase().contains(&filter)
                 || row
                     .sender_name
                     .as_deref()
-                    .is_some_and(|n| n.to_lowercase().contains(&filter)))
-        {
-            messages.push(inbox_to_chat_message(row));
+                    .is_some_and(|n| n.to_lowercase().contains(&filter))
+            {
+                messages.push(inbox_to_chat_message(row));
+            }
         }
     }
     Json(json!({ "messages": messages, "serverTime": server_time })).into_response()
@@ -1533,6 +1570,7 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
         return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
     }
     let mut rendered = String::new();
+    let mut mention_members: Vec<Value> = Vec::new();
     if let Some(mentions) = &req.mentions {
         if mentions.all && !mentions.inline {
             rendered.push_str("@所有人\u{2005}");
@@ -1541,9 +1579,16 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
             let Ok(Some(member)) = state.store.get_room_member(&req.wx_id, id).await else {
                 return error(StatusCode::BAD_REQUEST, "invalidMentions");
             };
+            let best = member.best_name().to_string();
             if !mentions.inline {
-                rendered.push_str(&format!("@{}\u{2005}", member.best_name()));
+                rendered.push_str(&format!("@{best}\u{2005}"));
             }
+            mention_members.push(json!({
+                "wxId": id,
+                "name": best,
+                "nickname": member.nickname,
+                "displayName": member.display_name,
+            }));
         }
     }
     rendered.push_str(text);
@@ -1572,6 +1617,7 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
     }
     let mut sent_msg_type = "text".to_string();
     let mut sent_body = text.to_string();
+    let mut att_detail: Option<(String, usize, String)> = None;
     let receipt = if let Some(ref att_id) = attachment_id {
         let Some(file_path) = resolve_media_file(att_id) else {
             return (
@@ -1594,15 +1640,19 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
             .as_ref()
             .and_then(|m| m.get("kind").and_then(Value::as_str))
             .unwrap_or("");
-        let (mime, _) = detect_mime_and_ext(&bytes, Some(&orig_name));
-        if meta_kind == "voice" || mime.starts_with("audio/") {
+        let (mime, ext) = detect_mime_and_ext(&bytes, Some(&orig_name));
+        att_detail = Some((orig_name.clone(), bytes.len(), mime.to_string()));
+        if meta_kind == "voice" {
             sent_msg_type = "voice".into();
             sent_body = String::new();
+            let probed_ms = state.media.probe_duration_ms(&bytes, ext).await;
             let mp3 = match state.media.ogg_to_mp3(&bytes).await {
                 Ok(b) => b,
                 Err(e) => return internal_err(e),
             };
-            let dur_ms = (mp3.len() as u64 * 8 / 48).clamp(1000, 60_000) as u32;
+            let dur_ms = probed_ms
+                .unwrap_or_else(|| (mp3.len() as u64 * 8 / 48).max(1000))
+                .clamp(1000, 60_000) as u32;
             state
                 .wx
                 .send_voice(&session.wxid, req.wx_id.trim(), &mp3, dur_ms, 2)
@@ -1621,9 +1671,14 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
             if sent_body.is_empty() {
                 sent_body = String::new();
             }
+            let send_bytes = if matches!(mime, "image/jpeg" | "image/png") {
+                bytes
+            } else {
+                bridge_media::convert_image_to_png(&bytes).unwrap_or(bytes)
+            };
             state
                 .wx
-                .send_image(&session.wxid, req.wx_id.trim(), &bytes)
+                .send_image(&session.wxid, req.wx_id.trim(), &send_bytes)
                 .await
         } else if meta_kind == "video" || mime.starts_with("video/") {
             let thumb = state
@@ -1631,10 +1686,16 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
                 .extract_video_thumbnail_jpeg(&bytes)
                 .await
                 .unwrap_or_default();
+            let dur_sec = state
+                .media
+                .probe_duration_ms(&bytes, ext)
+                .await
+                .map(|ms| ((ms + 500) / 1000).clamp(1, 3600) as u32)
+                .unwrap_or(5);
             sent_msg_type = "video".into();
             state
                 .wx
-                .send_video(&session.wxid, req.wx_id.trim(), &bytes, &thumb, 5)
+                .send_video(&session.wxid, req.wx_id.trim(), &bytes, &thumb, dur_sec)
                 .await
         } else {
             sent_msg_type = "file".into();
@@ -1703,6 +1764,20 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
         .filter(|id| *id > 0)
         .or_else(|| (receipt.msg_id > 0).then_some(receipt.msg_id));
     let mut details = json!({"origin":"webui","clientMsgId":client_id,"createTime":ts_sec});
+    if let Some((title, size, mime)) = att_detail {
+        details["title"] = json!(title);
+        details["size"] = json!(size);
+        details["mime"] = json!(mime);
+    }
+    if let Some(ref m) = req.mentions
+        && (m.all || !m.member_ids.is_empty())
+    {
+        details["mentions"] = json!({
+            "all": m.all,
+            "inline": m.inline,
+            "members": mention_members,
+        });
+    }
     if let Some(parent) = req.reply_to_id {
         details["replyTo"] =
             json!({"id":parent,"remoteId":quote_msg_id,"name":quote_name,"preview":quote_content});
@@ -1711,6 +1786,7 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
         "voice" => 34,
         "video" => 43,
         "image" => 3,
+        "emoji" => 47,
         "file" | "audio" => 49,
         _ if quoting => 49,
         _ => 1,
@@ -1824,7 +1900,7 @@ async fn handle_message_revoke(
     let Ok(Some(mut msg)) = state.store.get_inbox_message(id).await else {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "messageNotFound" })),
+            Json(json!({ "error": "messageMissing" })),
         )
             .into_response();
     };
@@ -1832,7 +1908,7 @@ async fn handle_message_revoke(
         || msg.sender_id.as_deref() != Some(session.wxid.as_str())
         || msg.hidden != 0
     {
-        return error(StatusCode::FORBIDDEN, "notOwned");
+        return error(StatusCode::FORBIDDEN, "revokeOwnOnly");
     }
     if msg.revoke_status.as_deref() == Some("revoked") {
         return Json(json!({"id":id,"revokeStatus":"revoked","revokeTelegramStatus":msg.revoke_telegram_status.as_deref().unwrap_or("skipped")}))
@@ -1984,7 +2060,7 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
     let Ok(Some(msg)) = state.store.get_inbox_message(id).await else {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "messageNotFound" })),
+            Json(json!({ "error": "messageMissing" })),
         )
             .into_response();
     };
@@ -2040,7 +2116,7 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
     let Ok(Some(binding)) = state.store.get_binding_by_wxid(&msg.wxid).await else {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "bindingNotFound" })),
+            Json(json!({ "error": "automaticGroupCreationDisabled" })),
         )
             .into_response();
     };
@@ -2165,6 +2241,24 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
         Ok(s) => s,
         Err(e) => return internal_err(e.into()),
     };
+    let reply_to_tg_msg_id = if let Some(remote_reply) = msg
+        .details
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| {
+            v.pointer("/replyTo/remoteId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        && let Ok(Some(link)) = state.store.find_link_by_wx_msg_id(&remote_reply).await
+        && link.tg_chat_id == binding.tg_chat_id
+        && link.tg_topic_id == binding.tg_topic_id
+        && link.tg_message_id > 0
+    {
+        Some(link.tg_message_id)
+    } else {
+        None
+    };
     let outbox = bridge_storage::NewOutboxItem {
         dedup_key: format!(
             "wx2tg:{}:{}",
@@ -2178,7 +2272,7 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
         wx_conversation_id: msg.wxid.clone(),
         tg_chat_id: binding.tg_chat_id,
         tg_topic_id: binding.tg_topic_id,
-        reply_to_tg_msg_id: None,
+        reply_to_tg_msg_id,
         payload_json,
     };
     match state.store.enqueue_manual_outbox(&outbox, confirm).await {
@@ -2227,6 +2321,49 @@ async fn handle_contacts_menu(
     .into_response()
 }
 
+fn map_group_or_friend_err(e: anyhow::Error) -> Response {
+    let msg = e.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if msg.contains("endpointUnsupported") || lower.contains("404") || lower.contains("405") {
+        return error(StatusCode::NOT_IMPLEMENTED, "endpointUnsupported");
+    }
+    if msg.contains("仅群主或群管理员") || msg.contains("管理员") {
+        return error(StatusCode::FORBIDDEN, "notRoomAdmin");
+    }
+    if msg.contains("超过 40") || msg.contains("最多") {
+        return error(StatusCode::BAD_REQUEST, "tooManyMembers");
+    }
+    if msg.contains("至少") {
+        return error(StatusCode::BAD_REQUEST, "tooFewMembers");
+    }
+    if msg.contains("群名必须") || msg.contains("1 至 64") {
+        return error(StatusCode::BAD_REQUEST, "emptyName");
+    }
+    if msg.contains("不支持的群聊") {
+        return error(StatusCode::BAD_REQUEST, "invalidRoom");
+    }
+    if msg.contains("成员") {
+        return error(StatusCode::BAD_REQUEST, "invalidMember");
+    }
+    internal_err(e)
+}
+
+fn is_system_wxid(wxid: &str) -> bool {
+    matches!(
+        wxid,
+        "filehelper"
+            | "weixin"
+            | "fmessage"
+            | "medianote"
+            | "floatbottle"
+            | "qmessage"
+            | "qqmail"
+            | "newsapp"
+            | "mphelper"
+            | "session"
+    )
+}
+
 async fn handle_group_info(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
@@ -2235,14 +2372,10 @@ async fn handle_group_info(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    let self_wxid = state
-        .store
-        .get_session()
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.wxid)
-        .unwrap_or_default();
+    let Ok(Some(session)) = state.store.get_session().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "wechatOffline");
+    };
+    let self_wxid = session.wxid;
     let mut room = state.store.get_room(&q.wx_id).await.ok().flatten();
     let mut members = state
         .store
@@ -2454,9 +2587,21 @@ async fn handle_group_name(
         .await
     {
         Ok(()) => {
-            Json(json!({ "roomWxId": body.wx_id, "name": body.value.trim() })).into_response()
+            let trimmed = body.value.trim();
+            if let Ok(Some(mut room)) = state.store.get_room(&body.wx_id).await {
+                room.name = trimmed.to_string();
+                room.updated_at = Utc::now().timestamp();
+                let _ = state.store.upsert_room(&room).await;
+            }
+            if let Ok(Some(mut binding)) = state.store.get_binding_by_wxid(&body.wx_id).await {
+                binding.title = trimmed.to_string();
+                binding.updated_at = Utc::now().timestamp();
+                let _ = state.store.update_binding(&binding).await;
+            }
+            state.publish_event(WebUiEvent::Contacts);
+            Json(json!({ "roomWxId": body.wx_id, "name": trimmed })).into_response()
         }
-        Err(e) => internal_err(e),
+        Err(e) => map_group_or_friend_err(e),
     }
 }
 
@@ -2481,8 +2626,16 @@ async fn handle_group_remark(
         .set_chatroom_remarks(&session.wxid, &body.wx_id, body.value.trim())
         .await
     {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => internal_err(e),
+        Ok(()) => {
+            if let Ok(Some(mut room)) = state.store.get_room(&body.wx_id).await {
+                room.remark = body.value.trim().to_string();
+                room.updated_at = Utc::now().timestamp();
+                let _ = state.store.upsert_room(&room).await;
+            }
+            state.publish_event(WebUiEvent::Contacts);
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => map_group_or_friend_err(e),
     }
 }
 
@@ -2507,8 +2660,11 @@ async fn handle_group_nickname(
         .set_chatroom_nickname(&session.wxid, &body.wx_id, body.value.trim())
         .await
     {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => internal_err(e),
+        Ok(()) => {
+            state.publish_event(WebUiEvent::Contacts);
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => map_group_or_friend_err(e),
     }
 }
 
@@ -2549,7 +2705,10 @@ async fn handle_v6_config_get(
         return resp;
     }
     let _guard = state.config_write.lock().await;
-    config_snapshot(&state, false).await
+    let restart_req = state
+        .restart_required
+        .load(std::sync::atomic::Ordering::Relaxed);
+    config_snapshot(&state, restart_req).await
 }
 
 async fn config_snapshot(state: &WebUiState, restart_required: bool) -> Response {
@@ -2606,13 +2765,13 @@ async fn config_snapshot(state: &WebUiState, restart_required: bool) -> Response
         { "key": "deleteAvatarNotices", "label": "自动删除头像更换通知", "description": "更新 TG 群头像后自动清理系统通知", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "deleteTitleNotices", "label": "自动删除群名更改通知", "description": "更新 TG 群名后自动清理系统通知", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "autoTranscript", "label": "语音自动转文字", "description": "自动转写收到的微信语音消息", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "autoArchive", "label": "微信端自动归档同步", "description": "同步归档长期不活跃的对话", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "forumTopicsMode", "label": "公众号 / 会话 Topics 模式", "description": "控制是否将公众号收敛至 Forum 话题群（off / official_only / categorized / unified），实时生效", "group": "forward", "type": "select", "options": ["off", "official_only", "categorized", "unified"], "source": "runtime" },
+        { "key": "autoArchive", "label": "7 天无消息自动归档", "description": "自动归档 7 天无消息的 Telegram 群聊，有新消息时自动移出归档，实时生效", "group": "runtime", "type": "boolean", "source": "runtime" },
+        { "key": "forumTopicsMode", "label": "话题群模式（Forum Topics）", "description": "off（独立群） / official_only（仅公众号收进话题） / categorized（分类 3 群） / unified（单一总群），实时生效", "group": "forward", "type": "select", "options": ["off", "official_only", "categorized", "unified"], "source": "runtime" },
         { "key": "AI_API_URL", "label": "AI API 地址", "description": "OpenAI 兼容 Base URL（例如 https://api.openai.com/v1），保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
         { "key":"OPEN_API_KEY","label":"开放接口密钥","description":"用于公众号开放接口，至少 16 个字符。留空保留。", "group":"runtime","type":"password","source":"runtime" },
         { "key": "AI_API_KEY", "label": "AI API 密钥", "description": "留空则保留当前已保存的密钥，保存后立即生效", "group": "ai", "type": "password", "source": "runtime" },
         { "key": "AI_MODEL", "label": "AI 模型名称", "description": "用于回复建议、/ai 命令与自动化脚本草稿生成，保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
-        { "key": "aiContextLimit", "label": "AI 上下文消息条数", "description": "调用 /ai 建议回复时读取的最近聊天记录条数（1-100），实时生效", "group": "ai", "type": "number", "source": "runtime" },
+        { "key": "aiContextLimit", "label": "AI 上下文消息条数", "description": "调用 /ai 建议回复时读取的最近聊天记录条数（1-200），实时生效", "group": "ai", "type": "number", "min": 1, "max": 200, "source": "runtime" },
     ]);
 
     let mut defaults = json!({});
@@ -2656,7 +2815,7 @@ async fn config_snapshot(state: &WebUiState, restart_required: bool) -> Response
         "envOverridden": env_overridden,
         "restartRequired": restart_required,
         "runtimeAvailable": true,
-        "startedAt": Utc::now().to_rfc3339(),
+        "startedAt": state.started_at,
         "fields": fields,
         "groups": groups,
         "mode": state.mode(),
@@ -2719,9 +2878,21 @@ async fn handle_v6_config_patch(
         }
         if map
             .get("aiContextLimit")
-            .is_some_and(|v| !v.as_i64().is_some_and(|n| (1..=100).contains(&n)))
+            .is_some_and(|v| !v.as_i64().is_some_and(|n| (1..=200).contains(&n)))
         {
             return error(StatusCode::BAD_REQUEST, "invalidContextLimit");
+        }
+        if map
+            .get("language")
+            .is_some_and(|v| !v.as_str().is_some_and(|s| matches!(s, "zh-CN" | "en-US")))
+        {
+            return error(StatusCode::BAD_REQUEST, "invalidRequest");
+        }
+        if map.get("forumTopicsMode").is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|s| matches!(s, "off" | "official_only" | "categorized" | "unified"))
+        }) {
+            return error(StatusCode::BAD_REQUEST, "invalidRequest");
         }
         if map
             .get("OPEN_API_KEY")
@@ -2753,7 +2924,7 @@ async fn handle_v6_config_patch(
             cfg.emoji_picture = v;
         }
         if let Some(v) = map.get("aiContextLimit").and_then(Value::as_i64)
-            && (1..=100).contains(&v)
+            && (1..=200).contains(&v)
         {
             cfg.ai_context_limit = v as i32;
         }
@@ -2801,11 +2972,19 @@ async fn handle_v6_config_patch(
     if let Err(e) = state.store.save_v6_bot_config(&cfg).await {
         return internal_err(e);
     }
+    if restart {
+        state
+            .restart_required
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let any_restart = state
+        .restart_required
+        .load(std::sync::atomic::Ordering::Relaxed);
     if let Some(port) = &state.telegram {
         port.on_bot_config_updated(&cfg).await;
     }
 
-    config_snapshot(&state, restart).await
+    config_snapshot(&state, any_restart).await
 }
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
@@ -3199,7 +3378,7 @@ async fn handle_media_upload(
     if body.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "emptyFile" })),
+            Json(json!({ "error": "emptyMedia" })),
         )
             .into_response();
     }
@@ -3209,6 +3388,9 @@ async fn handle_media_upload(
     }
     let att_id = uuid::Uuid::new_v4().to_string();
     let (mime, ext) = detect_mime_and_ext(&body, q.name.as_deref());
+    if q.kind.as_deref() == Some("voice") && !mime.starts_with("audio/") {
+        return error(StatusCode::BAD_REQUEST, "invalidVoiceFormat");
+    }
     let file_name = q
         .name
         .as_deref()
@@ -3218,6 +3400,7 @@ async fn handle_media_upload(
         .unwrap_or_else(|| format!("{att_id}.{ext}"));
     let kind = match q.kind.as_deref() {
         Some("voice") => "voice",
+        _ if mime == "image/gif" || file_name.to_ascii_lowercase().ends_with(".gif") => "emoji",
         _ if mime.starts_with("image/") => "image",
         _ if mime.starts_with("video/") => "video",
         _ if mime.starts_with("audio/") => "audio",
@@ -3266,23 +3449,27 @@ async fn try_download_inbox_media_on_demand(
     let (bytes, suggested_name) = match kind {
         "image" => {
             let aes_key = extract_xml_attr(&xml, "aeskey");
-            let cdn_url = {
-                let mid = extract_xml_attr(&xml, "cdnmidimgurl");
-                if !mid.is_empty() {
-                    mid
-                } else {
-                    extract_xml_attr(&xml, "cdnbigimgurl")
-                }
-            };
-            let length: u64 = extract_xml_attr(&xml, "length").parse().unwrap_or(0);
-            let mut res = state
-                .wx
-                .download_image(&session.wxid, &msg.wxid, raw_msg_id, length)
-                .await;
-            if res.is_err() && !aes_key.is_empty() && !cdn_url.is_empty() {
+            let big_url = extract_xml_attr(&xml, "cdnbigimgurl");
+            let mid_url = extract_xml_attr(&xml, "cdnmidimgurl");
+            let hd_len: u64 = extract_xml_attr(&xml, "hdlength").parse().unwrap_or(0);
+            let mid_len: u64 = extract_xml_attr(&xml, "length").parse().unwrap_or(0);
+            let mut res: anyhow::Result<Vec<u8>> = Err(anyhow::anyhow!("no image source"));
+            if !aes_key.is_empty() && !big_url.is_empty() {
                 res = state
                     .wx
-                    .cdn_download_media(&session.wxid, 2, &aes_key, &cdn_url, length, "")
+                    .cdn_download_media(&session.wxid, 2, &aes_key, &big_url, hd_len.max(mid_len), "")
+                    .await;
+            }
+            if res.is_err() {
+                res = state
+                    .wx
+                    .download_image(&session.wxid, &msg.wxid, raw_msg_id, hd_len.max(mid_len))
+                    .await;
+            }
+            if res.is_err() && !aes_key.is_empty() && !mid_url.is_empty() {
+                res = state
+                    .wx
+                    .cdn_download_media(&session.wxid, 2, &aes_key, &mid_url, mid_len, "")
                     .await;
             }
             (res.ok()?, format!("image-{}.jpg", msg.id))
@@ -3844,7 +4031,7 @@ async fn handle_red_packet_open(
     if !body.confirm || body.confirmation.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "confirmationRequired" })),
+            Json(json!({ "error": "invalidRequest" })),
         )
             .into_response();
     }
@@ -3856,7 +4043,7 @@ async fn handle_red_packet_open(
     if !valid {
         return (
             StatusCode::CONFLICT,
-            Json(json!({ "error": "confirmationExpired" })),
+            Json(json!({ "error": "redPacketConfirmationExpired" })),
         )
             .into_response();
     }
@@ -3974,6 +4161,29 @@ async fn handle_group_create(
                     .set_chatroom_name(&session.wxid, &room_id, desired_name)
                     .await;
             }
+            let _ = state
+                .store
+                .upsert_room(&bridge_core::Room {
+                    chatroom_id: room_id.clone(),
+                    name: desired_name.to_string(),
+                    remark: String::new(),
+                    avatar_url: String::new(),
+                    member_count: (body.member_wx_ids.len() + 1) as i32,
+                    updated_at: Utc::now().timestamp(),
+                })
+                .await;
+            if let Ok((fetched, avatars)) = state
+                .wx
+                .get_chatroom_members_with_avatars(&session.wxid, &room_id)
+                .await
+                && !fetched.is_empty()
+            {
+                if !avatars.is_empty() {
+                    state.avatar_urls.write().await.extend(avatars);
+                }
+                let _ = state.store.upsert_room_members(&fetched).await;
+            }
+            state.publish_event(WebUiEvent::Contacts);
             Json(json!({
                 "roomWxId": room_id,
                 "name": desired_name,
@@ -3981,7 +4191,7 @@ async fn handle_group_create(
             }))
             .into_response()
         }
-        Err(e) => internal_err(e),
+        Err(e) => map_group_or_friend_err(e),
     }
 }
 
@@ -4016,12 +4226,23 @@ async fn handle_group_invite(
         )
             .into_response();
     };
-    let current_count = state
-        .store
-        .list_room_members(&body.wx_id)
+    let live_count = state
+        .wx
+        .get_chatroom_meta(&session.wxid, &body.wx_id)
         .await
-        .map(|v| v.len())
+        .ok()
+        .map(|m| m.member_count)
         .unwrap_or(0);
+    let current_count = if live_count > 0 {
+        live_count
+    } else {
+        state
+            .store
+            .list_room_members(&body.wx_id)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0)
+    };
     match state
         .wx
         .invite_chatroom_members(
@@ -4032,13 +4253,27 @@ async fn handle_group_invite(
         )
         .await
     {
-        Ok(mode) => Json(json!({
-            "roomWxId": body.wx_id,
-            "memberWxIds": body.member_wx_ids,
-            "mode": mode,
-        }))
-        .into_response(),
-        Err(e) => internal_err(e),
+        Ok(mode) => {
+            if let Ok((fetched, avatars)) = state
+                .wx
+                .get_chatroom_members_with_avatars(&session.wxid, &body.wx_id)
+                .await
+                && !fetched.is_empty()
+            {
+                if !avatars.is_empty() {
+                    state.avatar_urls.write().await.extend(avatars);
+                }
+                let _ = state.store.upsert_room_members(&fetched).await;
+            }
+            state.publish_event(WebUiEvent::Contacts);
+            Json(json!({
+                "roomWxId": body.wx_id,
+                "memberWxIds": body.member_wx_ids,
+                "mode": mode,
+            }))
+            .into_response()
+        }
+        Err(e) => map_group_or_friend_err(e),
     }
 }
 
@@ -4062,7 +4297,7 @@ async fn handle_group_quit(
     if !body.confirm || !body.wx_id.ends_with("@chatroom") {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "confirmationRequired" })),
+            Json(json!({ "error": "invalidRequest" })),
         )
             .into_response();
     }
@@ -4074,8 +4309,13 @@ async fn handle_group_quit(
             .into_response();
     };
     match state.wx.quit_chatroom(&session.wxid, &body.wx_id).await {
-        Ok(()) => Json(json!({ "roomWxId": body.wx_id })).into_response(),
-        Err(e) => internal_err(e),
+        Ok(()) => {
+            let _ = state.store.delete_room(&body.wx_id).await;
+            let _ = state.store.delete_binding(&body.wx_id).await;
+            state.publish_event(WebUiEvent::Contacts);
+            Json(json!({ "roomWxId": body.wx_id })).into_response()
+        }
+        Err(e) => map_group_or_friend_err(e),
     }
 }
 
@@ -4095,7 +4335,7 @@ async fn handle_contact_delete(
     {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "confirmationRequired" })),
+            Json(json!({ "error": "invalidRequest" })),
         )
             .into_response();
     }
@@ -4106,21 +4346,25 @@ async fn handle_contact_delete(
         )
             .into_response();
     };
-    if body.wx_id == session.wxid
-        || state
-            .store
-            .get_contact(&body.wx_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
-            != Some(false)
-    {
+    let is_official_contact = state
+        .store
+        .get_contact(&body.wx_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
+        == Some(true);
+    if body.wx_id == session.wxid || is_system_wxid(&body.wx_id) || is_official_contact {
         return error(StatusCode::BAD_REQUEST, "invalidFriend");
     }
     match state.wx.delete_friend(&session.wxid, &body.wx_id).await {
-        Ok(()) => Json(json!({ "wxId": body.wx_id })).into_response(),
-        Err(e) => internal_err(e),
+        Ok(()) => {
+            let _ = state.store.delete_contact(&body.wx_id).await;
+            let _ = state.store.delete_binding(&body.wx_id).await;
+            state.publish_event(WebUiEvent::Contacts);
+            Json(json!({ "wxId": body.wx_id })).into_response()
+        }
+        Err(e) => map_group_or_friend_err(e),
     }
 }
 
@@ -4157,7 +4401,7 @@ async fn handle_group_announcement(
             "announcement": body.announcement.trim(),
         }))
         .into_response(),
-        Err(e) => internal_err(e),
+        Err(e) => map_group_or_friend_err(e),
     }
 }
 

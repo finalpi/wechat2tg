@@ -26,10 +26,41 @@ pub fn strip_bot_ui_emojis(input: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
+        // Preserve HTML tags verbatim (e.g. <a href="...">, <b>, <code>)
+        if ch == '<'
+            && i + 1 < chars.len()
+            && (chars[i + 1].is_ascii_alphabetic()
+                || (chars[i + 1] == '/'
+                    && i + 2 < chars.len()
+                    && chars[i + 2].is_ascii_alphabetic()))
+            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '>')
+        {
+            for &tc in &chars[i..=i + 1 + rel_end] {
+                out.push(tc);
+            }
+            i += rel_end + 2;
+            continue;
+        }
+        // Keycap sequences: [0-9#*] + optional U+FE0F + U+20E3
+        if matches!(ch, '0'..='9' | '#' | '*')
+            && ((i + 1 < chars.len() && chars[i + 1] == '\u{20E3}')
+                || (i + 2 < chars.len() && chars[i + 1] == '\u{FE0F}' && chars[i + 2] == '\u{20E3}'))
+        {
+            i += if chars[i + 1] == '\u{20E3}' { 2 } else { 3 };
+            if i < chars.len() && chars[i] == ' ' {
+                let prev = out.chars().last();
+                if prev.is_none() || matches!(prev, Some(' ' | '\n' | '>' | '「' | '(' | '（')) {
+                    i += 1;
+                }
+            }
+            continue;
+        }
         if is_ui_emoji_char(ch) {
-            // Skip trailing variation selectors / ZWJ / keycap combiners
+            // Skip trailing variation selectors / ZWJ / keycap combiners / regional indicator pairs
             i += 1;
-            while i < chars.len() && is_emoji_modifier(chars[i]) {
+            while i < chars.len()
+                && (is_emoji_modifier(chars[i]) || is_regional_indicator(chars[i]))
+            {
                 i += 1;
             }
             // Skip a single following space if stripping left a leading/double space
@@ -89,7 +120,10 @@ fn is_entity_name_callback(data: &str) -> bool {
     if data.starts_with("bl:v:") || data.starts_with("bl:p:") || data.starts_with("bl:rm:") {
         return true;
     }
-    if let Some(rest) = data.strip_prefix("us:")
+    if let Some(rest) = data
+        .strip_prefix("us:")
+        .or_else(|| data.strip_prefix("of:"))
+        .or_else(|| data.strip_prefix("ro:"))
         && !rest.starts_with("page-")
     {
         return true;
@@ -101,6 +135,10 @@ fn is_emoji_modifier(ch: char) -> bool {
     matches!(ch, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}')
 }
 
+fn is_regional_indicator(ch: char) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&(ch as u32))
+}
+
 fn is_ui_emoji_char(ch: char) -> bool {
     // Keep ✓ (U+2713) intentionally for multi-select checkmarks.
     if ch == '\u{2713}' {
@@ -109,7 +147,8 @@ fn is_ui_emoji_char(ch: char) -> bool {
     let cp = ch as u32;
     matches!(
         cp,
-        0x1F300..=0x1FAFF
+        0x1F1E6..=0x1F1FF
+            | 0x1F300..=0x1FAFF
             | 0x2600..=0x26FF
             | 0x2700..=0x27BF
             | 0x23E9..=0x23FA

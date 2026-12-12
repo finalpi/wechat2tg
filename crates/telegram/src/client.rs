@@ -11,7 +11,7 @@ use reqwest::Client;
 use reqwest::multipart::{Form, Part};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -92,6 +92,8 @@ pub struct SendOptions {
     pub disable_notification: bool,
     /// Prevent forwarding/saving (`protect_content: true`, e.g., Moments cards).
     pub protect_content: bool,
+    /// When `true` and `reply_markup` is `None`, sends `{ force_reply: true, selective: true }`.
+    pub force_reply: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -119,9 +121,11 @@ pub struct TelegramClient {
     api_base: String,
     http: Client,
     chat_pace: Arc<Mutex<HashMap<i64, ChatPaceState>>>,
-    rich_rejected: Arc<std::sync::Mutex<HashSet<i64>>>,
-    ephemeral_rejected: Arc<std::sync::Mutex<HashSet<i64>>>,
+    rich_rejected: Arc<std::sync::Mutex<HashMap<i64, Instant>>>,
+    ephemeral_rejected: Arc<std::sync::Mutex<HashMap<i64, Instant>>>,
 }
+
+const CAPABILITY_REJECT_TTL: Duration = Duration::from_secs(6 * 3600);
 
 impl TelegramClient {
     pub fn new(
@@ -154,8 +158,8 @@ impl TelegramClient {
             api_base: base,
             http,
             chat_pace: Arc::new(Mutex::new(HashMap::new())),
-            rich_rejected: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            ephemeral_rejected: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            rich_rejected: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            ephemeral_rejected: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -567,11 +571,12 @@ impl TelegramClient {
         rich_message: &Value,
         opts: &SendOptions,
     ) -> Result<Value, TelegramError> {
+        let rich_formatted = format_rich_payload_json(rich_message, opts.raw_wechat_content);
         let mut body = json!({
             "chat_id": chat_id,
             "receiver_user_id": receiver_user_id,
             "ephemeral_message_id": ephemeral_message_id,
-            "rich_message": rich_message,
+            "rich_message": rich_formatted,
         });
         if let Some(markup) = opts
             .reply_markup
@@ -696,32 +701,52 @@ impl TelegramClient {
     fn allows_rich(&self, chat_id: i64) -> bool {
         self.rich_rejected
             .lock()
-            .map(|g| !g.contains(&chat_id))
+            .map(|mut g| match g.get(&chat_id).copied() {
+                Some(ts) if ts.elapsed() < CAPABILITY_REJECT_TTL => false,
+                Some(_) => {
+                    g.remove(&chat_id);
+                    true
+                }
+                None => true,
+            })
             .unwrap_or(true)
     }
 
     fn reject_rich(&self, chat_id: i64) {
         if let Ok(mut g) = self.rich_rejected.lock() {
             if g.len() >= 1024 {
-                g.clear();
+                g.retain(|_, ts| ts.elapsed() < CAPABILITY_REJECT_TTL);
+                if g.len() >= 1024 {
+                    g.clear();
+                }
             }
-            g.insert(chat_id);
+            g.insert(chat_id, Instant::now());
         }
     }
 
     fn allows_ephemeral(&self, chat_id: i64) -> bool {
         self.ephemeral_rejected
             .lock()
-            .map(|g| !g.contains(&chat_id))
+            .map(|mut g| match g.get(&chat_id).copied() {
+                Some(ts) if ts.elapsed() < CAPABILITY_REJECT_TTL => false,
+                Some(_) => {
+                    g.remove(&chat_id);
+                    true
+                }
+                None => true,
+            })
             .unwrap_or(true)
     }
 
     fn reject_ephemeral(&self, chat_id: i64) {
         if let Ok(mut g) = self.ephemeral_rejected.lock() {
             if g.len() >= 1024 {
-                g.clear();
+                g.retain(|_, ts| ts.elapsed() < CAPABILITY_REJECT_TTL);
+                if g.len() >= 1024 {
+                    g.clear();
+                }
             }
-            g.insert(chat_id);
+            g.insert(chat_id, Instant::now());
         }
     }
 
@@ -1173,6 +1198,7 @@ impl TelegramClient {
         self.post_json("editMessageReplyMarkup", &body).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn edit_message_media_video(
         &self,
         chat_id: i64,
@@ -1362,6 +1388,22 @@ impl TelegramClient {
         .await
     }
 
+    pub async fn delete_forum_topic(
+        &self,
+        chat_id: i64,
+        topic_id: i64,
+    ) -> Result<bool, TelegramError> {
+        self.pace_chat(chat_id).await;
+        self.post_json(
+            "deleteForumTopic",
+            &json!({
+                "chat_id": chat_id,
+                "message_thread_id": topic_id
+            }),
+        )
+        .await
+    }
+
     pub async fn export_chat_invite_link(&self, chat_id: i64) -> Result<String, TelegramError> {
         self.pace_chat(chat_id).await;
         self.post_json("exportChatInviteLink", &json!({ "chat_id": chat_id }))
@@ -1443,13 +1485,19 @@ fn format_outgoing_text(html: &str, raw_wechat_content: bool) -> String {
 }
 
 fn format_rich_payload_json(value: &Value, raw_wechat_content: bool) -> Value {
-    if raw_wechat_content || is_bot_ui_emoji_enabled() {
+    if is_bot_ui_emoji_enabled() {
         return value.clone();
     }
-    fn walk(v: &Value) -> Value {
+    fn walk(v: &Value, buttons_only: bool) -> Value {
         match v {
-            Value::String(s) => Value::String(strip_bot_ui_emojis(s)),
-            Value::Array(arr) => Value::Array(arr.iter().map(walk).collect()),
+            Value::String(s) => {
+                if buttons_only {
+                    Value::String(s.clone())
+                } else {
+                    Value::String(strip_bot_ui_emojis(s))
+                }
+            }
+            Value::Array(arr) => Value::Array(arr.iter().map(|x| walk(x, buttons_only)).collect()),
             Value::Object(map) => {
                 if map.get("type").and_then(Value::as_str) == Some("button")
                     && let Some(btn) = map.get("button").and_then(Value::as_object)
@@ -1470,7 +1518,7 @@ fn format_rich_payload_json(value: &Value, raw_wechat_content: bool) -> Value {
                 for (k, val) in map {
                     let next = match k.as_str() {
                         "type" | "style" | "url" | "callback_data" | "id" | "media" => val.clone(),
-                        _ => walk(val),
+                        _ => walk(val, buttons_only),
                     };
                     out.insert(k.clone(), next);
                 }
@@ -1479,7 +1527,7 @@ fn format_rich_payload_json(value: &Value, raw_wechat_content: bool) -> Value {
             other => other.clone(),
         }
     }
-    walk(value)
+    walk(value, raw_wechat_content)
 }
 
 fn apply_json_send_opts(body: &mut Value, opts: &SendOptions) {
@@ -1498,6 +1546,11 @@ fn apply_json_send_opts(body: &mut Value, opts: &SendOptions) {
         .and_then(InlineKeyboardMarkup::to_telegram_json)
     {
         body["reply_markup"] = markup;
+    } else if opts.force_reply {
+        body["reply_markup"] = json!({
+            "force_reply": true,
+            "selective": true
+        });
     }
     if opts.disable_notification {
         body["disable_notification"] = json!(true);

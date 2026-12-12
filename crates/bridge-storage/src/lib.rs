@@ -45,6 +45,9 @@ pub trait BridgeStore: Send + Sync {
         Ok(())
     }
     async fn get_contact(&self, wxid: &str) -> Result<Option<Contact>>;
+    async fn delete_contact(&self, _wxid: &str) -> Result<bool> {
+        Ok(false)
+    }
     async fn list_contacts(&self, query: Option<&str>, limit: i64) -> Result<Vec<Contact>>;
 
     async fn upsert_room(&self, room: &Room) -> Result<()>;
@@ -55,6 +58,9 @@ pub trait BridgeStore: Send + Sync {
         Ok(())
     }
     async fn get_room(&self, chatroom_id: &str) -> Result<Option<Room>>;
+    async fn delete_room(&self, _chatroom_id: &str) -> Result<bool> {
+        Ok(false)
+    }
     async fn list_rooms(&self, query: Option<&str>, limit: i64) -> Result<Vec<Room>>;
 
     async fn upsert_room_members(&self, members: &[RoomMember]) -> Result<()>;

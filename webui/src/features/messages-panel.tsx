@@ -418,7 +418,7 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
                     <div className="flex justify-center py-0.5">
                       <span data-message-card className="max-w-[85%] rounded-full border border-border/70 bg-card/75 px-3 py-0.5 text-center text-xs leading-snug text-muted-foreground">
                         {first.revokeStatus === 'revoked'
-                          ? (groupOutgoing ? '你撤回了一条消息' : '对方撤回了一条消息')
+                          ? (first.body || (groupOutgoing ? '你撤回了一条消息' : '对方撤回了一条消息'))
                           : (first.body || `[${first.type}]`)}
                       </span>
                       {first.revokeStatus === 'revoked' && ['failed', 'unknown'].includes(first.revokeTelegramStatus || '') && (
@@ -1108,7 +1108,10 @@ export function MessagesPanel({
         <div className="flex shrink-0 flex-col gap-2.5 border-b border-border/75 p-3">
           <h1 className="sr-only">消息</h1>
           <div className="flex items-center gap-1.5">
-            <div className="md:hidden">{controls}</div>
+            <div className="flex items-center gap-1 md:hidden">
+              {controls}
+              {notifications && <NotificationSettingsDialog notifications={notifications} />}
+            </div>
             <div className="relative flex flex-1 items-center">
               <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
               <Input

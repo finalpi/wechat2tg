@@ -576,7 +576,7 @@ impl Default for BotRuntimeConfig {
             delete_title_notices: false,
             auto_transcript: false,
             only_receive_official_notify: false,
-            language: "zh".to_string(),
+            language: "zh-CN".to_string(),
             ai_context_limit: 20,
             bot_ui_emoji: true,
             collapse_consecutive_sender: true,

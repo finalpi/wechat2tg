@@ -65,6 +65,7 @@ impl TelegramSenderStreak {
     }
 
     /// Evaluates whether the sender prefix should be omitted without mutating state.
+    #[allow(clippy::too_many_arguments)]
     pub fn should_collapse_at(
         &self,
         chat_id: i64,

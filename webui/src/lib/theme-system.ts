@@ -68,6 +68,10 @@ export function useThemeSystem(persist = true): ThemeSystem {
   useEffect(() => {
     const root = document.documentElement
     root.classList.toggle('dark', theme === 'dark')
+    const meta = document.querySelector('meta[name="theme-color"]')
+    if (meta) {
+      meta.setAttribute('content', theme === 'dark' ? '#0f1117' : '#ffffff')
+    }
     if (persist) localStorage.setItem(THEME_KEY, theme)
   }, [theme, persist])
 

@@ -181,10 +181,13 @@ impl Bridge {
         );
         let target = msg.real_reply()
             .filter(|t| t.chat.id == msg.chat.id && t.message_thread_id == msg.message_thread_id)
-            .context("请回复要收藏的图片或表情")?;
-        let (file, size) =
-            source(target).context("仅支持未受保护的静态图片、动图和视频贴纸，暂不支持 TGS")?;
-        ensure!(size.unwrap_or_default() <= MAX_SIZE, "原图超过 20 MiB");
+            .context("请回复图片、GIF 或视频贴纸发送“收藏”或 /collect。暂不支持 TGS 矢量动画。")?;
+        let (file, size) = source(target)
+            .context("暂不支持收藏 TGS 矢量动画；微信 GIF 和 TG 视频贴纸可以收藏。")?;
+        ensure!(
+            size.unwrap_or_default() <= MAX_SIZE,
+            "原表情超过 20 MB，暂不支持收藏。"
+        );
         let (_, bytes) = self
             .tg
             .download_file_bytes(file)
@@ -193,7 +196,7 @@ impl Bridge {
         self.collect_media(bytes).await
     }
     async fn collect_media(&self, bytes: Vec<u8>) -> Result<String> {
-        let _slot = QUEUE.try_acquire().context("收藏队列已满，请稍后重试")?;
+        let _slot = QUEUE.try_acquire().context("收藏队列已满，请稍后再试。")?;
         let _guard = PACK_LOCK.lock().await;
         let owner = self.cfg.tg_owner_id;
         let user = self.bot_username.as_deref().context("请先配置机器人账号")?;
@@ -226,7 +229,7 @@ impl Bridge {
                 self.store.set_kv(&key, &item.to_string()).await?;
             }
             return Ok(format!(
-                "已收藏过，<a href=\"https://t.me/addstickers/{name}\">打开贴纸包</a>"
+                "已收藏过，不会重复添加。\nhttps://t.me/addstickers/{name}\n首次使用请打开链接添加贴纸包。有链接的人可能访问包内表情，请勿收藏私密图片。"
             ));
         }
         let (format, data) = prepare(&bytes, &self.cfg.ffmpeg_bin).await?;
@@ -269,9 +272,9 @@ impl Bridge {
                 _ => bail!("结果未知，已停止重复添加，请先检查贴纸包"),
             }
             return Ok(format!(
-                "已收藏{}，<a href=\"https://t.me/addstickers/{name}\">打开贴纸包</a>",
+                "已加入微信收藏贴纸包。{}\nhttps://t.me/addstickers/{name}\n首次使用请打开链接添加贴纸包。有链接的人可能访问包内表情，请勿收藏私密图片。",
                 if format == "video" {
-                    "（最多保存 3 秒）"
+                    "\n动图最多保留前 3 秒，已按 TG 限制压缩。"
                 } else {
                     ""
                 }

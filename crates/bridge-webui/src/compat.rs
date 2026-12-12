@@ -223,9 +223,6 @@ const FIELDS: &[(&str, &str, &str, &str)] = &[
     ("proxy", "WX_PROXY_USERNAME", "微信代理用户名", "text"),
     ("proxy", "WX_PROXY_PASSWORD", "微信代理密码", "password"),
     ("ai", "AI_CONTEXT_LIMIT", "默认上下文条数", "number"),
-    ("ai", "VOICE_TRANSCRIPT_PROVIDER", "语音识别服务", "select"),
-    ("ai", "TENCENT_SECRET_ID", "腾讯云 Secret ID", "password"),
-    ("ai", "TENCENT_SECRET_KEY", "腾讯云 Secret Key", "password"),
     (
         "advanced",
         "OFFICIAL_ACCOUNT_FORUM_CHAT_ID",
@@ -290,7 +287,6 @@ fn options(key: &str) -> &'static [&'static str] {
         "TELEGRAM_DISPLAY_MODE" => &["auto", "compatible", "enhanced"],
         "TELEGRAM_EMOJI_FALLBACK" => &["links", "text"],
         "PROXY_PROTOCOL" => &["", "http", "https", "socks5"],
-        "VOICE_TRANSCRIPT_PROVIDER" => &["auto", "wechat", "tencent"],
         "LOG_LEVEL" => &["trace", "debug", "info", "warn", "error", "fatal"],
         _ => &[],
     }
@@ -344,7 +340,7 @@ pub(crate) fn add_fields(
                 "AUTO_CREATE_GROUPS" | "WECHAT_CUSTOM_EMOJI_ENABLED" => "true",
                 "MODE" => "polling",
                 "DEVICE_TYPE" => "ipad",
-                "TELEGRAM_DISPLAY_MODE" | "VOICE_TRANSCRIPT_PROVIDER" => "auto",
+                "TELEGRAM_DISPLAY_MODE" => "auto",
                 "CALLBACK_PORT" => "8056",
                 "MESSAGE_RETENTION_DAYS" => "7",
                 "SEND_TO_TG_RETRY_DELAY" => "5000",
@@ -355,10 +351,26 @@ pub(crate) fn add_fields(
             });
         let mut f = json!({"group":group,"key":key,"label":label,"type":kind,"source":"environment",
         "description":match key{
+            "BOT_TOKEN"=>"Telegram Bot Token，来自 @BotFather。保存后重启应用生效。",
+            "API_ID"=>"Telegram 应用 API ID，登录个人账号时使用。保存后重启应用生效。",
+            "API_HASH"=>"Telegram 应用 API Hash，与 API ID 配套使用。保存后重启应用生效。",
+            "BASE_API"=>"wx2tg-server Pad 接口基础地址。保存后重启应用生效。",
+            "DEVICE_TYPE"=>"微信 Pad 协议登录设备类型。保存后重启应用生效。",
+            "MODE"=>"微信消息接收模式：polling（轮询）或 callback（回调）。保存后重启应用生效。",
+            "AUTO_CREATE_GROUPS"=>"收到未绑定会话消息时自动创建 Telegram 群组。保存后重启应用生效。",
+            "TELEGRAM_DISPLAY_MODE"=>"全局默认展示模式：auto（自动检测）、compatible（兼容）或 enhanced（增强）。",
+            "WECHAT_CUSTOM_EMOJI_ENABLED"=>"将微信原生表情 [微笑] 映射为 Telegram 自定义表情。",
+            "OFFICIAL_ACCOUNT_FORUM_CHAT_ID"=>"可选，指定已有 Forum 话题群 ID（-100 开头）承载公众号话题。",
+            "WEBUI_MINI_APP_URL"=>"HTTPS 地址，启用后允许从 Telegram Mini App 嵌入打开 WebUI。",
+            "AUTO_DELETE_OLD_MESSAGES"=>"定时清理超过保留天数的历史缓存消息。保存后重启应用生效。",
+            "MESSAGE_RETENTION_DAYS"=>"自动清理历史消息时保留的天数（1-3650）。保存后重启应用生效。",
             "SEND_TO_WX_MAX_RETRIES"|"SEND_TO_WX_TIMEOUT"=>"仅在确认尚未建立连接时重试。保存后重启应用生效。",
-                "CALLBACK_API"|"FILE_API"|"TELEGRAM_EMOJI_FALLBACK"|"MESSAGE_BUFFER_EXPIRE_TIME"|"DEBUG_MODE"=>"保留 v6 设置。切回旧版时沿用。",
+            "CALLBACK_API"|"FILE_API"|"TELEGRAM_EMOJI_FALLBACK"|"MESSAGE_BUFFER_EXPIRE_TIME"|"DEBUG_MODE"=>"保留 v6 兼容设置，切回旧版时沿用。",
             _=>"保存后重启应用，环境变量优先。"
         }});
+        if matches!(key, "BOT_TOKEN" | "API_ID" | "API_HASH") {
+            f["required"] = json!(true);
+        }
         values[key] = match kind {
             "boolean" => json!(raw == "true" || raw == "1"),
             "password" => {

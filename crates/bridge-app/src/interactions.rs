@@ -11,6 +11,7 @@ pub struct OrphanEntry {
     pub title: String,
     pub archived: bool,
     pub is_owner_creator: bool,
+    pub date_ts: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -30,7 +31,6 @@ pub enum PendingCallbackAction {
     AddFriendCard {
         username: String,
         antispam_ticket: String,
-        nickname: String,
         scene: i32,
     },
     Transfer {
@@ -65,6 +65,13 @@ pub enum PendingCallbackAction {
         scene: i32,
         nickname: String,
     },
+    MediaRetry {
+        conversation: String,
+        kind: String, // image | video | voice | emoji | file
+        raw_msg_id: i64,
+        raw_xml: String,
+        prefix_html: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -77,9 +84,42 @@ pub struct PendingMentionSend {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::enum_variant_names)]
+pub enum TgAuthInteractiveState {
+    AwaitingPhone {
+        prompt_msg_id: Option<i64>,
+        chain_wx: bool,
+        created: std::time::Instant,
+    },
+    AwaitingCode {
+        prompt_msg_id: i64,
+        digits: String,
+        chain_wx: bool,
+        created: std::time::Instant,
+    },
+    AwaitingPassword {
+        prompt_msg_id: Option<i64>,
+        chain_wx: bool,
+        created: std::time::Instant,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub enum PendingTextPrompt {
-    BlacklistAdd,
-    BlacklistSearch,
+    BlacklistAdd {
+        panel_msg_id: Option<i64>,
+    },
+    BlacklistSearch {
+        panel_msg_id: Option<i64>,
+    },
+    BlacklistEditNote {
+        wxid: String,
+        panel_msg_id: Option<i64>,
+    },
+    BlacklistEditName {
+        wxid: String,
+        panel_msg_id: Option<i64>,
+    },
     SolitaireJoinCustom {
         to_wxid: String,
         new_msg_id: String,
@@ -108,37 +148,71 @@ pub enum DirectoryKind {
 }
 
 impl DirectoryKind {
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Us => "联系人",
-            Self::Ct => "联系人详情",
-            Self::Of => "公众号",
-            Self::Ro => "微信群",
-            Self::Gr => "查看微信群成员",
-            Self::Gm => "群成员",
+    pub fn title(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                Self::Us => "Contacts",
+                Self::Ct => "Contact Details",
+                Self::Of => "Official Accounts",
+                Self::Ro => "WeChat Groups",
+                Self::Gr => "View Group Members",
+                Self::Gm => "Group Members",
+            }
+        } else {
+            match self {
+                Self::Us => "联系人",
+                Self::Ct => "联系人详情",
+                Self::Of => "公众号",
+                Self::Ro => "微信群",
+                Self::Gr => "查看微信群成员",
+                Self::Gm => "群成员",
+            }
         }
     }
 
-    pub fn prompt(self, in_group: bool) -> &'static str {
-        match (self, in_group) {
-            (Self::Us, true) => "绑定联系人",
-            (Self::Us, false) => "创建联系人群组",
-            (Self::Of, true) => "绑定公众号",
-            (Self::Of, false) => "创建公众号群组",
-            (Self::Ro, true) => "绑定微信群",
-            (Self::Ro, false) => "创建微信群群组",
-            (Self::Ct, _) => "点击姓名查看资料（不会绑定或建群）。",
-            (Self::Gr, _) => "点击微信群查看成员（不会修改绑定）。",
-            (Self::Gm, _) => "点击成员查看资料。",
+    pub fn prompt(self, in_group: bool, en: bool) -> &'static str {
+        if en {
+            match (self, in_group) {
+                (Self::Us, true) => "Bind Contact",
+                (Self::Us, false) => "Create Contact Group",
+                (Self::Of, true) => "Bind Official Account",
+                (Self::Of, false) => "Create Official Account Group",
+                (Self::Ro, true) => "Bind WeChat Group",
+                (Self::Ro, false) => "Create WeChat Group",
+                (Self::Ct, _) => "Tap a name to view details (read-only).",
+                (Self::Gr, _) => "Tap a group to view members (read-only).",
+                (Self::Gm, _) => "Tap a member to view details.",
+            }
+        } else {
+            match (self, in_group) {
+                (Self::Us, true) => "绑定联系人",
+                (Self::Us, false) => "创建联系人群组",
+                (Self::Of, true) => "绑定公众号",
+                (Self::Of, false) => "创建公众号群组",
+                (Self::Ro, true) => "绑定微信群",
+                (Self::Ro, false) => "创建微信群群组",
+                (Self::Ct, _) => "点击姓名查看资料（不会绑定或建群）。",
+                (Self::Gr, _) => "点击微信群查看成员（不会修改绑定）。",
+                (Self::Gm, _) => "点击成员查看资料。",
+            }
         }
     }
 
-    pub fn empty_text(self) -> &'static str {
-        match self {
-            Self::Us | Self::Ct => "未找到匹配的联系人。",
-            Self::Of => "未找到已确认的公众号（可先执行 /sync 同步联系人资料）。",
-            Self::Ro | Self::Gr => "未找到匹配的微信群。",
-            Self::Gm => "当前群暂无缓存成员，请先执行 /sync 同步。",
+    pub fn empty_text(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                Self::Us | Self::Ct => "No matching contacts found.",
+                Self::Of => "No confirmed official accounts found (try /sync first).",
+                Self::Ro | Self::Gr => "No matching WeChat groups found.",
+                Self::Gm => "No cached group members yet (try /sync first).",
+            }
+        } else {
+            match self {
+                Self::Us | Self::Ct => "未查找到联系人",
+                Self::Of => "未查找到公众号",
+                Self::Ro | Self::Gr => "未查找到群组",
+                Self::Gm => "当前群暂无缓存成员，请先执行 /sync 同步。",
+            }
         }
     }
 }
@@ -241,6 +315,8 @@ pub struct InteractionStore {
     pub blacklist_views: HashMap<(i64, Option<i64>), BlacklistViewState>,
     /// Active `/orphans` scan sessions keyed by token (`orp:<action>:<token>`).
     pub orphan_sessions: HashMap<String, OrphanScanSession>,
+    /// Active interactive Telegram User MTProto login state in owner DM (`v6` parity).
+    pub tg_auth_state: Option<TgAuthInteractiveState>,
 }
 
 impl InteractionStore {
@@ -283,6 +359,7 @@ impl InteractionStore {
         bound_name: Option<String>,
         parent_token: Option<String>,
         compatibility: bool,
+        en: bool,
     ) -> DirectoryView {
         let now = chrono::Utc::now().timestamp();
         self.directories.retain(|_, v| v.expires_at > now);
@@ -316,9 +393,13 @@ impl InteractionStore {
             expires_at: now + DIRECTORY_TTL_SECS,
         };
 
-        let title = kind.title();
-        let meta = format!("第 {page} / {page_count} 页 · 共 {total} 条");
-        let prompt = kind.prompt(in_group);
+        let title = kind.title(en);
+        let meta = if en {
+            format!("Page {page} / {page_count} · {total} total")
+        } else {
+            format!("第 {page} / {page_count} 页 · 共 {total} 条")
+        };
+        let prompt = kind.prompt(in_group, en);
 
         let mut html_lines = vec![
             format!("<b>{}</b>", escape_html(title)),
@@ -330,10 +411,11 @@ impl InteractionStore {
         ];
 
         if !query.is_empty() {
-            html_lines.push(format!("搜索： <code>{}</code>", escape_html(query)));
+            let search_prefix = if en { "Search: " } else { "搜索： " };
+            html_lines.push(format!("{search_prefix}<code>{}</code>", escape_html(query)));
             blocks.push(json!({
                 "type": "paragraph",
-                "text": ["搜索： ", { "type": "code", "text": query }]
+                "text": [search_prefix, { "type": "code", "text": query }]
             }));
         }
         if let Some(n) = notice
@@ -377,7 +459,7 @@ impl InteractionStore {
         }
 
         if visible.is_empty() {
-            let empty = kind.empty_text();
+            let empty = kind.empty_text(en);
             html_lines.push(escape_html(empty));
             blocks.push(json!({ "type": "paragraph", "text": empty }));
         }
@@ -389,20 +471,37 @@ impl InteractionStore {
 
         let mut nav: Vec<(String, String)> = Vec::new();
         if page > 1 {
-            nav.push(("‹ 上一页".into(), format!("dl:{token}:p:{}", page - 1)));
+            nav.push((
+                if en { "‹ Prev" } else { "‹ 上一页" }.into(),
+                format!("dl:{token}:p:{}", page - 1),
+            ));
         }
         if page < page_count {
-            nav.push(("下一页 ›".into(), format!("dl:{token}:p:{}", page + 1)));
+            nav.push((
+                if en { "Next ›" } else { "下一页 ›" }.into(),
+                format!("dl:{token}:p:{}", page + 1),
+            ));
         }
         let mut shortcuts: Vec<(String, String)> = Vec::new();
         if page > 1 {
-            shortcuts.push(("« 首页".into(), format!("dl:{token}:h")));
+            shortcuts.push((
+                if en { "« First" } else { "« 首页" }.into(),
+                format!("dl:{token}:h"),
+            ));
         }
         if !query.is_empty() {
-            shortcuts.push(("📋 返回完整列表".into(), format!("dl:{token}:a")));
+            shortcuts.push((
+                if en { "📋 Full List" } else { "📋 返回完整列表" }.into(),
+                format!("dl:{token}:a"),
+            ));
         }
         let parent_row: Vec<(String, String)> = parent_token
-            .map(|pt| vec![("↩️ 返回群组列表".into(), format!("dl:{pt}:b"))])
+            .map(|pt| {
+                vec![(
+                    if en { "↩️ Group List" } else { "↩️ 返回群组列表" }.into(),
+                    format!("dl:{pt}:b"),
+                )]
+            })
             .unwrap_or_default();
 
         for ctrl_row in [&nav, &shortcuts, &parent_row] {
@@ -437,7 +536,7 @@ impl InteractionStore {
         DirectoryView {
             rich_message: json!({ "blocks": blocks, "skip_entity_detection": true }),
             rich_reply_markup: InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
-                "🔁 兼容模式",
+                if en { "🔁 Compat Mode" } else { "🔁 兼容模式" },
                 format!("dl:{token}:c"),
             )]),
             html: html_lines.join("\n"),
@@ -510,7 +609,6 @@ const V6_COMMAND_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("forward", "设置是否将其他 Telegram 群成员的消息转发到微信"),
             ("revoke", "撤回消息"),
             ("location", "回复旧位置卡片，恢复可转发的地点"),
-            ("collect", "回复图片或表情，收藏到 Telegram 贴纸包"),
         ],
     ),
     (
@@ -621,13 +719,21 @@ pub fn render_settings_card(cfg: &BotRuntimeConfig) -> (String, String, InlineKe
     let enabled = entries.iter().filter(|(_, _, on)| *on).count();
     let total = entries.len();
     let en = cfg.language.starts_with("en");
-    let summary = if en { format!("{enabled} / {total} enabled · Tap to change") } else { format!("已开启 {enabled} / {total} 项 · 点击开关即时生效") };
+    let summary = if en {
+        format!("{enabled} / {total} enabled · Tap to toggle")
+    } else {
+        format!("已开启 {enabled} / {total} 项 · 点击开关即时生效")
+    };
 
     let mut cells: Vec<InlineButton> = entries
         .iter()
         .map(|(key, short_label, on)| {
             let mark = if *on { "✓ " } else { "○ " };
-            let label = if en { crate::commands::welcome::english(key) } else { *short_label };
+            let label = if en {
+                crate::commands::welcome::english(key)
+            } else {
+                *short_label
+            };
             InlineButton::callback(format!("{mark}{label}"), format!("st:{key}"))
         })
         .collect();
@@ -638,7 +744,8 @@ pub fn render_settings_card(cfg: &BotRuntimeConfig) -> (String, String, InlineKe
         "语言 · 中文"
     };
     let lang_btn = InlineButton::callback(lang_label, "lang:switch");
-    let done_btn = InlineButton::callback(if en { "Done" } else { "完成" }, "st:close").with_style("primary");
+    let done_btn =
+        InlineButton::callback(if en { "Done" } else { "完成" }, "st:close").with_style("primary");
 
     let mut rows: Vec<Vec<InlineButton>> = Vec::new();
     if cells.len().is_multiple_of(2) {
@@ -654,9 +761,12 @@ pub fn render_settings_card(cfg: &BotRuntimeConfig) -> (String, String, InlineKe
         rows.push(vec![done_btn]);
     }
 
-    let title = if en { "Settings" } else { "程序设置" };
+    let title = if en { "Program settings" } else { "程序设置" };
     let html = format!("<b>{title}</b>\n{}", escape_html(&summary));
-    let rich_html = format!("<h4><b>{title}</b></h4>\n<footer>{}</footer>", escape_html(&summary));
+    let rich_html = format!(
+        "<h4><b>{title}</b></h4>\n<footer>{}</footer>",
+        escape_html(&summary)
+    );
     (html, rich_html, InlineKeyboardMarkup { rows })
 }
 
@@ -714,26 +824,55 @@ pub fn apply_settings_toggle(cfg: &mut BotRuntimeConfig, key: &str) -> Option<&'
 pub fn render_receive_status_card(
     is_receive: bool,
     key: &str,
+    en: bool,
 ) -> (String, String, InlineKeyboardMarkup) {
-    let status = if is_receive { "接收消息" } else { "屏蔽消息" };
-    let next_status = if is_receive { "屏蔽消息" } else { "接收消息" };
-    let note = if is_receive {
+    let status = if en {
+        if is_receive {
+            "Receiving messages"
+        } else {
+            "Blocking messages"
+        }
+    } else if is_receive {
+        "接收消息"
+    } else {
+        "屏蔽消息"
+    };
+    let note = if en {
+        if is_receive {
+            "Turn off to pause forwarding new messages from this WeChat chat."
+        } else {
+            "Turn on to resume forwarding new messages from this WeChat chat."
+        }
+    } else if is_receive {
         "关闭后将暂停把此微信群的新消息同步到本群。"
     } else {
         "开启后将恢复把此微信群的新消息同步到本群。"
     };
-    let title = "是否接收该群组消息";
+    let title = if en {
+        "Whether to receive messages from this group"
+    } else {
+        "是否接收该群组消息"
+    };
+    let status_label = if en { "Current" } else { "当前状态" };
     let html = format!(
-        "<b>{}</b>\n当前状态：<b>{}</b>",
+        "<b>{}</b>\n{status_label}：<b>{}</b>",
         escape_html(title),
         escape_html(status)
     );
-    let rich_html = build_rich_status_card_html(title, None, "当前状态", status, Some(note));
-    let btn = InlineButton::callback(
-        format!("{} 切换为{next_status}", if is_receive { "🔕" } else { "🔔" }),
-        format!("message:{key}"),
-    )
-    .with_style(if is_receive { "danger" } else { "primary" });
+    let rich_html = build_rich_status_card_html(title, None, status_label, status, Some(note));
+    let btn_label = if en {
+        if is_receive {
+            "🔕 Switch to Blocking messages".to_string()
+        } else {
+            "🔔 Switch to Receiving messages".to_string()
+        }
+    } else if is_receive {
+        "🔕 切换为屏蔽消息".to_string()
+    } else {
+        "🔔 切换为接收消息".to_string()
+    };
+    let btn = InlineButton::callback(btn_label, format!("message:{key}"))
+        .with_style(if is_receive { "danger" } else { "primary" });
     (html, rich_html, InlineKeyboardMarkup::single_row(vec![btn]))
 }
 
@@ -741,29 +880,55 @@ pub fn render_receive_status_card(
 pub fn render_forward_status_card(
     is_forward_others: bool,
     key: &str,
+    en: bool,
 ) -> (String, String, InlineKeyboardMarkup) {
-    let status = if is_forward_others { "转发" } else { "不转发" };
-    let next_status = if is_forward_others { "不转发" } else { "转发" };
-    let note = if is_forward_others {
+    let status = if en {
+        if is_forward_others {
+            "Forward"
+        } else {
+            "Do not forward"
+        }
+    } else if is_forward_others {
+        "转发"
+    } else {
+        "不转发"
+    };
+    let note = if en {
+        if is_forward_others {
+            "Messages from other Telegram group members are relayed to WeChat."
+        } else {
+            "Only your own messages are relayed to WeChat."
+        }
+    } else if is_forward_others {
         "当前会转发本群其他 Telegram 成员的消息到微信。"
     } else {
         "当前仅转发你自己的消息到微信。"
     };
-    let title = "是否转发群组内其他人的消息";
+    let title = if en {
+        "Whether to forward messages from others in the group"
+    } else {
+        "是否转发群组内其他人的消息"
+    };
+    let status_label = if en { "Current" } else { "当前状态" };
     let html = format!(
-        "<b>{}</b>\n当前状态：<b>{}</b>",
+        "<b>{}</b>\n{status_label}：<b>{}</b>",
         escape_html(title),
         escape_html(status)
     );
-    let rich_html = build_rich_status_card_html(title, None, "当前状态", status, Some(note));
-    let btn = InlineButton::callback(
-        format!(
-            "{} 切换为{next_status}",
-            if is_forward_others { "🚫" } else { "➡️" }
-        ),
-        format!("forward:{key}"),
-    )
-    .with_style(if is_forward_others { "danger" } else { "primary" });
+    let rich_html = build_rich_status_card_html(title, None, status_label, status, Some(note));
+    let btn_label = if en {
+        if is_forward_others {
+            "🚫 Switch to Do not forward".to_string()
+        } else {
+            "➡️ Switch to Forward".to_string()
+        }
+    } else if is_forward_others {
+        "🚫 切换为不转发".to_string()
+    } else {
+        "➡️ 切换为转发".to_string()
+    };
+    let btn = InlineButton::callback(btn_label, format!("forward:{key}"))
+        .with_style(if is_forward_others { "danger" } else { "primary" });
     (html, rich_html, InlineKeyboardMarkup::single_row(vec![btn]))
 }
 

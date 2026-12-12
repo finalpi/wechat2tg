@@ -946,8 +946,9 @@ pub fn parse_friend_request_xml(xml: &str) -> Option<ParsedFriendRequest> {
     found.then_some(out)
 }
 
-/// Parses WeChat `<sysmsg type="pat">` / system notice XML into human-readable text.
-pub fn parse_pat_xml(xml: &str) -> Option<String> {
+/// Parses WeChat `<sysmsg type="pat">` raw `(template, from_user, patted_user)` so callers
+/// can resolve `from_user`/`patted_user` wxids to real contact or group-member display names.
+pub fn parse_pat_details_xml(xml: &str) -> Option<(String, String, String)> {
     let mut template = String::new();
     let mut from_user = String::new();
     let mut patted_user = String::new();
@@ -959,12 +960,18 @@ pub fn parse_pat_xml(xml: &str) -> Option<String> {
     });
     let tpl = template.trim();
     if !tpl.is_empty() {
-        let cleaned = tpl
-            .replace(&format!("${{{from_user}}}"), &from_user)
-            .replace(&format!("${{{patted_user}}}"), &patted_user);
-        return Some(cleaned);
+        return Some((tpl.to_string(), from_user, patted_user));
     }
     None
+}
+
+/// Parses WeChat `<sysmsg type="pat">` / system notice XML into human-readable text.
+pub fn parse_pat_xml(xml: &str) -> Option<String> {
+    let (tpl, from_user, patted_user) = parse_pat_details_xml(xml)?;
+    let cleaned = tpl
+        .replace(&format!("${{{from_user}}}"), &from_user)
+        .replace(&format!("${{{patted_user}}}"), &patted_user);
+    Some(cleaned)
 }
 
 /// Extracts Solitaire (接龙) title and items if text starts with `#接龙`.
