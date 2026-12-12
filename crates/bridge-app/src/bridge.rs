@@ -3069,6 +3069,7 @@ impl Bridge {
             reply_markup: None,
             disable_link_preview: Some(true),
             raw_wechat_content: true,
+            ..Default::default()
         };
 
         let compatible = self.compatible_display(item.tg_chat_id).await;
@@ -3315,6 +3316,7 @@ impl Bridge {
                                     reply_markup: None,
                                     disable_link_preview: Some(true),
                                     raw_wechat_content: true,
+                                    ..Default::default()
                                 };
                                 let _ = tg
                                     .send_message(chat_id, &escape_html(text.trim()), &reply_opts)
@@ -4190,15 +4192,23 @@ impl Bridge {
             };
             // Check pending @ mention selection
             let pending_at = if is_owner {
-                self.interactions
-                    .lock()
-                    .await
+                let mut g = self.interactions.lock().await;
+                let pending = g
                     .pending_mentions
-                    .remove(&(msg.chat.id, msg.message_thread_id))
+                    .remove(&(msg.chat.id, msg.message_thread_id));
+                if let Some(ref p) = pending
+                    && let Some(ref tid) = p.ticket_id
+                {
+                    g.command_cards.remove(tid);
+                }
+                pending
             } else {
                 None
             };
             if let Some(at) = pending_at {
+                if let Some(panel_ref) = at.panel_ref.as_ref() {
+                    let _ = self.tg.delete_card_by_ref(panel_ref).await;
+                }
                 if at.room_wxid != binding.wxid {
                     return;
                 }
@@ -4321,22 +4331,22 @@ impl Bridge {
                     .list_room_members(&binding.wxid)
                     .await
                     .unwrap_or_default();
-                let Some((resolved_text, at_csv)) =
-                    resolve_direct_room_mentions(text, &members, &wxid)
-                else {
-                    let _ = self
-                        .tg
-                        .send_message(
-                            msg.chat.id,
-                            "有同名群成员，请用 /at 选择要提醒的人。",
-                            &SendOptions {
-                                topic_id: msg.message_thread_id,
-                                ..Default::default()
-                            },
-                        )
-                        .await;
-                    return;
-                };
+                let (resolved_text, at_csv) =
+                    match resolve_direct_room_mentions_detailed(text, &members, &wxid) {
+                        Ok(res) => res,
+                        Err((mention_token, candidates)) => {
+                            self.open_at_disambiguation(
+                                &msg,
+                                &wxid,
+                                &binding.wxid,
+                                text,
+                                &mention_token,
+                                candidates,
+                            )
+                            .await;
+                            return;
+                        }
+                    };
                 did_mention = !at_csv.is_empty();
                 let out_text = format!("{other_prefix}{resolved_text}");
                 self.wx
@@ -4849,6 +4859,7 @@ impl Bridge {
                                     reply_markup: None,
                                     disable_link_preview: Some(true),
                                     raw_wechat_content: true,
+                                    ..Default::default()
                                 };
                                 let _ = tg
                                     .send_message(chat_id, &escape_html(text.trim()), &opts)
@@ -4874,7 +4885,8 @@ impl Bridge {
                                     rows: vec![vec![InlineButton::callback(
                                         "🔄 转写未完成 · 点击重试",
                                         retry_cb,
-                                    )]],
+                                    )
+                                    .with_style("primary")]],
                                 };
                                 let _ = tg
                                     .edit_message_reply_markup(chat_id, msg_id, Some(&retry_kb))
@@ -5300,17 +5312,25 @@ impl Bridge {
                             .answer_callback_query(&cb.id, Some("已退出微信群并解除绑定"), false)
                             .await;
                         if let Some(m) = msg {
+                            let card_ref = m.card_ref(Some(cb.from.id));
+                            let done_html = format!(
+                                "<b>✅ 已退出微信群聊</b>\n\n群聊：<code>{}</code> (<code>{}</code>)\n\n<i>已清理本地群缓存并解除绑定，Telegram 历史消息未删除。</i>",
+                                escape_html(&title),
+                                escape_html(&room_wxid)
+                            );
                             let _ = self
                                 .tg
-                                .edit_message_text(
+                                .deliver_rich_card_ref(
                                     m.chat.id,
-                                    m.message_id,
-                                    &format!(
-                                        "已退出微信群 <b>{}</b> (<code>{}</code>) 并解除绑定。",
-                                        escape_html(&title),
-                                        escape_html(&room_wxid)
-                                    ),
-                                    &SendOptions::default(),
+                                    &done_html,
+                                    None,
+                                    None,
+                                    Some(&card_ref),
+                                    &SendOptions {
+                                        topic_id: m.message_thread_id,
+                                        ..Default::default()
+                                    },
+                                    false,
                                 )
                                 .await;
                         }
@@ -5574,6 +5594,20 @@ impl Bridge {
                 .await;
                 return;
             }
+            if action == "cancel" {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("已取消"), false)
+                    .await;
+                self.show_group_panel_card(
+                    m.chat.id,
+                    m.message_thread_id,
+                    Some(m.message_id),
+                    None,
+                )
+                .await;
+                return;
+            }
             if action == "quit" {
                 let title = self
                     .store
@@ -5583,32 +5617,41 @@ impl Bridge {
                     .flatten()
                     .map(|r| r.display_name().to_string())
                     .unwrap_or_else(|| room_wxid.to_string());
-                let token = self.interactions.lock().await.register_callback(
+                let qg_token = self.interactions.lock().await.register_callback(
                     PendingCallbackAction::QuitGroupConfirm {
                         room_wxid: room_wxid.into(),
                         title: title.clone(),
                     },
                 );
                 let kb = InlineKeyboardMarkup::single_row(vec![
-                    InlineButton::callback("⚠️ 确认退出群聊", format!("qg:{token}"))
+                    InlineButton::callback("⚠️ 确认退出群聊", format!("qg:{qg_token}"))
                         .with_style("danger"),
-                    InlineButton::callback("❌ 取消", format!("atx:{token}")),
+                    InlineButton::callback("❌ 取消并返回", format!("gm:cancel:{token}")),
                 ]);
-                let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
                 let _ = self
                     .tg
-                    .send_message(
+                    .answer_callback_query(&cb.id, Some("请再次确认退出群聊"), false)
+                    .await;
+                let confirm_html = format!(
+                    "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
+                    escape_html(&title),
+                    escape_html(room_wxid)
+                );
+                let card_ref = m.card_ref(Some(cb.from.id));
+                let _ = self
+                    .tg
+                    .deliver_rich_card_ref(
                         m.chat.id,
-                        &format!(
-                            "确认要退出微信群 <b>{}</b> (<code>{}</code>) 吗？退出后将自动解除当前会话绑定。",
-                            escape_html(&title),
-                            escape_html(room_wxid)
-                        ),
+                        &confirm_html,
+                        None,
+                        None,
+                        Some(&card_ref),
                         &SendOptions {
                             topic_id: m.message_thread_id,
                             reply_markup: Some(kb),
                             ..Default::default()
                         },
+                        false,
                     )
                     .await;
                 return;
@@ -5651,7 +5694,7 @@ impl Bridge {
                 return;
             }
             if let Some(m) = msg {
-                let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
+                let _ = self.tg.dismiss_rich_card(m, Some(cb.from.id), None).await;
             }
             let _ = self
                 .tg
@@ -5804,14 +5847,23 @@ impl Bridge {
                 .await
                 .unwrap_or_else(|e| escape_html(&e.to_string())),
             "/cancel" => {
-                let mut g = self.interactions.lock().await;
-                g.pending_mentions
-                    .remove(&(msg.chat.id, msg.message_thread_id));
-                g.command_prompts
-                    .remove(&(msg.chat.id, msg.message_thread_id));
-                g.command_cards.retain(|_, card| !card.belongs_to(msg));
-                g.pending_prompts
-                    .remove(&(msg.chat.id, msg.message_thread_id));
+                let removed_at = {
+                    let mut g = self.interactions.lock().await;
+                    let pending_at = g
+                        .pending_mentions
+                        .remove(&(msg.chat.id, msg.message_thread_id));
+                    g.command_prompts
+                        .remove(&(msg.chat.id, msg.message_thread_id));
+                    g.command_cards.retain(|_, card| !card.belongs_to(msg));
+                    g.pending_prompts
+                        .remove(&(msg.chat.id, msg.message_thread_id));
+                    pending_at
+                };
+                if let Some(ref at) = removed_at
+                    && let Some(ref panel_ref) = at.panel_ref
+                {
+                    let _ = self.tg.delete_card_by_ref(panel_ref).await;
+                }
                 "已取消当前操作。".into()
             }
             "/settings" => {
@@ -5828,6 +5880,7 @@ impl Bridge {
                         &SendOptions {
                             topic_id: msg.message_thread_id,
                             reply_markup: Some(kb),
+                            ephemeral_user_id: msg.from.as_ref().map(|u| u.id),
                             ..Default::default()
                         },
                         false,
@@ -5953,6 +6006,7 @@ impl Bridge {
                             &SendOptions {
                                 topic_id: msg.message_thread_id,
                                 reply_markup: Some(kb),
+                                ephemeral_user_id: msg.from.as_ref().map(|u| u.id),
                                 ..Default::default()
                             },
                             false,
@@ -5986,6 +6040,7 @@ impl Bridge {
                             &SendOptions {
                                 topic_id: msg.message_thread_id,
                                 reply_markup: Some(kb),
+                                ephemeral_user_id: msg.from.as_ref().map(|u| u.id),
                                 ..Default::default()
                             },
                             false,
@@ -6173,22 +6228,27 @@ impl Bridge {
                     let kb = InlineKeyboardMarkup::single_row(vec![
                         InlineButton::callback("⚠️ 确认退出群聊", format!("qg:{token}"))
                             .with_style("danger"),
-                        InlineButton::callback("❌ 取消", format!("atx:{token}")),
+                        InlineButton::callback("取消", format!("atx:{token}")),
                     ]);
+                    let confirm_html = format!(
+                        "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
+                        escape_html(&b.title),
+                        escape_html(&b.wxid)
+                    );
                     let _ = self
                         .tg
-                        .send_message(
+                        .deliver_rich_card_ref(
                             msg.chat.id,
-                            &format!(
-                                "确认要退出微信群 <b>{}</b> (<code>{}</code>) 吗？退出后将自动解除当前会话绑定。",
-                                escape_html(&b.title),
-                                escape_html(&b.wxid)
-                            ),
+                            &confirm_html,
+                            None,
+                            None,
+                            None,
                             &SendOptions {
                                 topic_id: msg.message_thread_id,
                                 reply_markup: Some(kb),
                                 ..Default::default()
                             },
+                            false,
                         )
                         .await;
                     return;
@@ -6386,6 +6446,64 @@ impl Bridge {
                 }
             }
             "/ai" => {
+                if arg.eq_ignore_ascii_case("help") {
+                    let html = [
+                        "<b>AI</b>",
+                        "<code>/ai status</code>",
+                        "直接发送 <code>/ai 你的要求</code> 或 <code>/ai -n 20 你的要求</code> 生成回复建议",
+                        "使用 <code>/ai context 20</code> 设置默认上下文条数（1-100）",
+                        "",
+                        "<i>可在 WebUI「设置 → AI 与语音」中配置 API URL / Key / Model。</i>",
+                    ]
+                    .join("\n");
+                    let _ = self
+                        .tg
+                        .deliver_rich_card_ref(msg.chat.id, &html, None, None, None, &opts, false)
+                        .await;
+                    return;
+                }
+                if arg.eq_ignore_ascii_case("status") {
+                    let api_url = bridge_webui::v6_setting(self.store.as_ref(), "AI_API_URL")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let api_key = bridge_webui::v6_setting(self.store.as_ref(), "AI_API_KEY")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let model = bridge_webui::v6_setting(self.store.as_ref(), "AI_MODEL")
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| "gpt-4o-mini".into());
+                    let ctx_limit = self.runtime_cfg.read().await.ai_context_limit;
+                    let html = [
+                        "<b>AI Status</b>".to_string(),
+                        format!(
+                            "API Key：<code>{}</code>",
+                            if api_key.trim().is_empty() { "未配置" } else { "已配置" }
+                        ),
+                        format!(
+                            "API URL：<code>{}</code>",
+                            escape_html(if api_url.trim().is_empty() {
+                                "未配置"
+                            } else {
+                                api_url.trim()
+                            })
+                        ),
+                        format!("Model：<code>{}</code>", escape_html(model.trim())),
+                        format!("Context：<code>{ctx_limit}</code>"),
+                    ]
+                    .join("\n");
+                    let _ = self
+                        .tg
+                        .deliver_rich_card_ref(msg.chat.id, &html, None, None, None, &opts, false)
+                        .await;
+                    return;
+                }
                 let (limit, arg) = match self.ai_args(arg).await {
                     Ok((0, count)) => {
                         let _ = self
@@ -6900,6 +7018,7 @@ impl Bridge {
                         &SendOptions {
                             topic_id: msg.message_thread_id,
                             reply_markup: Some(kb),
+                            ephemeral_user_id: msg.from.as_ref().map(|u| u.id),
                             ..Default::default()
                         },
                         false,
@@ -7244,11 +7363,20 @@ async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn BridgeStore>,
 
 /// Resolves direct `@所有人` / `@all` / `@成员名` mentions in outgoing room text into
 /// native WeChat `At` wxid CSV + `\u{2005}`-delimited text.
+#[cfg(test)]
 fn resolve_direct_room_mentions(
     text: &str,
     members: &[bridge_core::RoomMember],
     self_wxid: &str,
 ) -> Option<(String, String)> {
+    resolve_direct_room_mentions_detailed(text, members, self_wxid).ok()
+}
+
+fn resolve_direct_room_mentions_detailed(
+    text: &str,
+    members: &[bridge_core::RoomMember],
+    self_wxid: &str,
+) -> Result<(String, String), (String, Vec<(String, String)>)> {
     let mut ids = Vec::new();
     let mut output = String::new();
     let mut rest = text;
@@ -7270,25 +7398,32 @@ fn resolve_direct_room_mentions(
         {
             for name in [m.best_name(), m.nickname.trim()] {
                 if !name.is_empty() && tail.starts_with(name) {
-                    found.push((name, m.wxid.as_str()));
+                    found.push((name, m.wxid.as_str(), m.best_name()));
                 }
             }
         }
         if tail.starts_with("所有人") {
-            found.push(("所有人", "notify@all"));
+            found.push(("所有人", "notify@all", "所有人"));
         }
         if tail.get(..3).is_some_and(|v| v.eq_ignore_ascii_case("all")) {
-            found.push((&tail[..3], "notify@all"));
+            found.push((&tail[..3], "notify@all", "所有人"));
         }
-        found.retain(|(name, _)| {
+        found.retain(|(name, _, _)| {
             tail[name.len()..]
                 .chars()
                 .next()
                 .is_none_or(|c| c.is_whitespace() || "，。！？；：、,.!?:;".contains(c))
         });
-        if let Some(&(name, id)) = found.iter().max_by_key(|(n, _)| n.len()) {
-            if found.iter().any(|(n, i)| *n == name && *i != id) {
-                return None;
+        if let Some(&(name, id, _)) = found.iter().max_by_key(|(n, _, _)| n.len()) {
+            if found.iter().any(|(n, i, _)| *n == name && *i != id) {
+                let mut seen = std::collections::HashSet::new();
+                let candidates: Vec<(String, String)> = found
+                    .iter()
+                    .filter(|(n, _, _)| *n == name)
+                    .filter(|(_, i, _)| seen.insert(*i))
+                    .map(|(_, i, disp)| ((*i).to_string(), (*disp).to_string()))
+                    .collect();
+                return Err((name.to_string(), candidates));
             }
             if !ids.contains(&id) {
                 ids.push(id);
@@ -7299,7 +7434,7 @@ fn resolve_direct_room_mentions(
         }
     }
     output.push_str(rest);
-    Some((output, ids.join(",")))
+    Ok((output, ids.join(",")))
 }
 
 fn format_solitaire_html(title: &str) -> String {
@@ -7581,6 +7716,9 @@ fn synthetic_tg_message(message_id: i32, chat_id: i64) -> TgMessage {
     TgMessage {
         has_protected_content: false,
         message_id: i64::from(message_id),
+        ephemeral_message_id: None,
+        is_ephemeral: None,
+        receiver_user: None,
         message_thread_id: None,
         from: None,
         chat: telegram::TgChat {

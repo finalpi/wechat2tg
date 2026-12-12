@@ -146,10 +146,18 @@ pub struct TgMessageEntity {
 pub struct TgMessage {
     #[serde(default)]
     pub has_protected_content: bool,
+    #[serde(default)]
     pub message_id: i64,
+    #[serde(default)]
+    pub ephemeral_message_id: Option<i64>,
+    #[serde(default)]
+    pub is_ephemeral: Option<bool>,
+    #[serde(default)]
+    pub receiver_user: Option<TgUser>,
     pub message_thread_id: Option<i64>,
     pub from: Option<TgUser>,
     pub chat: TgChat,
+    #[serde(default)]
     pub date: i64,
     pub text: Option<String>,
     pub caption: Option<String>,
@@ -179,12 +187,107 @@ fn parse_telegram_reply<'de,D: serde::Deserializer<'de>>(deserializer:D) -> Resu
     serde_json::from_value(value).map(Some).map_err(serde::de::Error::custom)
 }
 
+/// Reference to either a regular Telegram message or a Bot API 10.2+ ephemeral message.
+/// Mirrors `origin/v6:src/util/TelegramRichCard.ts:CardMessageRef`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardMessageRef {
+    pub chat_id: i64,
+    pub message_id: Option<i64>,
+    pub ephemeral_message_id: Option<i64>,
+    pub ephemeral_user_id: Option<i64>,
+}
+
+impl CardMessageRef {
+    pub fn regular(chat_id: i64, message_id: i64) -> Self {
+        Self {
+            chat_id,
+            message_id: (message_id > 0).then_some(message_id),
+            ephemeral_message_id: None,
+            ephemeral_user_id: None,
+        }
+    }
+
+    pub fn ephemeral(chat_id: i64, ephemeral_message_id: i64, ephemeral_user_id: i64) -> Self {
+        Self {
+            chat_id,
+            message_id: None,
+            ephemeral_message_id: (ephemeral_message_id > 0).then_some(ephemeral_message_id),
+            ephemeral_user_id: (ephemeral_user_id > 0).then_some(ephemeral_user_id),
+        }
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral_message_id.is_some_and(|id| id > 0)
+            && self.ephemeral_user_id.is_some_and(|uid| uid > 0)
+    }
+}
+
+/// Outcome of `TelegramClient::deliver_rich_card_ref`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RichCardResult {
+    pub message_id: Option<i64>,
+    pub ephemeral: bool,
+}
+
+impl RichCardResult {
+    pub fn card_ref(&self, chat_id: i64, user_id: Option<i64>) -> Option<CardMessageRef> {
+        let mid = self.message_id.filter(|&id| id > 0)?;
+        if self.ephemeral {
+            let uid = user_id.filter(|&u| u > 0)?;
+            Some(CardMessageRef::ephemeral(chat_id, mid, uid))
+        } else {
+            Some(CardMessageRef::regular(chat_id, mid))
+        }
+    }
+}
+
 impl TgMessage {
     /// Telegram inserts a synthetic reply to the topic's creation service message.
     pub fn real_reply(&self) -> Option<&TgMessage> {
         self.reply_to_message.as_deref().filter(|reply| {
             reply.chat.id == self.chat.id && self.message_thread_id != Some(reply.message_id)
         })
+    }
+
+    /// Returns the Bot API 10.2 ephemeral message ID when this message is ephemeral.
+    pub fn effective_ephemeral_id(&self) -> Option<i64> {
+        if let Some(id) = self.ephemeral_message_id
+            && id > 0
+        {
+            return Some(id);
+        }
+        if self.is_ephemeral == Some(true) && self.message_id > 0 {
+            return Some(self.message_id);
+        }
+        None
+    }
+
+    /// Returns the effective message ID (either `message_id` or `ephemeral_message_id`).
+    pub fn any_message_id(&self) -> Option<i64> {
+        if self.message_id > 0 {
+            Some(self.message_id)
+        } else {
+            self.ephemeral_message_id.filter(|&id| id > 0)
+        }
+    }
+
+    /// Extracts a `CardMessageRef` matching `origin/v6:extractCardMessageRef`.
+    pub fn card_ref(&self, fallback_user_id: Option<i64>) -> CardMessageRef {
+        if let Some(eph_id) = self.effective_ephemeral_id() {
+            let uid = self
+                .receiver_user
+                .as_ref()
+                .map(|u| u.id)
+                .or(fallback_user_id)
+                .filter(|&u| u > 0);
+            return CardMessageRef {
+                chat_id: self.chat.id,
+                message_id: None,
+                ephemeral_message_id: Some(eph_id),
+                ephemeral_user_id: uid,
+            };
+        }
+        CardMessageRef::regular(self.chat.id, self.message_id)
     }
 }
 

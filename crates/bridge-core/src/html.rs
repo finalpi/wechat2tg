@@ -655,6 +655,29 @@ pub fn build_rich_status_card_html(
     blocks.join("\n")
 }
 
+fn is_rich_heading_chunk(chunk: &str) -> bool {
+    let Some(rest) = chunk.strip_prefix("<b>") else {
+        return false;
+    };
+    let Some((inner, tail)) = rest.split_once("</b>") else {
+        return false;
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(after_dot) = tail.strip_prefix('·').map(str::trim) else {
+        return false;
+    };
+    (after_dot.starts_with("<i>") && after_dot.ends_with("</i>") && after_dot.len() > 7)
+        || (after_dot.starts_with("<code>")
+            && after_dot.ends_with("</code>")
+            && after_dot.len() > 13)
+}
+
 /// Converts standard Telegram HTML paragraphs (`<b>`, `<i>`, `<code>`, `<blockquote>`) into
 /// Bot API 10.1+ Rich HTML (`<h4>`, `<p>`, `<footer>`, `<blockquote>`), matching `origin/v6:htmlToRichHtml`.
 pub fn html_to_rich_html(html: &str) -> String {
@@ -670,11 +693,7 @@ pub fn html_to_rich_html(html: &str) -> String {
         let lower = chunk.to_ascii_lowercase();
         if lower.starts_with("<blockquote") && lower.ends_with("</blockquote>") {
             blocks.push(chunk.replace('\n', "<br>"));
-        } else if idx == 0
-            && !chunk.contains('\n')
-            && chunk.starts_with("<b>")
-            && chunk.ends_with("</b>")
-        {
+        } else if idx == 0 && !chunk.contains('\n') && is_rich_heading_chunk(chunk) {
             blocks.push(format!("<h4>{chunk}</h4>"));
         } else if idx + 1 == parts.len()
             && parts.len() > 1

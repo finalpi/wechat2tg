@@ -57,6 +57,8 @@ pub struct PendingMentionSend {
     pub room_wxid: String,
     pub at_wxids: Vec<String>,
     pub at_labels: Vec<String>,
+    pub panel_ref: Option<telegram::CardMessageRef>,
+    pub ticket_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -688,13 +690,16 @@ pub fn apply_settings_toggle(cfg: &mut BotRuntimeConfig, key: &str) -> Option<&'
 }
 
 /// Exact `origin/v6` `/message` receive status toggle card.
-pub fn render_receive_status_card(is_receive: bool, key:&str) -> (String, String, InlineKeyboardMarkup) {
+pub fn render_receive_status_card(
+    is_receive: bool,
+    key: &str,
+) -> (String, String, InlineKeyboardMarkup) {
     let status = if is_receive { "接收消息" } else { "屏蔽消息" };
     let next_status = if is_receive { "屏蔽消息" } else { "接收消息" };
     let note = if is_receive {
-        "当前会正常将此会话的微信消息转发到本群。"
+        "关闭后将暂停把此微信群的新消息同步到本群。"
     } else {
-        "当前已屏蔽此会话的微信消息转发。"
+        "开启后将恢复把此微信群的新消息同步到本群。"
     };
     let title = "是否接收该群组消息";
     let html = format!(

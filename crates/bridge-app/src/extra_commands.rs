@@ -9,13 +9,41 @@ type Scope = (i64, Option<i64>);
 fn scope(m: &TgMessage) -> Scope {
     (m.chat.id, m.message_thread_id)
 }
-const PAGE: usize = 20;
+const PAGE: usize = 8;
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = chars.into_iter().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn format_member_label(wxid: &str, name: &str, is_dup: bool, max_chars: usize) -> String {
+    let base = if is_dup {
+        let tail: String = wxid
+            .chars()
+            .rev()
+            .take(6)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        format!("{name} ({tail})")
+    } else {
+        name.to_string()
+    };
+    truncate_label(&base, max_chars)
+}
 
 #[derive(Clone, Debug)]
 enum Purpose {
-    Mention(String),
+    Mention { body: String, query: String },
     Create(String),
-    Invite,
+    Invite { room_name: String },
 }
 #[derive(Clone, Debug)]
 struct Picker {
@@ -28,12 +56,31 @@ struct Picker {
 #[derive(Clone, Debug)]
 enum Action {
     Picker(Picker),
+    MentionPrompt,
+    MentionDisambig {
+        room_wxid: String,
+        original_text: String,
+        token: String,
+        candidates: Vec<(String, String)>,
+        source_msg_id: i64,
+    },
     Friend {
         official: bool,
         v1: String,
         v2: String,
+        title: String,
     },
 }
+enum CardOutcome {
+    ToastOnly(String),
+    Edit {
+        html: String,
+        rich_html: Option<String>,
+        markup: Option<InlineKeyboardMarkup>,
+        toast: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CommandCard {
     scope: Scope,
@@ -85,111 +132,283 @@ fn parse_ai(arg: &str, default: i32) -> Result<(i64, &str, bool)> {
     Ok((count, prompt, mode == "context"))
 }
 impl Picker {
-    fn render(&self, tok: &str) -> (String, InlineKeyboardMarkup) {
-        let mut rows = vec![];
-        let title = match &self.purpose {
-            Purpose::Mention(_) => {
-                rows.push(vec![button(
-                    if self.all {
-                        "✓ 所有人"
-                    } else {
-                        "所有人"
-                    },
-                    tok,
-                    "all",
-                )]);
-                "选择要 @ 的成员"
-            }
-            Purpose::Create(_) => "选择至少两位好友，创建微信群",
-            Purpose::Invite => "选择邀请加入微信群的好友",
-        };
-        let buttons = self
-            .members
-            .iter()
-            .enumerate()
-            .skip(self.page * PAGE)
-            .take(PAGE)
-            .map(|(idx, (wxid, name))| {
-                let mark = if self.selected.contains(&idx) {
-                    "✓ "
-                } else {
-                    ""
-                };
-                let label = if self.members.iter().any(|(id, n)| n == name && id != wxid) {
-                    format!("{name} · {wxid}")
-                } else {
-                    name.clone()
-                };
-                button(format!("{mark}{label}"), tok, &idx.to_string())
-            })
-            .collect::<Vec<_>>();
-        rows.extend(buttons.chunks(2).map(|v| v.to_vec()));
+    fn render(&self, tok: &str) -> (String, Option<String>, InlineKeyboardMarkup) {
         let pages = self.members.len().div_ceil(PAGE).max(1);
-        let mut nav = vec![];
-        if self.page > 0 {
-            nav.push(button("上一页", tok, "prev"));
+        let page = self.page.min(pages.saturating_sub(1));
+        let mut rows = vec![];
+
+        match &self.purpose {
+            Purpose::Mention { body, query } => {
+                rows.push(vec![button("@所有人", tok, "all")]);
+                let buttons = self
+                    .members
+                    .iter()
+                    .enumerate()
+                    .skip(page * PAGE)
+                    .take(PAGE)
+                    .map(|(idx, (wxid, name))| {
+                        let mark = if self.selected.contains(&idx) {
+                            "✓ "
+                        } else {
+                            ""
+                        };
+                        let is_dup = self.members.iter().any(|(id, n)| n == name && id != wxid);
+                        let label = format_member_label(wxid, name, is_dup, 20);
+                        button(format!("{mark}{label}"), tok, &idx.to_string())
+                    })
+                    .collect::<Vec<_>>();
+                rows.extend(buttons.chunks(2).map(|v| v.to_vec()));
+                if pages > 1 {
+                    let mut nav = vec![];
+                    if page > 0 {
+                        nav.push(button("‹ 上一页", tok, "prev"));
+                    }
+                    nav.push(button(format!("{} / {pages}", page + 1), tok, "noop"));
+                    if page + 1 < pages {
+                        nav.push(button("下一页 ›", tok, "next"));
+                    }
+                    rows.push(nav);
+                }
+                let selected_count = self.selected.len();
+                let next_btn = if selected_count > 0 {
+                    let label = if !body.is_empty() {
+                        format!("确认发送（已选 {selected_count} 人）")
+                    } else {
+                        format!("下一步（已选 {selected_count} 人）")
+                    };
+                    button(label, tok, "go").with_style("primary")
+                } else {
+                    button("下一步", tok, "go")
+                };
+                rows.push(vec![
+                    next_btn,
+                    button("❌ 取消", tok, "cancel").with_style("danger"),
+                ]);
+
+                let chosen_names: Vec<String> = self
+                    .selected
+                    .iter()
+                    .filter_map(|idx| self.members.get(*idx))
+                    .map(|(_, label)| format!("@{label}"))
+                    .collect();
+                let meta_text = if !query.is_empty() {
+                    format!("筛选：{query} · 共 {} 人", self.members.len())
+                } else {
+                    format!("共 {} 人 · 支持多选", self.members.len())
+                };
+                let header = format!(
+                    "<b>选择要 @ 的群成员</b>（{}）",
+                    escape_html(&meta_text)
+                );
+                let selected_line = if !chosen_names.is_empty() {
+                    format!(
+                        "\n已选 {} 人：<b>{}</b>\n直接发消息即可发出，或点下方按钮继续（发送 /cancel 取消）。",
+                        chosen_names.len(),
+                        escape_html(&chosen_names.join("、"))
+                    )
+                } else {
+                    "\n点选 1 位或多位成员后，直接发送消息内容即可。".to_string()
+                };
+                let mut html = format!("{header}{selected_line}");
+                if !body.is_empty() {
+                    html += &format!("\n内容：{}", escape_html(&truncate_label(body, 460)));
+                }
+                let mut rich_blocks = vec![
+                    "<h4><b>选择要 @ 的群成员</b></h4>".to_string(),
+                    format!("<footer>{}</footer>", escape_html(&meta_text)),
+                    "<hr/>".to_string(),
+                ];
+                if !chosen_names.is_empty() {
+                    rich_blocks.push(format!(
+                        "<p>已选 {} 人：<b>{}</b></p>",
+                        chosen_names.len(),
+                        escape_html(&chosen_names.join("、"))
+                    ));
+                    if !body.is_empty() {
+                        rich_blocks.push(format!(
+                            "<p>内容：{}</p>",
+                            escape_html(&truncate_label(body, 460))
+                        ));
+                    }
+                    rich_blocks.push("<footer>直接发消息即可发出，或点下方按钮继续</footer>".to_string());
+                } else {
+                    if !body.is_empty() {
+                        rich_blocks.push(format!(
+                            "<p>内容：{}</p>",
+                            escape_html(&truncate_label(body, 460))
+                        ));
+                    }
+                    rich_blocks.push("<footer>点选 1 位或多位成员后，直接发送消息内容即可</footer>".to_string());
+                }
+                (html, Some(rich_blocks.join("\n")), InlineKeyboardMarkup { rows })
+            }
+            Purpose::Create(name) => {
+                let buttons = self
+                    .members
+                    .iter()
+                    .enumerate()
+                    .skip(page * PAGE)
+                    .take(PAGE)
+                    .map(|(idx, (wxid, mname))| {
+                        let mark = if self.selected.contains(&idx) {
+                            "✓ "
+                        } else {
+                            ""
+                        };
+                        let is_dup = self.members.iter().any(|(id, n)| n == mname && id != wxid);
+                        let label = format_member_label(wxid, mname, is_dup, 13);
+                        button(format!("{mark}{label}"), tok, &idx.to_string())
+                    })
+                    .collect::<Vec<_>>();
+                rows.extend(buttons.chunks(2).map(|v| v.to_vec()));
+                if pages > 1 {
+                    let mut nav = vec![];
+                    if page > 0 {
+                        nav.push(button("‹ 上一页", tok, "prev"));
+                    }
+                    nav.push(button(format!("{}/{pages}", page + 1), tok, "noop"));
+                    if page + 1 < pages {
+                        nav.push(button("下一页 ›", tok, "next"));
+                    }
+                    rows.push(nav);
+                }
+                let ready = self.ready();
+                let go_btn = if ready {
+                    button(format!("✅ 创建群聊 ({}人)", self.selected.len()), tok, "go")
+                        .with_style("success")
+                } else {
+                    button("至少选 2 人", tok, "go")
+                };
+                rows.push(vec![go_btn, button("取消", tok, "cancel")]);
+
+                let selected_names: Vec<&str> = self
+                    .selected
+                    .iter()
+                    .filter_map(|idx| self.members.get(*idx).map(|(_, n)| n.as_str()))
+                    .collect();
+                let mut lines = vec!["<b>👥 发起微信群聊</b>".to_string()];
+                if !name.is_empty() {
+                    lines.push(format!("预设群名称：<code>{}</code>", escape_html(name)));
+                }
+                if !selected_names.is_empty() {
+                    let preview = selected_names
+                        .iter()
+                        .take(8)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    let more = if selected_names.len() > 8 {
+                        format!(" 等 {} 人", selected_names.len())
+                    } else {
+                        String::new()
+                    };
+                    lines.push(format!(
+                        "已选 <b>{}</b> 人：{}{more}",
+                        selected_names.len(),
+                        escape_html(&preview)
+                    ));
+                } else {
+                    lines.push(format!(
+                        "<i>请点选至少 2 位好友（共 {} 位可选，第 {}/{pages} 页）</i>",
+                        self.members.len(),
+                        page + 1
+                    ));
+                }
+                let html = lines.join("\n\n");
+                let rich = bridge_core::html_to_rich_html(&html);
+                (html, Some(rich), InlineKeyboardMarkup { rows })
+            }
+            Purpose::Invite { room_name } => {
+                let buttons = self
+                    .members
+                    .iter()
+                    .enumerate()
+                    .skip(page * PAGE)
+                    .take(PAGE)
+                    .map(|(idx, (wxid, mname))| {
+                        let mark = if self.selected.contains(&idx) {
+                            "✓ "
+                        } else {
+                            ""
+                        };
+                        let is_dup = self.members.iter().any(|(id, n)| n == mname && id != wxid);
+                        let label = format_member_label(wxid, mname, is_dup, 13);
+                        button(format!("{mark}{label}"), tok, &idx.to_string())
+                    })
+                    .collect::<Vec<_>>();
+                rows.extend(buttons.chunks(2).map(|v| v.to_vec()));
+                if pages > 1 {
+                    let mut nav = vec![];
+                    if page > 0 {
+                        nav.push(button("‹ 上一页", tok, "prev"));
+                    }
+                    nav.push(button(format!("{}/{pages}", page + 1), tok, "noop"));
+                    if page + 1 < pages {
+                        nav.push(button("下一页 ›", tok, "next"));
+                    }
+                    rows.push(nav);
+                }
+                let ready = self.ready();
+                let go_btn = if ready {
+                    button(format!("✅ 确认邀请 ({}人)", self.selected.len()), tok, "go")
+                        .with_style("success")
+                } else {
+                    button("请选择好友", tok, "go")
+                };
+                rows.push(vec![go_btn, button("取消", tok, "cancel")]);
+
+                let selected_names: Vec<&str> = self
+                    .selected
+                    .iter()
+                    .filter_map(|idx| self.members.get(*idx).map(|(_, n)| n.as_str()))
+                    .collect();
+                let mut lines = vec![format!(
+                    "<b>➕ 邀请好友进群 · {}</b>",
+                    escape_html(room_name)
+                )];
+                if !selected_names.is_empty() {
+                    let preview = selected_names
+                        .iter()
+                        .take(8)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    let more = if selected_names.len() > 8 {
+                        format!(" 等 {} 人", selected_names.len())
+                    } else {
+                        String::new()
+                    };
+                    lines.push(format!(
+                        "已选 <b>{}</b> 人：{}{more}",
+                        selected_names.len(),
+                        escape_html(&preview)
+                    ));
+                } else {
+                    lines.push(format!(
+                        "<i>请点选至少 1 位好友（共 {} 位可选，第 {}/{pages} 页）</i>",
+                        self.members.len(),
+                        page + 1
+                    ));
+                }
+                let html = lines.join("\n\n");
+                let rich = bridge_core::html_to_rich_html(&html);
+                (html, Some(rich), InlineKeyboardMarkup { rows })
+            }
         }
-        if self.page + 1 < pages {
-            nav.push(button("下一页", tok, "next"));
-        }
-        if !nav.is_empty() {
-            rows.push(nav);
-        }
-        let mut actions = vec![button("取消", tok, "cancel")];
-        if self.ready() {
-            let label = match &self.purpose {
-                Purpose::Create(_) => "确认建群",
-                Purpose::Invite => "确认邀请",
-                Purpose::Mention(body) if !body.is_empty() => "确认发送",
-                _ => "下一步",
-            };
-            actions.push(button(label, tok, "go").with_style("primary"));
-        }
-        rows.push(actions);
-        let chosen = if self.all {
-            "所有人".to_string()
-        } else {
-            self.selected
-                .iter()
-                .filter_map(|idx| self.members.get(*idx))
-                .map(|(_, label)| label.as_str())
-                .collect::<Vec<_>>()
-                .join("、")
-        };
-        let mut text = format!("<b>{title}</b> · {}/{}", self.page + 1, pages);
-        if let Purpose::Create(name) = &self.purpose
-            && !name.is_empty()
-        {
-            text += &format!("\n群名：<b>{}</b>", escape_html(name));
-        }
-        if !chosen.is_empty() {
-            text += &format!(
-                "\n已选 {}",
-                escape_html(&chosen.chars().take(520).collect::<String>())
-            );
-        }
-        if let Purpose::Mention(body) = &self.purpose
-            && !body.is_empty()
-        {
-            text += &format!(
-                "\n内容：{}",
-                escape_html(&body.chars().take(460).collect::<String>())
-            );
-        }
-        (text, InlineKeyboardMarkup { rows })
     }
     fn ready(&self) -> bool {
         match self.purpose {
             Purpose::Create(_) => (2..=40).contains(&self.selected.len()),
-            Purpose::Invite => (1..=40).contains(&self.selected.len()),
-            Purpose::Mention(_) => self.all || (1..=20).contains(&self.selected.len()),
+            Purpose::Invite { .. } => (1..=40).contains(&self.selected.len()),
+            Purpose::Mention { .. } => self.all || (1..=20).contains(&self.selected.len()),
         }
     }
     fn toggle(&mut self, op: &str) -> Result<()> {
         match op {
+            "noop" => return Ok(()),
             "next" if (self.page + 1) * PAGE < self.members.len() => self.page += 1,
             "prev" if self.page > 0 => self.page -= 1,
-            "all" if matches!(self.purpose, Purpose::Mention(_)) => {
+            "all" if matches!(self.purpose, Purpose::Mention { .. }) => {
                 self.selected.clear();
                 self.all = !self.all;
             }
@@ -201,7 +420,7 @@ impl Picker {
                     .context("选项已失效")?;
                 self.all = false;
                 if !self.selected.remove(&idx) {
-                    let limit = if matches!(self.purpose, Purpose::Mention(_)) {
+                    let limit = if matches!(self.purpose, Purpose::Mention { .. }) {
                         20
                     } else {
                         40
@@ -470,6 +689,11 @@ impl Bridge {
                 };
                 ensure!(!input.is_empty(), "请使用 /add 手机号或微信号");
                 let (v1, v2, name) = self.wx.lookup_friend(&account, &input, official).await?;
+                let display_title = if name.trim().is_empty() {
+                    input.clone()
+                } else {
+                    name
+                };
                 heading = format!(
                     "确认{} <b>{}</b>？",
                     if official {
@@ -477,13 +701,18 @@ impl Bridge {
                     } else {
                         "添加好友"
                     },
-                    escape_html(if name.is_empty() { &input } else { &name })
+                    escape_html(&display_title)
                 );
-                Action::Friend { official, v1, v2 }
+                Action::Friend {
+                    official,
+                    v1,
+                    v2,
+                    title: display_title,
+                }
             }
             "/creategroup" | "/invite" | "/at" => {
                 let (query, body) = arg_parts(arg);
-                let mut selected = BTreeSet::new();
+                let selected = BTreeSet::new();
                 let mut all = false;
                 let (purpose, members) = if cmd == "/at" {
                     let room = binding
@@ -500,6 +729,7 @@ impl Bridge {
                         .collect::<Vec<_>>();
                     let mut content = body.to_string();
                     let mut allow_direct = false;
+                    let mut filter_query = String::new();
                     if let Some(reply) = msg.real_reply() {
                         let link = self
                             .store
@@ -524,6 +754,7 @@ impl Bridge {
                             all = true;
                             allow_direct = true;
                         } else {
+                            filter_query = q.to_string();
                             people.retain(|(id, n)| {
                                 id == q || n.to_lowercase().contains(&q.to_lowercase())
                             });
@@ -532,21 +763,91 @@ impl Bridge {
                     }
                     ensure!(all || !people.is_empty(), "没有找到成员，请先 /sync 同步");
                     if allow_direct {
-                        if !all {
-                            selected.insert(0);
-                        }
+                        let who = if all {
+                            vec![("notify@all".to_owned(), "所有人".to_owned())]
+                        } else {
+                            vec![people[0].clone()]
+                        };
                         if !content.is_empty() {
-                            let who = if all {
-                                vec![("notify@all".to_owned(), "所有人".to_owned())]
-                            } else {
-                                people
-                            };
                             self.send_mention(msg, &account, room, &who, &content)
                                 .await?;
                             return Ok(None);
                         }
+                        // Exact v6 flow: send an ephemeral prompt card with `[❌ 取消 (danger)]`
+                        // and arm `pending_mentions` immediately.
+                        let prompt_token = uuid::Uuid::new_v4().simple().to_string();
+                        let label_text = if all {
+                            "@所有人".to_string()
+                        } else {
+                            format!("@{}", who[0].1)
+                        };
+                        let prompt_html = format!(
+                            "已选择 <b>{}</b>，请直接发送消息内容。",
+                            escape_html(&label_text)
+                        );
+                        let kb = InlineKeyboardMarkup::single_row(vec![
+                            button("❌ 取消", &prompt_token, "cancel").with_style("danger"),
+                        ]);
+                        let user_id = msg
+                            .from
+                            .as_ref()
+                            .filter(|u| !u.is_bot)
+                            .map(|u| u.id)
+                            .or_else(|| (self.cfg.tg_owner_id > 0).then_some(self.cfg.tg_owner_id));
+                        let delivered = self
+                            .tg
+                            .deliver_rich_card_ref(
+                                msg.chat.id,
+                                &prompt_html,
+                                None,
+                                None,
+                                None,
+                                &SendOptions {
+                                    topic_id: msg.message_thread_id,
+                                    reply_markup: Some(kb),
+                                    ephemeral_user_id: user_id,
+                                    ..Default::default()
+                                },
+                                false,
+                            )
+                            .await
+                            .context("无法打开操作面板")?;
+                        let panel_ref = delivered.card_ref(msg.chat.id, user_id);
+                        let (ids, labels): (Vec<_>, Vec<_>) = who.into_iter().unzip();
+                        let room_wxid = room.to_string();
+                        let mut store = self.interactions.lock().await;
+                        store
+                            .command_cards
+                            .retain(|_, c| c.created.elapsed() < Duration::from_secs(600));
+                        store.command_cards.insert(
+                            prompt_token.clone(),
+                            CommandCard {
+                                scope: scope(msg),
+                                account,
+                                binding,
+                                created: Instant::now(),
+                                action: Action::MentionPrompt,
+                            },
+                        );
+                        store.pending_mentions.insert(
+                            scope(msg),
+                            PendingMentionSend {
+                                room_wxid,
+                                at_wxids: ids,
+                                at_labels: labels,
+                                panel_ref,
+                                ticket_id: Some(prompt_token),
+                            },
+                        );
+                        return Ok(None);
                     }
-                    (Purpose::Mention(content), people)
+                    (
+                        Purpose::Mention {
+                            body: content,
+                            query: filter_query,
+                        },
+                        people,
+                    )
                 } else {
                     let mut people = self
                         .store
@@ -585,7 +886,15 @@ impl Bridge {
                             .map(|m| m.wxid)
                             .collect::<BTreeSet<_>>();
                         people.retain(|(id, _)| !known.contains(id));
-                        Purpose::Invite
+                        let room_name = self
+                            .store
+                            .get_room(room)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|r| r.display_name().to_string())
+                            .unwrap_or_else(|| room.to_string());
+                        Purpose::Invite { room_name }
                     } else {
                         ensure!(arg.encode_utf16().count() <= 64, "群名不能超过 64 个字符");
                         ensure!(
@@ -607,6 +916,23 @@ impl Bridge {
             }
             _ => bail!("无法识别操作"),
         };
+        let ephemeral = matches!(
+            &action,
+            Action::Picker(Picker {
+                purpose: Purpose::Mention { .. },
+                ..
+            }) | Action::Friend { .. }
+        );
+        let preselected_mention = if let Action::Picker(ref p) = action
+            && matches!(p.purpose, Purpose::Mention { ref body, .. } if body.is_empty())
+            && !p.selected.is_empty()
+            && let Some(room) = binding.as_deref()
+        {
+            let (ids, labels): (Vec<_>, Vec<_>) = p.choices().into_iter().unzip();
+            Some((room.to_string(), ids, labels))
+        } else {
+            None
+        };
         let card = CommandCard {
             scope: scope(msg),
             account,
@@ -615,15 +941,31 @@ impl Bridge {
             action,
         };
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let (html, kb) = match &card.action {
+        let (html, rich_html, kb) = match &card.action {
             Action::Picker(p) => p.render(&token),
-            Action::Friend { .. } => (
-                heading,
-                InlineKeyboardMarkup::single_row(vec![
-                    button("确认", &token, "go"),
-                    button("取消", &token, "cancel"),
-                ]),
-            ),
+            Action::Friend {
+                official, title, ..
+            } => {
+                let rh = format!(
+                    "<h4><b>{}</b></h4>\n<footer>{}</footer>",
+                    escape_html(title),
+                    if *official { "公众号" } else { "微信好友" }
+                );
+                let confirm_label = if *official {
+                    "✅ 确认关注"
+                } else {
+                    "✅ 确认添加"
+                };
+                (
+                    heading,
+                    Some(rh),
+                    InlineKeyboardMarkup::single_row(vec![
+                        button(confirm_label, &token, "go").with_style("primary"),
+                        button("❌ 取消", &token, "cancel").with_style("danger"),
+                    ]),
+                )
+            }
+            Action::MentionPrompt | Action::MentionDisambig { .. } => unreachable!(),
         };
         {
             let mut store = self.interactions.lock().await;
@@ -633,23 +975,132 @@ impl Bridge {
             ensure!(store.command_cards.len() < 64, "请先关闭其他选择面板");
             store.command_cards.insert(token.clone(), card);
         }
-        if self
+        let user_id = msg
+            .from
+            .as_ref()
+            .filter(|u| !u.is_bot)
+            .map(|u| u.id)
+            .or_else(|| (self.cfg.tg_owner_id > 0).then_some(self.cfg.tg_owner_id));
+        let delivered = match self
             .tg
-            .send_message(
+            .deliver_rich_card_ref(
                 msg.chat.id,
                 &html,
+                rich_html.as_deref(),
+                None,
+                None,
                 &SendOptions {
+                    topic_id: msg.message_thread_id,
                     reply_markup: Some(kb),
-                    ..reply_opts(msg)
+                    ephemeral_user_id: ephemeral.then_some(user_id).flatten(),
+                    ..Default::default()
                 },
+                false,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                self.interactions.lock().await.command_cards.remove(&token);
+                bail!("无法打开操作面板");
+            }
+        };
+        if let Some((room_wxid, at_wxids, at_labels)) = preselected_mention {
+            let panel_ref = delivered.card_ref(msg.chat.id, user_id);
+            self.interactions.lock().await.pending_mentions.insert(
+                scope(msg),
+                PendingMentionSend {
+                    room_wxid,
+                    at_wxids,
+                    at_labels,
+                    panel_ref,
+                    ticket_id: Some(token),
+                },
+            );
+        }
+        Ok(None)
+    }
+
+    /// Opens an ephemeral Bot API 10.2 disambiguation card matching `origin/v6:openAtDisambiguation`
+    /// when a direct `@name` in a bound WeChat group matches multiple members.
+    pub(crate) async fn open_at_disambiguation(
+        &self,
+        msg: &TgMessage,
+        account: &str,
+        room_wxid: &str,
+        original_text: &str,
+        mention_token: &str,
+        candidates: Vec<(String, String)>,
+    ) {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let mut rows = Vec::new();
+        let cand_buttons: Vec<InlineButton> = candidates
+            .iter()
+            .enumerate()
+            .map(|(idx, (wxid, name))| {
+                let is_dup = candidates.iter().any(|(id, n)| n == name && id != wxid);
+                let label = format_member_label(wxid, name, is_dup, 20);
+                button(format!("@{label}"), &token, &idx.to_string())
+            })
+            .collect();
+        rows.extend(cand_buttons.chunks(2).map(|c| c.to_vec()));
+        rows.push(vec![
+            button("📝 按原文本直接发送", &token, "raw").with_style("primary"),
+            button("❌ 取消", &token, "cancel").with_style("danger"),
+        ]);
+        let html = format!(
+            "找到多位匹配 <b>@{}</b> 的群成员，请选择要 @ 的人：",
+            escape_html(mention_token)
+        );
+        {
+            let mut store = self.interactions.lock().await;
+            store
+                .command_cards
+                .retain(|_, c| c.created.elapsed() < Duration::from_secs(600));
+            store.command_cards.insert(
+                token.clone(),
+                CommandCard {
+                    scope: scope(msg),
+                    account: account.to_string(),
+                    binding: Some(room_wxid.to_string()),
+                    created: Instant::now(),
+                    action: Action::MentionDisambig {
+                        room_wxid: room_wxid.to_string(),
+                        original_text: original_text.to_string(),
+                        token: mention_token.to_string(),
+                        candidates,
+                        source_msg_id: msg.message_id,
+                    },
+                },
+            );
+        }
+        let user_id = msg
+            .from
+            .as_ref()
+            .filter(|u| !u.is_bot)
+            .map(|u| u.id)
+            .or_else(|| (self.cfg.tg_owner_id > 0).then_some(self.cfg.tg_owner_id));
+        if self
+            .tg
+            .deliver_rich_card_ref(
+                msg.chat.id,
+                &html,
+                None,
+                None,
+                None,
+                &SendOptions {
+                    topic_id: msg.message_thread_id,
+                    reply_markup: Some(InlineKeyboardMarkup { rows }),
+                    ephemeral_user_id: user_id,
+                    ..Default::default()
+                },
+                false,
             )
             .await
             .is_err()
         {
             self.interactions.lock().await.command_cards.remove(&token);
-            bail!("无法打开操作面板");
         }
-        Ok(None)
     }
 
     async fn send_mention(
@@ -700,33 +1151,123 @@ impl Bridge {
             .await;
         Ok(())
     }
+
     pub(crate) async fn handle_card(&self, cb: &TgCallbackQuery, data: &str) {
         let Some(msg) = cb.message.as_ref() else {
             return;
         };
-        let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
-        let result = self.card_action(msg, data).await;
-        let (text, opts) = match result {
-            Ok((text, markup)) => (
-                text,
-                SendOptions {
-                    reply_markup: markup,
-                    ..Default::default()
-                },
-            ),
-            Err(e) => (escape_html(&e.to_string()), SendOptions::default()),
+        let Some((token, op)) = data.split_once(':') else {
+            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            return;
         };
-        let _ = self
-            .tg
-            .edit_message_text(msg.chat.id, msg.message_id, &text, &opts)
-            .await;
+        if op == "noop" {
+            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            return;
+        }
+        let card_ref = msg.card_ref(Some(cb.from.id));
+        if op == "cancel" {
+            let removed = {
+                let mut store = self.interactions.lock().await;
+                let removed = store.command_cards.remove(token);
+                if store
+                    .pending_mentions
+                    .get(&scope(msg))
+                    .and_then(|p| p.ticket_id.as_deref())
+                    == Some(token)
+                {
+                    store.pending_mentions.remove(&scope(msg));
+                }
+                removed
+            };
+            let fallback = match removed.as_ref().map(|c| &c.action) {
+                Some(Action::Picker(Picker {
+                    purpose: Purpose::Mention { .. },
+                    ..
+                }))
+                | Some(Action::MentionPrompt)
+                | Some(Action::MentionDisambig { .. }) => "已取消 @ 群成员。",
+                Some(Action::Friend {
+                    official: true,
+                    title,
+                    ..
+                }) => {
+                    let fb = format!("已取消关注 <b>{}</b>", escape_html(title));
+                    let _ = self
+                        .tg
+                        .dismiss_rich_card(msg, Some(cb.from.id), Some(&fb))
+                        .await;
+                    let _ = self
+                        .tg
+                        .answer_callback_query(&cb.id, Some("已取消"), false)
+                        .await;
+                    return;
+                }
+                _ => "<i>已取消操作。</i>",
+            };
+            let _ = self
+                .tg
+                .dismiss_rich_card(msg, Some(cb.from.id), Some(fallback))
+                .await;
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("已取消"), false)
+                .await;
+            return;
+        }
+
+        let outcome = self.card_action(msg, cb.from.id, &card_ref, token, op).await;
+        match outcome {
+            Ok(CardOutcome::ToastOnly(toast)) => {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some(&toast), false)
+                    .await;
+            }
+            Ok(CardOutcome::Edit {
+                html,
+                rich_html,
+                markup,
+                toast,
+            }) => {
+                let _ = self
+                    .tg
+                    .deliver_rich_card_ref(
+                        msg.chat.id,
+                        &html,
+                        rich_html.as_deref(),
+                        None,
+                        Some(&card_ref),
+                        &SendOptions {
+                            topic_id: msg.message_thread_id,
+                            reply_markup: markup,
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                    .await;
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, toast.as_deref(), false)
+                    .await;
+            }
+            Err(e) => {
+                let msg_text = e.to_string();
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some(&msg_text), true)
+                    .await;
+            }
+        }
     }
+
     async fn card_action(
         &self,
         msg: &TgMessage,
-        data: &str,
-    ) -> Result<(String, Option<InlineKeyboardMarkup>)> {
-        let (token, op) = data.split_once(':').context("无效操作")?;
+        _caller_id: i64,
+        card_ref: &telegram::CardMessageRef,
+        token: &str,
+        op: &str,
+    ) -> Result<CardOutcome> {
         let account = self.active_wxid().await.context("请先登录微信")?;
         let current = self.current_target(msg).await?;
         let action = {
@@ -742,37 +1283,254 @@ impl Bridge {
                     && card.created.elapsed() < Duration::from_secs(600),
                 "操作已过期或绑定有变，请重新发送命令"
             );
-            if op != "go" && op != "cancel" {
+
+            // Handle MentionDisambig callbacks (`raw` or `<idx>`)
+            if matches!(card.action, Action::MentionDisambig { .. }) {
+                let removed = store.command_cards.remove(token).context("操作已过期")?;
+                removed.action
+            } else if op == "all"
+                && matches!(
+                    card.action,
+                    Action::Picker(Picker {
+                        purpose: Purpose::Mention { .. },
+                        ..
+                    })
+                )
+            {
+                let Action::Picker(ref p) = card.action else {
+                    unreachable!()
+                };
+                let Purpose::Mention { ref body, .. } = p.purpose else {
+                    unreachable!()
+                };
+                if body.is_empty() {
+                    let room = current.clone().context("未绑定微信群")?;
+                    card.action = Action::MentionPrompt;
+                    store.pending_mentions.insert(
+                        scope(msg),
+                        PendingMentionSend {
+                            room_wxid: room,
+                            at_wxids: vec!["notify@all".into()],
+                            at_labels: vec!["所有人".into()],
+                            panel_ref: Some(card_ref.clone()),
+                            ticket_id: Some(token.to_string()),
+                        },
+                    );
+                    let kb = InlineKeyboardMarkup::single_row(vec![
+                        button("❌ 取消", token, "cancel").with_style("danger"),
+                    ]);
+                    return Ok(CardOutcome::Edit {
+                        html: "已选择 <b>@所有人</b>，请直接发送消息内容。".into(),
+                        rich_html: None,
+                        markup: Some(kb),
+                        toast: Some("请输入消息内容".into()),
+                    });
+                }
+                let mut removed = store.command_cards.remove(token).context("操作已过期")?;
+                if let Action::Picker(ref mut picker) = removed.action {
+                    picker.selected.clear();
+                    picker.all = true;
+                }
+                removed.action
+            } else if op != "go" {
                 let Action::Picker(ref mut picker) = card.action else {
                     bail!("无效操作")
                 };
                 if let Err(error) = picker.toggle(op) {
-                    let (html, kb) = picker.render(token);
-                    return Ok((
-                        format!("{html}\n{}", escape_html(&error.to_string())),
-                        Some(kb),
-                    ));
+                    return Ok(CardOutcome::ToastOnly(error.to_string()));
                 }
-                let (html, kb) = picker.render(token);
-                return Ok((html, Some(kb)));
+                let is_mention_empty_body = matches!(
+                    picker.purpose,
+                    Purpose::Mention { ref body, .. } if body.is_empty()
+                );
+                let selected_count = picker.selected.len();
+                let (html, rich_html, kb) = picker.render(token);
+                if is_mention_empty_body {
+                    let choices = picker.choices();
+                    if !choices.is_empty()
+                        && let Some(room) = current.clone()
+                    {
+                        let (ids, labels): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
+                        store.pending_mentions.insert(
+                            scope(msg),
+                            PendingMentionSend {
+                                room_wxid: room,
+                                at_wxids: ids,
+                                at_labels: labels,
+                                panel_ref: Some(card_ref.clone()),
+                                ticket_id: Some(token.to_string()),
+                            },
+                        );
+                    } else if store
+                        .pending_mentions
+                        .get(&scope(msg))
+                        .and_then(|p| p.ticket_id.as_deref())
+                        == Some(token)
+                    {
+                        store.pending_mentions.remove(&scope(msg));
+                    }
+                    let toast = if op == "prev" || op == "next" {
+                        None
+                    } else if selected_count > 0 {
+                        Some(format!("已选 {selected_count} 人，直接发消息即可"))
+                    } else {
+                        Some("已取消选择".into())
+                    };
+                    return Ok(CardOutcome::Edit {
+                        html,
+                        rich_html,
+                        markup: Some(kb),
+                        toast,
+                    });
+                }
+                return Ok(CardOutcome::Edit {
+                    html,
+                    rich_html,
+                    markup: Some(kb),
+                    toast: None,
+                });
+            } else {
+                // `op == "go"`: validate readiness BEFORE removing the card!
+                if let Action::Picker(ref picker) = card.action
+                    && !picker.ready()
+                {
+                    let msg_toast = match picker.purpose {
+                        Purpose::Create(_) => "请至少选择 2 位好友",
+                        Purpose::Invite { .. } => "请先选择至少 1 位好友",
+                        Purpose::Mention { .. } => "请先点击选择至少 1 位群成员",
+                    };
+                    return Ok(CardOutcome::ToastOnly(msg_toast.into()));
+                }
+                if let Action::Picker(ref picker) = card.action
+                    && matches!(picker.purpose, Purpose::Mention { ref body, .. } if body.is_empty())
+                {
+                    let room = current.clone().context("未绑定微信群")?;
+                    let choices = picker.choices();
+                    let (ids, labels): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
+                    let display = labels
+                        .iter()
+                        .map(|n| format!("@{n}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    card.action = Action::MentionPrompt;
+                    store.pending_mentions.insert(
+                        scope(msg),
+                        PendingMentionSend {
+                            room_wxid: room,
+                            at_wxids: ids,
+                            at_labels: labels,
+                            panel_ref: Some(card_ref.clone()),
+                            ticket_id: Some(token.to_string()),
+                        },
+                    );
+                    let kb = InlineKeyboardMarkup::single_row(vec![
+                        button("❌ 取消", token, "cancel").with_style("danger"),
+                    ]);
+                    return Ok(CardOutcome::Edit {
+                        html: format!(
+                            "已选择 <b>{}</b>，请直接发送消息内容。",
+                            escape_html(&display)
+                        ),
+                        rich_html: None,
+                        markup: Some(kb),
+                        toast: Some("请输入消息内容".into()),
+                    });
+                }
+                store
+                    .command_cards
+                    .remove(token)
+                    .context("操作已过期")?
+                    .action
             }
-            store
-                .command_cards
-                .remove(token)
-                .context("操作已过期")?
-                .action
         };
-        if op == "cancel" {
-            return Ok(("已取消。".into(), None));
-        }
+
         let text = match action {
-            Action::Friend { official, v1, v2 } => {
+            Action::MentionPrompt => return Ok(CardOutcome::ToastOnly("请直接发送消息内容".into())),
+            Action::MentionDisambig {
+                room_wxid,
+                original_text,
+                token: mention_token,
+                candidates,
+                source_msg_id,
+            } => {
+                if op == "raw" {
+                    let receipt = self
+                        .wx
+                        .send_text(&account, &room_wxid, &original_text, "")
+                        .await?;
+                    if !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0" {
+                        let _ = self
+                            .store
+                            .save_message_link(&bridge_core::MessageLink {
+                                wx_msg_id: receipt.new_msg_id,
+                                wx_conversation_id: room_wxid,
+                                wx_sender_id: account,
+                                wx_client_msg_id: receipt.client_msg_id,
+                                tg_chat_id: msg.chat.id,
+                                tg_topic_id: msg.message_thread_id,
+                                tg_message_id: source_msg_id,
+                                created_at: Utc::now().timestamp(),
+                            })
+                            .await;
+                        let _ = self
+                            .tg
+                            .set_message_reaction(msg.chat.id, source_msg_id, "👌")
+                            .await;
+                    }
+                    "✅ 已按原文本直接发送（未带 @ 提醒）。".into()
+                } else {
+                    let idx = op
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&i| i < candidates.len())
+                        .context("成员不存在")?;
+                    let (wxid, name) = &candidates[idx];
+                    let pattern = format!("@{mention_token}");
+                    let replaced = if let Some(pos) = original_text.find(&pattern) {
+                        let before = &original_text[..pos];
+                        let after = original_text[pos + pattern.len()..].trim_start();
+                        format!("{before}@{name}\u{2005}{after}")
+                    } else {
+                        format!("@{name}\u{2005}{original_text}")
+                    };
+                    let receipt = self
+                        .wx
+                        .send_text(&account, &room_wxid, &replaced, wxid)
+                        .await?;
+                    if !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0" {
+                        let _ = self
+                            .store
+                            .save_message_link(&bridge_core::MessageLink {
+                                wx_msg_id: receipt.new_msg_id,
+                                wx_conversation_id: room_wxid,
+                                wx_sender_id: account,
+                                wx_client_msg_id: receipt.client_msg_id,
+                                tg_chat_id: msg.chat.id,
+                                tg_topic_id: msg.message_thread_id,
+                                tg_message_id: source_msg_id,
+                                created_at: Utc::now().timestamp(),
+                            })
+                            .await;
+                        let _ = self
+                            .tg
+                            .set_message_reaction(msg.chat.id, source_msg_id, "👌")
+                            .await;
+                    }
+                    format!("✅ 已发送并 @ <b>@{}</b>", escape_html(name))
+                }
+            }
+            Action::Friend {
+                official,
+                v1,
+                v2,
+                title,
+            } => {
                 if official {
                     self.wx.follow_official(&account, &v1, &v2).await?;
-                    "已关注公众号。".into()
+                    format!("✅ 已关注公众号 <b>{}</b>", escape_html(&title))
                 } else {
                     self.wx.add_lookup_friend(&account, &v1, &v2).await?;
-                    "已发送好友申请。".into()
+                    format!("✅ 已向 <b>{}</b> 发送好友申请", escape_html(&title))
                 }
             }
             Action::Picker(p) => {
@@ -799,19 +1557,19 @@ impl Bridge {
                             let _ = self.store.upsert_room(&r).await;
                         }
                         let label = if renamed {
-                            format!("群名 <b>{}</b>", escape_html(&name))
+                            format!("\n群名称：<b>{}</b>", escape_html(&name))
                         } else if !name.is_empty() {
-                            "群已创建，改名未确认。请在微信检查，勿重复建群。".to_owned()
+                            "\n群已创建，改名未确认。请在微信检查，勿重复建群。".to_owned()
                         } else {
                             String::new()
                         };
                         format!(
-                            "已创建微信群 <code>{}</code>，已选 {} 位好友。{label}",
+                            "<b>✅ 微信群聊已创建</b>\n\n群 ID：<code>{}</code>\n已邀好友：{} 人{label}",
                             escape_html(&id),
                             ids.len()
                         )
                     }
-                    Purpose::Invite => {
+                    Purpose::Invite { .. } => {
                         let room = current.context("未绑定微信群")?;
                         let members = self.wx.get_chatroom_members(&account, &room).await?;
                         let ids = ids
@@ -824,36 +1582,31 @@ impl Bridge {
                             .invite_chatroom_members(&account, &room, &ids, members.len())
                             .await?;
                         if mode == "added" {
-                            "已添加成员。".into()
+                            format!("<b>✅ 已添加 {} 位好友进群</b>", ids.len())
                         } else {
-                            "已发送群邀请。".into()
+                            format!("<b>✅ 已向 {} 位好友发送群邀请</b>", ids.len())
                         }
                     }
-                    Purpose::Mention(body) => {
+                    Purpose::Mention { body, .. } => {
                         let room = current.context("未绑定微信群")?;
-                        if body.is_empty() {
-                            self.interactions.lock().await.pending_mentions.insert(
-                                scope(msg),
-                                PendingMentionSend {
-                                    room_wxid: room,
-                                    at_wxids: ids,
-                                    at_labels: labels.clone(),
-                                },
-                            );
-                            format!(
-                                "已选择 {}，请直接发送消息内容，/cancel 取消。",
-                                escape_html(&labels.join("、"))
-                            )
-                        } else {
-                            self.send_mention(msg, &account, &room, &choices, &body)
-                                .await?;
-                            "微信已确认发送。".into()
-                        }
+                        self.send_mention(msg, &account, &room, &choices, &body)
+                            .await?;
+                        let display = labels
+                            .iter()
+                            .map(|n| format!("@{n}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        format!("✅ 已发送并 @ <b>{}</b>", escape_html(&display))
                     }
                 }
             }
         };
-        Ok((text, None))
+        Ok(CardOutcome::Edit {
+            html: text,
+            rich_html: None,
+            markup: None,
+            toast: None,
+        })
     }
     async fn edit_name(&self, account: &str, target: &str, cmd: &str, value: &str) -> Result<()> {
         let room = target.ends_with("@chatroom");
@@ -1330,6 +2083,8 @@ mod tests {
         assert!(!p.ready());
         p.toggle("1").unwrap();
         assert!(p.ready());
+        let json = p.render("t").2.to_telegram_json().unwrap().to_string();
+        assert!(json.contains("\"style\":\"success\""));
         for n in 2..40 {
             p.toggle(&n.to_string()).unwrap();
         }
@@ -1339,7 +2094,10 @@ mod tests {
     #[test]
     fn picker_preserves_indices_across_pages() {
         let mut p = Picker {
-            purpose: Purpose::Mention(String::new()),
+            purpose: Purpose::Mention {
+                body: String::new(),
+                query: String::new(),
+            },
             selected: BTreeSet::new(),
             all: false,
             page: 0,
@@ -1347,12 +2105,20 @@ mod tests {
                 .map(|n| (n.to_string(), format!("name{n}")))
                 .collect(),
         };
+        let (html, rich, kb0) = p.render("tok");
+        assert!(html.contains("选择要 @ 的群成员"));
+        assert!(rich.unwrap().contains("<h4><b>选择要 @ 的群成员</b></h4>"));
+        let j0 = kb0.to_telegram_json().unwrap().to_string();
+        assert!(j0.contains("@所有人"));
+        assert!(j0.contains("下一步"));
+        assert!(j0.contains("\"style\":\"danger\""));
         p.toggle("1").unwrap();
         p.toggle("next").unwrap();
-        p.toggle("24").unwrap();
-        assert_eq!(p.choices()[1].0, "24");
-        let json = p.render("tok").1.to_telegram_json().unwrap().to_string();
-        assert!(json.contains("op:tok:24"));
+        p.toggle("10").unwrap();
+        assert_eq!(p.choices()[1].0, "10");
+        let json = p.render("tok").2.to_telegram_json().unwrap().to_string();
+        assert!(json.contains("op:tok:10"));
+        assert!(json.contains("\"style\":\"primary\""));
         p.toggle("all").unwrap();
         assert_eq!(p.choices()[0].0, "notify@all");
         assert!(p.toggle("9999").is_err());

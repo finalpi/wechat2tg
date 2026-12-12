@@ -73,10 +73,20 @@ pub fn format_bot_ui_button_text(text: &str, callback_data: Option<&str>) -> Str
 }
 
 fn is_entity_name_callback(data: &str) -> bool {
-    if data.starts_with("atm:") {
+    if data.starts_with("atm:") || data.starts_with("atd:") {
         return true;
     }
     if data.starts_with("dl:") && data.contains(":s:") {
+        return true;
+    }
+    if let Some(rest) = data.strip_prefix("op:")
+        && let Some((_, op)) = rest.split_once(':')
+        && !op.is_empty()
+        && op.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if data.starts_with("bl:v:") || data.starts_with("bl:p:") || data.starts_with("bl:rm:") {
         return true;
     }
     if let Some(rest) = data.strip_prefix("us:")

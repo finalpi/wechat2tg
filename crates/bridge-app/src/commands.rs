@@ -929,49 +929,70 @@ impl Bridge {
         };
         let action = data.strip_prefix("fm:").unwrap_or("");
         if action == "close" {
-            let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
+            let _ = self.tg.dismiss_rich_card(m, Some(cb.from.id), None).await;
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             return;
         }
-        if action=="preview" || action.starts_with("apply:") {
-            let _=self.tg.answer_callback_query(&cb.id,None,false).await;
-            let operation=match action.split_once(':'){
-                None=>"migrate".to_string(),
-                Some((_,rest))=>match rest.split_once(':'){
-                    Some(("sync",token))=>format!("migrate confirm sync#{token}"),
-                    Some(("move",token))=>format!("migrate confirm#{token}"),
-                    _=>return
-                }
+        if action == "preview" || action.starts_with("apply:") {
+            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            let operation = match action.split_once(':') {
+                None => "migrate".to_string(),
+                Some((_, rest)) => match rest.split_once(':') {
+                    Some(("sync", token)) => format!("migrate confirm sync#{token}"),
+                    Some(("move", token)) => format!("migrate confirm#{token}"),
+                    _ => return,
+                },
             };
-            let result=self.migrate_routes(m,&operation).await;
-            let mut opts=SendOptions {topic_id:m.message_thread_id,..Default::default()};
-            if result.is_ok() && action=="preview" && let Some((token,_,_))=&self.interactions.lock().await.forum_preview{
-                opts.reply_markup=Some(InlineKeyboardMarkup{rows:vec![vec![
-                    InlineButton::callback("确认仅迁移",format!("fm:apply:move:{token}")),
-                    InlineButton::callback("确认迁移并同步历史",format!("fm:apply:sync:{token}"))],
-                    vec![InlineButton::callback("取消","fm:cancel")]
-                ]});
+            let result = self.migrate_routes(m, &operation).await;
+            let mut opts = SendOptions {
+                topic_id: m.message_thread_id,
+                ..Default::default()
+            };
+            if result.is_ok()
+                && action == "preview"
+                && let Some((token, _, _)) = &self.interactions.lock().await.forum_preview
+            {
+                opts.reply_markup = Some(InlineKeyboardMarkup {
+                    rows: vec![
+                        vec![
+                            InlineButton::callback("确认仅迁移", format!("fm:apply:move:{token}"))
+                                .with_style("primary"),
+                            InlineButton::callback(
+                                "确认迁移并同步历史",
+                                format!("fm:apply:sync:{token}"),
+                            ),
+                        ],
+                        vec![InlineButton::callback("取消", "fm:cancel").with_style("danger")],
+                    ],
+                });
             }
-            let text=result.unwrap_or_else(|err|escape_html(&err.to_string()));
-            let _=self.tg.send_message(m.chat.id,&text,&opts).await;
+            let text = result.unwrap_or_else(|err| escape_html(&err.to_string()));
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(m.chat.id, &text, None, None, None, &opts, false)
+                .await;
             return;
         }
-        if action=="cancel"{
-            self.interactions.lock().await.forum_preview=None;
-            let _=self.tg.answer_callback_query(&cb.id,Some("已取消"),false).await;
-            let _=self.tg.delete_message(m.chat.id,m.message_id).await;
+        if action == "cancel" {
+            self.interactions.lock().await.forum_preview = None;
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("已取消"), false)
+                .await;
+            let _ = self.tg.dismiss_rich_card(m, Some(cb.from.id), None).await;
             return;
         }
+        let card_ref = m.card_ref(Some(cb.from.id));
         if action == "refresh" {
             let (html, rich_html, kb) = self.render_forum_mode_card().await;
             let _ = self
                 .tg
-                .deliver_rich_card(
+                .deliver_rich_card_ref(
                     m.chat.id,
                     &html,
                     Some(&rich_html),
                     None,
-                    Some(m.message_id),
+                    Some(&card_ref),
                     &SendOptions {
                         topic_id: m.message_thread_id,
                         reply_markup: Some(kb),
@@ -988,19 +1009,22 @@ impl Bridge {
                 let _ = self.tg.answer_callback_query(&cb.id, Some("无效模式"), false).await;
                 return;
             }
-            if let Err(e)=self.change_forum_mode(next_mode).await{
-                let _=self.tg.answer_callback_query(&cb.id,Some(&e.to_string()),true).await;
+            if let Err(e) = self.change_forum_mode(next_mode).await {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some(&e.to_string()), true)
+                    .await;
                 return;
             }
             let (html, rich_html, kb) = self.render_forum_mode_card().await;
             let _ = self
                 .tg
-                .deliver_rich_card(
+                .deliver_rich_card_ref(
                     m.chat.id,
                     &html,
                     Some(&rich_html),
                     None,
-                    Some(m.message_id),
+                    Some(&card_ref),
                     &SendOptions {
                         topic_id: m.message_thread_id,
                         reply_markup: Some(kb),
@@ -1104,18 +1128,27 @@ impl Bridge {
             );
             let html = sections.join("\n\n");
             let rich_html = html_to_rich_html(&html);
-            let mut rows=vec![
-                vec![InlineButton::callback("👥 点选 @ 群成员",format!("gm:at:{menu}")),
-                     InlineButton::callback("🔄 刷新信息",format!("gm:refresh:{menu}"))],
-                vec![InlineButton::callback("✏️ 改群备注",format!("gm:remark:{menu}")),
-                     InlineButton::callback("🪪 改我的群昵称",format!("gm:nick:{menu}"))],
+            let mut rows = vec![
+                vec![
+                    InlineButton::callback("👥 点选 @ 群成员", format!("gm:at:{menu}")),
+                    InlineButton::callback("➕ 邀请好友进群", format!("gm:invite:{menu}")),
+                ],
+                vec![
+                    InlineButton::callback("✏️ 改群备注", format!("gm:remark:{menu}")),
+                    InlineButton::callback("🪪 改我的群昵称", format!("gm:nick:{menu}")),
+                ],
             ];
-            if live.as_ref().is_some_and(|info|info.is_admin){
-                rows.push(vec![InlineButton::callback("🏷 改群实际名称",format!("gm:rename:{menu}")),
-                               InlineButton::callback("📢 改群公告",format!("gm:announce:{menu}"))]);
+            if live.as_ref().is_some_and(|info| info.is_admin) {
+                rows.push(vec![
+                    InlineButton::callback("🏷 改群实际名称", format!("gm:rename:{menu}")),
+                    InlineButton::callback("📢 改群公告", format!("gm:announce:{menu}")),
+                ]);
             }
-            rows.push(vec![InlineButton::callback("邀请好友",format!("gm:invite:{menu}")),
-                           InlineButton::callback("🚪 退出群聊",format!("gm:quit:{menu}")).with_style("danger")]);
+            rows.push(vec![
+                InlineButton::callback("🔄 刷新信息", format!("gm:refresh:{menu}")),
+                InlineButton::callback("🚪 退出群聊", format!("gm:quit:{menu}"))
+                    .with_style("danger"),
+            ]);
             let kb=InlineKeyboardMarkup{rows};
             let _ = self
                 .tg
@@ -1250,8 +1283,8 @@ impl Bridge {
         };
         kb_rows.push(vec![
             fbtn("all", "全部"),
-            fbtn("friend", "好友"),
             fbtn("room", "群聊"),
+            fbtn("friend", "好友"),
             fbtn("official", "公众号"),
         ]);
 
@@ -1298,32 +1331,33 @@ impl Bridge {
             }
         }
 
-        // If inside a bound group chat, offer one-click block/unblock for current conversation.
+        // If inside a bound group chat, offer one-click block/unblock matching `origin/v6`.
         if chat_id < 0
             && let Ok(Some(bound)) = self.store.get_binding_by_tg(chat_id, topic_id).await
         {
-            let already = all.iter().any(|e| e.wxid == bound.wxid);
+            let already = all.iter().any(|e| e.wxid == bound.wxid) || !bound.enabled;
             if already {
                 kb_rows.push(vec![
-                    InlineButton::callback("✅ 解除当前会话屏蔽", format!("bl:rm:{}", bound.wxid))
-                        .with_style("success"),
+                    InlineButton::callback("移出黑名单", format!("bl:rm:{}", bound.wxid))
+                        .with_style("primary"),
                 ]);
             } else {
                 kb_rows.push(vec![
-                    InlineButton::callback("🚫 屏蔽当前会话", format!("bl:cur:{}", bound.wxid))
+                    InlineButton::callback("拉黑当前会话", format!("bl:cur:{}", bound.wxid))
                         .with_style("danger"),
                 ]);
             }
         }
 
         kb_rows.push(vec![
-            InlineButton::callback("➕ 添加屏蔽", "bl:add"),
-            InlineButton::callback("🔍 搜索", "bl:search"),
+            InlineButton::callback("添加黑名单", "bl:add").with_style("primary"),
+            if !view.query.trim().is_empty() {
+                InlineButton::callback("清除搜索", "bl:clear")
+            } else {
+                InlineButton::callback("搜索", "bl:search")
+            },
         ]);
-        kb_rows.push(vec![
-            InlineButton::callback("🔄 刷新", "bl:refresh"),
-            InlineButton::callback("完成", "bl:close").with_style("primary"),
-        ]);
+        kb_rows.push(vec![InlineButton::callback("关闭", "bl:close")]);
 
         let subtitle = format!("第 {page}/{pages} 页 · 共 {total} 条（总计 {} 条）", all.len());
         let rich_html = build_rich_table_card_html(
@@ -1359,8 +1393,23 @@ impl Bridge {
         };
         let rest = data.strip_prefix("bl:").unwrap_or("");
         if rest == "close" {
-            let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
+            let _ = self.tg.dismiss_rich_card(m, Some(cb.from.id), None).await;
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            return;
+        }
+        if rest == "clear" {
+            {
+                let mut guard = self.interactions.lock().await;
+                let st = guard
+                    .blacklist_views
+                    .entry((m.chat.id, m.message_thread_id))
+                    .or_default();
+                st.query.clear();
+                st.page = 1;
+            }
+            let _ = self.tg.answer_callback_query(&cb.id, Some("已清除搜索"), false).await;
+            self.show_blacklist_card(m.chat.id, m.message_thread_id, Some(m.message_id))
+                .await;
             return;
         }
         if rest == "refresh" {
@@ -1440,6 +1489,13 @@ impl Bridge {
         }
         if let Some(wxid) = rest.strip_prefix("rm:") {
             let _ = self.store.delete_blacklist(wxid).await;
+            if let Ok(Some(mut b)) = self.store.get_binding_by_wxid(wxid).await
+                && !b.enabled
+            {
+                b.enabled = true;
+                b.updated_at = Utc::now().timestamp();
+                let _ = self.store.update_binding(&b).await;
+            }
             let _ = self
                 .tg
                 .answer_callback_query(&cb.id, Some("已移出黑名单"), false)
@@ -1479,6 +1535,13 @@ impl Bridge {
                     updated_at: now,
                 })
                 .await;
+            if let Ok(Some(mut b)) = self.store.get_binding_by_wxid(wxid).await
+                && b.enabled
+            {
+                b.enabled = false;
+                b.updated_at = Utc::now().timestamp();
+                let _ = self.store.update_binding(&b).await;
+            }
             let _ = self
                 .tg
                 .answer_callback_query(&cb.id, Some("已加入黑名单"), false)
@@ -1780,11 +1843,16 @@ impl Bridge {
             return false;
         };
         if let Some(key) = data.strip_prefix("intro:") {
-            self.welcome_action(cb,key).await;
+            self.welcome_action(cb, key).await;
             return true;
         }
+        if let Some(action) = data.strip_prefix("ob:") {
+            self.onboarding_action(cb, action).await;
+            return true;
+        }
+        let card_ref = m.card_ref(Some(cb.from.id));
         if data == "st:close" {
-            let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
+            let _ = self.tg.dismiss_rich_card(m, Some(cb.from.id), None).await;
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             return true;
         }
@@ -1802,12 +1870,12 @@ impl Bridge {
             let (html, rich_html, kb) = render_settings_card(&snapshot);
             let _ = self
                 .tg
-                .deliver_rich_card(
+                .deliver_rich_card_ref(
                     m.chat.id,
                     &html,
                     Some(&rich_html),
                     None,
-                    Some(m.message_id),
+                    Some(&card_ref),
                     &SendOptions {
                         topic_id: m.message_thread_id,
                         reply_markup: Some(kb),
@@ -1816,7 +1884,10 @@ impl Bridge {
                     false,
                 )
                 .await;
-            let _ = self.tg.set_my_commands(&welcome::commands_for(&snapshot.language)).await;
+            let _ = self
+                .tg
+                .set_my_commands(&welcome::commands_for(&snapshot.language))
+                .await;
             let toast = if snapshot.language.starts_with("en") {
                 "Language switched to English"
             } else {
@@ -1838,12 +1909,12 @@ impl Bridge {
                 let (html, rich_html, kb) = render_settings_card(&snapshot);
                 let _ = self
                     .tg
-                    .deliver_rich_card(
+                    .deliver_rich_card_ref(
                         m.chat.id,
                         &html,
                         Some(&rich_html),
                         None,
-                        Some(m.message_id),
+                        Some(&card_ref),
                         &SendOptions {
                             topic_id: m.message_thread_id,
                             reply_markup: Some(kb),
@@ -1859,31 +1930,75 @@ impl Bridge {
                 return true;
             }
         }
-        if let Some(key)=data.strip_prefix("message:") {
+        if let Some(key) = data.strip_prefix("message:") {
             if let Ok(Some(mut b)) = self
                 .store
                 .get_binding_by_tg(m.chat.id, m.message_thread_id)
                 .await
             {
-                if key!=guard::toggle_key(&b) {
-                    let _=self.tg.answer_callback_query(&cb.id,Some("绑定已改变，请重新发送命令。"),true).await;
+                if key != guard::toggle_key(&b) {
+                    let _ = self
+                        .tg
+                        .answer_callback_query(&cb.id, Some("绑定已改变，请重新发送命令。"), true)
+                        .await;
                     return true;
                 }
                 b.enabled = !b.enabled;
                 b.updated_at = Utc::now().timestamp();
                 if self.store.update_binding(&b).await.is_err() {
-                    let _ = self.tg.answer_callback_query(&cb.id, Some("绑定已改变或保存失败，请重新检查"), true).await;
+                    let _ = self
+                        .tg
+                        .answer_callback_query(
+                            &cb.id,
+                            Some("绑定已改变或保存失败，请重新检查"),
+                            true,
+                        )
+                        .await;
                     return true;
                 }
-                let (html, rich_html, kb) = render_receive_status_card(b.enabled, &guard::toggle_key(&b));
+                // Sync mute state into blacklist table matching `origin/v6:syncReceiveState`.
+                if !b.enabled {
+                    let kind = if b.is_room {
+                        1
+                    } else if self
+                        .store
+                        .get_contact(&b.wxid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|c| is_official_verify_flag(c.verify_flag))
+                        == Some(true)
+                    {
+                        2
+                    } else {
+                        0
+                    };
+                    let now = Utc::now().timestamp_millis();
+                    let _ = self
+                        .store
+                        .upsert_blacklist(&BlacklistEntry {
+                            wxid: b.wxid.clone(),
+                            name: b.title.clone(),
+                            kind,
+                            note: String::new(),
+                            source: "group".into(),
+                            created_at: now,
+                            updated_at: now,
+                        })
+                        .await;
+                } else {
+                    let _ = self.store.delete_blacklist(&b.wxid).await;
+                }
+                let (html, rich_html, kb) =
+                    render_receive_status_card(b.enabled, &guard::toggle_key(&b));
                 let _ = self
                     .tg
-                    .deliver_rich_card(
+                    .deliver_rich_card_ref(
                         m.chat.id,
                         &html,
                         Some(&rich_html),
                         None,
-                        Some(m.message_id),
+                        Some(&card_ref),
                         &SendOptions {
                             topic_id: m.message_thread_id,
                             reply_markup: Some(kb),
@@ -1896,7 +2011,11 @@ impl Bridge {
                     .tg
                     .answer_callback_query(
                         &cb.id,
-                        Some(if b.enabled { "已开启接收消息" } else { "已屏蔽该群消息" }),
+                        Some(if b.enabled {
+                            "已开启接收消息"
+                        } else {
+                            "已屏蔽该群消息"
+                        }),
                         false,
                     )
                     .await;
@@ -1908,31 +2027,42 @@ impl Bridge {
             }
             return true;
         }
-        if let Some(key)=data.strip_prefix("forward:") {
+        if let Some(key) = data.strip_prefix("forward:") {
             if let Ok(Some(mut b)) = self
                 .store
                 .get_binding_by_tg(m.chat.id, m.message_thread_id)
                 .await
             {
-                if key!=guard::toggle_key(&b) {
-                    let _=self.tg.answer_callback_query(&cb.id,Some("绑定已改变，请重新发送命令。"),true).await;
+                if key != guard::toggle_key(&b) {
+                    let _ = self
+                        .tg
+                        .answer_callback_query(&cb.id, Some("绑定已改变，请重新发送命令。"), true)
+                        .await;
                     return true;
                 }
                 b.forward_others = !b.forward_others;
                 b.updated_at = Utc::now().timestamp();
                 if self.store.update_binding(&b).await.is_err() {
-                    let _ = self.tg.answer_callback_query(&cb.id, Some("绑定已改变或保存失败，请重新检查"), true).await;
+                    let _ = self
+                        .tg
+                        .answer_callback_query(
+                            &cb.id,
+                            Some("绑定已改变或保存失败，请重新检查"),
+                            true,
+                        )
+                        .await;
                     return true;
                 }
-                let (html, rich_html, kb) = render_forward_status_card(b.forward_others, &guard::toggle_key(&b));
+                let (html, rich_html, kb) =
+                    render_forward_status_card(b.forward_others, &guard::toggle_key(&b));
                 let _ = self
                     .tg
-                    .deliver_rich_card(
+                    .deliver_rich_card_ref(
                         m.chat.id,
                         &html,
                         Some(&rich_html),
                         None,
-                        Some(m.message_id),
+                        Some(&card_ref),
                         &SendOptions {
                             topic_id: m.message_thread_id,
                             reply_markup: Some(kb),
@@ -1945,7 +2075,11 @@ impl Bridge {
                     .tg
                     .answer_callback_query(
                         &cb.id,
-                        Some(if b.forward_others { "已开启转发他人消息" } else { "已关闭转发他人消息" }),
+                        Some(if b.forward_others {
+                            "已开启转发他人消息"
+                        } else {
+                            "已关闭转发他人消息"
+                        }),
                         false,
                     )
                     .await;
@@ -2054,14 +2188,17 @@ impl Bridge {
                 let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
                 let _ = self
                     .tg
-                    .edit_message_text(
+                    .deliver_rich_card_ref(
                         m.chat.id,
-                        m.message_id,
                         &text,
+                        None,
+                        None,
+                        Some(&card_ref),
                         &SendOptions {
                             topic_id: m.message_thread_id,
                             ..Default::default()
                         },
+                        false,
                     )
                     .await;
             } else {

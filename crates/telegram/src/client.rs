@@ -4,14 +4,14 @@ mod album;
 #[path = "sticker_collection.rs"]
 mod sticker_collection;
 use crate::types::{
-    BotCommand, InlineKeyboardMarkup, InlineQueryResultArticle, TgFile, TgForumTopic, TgMessage,
-    TgResponse, TgUpdate, TgUser,
+    BotCommand, CardMessageRef, InlineKeyboardMarkup, InlineQueryResultArticle, RichCardResult,
+    TgFile, TgForumTopic, TgMessage, TgResponse, TgUpdate, TgUser,
 };
 use reqwest::Client;
 use reqwest::multipart::{Form, Part};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -85,6 +85,9 @@ pub struct SendOptions {
     /// When `true`, message text comes from a WeChat user and must NOT have emojis stripped
     /// even when `botUiEmoji` is disabled (buttons still obey `botUiEmoji`).
     pub raw_wechat_content: bool,
+    /// When set in a group chat (`chat_id < 0`), deliver as a Bot API 10.2+ ephemeral
+    /// message visible only to this user (`ephemeral_message_parameters: { receiver_user_id }`).
+    pub ephemeral_user_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +115,8 @@ pub struct TelegramClient {
     api_base: String,
     http: Client,
     chat_pace: Arc<Mutex<HashMap<i64, ChatPaceState>>>,
+    rich_rejected: Arc<std::sync::Mutex<HashSet<i64>>>,
+    ephemeral_rejected: Arc<std::sync::Mutex<HashSet<i64>>>,
 }
 
 impl TelegramClient {
@@ -145,6 +150,8 @@ impl TelegramClient {
             api_base: base,
             http,
             chat_pace: Arc::new(Mutex::new(HashMap::new())),
+            rich_rejected: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            ephemeral_rejected: Arc::new(std::sync::Mutex::new(HashSet::new())),
         })
     }
 
@@ -379,6 +386,7 @@ impl TelegramClient {
             "link_preview_options": link_preview_options_for_html(&text, disable_preview)
         });
         apply_json_send_opts(&mut body, opts);
+        apply_ephemeral_opt(&mut body, chat_id, opts);
         self.post_json("sendMessage", &body).await
     }
 
@@ -498,6 +506,7 @@ impl TelegramClient {
         {
             body["reply_markup"] = markup;
         }
+        apply_ephemeral_opt(&mut body, chat_id, opts);
         self.post_json("sendRichMessage", &body).await
     }
 
@@ -524,6 +533,374 @@ impl TelegramClient {
         self.post_json("editMessageText", &body).await
     }
 
+    /// Edits a Bot API 10.2+ ephemeral Rich Message via `editEphemeralMessageText({ rich_message })`.
+    pub async fn edit_ephemeral_rich_payload(
+        &self,
+        chat_id: i64,
+        receiver_user_id: i64,
+        ephemeral_message_id: i64,
+        rich_message: &Value,
+        opts: &SendOptions,
+    ) -> Result<Value, TelegramError> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "receiver_user_id": receiver_user_id,
+            "ephemeral_message_id": ephemeral_message_id,
+            "rich_message": rich_message,
+        });
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(InlineKeyboardMarkup::to_telegram_json)
+        {
+            body["reply_markup"] = markup;
+        }
+        self.post_json("editEphemeralMessageText", &body).await
+    }
+
+    /// Edits a Bot API 10.2+ ephemeral HTML message via `editEphemeralMessageText`.
+    pub async fn edit_ephemeral_text(
+        &self,
+        chat_id: i64,
+        receiver_user_id: i64,
+        ephemeral_message_id: i64,
+        html: &str,
+        opts: &SendOptions,
+    ) -> Result<Value, TelegramError> {
+        let text = format_outgoing_text(html, opts.raw_wechat_content);
+        let disable_preview = opts.disable_link_preview.unwrap_or(true);
+        let mut body = json!({
+            "chat_id": chat_id,
+            "receiver_user_id": receiver_user_id,
+            "ephemeral_message_id": ephemeral_message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "link_preview_options": link_preview_options_for_html(&text, disable_preview),
+        });
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(InlineKeyboardMarkup::to_telegram_json)
+        {
+            body["reply_markup"] = markup;
+        }
+        self.post_json("editEphemeralMessageText", &body).await
+    }
+
+    /// Deletes a Bot API 10.2+ ephemeral message via `deleteEphemeralMessage`.
+    pub async fn delete_ephemeral_message(
+        &self,
+        chat_id: i64,
+        receiver_user_id: i64,
+        ephemeral_message_id: i64,
+    ) -> Result<bool, TelegramError> {
+        self.post_json(
+            "deleteEphemeralMessage",
+            &json!({
+                "chat_id": chat_id,
+                "receiver_user_id": receiver_user_id,
+                "ephemeral_message_id": ephemeral_message_id,
+            }),
+        )
+        .await
+    }
+
+    /// Deletes either an ephemeral card (`deleteEphemeralMessage`) or regular message (`deleteMessage`).
+    /// Mirrors `origin/v6:deleteCardByRef`.
+    pub async fn delete_card_by_ref(&self, card_ref: &CardMessageRef) -> bool {
+        if let (Some(eph_id), Some(uid)) = (card_ref.ephemeral_message_id, card_ref.ephemeral_user_id)
+            && eph_id > 0
+            && uid > 0
+        {
+            return self
+                .delete_ephemeral_message(card_ref.chat_id, uid, eph_id)
+                .await
+                .is_ok();
+        }
+        if let Some(mid) = card_ref.message_id
+            && mid > 0
+        {
+            return self.delete_message(card_ref.chat_id, mid).await.is_ok();
+        }
+        false
+    }
+
+    /// Edits either an ephemeral card or regular message with fallback HTML.
+    /// Mirrors `origin/v6:editCardByRef`.
+    pub async fn edit_card_by_ref(&self, card_ref: &CardMessageRef, html: &str) -> bool {
+        let opts = SendOptions::default();
+        if let (Some(eph_id), Some(uid)) = (card_ref.ephemeral_message_id, card_ref.ephemeral_user_id)
+            && eph_id > 0
+            && uid > 0
+        {
+            return self
+                .edit_ephemeral_text(card_ref.chat_id, uid, eph_id, html, &opts)
+                .await
+                .is_ok();
+        }
+        if let Some(mid) = card_ref.message_id
+            && mid > 0
+        {
+            return self
+                .edit_message_text(card_ref.chat_id, mid, html, &opts)
+                .await
+                .is_ok();
+        }
+        false
+    }
+
+    /// Dismisses an interactive panel: deletes ephemeral message via `deleteEphemeralMessage`
+    /// or regular message via `deleteMessage`, optionally falling back to editing text.
+    /// Mirrors `origin/v6:dismissRichCard`.
+    pub async fn dismiss_rich_card(
+        &self,
+        msg: &TgMessage,
+        fallback_user_id: Option<i64>,
+        fallback_html: Option<&str>,
+    ) -> bool {
+        let card_ref = msg.card_ref(fallback_user_id);
+        if self.delete_card_by_ref(&card_ref).await {
+            return true;
+        }
+        if let Some(html) = fallback_html {
+            return self.edit_card_by_ref(&card_ref, html).await;
+        }
+        false
+    }
+
+    fn allows_rich(&self, chat_id: i64) -> bool {
+        self.rich_rejected
+            .lock()
+            .map(|g| !g.contains(&chat_id))
+            .unwrap_or(true)
+    }
+
+    fn reject_rich(&self, chat_id: i64) {
+        if let Ok(mut g) = self.rich_rejected.lock() {
+            if g.len() >= 1024 {
+                g.clear();
+            }
+            g.insert(chat_id);
+        }
+    }
+
+    fn allows_ephemeral(&self, chat_id: i64) -> bool {
+        self.ephemeral_rejected
+            .lock()
+            .map(|g| !g.contains(&chat_id))
+            .unwrap_or(true)
+    }
+
+    fn reject_ephemeral(&self, chat_id: i64) {
+        if let Ok(mut g) = self.ephemeral_rejected.lock() {
+            if g.len() >= 1024 {
+                g.clear();
+            }
+            g.insert(chat_id);
+        }
+    }
+
+    /// Rich-first & Bot API 10.2 ephemeral-aware card delivery matching
+    /// `origin/v6:src/util/TelegramRichCard.ts:deliverRichCard`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn deliver_rich_card_ref(
+        &self,
+        chat_id: i64,
+        html: &str,
+        rich_html: Option<&str>,
+        rich_payload: Option<&Value>,
+        edit_ref: Option<&CardMessageRef>,
+        opts: &SendOptions,
+        compatibility: bool,
+    ) -> Result<RichCardResult, TelegramError> {
+        let rich_val = if !compatibility {
+            if let Some(p) = rich_payload {
+                Some(p.clone())
+            } else {
+                let rh = rich_html
+                    .map(str::to_string)
+                    .unwrap_or_else(|| auto_html_to_rich_html(html));
+                Some(json!({
+                    "html": format_outgoing_text(&rh, opts.raw_wechat_content),
+                    "skip_entity_detection": true,
+                }))
+            }
+        } else {
+            None
+        };
+
+        let is_group = chat_id < 0;
+        let edit_eph_id = edit_ref.and_then(|r| r.ephemeral_message_id.filter(|&id| id > 0));
+        let eph_uid = opts
+            .ephemeral_user_id
+            .or_else(|| edit_ref.and_then(|r| r.ephemeral_user_id))
+            .filter(|&u| u > 0);
+        let want_ephemeral = !compatibility
+            && is_group
+            && eph_uid.is_some()
+            && (edit_eph_id.is_some() || (edit_ref.is_none() && opts.ephemeral_user_id.is_some()))
+            && self.allows_ephemeral(chat_id);
+
+        if want_ephemeral && let Some(receiver_uid) = eph_uid {
+            if let Some(eph_id) = edit_eph_id {
+                if self.allows_rich(chat_id)
+                    && let Some(rv) = &rich_val
+                {
+                    match self
+                        .edit_ephemeral_rich_payload(chat_id, receiver_uid, eph_id, rv, opts)
+                        .await
+                    {
+                        Ok(_) => {
+                            return Ok(RichCardResult {
+                                message_id: Some(eph_id),
+                                ephemeral: true,
+                            });
+                        }
+                        Err(ref e) if is_not_modified_err(e) => {
+                            return Ok(RichCardResult {
+                                message_id: Some(eph_id),
+                                ephemeral: true,
+                            });
+                        }
+                        Err(ref e) if is_rich_rejected_err(e) => {
+                            self.reject_rich(chat_id);
+                        }
+                        Err(ref e) if is_ephemeral_rejected_err(e) => {
+                            self.reject_ephemeral(chat_id);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if self.allows_ephemeral(chat_id) {
+                    match self
+                        .edit_ephemeral_text(chat_id, receiver_uid, eph_id, html, opts)
+                        .await
+                    {
+                        Ok(_) => {
+                            return Ok(RichCardResult {
+                                message_id: Some(eph_id),
+                                ephemeral: true,
+                            });
+                        }
+                        Err(ref e) if is_not_modified_err(e) => {
+                            return Ok(RichCardResult {
+                                message_id: Some(eph_id),
+                                ephemeral: true,
+                            });
+                        }
+                        Err(ref e) if is_ephemeral_rejected_err(e) => {
+                            self.reject_ephemeral(chat_id);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            } else if edit_ref.is_none() {
+                let mut eph_opts = opts.clone();
+                eph_opts.ephemeral_user_id = Some(receiver_uid);
+                if self.allows_rich(chat_id)
+                    && let Some(rv) = &rich_val
+                {
+                    match self.send_rich_payload(chat_id, rv, &eph_opts).await {
+                        Ok(sent) => {
+                            return Ok(RichCardResult {
+                                message_id: sent.any_message_id(),
+                                ephemeral: true,
+                            });
+                        }
+                        Err(ref e) if is_rich_rejected_err(e) => {
+                            self.reject_rich(chat_id);
+                        }
+                        Err(ref e) if is_ephemeral_rejected_err(e) => {
+                            self.reject_ephemeral(chat_id);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if self.allows_ephemeral(chat_id) {
+                    match self.send_message(chat_id, html, &eph_opts).await {
+                        Ok(sent) => {
+                            return Ok(RichCardResult {
+                                message_id: sent.any_message_id(),
+                                ephemeral: true,
+                            });
+                        }
+                        Err(ref e) if is_ephemeral_rejected_err(e) => {
+                            self.reject_ephemeral(chat_id);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+
+        // Regular (non-ephemeral) delivery / edit path — strip ephemeral_user_id so fallbacks never resend it.
+        let mut regular_opts = opts.clone();
+        regular_opts.ephemeral_user_id = None;
+        let regular_edit_id = edit_ref.and_then(|r| r.message_id.filter(|&id| id > 0));
+
+        if !compatibility
+            && self.allows_rich(chat_id)
+            && let Some(rv) = &rich_val
+        {
+            if let Some(mid) = regular_edit_id {
+                match self.edit_rich_payload(chat_id, mid, rv, &regular_opts).await {
+                    Ok(_) => {
+                        return Ok(RichCardResult {
+                            message_id: Some(mid),
+                            ephemeral: false,
+                        });
+                    }
+                    Err(ref e) if is_not_modified_err(e) => {
+                        return Ok(RichCardResult {
+                            message_id: Some(mid),
+                            ephemeral: false,
+                        });
+                    }
+                    Err(ref e) if is_rich_rejected_err(e) => {
+                        self.reject_rich(chat_id);
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                match self.send_rich_payload(chat_id, rv, &regular_opts).await {
+                    Ok(sent) => {
+                        return Ok(RichCardResult {
+                            message_id: sent.any_message_id(),
+                            ephemeral: false,
+                        });
+                    }
+                    Err(ref e) if is_rich_rejected_err(e) => {
+                        self.reject_rich(chat_id);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        if let Some(mid) = regular_edit_id {
+            match self.edit_message_text(chat_id, mid, html, &regular_opts).await {
+                Ok(_) => {
+                    return Ok(RichCardResult {
+                        message_id: Some(mid),
+                        ephemeral: false,
+                    });
+                }
+                Err(ref e) if is_not_modified_err(e) => {
+                    return Ok(RichCardResult {
+                        message_id: Some(mid),
+                        ephemeral: false,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        let sent = self.send_message(chat_id, html, &regular_opts).await?;
+        Ok(RichCardResult {
+            message_id: sent.any_message_id(),
+            ephemeral: false,
+        })
+    }
+
     /// Rich-first Bot UI card delivery matching `origin/v6:src/util/TelegramRichCard.ts`.
     /// Tries `sendRichMessage` / `editMessageText({ rich_message })`, transparently falling back
     /// to standard HTML `sendMessage` / `editMessageText` if rich messages are unsupported.
@@ -538,54 +915,21 @@ impl TelegramClient {
         opts: &SendOptions,
         compatibility: bool,
     ) -> Result<i64, TelegramError> {
-        if !compatibility {
-            let rich_val = if let Some(p) = rich_payload {
-                Some(p.clone())
-            } else {
-                rich_html.map(|rh| {
-                    json!({
-                        "html": format_outgoing_text(rh, opts.raw_wechat_content),
-                        "skip_entity_detection": true,
-                    })
-                })
-            };
-            if let Some(rv) = rich_val {
-                if let Some(mid) = edit_message_id {
-                    match self.edit_rich_payload(chat_id, mid, &rv, opts).await {
-                        Ok(_) => return Ok(mid),
-                        Err(TelegramError::Api { description, .. })
-                            if description
-                                .to_ascii_lowercase()
-                                .contains("message is not modified") =>
-                        {
-                            return Ok(mid);
-                        }
-                        Err(_) => {
-                            // Fall through to HTML edit / send below.
-                        }
-                    }
-                } else if let Ok(sent) = self.send_rich_payload(chat_id, &rv, opts).await {
-                    return Ok(sent.message_id);
-                }
-            }
-        }
-        if let Some(mid) = edit_message_id {
-            match self.edit_message_text(chat_id, mid, html, opts).await {
-                Ok(_) => return Ok(mid),
-                Err(TelegramError::Api { description, .. })
-                    if description
-                        .to_ascii_lowercase()
-                        .contains("message is not modified") =>
-                {
-                    return Ok(mid);
-                }
-                Err(_) => {
-                    // Fall through to sending a fresh message if the original cannot be edited.
-                }
-            }
-        }
-        let sent = self.send_message(chat_id, html, opts).await?;
-        Ok(sent.message_id)
+        let edit_ref = edit_message_id
+            .filter(|&mid| mid > 0)
+            .map(|mid| CardMessageRef::regular(chat_id, mid));
+        let res = self
+            .deliver_rich_card_ref(
+                chat_id,
+                html,
+                rich_html,
+                rich_payload,
+                edit_ref.as_ref(),
+                opts,
+                compatibility,
+            )
+            .await?;
+        Ok(res.message_id.unwrap_or(0))
     }
 
     pub async fn send_photo(
@@ -1142,6 +1486,129 @@ fn apply_media_form_opts(
     form
 }
 
+fn apply_ephemeral_opt(body: &mut Value, chat_id: i64, opts: &SendOptions) {
+    if chat_id < 0
+        && let Some(uid) = opts.ephemeral_user_id
+        && uid > 0
+    {
+        body["ephemeral_message_parameters"] = json!({
+            "receiver_user_id": uid
+        });
+    }
+}
+
+fn is_not_modified_err(err: &TelegramError) -> bool {
+    matches!(
+        err,
+        TelegramError::Api { code: 400, description }
+            if description.to_ascii_lowercase().contains("message is not modified")
+    )
+}
+
+fn is_rich_rejected_err(err: &TelegramError) -> bool {
+    match err {
+        TelegramError::RichUnsupported { .. } => true,
+        TelegramError::Api { code, description } => {
+            let lower = description.to_ascii_lowercase();
+            if *code == 404 {
+                return lower == "not found"
+                    || lower.contains("sendrichmessage")
+                    || lower.contains("unknown method")
+                    || lower.contains("unsupported method");
+            }
+            *code == 400
+                && (lower.contains("text is empty")
+                    || lower.contains("text is required")
+                    || lower.contains("text must be non-empty")
+                    || ((lower.contains("rich_message")
+                        || lower.contains("rich message")
+                        || lower.contains("inputrichmessage"))
+                        && (lower.contains("invalid")
+                            || lower.contains("unsupported")
+                            || lower.contains("not supported")
+                            || lower.contains("parse")
+                            || lower.contains("required")
+                            || lower.contains("not allowed"))))
+        }
+        _ => false,
+    }
+}
+
+fn is_ephemeral_rejected_err(err: &TelegramError) -> bool {
+    match err {
+        TelegramError::Api { code, description } => {
+            let lower = description.to_ascii_lowercase();
+            if *code == 404 {
+                return lower == "not found"
+                    || lower.contains("ephemeral")
+                    || lower.contains("unknown method")
+                    || lower.contains("unsupported method");
+            }
+            *code == 400
+                && (lower.contains("ephemeral")
+                    || lower.contains("receiver_user_id")
+                    || lower.contains("offline")
+                    || lower.contains("not supported")
+                    || lower.contains("unsupported")
+                    || lower.contains("unknown field"))
+        }
+        _ => false,
+    }
+}
+
+fn auto_html_to_rich_html(html: &str) -> String {
+    let normalized = html.replace("\r\n", "\n").replace('\r', "\n");
+    let parts: Vec<&str> = normalized
+        .trim()
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut blocks = Vec::with_capacity(parts.len());
+    for (idx, chunk) in parts.iter().enumerate() {
+        let lower = chunk.to_ascii_lowercase();
+        if lower.starts_with("<blockquote") && lower.ends_with("</blockquote>") {
+            blocks.push(chunk.replace('\n', "<br>"));
+        } else if idx == 0 && !chunk.contains('\n') && is_auto_rich_heading(chunk) {
+            blocks.push(format!("<h4>{chunk}</h4>"));
+        } else if idx + 1 == parts.len()
+            && parts.len() > 1
+            && !chunk.contains('\n')
+            && chunk.starts_with("<i>")
+            && chunk.ends_with("</i>")
+            && chunk.len() > 7
+        {
+            blocks.push(format!("<footer>{}</footer>", &chunk[3..chunk.len() - 4]));
+        } else {
+            blocks.push(format!("<p>{}</p>", chunk.replace('\n', "<br>")));
+        }
+    }
+    blocks.join("\n")
+}
+
+fn is_auto_rich_heading(chunk: &str) -> bool {
+    let Some(rest) = chunk.strip_prefix("<b>") else {
+        return false;
+    };
+    let Some((inner, tail)) = rest.split_once("</b>") else {
+        return false;
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(after_dot) = tail.strip_prefix('·').map(str::trim) else {
+        return false;
+    };
+    (after_dot.starts_with("<i>") && after_dot.ends_with("</i>") && after_dot.len() > 7)
+        || (after_dot.starts_with("<code>")
+            && after_dot.ends_with("</code>")
+            && after_dot.len() > 13)
+}
+
 fn is_rich_unsupported(code: i64, desc: &str) -> bool {
     let lower = desc.to_ascii_lowercase();
     code == 404
@@ -1232,6 +1699,39 @@ mod tests {
                 true
             ),
             json!({ "is_disabled": true })
+        );
+    }
+
+    #[test]
+    fn ephemeral_card_ref_and_auto_rich_html_match_v6() {
+        let eph_msg: TgMessage = serde_json::from_value(json!({
+            "ephemeral_message_id": 999,
+            "is_ephemeral": true,
+            "receiver_user": { "id": 777, "is_bot": false, "first_name": "Alice" },
+            "chat": { "id": -10012345, "type": "supergroup" },
+            "date": 1700000000
+        }))
+        .unwrap();
+        assert_eq!(eph_msg.effective_ephemeral_id(), Some(999));
+        let card_ref = eph_msg.card_ref(Some(111));
+        assert!(card_ref.is_ephemeral());
+        assert_eq!(card_ref.ephemeral_message_id, Some(999));
+        assert_eq!(card_ref.ephemeral_user_id, Some(777));
+        assert_eq!(card_ref.message_id, None);
+
+        let reg_msg: TgMessage = serde_json::from_value(json!({
+            "message_id": 42,
+            "chat": { "id": -10012345, "type": "supergroup" },
+            "date": 1700000000
+        }))
+        .unwrap();
+        let reg_ref = reg_msg.card_ref(Some(111));
+        assert!(!reg_ref.is_ephemeral());
+        assert_eq!(reg_ref.message_id, Some(42));
+
+        assert_eq!(
+            auto_html_to_rich_html("<b>标题</b> · <code>详情</code>\n\n正文\n第二行\n\n<i>页脚</i>"),
+            "<h4><b>标题</b> · <code>详情</code></h4>\n<p>正文<br>第二行</p>\n<footer>页脚</footer>"
         );
     }
 }
