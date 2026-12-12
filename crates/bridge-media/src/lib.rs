@@ -68,6 +68,43 @@ pub fn prepare_record_preview_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+/// Normalizes a downloaded WeChat avatar into a clean RGB JPEG suitable for Telegram `EditChatPhoto`
+/// (ensures dimensions are within Telegram's 160..=640px safe range).
+pub fn prepare_group_avatar_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(raw).context("failed to decode avatar image")?;
+    let resized = if img.width() > 640 || img.height() > 640 {
+        img.resize(640, 640, FilterType::Triangle)
+    } else if img.width() < 160 || img.height() < 160 {
+        img.resize_exact(320, 320, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = resized.to_rgb8();
+    let mut out = Cursor::new(Vec::new());
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 90);
+    enc.encode(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        ColorType::Rgb8.into(),
+    )?;
+    Ok(out.into_inner())
+}
+
+/// Upgrades a WeChat `wx.qlogo.cn` thumbnail avatar URL (`/132`, `/96`, `/64`, `/46`) to `/0`
+/// for full-resolution Telegram group photos (parity with `origin/v6:largeGroupAvatarURL`).
+pub fn large_wechat_avatar_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.contains("qlogo.cn/") {
+        for suffix in ["/132", "/96", "/64", "/46"] {
+            if let Some(prefix) = trimmed.strip_suffix(suffix) {
+                return format!("{prefix}/0");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Computes a 64-bit perceptual difference hash (dHash) of an avatar image so
 /// unchanged avatars skip redundant Telegram `EditChatPhoto` / `EditPhoto` calls.
 pub fn compute_avatar_dhash(raw: &[u8]) -> Result<String> {

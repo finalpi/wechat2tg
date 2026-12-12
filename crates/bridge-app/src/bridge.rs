@@ -16,8 +16,9 @@ use bridge_core::{
     split_telegram_html,
 };
 use bridge_media::{
-    MediaConverter, compute_avatar_dhash, dhash_distance, pad_small_image_for_wechat,
-    prepare_record_preview_jpeg, render_qr_png,
+    MediaConverter, compute_avatar_dhash, dhash_distance, large_wechat_avatar_url,
+    pad_small_image_for_wechat, prepare_group_avatar_jpeg, prepare_record_preview_jpeg,
+    render_qr_png,
 };
 use bridge_storage::{BridgeStore, NewOutboxItem};
 use bridge_webui::{WebUiEvent, WebUiState};
@@ -1969,35 +1970,9 @@ impl Bridge {
                             let _ = um.add_chat_to_folder(chat_id).await;
                         });
                     }
-                    if self.cfg.auto_sync_group_meta && !avatar_url.is_empty() {
-                        let um = user_mtp.clone();
-                        let wx = self.wx.clone();
-                        let store = Arc::clone(&self.store);
-                        let tg = self.tg.clone();
-                        let delete_notices = self.runtime_cfg.read().await.delete_avatar_notices;
-                        let mut binding_bg = binding.clone();
-                        tokio::spawn(async move {
-                            if let Ok(bytes) = wx.download_url_bytes(&avatar_url).await {
-                                let new_dhash = compute_avatar_dhash(&bytes).unwrap_or_default();
-                                let unchanged = !new_dhash.is_empty()
-                                    && !binding_bg.avatar_hash.is_empty()
-                                    && dhash_distance(&binding_bg.avatar_hash, &new_dhash)
-                                        .is_some_and(|d| d <= 4);
-                                if !unchanged
-                                    && let Ok(notice_ids) = um.update_group_avatar(chat_id, bytes).await
-                                {
-                                    if !new_dhash.is_empty() {
-                                        binding_bg.avatar_hash = new_dhash;
-                                        let _ = store.upsert_binding(&binding_bg).await;
-                                    }
-                                    if delete_notices {
-                                        for nid in notice_ids {
-                                            let _ = tg.delete_message(chat_id, i64::from(nid)).await;
-                                        }
-                                    }
-                                }
-                            }
-                        });
+                    if self.cfg.auto_sync_group_meta {
+                        self.spawn_sync_group_avatar(user_mtp.clone(), binding.clone(), avatar_url)
+                            .await;
                     }
                     return Ok(Some(binding));
                 }
@@ -2025,6 +2000,78 @@ impl Bridge {
         };
         self.store.upsert_binding(&binding).await?;
         Ok(Some(binding))
+    }
+
+    /// Downloads the WeChat contact/room avatar (upgrading to `/0` full-res and fetching from
+    /// WeChat if uncached), normalizes to RGB JPEG, uploads to Telegram via `EditChatPhoto`,
+    /// stores its dHash, and optionally cleans up the service notice.
+    pub(crate) async fn spawn_sync_group_avatar(
+        &self,
+        user_mtp: UserMtprotoClient,
+        mut binding: Binding,
+        avatar_url: String,
+    ) {
+        let wx = self.wx.clone();
+        let store = Arc::clone(&self.store);
+        let tg = self.tg.clone();
+        let self_wxid = self.active_wxid().await.unwrap_or_default();
+        let delete_notices = binding.is_room || self.runtime_cfg.read().await.delete_avatar_notices;
+        tokio::spawn(async move {
+            let mut url = avatar_url;
+            if url.trim().is_empty()
+                && !self_wxid.is_empty()
+                && let Ok((contacts, rooms)) = wx
+                    .get_contact_details(&self_wxid, std::slice::from_ref(&binding.wxid))
+                    .await
+            {
+                if let Some(r) = rooms.into_iter().next() {
+                    url = r.avatar_url.clone();
+                    let _ = store.upsert_room(&r).await;
+                } else if let Some(c) = contacts.into_iter().next() {
+                    url = c.avatar_url.clone();
+                    let _ = store.upsert_contact(&c).await;
+                }
+            }
+            if url.trim().is_empty() {
+                return;
+            }
+            let hi_res = large_wechat_avatar_url(&url);
+            let raw = match wx.download_url_bytes(&hi_res).await {
+                Ok(b) if !b.is_empty() => b,
+                _ => match wx.download_url_bytes(&url).await {
+                    Ok(b) if !b.is_empty() => b,
+                    Err(err) => {
+                        warn!(wxid = %binding.wxid, %err, "failed to download WeChat group avatar");
+                        return;
+                    }
+                    _ => return,
+                },
+            };
+            let jpeg = prepare_group_avatar_jpeg(&raw).unwrap_or(raw);
+            let new_dhash = compute_avatar_dhash(&jpeg).unwrap_or_default();
+            let unchanged = !new_dhash.is_empty()
+                && !binding.avatar_hash.is_empty()
+                && dhash_distance(&binding.avatar_hash, &new_dhash).is_some_and(|d| d <= 4);
+            if unchanged {
+                return;
+            }
+            match user_mtp.update_group_avatar(binding.tg_chat_id, jpeg).await {
+                Ok(notice_ids) => {
+                    if !new_dhash.is_empty() {
+                        binding.avatar_hash = new_dhash;
+                        let _ = store.upsert_binding(&binding).await;
+                    }
+                    if delete_notices {
+                        for nid in notice_ids {
+                            let _ = tg.delete_message(binding.tg_chat_id, i64::from(nid)).await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(chat_id = binding.tg_chat_id, wxid = %binding.wxid, %err, "failed to set Telegram group avatar");
+                }
+            }
+        });
     }
 
     pub(crate) async fn conversation_meta(&self, wxid: &str, is_room: bool) -> (String, String) {
@@ -5098,14 +5145,13 @@ impl Bridge {
                                 if self.cfg.auto_organize_folder {
                                     let _ = u.add_chat_to_folder(chat_id).await;
                                 }
-                                if self.cfg.auto_sync_group_meta && !avatar_url.is_empty() {
-                                    let um = u.clone();
-                                    let wx = self.wx.clone();
-                                    tokio::spawn(async move {
-                                        if let Ok(bytes) = wx.download_url_bytes(&avatar_url).await {
-                                            let _ = um.update_group_avatar(chat_id, bytes).await;
-                                        }
-                                    });
+                                if self.cfg.auto_sync_group_meta {
+                                    self.spawn_sync_group_avatar(
+                                        u.clone(),
+                                        binding.clone(),
+                                        avatar_url,
+                                    )
+                                    .await;
                                 }
                                 let jump_kb = self
                                     .build_chat_jump_url(chat_id, None)

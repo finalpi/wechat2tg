@@ -532,7 +532,7 @@ impl UserMtprotoClient {
         let mut cursor = Cursor::new(png_bytes);
         let uploaded = self
             .client
-            .upload_stream(&mut cursor, size, "avatar.png".to_string())
+            .upload_stream(&mut cursor, size, "avatar.jpg".to_string())
             .await
             .map_err(|e| anyhow!("avatar upload_stream failed: {e}"))?;
 
@@ -564,9 +564,13 @@ impl UserMtprotoClient {
         };
 
         match result {
-            Ok(updates) => Ok(extract_service_notice_ids(&updates)),
+            Ok(updates) => {
+                info!(chat_id, bytes = size, "updated Telegram group avatar");
+                Ok(extract_service_notice_ids(&updates))
+            }
             Err(err) => {
                 self.record_flood_wait(&err).await;
+                warn!(chat_id, %err, "update_group_avatar failed");
                 Err(anyhow!("update_group_avatar failed: {err}"))
             }
         }

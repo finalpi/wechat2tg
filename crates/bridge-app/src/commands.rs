@@ -658,37 +658,32 @@ impl Bridge {
                                     .await
                                 {
                                     Ok(chat_id) => {
-                                        let _ = self
-                                            .store
-                                            .upsert_binding(&Binding {
-                                                wxid: item.action.clone(),
-                                                tg_chat_id: chat_id,
-                                                tg_topic_id: None,
-                                                title: item.remark.clone(),
-                                                is_room,
-                                                enabled: true,
-                                                forward_others: false,
-                                                avatar_hash: String::new(),
-                                                updated_at: Utc::now().timestamp(),
-                                            })
-                                            .await;
+                                        let binding = Binding {
+                                            wxid: item.action.clone(),
+                                            tg_chat_id: chat_id,
+                                            tg_topic_id: None,
+                                            title: item.remark.clone(),
+                                            is_room,
+                                            enabled: true,
+                                            forward_others: false,
+                                            avatar_hash: String::new(),
+                                            updated_at: Utc::now().timestamp(),
+                                        };
+                                        let _ = self.store.upsert_binding(&binding).await;
                                         // Place into WeChat folder immediately (matching origin/v6 TelegramGroupOperateService).
                                         if self.cfg.auto_organize_folder {
                                             let _ = u.add_chat_to_folder(chat_id).await;
                                         }
-                                        // Best-effort avatar sync without delaying the jump link.
+                                        // Sync full-res JPEG group avatar + cleanup notice without blocking the jump link.
                                         if self.cfg.auto_sync_group_meta {
                                             let (_, avatar_url) =
                                                 self.conversation_meta(&item.action, is_room).await;
-                                            if !avatar_url.is_empty() {
-                                                let um = u.clone();
-                                                let wx = self.wx.clone();
-                                                tokio::spawn(async move {
-                                                    if let Ok(bytes) = wx.download_url_bytes(&avatar_url).await {
-                                                        let _ = um.update_group_avatar(chat_id, bytes).await;
-                                                    }
-                                                });
-                                            }
+                                            self.spawn_sync_group_avatar(
+                                                u.clone(),
+                                                binding,
+                                                avatar_url,
+                                            )
+                                            .await;
                                         }
                                         if let Some(url) = self.build_chat_jump_url(chat_id, None).await {
                                             kb_rows.push(vec![
