@@ -19,6 +19,7 @@ export const BOT_DATABASE_ERRORS:Record<string,string> = {
     BOT_PG_STORES_MIGRATION_REQUIRED:'Bot 主库已使用 PostgreSQL，但历史与业务流水仍在 SQLite。请停止 Bot 并运行 node dist/settings-cli.js --migrate-postgres-stores。',
     BOT_PG_TARGET_NOT_EMPTY:'请使用专用的空 Bot PostgreSQL 数据库，不要与 wx2tg-server 共用数据库。',
     BOT_PG_NO_SQLITE_SOURCE:'未找到要迁移的 storage/db/wx2tg.db。',
+    ENGINE_CONSUMER_LOCKED:'检测到另一个 wechat2tg (v6 或 Rust) 实例正在占用当前存储目录，请先停止旧容器后再启动。',
 }
 
 export function databaseErrorHint(error:{code?:string}|undefined):string|undefined {
