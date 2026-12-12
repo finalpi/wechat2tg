@@ -37,6 +37,18 @@ async fn setup() -> Result<(Arc<WebUiState>, Arc<AtomicUsize>, Client)> {
         })
         .await?;
     store
+        .upsert_contact(&Contact {
+            wxid: "target".into(),
+            nickname: "Target".into(),
+            remark: String::new(),
+            alias: String::new(),
+            avatar_url: String::new(),
+            verify_flag: Some(0),
+            kind: ContactKind::Personal,
+            updated_at: 0,
+        })
+        .await?;
+    store
         .set_app_setting("mcp-token", "write-mcp-test-token")
         .await?;
     store

@@ -7,6 +7,7 @@ const publicFiles = [
   'index.html',
   'manifest.webmanifest',
   'favicon.svg',
+  'theme-init.js',
   'icons/icon-192.png',
   'icons/icon-512.png',
   'icons/maskable-512.png',

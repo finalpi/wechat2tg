@@ -55,6 +55,45 @@ impl Bridge {
         Ok(())
     }
 
+    /// Resolves whether WeChat emoji fallback should use image links (`v6` parity):
+    /// `TELEGRAM_EMOJI_FALLBACK=text` (env or DB) is a hard disable; otherwise requires
+    /// Resolves whether `.webp` fallback links are enabled for WeChat custom emojis.
+    /// Matches `v6:TelegramPresentation.ts:15-21`: controlled by `TELEGRAM_EMOJI_FALLBACK != "text"`
+    /// (independent of `emojiPicture`, which defaults to `false`).
+    pub(crate) async fn resolve_emoji_fallback_links(&self) -> bool {
+        if let Ok(env_val) = std::env::var("TELEGRAM_EMOJI_FALLBACK")
+            && !env_val.trim().is_empty()
+        {
+            return !env_val.trim().eq_ignore_ascii_case("text");
+        }
+        if let Some(db_val) =
+            bridge_webui::v6_setting(self.store.as_ref(), "TELEGRAM_EMOJI_FALLBACK")
+                .await
+                .ok()
+                .flatten()
+            && !db_val.trim().is_empty()
+        {
+            return !db_val.trim().eq_ignore_ascii_case("text");
+        }
+        bridge_core::emoji_fallback_links_enabled()
+    }
+
+    /// Resolves whether `<tg-emoji>` should be used for `chat_id` without ever overriding an
+    /// explicit per-chat rejection (preventing infinite reject/edit loops in boosted supergroups).
+    pub(crate) async fn effective_custom_emoji_for_chat(&self, chat_id: i64, allowed: bool) -> bool {
+        if !allowed || self.tg.is_custom_emoji_rejected(chat_id) {
+            return false;
+        }
+        if self.tg.is_custom_emoji_confirmed(chat_id) {
+            return true;
+        }
+        let owner = self.owner_id();
+        if owner > 0 && owner != chat_id && self.tg.is_custom_emoji_rejected(owner) {
+            return self.tg.is_supergroup_custom_emoji_allowed(chat_id).await;
+        }
+        true
+    }
+
     /// A stored checkpoint freezes all text, including the markup and emoji
     /// fallback decision, before the first network call. Only unsent suffixes
     /// are eligible for retry. Never repeat the first request after a timeout.
@@ -66,15 +105,10 @@ impl Bridge {
         custom: bool,
     ) -> Result<TgMessage, TelegramError> {
         let key = checkpoint_key(item.id);
-        let emoji_picture = self.runtime_cfg.read().await.emoji_picture;
-        let db_fallback_links = bridge_webui::v6_setting(self.store.as_ref(), "TELEGRAM_EMOJI_FALLBACK")
-            .await
-            .ok()
-            .flatten()
-            .map(|v| !v.trim().eq_ignore_ascii_case("text"))
-            .unwrap_or_else(bridge_core::emoji_fallback_links_enabled);
-        let fallback_links = emoji_picture || db_fallback_links;
-        let effective_custom = custom && !self.tg.is_custom_emoji_rejected(item.tg_chat_id);
+        let fallback_links = self.resolve_emoji_fallback_links().await;
+        let effective_custom = self
+            .effective_custom_emoji_for_chat(item.tg_chat_id, custom)
+            .await;
         let stored = self.store.get_kv(&key).await.map_err(preparation)?;
         let (chunks, mut receipts): (Vec<String>, Vec<i64>) = match stored.filter(|s| !s.is_empty())
         {
@@ -85,7 +119,7 @@ impl Bridge {
                         html,
                         effective_custom,
                         fallback_links,
-                        Some(4096),
+                        None,
                     )
                 } else {
                     html.to_string()
@@ -117,11 +151,19 @@ impl Bridge {
             }
             let result = self.tg.send_message(item.tg_chat_id, part, &options).await;
             let sent = match result {
-                Err(TelegramError::Api { code: 400, .. }) if part.contains("<tg-emoji") => {
-                    self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
-                    let cache_json = self.tg.export_custom_emoji_cache().to_string();
-                    let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                    let fallback = bridge_core::render_wechat_emoji_fallback_html(part, fallback_links);
+                Err(ref err @ TelegramError::Api { code: 400, .. })
+                    if part.contains("<tg-emoji") =>
+                {
+                    if telegram::is_custom_emoji_rejected_err(err) {
+                        self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
+                        let cache_json = self.tg.export_custom_emoji_cache().to_string();
+                        let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
+                    }
+                    let mut fallback =
+                        bridge_core::render_wechat_emoji_fallback_html(part, fallback_links);
+                    if bridge_core::visible_utf16_len(&fallback) > 4096 {
+                        fallback = bridge_core::strip_telegram_custom_emoji(part);
+                    }
                     match self
                         .tg
                         .send_message(item.tg_chat_id, &fallback, &options)
@@ -151,8 +193,11 @@ impl Bridge {
                     if self.tg.observe_custom_emoji_result(item.tg_chat_id, part, &msg) {
                         let cache_json = self.tg.export_custom_emoji_cache().to_string();
                         let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                        let fallback =
+                        let mut fallback =
                             bridge_core::render_wechat_emoji_fallback_html(part, fallback_links);
+                        if bridge_core::visible_utf16_len(&fallback) > 4096 {
+                            fallback = bridge_core::strip_telegram_custom_emoji(part);
+                        }
                         if fallback != *part {
                             let _ = self
                                 .tg

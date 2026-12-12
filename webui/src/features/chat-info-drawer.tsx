@@ -29,18 +29,34 @@ export function ChatInfoDrawer({
   const [info, setInfo] = useState<RoomManagementInfo | null>(null)
   const [members, setMembers] = useState<Member[]>([])
   const [loading, setLoading] = useState(false)
+  const [refreshTick, setRefreshTick] = useState(0)
+
+  const isManageableGroup = contact.kind === 'group' && contact.wxId.endsWith('@chatroom')
+  const isDeletableFriend = contact.kind === 'contact'
+    && !contact.wxId.endsWith('@chatroom')
+    && !contact.wxId.startsWith('gh_')
+    && !['official', 'service'].includes(contact.category || '')
+    && !['filehelper', 'weixin', 'fmessage', 'medianote', 'floatbottle', 'qmessage', 'qqmail'].includes(contact.wxId)
+  const canManage = isManageableGroup || isDeletableFriend
 
   useEffect(() => {
-    if (contact.kind !== 'group') {
+    if (!isManageableGroup) {
       setInfo(null)
       setMembers([])
+      setLoading(false)
       return
     }
     const controller = new AbortController()
     setLoading(true)
     Promise.all([
-      messagesApi.groupInfo(token, contact.wxId, controller.signal).catch(() => null),
-      messagesApi.members(token, contact.wxId, '', 0, false, controller.signal).catch(() => null),
+      messagesApi.groupInfo(token, contact.wxId, controller.signal).catch(err => {
+        if (!controller.signal.aborted) onAuthError(err)
+        return null
+      }),
+      messagesApi.members(token, contact.wxId, '', 0, refreshTick > 0, controller.signal).catch(err => {
+        if (!controller.signal.aborted) onAuthError(err)
+        return null
+      }),
     ])
       .then(([roomInfo, memberPage]) => {
         if (controller.signal.aborted) return
@@ -51,7 +67,7 @@ export function ChatInfoDrawer({
         if (!controller.signal.aborted) setLoading(false)
       })
     return () => controller.abort()
-  }, [token, contact.wxId, contact.kind])
+  }, [token, contact.wxId, isManageableGroup, refreshTick, onAuthError])
 
   return (
     <aside
@@ -96,7 +112,7 @@ export function ChatInfoDrawer({
         </div>
 
         {/* Group Announcement */}
-        {contact.kind === 'group' && (
+        {isManageableGroup && (
           <div className="flex flex-col gap-2 rounded-xl border border-border/70 bg-background/45 p-3">
             <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
               <Megaphone className="size-3.5" />
@@ -109,7 +125,7 @@ export function ChatInfoDrawer({
         )}
 
         {/* Group Member Grid */}
-        {contact.kind === 'group' && (
+        {isManageableGroup && (
           <div className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3">
             <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
               <span className="flex items-center gap-1.5">
@@ -145,20 +161,23 @@ export function ChatInfoDrawer({
         )}
 
         {/* Full Management Dialog Entry */}
-        <div className="flex items-center justify-between rounded-xl border border-border/70 bg-background/45 px-3 py-2.5">
-          <span className="text-xs text-muted-foreground">
-            {contact.kind === 'group' ? '管理群名称、公告与成员' : '联系人管理'}
-          </span>
-          <ChatInfoDialog
-            token={token}
-            contact={contact}
-            online={online}
-            demo={demo}
-            onRenamed={newName => onRenamed?.(contact.wxId, newName)}
-            onRemoved={() => onRemoved?.(contact.wxId)}
-            onAuthError={onAuthError}
-          />
-        </div>
+        {canManage && (
+          <div className="flex items-center justify-between rounded-xl border border-border/70 bg-background/45 px-3 py-2.5">
+            <span className="text-xs text-muted-foreground">
+              {isManageableGroup ? '管理群名称、公告与成员' : '联系人管理'}
+            </span>
+            <ChatInfoDialog
+              token={token}
+              contact={contact}
+              online={online}
+              demo={demo}
+              onRenamed={newName => onRenamed?.(contact.wxId, newName)}
+              onRemoved={() => onRemoved?.(contact.wxId)}
+              onChanged={() => setRefreshTick(t => t + 1)}
+              onAuthError={onAuthError}
+            />
+          </div>
+        )}
       </div>
     </aside>
   )

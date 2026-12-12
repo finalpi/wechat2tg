@@ -239,13 +239,20 @@ impl WechatPadClient {
             }
             // Only fall back after an explicit rejection. A network timeout may have
             // occurred after WeChat accepted the original request.
-            let res = self
+            let http_resp = self
                 .http
                 .post(self.url(path))
                 .timeout(Duration::from_secs(20))
                 .json(&body)
                 .send()
-                .await?
+                .await?;
+            if matches!(http_resp.status().as_u16(), 404 | 405) {
+                if mode == "invited" {
+                    bail!("endpointUnsupported: {path}");
+                }
+                continue;
+            }
+            let res = http_resp
                 .error_for_status()?
                 .json::<ApiResponse<Value>>()
                 .await?;

@@ -161,6 +161,24 @@ pub(crate) fn help_for(lang: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
+fn mode_short(mode: &str, en: bool) -> &'static str {
+    if en {
+        match mode {
+            "official_only" => "Official Topics",
+            "categorized" => "3 Forums",
+            "unified" => "1 Forum",
+            _ => "Groups",
+        }
+    } else {
+        match mode {
+            "official_only" => "仅公众号话题",
+            "categorized" => "分类 3 群",
+            "unified" => "单一总群",
+            _ => "独立群模式",
+        }
+    }
+}
+
 fn mode_display(mode: &str, en: bool) -> &'static str {
     match mode {
         "official_only" => {
@@ -411,10 +429,17 @@ impl Bridge {
         } else {
             "2 步完成初始化配置"
         };
-        let footer = if en {
-            "Default uses standalone private groups. Tap below to review preferences and sign in (custom topic modes are optional in /forum)."
+        let owner_bound = self.owner_id() > 0;
+        let footer = if owner_bound {
+            if en {
+                "Default uses standalone private groups. Tap below to review preferences and sign in (custom topic modes are optional in /forum)."
+            } else {
+                "默认采用独立私人群组模式，点击下方调整常用偏好并登录账号（话题模式可随时按需在 /forum 自定义开启）。"
+            }
+        } else if en {
+            "Starting setup binds you as the sole owner of this bot."
         } else {
-            "默认采用独立私人群组模式，点击下方调整常用偏好并登录账号（话题模式可随时按需在 /forum 自定义开启）。"
+            "点击「开始初始化向导」即绑定你为本机器人管理员。"
         };
         let rich_html = bridge_core::build_rich_table_card_html(
             &rows,
@@ -767,10 +792,8 @@ impl Bridge {
                 .await;
             return true;
         }
-        if self.owner_id() == 0 && msg.chat.id > 0 {
-            self.claim_owner(msg.chat.id).await;
-        }
-        if msg.chat.id != self.owner_id() {
+        let owner = self.owner_id();
+        if owner > 0 && msg.chat.id != owner {
             let notice = if en {
                 "This bot is already bound to another owner."
             } else {
@@ -787,7 +810,9 @@ impl Bridge {
             None => false,
         };
         let wx_ok = self.active_wxid().await.is_some();
-        self.refresh_mini_app_menu(msg.chat.id).await;
+        if owner > 0 {
+            self.refresh_mini_app_menu(msg.chat.id).await;
+        }
         let (html, rich_html, kb) = if tg_ok && wx_ok {
             self.render_status_dashboard(&cfg).await
         } else {
@@ -835,17 +860,37 @@ impl Bridge {
         cb: &TgCallbackQuery,
         action: &str,
     ) {
-        let Some(m) = cb
-            .message
-            .as_ref()
-            .filter(|m| m.chat.id == self.owner_id())
-        else {
+        let en_now = self.runtime_cfg.read().await.language.starts_with("en");
+        let owner = self.owner_id();
+        let Some(m) = cb.message.as_ref().filter(|m| {
+            m.chat.kind == "private"
+                && (owner == 0 || (m.chat.id == owner && cb.from.id == owner))
+        }) else {
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("仅机器人管理员可操作。"), true)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en_now {
+                        "Only the bot owner can operate this."
+                    } else {
+                        "仅机器人管理员可操作。"
+                    }),
+                    true,
+                )
                 .await;
             return;
         };
+        // Explicit onboarding actions claim owner if unbound (`v6:TelegramOnboardingHandler.ts:73-82`).
+        let should_claim = matches!(
+            action,
+            "start" | "step:1" | "step:2" | "step:3" | "login:tg" | "login:wx" | "done"
+        ) || action.starts_with("mode:")
+            || action.starts_with("quickmode:")
+            || action.starts_with("tog:");
+        if should_claim && owner == 0 && m.chat.id > 0 {
+            self.claim_owner(m.chat.id).await;
+            self.refresh_mini_app_menu(m.chat.id).await;
+        }
         let card_ref = m.card_ref(Some(cb.from.id));
         let compat = self.compatible_display(m.chat.id).await || !self.cfg.rich_messages_enabled;
         if action == "close" {
@@ -1098,14 +1143,14 @@ impl Bridge {
                 .await;
             let toast = if is_quick {
                 if en {
-                    format!("Mode saved: {}", mode_display(&effective, true))
+                    format!("Mode saved: {}", mode_short(&effective, true))
                 } else {
-                    format!("已设为{}", mode_display(&effective, false))
+                    format!("已设为{}", mode_short(&effective, false))
                 }
             } else if en {
-                format!("Selected {}", mode_display(&effective, true))
+                format!("Selected {}", mode_short(&effective, true))
             } else {
-                format!("已选择{}", mode_display(&effective, false))
+                format!("已选择{}", mode_short(&effective, false))
             };
             let _ = self.tg.answer_callback_query(&cb.id, Some(&toast), false).await;
             return;
@@ -1190,13 +1235,17 @@ impl Bridge {
                 )
                 .await;
             if let Err(e) = self.start_qr_login(m.chat.id).await {
+                let err_msg = if en {
+                    format!(
+                        "Failed to get login QR code: {}",
+                        escape_html(&e.to_string())
+                    )
+                } else {
+                    format!("获取登录二维码失败：{}", escape_html(&e.to_string()))
+                };
                 let _ = self
                     .tg
-                    .send_message(
-                        m.chat.id,
-                        &format!("获取登录二维码失败：{}", escape_html(&e.to_string())),
-                        &SendOptions::default(),
-                    )
+                    .send_message(m.chat.id, &err_msg, &SendOptions::default())
                     .await;
             }
             return;

@@ -1,5 +1,6 @@
 mod settings;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -8,8 +9,25 @@ use bridge_storage::BridgeStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 pub use settings::{McpSettings, valid_token};
+use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use wechat_pad::WechatPadClient;
+
+struct MaybePeerAddr(Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybePeerAddr {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0),
+        ))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum McpScope {
@@ -71,13 +89,20 @@ impl McpState {
 /// Zero Telegram dependencies — works in both standalone `wechat-webui` and full `wechat2tg-rs`.
 pub fn build_mcp_router(state: Arc<McpState>) -> Router {
     Router::new()
-        .route("/mcp", post(handle_mcp_rpc).get(mcp_method_not_allowed))
+        .route("/mcp", post(handle_mcp_rpc).fallback(mcp_method_not_allowed))
         .route("/mcp/media/{id}", get(download))
         .route("/mcp/media", post(upload))
         .with_state(state)
 }
 
-async fn mcp_method_not_allowed() -> Response {
+async fn mcp_method_not_allowed(
+    State(state): State<Arc<McpState>>,
+    MaybePeerAddr(peer): MaybePeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authenticate(&state, &headers, peer.as_ref()).await {
+        return resp;
+    }
     (
         StatusCode::METHOD_NOT_ALLOWED,
         Json(json!({ "error": "methodNotAllowed" })),
@@ -97,11 +122,12 @@ struct JsonRpcReq {
 
 async fn handle_mcp_rpc(
     State(state): State<Arc<McpState>>,
+    MaybePeerAddr(peer): MaybePeerAddr,
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    // Enforce disabled / Origin / rate-limit / Bearer auth BEFORE reading or parsing body (`v6:mcp/http.ts:51-72`).
-    let scope = match authenticate(&state, &headers, &None).await {
+    // Enforce disabled / Origin / Bearer auth / failed-auth rate-limit BEFORE reading body (`v6:mcp/http.ts:51-72`).
+    let scope = match authenticate(&state, &headers, peer.as_ref()).await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -117,19 +143,18 @@ async fn handle_mcp_rpc(
     };
     let req: JsonRpcReq = match serde_json::from_slice(&raw) {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": { "code": -32700, "message": format!("parse error: {e}") }
-                })),
+                Json(json!({ "error": "invalidJson" })),
             )
                 .into_response();
         }
     };
     let id = req.id.clone().unwrap_or(Value::Null);
+    if req.method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
+    }
     match req.method.as_str() {
         "initialize" => Json(json!({
             "jsonrpc": "2.0",
@@ -146,7 +171,6 @@ async fn handle_mcp_rpc(
             }
         }))
         .into_response(),
-        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         "ping" => Json(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -415,11 +439,12 @@ struct UploadParams {
 
 async fn upload(
     State(state): State<Arc<McpState>>,
+    MaybePeerAddr(peer): MaybePeerAddr,
     headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<UploadParams>,
     body: axum::body::Body,
 ) -> Response {
-    match authenticate(&state, &headers, &None).await {
+    match authenticate(&state, &headers, peer.as_ref()).await {
         Ok(McpScope::ReadWrite) => {}
         Ok(McpScope::ReadOnly) => {
             return (
@@ -456,10 +481,11 @@ async fn upload(
 
 async fn download(
     State(state): State<Arc<McpState>>,
+    MaybePeerAddr(peer): MaybePeerAddr,
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    if let Err(resp) = authenticate(&state, &headers, &None).await {
+    if let Err(resp) = authenticate(&state, &headers, peer.as_ref()).await {
         return resp;
     }
     match &state.center {
@@ -470,11 +496,17 @@ async fn download(
 async fn authenticate(
     state: &McpState,
     headers: &HeaderMap,
-    id: &Option<Value>,
+    peer: Option<&SocketAddr>,
 ) -> Result<McpScope, Response> {
     let mut cfg = McpSettings::read_or_init(state.store.as_ref(), state.center.is_some())
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "mcpUnavailable" })),
+            )
+                .into_response()
+        })?;
     // Only allow constructor-supplied credentials for the isolated adapter.
     if state.center.is_none() {
         if cfg.read.is_empty() {
@@ -485,86 +517,79 @@ async fn authenticate(
         }
     }
     let cfg = cfg.effective();
-    let enabled = cfg.enabled && cfg.valid_credentials();
-    if !enabled {
+    if !cfg.enabled {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32001, "message": "MCP endpoint is disabled in settings" }
-            })),
+            Json(json!({ "error": "mcpDisabled" })),
         )
             .into_response());
     }
-    // 1. DNS-rebinding Origin/Host guard (matching v6 audit fix)
+    if !cfg.valid_credentials() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "mcpUnavailable" })),
+        )
+            .into_response());
+    }
+    // 1. DNS-rebinding Origin/Host guard (matching `v6:mcp/http.ts:54-58`)
     if !is_safe_host_and_origin(headers, &cfg.endpoint) {
         return Err((
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "forbidden origin or host" })),
+            Json(json!({ "error": "forbidden" })),
         )
             .into_response());
     }
 
-    // 2. Auth rate limit (20 failures / 60s, bounded at 1024 keys; never trust spoofable XFF headers).
-    let client_key = "local".to_string();
+    // 2. Strict Bearer authentication BEFORE failed-auth rate limit so valid callers are never
+    // locked out by unauthenticated traffic (`v6:mcp/http.ts:61-72`).
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(char::is_whitespace));
+
+    if let Some(token) = bearer {
+        if !cfg.write.is_empty() && constant_time_eq(token.as_bytes(), cfg.write.as_bytes()) {
+            return Ok(McpScope::ReadWrite);
+        }
+        if !cfg.read.is_empty() && constant_time_eq(token.as_bytes(), cfg.read.as_bytes()) {
+            return Ok(McpScope::ReadOnly);
+        }
+    }
+
+    // 3. Per-IP failed-auth rate limit (20 failures / 60s, bounded at 1024 keys; never trust XFF).
+    let client_key = peer
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
     let now = chrono::Utc::now().timestamp();
     if let Ok(mut buckets) = state.auth_failures.lock() {
-        if buckets.len() >= 1024 {
-            buckets.retain(|_, v| {
-                v.retain(|&ts| now - ts < 60);
-                !v.is_empty()
-            });
-            if buckets.len() >= 1024 {
-                buckets.clear();
-            }
-        }
-        let entries = buckets.entry(client_key.clone()).or_default();
-        entries.retain(|&ts| now - ts < 60);
-        if entries.len() >= 20 {
+        buckets.retain(|_, v| {
+            v.retain(|&ts| now - ts < 60);
+            !v.is_empty()
+        });
+        let count = buckets.get(&client_key).map(Vec::len).unwrap_or(0);
+        if count >= 20 {
             return Err((
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(json!({ "error": "rateLimited" })),
             )
                 .into_response());
         }
+        if buckets.len() >= 1024
+            && !buckets.contains_key(&client_key)
+            && let Some(oldest_key) = buckets.keys().next().cloned()
+        {
+            buckets.remove(&oldest_key);
+        }
+        buckets.entry(client_key).or_default().push(now);
     }
 
-    // 3. Strict Bearer authentication
-    let Some(bearer) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        if let Ok(mut buckets) = state.auth_failures.lock() {
-            buckets.entry(client_key).or_default().push(now);
-        }
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing Bearer token" })),
-        )
-            .into_response());
-    };
-
-    let scope =
-        if !cfg.write.is_empty() && constant_time_eq(bearer.as_bytes(), cfg.write.as_bytes()) {
-            McpScope::ReadWrite
-        } else if !cfg.read.is_empty() && constant_time_eq(bearer.as_bytes(), cfg.read.as_bytes()) {
-            McpScope::ReadOnly
-        } else {
-            if let Ok(mut buckets) = state.auth_failures.lock() {
-                buckets.entry(client_key).or_default().push(now);
-            }
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "invalid MCP token" })),
-            )
-                .into_response());
-        };
-
-    Ok(scope)
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+        .into_response())
 }
 
 fn compat_tools(scope: McpScope) -> Vec<Value> {

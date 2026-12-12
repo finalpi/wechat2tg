@@ -213,6 +213,8 @@ fn parse_content(msg_type: i32, body: &str, thumb_b64: &str) -> MessageContent {
                     xml: body.to_string(),
                     tp_url: st.tp_url,
                     tp_auth_key: st.auth_key,
+                    extern_url: st.extern_url,
+                    thumb_url: st.thumb_url,
                 }
             } else {
                 MessageContent::Unsupported {
@@ -295,8 +297,15 @@ fn parse_content(msg_type: i32, body: &str, thumb_b64: &str) -> MessageContent {
                         label: String::new(),
                     }
                 } else if plain.contains("收到红包") && plain.contains("手机上查看") {
-                    MessageContent::Text {
-                        text: "🧧 收到红包，请在微信客户端查看。".into(),
+                    MessageContent::RedPacket {
+                        is_wecom: false,
+                        send_id: String::new(),
+                        native_url: String::new(),
+                        wishing: String::new(),
+                        title: "收到红包，请在微信客户端查看。".into(),
+                        scene_id: String::new(),
+                        cover_url: None,
+                        xml: String::new(),
                     }
                 } else if plain.contains("你已添加了")
                     || plain.contains("你们已经是好友")
@@ -304,6 +313,9 @@ fn parse_content(msg_type: i32, body: &str, thumb_b64: &str) -> MessageContent {
                     || plain.contains("以上是打招呼的内容")
                     || plain.contains("通过了你的朋友验证请求")
                     || plain.contains("我通过了你的朋友验证请求")
+                    || plain.contains("You have added ")
+                    || plain.contains("accepted your friend request")
+                    || plain.contains("can start chatting")
                 {
                     // Preserve new-friend notices for `send_new_friend_card` routing (`v6:WechatClient.ts`).
                     MessageContent::Pat { text: plain }
@@ -389,13 +401,12 @@ fn parse_app_content(body: &str) -> MessageContent {
                 xml: body.to_string(),
                 tp_url: app.tp_url,
                 tp_auth_key: app.tp_auth_key,
+                extern_url: String::new(),
+                thumb_url: app.thumb_url,
             },
-            17 => MessageContent::Pat {
-                text: if app.title.trim().is_empty() {
-                    "📍 发起了实时位置共享".into()
-                } else {
-                    format!("📍 {}", app.title.trim())
-                },
+            17 => MessageContent::Unsupported {
+                msg_type: 49,
+                label: "[实时位置共享]".into(),
             },
             19 | 24 => {
                 if !app.record_item.trim().is_empty() {
@@ -536,9 +547,15 @@ fn parse_app_content(body: &str) -> MessageContent {
                         receiver_username: tr.receiver_username,
                     }
                 } else {
-                    MessageContent::Unsupported {
-                        msg_type: 49,
-                        label: "[转账]".into(),
+                    MessageContent::Transfer {
+                        transfer_id: String::new(),
+                        transaction_id: String::new(),
+                        fee_desc: String::new(),
+                        pay_memo: String::new(),
+                        pay_sub_type: 0,
+                        invalid_time: String::new(),
+                        payer_username: String::new(),
+                        receiver_username: String::new(),
                     }
                 }
             }
@@ -817,11 +834,14 @@ fn parse_video_attrs(xml: &str) -> (u32, u64, String, String, u32, u32, String, 
                         let v = attr.unescape_value().unwrap_or_default();
                         match k.as_str() {
                             "playlength" => dur = v.trim().parse().unwrap_or(0),
+                            "duration" if dur == 0 => dur = v.trim().parse().unwrap_or(0),
                             "length" => len = v.trim().parse().unwrap_or(0),
                             "aeskey" => aes_key = v.into_owned(),
                             "cdnvideourl" => cdn_url = v.into_owned(),
                             "cdnthumbwidth" => width = v.trim().parse().unwrap_or(0),
+                            "width" if width == 0 => width = v.trim().parse().unwrap_or(0),
                             "cdnthumbheight" => height = v.trim().parse().unwrap_or(0),
+                            "height" if height == 0 => height = v.trim().parse().unwrap_or(0),
                             "tpvideourl" => tp_url = v.into_owned(),
                             "tpurl" if tp_url.is_empty() => tp_url = v.into_owned(),
                             "tpauthkey" | "authkey" if tp_auth.is_empty() => {

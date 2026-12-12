@@ -11,9 +11,9 @@ use bridge_core::{
     AccountSession, Binding, BlacklistEntry, BotRuntimeConfig, CanonicalMessage, Contact,
     ContactKind, InboxMessage, InlinePhotoPayload, MessageContent, MessageLink, OutboxButton,
     OutboxItem, ParsedMiniProgram, SelfMentionDetection, TelegramDeliveryPayload,
-    TelegramSenderStreak, detect_wechat_self_mention, escape_html, format_channels_body_html,
+    TelegramSenderStreak, detect_wechat_self_mention, escape_html,
     format_quote_html, is_official_verify_flag, link_wechat_self_mentions_html,
-    render_mini_program_html, render_record_compat_html,
+    render_mini_program_html,
 };
 use bridge_media::{
     MediaConverter, compute_avatar_dhash, dhash_distance, large_wechat_avatar_url,
@@ -75,6 +75,7 @@ pub struct Bridge {
     classifier_state: Mutex<AccountClassifierState>,
     directory_backfill_lock: Mutex<()>,
     pub(crate) started_at: i64,
+    pub(crate) wechat_connected_at: std::sync::atomic::AtomicI64,
     archived: Mutex<HashSet<i64>>,
     archive_trigger: Arc<tokio::sync::Notify>,
     archived_initialized: std::sync::atomic::AtomicBool,
@@ -135,10 +136,6 @@ fn save_auto_archived_state(chat_ids: &HashSet<i64>) {
     }
 }
 
-fn normalize_ts_secs(ts: i64) -> i64 {
-    if ts > 100_000_000_000 { ts / 1000 } else { ts }
-}
-
 impl Bridge {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -177,6 +174,7 @@ impl Bridge {
             classifier_state: Mutex::new(AccountClassifierState::default()),
             directory_backfill_lock: Mutex::new(()),
             started_at: Utc::now().timestamp(),
+            wechat_connected_at: std::sync::atomic::AtomicI64::new(Utc::now().timestamp()),
             archived: Mutex::new(load_auto_archived_state()),
             archive_trigger,
             archived_initialized: std::sync::atomic::AtomicBool::new(false),
@@ -354,6 +352,8 @@ impl Bridge {
                 self.store.set_kv("account-owner", &session.wxid).await?;
                 self.store.save_session(&session).await?;
                 *self.active_wxid.write().await = Some(session.wxid.clone());
+                self.wechat_connected_at
+                    .store(session.updated_at, std::sync::atomic::Ordering::Relaxed);
                 crate::notify::wechat_online(true);
                 if let Some(ref wui) = self.webui_state {
                     wui.publish_event(WebUiEvent::StatusChanged {
@@ -717,6 +717,10 @@ impl Bridge {
                         }
                         *bridge.interactions.lock().await = InteractionStore::default();
                         *bridge.active_wxid.write().await = Some(wxid.to_string());
+                        bridge.wechat_connected_at.store(
+                            Utc::now().timestamp(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         bridge
                             .offline_alerted
                             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1504,6 +1508,8 @@ impl Bridge {
                 let _ = self.store.set_kv("account-owner", &session.wxid).await;
                 let _ = self.store.save_session(&session).await;
                 *self.active_wxid.write().await = Some(session.wxid.clone());
+                self.wechat_connected_at
+                    .store(now_ts, std::sync::atomic::Ordering::Relaxed);
                 self.hb_failures
                     .store(0, std::sync::atomic::Ordering::Relaxed);
                 self.sync_failures
@@ -1629,8 +1635,10 @@ impl Bridge {
 
     pub async fn handle_raw_wechat_batch(&self, wxid: &str, msgs: Vec<RawAddMsg>) {
         for raw in msgs {
-            // Skip WeChat internal status-notify / read-receipt / sync-op protocol messages.
-            if matches!(raw.msg_type, 51 | 52 | 53 | 9999) {
+            // Skip WeChat internal status-notify / read-receipt / sync-op / HandOff / silent VoIP control messages (`v6:message-visibility.ts`).
+            if matches!(raw.msg_type, 51 | 52 | 53 | 9999)
+                || is_control_wechat_message(raw.msg_type, &raw.content.string)
+            {
                 continue;
             }
             if self.active_wxid.read().await.as_deref() != Some(wxid) {
@@ -1741,6 +1749,16 @@ impl Bridge {
             self.store
                 .cancel_pending_message(&msg.conversation_id, target_msg_id)
                 .await?;
+            if let Some(ref wui) = self.webui_state
+                && let Ok(Some(orig)) = self
+                    .store
+                    .get_inbox_by_remote(&msg.conversation_id, target_msg_id)
+                    .await
+            {
+                wui.publish_event(WebUiEvent::Message {
+                    message: Box::new(orig),
+                });
+            }
         }
         // Per-conversation echo barrier: wait for any in-flight TG->WeChat send on this
         // conversation to persist its receipt before checking `message_links` / `inbox`.
@@ -1757,6 +1775,25 @@ impl Bridge {
         {
             return Ok(());
         }
+        if let MessageContent::Revoke { target_msg_id, .. } = &msg.content
+            && !target_msg_id.is_empty()
+        {
+            // Suppress duplicate Telegram/inbox recall notice when `/revoke` or WebUI revoke
+            // already delivered the Telegram recall notice for `target_msg_id` (`v6` parity).
+            let already_synced = self
+                .store
+                .get_inbox_by_remote(&msg.conversation_id, target_msg_id)
+                .await?
+                .is_some_and(|t| t.revoke_telegram_status.as_deref() == Some("synced"));
+            let notice_exists = self
+                .store
+                .get_inbox_by_remote(&msg.conversation_id, &format!("revoke:{target_msg_id}"))
+                .await?
+                .is_some();
+            if already_synced || notice_exists {
+                return Ok(());
+            }
+        }
         if let Some(row) = self
             .store
             .get_inbox_by_remote(&msg.conversation_id, &msg.new_msg_id)
@@ -1770,103 +1807,162 @@ impl Bridge {
             return Ok(());
         }
         let rt_cfg = self.runtime_cfg.read().await.clone();
+        // Historical startup cutoff (`v6:WechatClient.ts:599-602`): do not forward pre-login WeChat replay bursts
+        // to Telegram, while still recording them in WebUI inbox as `excluded`.
+        let login_cutoff = self
+            .wechat_connected_at
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if msg.create_time > 0
+            && msg.create_time < login_cutoff - 5
+            && !matches!(msg.content, MessageContent::FriendRequest { .. })
+        {
+            let sender_display = self.resolve_sender_name(self_wxid, &msg).await;
+            let _ = self
+                .record_inbox_message_with_status(
+                    self_wxid,
+                    &msg,
+                    &sender_display,
+                    msg.is_self,
+                    None,
+                    "excluded",
+                )
+                .await;
+            return Ok(());
+        }
         // Reconcile pending transfer receipts (pay_sub_type == 3) even when `self_message=false`,
-        // updating the original transfer card's button to "✅ 已收款" cleanly.
+        // strictly verifying own receipt + conversation + amount + transactionId + payer (`v6:TransferService.ts`).
         if let MessageContent::Transfer {
             pay_sub_type: 3,
             transfer_id,
             transaction_id,
             fee_desc,
+            pay_memo,
+            invalid_time,
             payer_username,
-            ..
+            receiver_username,
         } = &msg.content
-            && !transfer_id.trim().is_empty()
         {
-            let tid_trim = transfer_id.trim();
-            let tf_key = format!("tf-state:{self_wxid}:{tid_trim}");
-            let existing_state = self
-                .store
-                .get_kv(&tf_key)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
-            let is_own_receipt = msg.is_self && msg.sender_id == self_wxid;
-            let matches_existing = existing_state.as_ref().is_some_and(|st| {
-                let stored_tx = st
-                    .get("transactionId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let stored_payer = st.get("payer").and_then(|v| v.as_str()).unwrap_or("");
-                (!transaction_id.trim().is_empty() && stored_tx == transaction_id.trim())
-                    || (!payer_username.trim().is_empty() && stored_payer == payer_username.trim())
-                    || (stored_tx.is_empty() && stored_payer.is_empty())
-            });
-            if is_own_receipt || matches_existing {
-                // Reserve/mark this transfer received even if no prior tf-state KV existed so Telegram
-                // buttons never double-accept a transfer already claimed on mobile WeChat (`v6` parity).
-                let mut state = existing_state.unwrap_or_else(|| serde_json::json!({}));
+            let parsed_receipt = bridge_core::ParsedTransfer {
+                transfer_id: transfer_id.clone(),
+                transaction_id: transaction_id.clone(),
+                fee_desc: fee_desc.clone(),
+                pay_memo: pay_memo.clone(),
+                pay_sub_type: 3,
+                invalid_time: invalid_time.clone(),
+                payer_username: payer_username.clone(),
+                receiver_username: receiver_username.clone(),
+            };
+            let is_own_receipt = msg.is_self
+                && msg.sender_id == self_wxid
+                && receiver_username.trim() == self_wxid
+                && parsed_receipt.is_received_receipt();
+            if is_own_receipt {
+                let tid_trim = transfer_id.trim();
+                let tf_key = format!("tf-state:{self_wxid}:{tid_trim}");
+                let existing_state = self
+                    .store
+                    .get_kv(&tf_key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
                 let fee_norm = fee_desc.trim().replace('￥', "¥");
-                let summary = if fee_norm.is_empty() {
-                    "✅ 已收款".to_string()
+                let receipt_payer = if !payer_username.trim().is_empty() {
+                    payer_username.trim()
+                } else if !msg.is_room {
+                    msg.conversation_id.as_str()
                 } else {
-                    format!("✅ 已收款 {fee_norm}")
+                    ""
                 };
-                let mut target_tg = match (
-                    state.get("chatId").and_then(|v| v.as_i64()),
-                    state.get("msgId").and_then(|v| v.as_i64()),
-                ) {
-                    (Some(cid), Some(mid)) if mid > 0 => Some((cid, mid)),
-                    _ => None,
-                };
-                if target_tg.is_none()
-                    && let Some(orig_wx_id) = state
-                        .get("wxMsgId")
+                let matches_existing = existing_state.as_ref().is_none_or(|st| {
+                    let stored_conv = st
+                        .get("conversation")
                         .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    && let Ok(Some(link)) = self.store.find_link_by_wx_msg_id(orig_wx_id).await
-                {
-                    target_tg = Some((link.tg_chat_id, link.tg_message_id));
-                    state["chatId"] = serde_json::json!(link.tg_chat_id);
-                    state["msgId"] = serde_json::json!(link.tg_message_id);
-                }
-                state["status"] = serde_json::json!("received");
-                state["detail"] = serde_json::json!(summary);
-                if !fee_norm.is_empty() {
-                    state["feeDesc"] = serde_json::json!(fee_norm);
-                }
-                let _ = self.store.set_kv(&tf_key, &state.to_string()).await;
-                if let Some((cid, mid)) = target_tg {
-                    let cb_data = if 7 + tid_trim.len() <= 64 {
-                        format!("tfs:kv:{tid_trim}")
+                        .unwrap_or("");
+                    let stored_tx = st
+                        .get("transactionId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let stored_payer = st.get("payer").and_then(|v| v.as_str()).unwrap_or("");
+                    let stored_fee = st
+                        .get("feeDesc")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .replace('￥', "¥");
+                    (stored_conv.is_empty() || stored_conv == msg.conversation_id)
+                        && (stored_tx.is_empty() || stored_tx == transaction_id.trim())
+                        && (stored_payer.is_empty()
+                            || receipt_payer.is_empty()
+                            || stored_payer == receipt_payer)
+                        && (stored_fee.is_empty() || stored_fee == fee_norm)
+                });
+                if matches_existing {
+                    let mut state = existing_state.unwrap_or_else(|| serde_json::json!({}));
+                    let summary = if fee_norm.is_empty() {
+                        "✅ 已收款".to_string()
                     } else {
-                        let st_tok = self.interactions.lock().await.register_callback(
-                            PendingCallbackAction::StatusAlert {
-                                text: summary.clone(),
-                            },
-                        );
-                        format!("tfs:{st_tok}")
+                        format!("✅ 已收款 {fee_norm}")
                     };
-                    let _ = self
-                        .tg
-                        .edit_message_reply_markup(
-                            cid,
-                            mid,
-                            Some(&InlineKeyboardMarkup::single_row(vec![
-                                InlineButton::callback(&summary, cb_data),
-                            ])),
-                        )
-                        .await;
+                    let mut target_tg = match (
+                        state.get("chatId").and_then(|v| v.as_i64()),
+                        state.get("msgId").and_then(|v| v.as_i64()),
+                    ) {
+                        (Some(cid), Some(mid)) if mid > 0 => Some((cid, mid)),
+                        _ => None,
+                    };
+                    if target_tg.is_none()
+                        && let Some(orig_wx_id) = state
+                            .get("wxMsgId")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        && let Ok(Some(link)) = self.store.find_link_by_wx_msg_id(orig_wx_id).await
+                    {
+                        target_tg = Some((link.tg_chat_id, link.tg_message_id));
+                        state["chatId"] = serde_json::json!(link.tg_chat_id);
+                        state["msgId"] = serde_json::json!(link.tg_message_id);
+                    }
+                    state["status"] = serde_json::json!("received");
+                    state["detail"] = serde_json::json!(summary);
+                    if !fee_norm.is_empty() {
+                        state["feeDesc"] = serde_json::json!(fee_norm);
+                    }
+                    let _ = self.store.set_kv(&tf_key, &state.to_string()).await;
+                    if let Some((cid, mid)) = target_tg {
+                        let cb_data = if 7 + tid_trim.len() <= 64 {
+                            format!("tfs:kv:{tid_trim}")
+                        } else {
+                            let st_tok = self.interactions.lock().await.register_callback(
+                                PendingCallbackAction::StatusAlert {
+                                    text: summary.clone(),
+                                },
+                            );
+                            format!("tfs:{st_tok}")
+                        };
+                        let _ = self
+                            .tg
+                            .edit_message_reply_markup(
+                                cid,
+                                mid,
+                                Some(&InlineKeyboardMarkup::single_row(vec![
+                                    InlineButton::callback(&summary, cb_data),
+                                ])),
+                            )
+                            .await;
+                    }
+                    let reserve_key = format!("transfer:{self_wxid}:{tid_trim}");
+                    let _ = self.store.reserve_send(&reserve_key, &msg.conversation_id).await;
+                    let _ = self.store.complete_send(&reserve_key, "received").await;
                 }
-                let reserve_key = format!("transfer:{self_wxid}:{tid_trim}");
-                let _ = self.store.reserve_send(&reserve_key, &msg.conversation_id).await;
-                let _ = self.store.complete_send(&reserve_key, "received").await;
             }
         }
         // Intercept inbound "New Friend Added" system notices even when `self_message=false`
         // (matching `v6:WechatFriendRemarkService.ts`), sending a profile card + `[✏️ 修改备注]`.
         if !msg.is_room
             && (!msg.conversation_id.contains('@') || msg.conversation_id.ends_with("@openim"))
+            && !msg.conversation_id.starts_with("gh_")
+            && msg.conversation_id != "app"
+            && !msg.conversation_id.ends_with("@app")
             && msg.conversation_id != "filehelper"
             && msg.conversation_id != self_wxid
         {
@@ -1876,7 +1972,12 @@ impl Bridge {
                 }
                 _ => None,
             };
-            if let Some(notice_text) = maybe_notice {
+            if let Some(notice_text) = maybe_notice
+                && self
+                    .is_official_account(self_wxid, &msg.conversation_id, false)
+                    .await
+                    == Some(false)
+            {
                 let sender_display = self.resolve_sender_name(self_wxid, &msg).await;
                 let blacklisted = self
                     .store
@@ -1897,17 +1998,19 @@ impl Bridge {
                         .await;
                     return Ok(());
                 }
-                let _ = self
+                let notice_inbox_id = self
                     .record_inbox_message(self_wxid, &msg, &sender_display, false, None)
                     .await;
                 let existing = self.store.get_binding_by_wxid(&msg.conversation_id).await.ok().flatten();
                 let resolved_binding = if let Some(b) = existing {
                     Some(b)
-                } else {
+                } else if self.cfg.auto_create_group {
                     self.resolve_or_create_binding(self_wxid, &msg, Some(false), &rt_cfg)
                         .await
                         .ok()
                         .flatten()
+                } else {
+                    None
                 };
                 let target_route = match resolved_binding {
                     Some(b) if b.enabled => {
@@ -1915,7 +2018,7 @@ impl Bridge {
                         Some((b.tg_chat_id, b.tg_topic_id))
                     }
                     Some(_) => None,
-                    None => {
+                    None if self.cfg.auto_create_group => {
                         let owner_chat = if self.owner_id() != 0 {
                             self.owner_id()
                         } else {
@@ -1923,16 +2026,30 @@ impl Bridge {
                         };
                         (owner_chat != 0).then_some((owner_chat, None))
                     }
+                    None => None,
                 };
                 if let Some((target_chat, target_topic)) = target_route {
-                    self.send_new_friend_card(
-                        target_chat,
-                        target_topic,
-                        self_wxid,
-                        &msg.conversation_id,
-                        &notice_text,
-                    )
-                    .await;
+                    let sent = self
+                        .send_new_friend_card(
+                            target_chat,
+                            target_topic,
+                            self_wxid,
+                            &msg.conversation_id,
+                            &notice_text,
+                        )
+                        .await;
+                    if sent
+                        && let Some(row_id) = notice_inbox_id
+                        && let Ok(Some(mut row)) = self.store.get_inbox_message(row_id).await
+                    {
+                        row.telegram_status = Some("synced".into());
+                        let _ = self.store.insert_inbox_message(&row).await;
+                        if let Some(ref wui) = self.webui_state {
+                            wui.publish_event(WebUiEvent::Message {
+                                message: Box::new(row),
+                            });
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -1942,7 +2059,8 @@ impl Bridge {
         }
         let is_own_solitaire = matches!(msg.content, MessageContent::Solitaire { .. });
         let skip_self_tg = msg.is_self && !rt_cfg.self_message && !is_own_solitaire;
-        let skip_filehelper_tg = msg.conversation_id == "filehelper" && !rt_cfg.use_file_helper;
+        // `v6:WechatClient.ts:650-653` unconditionally excludes `filehelper` from Telegram forwarding.
+        let skip_filehelper_tg = msg.conversation_id == "filehelper";
         if skip_self_tg || skip_filehelper_tg {
             // Still persist mobile self-messages & filehelper entries to WebUI inbox (`excluded`), matching `v6`.
             let sender_display = self.resolve_sender_name(self_wxid, &msg).await;
@@ -2039,18 +2157,40 @@ impl Bridge {
             return Ok(());
         }
 
-        // Safely cache private @openim contact info without ever breaking group @openim messages.
+        // Safely cache private @openim contact info without ever breaking group @openim messages
+        // or wiping any existing stored remark/alias/avatar.
         if !msg.is_room && msg.sender_id.ends_with("@openim") {
             let push_nick =
                 extract_openim_push_nick(msg.push_content.as_deref()).unwrap_or_default();
+            let existing = self.store.get_contact(&msg.sender_id).await.ok().flatten();
+            let nickname = if !push_nick.is_empty() {
+                push_nick
+            } else {
+                existing
+                    .as_ref()
+                    .map(|c| c.nickname.clone())
+                    .unwrap_or_default()
+            };
+            let remark = existing
+                .as_ref()
+                .map(|c| c.remark.clone())
+                .unwrap_or_default();
+            let alias = existing
+                .as_ref()
+                .map(|c| c.alias.clone())
+                .unwrap_or_default();
+            let avatar_url = existing
+                .as_ref()
+                .map(|c| c.avatar_url.clone())
+                .unwrap_or_default();
             let _ = self
                 .store
                 .upsert_contact(&Contact {
                     wxid: msg.sender_id.clone(),
-                    nickname: push_nick,
-                    remark: String::new(),
-                    alias: String::new(),
-                    avatar_url: String::new(),
+                    nickname,
+                    remark,
+                    alias,
+                    avatar_url,
                     verify_flag: Some(0),
                     kind: ContactKind::Enterprise,
                     updated_at: Utc::now().timestamp(),
@@ -2059,6 +2199,27 @@ impl Bridge {
         }
 
         let sender_display = self.resolve_sender_name(self_wxid, &msg).await;
+
+        // Exact v6 official-account filtering (`WechatClient.ts:654-666` &
+        // `docs/official-account-classification.md`):
+        // Uses server `VerifyFlag` (`(flag & 8) != 0`), NEVER username prefix guessing.
+        // Returns 3-state `Option<bool>`: `Some(true)` = official, `Some(false)` = personal/enterprise/room,
+        // `None` = unknown (VerifyFlag unavailable).
+        let mut official = self
+            .is_official_account(self_wxid, &msg.conversation_id, msg.is_room)
+            .await;
+
+        // Preserve legacy `@app` service-notice aggregation outside topic modes (`v6:WechatClient.ts:672`)
+        // BEFORE blacklist check so blacklisting `"app"` reliably catches folded `@app` notices.
+        let full_forum_enabled = self
+            .forum_for(official != Some(false), msg.is_room, &rt_cfg.forum_topics_mode)
+            .is_some();
+        let mut msg = msg;
+        if msg.conversation_id.contains("@app") && !(full_forum_enabled && official != Some(false))
+        {
+            msg.conversation_id = "app".into();
+            official = Some(true);
+        }
 
         // Check blacklist by conversation_id only (matching v6: never hide group messages just
         // because one sender is blacklisted privately), and record into WebUI inbox with
@@ -2083,16 +2244,34 @@ impl Bridge {
             return Ok(());
         }
 
+        // When `receivePublicAccount=false`, BOTH confirmed official AND unknown accounts are blocked;
+        // persist to WebUI inbox with `telegram_status = "excluded"` (not stuck in `pending`).
+        let skip_official = (official != Some(false) && !rt_cfg.receive_public_account)
+            || (official == Some(true)
+                && rt_cfg.only_receive_official_notify
+                && !msg.raw_content.contains("<notify_msg"));
+
         // Always record into shared WebUI `inbox` table and push live SSE event
         // (works identically whether or not a Telegram binding exists).
-        let inbox_row_id = self
-            .record_inbox_message(self_wxid, &msg, &sender_display, false, None)
-            .await;
+        let inbox_row_id = if skip_official {
+            self.record_inbox_message_with_status(
+                self_wxid,
+                &msg,
+                &sender_display,
+                false,
+                None,
+                "excluded",
+            )
+            .await
+        } else {
+            self.record_inbox_message(self_wxid, &msg, &sender_display, false, None)
+                .await
+        };
 
         // Evaluate Automation rules on inbound room text/solitaire messages (Telegram-independent, v6 JS sandbox)
         if !msg.is_self
             && msg.is_room
-            && msg.create_time >= self.started_at - 30
+            && msg.create_time >= login_cutoff - 30
             && let Some(wui) = &self.webui_state
         {
             let v6_event = match &msg.content {
@@ -2146,39 +2325,13 @@ impl Bridge {
             }
         }
 
-        // Exact v6 official-account filtering (`WechatClient.ts:654-666` &
-        // `docs/official-account-classification.md`):
-        // Uses server `VerifyFlag` (`(flag & 8) != 0`), NEVER username prefix guessing.
-        // Returns 3-state `Option<bool>`: `Some(true)` = official, `Some(false)` = personal/enterprise/room,
-        // `None` = unknown (VerifyFlag unavailable).
-        // When `receivePublicAccount=false`, BOTH confirmed official AND unknown accounts are blocked!
-        let official = self
-            .is_official_account(self_wxid, &msg.conversation_id, msg.is_room)
-            .await;
-        if official != Some(false) && !rt_cfg.receive_public_account {
+        if skip_official {
             debug!(
                 conv = %msg.conversation_id,
                 ?official,
-                "receivePublicAccount=false; skipping official/unclassified account message"
+                "skipping official/unclassified account message per receivePublicAccount/onlyReceiveOfficialNotify"
             );
             return Ok(());
-        }
-        if official == Some(true)
-            && rt_cfg.only_receive_official_notify
-            && !msg.raw_content.contains("<notify_msg")
-        {
-            debug!(conv = %msg.conversation_id, "onlyReceiveOfficialNotify=true; skipping non-notify official message");
-            return Ok(());
-        }
-
-        // Preserve legacy `@app` service-notice aggregation outside topic modes (`v6:WechatClient.ts:672`).
-        let full_forum_enabled = self
-            .forum_for(official != Some(false), msg.is_room, &rt_cfg.forum_topics_mode)
-            .is_some();
-        let mut msg = msg;
-        if msg.conversation_id.contains("@app") && !(full_forum_enabled && official != Some(false))
-        {
-            msg.conversation_id = "app".into();
         }
 
         let Some(binding) = self
@@ -2231,17 +2384,12 @@ impl Bridge {
                 &msg.sender_id,
             )
             .await;
+        // Match `v6:TelegramSenderStreak`: only uncaptioned/non-text boundary payloads reset sender streak.
         let resets_streak = matches!(
             msg.content,
             MessageContent::Sticker { .. }
                 | MessageContent::FriendCard { .. }
                 | MessageContent::Location { .. }
-                | MessageContent::Pat { .. }
-                | MessageContent::Revoke { .. }
-                | MessageContent::ChatRecord { .. }
-                | MessageContent::OfficialArticles { .. }
-                | MessageContent::Channels { .. }
-                | MessageContent::RedPacket { .. }
         );
         let has_sender_prefix = !raw_prefix.is_empty();
         let streak_collapsible = has_sender_prefix
@@ -2415,16 +2563,80 @@ impl Bridge {
                 }
             }
             MessageContent::ChatRecord { record, .. } => {
+                // Pre-check rich/compat & size limits BEFORE downloading inline previews + enforce
+                // v6 budgets (<=150 rows, <=30k rich HTML, max 6 embedded from up to 12 candidates,
+                // 512px emoji / 1280px photo, <=3 MiB per preview, <=12 MiB total).
+                let display_opt = (!template.trim().is_empty()).then_some(template.as_str());
+                let prefix_opt = (!prefix.is_empty()).then_some(prefix.as_str());
+                let allow_rich_previews = self.cfg.rich_messages_enabled
+                    && !self.compatible_display(binding.tg_chat_id).await
+                    && !self.tg.is_rich_rejected(binding.tg_chat_id)
+                    && record.entries.len() <= 150
+                    && bridge_core::try_render_record_rich_html_with_display(
+                        record,
+                        &HashSet::new(),
+                        prefix_opt,
+                        display_opt,
+                    )
+                    .is_some();
                 let mut inline_photos = Vec::new();
                 let mut embedded_ids = HashSet::new();
-                for att in record
-                    .attachments
-                    .iter()
-                    .filter(|a| a.kind == "image" || a.kind == "emoji")
-                    .take(6)
-                {
-                    let raw_opt = if att.kind == "emoji" {
-                        let cdn_res = if !att.cdn_url.is_empty() && !att.cdn_key.is_empty() {
+                if allow_rich_previews {
+                    let mut total_preview_bytes = 0usize;
+                    for att in record
+                        .attachments
+                        .iter()
+                        .filter(|a| a.kind == "image" || a.kind == "emoji")
+                        .take(12)
+                    {
+                        if inline_photos.len() >= 6 || total_preview_bytes >= 12 * 1024 * 1024 {
+                            break;
+                        }
+                        let raw_opt = if att.kind == "emoji" {
+                            let cdn_res = if !att.cdn_url.is_empty()
+                                && !att.cdn_key.is_empty()
+                                && !att.cdn_url.starts_with("http://")
+                                && !att.cdn_url.starts_with("https://")
+                            {
+                                self.wx
+                                    .cdn_download_record_image(
+                                        self_wxid,
+                                        &att.cdn_key,
+                                        &att.cdn_url,
+                                        &att.data_id,
+                                        att.data_len,
+                                        &att.full_md5,
+                                    )
+                                    .await
+                                    .ok()
+                                    .filter(|b| {
+                                        !b.is_empty()
+                                            && b.len() <= 5 * 1024 * 1024
+                                            && wechat_pad::aes128::has_plain_image_magic(b)
+                                    })
+                            } else {
+                                None
+                            };
+                            match cdn_res {
+                                Some(b) => Some(b),
+                                None => self
+                                    .wx
+                                    .download_emoji_candidates(
+                                        self_wxid,
+                                        &att.full_md5,
+                                        &att.cdn_url,
+                                        &att.encrypt_url,
+                                        &att.cdn_key,
+                                        &att.tp_url,
+                                        &att.auth_key,
+                                        &att.extern_url,
+                                        &att.thumb_url,
+                                    )
+                                    .await
+                                    .ok()
+                                    .filter(|b| !b.is_empty() && b.len() <= 5 * 1024 * 1024),
+                            }
+                        } else {
                             self.wx
                                 .cdn_download_record_image(
                                     self_wxid,
@@ -2436,59 +2648,45 @@ impl Bridge {
                                 )
                                 .await
                                 .ok()
-                                .filter(|b| !b.is_empty())
-                        } else {
-                            None
+                                .filter(|b| !b.is_empty() && b.len() <= 5 * 1024 * 1024)
                         };
-                        match cdn_res {
-                            Some(b) => Some(b),
-                            None => self
-                                .wx
-                                .download_emoji_full(
-                                    self_wxid,
-                                    &att.full_md5,
-                                    &att.cdn_url,
-                                    &att.encrypt_url,
-                                    &att.cdn_key,
-                                    &att.tp_url,
-                                    &att.auth_key,
-                                )
-                                .await
-                                .ok()
-                                .filter(|b| !b.is_empty()),
-                        }
-                    } else {
-                        self.wx
-                            .cdn_download_record_image(
-                                self_wxid,
-                                &att.cdn_key,
-                                &att.cdn_url,
-                                &att.data_id,
-                                att.data_len,
-                                &att.full_md5,
-                            )
-                            .await
-                            .ok()
-                            .filter(|b| !b.is_empty())
-                    };
-                    if let Some(raw_img) = raw_opt
-                        && let Ok(jpeg) = prepare_record_preview_jpeg(&raw_img)
-                    {
-                        embedded_ids.insert(att.id.clone());
-                        inline_photos.push(InlinePhotoPayload {
-                            id: att.id.clone(),
-                            file_name: format!("img_{}.jpg", att.id),
-                            data_b64: B64.encode(&jpeg),
+                        let jpeg_res = raw_opt.as_deref().and_then(|raw_img| {
+                            if att.kind == "emoji" {
+                                bridge_media::prepare_record_preview_jpeg_bounded(raw_img, 512).ok()
+                            } else {
+                                prepare_record_preview_jpeg(raw_img).ok()
+                            }
                         });
+                        if let Some(jpeg) = jpeg_res
+                            && jpeg.len() <= 3 * 1024 * 1024
+                            && total_preview_bytes + jpeg.len() <= 12 * 1024 * 1024
+                        {
+                            total_preview_bytes += jpeg.len();
+                            embedded_ids.insert(att.id.clone());
+                            inline_photos.push(InlinePhotoPayload {
+                                id: att.id.clone(),
+                                file_name: format!("img_{}.jpg", att.id),
+                                data_b64: B64.encode(&jpeg),
+                            });
+                        }
                     }
                 }
-                let rich_html_opt = bridge_core::try_render_record_rich_html(
-                    record,
-                    &embedded_ids,
-                    (!prefix.is_empty()).then_some(prefix.as_str()),
-                );
+                let rich_html_opt = if allow_rich_previews {
+                    bridge_core::try_render_record_rich_html_with_display(
+                        record,
+                        &embedded_ids,
+                        prefix_opt,
+                        display_opt,
+                    )
+                    .filter(|h| h.len() <= 32_000 && bridge_core::visible_utf16_len(h) <= 32_768)
+                } else {
+                    None
+                };
                 let rich_html = rich_html_opt.clone().unwrap_or_default();
-                let compat_html = with_prefix(&render_record_compat_html(record));
+                let compat_html = with_prefix(&bridge_core::render_record_compat_html_with_display(
+                    record,
+                    display_opt,
+                ));
                 let build_record_buttons = |hide_embedded: bool| -> Vec<Vec<OutboxButton>> {
                     let Some(row) = inbox_row_id else {
                         return Vec::new();
@@ -2942,8 +3140,9 @@ impl Bridge {
                                 Some((w, h, d)) => (Some(w), Some(h), d),
                                 None => (None, None, None),
                             };
-                        let final_w = probed_w.or((*width > 0).then_some(*width));
-                        let final_h = probed_h.or((*height > 0).then_some(*height));
+                        // Prefer WeChat XML `cdnthumbwidth`/`cdnthumbheight` over raw container dims for rotated portrait videos (`v6` parity).
+                        let final_w = (*width > 0).then_some(*width).or(probed_w);
+                        let final_h = (*height > 0).then_some(*height).or(probed_h);
                         let final_dur = (*duration_sec > 0)
                             .then_some(*duration_sec)
                             .or(probed_dur);
@@ -2951,12 +3150,22 @@ impl Bridge {
                             .then(|| B64.decode(thumb_b64).ok())
                             .flatten()
                             .filter(|b| !b.is_empty());
-                        let cover_jpeg = match raw_thumb {
-                            Some(t) => Some(t),
-                            None => self.media.extract_video_thumbnail_jpeg(&bytes).await.ok(),
+                        // Prefer WeChat inline thumb (`v6:VideoCover.ts`) before spawning ffmpeg.
+                        let cover_jpeg = match raw_thumb
+                            .as_deref()
+                            .and_then(bridge_media::prepare_video_cover_jpeg)
+                        {
+                            Some(hd) => Some(hd),
+                            None => self
+                                .media
+                                .extract_video_cover_jpeg(&bytes)
+                                .await
+                                .ok()
+                                .or_else(|| raw_thumb.clone()),
                         };
                         let thumb_jpeg = cover_jpeg
                             .as_deref()
+                            .or(raw_thumb.as_deref())
                             .and_then(bridge_media::prepare_video_thumb_jpeg);
                         if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
                             && self.bot_mtproto.is_some()
@@ -3080,11 +3289,13 @@ impl Bridge {
                 aes_key,
                 tp_url,
                 tp_auth_key,
+                extern_url,
+                thumb_url,
                 ..
             } => {
                 match self
                     .wx
-                    .download_emoji_full(
+                    .download_emoji_candidates(
                         self_wxid,
                         md5,
                         cdn_url,
@@ -3092,6 +3303,8 @@ impl Bridge {
                         aes_key,
                         tp_url,
                         tp_auth_key,
+                        extern_url,
+                        thumb_url,
                     )
                     .await
                 {
@@ -3193,9 +3406,15 @@ impl Bridge {
                     (String::new(), String::new())
                 } else {
                     let base_title = if !poi.is_empty() { poi } else { addr };
-                    // Match v6: include sender name in group venue card title only when prefix is shown.
-                    let title = if msg.is_room && has_sender_prefix && !sender_display.trim().is_empty() {
-                        format!("{} · {base_title}", sender_display.trim())
+                    // Match v6: strip HTML tags from formatted sender prefix for Venue card title.
+                    let plain_prefix = strip_html_for_plain(&prefix);
+                    let venue_sender = if !plain_prefix.is_empty() {
+                        plain_prefix
+                    } else {
+                        sender_display.trim().to_string()
+                    };
+                    let title = if msg.is_room && has_sender_prefix && !venue_sender.is_empty() {
+                        format!("{venue_sender} · {base_title}")
                     } else {
                         base_title.to_string()
                     };
@@ -3311,7 +3530,7 @@ impl Bridge {
                     let mut pending = tokio::task::JoinSet::new();
                     for (idx, article) in shown.iter().take(10).enumerate() {
                         let url = article.cover_url.clone();
-                        pending.spawn(async move { (idx, crate::channels::cover(&url).await) });
+                        pending.spawn(async move { (idx, crate::channels::article_cover(&url).await) });
                     }
                     while let Some(result) = pending.join_next().await {
                         let Ok((idx, Some(bytes))) = result else {
@@ -3368,13 +3587,20 @@ impl Bridge {
                         })
                     };
                     if !inline_photos.is_empty() {
-                        if !prefix.is_empty() && !sender_display.trim().is_empty() {
-                            let clipped_sender: String =
-                                sender_display.trim().chars().take(200).collect();
-                            rich_blocks.push(serde_json::json!({
-                                "type": "paragraph",
-                                "text": clipped_sender
-                            }));
+                        if !prefix.is_empty() {
+                            let plain_prefix = strip_html_for_plain(&prefix);
+                            let label_src = if !plain_prefix.is_empty() {
+                                plain_prefix
+                            } else {
+                                sender_display.trim().to_string()
+                            };
+                            if !label_src.is_empty() {
+                                let clipped_sender: String = label_src.chars().take(200).collect();
+                                rich_blocks.push(serde_json::json!({
+                                    "type": "paragraph",
+                                    "text": clipped_sender
+                                }));
+                            }
                         }
                         let mut collage: Vec<serde_json::Value> = Vec::new();
                         let flush_collage =
@@ -3490,11 +3716,17 @@ impl Bridge {
                 } else {
                     Vec::new()
                 };
-                let body =
-                    format_channels_body_html(nickname, description, *duration_sec, *is_live);
+                let body = bridge_core::format_channels_body_html_ex(
+                    nickname,
+                    description,
+                    *duration_sec,
+                    *is_live,
+                    true,
+                    920,
+                );
                 let caption = with_prefix(if body.is_empty() { "[视频号]" } else { &body });
                 if !cover_url.is_empty()
-                    && let Ok(bytes) = self.wx.download_url_bytes(cover_url).await
+                    && let Some(bytes) = crate::channels::cover(cover_url).await
                     && !bytes.is_empty()
                 {
                     TelegramDeliveryPayload::Photo {
@@ -3522,75 +3754,96 @@ impl Bridge {
                 cover_url,
                 xml,
             } => {
-                let wishing_text = if !wishing.is_empty() {
-                    wishing.as_str()
-                } else if !title.is_empty() {
-                    title.as_str()
-                } else {
-                    "微信红包"
-                };
-                let is_wecom_rp = *is_wecom || scene_id.trim() == "1005";
-                // Self-sent red packets are only claimable in normal WeChat groups (`@chatroom`), not `@im.chatroom` or 1-on-1 (`v6` parity).
-                let has_receive_url = native_url
-                    .trim()
-                    .starts_with("wxpay://c2cbizmessagehandler/hongbao/receivehongbao");
-                let can_claim_rp = (!msg.is_self || msg.conversation_id.ends_with("@chatroom"))
-                    && !is_wecom_rp
-                    && !send_id.trim().is_empty()
-                    && has_receive_url
-                    && !xml.trim().is_empty();
-                let buttons = if can_claim_rp {
-                    let cb_data = if let Some(row_id) = inbox_row_id {
-                        format!("rp:row:{row_id}")
+                // MsgType 10000 plain red-packet notice (`收到红包，请在手机上查看`) carries empty xml & send_id (`v6:WechatRedPacket.ts:108-109`).
+                if xml.trim().is_empty() && send_id.trim().is_empty() {
+                    let notice = if !title.trim().is_empty() {
+                        title.trim()
                     } else {
-                        let token = self.interactions.lock().await.register_callback(
-                            PendingCallbackAction::RedPacket {
-                                xml: xml.clone(),
-                                send_id: send_id.clone(),
-                                conversation: msg.conversation_id.clone(),
-                                scene_id: scene_id.clone(),
-                            },
-                        );
-                        format!("rp:{token}")
+                        "收到红包，请在微信客户端查看。"
                     };
-                    vec![vec![OutboxButton {
-                        text: "🧧 拆红包".into(),
-                        callback_data: Some(cb_data),
-                        url: None,
-                        copy_text: None,
-                        style: Some("danger".into()),
-                    }]]
-                } else {
-                    Vec::new()
-                };
-                let note = if is_wecom_rp {
-                    "\n企微群红包暂不支持代领，请在微信领取"
-                } else {
-                    ""
-                };
-                let rp_line = format!(
-                    "{}<b>{}</b>{note}",
-                    telegram::bot_ui_prefix("🧧 "),
-                    escape_html(wishing_text)
-                );
-                let caption = with_prefix(&rp_line);
-                if bridge_core::visible_utf16_len(&caption) <= 1024
-                    && let Some(cover) = cover_url
-                    && let Ok(bytes) = self.wx.download_url_bytes(cover).await
-                    && !bytes.is_empty()
-                {
-                    TelegramDeliveryPayload::Photo {
-                        caption_html: Some(caption),
-                        file_name: format!("rp_{}.jpg", msg.new_msg_id),
-                        data_b64: B64.encode(&bytes),
-                        buttons,
-                    }
-                } else {
+                    let rp_line = format!("{}{}", telegram::bot_ui_prefix("🧧 "), escape_html(notice));
                     TelegramDeliveryPayload::HtmlText {
-                        html: caption,
-                        buttons,
+                        html: with_prefix(&rp_line),
+                        buttons: Vec::new(),
                         enable_link_preview: false,
                         raw_wechat_content: true,
+                    }
+                } else {
+                    let wishing_text = if !wishing.is_empty() {
+                        wishing.as_str()
+                    } else if !title.is_empty() {
+                        title.as_str()
+                    } else {
+                        "微信红包"
+                    };
+                    let is_wecom_rp = *is_wecom || scene_id.trim() == "1005";
+                    // Self-sent red packets are only claimable in normal WeChat groups (`@chatroom`), not `@im.chatroom` or 1-on-1 (`v6` parity).
+                    let claimable_by_xml = bridge_core::parse_red_packet_xml(xml)
+                        .is_some_and(|rp| rp.is_claimable());
+                    let has_receive_url = native_url
+                        .trim()
+                        .starts_with("wxpay://c2cbizmessagehandler/hongbao/receivehongbao");
+                    let can_claim_rp = (!msg.is_self || msg.conversation_id.ends_with("@chatroom"))
+                        && !is_wecom_rp
+                        && !send_id.trim().is_empty()
+                        && has_receive_url
+                        && claimable_by_xml;
+                    let buttons = if can_claim_rp {
+                        let cb_data = if let Some(row_id) = inbox_row_id {
+                            format!("rp:row:{row_id}")
+                        } else {
+                            let token = self.interactions.lock().await.register_callback(
+                                PendingCallbackAction::RedPacket {
+                                    xml: xml.clone(),
+                                    send_id: send_id.clone(),
+                                    conversation: msg.conversation_id.clone(),
+                                    scene_id: scene_id.clone(),
+                                },
+                            );
+                            format!("rp:{token}")
+                        };
+                        vec![vec![OutboxButton {
+                            text: "🧧 拆红包".into(),
+                            callback_data: Some(cb_data),
+                            url: None,
+                            copy_text: None,
+                            style: Some("danger".into()),
+                        }]]
+                    } else {
+                        Vec::new()
+                    };
+                    let note = if is_wecom_rp {
+                        "\n企微群红包暂不支持代领，请在微信领取"
+                    } else {
+                        ""
+                    };
+                    let rp_line = format!(
+                        "{}<b>{}</b>{note}",
+                        telegram::bot_ui_prefix("🧧 "),
+                        escape_html(wishing_text)
+                    );
+                    let caption = with_prefix(&rp_line);
+                    let normalized_cover = if bridge_core::visible_utf16_len(&caption) <= 1024
+                        && let Some(cover) = cover_url
+                    {
+                        crate::channels::red_packet_cover(cover).await
+                    } else {
+                        None
+                    };
+                    if let Some(jpeg) = normalized_cover {
+                        TelegramDeliveryPayload::Photo {
+                            caption_html: Some(caption),
+                            file_name: format!("rp_{}.jpg", msg.new_msg_id),
+                            data_b64: B64.encode(&jpeg),
+                            buttons,
+                        }
+                    } else {
+                        TelegramDeliveryPayload::HtmlText {
+                            html: caption,
+                            buttons,
+                            enable_link_preview: false,
+                            raw_wechat_content: true,
+                        }
                     }
                 }
             }
@@ -3604,24 +3857,51 @@ impl Bridge {
                 payer_username,
                 receiver_username,
             } => {
-                // Exact parity with `v6:src/util/TransferMessage.ts`: only explicit self-targeted transfers
-                // (never empty receiver) and unexpired transfers are eligible for claim buttons.
+                // Unparseable 49/2000 transfer fallback (`v6:TransferMessage.ts`).
+                let fee_norm = fee_desc.trim().replace('￥', "¥");
+                if fee_norm.is_empty() && *pay_sub_type == 0 {
+                    let fallback = format!(
+                        "{}<b>转账</b>\n<i>请在微信查看详情（当前消息缺少可安全操作的转账信息）。</i>",
+                        telegram::bot_ui_prefix("💰 ")
+                    );
+                    TelegramDeliveryPayload::HtmlText {
+                        html: with_prefix(&fallback),
+                        buttons: Vec::new(),
+                        enable_link_preview: false,
+                        raw_wechat_content: true,
+                    }
+                } else {
+                // Exact parity with `v6:src/util/WechatTransfer.ts` & `TransferMessage.ts`:
+                // require strict 10-digit invalidTime, identifier regexes, explicit receiver == self,
+                // envelope-consistent payer, and unexpired timestamp before offering claim button.
+                let parsed_tf = bridge_core::ParsedTransfer {
+                    transfer_id: transfer_id.clone(),
+                    transaction_id: transaction_id.clone(),
+                    fee_desc: fee_desc.clone(),
+                    pay_memo: pay_memo.clone(),
+                    pay_sub_type: *pay_sub_type,
+                    invalid_time: invalid_time.clone(),
+                    payer_username: payer_username.clone(),
+                    receiver_username: receiver_username.clone(),
+                };
                 let is_explicit_receiver = !receiver_username.trim().is_empty()
                     && receiver_username.trim() == self_wxid;
-                let is_expired = invalid_time
-                    .trim()
-                    .parse::<i64>()
-                    .ok()
-                    .is_some_and(|exp| exp > 0 && exp <= Utc::now().timestamp());
+                let is_expired = parsed_tf.is_expired(Utc::now().timestamp());
+                let envelope_payer = if msg.is_room {
+                    msg.sender_id.as_str()
+                } else {
+                    msg.conversation_id.as_str()
+                };
+                let payer_matches_envelope = payer_username.trim().is_empty()
+                    || payer_username.trim() == envelope_payer;
                 let label = match *pay_sub_type {
                     3 => "收款通知",
-                    4 => "已退还转账",
+                    4 => "请在微信查看",
                     1 if msg.is_self => "已转出",
                     1 if msg.is_room && !is_explicit_receiver => "群内转账",
                     1 => "收到转账",
                     _ => "请在微信查看",
                 };
-                let fee_norm = fee_desc.trim().replace('￥', "¥");
                 let mut text = if !fee_norm.is_empty() {
                     format!(
                         "{}<b>{label}</b>  <code>{}</code>",
@@ -3635,19 +3915,16 @@ impl Bridge {
                     text.push_str(&format!("\n<i>{}</i>", escape_html(pay_memo)));
                 }
                 let mut buttons = Vec::new();
-                if *pay_sub_type == 1
+                if parsed_tf.is_claimable()
                     && !msg.is_self
                     && is_explicit_receiver
+                    && payer_matches_envelope
                     && !is_expired
-                    && !transfer_id.trim().is_empty()
-                    && !transaction_id.trim().is_empty()
                 {
                     let payer = if !payer_username.trim().is_empty() {
                         payer_username.trim().to_string()
-                    } else if msg.is_room {
-                        msg.sender_id.clone()
                     } else {
-                        msg.conversation_id.clone()
+                        envelope_payer.to_string()
                     };
                     if !payer.is_empty() && payer != self_wxid {
                         // Persist pending transfer state immediately so mobile WeChat receipt
@@ -3660,6 +3937,7 @@ impl Bridge {
                                 &serde_json::json!({
                                     "status": "pending",
                                     "wxMsgId": msg.new_msg_id,
+                                    "conversation": msg.conversation_id,
                                     "chatId": target_tg_chat_id,
                                     "payer": payer,
                                     "transactionId": transaction_id.trim(),
@@ -3701,6 +3979,7 @@ impl Bridge {
                     buttons,
                     enable_link_preview: false,
                     raw_wechat_content: true,
+                }
                 }
             }
             MessageContent::FriendCard {
@@ -3865,8 +4144,16 @@ impl Bridge {
             },
         };
 
+        let dedup_key = match &msg.content {
+            MessageContent::Revoke { target_msg_id, .. } if !target_msg_id.is_empty() => {
+                // Prefix `"recall:"` activates the SQL `"recall"` lane barrier so recall notices
+                // wait for earlier media uploads in the same chat and preserve original routes.
+                format!("recall:{target_tg_chat_id}:{target_msg_id}")
+            }
+            _ => format!("wx2tg:{target_tg_chat_id}:{}", msg.new_msg_id),
+        };
         let item = NewOutboxItem {
-            dedup_key: format!("wx2tg:{target_tg_chat_id}:{}", msg.new_msg_id),
+            dedup_key,
             wx_msg_id: msg.new_msg_id,
             wx_conversation_id: msg.conversation_id,
             tg_chat_id: target_tg_chat_id,
@@ -4079,16 +4366,20 @@ impl Bridge {
                 title,
                 description,
                 url,
-                ..
-            } => (
-                "link",
-                title.clone(),
-                Some(serde_json::json!({
+                cover_url,
+            } => {
+                let mut obj = serde_json::json!({
                     "title": title,
                     "description": description,
                     "url": url,
-                })),
-            ),
+                });
+                if !cover_url.trim().is_empty()
+                    && let Some(map) = obj.as_object_mut()
+                {
+                    map.insert("coverUrl".into(), serde_json::json!(cover_url.trim()));
+                }
+                ("link", title.clone(), Some(obj))
+            }
             MessageContent::OfficialArticles { articles } => {
                 let first_title = articles
                     .first()
@@ -4111,8 +4402,74 @@ impl Bridge {
                 )
             }
             MessageContent::Sticker { .. } => ("emoji", String::new(), None),
-            MessageContent::Revoke { replace_text, .. } => {
-                ("revoke_notice", replace_text.clone(), None)
+            MessageContent::Revoke {
+                target_msg_id,
+                replace_text,
+            } => {
+                let reply_to = if !target_msg_id.is_empty() {
+                    let orig = if let Ok(Some(orig_id)) = self
+                        .store
+                        .find_inbox_id(&msg.conversation_id, target_msg_id)
+                        .await
+                    {
+                        self.store.get_inbox_message(orig_id).await.ok().flatten()
+                    } else {
+                        None
+                    };
+                    if let Some(orig) = orig {
+                        let reply_name = orig
+                            .sender_name
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or(orig.sender_id.as_deref())
+                            .unwrap_or(sender_name)
+                            .chars()
+                            .take(200)
+                            .collect::<String>();
+                        let preview = {
+                            let b = orig.body.trim();
+                            if !b.is_empty() {
+                                b.chars().take(500).collect::<String>()
+                            } else {
+                                match orig.msg_type.as_deref() {
+                                    Some("image") => "[图片]".into(),
+                                    Some("video") => "[视频]".into(),
+                                    Some("voice") => "[语音]".into(),
+                                    Some("audio") => "[音频]".into(),
+                                    Some("emoji" | "sticker") => "[表情]".into(),
+                                    Some("file") => "[文件]".into(),
+                                    Some("link" | "official_account" | "article") => "[链接]".into(),
+                                    Some("chat_histroy") => "[聊天记录]".into(),
+                                    Some("location") => "[位置]".into(),
+                                    Some("red_packet") => "[红包]".into(),
+                                    Some("transfer") => "[转账]".into(),
+                                    _ => "[消息]".into(),
+                                }
+                            }
+                        };
+                        Some(serde_json::json!({
+                            "replyTo": {
+                                "id": orig.id,
+                                "remoteId": target_msg_id,
+                                "wxId": msg.conversation_id,
+                                "name": reply_name,
+                                "preview": preview,
+                            }
+                        }))
+                    } else {
+                        Some(serde_json::json!({
+                            "replyTo": {
+                                "remoteId": target_msg_id,
+                                "wxId": msg.conversation_id,
+                                "name": sender_name,
+                                "preview": "[消息]",
+                            }
+                        }))
+                    }
+                } else {
+                    None
+                };
+                ("revoke_notice", replace_text.clone(), reply_to)
             }
             MessageContent::Pat { text } => ("system", text.clone(), None),
             MessageContent::Unsupported { label, .. } => ("system", label.clone(), None),
@@ -4133,11 +4490,17 @@ impl Bridge {
             "xml": msg.raw_content,
         })
         .to_string();
+        let inbox_remote_id = match &msg.content {
+            MessageContent::Revoke { target_msg_id, .. } if !target_msg_id.is_empty() => {
+                Some(format!("revoke:{target_msg_id}"))
+            }
+            _ => Some(msg.new_msg_id.clone()),
+        };
         let mut row = InboxMessage {
             id: 0,
             request_id: None,
             wxid: msg.conversation_id.clone(),
-            remote_id: Some(msg.new_msg_id.clone()),
+            remote_id: inbox_remote_id,
             sender_id: Some(msg.sender_id.clone()),
             sender_name: Some(sender_name.to_string()),
             body,
@@ -4147,14 +4510,24 @@ impl Bridge {
                 "incoming".into()
             },
             msg_type: Some(msg_type.into()),
-            status: "received".into(),
+            status: if outgoing || msg.is_self {
+                "submitted".into()
+            } else {
+                "received".into()
+            },
             timestamp: if msg.create_time > 0 {
                 msg.create_time
             } else {
                 Utc::now().timestamp()
             },
             attachment_id,
-            telegram_status: Some(telegram_status.into()),
+            telegram_status: Some(
+                if matches!(msg.content, MessageContent::Revoke { .. }) {
+                    "excluded".into()
+                } else {
+                    telegram_status.into()
+                },
+            ),
             source: Some(source_json),
             details: details_val.map(|v| v.to_string()),
             body_format: None,
@@ -4189,7 +4562,7 @@ impl Bridge {
     ///   3. `POST /Directory/Query` (`Kind="contact"`) paginated backfill (with TTL/cooldown)
     ///   4. Fallback `POST /Friend/GetContractDetail` (`Data.ContactList[i].VerifyFlag`, with 30s retry cooldown)
     ///   5. If still unavailable => `None` (unknown — NEVER defaulted to `false`!)
-    async fn is_official_account(
+    pub(crate) async fn is_official_account(
         &self,
         self_wxid: &str,
         wxid: &str,
@@ -4394,8 +4767,15 @@ impl Bridge {
         if self.store.is_binding_conflict(&msg.conversation_id).await? {
             return Ok(None);
         }
-        let Some(official) = official else {
-            return Ok(None);
+        // Only fail closed on unclassified (`official == None`) when the active forum mode
+        // depends on official classification (`official_only`/`categorized`). In `off` and
+        // `unified` modes (and for `"app"`), routing does not depend on `official` (`v6` parity).
+        let mode = self.cfg.forum_mode(&rt_cfg.forum_topics_mode);
+        let official_resolved = match official {
+            Some(v) => v,
+            None if msg.conversation_id == "app" => true,
+            None if mode == "off" || mode == "unified" => false,
+            None => return Ok(None),
         };
         let prev_standalone = self
             .store
@@ -4407,7 +4787,7 @@ impl Bridge {
         let (title, avatar_url) = self
             .conversation_meta(&msg.conversation_id, msg.is_room)
             .await;
-        if let Some(category) = self.forum_for(official, msg.is_room, &rt_cfg.forum_topics_mode) {
+        if let Some(category) = self.forum_for(official_resolved, msg.is_room, &rt_cfg.forum_topics_mode) {
             let (chat, topic) = self
                 .new_topic(category, &title, &msg.conversation_id)
                 .await?;
@@ -4426,7 +4806,7 @@ impl Bridge {
                 updated_at: Utc::now().timestamp(),
             };
             self.store.upsert_binding(&binding).await?;
-            if official {
+            if official_resolved {
                 self.store
                     .upsert_official_topic(&binding.wxid, chat, topic, &title)
                     .await?;
@@ -4509,24 +4889,41 @@ impl Bridge {
         avatar_url: &str,
         force_avatar: bool,
     ) -> bool {
+        self.sync_telegram_binding_metadata_opts(binding, new_title, avatar_url, force_avatar, false)
+            .await
+    }
+
+    pub(crate) async fn sync_telegram_binding_metadata_opts(
+        &self,
+        binding: &Binding,
+        new_title: &str,
+        avatar_url: &str,
+        force_avatar: bool,
+        force_title: bool,
+    ) -> bool {
         let mut updated = binding.clone();
         let mut synced_tg = false;
         let rt_cfg = self.runtime_cfg.read().await.clone();
         let clean_title = new_title.trim();
 
         if let Some(tid) = binding.tg_topic_id {
-            if !clean_title.is_empty() && clean_title != binding.title {
-                if self
+            if !clean_title.is_empty() && (force_title || clean_title != binding.title) {
+                match self
                     .tg
                     .edit_forum_topic(binding.tg_chat_id, tid, clean_title)
                     .await
-                    .is_ok()
                 {
-                    synced_tg = true;
+                    Ok(_) => {
+                        synced_tg = true;
+                    }
+                    Err(err) if err.to_string().contains("TOPIC_NOT_MODIFIED") => {}
+                    Err(_) => {}
                 }
-                updated.title = clean_title.to_string();
-                updated.updated_at = Utc::now().timestamp();
-                let _ = self.store.update_binding(&updated).await;
+                if clean_title != binding.title {
+                    updated.title = clean_title.to_string();
+                    updated.updated_at = Utc::now().timestamp();
+                    let _ = self.store.update_binding(&updated).await;
+                }
             }
             return synced_tg;
         }
@@ -4542,16 +4939,18 @@ impl Bridge {
         }
 
         // 1. Sync Telegram group title (+ delete title notice if enabled)
-        if !clean_title.is_empty() && clean_title != binding.title {
+        if !clean_title.is_empty() && (force_title || clean_title != binding.title) {
             match user_mtp
                 .update_group_title(binding.tg_chat_id, clean_title)
                 .await
             {
                 Ok(notice_ids) => {
                     synced_tg = true;
-                    updated.title = clean_title.to_string();
-                    updated.updated_at = Utc::now().timestamp();
-                    let _ = self.store.update_binding(&updated).await;
+                    if clean_title != binding.title {
+                        updated.title = clean_title.to_string();
+                        updated.updated_at = Utc::now().timestamp();
+                        let _ = self.store.update_binding(&updated).await;
+                    }
                     if rt_cfg.delete_title_notices {
                         crate::notices::cleanup(
                             self.store.as_ref(),
@@ -4651,6 +5050,14 @@ impl Bridge {
 
     async fn unarchive_chat_id_if_needed(&self, tg_chat_id: i64, is_topic: bool) {
         if is_topic || tg_chat_id >= 0 {
+            return;
+        }
+        if self
+            .store
+            .managed_forum_ids()
+            .await
+            .is_ok_and(|ids| ids.contains(&tg_chat_id))
+        {
             return;
         }
         let now_ts = Utc::now().timestamp();
@@ -4765,14 +5172,24 @@ impl Bridge {
         const MAX_ARCHIVE_PER_SWEEP: usize = 100;
         let mut archive = Vec::new();
         let mut restore = Vec::new();
-        // Preserve previously tracked chats that weren't returned in a partial snapshot.
+        let eligible_unarchive_ids: HashSet<i64> = bindings
+            .iter()
+            .filter(|b| {
+                b.tg_topic_id.is_none()
+                    && !managed_forums.contains(&b.tg_chat_id)
+                    && b.enabled
+                    && !superseded_standalone.contains(&b.tg_chat_id)
+            })
+            .map(|b| b.tg_chat_id)
+            .collect();
+        // Preserve previously tracked eligible chats that weren't returned in a partial snapshot.
         let mut tracked: HashSet<i64> = self
             .archived
             .lock()
             .await
             .iter()
             .copied()
-            .filter(|id| !by_chat.contains_key(id))
+            .filter(|id| !by_chat.contains_key(id) && eligible_unarchive_ids.contains(id))
             .collect();
         for b in &bindings {
             if b.tg_topic_id.is_some() || managed_forums.contains(&b.tg_chat_id) {
@@ -4781,22 +5198,16 @@ impl Bridge {
             let Some(snap) = by_chat.get(&b.tg_chat_id) else {
                 continue;
             };
-            let inbox_ts = self
-                .store
-                .list_inbox_messages(&b.wxid, None, 1)
-                .await
-                .ok()
-                .and_then(|rows| rows.first().map(|m| normalize_ts_secs(m.timestamp)))
-                .unwrap_or(0);
-            let last_active = inbox_ts.max(snap.last_message_date);
+            // Match `v6:TelegramAutoArchiveService.ts:107-108,470`: rely on Telegram dialog
+            // timestamp (`snap.last_message_date`) so muted/blacklisted WebUI rows and
+            // `self_message=false` mobile chats never suppress archiving or falsely unarchive.
+            let last_active = snap.last_message_date;
             if snap.archived {
-                tracked.insert(b.tg_chat_id);
-                if b.enabled
-                    && !superseded_standalone.contains(&b.tg_chat_id)
-                    && last_active >= cutoff
-                    && restore.len() < MAX_ARCHIVE_PER_SWEEP
-                {
-                    restore.push(b.tg_chat_id);
+                if eligible_unarchive_ids.contains(&b.tg_chat_id) {
+                    tracked.insert(b.tg_chat_id);
+                    if last_active >= cutoff && restore.len() < MAX_ARCHIVE_PER_SWEEP {
+                        restore.push(b.tg_chat_id);
+                    }
                 }
             } else if !snap.pinned
                 && last_active > 0
@@ -4816,7 +5227,7 @@ impl Bridge {
                 !snap.archived
                     && !snap.pinned
                     && snap.is_active_basic_group
-                    && snap.participants_count == Some(2)
+                    && matches!(snap.participants_count, Some(2) | None)
                     && snap.chat_id < 0
                     && snap.chat_id > -1_000_000_000_000
                     && !bound_chat_ids.contains(&snap.chat_id)
@@ -4826,7 +5237,8 @@ impl Bridge {
             })
             .collect();
         orphan_candidates.sort_by_key(|snap| snap.last_message_date);
-        for snap in orphan_candidates.into_iter().take(20) {
+        let orphan_budget = MAX_ARCHIVE_PER_SWEEP.saturating_sub(archive.len());
+        for snap in orphan_candidates.into_iter().take(orphan_budget) {
             if archive.len() + orphan_archive.len() >= MAX_ARCHIVE_PER_SWEEP {
                 break;
             }
@@ -4857,7 +5269,7 @@ impl Bridge {
             match user.archive_chats(ids, true).await {
                 Ok(()) => {
                     archived_ok += ids.len();
-                    tracked.extend(ids);
+                    tracked.extend(ids.iter().copied().filter(|id| eligible_unarchive_ids.contains(id)));
                 }
                 Err(err) => {
                     let s = err.to_string();
@@ -4896,7 +5308,14 @@ impl Bridge {
         }
         let mut unarchived_ok = 0usize;
         if !flood_hit {
-            for ids in restore.chunks(20) {
+            let remaining_budget = MAX_ARCHIVE_PER_SWEEP.saturating_sub(archived_ok);
+            for ids in restore
+                .iter()
+                .take(remaining_budget)
+                .copied()
+                .collect::<Vec<_>>()
+                .chunks(20)
+            {
                 match user.archive_chats(ids, false).await {
                     Ok(()) => {
                         unarchived_ok += ids.len();
@@ -4927,6 +5346,7 @@ impl Bridge {
                 "auto-archive sweep finished"
             );
         }
+        tracked.retain(|id| eligible_unarchive_ids.contains(id));
         save_auto_archived_state(&tracked);
         *self.archived.lock().await = tracked;
         self.archived_initialized
@@ -5203,7 +5623,6 @@ impl Bridge {
         }
         let lower = err_desc.to_ascii_lowercase();
         let forum_deleted = lower.contains("chat not found")
-            || lower.contains("chat_write_forbidden")
             || lower.contains("bot was kicked")
             || lower.contains("bot is not a member")
             || lower.contains("group chat was deactivated")
@@ -5211,8 +5630,94 @@ impl Bridge {
             || lower.contains("channel_invalid")
             || lower.contains("channel_private")
             || lower.contains("chat_id_invalid");
+        let rt_mode = self.runtime_cfg.read().await.forum_topics_mode.clone();
         let old_chat_id = item.tg_chat_id;
+        // Prefer the dead forum's exact stored category (`forum:*` / `official_forum_chat_id` / `active-topic:{wxid}`)
+        // before falling back to live `is_official_account` classification (`v6:ChatForumService.ts:347-370`).
+        let mut stored_cat: Option<&'static str> = None;
+        for key in ["official", "room", "contact", "unified"] {
+            if let Ok(Some(v)) = self.store.get_kv(&format!("forum:{key}")).await
+                && v.trim().parse::<i64>().ok() == Some(old_chat_id)
+            {
+                stored_cat = Some(key);
+                break;
+            }
+        }
+        if stored_cat.is_none()
+            && self
+                .store
+                .get_official_forum_chat_id()
+                .await
+                .ok()
+                .flatten()
+                == Some(old_chat_id)
+        {
+            stored_cat = Some("official");
+        }
+        if stored_cat.is_none()
+            && let Ok(Some(active_cat)) = self
+                .store
+                .get_kv(&format!("active-topic:{}", binding.wxid))
+                .await
+        {
+            stored_cat = match active_cat.trim() {
+                "official" => Some("official"),
+                "room" => Some("room"),
+                "contact" => Some("contact"),
+                "unified" => Some("unified"),
+                _ => None,
+            };
+        }
+        let official = if stored_cat == Some("official")
+            || binding.wxid == "app"
+            || binding.wxid.ends_with("@app")
+        {
+            true
+        } else if binding.is_room || binding.wxid.ends_with("@openim") {
+            false
+        } else {
+            let cached = self
+                .store
+                .get_contact(&binding.wxid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|c| is_official_verify_flag(c.verify_flag));
+            if let Some(f) = cached {
+                f
+            } else if let Some(wx) = self.active_wxid().await {
+                self.is_official_account(&wx, &binding.wxid, false).await == Some(true)
+            } else {
+                false
+            }
+        };
+        let cat = stored_cat
+            .or_else(|| self.forum_for(official, binding.is_room, &rt_mode))
+            .unwrap_or(if official { "official" } else { "unified" });
         if forum_deleted {
+            // Respect explicitly pinned `*_FORUM_CHAT_ID` settings: never silently replace a user-pinned forum.
+            let env_key = format!(
+                "{}_FORUM_CHAT_ID",
+                if cat == "official" {
+                    "OFFICIAL_ACCOUNT".to_string()
+                } else {
+                    cat.to_uppercase()
+                }
+            );
+            let pinned_id = bridge_webui::v6_setting(self.store.as_ref(), &env_key)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .or_else(|| (cat == "unified").then_some(self.cfg.tg_forum_chat_id).flatten());
+            if pinned_id == Some(old_chat_id) {
+                warn!(
+                    chat_id = old_chat_id,
+                    env_key = %env_key,
+                    "configured pinned forum chat is unreachable; refusing to silently replace it"
+                );
+                return false;
+            }
             for key in ["contact", "room", "official", "unified"] {
                 let kv_key = format!("forum:{key}");
                 if let Ok(Some(v)) = self.store.get_kv(&kv_key).await
@@ -5236,20 +5741,6 @@ impl Bridge {
             let intent_key = format!("topic-intent:{account}:{}:{}", item.tg_chat_id, binding.wxid);
             let _ = self.store.set_kv(&intent_key, "").await;
         }
-        let rt_mode = self.runtime_cfg.read().await.forum_topics_mode.clone();
-        let official = binding.wxid == "app"
-            || (!binding.is_room
-                && self
-                    .store
-                    .get_contact(&binding.wxid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|c| is_official_verify_flag(c.verify_flag))
-                    == Some(true));
-        let cat = self
-            .forum_for(official, binding.is_room, &rt_mode)
-            .unwrap_or(if official { "official" } else { "unified" });
         let Ok((new_chat, new_topic)) = self.new_topic(cat, &binding.title, &binding.wxid).await
         else {
             return false;
@@ -5259,6 +5750,37 @@ impl Bridge {
         binding.updated_at = Utc::now().timestamp();
         if self.store.upsert_binding(&binding).await.is_err() {
             return false;
+        }
+        if official {
+            let _ = self
+                .store
+                .upsert_official_topic(&binding.wxid, new_chat, new_topic, &binding.title)
+                .await;
+        }
+        let _ = self
+            .store
+            .update_outbox_destination(item.id, new_chat, Some(new_topic))
+            .await;
+        if forum_deleted && new_chat != old_chat_id {
+            // Clean up sibling bindings pointing at the deleted forum chat so future messages recreate topics cleanly,
+            // while preserving any folded `route:standalone:{wxid}` snapshot for `/orphans` protection & `/popout`.
+            if let Ok(all_bindings) = self.store.list_bindings().await {
+                for sib in all_bindings {
+                    if sib.tg_chat_id == old_chat_id && sib.wxid != binding.wxid {
+                        let stand_key = format!("route:standalone:{}", sib.wxid);
+                        let prev_stand = self.store.get_kv(&stand_key).await.ok().flatten();
+                        let _ = self.store.delete_binding(&sib.wxid).await;
+                        if let Some(account) = self.active_wxid().await {
+                            let sib_intent =
+                                format!("topic-intent:{account}:{old_chat_id}:{}", sib.wxid);
+                            let _ = self.store.set_kv(&sib_intent, "").await;
+                        }
+                        if let Some(raw) = prev_stand.filter(|s| !s.trim().is_empty()) {
+                            let _ = self.store.set_kv(&stand_key, &raw).await;
+                        }
+                    }
+                }
+            }
         }
         item.tg_chat_id = new_chat;
         item.tg_topic_id = Some(new_topic);
@@ -5293,32 +5815,74 @@ impl Bridge {
 
     async fn send_claimed(&self, mut item: OutboxItem) {
         let mut outcome = self.deliver_outbox_item(&item).await;
+        // If another concurrent item just rebuilt a dead topic/binding, follow the new enabled route once
+        // (never rewrite original-route `recall:` items).
+        if !item.dedup_key.starts_with("recall:")
+            && let Err(TelegramError::Api { code: 409, .. }) = outcome
+            && let Ok(Some(fresh)) = self
+                .store
+                .get_binding_by_wxid(&item.wx_conversation_id)
+                .await
+            && fresh.enabled
+            && (fresh.tg_chat_id != item.tg_chat_id || fresh.tg_topic_id != item.tg_topic_id)
+        {
+            item.tg_chat_id = fresh.tg_chat_id;
+            item.tg_topic_id = fresh.tg_topic_id;
+            item.reply_to_tg_msg_id = None;
+            let _ = self
+                .store
+                .update_outbox_destination(item.id, fresh.tg_chat_id, fresh.tg_topic_id)
+                .await;
+            outcome = self.deliver_outbox_item(&item).await;
+        }
         if let Err(TelegramError::Api {
             code: 400 | 403,
             ref description,
         }) = outcome
-            && let Some(tid) = item.tg_topic_id
         {
             let lower = description.to_ascii_lowercase();
-            if lower.contains("topic_closed") {
-                if self.tg.reopen_forum_topic(item.tg_chat_id, tid).await.is_ok() {
-                    outcome = self.deliver_outbox_item(&item).await;
+            if let Some(tid) = item.tg_topic_id {
+                if lower.contains("topic_closed") {
+                    if self.tg.reopen_forum_topic(item.tg_chat_id, tid).await.is_ok() {
+                        outcome = self.deliver_outbox_item(&item).await;
+                    }
+                } else if lower.contains("message thread not found")
+                    || lower.contains("topic_deleted")
+                    || lower.contains("chat not found")
+                    || lower.contains("bot was kicked")
+                    || lower.contains("bot is not a member")
+                    || lower.contains("group chat was deactivated")
+                    || (lower.contains("supergroup") && lower.contains("deactivated"))
+                    || lower.contains("channel_invalid")
+                    || lower.contains("channel_private")
+                    || lower.contains("chat_id_invalid")
+                {
+                    let desc_owned = description.clone();
+                    if self.recover_dead_topic(&mut item, &desc_owned).await {
+                        outcome = self.deliver_outbox_item(&item).await;
+                    }
                 }
-            } else if lower.contains("message thread not found")
-                || lower.contains("topic_deleted")
-                || lower.contains("chat not found")
-                || lower.contains("chat_write_forbidden")
-                || lower.contains("bot was kicked")
-                || lower.contains("bot is not a member")
-                || lower.contains("group chat was deactivated")
-                || (lower.contains("supergroup") && lower.contains("deactivated"))
-                || lower.contains("channel_invalid")
-                || lower.contains("channel_private")
-                || lower.contains("chat_id_invalid")
+            } else if item.tg_chat_id < 0
+                && (lower.contains("bot was kicked")
+                    || lower.contains("bot is not a member")
+                    || lower.contains("chat not found")
+                    || lower.contains("group chat was deactivated")
+                    || (lower.contains("supergroup") && lower.contains("deactivated")))
             {
-                let desc_owned = description.clone();
-                if self.recover_dead_topic(&mut item, &desc_owned).await {
-                    outcome = self.deliver_outbox_item(&item).await;
+                let _g = self.group_create_lock.write().await;
+                if let Ok(Some(cur)) = self
+                    .store
+                    .get_binding_by_tg(item.tg_chat_id, None)
+                    .await
+                    && cur.wxid == item.wx_conversation_id
+                {
+                    let _ = self.store.delete_binding(&cur.wxid).await;
+                    self.forget_route(&cur).await;
+                    warn!(
+                        wxid = %cur.wxid,
+                        chat_id = item.tg_chat_id,
+                        "deleted dead standalone Telegram group binding after 403/deactivated"
+                    );
                 }
             }
         }
@@ -5334,8 +5898,25 @@ impl Bridge {
                     outbox_id = item.id,
                     "Telegram delivery unconfirmed; pausing automatic replay"
                 );
+                self.sender_streak.reset(item.tg_chat_id, item.tg_topic_id);
                 if let Err(e) = self.store.mark_outbox_unknown(item.id, &err_msg).await {
                     error!(%e,"could not save uncertain Telegram delivery");
+                } else if let Some(ref wui) = self.webui_state {
+                    let target_remote = item
+                        .dedup_key
+                        .strip_prefix("recall:")
+                        .and_then(|rest| rest.rsplit_once(':').map(|(_, id)| id))
+                        .filter(|id| !id.is_empty() && *id != "0")
+                        .unwrap_or(item.wx_msg_id.as_str());
+                    if let Ok(Some(row)) = self
+                        .store
+                        .get_inbox_by_remote(&item.wx_conversation_id, target_remote)
+                        .await
+                    {
+                        wui.publish_event(WebUiEvent::Message {
+                            message: Box::new(row),
+                        });
+                    }
                 }
             } else if let Some(delay) = crate::delivery::retry_in(
                 &err,
@@ -5354,16 +5935,38 @@ impl Bridge {
                     .await;
             } else {
                 error!(outbox_id = item.id, attempts = item.attempts, err = %err_msg, "outbox delivery permanently failed");
+                self.sender_streak.reset(item.tg_chat_id, item.tg_topic_id);
                 if self
                     .store
                     .mark_outbox_failed(item.id, &err_msg)
                     .await
                     .is_ok()
-                    && let Ok(TelegramDeliveryPayload::SpoolDocument { spool_id, .. }) =
-                        serde_json::from_str(&item.payload_json)
-                    && let Ok(path) = spool_path(&spool_id)
                 {
-                    let _ = tokio::fs::remove_file(path).await;
+                    if let Some(ref wui) = self.webui_state {
+                        let target_remote = item
+                            .dedup_key
+                            .strip_prefix("recall:")
+                            .and_then(|rest| rest.rsplit_once(':').map(|(_, id)| id))
+                            .filter(|id| !id.is_empty() && *id != "0")
+                            .unwrap_or(item.wx_msg_id.as_str());
+                        if let Ok(Some(row)) = self
+                            .store
+                            .get_inbox_by_remote(&item.wx_conversation_id, target_remote)
+                            .await
+                        {
+                            wui.publish_event(WebUiEvent::Message {
+                                message: Box::new(row),
+                            });
+                        }
+                    }
+                    if let Ok(
+                        TelegramDeliveryPayload::SpoolDocument { spool_id, .. }
+                        | TelegramDeliveryPayload::SpoolVideo { spool_id, .. },
+                    ) = serde_json::from_str(&item.payload_json)
+                        && let Ok(path) = spool_path(&spool_id)
+                    {
+                        let _ = tokio::fs::remove_file(path).await;
+                    }
                 }
             }
         }
@@ -5377,7 +5980,21 @@ impl Bridge {
             .get_binding_by_tg(item.tg_chat_id, item.tg_topic_id)
             .await
             .map_err(|_| TelegramError::Preparation("binding lookup failed".into()))?;
-        if !current.is_some_and(|b| b.wxid == item.wx_conversation_id && b.enabled) {
+        let route_allowed = if item.dedup_key.starts_with("recall:") {
+            // Recall notices intentionally follow the original delivered chat/topic even after
+            // fold/popout (`v6:TelegramBotClient.ts:1283-1291`), as long as the conversation exists.
+            current.is_some_and(|b| b.wxid == item.wx_conversation_id && b.enabled)
+                || self
+                    .store
+                    .get_binding_by_wxid(&item.wx_conversation_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|b| b.enabled)
+        } else {
+            current.is_some_and(|b| b.wxid == item.wx_conversation_id && b.enabled)
+        };
+        if !route_allowed {
             return Err(TelegramError::Api {
                 code: 409,
                 description: "destination changed or disabled".into(),
@@ -5388,40 +6005,76 @@ impl Bridge {
                 code: 400,
                 description: format!("corrupt outbox payload: {e}"),
             })?;
+        let compatible = self.compatible_display(item.tg_chat_id).await;
+        // For recall notices queued while the original message was still uploading (`'sending'`),
+        // dynamically re-resolve `message_links` at delivery time (`v6:TelegramBotClient.ts:1285-1290`)
+        // so the recall notice natively replies to the just-delivered Telegram message.
+        let resolved_reply_id = if item.reply_to_tg_msg_id.is_some() {
+            item.reply_to_tg_msg_id
+        } else if let Some(target_msg_id) = item
+            .dedup_key
+            .strip_prefix("recall:")
+            .and_then(|rest| rest.rsplit_once(':').map(|(_, id)| id))
+            .filter(|id| !id.is_empty() && *id != "0")
+        {
+            self.store
+                .find_link_by_wx_msg_id(target_msg_id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|l| {
+                    l.tg_chat_id == item.tg_chat_id
+                        && l.tg_topic_id == item.tg_topic_id
+                        && l.tg_message_id > 0
+                })
+                .map(|l| l.tg_message_id)
+        } else {
+            None
+        };
         let base_opts = SendOptions {
             topic_id: item.tg_topic_id,
-            reply_to_message_id: item.reply_to_tg_msg_id,
+            reply_to_message_id: resolved_reply_id,
             reply_markup: None,
             disable_link_preview: Some(true),
             raw_wechat_content: true,
             ..Default::default()
         };
 
-        let compatible = self.compatible_display(item.tg_chat_id).await;
-        let emoji_picture = self.runtime_cfg.read().await.emoji_picture;
-        let use_custom_emoji = !compatible
-            && !self.tg.is_custom_emoji_rejected(item.tg_chat_id)
-            && bridge_webui::v6_setting(self.store.as_ref(), "WECHAT_CUSTOM_EMOJI_ENABLED")
-                .await
-                .ok()
-                .flatten()
-                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-                .unwrap_or(true);
-        let db_fallback_links = bridge_webui::v6_setting(self.store.as_ref(), "TELEGRAM_EMOJI_FALLBACK")
-            .await
-            .ok()
-            .flatten()
-            .map(|v| !v.trim().eq_ignore_ascii_case("text"))
-            .unwrap_or_else(bridge_core::emoji_fallback_links_enabled);
-        let fallback_links = emoji_picture || db_fallback_links;
+        let emoji_enabled_cfg = bridge_webui::v6_setting(
+            self.store.as_ref(),
+            "WECHAT_CUSTOM_EMOJI_ENABLED",
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+        let use_custom_emoji = self
+            .effective_custom_emoji_for_chat(item.tg_chat_id, !compatible && emoji_enabled_cfg)
+            .await;
+        let fallback_links = self.resolve_emoji_fallback_links().await;
+        let render_caption_fallback = |c: &str| -> String {
+            let fb = bridge_core::render_wechat_emoji_fallback_html(c, fallback_links);
+            if bridge_core::visible_utf16_len(&fb) > 1024 {
+                bridge_core::strip_telegram_custom_emoji(c)
+            } else {
+                fb
+            }
+        };
         let render_caption = |cap: Option<String>| -> Option<String> {
             cap.map(|c| {
-                bridge_core::render_wechat_emoji_html_with_fallback(
+                let rendered = bridge_core::render_wechat_emoji_html_with_fallback(
                     &c,
                     use_custom_emoji,
                     fallback_links,
                     Some(1024),
-                )
+                );
+                if rendered.contains("<tg-emoji") && bridge_core::visible_utf16_len(&rendered) > 1024
+                {
+                    bridge_core::strip_telegram_custom_emoji(&rendered)
+                } else {
+                    rendered
+                }
             })
         };
         let split_long_caption = |cap: Option<String>| -> (Option<String>, Option<String>) {
@@ -5454,21 +6107,43 @@ impl Bridge {
                     .await
                     .map_err(|e| TelegramError::Preparation(e.to_string()))?
                     .len() as usize;
-                let id = bot
-                    .send_large_stream(
+                let (caption_rendered, overflow_caption) =
+                    split_long_caption(render_caption(caption_html));
+                let caption_fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                let (id, emoji_stripped) = bot
+                    .send_large_stream_checked(
                         item.tg_chat_id,
                         item.tg_topic_id.map(|n| n as i32),
-                        item.reply_to_tg_msg_id.map(|n| n as i32),
+                        resolved_reply_id.map(|n| n as i32),
                         &file_name,
                         file,
                         size,
-                        render_caption(caption_html).as_deref(),
+                        caption_rendered.as_deref(),
+                        caption_fb.as_deref(),
                         false,
+                        false,
+                        None,
+                        None,
+                        None,
+                        None,
                     )
                     .await
                     .map_err(|e| TelegramError::Transport(e.to_string()))?;
+                if emoji_stripped {
+                    self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
+                    let cache_json = self.tg.export_custom_emoji_cache().to_string();
+                    let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
+                }
                 delivered_path = Some(path);
-                synthetic_tg_message(id, item.tg_chat_id)
+                let sent_msg = synthetic_tg_message(id, item.tg_chat_id);
+                if let Some(over) = overflow_caption {
+                    let mut text_opts = base_opts.clone();
+                    text_opts.reply_to_message_id = Some(sent_msg.message_id);
+                    let _ = self
+                        .deliver_text_parts(item, &over, &text_opts, use_custom_emoji)
+                        .await;
+                }
+                sent_msg
             }
             TelegramDeliveryPayload::SpoolVideo {
                 caption_html,
@@ -5498,16 +6173,19 @@ impl Bridge {
                 let thumb = thumb_b64.and_then(|s| B64.decode(s).ok());
                 let (caption_rendered, overflow_caption) =
                     split_long_caption(render_caption(caption_html));
-                let id = bot
-                    .send_large_stream_with_video_meta(
+                let caption_fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                let (id, emoji_stripped) = bot
+                    .send_large_stream_checked(
                         item.tg_chat_id,
                         item.tg_topic_id.map(|n| n as i32),
-                        item.reply_to_tg_msg_id.map(|n| n as i32),
+                        resolved_reply_id.map(|n| n as i32),
                         &file_name,
                         file,
                         size,
                         caption_rendered.as_deref(),
+                        caption_fb.as_deref(),
                         false,
+                        true,
                         duration_sec,
                         width,
                         height,
@@ -5515,6 +6193,11 @@ impl Bridge {
                     )
                     .await
                     .map_err(|e| TelegramError::Transport(e.to_string()))?;
+                if emoji_stripped {
+                    self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
+                    let cache_json = self.tg.export_custom_emoji_cache().to_string();
+                    let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
+                }
                 delivered_path = Some(path);
                 let sent_msg = synthetic_tg_message(id, item.tg_chat_id);
                 if let Some(over) = overflow_caption {
@@ -5611,7 +6294,10 @@ impl Bridge {
                                 .await
                             {
                                 Ok(m) => m,
-                                Err(_) => {
+                                Err(
+                                    TelegramError::RichUnsupported { .. }
+                                    | TelegramError::Api { code: 400, .. },
+                                ) => {
                                     self.deliver_text_parts(
                                         item,
                                         &compat_html,
@@ -5620,6 +6306,7 @@ impl Bridge {
                                     )
                                     .await?
                                 }
+                                Err(err) => return Err(err),
                             }
                         }
                         Err(
@@ -5655,18 +6342,25 @@ impl Bridge {
                 let sent_msg = if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
                     && let Some(bot_mtp) = &self.bot_mtproto
                 {
-                    let msg_id = bot_mtp
-                        .send_large_file(
+                    let caption_fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                    let (msg_id, emoji_stripped) = bot_mtp
+                        .send_large_file_checked(
                             item.tg_chat_id,
                             item.tg_topic_id.map(|v| v as i32),
-                            item.reply_to_tg_msg_id.map(|v| v as i32),
+                            resolved_reply_id.map(|v| v as i32),
                             &file_name,
                             bytes,
                             caption_rendered.as_deref(),
-                            true,
+                            caption_fb.as_deref(),
+                            false,
                         )
                         .await
                         .map_err(|e| TelegramError::Transport(e.to_string()))?;
+                    if emoji_stripped {
+                        self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
+                        let cache_json = self.tg.export_custom_emoji_cache().to_string();
+                        let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
+                    }
                     synthetic_tg_message(msg_id, item.tg_chat_id)
                 } else if bytes.len() > 5 * 1024 * 1024 {
                     // Photos > 5 MiB exceed Telegram Bot API sendPhoto limits; fall back to sendDocument cleanly.
@@ -5687,10 +6381,7 @@ impl Bridge {
                             {
                                 let cache_json = self.tg.export_custom_emoji_cache().to_string();
                                 let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                                let fb = bridge_core::render_wechat_emoji_fallback_html(
-                                    c,
-                                    fallback_links,
-                                );
+                                let fb = render_caption_fallback(c);
                                 let _ = self
                                     .tg
                                     .edit_message_caption_with_pos(
@@ -5704,17 +6395,16 @@ impl Bridge {
                             }
                             m
                         }
-                        Err(TelegramError::Api { code: 400, .. })
-                            if caption_rendered
-                                .as_deref()
-                                .is_some_and(|c| c.contains("<tg-emoji")) =>
+                        Err(ref err)
+                            if telegram::is_custom_emoji_rejected_err(err)
+                                && caption_rendered
+                                    .as_deref()
+                                    .is_some_and(|c| c.contains("<tg-emoji")) =>
                         {
                             self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                             let cache_json = self.tg.export_custom_emoji_cache().to_string();
                             let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                            let fb = caption_rendered.as_deref().map(|c| {
-                                bridge_core::render_wechat_emoji_fallback_html(c, fallback_links)
-                            });
+                            let fb = caption_rendered.as_deref().map(&render_caption_fallback);
                             self.tg
                                 .send_document(
                                     item.tg_chat_id,
@@ -5745,10 +6435,7 @@ impl Bridge {
                             {
                                 let cache_json = self.tg.export_custom_emoji_cache().to_string();
                                 let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                                let fb = bridge_core::render_wechat_emoji_fallback_html(
-                                    c,
-                                    fallback_links,
-                                );
+                                let fb = render_caption_fallback(c);
                                 let _ = self
                                     .tg
                                     .edit_message_caption(item.tg_chat_id, m.message_id, &fb, &opts)
@@ -5756,17 +6443,16 @@ impl Bridge {
                             }
                             m
                         }
-                        Err(TelegramError::Api { code: 400, .. })
-                            if caption_rendered
-                                .as_deref()
-                                .is_some_and(|c| c.contains("<tg-emoji")) =>
+                        Err(ref err)
+                            if telegram::is_custom_emoji_rejected_err(err)
+                                && caption_rendered
+                                    .as_deref()
+                                    .is_some_and(|c| c.contains("<tg-emoji")) =>
                         {
                             self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                             let cache_json = self.tg.export_custom_emoji_cache().to_string();
                             let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                            let fb = caption_rendered.as_deref().map(|c| {
-                                bridge_core::render_wechat_emoji_fallback_html(c, fallback_links)
-                            });
+                            let fb = caption_rendered.as_deref().map(&render_caption_fallback);
                             self.tg
                                 .send_photo(
                                     item.tg_chat_id,
@@ -5821,8 +6507,7 @@ impl Bridge {
                         {
                             let cache_json = self.tg.export_custom_emoji_cache().to_string();
                             let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                            let fb =
-                                bridge_core::render_wechat_emoji_fallback_html(c, fallback_links);
+                            let fb = render_caption_fallback(c);
                             let _ = self
                                 .tg
                                 .edit_message_caption_with_pos(
@@ -5836,17 +6521,16 @@ impl Bridge {
                         }
                         m
                     }
-                    Err(TelegramError::Api { code: 400, .. })
-                        if caption_rendered
-                            .as_deref()
-                            .is_some_and(|c| c.contains("<tg-emoji")) =>
+                    Err(ref err)
+                        if telegram::is_custom_emoji_rejected_err(err)
+                            && caption_rendered
+                                .as_deref()
+                                .is_some_and(|c| c.contains("<tg-emoji")) =>
                     {
                         self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                         let cache_json = self.tg.export_custom_emoji_cache().to_string();
                         let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                        let fb = caption_rendered.as_deref().map(|c| {
-                            bridge_core::render_wechat_emoji_fallback_html(c, fallback_links)
-                        });
+                        let fb = caption_rendered.as_deref().map(&render_caption_fallback);
                         self.tg
                             .send_voice(
                                 item.tg_chat_id,
@@ -6007,16 +6691,19 @@ impl Bridge {
                     let file = tokio::fs::File::open(&tmp_path)
                         .await
                         .map_err(|e| TelegramError::Preparation(e.to_string()))?;
+                    let caption_fb = caption_rendered.as_deref().map(&render_caption_fallback);
                     let res = bot_mtp
-                        .send_large_stream_with_video_meta(
+                        .send_large_stream_checked(
                             item.tg_chat_id,
                             item.tg_topic_id.map(|v| v as i32),
-                            item.reply_to_tg_msg_id.map(|v| v as i32),
+                            resolved_reply_id.map(|v| v as i32),
                             &file_name,
                             file,
                             written,
                             caption_rendered.as_deref(),
+                            caption_fb.as_deref(),
                             false,
+                            true,
                             duration_sec,
                             width,
                             height,
@@ -6025,7 +6712,12 @@ impl Bridge {
                         .await
                         .map_err(|e| TelegramError::Transport(e.to_string()));
                     let _ = tokio::fs::remove_file(&tmp_path).await;
-                    let msg_id = res?;
+                    let (msg_id, emoji_stripped) = res?;
+                    if emoji_stripped {
+                        self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
+                        let cache_json = self.tg.export_custom_emoji_cache().to_string();
+                        let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
+                    }
                     synthetic_tg_message(msg_id, item.tg_chat_id)
                 } else {
                     match self
@@ -6050,10 +6742,7 @@ impl Bridge {
                             {
                                 let cache_json = self.tg.export_custom_emoji_cache().to_string();
                                 let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                                let fb = bridge_core::render_wechat_emoji_fallback_html(
-                                    c,
-                                    fallback_links,
-                                );
+                                let fb = render_caption_fallback(c);
                                 let _ = self
                                     .tg
                                     .edit_message_caption(
@@ -6066,17 +6755,16 @@ impl Bridge {
                             }
                             m
                         }
-                        Err(TelegramError::Api { code: 400, .. })
-                            if caption_rendered
-                                .as_deref()
-                                .is_some_and(|c| c.contains("<tg-emoji")) =>
+                        Err(ref err)
+                            if telegram::is_custom_emoji_rejected_err(err)
+                                && caption_rendered
+                                    .as_deref()
+                                    .is_some_and(|c| c.contains("<tg-emoji")) =>
                         {
                             self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                             let cache_json = self.tg.export_custom_emoji_cache().to_string();
                             let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                            let fb = caption_rendered.as_deref().map(|c| {
-                                bridge_core::render_wechat_emoji_fallback_html(c, fallback_links)
-                            });
+                            let fb = caption_rendered.as_deref().map(&render_caption_fallback);
                             self.tg
                                 .send_video_full(
                                     item.tg_chat_id,
@@ -6129,8 +6817,7 @@ impl Bridge {
                         {
                             let cache_json = self.tg.export_custom_emoji_cache().to_string();
                             let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                            let fb =
-                                bridge_core::render_wechat_emoji_fallback_html(c, fallback_links);
+                            let fb = render_caption_fallback(c);
                             let _ = self
                                 .tg
                                 .edit_message_caption(item.tg_chat_id, m.message_id, &fb, &base_opts)
@@ -6138,17 +6825,16 @@ impl Bridge {
                         }
                         m
                     }
-                    Err(TelegramError::Api { code: 400, .. })
-                        if caption_rendered
-                            .as_deref()
-                            .is_some_and(|c| c.contains("<tg-emoji")) =>
+                    Err(ref err)
+                        if telegram::is_custom_emoji_rejected_err(err)
+                            && caption_rendered
+                                .as_deref()
+                                .is_some_and(|c| c.contains("<tg-emoji")) =>
                     {
                         self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                         let cache_json = self.tg.export_custom_emoji_cache().to_string();
                         let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                        let fb = caption_rendered.as_deref().map(|c| {
-                            bridge_core::render_wechat_emoji_fallback_html(c, fallback_links)
-                        });
+                        let fb = caption_rendered.as_deref().map(&render_caption_fallback);
                         self.tg
                             .send_animation(
                                 item.tg_chat_id,
@@ -6216,18 +6902,25 @@ impl Bridge {
                 let sent_msg = if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
                     && let Some(bot_mtp) = &self.bot_mtproto
                 {
-                    let msg_id = bot_mtp
-                        .send_large_file(
+                    let caption_fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                    let (msg_id, emoji_stripped) = bot_mtp
+                        .send_large_file_checked(
                             item.tg_chat_id,
                             item.tg_topic_id.map(|v| v as i32),
-                            item.reply_to_tg_msg_id.map(|v| v as i32),
+                            resolved_reply_id.map(|v| v as i32),
                             &file_name,
                             bytes,
                             caption_rendered.as_deref(),
+                            caption_fb.as_deref(),
                             false,
                         )
                         .await
                         .map_err(|e| TelegramError::Transport(e.to_string()))?;
+                    if emoji_stripped {
+                        self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
+                        let cache_json = self.tg.export_custom_emoji_cache().to_string();
+                        let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
+                    }
                     synthetic_tg_message(msg_id, item.tg_chat_id)
                 } else {
                     match self
@@ -6247,10 +6940,7 @@ impl Bridge {
                             {
                                 let cache_json = self.tg.export_custom_emoji_cache().to_string();
                                 let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                                let fb = bridge_core::render_wechat_emoji_fallback_html(
-                                    c,
-                                    fallback_links,
-                                );
+                                let fb = render_caption_fallback(c);
                                 let _ = self
                                     .tg
                                     .edit_message_caption_with_pos(
@@ -6264,17 +6954,16 @@ impl Bridge {
                             }
                             m
                         }
-                        Err(TelegramError::Api { code: 400, .. })
-                            if caption_rendered
-                                .as_deref()
-                                .is_some_and(|c| c.contains("<tg-emoji")) =>
+                        Err(ref err)
+                            if telegram::is_custom_emoji_rejected_err(err)
+                                && caption_rendered
+                                    .as_deref()
+                                    .is_some_and(|c| c.contains("<tg-emoji")) =>
                         {
                             self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                             let cache_json = self.tg.export_custom_emoji_cache().to_string();
                             let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                            let fb = caption_rendered.as_deref().map(|c| {
-                                bridge_core::render_wechat_emoji_fallback_html(c, fallback_links)
-                            });
+                            let fb = caption_rendered.as_deref().map(&render_caption_fallback);
                             self.tg
                                 .send_document(
                                     item.tg_chat_id,
@@ -6330,16 +7019,52 @@ impl Bridge {
             .as_ref()
             .and_then(|r| r.sender_id.clone())
             .unwrap_or_default();
+        let src_json = inbox_row
+            .as_ref()
+            .and_then(|r| r.source.as_deref())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        let parse_wx_client_id = |v: &serde_json::Value| -> Option<i64> {
+            let n = v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))?;
+            let normalized = if n < 0 && n >= i64::from(i32::MIN) {
+                i64::from((n as i32) as u32)
+            } else {
+                n
+            };
+            (normalized > 0).then_some(normalized)
+        };
+        let wx_client_msg_id = src_json.as_ref().and_then(|v| {
+            v.get("ClientMsgId")
+                .and_then(parse_wx_client_id)
+                .or_else(|| v.get("MsgId").and_then(parse_wx_client_id))
+        });
+        let raw_created = src_json
+            .as_ref()
+            .and_then(|v| {
+                v.get("CreateTime").and_then(|t| {
+                    t.as_i64()
+                        .or_else(|| t.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+            })
+            .filter(|&t| t > 0)
+            .or_else(|| inbox_row.as_ref().map(|r| r.timestamp).filter(|&t| t > 0))
+            .unwrap_or_else(|| Utc::now().timestamp());
+        let created_at = if raw_created > 100_000_000_000 {
+            raw_created / 1000
+        } else {
+            raw_created
+        };
         self.store
             .save_message_link(&MessageLink {
                 wx_msg_id: item.wx_msg_id.clone(),
                 wx_conversation_id: item.wx_conversation_id.clone(),
                 wx_sender_id,
-                wx_client_msg_id: None,
+                wx_client_msg_id,
                 tg_chat_id: item.tg_chat_id,
                 tg_topic_id: item.tg_topic_id,
                 tg_message_id: sent.message_id,
-                created_at: Utc::now().timestamp(),
+                created_at,
             })
             .await
             .map_err(|_| {
@@ -6349,12 +7074,26 @@ impl Bridge {
             .mark_outbox_sent(item.id)
             .await
             .map_err(|_| TelegramError::Transport("failed to commit Telegram delivery".into()))?;
-        if let Some(ref wui) = self.webui_state
-            && let Some(row) = inbox_row
-        {
-            wui.publish_event(WebUiEvent::Message {
-                message: Box::new(row),
-            });
+        if let Some(ref wui) = self.webui_state {
+            let sse_remote = item
+                .dedup_key
+                .strip_prefix("recall:")
+                .and_then(|rest| rest.rsplit_once(':').map(|(_, id)| id))
+                .filter(|id| !id.is_empty() && *id != "0")
+                .unwrap_or(item.wx_msg_id.as_str());
+            if let Ok(Some(updated_row)) = self
+                .store
+                .get_inbox_by_remote(&item.wx_conversation_id, sse_remote)
+                .await
+            {
+                wui.publish_event(WebUiEvent::Message {
+                    message: Box::new(updated_row),
+                });
+            } else if let Some(row) = inbox_row {
+                wui.publish_event(WebUiEvent::Message {
+                    message: Box::new(row),
+                });
+            }
         }
         crate::notify::telegram_delivery(true);
         if let Some(path) = delivered_path {
@@ -6453,6 +7192,8 @@ impl Bridge {
                 let Some(wxid) = self.active_wxid().await else {
                     return;
                 };
+                self.unarchive_if_needed(&binding).await;
+                self.sender_streak.reset(chat_id, topic_id);
                 let _ = sender_name;
                 if let Some((lat, lon, title, addr)) = location {
                     if !self
@@ -6476,7 +7217,12 @@ impl Bridge {
                         .await;
                     let receipt = send_res.as_ref().cloned().unwrap_or_default();
                     let confirmed = receipt.new_msg_id.parse::<u64>().is_ok_and(|id| id > 0);
-                    self.journal_telegram(
+                    crate::notify::wechat_delivery(confirmed);
+                    let definite_fail = send_res
+                        .as_ref()
+                        .err()
+                        .is_some_and(is_definite_wechat_send_rejection);
+                    self.journal_telegram_with_failure(
                         &binding,
                         i64::from(message_id),
                         &wxid,
@@ -6485,15 +7231,22 @@ impl Bridge {
                         &label_title,
                         None,
                         &receipt,
+                        definite_fail,
                     )
                     .await;
                     drop(_echo_guard);
                     if !confirmed {
+                        let notice = match send_res {
+                            Err(e) if definite_fail => {
+                                format!("❌ 转发群成员位置失败：{}", escape_html(&e.to_string()))
+                            }
+                            _ => "位置发送结果未确认，请先在微信中核对，避免重复发送。".into(),
+                        };
                         let _ = self
                             .tg
                             .send_message(
                                 chat_id,
-                                "位置发送结果未确认，请先在微信中核对，避免重复发送。",
+                                &notice,
                                 &SendOptions {
                                     topic_id,
                                     reply_to_message_id: Some(i64::from(message_id)),
@@ -6533,9 +7286,14 @@ impl Bridge {
                                 "sticker" => {
                                     let ext = dl
                                         .file_name
-                                        .rsplit('.')
-                                        .next()
-                                        .unwrap_or("webp");
+                                        .rsplit_once('.')
+                                        .map(|(_, e)| e)
+                                        .filter(|e| !e.is_empty())
+                                        .unwrap_or(match dl.mime_type.as_str() {
+                                            "video/webm" => "webm",
+                                            "application/x-tgsticker" => "tgs",
+                                            _ => "webp",
+                                        });
                                     match self.media.sticker_to_gif(&dl.bytes, ext).await {
                                         Ok(gif) => {
                                             let att = self
@@ -6567,7 +7325,23 @@ impl Bridge {
                                                 .send_voice(&wxid, &binding.wxid, &silk, ms, 4)
                                                 .await
                                         }
-                                        Err(e) => Err(e),
+                                        Err(silk_err) => {
+                                            warn!(%silk_err, "OtherUserGroupMessage SILK encode failed; falling back to MP3");
+                                            match self.media.ogg_to_mp3(&dl.bytes).await {
+                                                Ok(mp3) => {
+                                                    self.wx
+                                                        .send_voice(
+                                                            &wxid,
+                                                            &binding.wxid,
+                                                            &mp3,
+                                                            dl.duration_sec.max(1) * 1000,
+                                                            2,
+                                                        )
+                                                        .await
+                                                }
+                                                Err(e) => Err(e),
+                                            }
+                                        }
                                     };
                                     ("voice", att, res)
                                 }
@@ -6597,52 +7371,79 @@ impl Bridge {
                                     };
                                     ("video", att, res)
                                 }
-                                "animation" => match self.media.sticker_to_gif(&dl.bytes, "mp4").await
-                                {
-                                    Ok(gif) => {
+                                "animation" => {
+                                    let is_gif = dl.mime_type.eq_ignore_ascii_case("image/gif")
+                                        || dl.bytes.starts_with(b"GIF8")
+                                        || dl.file_name.to_ascii_lowercase().ends_with(".gif");
+                                    if is_gif && dl.bytes.len() <= 1024 * 1024 {
                                         let att = self
-                                            .cache_inbound_file(&gif, "animation.gif", "image")
+                                            .cache_inbound_file(&dl.bytes, &dl.file_name, "image")
                                             .await;
                                         (
                                             "emoji",
                                             att,
                                             self.wx
-                                                .send_emoji_bytes(&wxid, &binding.wxid, &gif)
+                                                .send_emoji_bytes(&wxid, &binding.wxid, &dl.bytes)
                                                 .await,
                                         )
-                                    }
-                                    Err(_) => {
+                                    } else if dl.bytes.len() <= 25 * 1024 * 1024 {
+                                        let conv_ext = if is_gif { "gif" } else { "mp4" };
+                                        match self.media.sticker_to_gif(&dl.bytes, conv_ext).await {
+                                            Ok(gif) if !gif.is_empty() && gif.len() <= 1024 * 1024 => {
+                                                let att = self
+                                                    .cache_inbound_file(&gif, "animation.gif", "image")
+                                                    .await;
+                                                (
+                                                    "emoji",
+                                                    att,
+                                                    self.wx
+                                                        .send_emoji_bytes(&wxid, &binding.wxid, &gif)
+                                                        .await,
+                                                )
+                                            }
+                                            _ if is_gif => {
+                                                let att = self
+                                                    .cache_inbound_file(&dl.bytes, &dl.file_name, "file")
+                                                    .await;
+                                                let res = self
+                                                    .wx
+                                                    .send_file(&wxid, &binding.wxid, &dl.file_name, dl.bytes)
+                                                    .await;
+                                                ("file", att, res)
+                                            }
+                                            _ => {
+                                                let att = self
+                                                    .cache_inbound_file(&dl.bytes, &dl.file_name, "video")
+                                                    .await;
+                                                let thumb = self
+                                                    .media
+                                                    .extract_video_thumbnail_jpeg(&dl.bytes)
+                                                    .await
+                                                    .unwrap_or_default();
+                                                let res = self
+                                                    .wx
+                                                    .send_video(
+                                                        &wxid,
+                                                        &binding.wxid,
+                                                        &dl.bytes,
+                                                        &thumb,
+                                                        dl.duration_sec.max(1),
+                                                    )
+                                                    .await;
+                                                ("video", att, res)
+                                            }
+                                        }
+                                    } else {
                                         let att = self
-                                            .cache_inbound_file(&dl.bytes, &dl.file_name, "video")
+                                            .cache_inbound_file(&dl.bytes, &dl.file_name, "file")
                                             .await;
-                                        let res = if dl.bytes.len() <= 25 * 1024 * 1024 {
-                                            let thumb = self
-                                                .media
-                                                .extract_video_thumbnail_jpeg(&dl.bytes)
-                                                .await
-                                                .unwrap_or_default();
-                                            self.wx
-                                                .send_video(
-                                                    &wxid,
-                                                    &binding.wxid,
-                                                    &dl.bytes,
-                                                    &thumb,
-                                                    dl.duration_sec.max(1),
-                                                )
-                                                .await
-                                        } else {
-                                            self.wx
-                                                .send_file(
-                                                    &wxid,
-                                                    &binding.wxid,
-                                                    &dl.file_name,
-                                                    dl.bytes,
-                                                )
-                                                .await
-                                        };
-                                        ("video", att, res)
+                                        let res = self
+                                            .wx
+                                            .send_file(&wxid, &binding.wxid, &dl.file_name, dl.bytes)
+                                            .await;
+                                        ("file", att, res)
                                     }
-                                },
+                                }
                                 _ => {
                                     let att = self
                                         .cache_inbound_file(&dl.bytes, &dl.file_name, "file")
@@ -6658,7 +7459,12 @@ impl Bridge {
                             };
                             let receipt = send_res.as_ref().cloned().unwrap_or_default();
                             let confirmed = receipt.new_msg_id.parse::<u64>().is_ok_and(|id| id > 0);
-                            self.journal_telegram(
+                            crate::notify::wechat_delivery(confirmed);
+                            let definite_fail = send_res
+                                .as_ref()
+                                .err()
+                                .is_some_and(is_definite_wechat_send_rejection);
+                            self.journal_telegram_with_failure(
                                 &binding,
                                 i64::from(message_id),
                                 &wxid,
@@ -6667,13 +7473,17 @@ impl Bridge {
                                 "",
                                 attachment,
                                 &receipt,
+                                definite_fail,
                             )
                             .await;
                             drop(_echo_guard);
                             if !confirmed {
                                 let err_text = match send_res {
-                                    Err(e) => format!("❌ 转发群成员媒体失败：{}", escape_html(&e.to_string())),
-                                    Ok(_) => "未拿到微信发送回执，请先在微信核对，避免重复发送。".into(),
+                                    Err(e) if definite_fail => format!(
+                                        "❌ 转发群成员媒体失败：{}",
+                                        escape_html(&e.to_string())
+                                    ),
+                                    _ => "未拿到微信发送回执，请先在微信核对，避免重复发送。".into(),
                                 };
                                 let _ = self
                                     .tg
@@ -6699,7 +7509,15 @@ impl Bridge {
                                 )
                                 .await;
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            let _ = self
+                                .store
+                                .complete_send(
+                                    &format!("telegram:{}:{chat_id}:{message_id}:media", self.bot_id),
+                                    "failed",
+                                )
+                                .await;
+                        }
                     }
                 }
                 if text.trim().is_empty() {
@@ -6723,7 +7541,12 @@ impl Bridge {
                 let send_res = self.wx.send_text(&wxid, &binding.wxid, &outbound, "").await;
                 let receipt = send_res.as_ref().cloned().unwrap_or_default();
                 let confirmed = receipt.new_msg_id.parse::<u64>().is_ok_and(|id| id > 0);
-                self.journal_telegram(
+                crate::notify::wechat_delivery(confirmed);
+                let definite_fail = send_res
+                    .as_ref()
+                    .err()
+                    .is_some_and(is_definite_wechat_send_rejection);
+                self.journal_telegram_with_failure(
                     &binding,
                     i64::from(message_id),
                     &wxid,
@@ -6732,13 +7555,16 @@ impl Bridge {
                     &outbound,
                     None,
                     &receipt,
+                    definite_fail,
                 )
                 .await;
                 drop(_echo_guard);
                 if !confirmed {
                     let err_text = match send_res {
-                        Err(e) => format!("❌ 发送失败：{}", escape_html(&e.to_string())),
-                        Ok(_) => "未拿到微信发送回执，请先在微信核对，避免重复发送。".into(),
+                        Err(e) if definite_fail => {
+                            format!("❌ 发送失败：{}", escape_html(&e.to_string()))
+                        }
+                        _ => "未拿到微信发送回执，请先在微信核对，避免重复发送。".into(),
                     };
                     let _ = self
                         .tg
@@ -6918,27 +7744,32 @@ impl Bridge {
                     .map(str::trim)
                     .filter(|c| c.starts_with("/follow"))
             });
-        // Fresh install without TG_OWNER_ID: first private /start, /login or /flogin claims owner (`v6` parity).
+        // Fresh install without TG_OWNER_ID: only explicit /login or /flogin auto-claims owner;
+        // /start and /help remain viewable unbound until the user starts onboarding (`v6` parity).
+        let cmd_base = cmd_text_opt
+            .and_then(|raw| raw.split_whitespace().next())
+            .and_then(|c| c.split('@').next());
+        let unbound_private_onboarding_cmd = self.owner_id() == 0
+            && msg.chat.kind == "private"
+            && msg.chat.id > 0
+            && sender_id == msg.chat.id
+            && matches!(cmd_base, Some("/start" | "/help"));
         if self.owner_id() == 0
             && msg.chat.kind == "private"
             && msg.chat.id > 0
             && sender_id == msg.chat.id
-            && let Some(cmd_raw) = cmd_text_opt
-            && matches!(
-                cmd_raw.split_whitespace().next().and_then(|c| c.split('@').next()),
-                Some("/start" | "/login" | "/flogin")
-            )
+            && matches!(cmd_base, Some("/login" | "/flogin"))
         {
             self.claim_owner(msg.chat.id).await;
         }
         let is_owner = self.owner_id() > 0 && sender_id == self.owner_id();
         if is_owner
-            && let Some(prem) = msg.from.as_ref().and_then(|u| u.is_premium)
+            && let Some(u) = msg.from.as_ref()
         {
-            self.interactions.lock().await.owner_is_premium = Some(prem);
+            self.interactions.lock().await.owner_is_premium = Some(u.is_premium.unwrap_or(false));
         }
         if let Some(text) = cmd_text_opt {
-            if is_owner {
+            if is_owner || unbound_private_onboarding_cmd {
                 let command = text.split_whitespace().next().unwrap_or("");
                 if let Some((_, name)) = command.split_once('@')
                     && !self
@@ -6980,7 +7811,7 @@ impl Bridge {
                         .await;
                     return;
                 }
-                self.handle_command(&msg, text).await;
+                Box::pin(self.handle_command(&msg, text)).await;
             } else if msg.chat.kind == "private" {
                 let en = self.runtime_cfg.read().await.language.starts_with("en");
                 let _ = self
@@ -7023,7 +7854,10 @@ impl Bridge {
         if is_owner && msg.date >= self.started_at - 30 && self.handle_tg_auth_text(&msg).await {
             return;
         }
-        if is_owner && msg.date >= self.started_at - 30 && self.handle_pending_command(&msg).await {
+        if is_owner
+            && msg.date >= self.started_at - 30
+            && Box::pin(self.handle_pending_command(&msg)).await
+        {
             return;
         }
         // Handle Blacklist Add / Search pending text prompts BEFORE binding check so owner private chat works!
@@ -7053,15 +7887,21 @@ impl Bridge {
             if let Some(prompt) = bl_prompt {
                 match prompt {
                     PendingTextPrompt::BlacklistAdd { panel_msg_id } => {
-                        let q = raw_input.trim();
-                        let exact_id = q.starts_with("wxid_")
-                            || q.starts_with("gh_")
-                            || q.contains('@');
+                        let (q_raw, note_raw) = raw_input
+                            .split_once('|')
+                            .map(|(a, b)| (a.trim(), b.trim()))
+                            .unwrap_or((raw_input.trim(), ""));
+                        let q = q_raw;
+                        let note_str: String = note_raw.chars().take(200).collect();
+                        let exact_id = is_likely_raw_wxid(q);
                         let mut matches: Vec<(String, String, i32)> = Vec::new();
                         if !exact_id {
+                            let mut seen_ids = std::collections::HashSet::new();
                             if let Ok(rooms) = self.store.list_rooms(Some(q), 20).await {
                                 for r in rooms {
-                                    matches.push((r.chatroom_id.clone(), r.display_name().to_string(), 1));
+                                    if seen_ids.insert(r.chatroom_id.clone()) {
+                                        matches.push((r.chatroom_id.clone(), r.display_name().to_string(), 1));
+                                    }
                                 }
                             }
                             if let Ok(contacts) = self.store.list_contacts(Some(q), 20).await {
@@ -7069,14 +7909,37 @@ impl Bridge {
                                     if c.wxid.ends_with("@chatroom") || c.wxid.ends_with("@im.chatroom") {
                                         continue;
                                     }
-                                    let kind = if !c.wxid.ends_with("@openim")
-                                        && is_official_verify_flag(c.verify_flag) == Some(true)
-                                    {
-                                        2
+                                    if seen_ids.insert(c.wxid.clone()) {
+                                        let kind = crate::commands::classify_blacklist_kind(
+                                            &c.wxid,
+                                            c.verify_flag,
+                                        );
+                                        matches.push((c.wxid.clone(), c.display_name().to_string(), kind));
+                                    }
+                                }
+                            }
+                            let q_low = q.to_ascii_lowercase();
+                            if let Ok(bindings) = self.store.list_bindings().await {
+                                for b in bindings {
+                                    if seen_ids.contains(&b.wxid) {
+                                        continue;
+                                    }
+                                    let name = if b.title.trim().is_empty() {
+                                        b.wxid.clone()
                                     } else {
-                                        0
+                                        b.title.trim().to_string()
                                     };
-                                    matches.push((c.wxid.clone(), c.display_name().to_string(), kind));
+                                    if b.wxid.to_ascii_lowercase().contains(&q_low)
+                                        || name.to_ascii_lowercase().contains(&q_low)
+                                    {
+                                        seen_ids.insert(b.wxid.clone());
+                                        let kind = if b.is_room {
+                                            1
+                                        } else {
+                                            crate::commands::classify_blacklist_kind(&b.wxid, None)
+                                        };
+                                        matches.push((b.wxid, name, kind));
+                                    }
                                 }
                             }
                         }
@@ -7093,6 +7956,9 @@ impl Bridge {
                                             _ => "[友]",
                                         };
                                         let tok = inter.register_blacklist_target(&id);
+                                        if !note_str.is_empty() {
+                                            inter.blacklist_pick_notes.insert(tok.clone(), note_str.clone());
+                                        }
                                         vec![InlineButton::callback(
                                             format!(
                                                 "➕ {tag} {}",
@@ -7103,7 +7969,10 @@ impl Bridge {
                                     })
                                     .collect()
                             };
-                            kb_rows.push(vec![InlineButton::callback("‹ 返回列表", "bl:list")]);
+                            kb_rows.push(vec![
+                                InlineButton::callback("重新搜索", "bl:add"),
+                                InlineButton::callback("‹ 返回列表", "bl:list"),
+                            ]);
                             let html = format!(
                                 "<b>添加黑名单</b>\n\n找到多位匹配 <code>{}</code> 的会话，点击直接拉黑：",
                                 escape_html(q)
@@ -7128,34 +7997,22 @@ impl Bridge {
                                 .await;
                             return;
                         }
-                        let valid_raw_wxid = q.starts_with("wxid_")
-                            || q.starts_with("gh_")
-                            || q.ends_with("@chatroom")
-                            || q.ends_with("@im.chatroom")
-                            || q.ends_with("@openim");
                         let (target_wxid, target_title, target_kind) = if let Some((id, name, kind)) =
                             matches.into_iter().next()
                         {
                             (id, name, kind)
-                        } else if valid_raw_wxid {
+                        } else if exact_id {
                             let is_room =
                                 q.ends_with("@chatroom") || q.ends_with("@im.chatroom");
                             let (title, _) = self.conversation_meta(q, is_room).await;
-                            let kind = if is_room {
-                                1
-                            } else if self
+                            let verify_flag = self
                                 .store
                                 .get_contact(q)
                                 .await
                                 .ok()
                                 .flatten()
-                                .and_then(|c| is_official_verify_flag(c.verify_flag))
-                                == Some(true)
-                            {
-                                2
-                            } else {
-                                0
-                            };
+                                .and_then(|c| c.verify_flag);
+                            let kind = crate::commands::classify_blacklist_kind(q, verify_flag);
                             (q.to_string(), title, kind)
                         } else {
                             let html = format!(
@@ -7202,7 +8059,7 @@ impl Bridge {
                                 wxid: target_wxid.clone(),
                                 name: target_title,
                                 kind: target_kind,
-                                note: String::new(),
+                                note: note_str,
                                 source: "telegram".into(),
                                 created_at: now,
                                 updated_at: now,
@@ -7215,8 +8072,13 @@ impl Bridge {
                             b.updated_at = Utc::now().timestamp();
                             let _ = self.store.update_binding(&b).await;
                         }
-                        self.show_blacklist_card(msg.chat.id, msg.message_thread_id, panel_msg_id)
-                            .await;
+                        self.show_blacklist_detail_card(
+                            msg.chat.id,
+                            msg.message_thread_id,
+                            &target_wxid,
+                            panel_msg_id,
+                        )
+                        .await;
                         return;
                     }
                     PendingTextPrompt::BlacklistSearch { panel_msg_id } => {
@@ -7250,8 +8112,13 @@ impl Bridge {
                             item.updated_at = Utc::now().timestamp_millis();
                             let _ = self.store.upsert_blacklist(&item).await;
                         }
-                        self.show_blacklist_card(msg.chat.id, msg.message_thread_id, panel_msg_id)
-                            .await;
+                        self.show_blacklist_detail_card(
+                            msg.chat.id,
+                            msg.message_thread_id,
+                            &wxid,
+                            panel_msg_id,
+                        )
+                        .await;
                         return;
                     }
                     PendingTextPrompt::BlacklistEditName { wxid, panel_msg_id } => {
@@ -7264,8 +8131,13 @@ impl Bridge {
                             item.updated_at = Utc::now().timestamp_millis();
                             let _ = self.store.upsert_blacklist(&item).await;
                         }
-                        self.show_blacklist_card(msg.chat.id, msg.message_thread_id, panel_msg_id)
-                            .await;
+                        self.show_blacklist_detail_card(
+                            msg.chat.id,
+                            msg.message_thread_id,
+                            &wxid,
+                            panel_msg_id,
+                        )
+                        .await;
                         return;
                     }
                     PendingTextPrompt::SolitaireJoinCustom { .. } => {}
@@ -7736,6 +8608,8 @@ impl Bridge {
                         .store
                         .find_link_by_tg(msg.chat.id, reply.message_id)
                         .await
+                    && link.wx_conversation_id == binding.wxid
+                    && link.tg_topic_id == msg.message_thread_id
                     && link.wx_msg_id.trim().parse::<u64>().is_ok_and(|n| n > 0)
                 {
                     let inbox_row = self
@@ -7801,6 +8675,8 @@ impl Bridge {
                     .store
                     .find_link_by_tg(msg.chat.id, reply.message_id)
                     .await
+                && link.wx_conversation_id == binding.wxid
+                && link.tg_topic_id == msg.message_thread_id
                 && link.wx_msg_id.trim().parse::<u64>().is_ok_and(|n| n > 0)
             {
                 // Native WeChat quote/reply (outer Type 49, inner appmsg type 57)
@@ -8003,38 +8879,56 @@ impl Bridge {
                 )
                 .await
             {
-                Ok((_, bytes)) => match self.media.sticker_to_gif(&bytes, "mp4").await {
-                    Ok(gif) if !gif.is_empty() && gif.len() <= 1024 * 1024 => {
-                        attachment = self
-                            .cache_inbound_file(&gif, "animation.gif", "image")
-                            .await;
-                        self.wx.send_emoji_bytes(&wxid, &binding.wxid, &gif).await
-                    }
-                    _ => {
-                        // Long/large Telegram animations fall back to WeChat video (<=25 MiB) or file (`v6` parity).
-                        if bytes.len() <= 25 * 1024 * 1024 {
-                            attachment = self.cache_inbound_file(&bytes, fname, "video").await;
-                            let thumb = self
-                                .media
-                                .extract_video_thumbnail_jpeg(&bytes)
-                                .await
-                                .unwrap_or_default();
-                            let dur = self
-                                .media
-                                .probe_video_info(&bytes)
-                                .await
-                                .and_then(|(_, _, d)| d)
-                                .unwrap_or(1)
-                                .max(1);
-                            self.wx
-                                .send_video(&wxid, &binding.wxid, &bytes, &thumb, dur)
-                                .await
-                        } else {
-                            attachment = self.cache_inbound_file(&bytes, fname, "file").await;
-                            self.wx.send_file(&wxid, &binding.wxid, fname, bytes).await
+                Ok((_, bytes)) => {
+                    let is_gif = anim
+                        .mime_type
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("image/gif"))
+                        || bytes.starts_with(b"GIF8")
+                        || fname.to_ascii_lowercase().ends_with(".gif");
+                    if is_gif && bytes.len() <= 1024 * 1024 {
+                        attachment = self.cache_inbound_file(&bytes, fname, "image").await;
+                        self.wx.send_emoji_bytes(&wxid, &binding.wxid, &bytes).await
+                    } else {
+                        let conv_ext = if is_gif { "gif" } else { "mp4" };
+                        match self.media.sticker_to_gif(&bytes, conv_ext).await {
+                            Ok(gif) if !gif.is_empty() && gif.len() <= 1024 * 1024 => {
+                                attachment = self
+                                    .cache_inbound_file(&gif, "animation.gif", "image")
+                                    .await;
+                                self.wx.send_emoji_bytes(&wxid, &binding.wxid, &gif).await
+                            }
+                            _ if is_gif => {
+                                attachment = self.cache_inbound_file(&bytes, fname, "file").await;
+                                self.wx.send_file(&wxid, &binding.wxid, fname, bytes).await
+                            }
+                            _ => {
+                                // Long/large Telegram animations fall back to WeChat video (<=25 MiB) or file (`v6` parity).
+                                if bytes.len() <= 25 * 1024 * 1024 {
+                                    attachment = self.cache_inbound_file(&bytes, fname, "video").await;
+                                    let thumb = self
+                                        .media
+                                        .extract_video_thumbnail_jpeg(&bytes)
+                                        .await
+                                        .unwrap_or_default();
+                                    let dur = self
+                                        .media
+                                        .probe_video_info(&bytes)
+                                        .await
+                                        .and_then(|(_, _, d)| d)
+                                        .unwrap_or(1)
+                                        .max(1);
+                                    self.wx
+                                        .send_video(&wxid, &binding.wxid, &bytes, &thumb, dur)
+                                        .await
+                                } else {
+                                    attachment = self.cache_inbound_file(&bytes, fname, "file").await;
+                                    self.wx.send_file(&wxid, &binding.wxid, fname, bytes).await
+                                }
+                            }
                         }
                     }
-                },
+                }
                 Err(e) => Err(e),
             }
         } else if let Some(sticker) = &msg.sticker {
@@ -8315,18 +9209,7 @@ impl Bridge {
                 let s = err.to_string();
                 let lower = s.to_ascii_lowercase();
                 warn!(%err, "Telegram to WeChat submission failed or unconfirmed");
-                if !lower.contains("timeout")
-                    && !lower.contains("timed out")
-                    && !lower.contains("connection")
-                    && (s.contains("failed (")
-                        || s.contains("Pad API error")
-                        || s.contains("HTTP 4")
-                        || s.contains("微信文件上限")
-                        || s.contains("MTProto unavailable")
-                        || lower.contains("download")
-                        || lower.contains("ffmpeg")
-                        || lower.contains("silk"))
-                {
+                if is_definite_wechat_send_rejection(&err) {
                     definite_rejection = Some(s.clone());
                 }
                 if s.contains("(-13)")
@@ -8349,7 +9232,7 @@ impl Bridge {
         };
         let confirmed = receipt.new_msg_id.parse::<u64>().is_ok_and(|id| id > 0);
         crate::notify::wechat_delivery(confirmed);
-        self.journal_telegram(
+        self.journal_telegram_with_failure(
             &binding,
             msg.message_id,
             &wxid,
@@ -8358,6 +9241,7 @@ impl Bridge {
             msg.text.as_deref().unwrap_or_default(),
             attachment,
             &receipt,
+            definite_rejection.is_some(),
         )
         .await;
         if !confirmed && definite_rejection.is_some() {
@@ -8397,8 +9281,15 @@ impl Bridge {
     }
 
     pub async fn handle_callback_query(self: &Arc<Self>, cb: TgCallbackQuery) {
+        let data = cb.data.as_deref().unwrap_or("");
         let owner_id = self.owner_id();
-        if owner_id <= 0 || cb.from.id != owner_id {
+        let unbound_private_onboarding = owner_id <= 0
+            && data.starts_with("ob:")
+            && cb
+                .message
+                .as_ref()
+                .is_some_and(|m| m.chat.kind == "private" && m.chat.id == cb.from.id);
+        if !unbound_private_onboarding && (owner_id <= 0 || cb.from.id != owner_id) {
             let _ = self
                 .tg
                 .answer_callback_query(&cb.id, Some("无权限"), true)
@@ -8407,18 +9298,15 @@ impl Bridge {
         }
         {
             let mut inter = self.interactions.lock().await;
-            if let Some(p) = cb.from.is_premium {
-                inter.owner_is_premium = Some(p);
-            }
+            inter.owner_is_premium = Some(cb.from.is_premium.unwrap_or(false));
             inter.prune_callbacks();
         }
-        let data = cb.data.as_deref().unwrap_or("");
         if let Some(key) = data.strip_prefix("num-") {
             self.handle_tg_auth_numpad(&cb, key).await;
             return;
         }
         if let Some(op) = data.strip_prefix("mom:") {
-            self.moment_action(&cb, op).await;
+            Box::pin(self.moment_action(&cb, op)).await;
             return;
         }
         let msg = cb.message.as_ref();
@@ -8455,11 +9343,23 @@ impl Bridge {
                 .await;
             return;
         }
+        if data == "ga:c" {
+            if let Some(m) = msg {
+                let _ = self
+                    .tg
+                    .edit_message_text(m.chat.id, m.message_id, "<i>已取消操作。</i>", &SendOptions::default())
+                    .await;
+            }
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("已取消"), false)
+                .await;
+            return;
+        }
         if matches!(
             data.split(':').next(),
             Some(
-                "ga" | "tfo"
-                    | "rpc"
+                "ga" | "rpc"
                     | "rpx"
                     | "wof"
                     | "wofc"
@@ -8574,126 +9474,265 @@ impl Bridge {
                 }
                 let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
                 let parsed = bridge_core::parse_chat_record_top_level(&raw_xml);
-                let mut rows: Vec<Vec<InlineButton>> = Vec::new();
-                if !parsed.attachments.is_empty() {
-                    let mut totals: HashMap<&str, usize> = HashMap::new();
-                    for att in parsed.attachments.iter().take(20) {
-                        *totals.entry(att.kind.as_str()).or_insert(0) += 1;
-                    }
-                    let mut seen: HashMap<&str, usize> = HashMap::new();
-                    let mut inter = self.interactions.lock().await;
-                    for att in parsed.attachments.iter().take(20) {
-                        let seq = {
-                            let c = seen.entry(att.kind.as_str()).or_insert(0);
-                            *c += 1;
-                            *c
-                        };
-                        let many = totals.get(att.kind.as_str()).copied().unwrap_or(0) > 1;
-                        let label = match att.kind.as_str() {
-                            "image" => if many { format!("📥 下载图片 {seq}") } else { "📥 下载图片".into() },
-                            "emoji" => if many { format!("📥 下载表情 {seq}") } else { "📥 下载表情".into() },
-                            "video" => if many { format!("📥 下载视频 {seq}") } else { "📥 下载视频".into() },
-                            _ => {
-                                let short: String = att.file_name.trim().chars().take(24).collect();
-                                if !short.is_empty() {
-                                    format!("📥 下载文件 {short}")
-                                } else if many {
-                                    format!("📥 下载文件 {seq}")
-                                } else {
-                                    "📥 下载文件".into()
-                                }
+                let build_chrn_kb = |embedded: &std::collections::HashSet<String>| {
+                    let parsed_ref = &parsed;
+                    let conv = conversation.clone();
+                    let interactions = &self.interactions;
+                    let embedded = embedded.clone();
+                    async move {
+                        let mut rows: Vec<Vec<InlineButton>> = Vec::new();
+                        let remaining: Vec<_> = parsed_ref
+                            .attachments
+                            .iter()
+                            .filter(|a| !embedded.contains(&a.id))
+                            .take(20)
+                            .collect();
+                        if !remaining.is_empty() {
+                            let mut totals: HashMap<&str, usize> = HashMap::new();
+                            for att in &remaining {
+                                *totals.entry(att.kind.as_str()).or_insert(0) += 1;
                             }
-                        };
-                        let atok = inter.register_callback(PendingCallbackAction::RecordAttachment {
-                            att: att.clone(),
-                            conversation: conversation.clone(),
-                        });
-                        rows.push(vec![
-                            InlineButton::callback(label, format!("chrna:{atok}"))
-                                .with_style("primary"),
-                        ]);
+                            let mut seen: HashMap<&str, usize> = HashMap::new();
+                            let mut inter = interactions.lock().await;
+                            for att in remaining {
+                                let seq = {
+                                    let c = seen.entry(att.kind.as_str()).or_insert(0);
+                                    *c += 1;
+                                    *c
+                                };
+                                let many = totals.get(att.kind.as_str()).copied().unwrap_or(0) > 1;
+                                let label = match att.kind.as_str() {
+                                    "image" => if many { format!("📥 下载图片 {seq}") } else { "📥 下载图片".into() },
+                                    "emoji" => if many { format!("📥 下载表情 {seq}") } else { "📥 下载表情".into() },
+                                    "video" => if many { format!("📥 下载视频 {seq}") } else { "📥 下载视频".into() },
+                                    _ => {
+                                        let short: String = att.file_name.trim().chars().take(24).collect();
+                                        if !short.is_empty() {
+                                            format!("📥 下载文件 {short}")
+                                        } else if many {
+                                            format!("📥 下载文件 {seq}")
+                                        } else {
+                                            "📥 下载文件".into()
+                                        }
+                                    }
+                                };
+                                let atok = inter.register_callback(PendingCallbackAction::RecordAttachment {
+                                    att: att.clone(),
+                                    conversation: conv.clone(),
+                                });
+                                rows.push(vec![
+                                    InlineButton::callback(label, format!("chrna:{atok}"))
+                                        .with_style("primary"),
+                                ]);
+                            }
+                        }
+                        if !parsed_ref.nested_records.is_empty() {
+                            let mut inter = interactions.lock().await;
+                            for nr in parsed_ref.nested_records.iter().take(6) {
+                                let ntok = inter.register_callback(PendingCallbackAction::NestedRecord {
+                                    title: nr.title.clone(),
+                                    raw_xml: nr.raw_xml.clone(),
+                                    conversation: conv.clone(),
+                                });
+                                let short: String = nr.title.chars().take(22).collect();
+                                rows.push(vec![
+                                    InlineButton::callback(
+                                        format!("{}展开聊天记录 · {short}", telegram::bot_ui_prefix("📂 ")),
+                                        format!("chrn:{ntok}"),
+                                    )
+                                    .with_style("primary"),
+                                ]);
+                            }
+                        }
+                        (!rows.is_empty()).then_some(InlineKeyboardMarkup { rows })
                     }
-                }
-                if !parsed.nested_records.is_empty() {
-                    let mut inter = self.interactions.lock().await;
-                    for nr in parsed.nested_records.iter().take(6) {
-                        let ntok = inter.register_callback(PendingCallbackAction::NestedRecord {
-                            title: nr.title.clone(),
-                            raw_xml: nr.raw_xml.clone(),
-                            conversation: conversation.clone(),
-                        });
-                        let short: String = nr.title.chars().take(22).collect();
-                        rows.push(vec![
-                            InlineButton::callback(
-                                format!("{}展开聊天记录 · {short}", telegram::bot_ui_prefix("📂 ")),
-                                format!("chrn:{ntok}"),
-                            )
-                            .with_style("primary"),
-                        ]);
-                    }
-                }
-                let kb = (!rows.is_empty()).then_some(InlineKeyboardMarkup { rows });
+                };
                 let compat = self.compatible_display(m.chat.id).await;
+                let display_tpl = self
+                    .template("MESSAGE_DISPLAY", "#[identity]#[br]#[body]")
+                    .await;
+                let display_opt = (!display_tpl.trim().is_empty()).then_some(display_tpl.as_str());
+                let emoji_enabled_cfg = bridge_webui::v6_setting(
+                    self.store.as_ref(),
+                    "WECHAT_CUSTOM_EMOJI_ENABLED",
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+                .unwrap_or(true);
+                let use_custom_emoji = self
+                    .effective_custom_emoji_for_chat(m.chat.id, !compat && emoji_enabled_cfg)
+                    .await;
+                let fallback_links = self.resolve_emoji_fallback_links().await;
                 let use_rich = self.cfg.rich_messages_enabled
                     && !compat
-                    && !self.tg.is_rich_rejected(m.chat.id);
-                let mut sent_rich = false;
-                if use_rich
-                    && let Some(rich_html) = bridge_core::try_render_record_rich_html(
+                    && !self.tg.is_rich_rejected(m.chat.id)
+                    && parsed.entries.len() <= 150
+                    && bridge_core::try_render_record_rich_html_with_display(
                         &parsed,
                         &std::collections::HashSet::new(),
                         None,
+                        display_opt,
                     )
+                    .is_some();
+                let mut embedded_ids = std::collections::HashSet::new();
+                let mut rich_attachments: Vec<RichMediaAttachment> = Vec::new();
+                if use_rich
+                    && let Some(wxid) = self.active_wxid().await
                 {
-                    let rich_opts = SendOptions {
-                        topic_id: m.message_thread_id,
-                        reply_to_message_id: Some(m.message_id),
-                        reply_markup: kb.clone(),
-                        raw_wechat_content: true,
-                        ..Default::default()
-                    };
-                    match self
-                        .tg
-                        .send_rich_message(m.chat.id, &rich_html, &[], &rich_opts)
-                        .await
+                    let mut total_bytes = 0usize;
+                    for att in parsed
+                        .attachments
+                        .iter()
+                        .filter(|a| a.kind == "image" || a.kind == "emoji")
+                        .take(12)
                     {
-                        Ok(_) => sent_rich = true,
-                        Err(ref err) if telegram::is_rich_rejected_err(err) => {
-                            self.tg.reject_rich(m.chat.id);
+                        if rich_attachments.len() >= 6 || total_bytes >= 12 * 1024 * 1024 {
+                            break;
                         }
-                        Err(_) => {}
+                        let raw_opt = if att.kind == "emoji" {
+                            let cdn_res = if !att.cdn_url.is_empty()
+                                && !att.cdn_key.is_empty()
+                                && !att.cdn_url.starts_with("http://")
+                                && !att.cdn_url.starts_with("https://")
+                            {
+                                self.wx
+                                    .cdn_download_record_image(
+                                        &wxid,
+                                        &att.cdn_key,
+                                        &att.cdn_url,
+                                        &att.data_id,
+                                        att.data_len,
+                                        &att.full_md5,
+                                    )
+                                    .await
+                                    .ok()
+                                    .filter(|b| {
+                                        !b.is_empty()
+                                            && b.len() <= 5 * 1024 * 1024
+                                            && wechat_pad::aes128::has_plain_image_magic(b)
+                                    })
+                            } else {
+                                None
+                            };
+                            match cdn_res {
+                                Some(b) => Some(b),
+                                None => self
+                                    .wx
+                                    .download_emoji_candidates(
+                                        &wxid,
+                                        &att.full_md5,
+                                        &att.cdn_url,
+                                        &att.encrypt_url,
+                                        &att.cdn_key,
+                                        &att.tp_url,
+                                        &att.auth_key,
+                                        &att.extern_url,
+                                        &att.thumb_url,
+                                    )
+                                    .await
+                                    .ok()
+                                    .filter(|b| !b.is_empty() && b.len() <= 5 * 1024 * 1024),
+                            }
+                        } else {
+                            self.wx
+                                .cdn_download_record_image(
+                                    &wxid,
+                                    &att.cdn_key,
+                                    &att.cdn_url,
+                                    &att.data_id,
+                                    att.data_len,
+                                    &att.full_md5,
+                                )
+                                .await
+                                .ok()
+                                .filter(|b| !b.is_empty() && b.len() <= 5 * 1024 * 1024)
+                        };
+                        let jpeg_res = raw_opt.as_deref().and_then(|raw_img| {
+                            if att.kind == "emoji" {
+                                bridge_media::prepare_record_preview_jpeg_bounded(raw_img, 512).ok()
+                            } else {
+                                prepare_record_preview_jpeg(raw_img).ok()
+                            }
+                        });
+                        if let Some(jpeg) = jpeg_res
+                            && jpeg.len() <= 3 * 1024 * 1024
+                            && total_bytes + jpeg.len() <= 12 * 1024 * 1024
+                        {
+                            total_bytes += jpeg.len();
+                            embedded_ids.insert(att.id.clone());
+                            rich_attachments.push(RichMediaAttachment {
+                                id: att.id.clone(),
+                                file_name: format!("img_{}.jpg", att.id),
+                                bytes: jpeg,
+                            });
+                        }
+                    }
+                }
+                let mut sent_rich = false;
+                if use_rich
+                    && let Some(rich_raw) = bridge_core::try_render_record_rich_html_with_display(
+                        &parsed,
+                        &embedded_ids,
+                        None,
+                        display_opt,
+                    )
+                    .filter(|h| h.len() <= 32_000)
+                {
+                    let rich_html = bridge_core::render_wechat_emoji_html_with_fallback(
+                        &rich_raw,
+                        use_custom_emoji,
+                        fallback_links,
+                        None,
+                    );
+                    if bridge_core::visible_utf16_len(&rich_html) <= 32_768 {
+                        let rich_kb = build_chrn_kb(&embedded_ids).await;
+                        let rich_opts = SendOptions {
+                            topic_id: m.message_thread_id,
+                            reply_to_message_id: Some(m.message_id),
+                            reply_markup: rich_kb,
+                            raw_wechat_content: true,
+                            ..Default::default()
+                        };
+                        match self
+                            .tg
+                            .send_rich_message(m.chat.id, &rich_html, &rich_attachments, &rich_opts)
+                            .await
+                        {
+                            Ok(_) => sent_rich = true,
+                            Err(ref err) if telegram::is_rich_rejected_err(err) => {
+                                self.tg.reject_rich(m.chat.id);
+                            }
+                            Err(TelegramError::Api { code: 400, .. })
+                                if rich_html.contains("<tg-time") =>
+                            {
+                                let no_time = bridge_core::strip_tg_time_tags(&rich_html);
+                                if self
+                                    .tg
+                                    .send_rich_message(
+                                        m.chat.id,
+                                        &no_time,
+                                        &rich_attachments,
+                                        &rich_opts,
+                                    )
+                                    .await
+                                    .is_ok()
+                                {
+                                    sent_rich = true;
+                                }
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
                 if !sent_rich {
-                    let emoji_picture = self.runtime_cfg.read().await.emoji_picture;
-                    let use_custom_emoji = !compat
-                        && !self.tg.is_custom_emoji_rejected(m.chat.id)
-                        && bridge_webui::v6_setting(
-                            self.store.as_ref(),
-                            "WECHAT_CUSTOM_EMOJI_ENABLED",
-                        )
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|v| {
-                            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no")
-                        })
-                        .unwrap_or(true);
-                    let db_fallback_links = bridge_webui::v6_setting(
-                        self.store.as_ref(),
-                        "TELEGRAM_EMOJI_FALLBACK",
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|v| !v.trim().eq_ignore_ascii_case("text"))
-                    .unwrap_or_else(bridge_core::emoji_fallback_links_enabled);
-                    let fallback_links = emoji_picture || db_fallback_links;
+                    let kb = build_chrn_kb(&std::collections::HashSet::new()).await;
                     let raw_compat = format!(
                         "<b>{}{}</b>\n\n{}",
                         telegram::bot_ui_prefix("📂 "),
                         escape_html(&title),
-                        render_record_compat_html(&parsed)
+                        bridge_core::render_record_compat_html_with_display(&parsed, display_opt)
                     );
                     let rendered = bridge_core::render_wechat_emoji_html_with_fallback(
                         &raw_compat,
@@ -8704,20 +9743,71 @@ impl Bridge {
                     let parts = bridge_core::split_telegram_html(&rendered, 4096);
                     let last_idx = parts.len().saturating_sub(1);
                     for (i, part) in parts.into_iter().enumerate() {
-                        let _ = self
-                            .tg
-                            .send_message(
-                                m.chat.id,
-                                &part,
-                                &SendOptions {
-                                    topic_id: m.message_thread_id,
-                                    reply_to_message_id: Some(m.message_id),
-                                    reply_markup: if i == last_idx { kb.clone() } else { None },
-                                    raw_wechat_content: true,
-                                    ..Default::default()
-                                },
-                            )
-                            .await;
+                        let part_opts = SendOptions {
+                            topic_id: m.message_thread_id,
+                            reply_to_message_id: Some(m.message_id),
+                            reply_markup: if i == last_idx { kb.clone() } else { None },
+                            raw_wechat_content: true,
+                            ..Default::default()
+                        };
+                        match self.tg.send_message(m.chat.id, &part, &part_opts).await {
+                            Ok(sent_m) => {
+                                if self.tg.observe_custom_emoji_result(m.chat.id, &part, &sent_m) {
+                                    let cache_json = self.tg.export_custom_emoji_cache().to_string();
+                                    let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
+                                    let fb = bridge_core::render_wechat_emoji_fallback_html(
+                                        &part,
+                                        fallback_links,
+                                    );
+                                    let safe_fb = if bridge_core::visible_utf16_len(&fb) > 4096 {
+                                        bridge_core::strip_telegram_custom_emoji(&part)
+                                    } else {
+                                        fb
+                                    };
+                                    let _ = self
+                                        .tg
+                                        .edit_message_text(m.chat.id, sent_m.message_id, &safe_fb, &part_opts)
+                                        .await;
+                                }
+                            }
+                            Err(ref err)
+                                if telegram::is_custom_emoji_rejected_err(err)
+                                    && part.contains("<tg-emoji") =>
+                            {
+                                self.tg.mark_custom_emoji_rejected(m.chat.id);
+                                let cache_json = self.tg.export_custom_emoji_cache().to_string();
+                                let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
+                                let fb = bridge_core::render_wechat_emoji_fallback_html(
+                                    &part,
+                                    fallback_links,
+                                );
+                                let safe_fb = if bridge_core::visible_utf16_len(&fb) > 4096 {
+                                    bridge_core::strip_telegram_custom_emoji(&part)
+                                } else {
+                                    fb
+                                };
+                                match self.tg.send_message(m.chat.id, &safe_fb, &part_opts).await {
+                                    Ok(_) => {}
+                                    Err(TelegramError::Api { code: 400, .. })
+                                        if safe_fb.contains("<tg-time") =>
+                                    {
+                                        let no_time = bridge_core::strip_tg_time_tags(&safe_fb);
+                                        let _ = self
+                                            .tg
+                                            .send_message(m.chat.id, &no_time, &part_opts)
+                                            .await;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            Err(TelegramError::Api { code: 400, .. })
+                                if part.contains("<tg-time") =>
+                            {
+                                let no_time = bridge_core::strip_tg_time_tags(&part);
+                                let _ = self.tg.send_message(m.chat.id, &no_time, &part_opts).await;
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
                 return;
@@ -9127,15 +10217,42 @@ impl Bridge {
                                         Some(&uploading_kb),
                                     )
                                     .await;
-                                match service
-                                    .tg
-                                    .send_document(m.chat.id, &file_name, bytes, cap, &send_opts)
-                                    .await
-                                {
-                                    Ok(sent_m) => Some(sent_m.message_id),
-                                    Err(e) => {
-                                        fail_reason = e.to_string();
+                                // Route >45 MiB files through Bot MTProto even when XML `totallen == 0` (`v6` parity).
+                                if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES {
+                                    if let Some(bot_mtp) = &service.bot_mtproto {
+                                        match bot_mtp
+                                            .send_large_file(
+                                                m.chat.id,
+                                                m.message_thread_id.map(|v| v as i32),
+                                                Some(m.message_id as i32),
+                                                &file_name,
+                                                bytes,
+                                                cap,
+                                                false,
+                                            )
+                                            .await
+                                        {
+                                            Ok(id) => Some(i64::from(id)),
+                                            Err(e) => {
+                                                fail_reason = e.to_string();
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        fail_reason = "超过 45 MiB 需启用 Bot MTProto 才能上传".into();
                                         None
+                                    }
+                                } else {
+                                    match service
+                                        .tg
+                                        .send_document(m.chat.id, &file_name, bytes, cap, &send_opts)
+                                        .await
+                                    {
+                                        Ok(sent_m) => Some(sent_m.message_id),
+                                        Err(e) => {
+                                            fail_reason = e.to_string();
+                                            None
+                                        }
                                     }
                                 }
                             }
@@ -9225,9 +10342,52 @@ impl Bridge {
                 .await;
             return;
         }
+        if let Some(wx_msg_id) = data.strip_prefix("wch:") {
+            let resolved_row = {
+                let _guard = self.group_create_lock.read().await;
+                if let Some(m) = cb.message.as_ref()
+                    && wx_msg_id.parse::<u64>().is_ok_and(|v| v > 0)
+                    && let Ok(Some(binding)) = self
+                        .store
+                        .get_binding_by_tg(m.chat.id, m.message_thread_id)
+                        .await
+                {
+                    self.store
+                        .find_inbox_id(&binding.wxid, wx_msg_id)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            };
+            let Some(row_id) = resolved_row else {
+                let _ = self
+                    .tg
+                    .answer_callback_query(
+                        &cb.id,
+                        Some("旧卡片找不到原记录，或当前绑定已变更。请打开原聊天查看。"),
+                        true,
+                    )
+                    .await;
+                return;
+            };
+            let service = self.clone();
+            let retry_cb = format!("wch:{wx_msg_id}");
+            tokio::spawn(async move {
+                if let Err(err) = service.channel_download(&cb, row_id).await
+                    && let Some(m) = cb.message
+                {
+                    service
+                        .restore_channel_error_card(&m, row_id, &retry_cb, &err)
+                        .await;
+                }
+            });
+            return;
+        }
         if matches!(
             data.split(':').next(),
-            Some("chr" | "chrw" | "chrf" | "chrfw" | "wch")
+            Some("chr" | "chrw" | "chrf" | "chrfw")
         ) {
             let _guard = self.group_create_lock.read().await;
             if self.legacy_media(&cb, data).await.is_err() {
@@ -9279,101 +10439,14 @@ impl Bridge {
             .and_then(|s| s.parse::<i64>().ok())
         {
             let service = self.clone();
+            let retry_cb = format!("channel:{id}");
             tokio::spawn(async move {
                 if let Err(err) = service.channel_download(&cb, id).await
                     && let Some(m) = cb.message
                 {
-                    let retry_kb = InlineKeyboardMarkup::single_row(vec![
-                        InlineButton::callback("🔄 重试解析视频", format!("channel:{id}"))
-                            .with_style("primary"),
-                    ]);
-                    let reason = err.to_string();
-                    let err_line = if reason.trim().is_empty() {
-                        "解析失败：原消息已过期或接口不可用".to_string()
-                    } else {
-                        format!("解析失败: {}", escape_html(reason.trim()))
-                    };
-                    let rebuilt_base = if let Ok(Some(row)) = service.store.get_inbox_message(id).await
-                        && let Some(xml) = bridge_webui::extract_source_xml(row.source.as_deref())
-                        && let Some(ch) = bridge_core::parse_channels_xml(&xml)
-                    {
-                        let body = format_channels_body_html(
-                            &ch.nickname,
-                            &ch.description,
-                            ch.duration_sec,
-                            ch.is_live,
-                        );
-                        if !body.is_empty() {
-                            let is_room = row.wxid.ends_with("@chatroom")
-                                || row.wxid.ends_with("@im.chatroom");
-                            if is_room
-                                && let Some(sn) = row
-                                    .sender_name
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                            {
-                                Some(format!(
-                                    "<a href=\"https://wx.invalid\">{}</a>\n{body}",
-                                    escape_html(sn)
-                                ))
-                            } else {
-                                Some(body)
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    let cap = if let Some(structured) = rebuilt_base {
-                        format!("{structured}\n\n{err_line}")
-                    } else {
-                        let base = m
-                            .caption
-                            .as_deref()
-                            .or(m.text.as_deref())
-                            .unwrap_or("")
-                            .split("\n\n⏳ ")
-                            .next()
-                            .unwrap_or("")
-                            .split("\n\n解析失败")
-                            .next()
-                            .unwrap_or("");
-                        if base.is_empty() {
-                            err_line
-                        } else {
-                            format!("{}\n\n{err_line}", escape_html(base))
-                        }
-                    };
-                    let opts = SendOptions {
-                        reply_markup: Some(retry_kb),
-                        raw_wechat_content: true,
-                        ..Default::default()
-                    };
-                    let edited = if m.photo.is_some() {
-                        service
-                            .tg
-                            .edit_message_caption(m.chat.id, m.message_id, &cap, &opts)
-                            .await
-                            .is_ok()
-                    } else {
-                        service
-                            .tg
-                            .edit_message_text(m.chat.id, m.message_id, &cap, &opts)
-                            .await
-                            .is_ok()
-                    };
-                    if !edited {
-                        let _ = service
-                            .tg
-                            .edit_message_reply_markup(
-                                m.chat.id,
-                                m.message_id,
-                                opts.reply_markup.as_ref(),
-                            )
-                            .await;
-                    }
+                    service
+                        .restore_channel_error_card(&m, id, &retry_cb, &err)
+                        .await;
                 }
             });
             return;
@@ -9760,11 +10833,20 @@ impl Bridge {
                             }
                             if let Some(b) = bytes {
                                 downloaded_for_inbox = Some(b.clone());
+                                let xml_w = extract_xml_attr_simple(&raw_xml, "cdnthumbwidth")
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                    .filter(|&v| v > 0);
+                                let xml_h = extract_xml_attr_simple(&raw_xml, "cdnthumbheight")
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                    .filter(|&v| v > 0);
+                                let xml_dur = extract_xml_attr_simple(&raw_xml, "playlength")
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                    .filter(|&v| v > 0);
                                 let (pw, ph, pd) = match service.media.probe_video_info(&b).await {
-                                    Some((w, h, d)) => (Some(w), Some(h), d),
-                                    None => (None, None, None),
+                                    Some((w, h, d)) => (xml_w.or(Some(w)), xml_h.or(Some(h)), xml_dur.or(d)),
+                                    None => (xml_w, xml_h, xml_dur),
                                 };
-                                let cover = service.media.extract_video_thumbnail_jpeg(&b).await.ok();
+                                let cover = service.media.extract_video_cover_jpeg(&b).await.ok();
                                 let thumb = cover
                                     .as_deref()
                                     .and_then(bridge_media::prepare_video_thumb_jpeg);
@@ -9816,7 +10898,7 @@ impl Bridge {
                             let bytes = if let Some(ref p) = parsed {
                                 service
                                     .wx
-                                    .download_emoji_full(
+                                    .download_emoji_candidates(
                                         &wxid,
                                         &p.md5,
                                         &p.cdn_url,
@@ -9824,6 +10906,8 @@ impl Bridge {
                                         &p.aes_key,
                                         &p.tp_url,
                                         &p.auth_key,
+                                        &p.extern_url,
+                                        &p.thumb_url,
                                     )
                                     .await
                                     .ok()
@@ -10260,7 +11344,7 @@ impl Bridge {
                 && let Ok(Some(row)) = self.store.get_inbox_message(row_id).await
                 && let Some(raw_xml) = bridge_webui::extract_source_xml(row.source.as_deref())
                 && let Some(rp) = bridge_core::parse_red_packet_xml(&raw_xml)
-                && !rp.is_wecom()
+                && rp.is_claimable()
             {
                 Some(PendingCallbackAction::RedPacket {
                     xml: raw_xml,
@@ -10312,23 +11396,25 @@ impl Bridge {
                     return;
                 }
                 let rp_state_key = format!("rp-state:{wxid}:{send_id}");
-                let prev_state = self
+                let already_v6_claimed = self
                     .store
-                    .get_kv(&rp_state_key)
+                    .get_v6_red_packet_state(&wxid, &send_id)
                     .await
                     .ok()
                     .flatten()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-                let is_retryable_prev = prev_state
-                    .as_ref()
-                    .and_then(|v| v.get("retryable"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let prev_tries = prev_state
-                    .as_ref()
-                    .and_then(|v| v.get("tries"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .is_some_and(|v| v.get("state").and_then(|s| s.as_str()) != Some("ready"));
+                if already_v6_claimed {
+                    let _ = self
+                        .tg
+                        .answer_callback_query(
+                            &cb.id,
+                            Some("请在微信核对领取状态，不能重复提交。"),
+                            true,
+                        )
+                        .await;
+                    return;
+                }
                 let inflight_key = format!("{wxid}:{send_id}");
                 {
                     let mut inter = self.interactions.lock().await;
@@ -10341,11 +11427,8 @@ impl Bridge {
                         return;
                     }
                 }
-                let request = if is_retryable_prev {
-                    format!("packet:{wxid}:{send_id}:try{}", prev_tries + 1)
-                } else {
-                    format!("packet:{wxid}:{send_id}")
-                };
+                // Strictly single-attempt idempotent key (`v6:RedPacketService.ts` — NEVER mint `:try{N}` retries).
+                let request = format!("packet:{wxid}:{send_id}");
                 if !matches!(
                     self.store.reserve_send(&request, &conversation).await,
                     Ok(bridge_storage::SendReservation::Fresh)
@@ -10361,6 +11444,40 @@ impl Bridge {
                         .await;
                     return;
                 }
+                // Resolve real wx_msg_id (`remoteId`) from Telegram link & persist `'opening'`
+                // state BEFORE calling Pad so a crash mid-open can never allow duplicate claims.
+                let rp_remote_id = if let Some(m) = msg {
+                    self.store
+                        .find_link_by_tg(m.chat.id, m.message_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|l| l.wx_msg_id)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let opening_kv = serde_json::json!({
+                    "state": "opening",
+                    "canOpen": false,
+                    "conversation": conversation,
+                    "remoteId": rp_remote_id,
+                    "updatedAt": Utc::now().timestamp_millis(),
+                });
+                let _ = self.store.set_kv(&rp_state_key, &opening_kv.to_string()).await;
+                let _ = self
+                    .store
+                    .upsert_v6_red_packet_state(
+                        &wxid,
+                        &send_id,
+                        &conversation,
+                        &rp_remote_id,
+                        self.owner_id(),
+                        "opening",
+                        None,
+                        None,
+                    )
+                    .await;
                 // Acknowledge callback immediately so Telegram doesn't time out during the 1-2s delay.
                 let _ = self
                     .tg
@@ -10373,24 +11490,44 @@ impl Bridge {
                     .open_hong_bao(&wxid, &xml, &conversation, &send_id, &scene_id)
                     .await;
                 self.interactions.lock().await.rp_in_flight.remove(&inflight_key);
-                let retryable_failure = matches!(
-                    outcome,
-                    wechat_pad::RedPacketOpenOutcome::Unavailable {
-                        reason: "wechatRejected"
-                    }
-                );
                 let btn_label = outcome.button_text();
                 let detail_text = outcome.result_text();
+                let (v6_state, v6_amount, v6_reason) = match &outcome {
+                    wechat_pad::RedPacketOpenOutcome::Received { amount_fen } => {
+                        ("received", Some(*amount_fen), None)
+                    }
+                    wechat_pad::RedPacketOpenOutcome::Unavailable { reason } => {
+                        ("unavailable", None, Some(*reason))
+                    }
+                    wechat_pad::RedPacketOpenOutcome::Unknown => ("unknown", None, None),
+                };
                 let _ = self.store.complete_send(&request, &btn_label).await;
                 let rp_state_val = serde_json::json!({
+                    "state": v6_state,
+                    "canOpen": false,
+                    "amountFen": v6_amount,
+                    "reason": v6_reason,
+                    "conversation": conversation,
+                    "remoteId": rp_remote_id,
                     "status": btn_label,
                     "detail": detail_text,
-                    "retryable": retryable_failure,
-                    "tries": prev_tries + 1,
                     "updatedAt": Utc::now().timestamp_millis(),
                 });
                 let _ = self.store.set_kv(&rp_state_key, &rp_state_val.to_string()).await;
-                if !retryable_failure && !tok.starts_with("row:") {
+                let _ = self
+                    .store
+                    .upsert_v6_red_packet_state(
+                        &wxid,
+                        &send_id,
+                        &conversation,
+                        &rp_remote_id,
+                        self.owner_id(),
+                        v6_state,
+                        v6_amount,
+                        v6_reason,
+                    )
+                    .await;
+                if !tok.starts_with("row:") {
                     self.interactions.lock().await.callbacks.remove(tok);
                 }
                 if let Some(m) = msg {
@@ -10399,24 +11536,17 @@ impl Bridge {
                         &["rp:", "rpo:", "rps:"],
                     )
                     .rows;
-                    if retryable_failure {
-                        rows.push(vec![
-                            InlineButton::callback("🔄 领取失败 · 重试", format!("rp:{tok}"))
-                                .with_style("primary"),
-                        ]);
+                    let cb_data = if 7 + send_id.len() <= 64 {
+                        format!("rps:kv:{send_id}")
                     } else {
-                        let cb_data = if 7 + send_id.len() <= 64 {
-                            format!("rps:kv:{send_id}")
-                        } else {
-                            let st_tok = self.interactions.lock().await.register_callback(
-                                PendingCallbackAction::StatusAlert {
-                                    text: detail_text,
-                                },
-                            );
-                            format!("rps:{st_tok}")
-                        };
-                        rows.push(vec![InlineButton::callback(btn_label, cb_data)]);
-                    }
+                        let st_tok = self.interactions.lock().await.register_callback(
+                            PendingCallbackAction::StatusAlert {
+                                text: detail_text,
+                            },
+                        );
+                        format!("rps:{st_tok}")
+                    };
+                    rows.push(vec![InlineButton::callback(btn_label, cb_data)]);
                     let _ = self
                         .tg
                         .edit_message_reply_markup(
@@ -10889,33 +12019,52 @@ impl Bridge {
             return;
         }
 
-        // 3b. Transfer accept (`tr:<token>` / `tr:row:<id>`)
-        if let Some(tok) = data.strip_prefix("tr:") {
+        // 3b. Transfer accept (`tr:<token>` / `tr:row:<id>` / legacy `tfo:<token>`)
+        if let Some(tok) = data
+            .strip_prefix("tr:")
+            .or_else(|| data.strip_prefix("tfo:"))
+        {
+            let active_wxid_opt = self.active_wxid().await;
             // Peek before removing so offline/wrong-binding clicks don't destroy the token!
-            let action = if let Some(row_s) = tok.strip_prefix("row:")
+            let (action, receiver_mismatch) = if let Some(row_s) = tok.strip_prefix("row:")
                 && let Ok(row_id) = row_s.parse::<i64>()
                 && let Ok(Some(row)) = self.store.get_inbox_message(row_id).await
                 && let Some(raw_xml) = bridge_webui::extract_source_xml(row.source.as_deref())
                 && let Some(tf) = bridge_core::parse_transfer_xml(&raw_xml)
+                && tf.is_claimable()
             {
-                let payer = if !tf.payer_username.trim().is_empty() {
-                    tf.payer_username.trim().to_string()
+                let envelope_payer = if row.wxid.ends_with("@chatroom") {
+                    row.sender_id.as_deref().unwrap_or("")
                 } else {
-                    row.sender_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&row.wxid)
-                        .to_string()
+                    row.wxid.as_str()
                 };
-                Some(PendingCallbackAction::Transfer {
+                let payer = if !tf.payer_username.trim().is_empty() {
+                    if !envelope_payer.is_empty() && tf.payer_username.trim() != envelope_payer {
+                        String::new()
+                    } else {
+                        tf.payer_username.trim().to_string()
+                    }
+                } else {
+                    envelope_payer.to_string()
+                };
+                let recv_mismatch = active_wxid_opt.as_deref().is_some_and(|w| {
+                    tf.receiver_username.trim().is_empty()
+                        || tf.receiver_username.trim() != w
+                        || payer == w
+                });
+                let act = (!payer.is_empty()).then_some(PendingCallbackAction::Transfer {
                     payer,
                     transfer_id: tf.transfer_id,
                     transaction_id: tf.transaction_id,
                     invalid_time: tf.invalid_time,
-                    fee_desc: tf.fee_desc,
-                })
+                    fee_desc: tf.fee_desc.trim().replace('￥', "¥"),
+                });
+                (act, recv_mismatch)
             } else {
-                self.interactions.lock().await.callbacks.get(tok).cloned()
+                (
+                    self.interactions.lock().await.callbacks.get(tok).cloned(),
+                    false,
+                )
             };
             if let Some(PendingCallbackAction::Transfer {
                 payer,
@@ -10925,17 +12074,26 @@ impl Bridge {
                 fee_desc,
             }) = action
             {
-                let Some(wxid) = self.active_wxid().await else {
+                let Some(wxid) = active_wxid_opt else {
                     let _ = self
                         .tg
                         .answer_callback_query(&cb.id, Some("微信未登录"), true)
                         .await;
                     return;
                 };
-                if let Ok(exp) = invalid_time.trim().parse::<i64>()
-                    && exp > 0
-                    && exp <= Utc::now().timestamp()
-                {
+                if receiver_mismatch || payer == wxid {
+                    let _ = self
+                        .tg
+                        .answer_callback_query(&cb.id, Some("请在微信核对原转账。"), true)
+                        .await;
+                    return;
+                }
+                let fee_norm = fee_desc.trim().replace('￥', "¥");
+                let inv = invalid_time.trim();
+                let expired = inv.len() != 10
+                    || !inv.bytes().all(|b| b.is_ascii_digit())
+                    || inv.parse::<i64>().map(|exp| exp <= Utc::now().timestamp()).unwrap_or(true);
+                if expired {
                     if !tok.starts_with("row:") {
                         self.interactions.lock().await.callbacks.remove(tok);
                     }
@@ -10945,48 +12103,51 @@ impl Bridge {
                         .await;
                     if let Some(m) = msg {
                         let tf_key = format!("tf-state:{wxid}:{transfer_id}");
-                        let _ = self
+                        let mut state = self
                             .store
-                            .set_kv(
-                                &tf_key,
-                                &serde_json::json!({
-                                    "status": "expired",
-                                    "detail": "该转账已过期，请在微信查看",
-                                    "chatId": m.chat.id,
-                                    "msgId": m.message_id,
-                                    "feeDesc": fee_desc,
-                                    "updatedAt": Utc::now().timestamp_millis(),
-                                })
-                                .to_string(),
+                            .get_kv(&tf_key)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                            .filter(|v| v.is_object())
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        if state.get("status").and_then(|v| v.as_str()) != Some("received") {
+                            state["status"] = serde_json::json!("expired");
+                            state["detail"] = serde_json::json!("该转账已过期，请在微信查看");
+                            state["chatId"] = serde_json::json!(m.chat.id);
+                            state["msgId"] = serde_json::json!(m.message_id);
+                            state["feeDesc"] = serde_json::json!(fee_norm);
+                            state["updatedAt"] = serde_json::json!(Utc::now().timestamp_millis());
+                            let _ = self.store.set_kv(&tf_key, &state.to_string()).await;
+                            let mut rows = remaining_markup_without_prefixes(
+                                m.reply_markup.as_ref(),
+                                &["tr:", "tfo:", "tfs:"],
                             )
-                            .await;
-                        let mut rows = remaining_markup_without_prefixes(
-                            m.reply_markup.as_ref(),
-                            &["tr:", "tfs:"],
-                        )
-                        .rows;
-                        let cb_data = if !transfer_id.is_empty() && 7 + transfer_id.len() <= 64 {
-                            format!("tfs:kv:{transfer_id}")
-                        } else {
-                            let st_tok = self.interactions.lock().await.register_callback(
-                                PendingCallbackAction::StatusAlert {
-                                    text: "该转账已过期，请在微信查看".into(),
-                                },
-                            );
-                            format!("tfs:{st_tok}")
-                        };
-                        rows.push(vec![InlineButton::callback(
-                            "接收失败 · 请在微信查看",
-                            cb_data,
-                        )]);
-                        let _ = self
-                            .tg
-                            .edit_message_reply_markup(
-                                m.chat.id,
-                                m.message_id,
-                                Some(&InlineKeyboardMarkup { rows }),
-                            )
-                            .await;
+                            .rows;
+                            let cb_data = if !transfer_id.is_empty() && 7 + transfer_id.len() <= 64 {
+                                format!("tfs:kv:{transfer_id}")
+                            } else {
+                                let st_tok = self.interactions.lock().await.register_callback(
+                                    PendingCallbackAction::StatusAlert {
+                                        text: "该转账已过期，请在微信查看".into(),
+                                    },
+                                );
+                                format!("tfs:{st_tok}")
+                            };
+                            rows.push(vec![InlineButton::callback(
+                                "接收失败 · 请在微信查看",
+                                cb_data,
+                            )]);
+                            let _ = self
+                                .tg
+                                .edit_message_reply_markup(
+                                    m.chat.id,
+                                    m.message_id,
+                                    Some(&InlineKeyboardMarkup { rows }),
+                                )
+                                .await;
+                        }
                     }
                     return;
                 }
@@ -11069,26 +12230,51 @@ impl Bridge {
                         )
                     }
                 };
+                // Re-read `tf-state` before writing so an in-flight `pay_sub_type == 3` receipt
+                // that already marked `status == "received"` is never clobbered.
+                let latest_state = self
+                    .store
+                    .get_kv(&tf_key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .filter(|v| v.is_object());
+                if latest_state
+                    .as_ref()
+                    .and_then(|s| s.get("status").and_then(|v| v.as_str()))
+                    == Some("received")
+                {
+                    let _ = self.store.complete_send(&request, "received").await;
+                    let detail = latest_state
+                        .as_ref()
+                        .and_then(|s| s.get("detail").and_then(|v| v.as_str()))
+                        .unwrap_or("✅ 已收款");
+                    let _ = self
+                        .tg
+                        .answer_callback_query(&cb.id, Some(detail), true)
+                        .await;
+                    return;
+                }
                 let _ = self.store.complete_send(&request, status_str).await;
                 let _ = self
                     .tg
                     .answer_callback_query(&cb.id, Some(alert_msg), true)
                     .await;
                 if let Some(m) = msg {
-                    let state = serde_json::json!({
-                        "status": status_str,
-                        "detail": alert_msg,
-                        "chatId": m.chat.id,
-                        "msgId": m.message_id,
-                        "payer": payer,
-                        "transactionId": transaction_id,
-                        "feeDesc": fee_desc,
-                        "updatedAt": Utc::now().timestamp_millis(),
-                    });
+                    let mut state = latest_state.unwrap_or_else(|| serde_json::json!({}));
+                    state["status"] = serde_json::json!(status_str);
+                    state["detail"] = serde_json::json!(alert_msg);
+                    state["chatId"] = serde_json::json!(m.chat.id);
+                    state["msgId"] = serde_json::json!(m.message_id);
+                    state["payer"] = serde_json::json!(payer);
+                    state["transactionId"] = serde_json::json!(transaction_id);
+                    state["feeDesc"] = serde_json::json!(fee_norm);
+                    state["updatedAt"] = serde_json::json!(Utc::now().timestamp_millis());
                     let _ = self.store.set_kv(&tf_key, &state.to_string()).await;
                     let mut rows = remaining_markup_without_prefixes(
                         m.reply_markup.as_ref(),
-                        &["tr:", "tfs:"],
+                        &["tr:", "tfo:", "tfs:"],
                     )
                     .rows;
                     let cb_data = if 7 + transfer_id.len() <= 64 {
@@ -11538,16 +12724,17 @@ impl Bridge {
                     && let Some(room) = rooms.iter().find(|r| r.chatroom_id == room_wxid)
                 {
                     updated = self.store.upsert_room(room).await.is_ok();
-                    if let Ok(Some(binding)) =
+                    if let Ok(Some(mut binding)) =
                         self.store.get_binding_by_tg(m.chat.id, m.message_thread_id).await
                     {
-                        self.sync_telegram_binding_metadata(
-                            &binding,
-                            room.display_name(),
-                            &room.avatar_url,
-                            false,
-                        )
-                        .await;
+                        let formatted = self
+                            .group_title(true, &room.name, &room.remark, &room.chatroom_id)
+                            .await;
+                        if !formatted.trim().is_empty() && binding.title != formatted {
+                            binding.title = formatted;
+                            binding.updated_at = Utc::now().timestamp();
+                            let _ = self.store.update_binding(&binding).await;
+                        }
                     }
                 }
                 let member_count = if let Ok((members, _)) = self
@@ -11758,7 +12945,7 @@ impl Bridge {
         }
 
         if let Some(rest) = data.strip_prefix("op:") {
-            self.handle_card(&cb, rest).await;
+            Box::pin(self.handle_card(&cb, rest)).await;
             return;
         }
         if let Some(tok) = data.strip_prefix("atx:") {
@@ -11927,10 +13114,11 @@ impl Bridge {
                 crate::commands::welcome::help_for(&self.runtime_cfg.read().await.language)
             }
             "/collect" | "/收藏表情" => {
-                let text = self
-                    .collect_reply(msg)
-                    .await
-                    .unwrap_or_else(|e| escape_html(&e.to_string()));
+                let text = match self.collect_reply(msg).await {
+                    Ok(Some(t)) => t,
+                    Ok(None) => return,
+                    Err(e) => crate::commands::collection::sanitize_collection_error(&e),
+                };
                 let target_id = msg.real_reply().map(|r| r.message_id).unwrap_or(msg.message_id);
                 let _ = self
                     .tg
@@ -11940,6 +13128,7 @@ impl Bridge {
                         &SendOptions {
                             topic_id: msg.message_thread_id,
                             reply_to_message_id: Some(target_id),
+                            disable_link_preview: Some(true),
                             ..Default::default()
                         },
                     )
@@ -12099,9 +13288,28 @@ impl Bridge {
                 return;
             }
             "/members" => {
+                if self.active_wxid().await.is_none() {
+                    let en = self.is_en().await;
+                    let _ = self
+                        .tg
+                        .send_message(
+                            msg.chat.id,
+                            if en {
+                                "Please log in to WeChat first."
+                            } else {
+                                "请先登录微信"
+                            },
+                            &opts,
+                        )
+                        .await;
+                    return;
+                }
                 let user_id = msg.from.as_ref().map(|u| u.id).unwrap_or(0);
                 let compat = self.is_compat_mode(msg.chat.id).await;
-                if msg.chat.id < 0
+                // Bare `/members` inside a bound WeChat group lists that group's members;
+                // `/members <query>` switches to cross-group picker (`DirectoryKind::Gr`, matching `v6`).
+                if arg.trim().is_empty()
+                    && msg.chat.id < 0
                     && let Ok(Some(b)) = self
                         .store
                         .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
@@ -12245,7 +13453,7 @@ impl Bridge {
                                         format!("qg:{qg_token}"),
                                     )
                                     .with_style("danger"),
-                                    InlineButton::callback("取消", format!("atx:{qg_token}")),
+                                    InlineButton::callback("取消", "gm:cancel"),
                                 ]);
                                 let html = format!(
                                     "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
@@ -12272,6 +13480,11 @@ impl Bridge {
                                     .await;
                                 return;
                             }
+                            let _ = self
+                                .tg
+                                .send_message(msg.chat.id, "当前会话尚未绑定微信群。", &opts)
+                                .await;
+                            return;
                         }
                         _ => {}
                     }
@@ -12376,22 +13589,24 @@ impl Bridge {
                 }
             }
             "/display" => {
-                let mut policy = match bridge_webui::display_policy(self.store.as_ref()).await {
-                    Ok(v) => v,
-                    Err(_) => {
-                        let _ = self
-                            .tg
-                            .send_message(msg.chat.id, "无法读取展示配置，未作更改。", &opts)
-                            .await;
-                        return;
-                    }
-                };
                 let en = self
                     .runtime_cfg
                     .read()
                     .await
                     .language
                     .starts_with("en");
+                let mut policy = match bridge_webui::display_policy(self.store.as_ref()).await {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let err_msg = if en {
+                            "Could not read display settings; no changes were made."
+                        } else {
+                            "无法读取展示配置，未作更改。"
+                        };
+                        let _ = self.tg.send_message(msg.chat.id, err_msg, &opts).await;
+                        return;
+                    }
+                };
                 let usage = "/display auto | compatible | enhanced | inherit\n/display global auto | compatible | enhanced | inherit";
                 let tokens: Vec<&str> = arg.split_whitespace().collect();
                 if !tokens.is_empty() {
@@ -12413,11 +13628,7 @@ impl Bridge {
                         return;
                     }
                     if is_global {
-                        policy["global"] = serde_json::json!(if mode == "inherit" {
-                            "auto"
-                        } else {
-                            mode.as_str()
-                        });
+                        policy["global"] = serde_json::json!(mode.as_str());
                     } else if let Some(chats) =
                         policy.get_mut("chats").and_then(|v| v.as_object_mut())
                     {
@@ -12442,28 +13653,7 @@ impl Bridge {
                         return;
                     }
                 }
-                let global_mode = policy
-                    .get("global")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("auto");
-                let env_mode = bridge_webui::v6_setting(self.store.as_ref(), "TELEGRAM_DISPLAY_MODE")
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| matches!(s.as_str(), "compatible" | "enhanced"));
-                let chat_override = policy
-                    .get("chats")
-                    .and_then(|v| v.get(msg.chat.id.to_string()))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("inherit");
-                let effective_mode = if chat_override != "inherit" {
-                    chat_override
-                } else if let Some(ref em) = env_mode {
-                    em.as_str()
-                } else {
-                    global_mode
-                };
+                let effective_mode = self.resolve_display_mode(msg.chat.id).await.as_str();
                 let rich = self.cfg.rich_messages_enabled
                     && !self.compatible_display(msg.chat.id).await
                     && !self.tg.is_rich_rejected(msg.chat.id);
@@ -12478,12 +13668,12 @@ impl Bridge {
                         .and_then(|g| g.owner_is_premium)
                 });
                 let owner_label = match (owner_premium, en) {
-                    (Some(true), true) => "Telegram Premium",
-                    (Some(true), false) => "Telegram Premium 会员",
-                    (Some(false), true) => "Standard account",
-                    (Some(false), false) => "普通账号",
-                    (None, true) => "Unknown (not yet probed)",
-                    (None, false) => "尚未确认",
+                    (Some(true), true) => "Premium",
+                    (Some(true), false) => "Premium",
+                    (Some(false), true) => "non-Premium",
+                    (Some(false), false) => "非会员",
+                    (None, true) => "unknown",
+                    (None, false) => "未知",
                 };
                 let emoji_enabled_cfg = bridge_webui::v6_setting(
                     self.store.as_ref(),
@@ -12494,25 +13684,26 @@ impl Bridge {
                 .flatten()
                 .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
                 .unwrap_or(true);
-                let emoji_label = if !emoji_enabled_cfg || self.compatible_display(msg.chat.id).await {
-                    if en { "disabled / compatible" } else { "已关闭（兼容模式）" }
-                } else if self.tg.is_custom_emoji_rejected(msg.chat.id) {
-                    if en { "fallback (rejected by chat)" } else { "已自动回退（当前会话受限）" }
+                let emoji_label = if !emoji_enabled_cfg
+                    || self.compatible_display(msg.chat.id).await
+                    || self.tg.is_custom_emoji_rejected(msg.chat.id)
+                {
+                    if en { "unsupported" } else { "当前不支持" }
                 } else if self.tg.is_custom_emoji_confirmed(msg.chat.id) {
-                    if en { "confirmed active" } else { "已确认支持" }
+                    if en { "supported" } else { "已确认支持" }
                 } else if en {
-                    "unknown (not yet probed)"
+                    "unknown"
                 } else {
                     "尚未确认"
                 };
                 let text = if en {
                     format!(
-                        "Display mode: {effective_mode}\nConfigured owner: {owner_label}\nCustom emoji capability: {emoji_label}\nRich layout: {}\nAuto enables rich layouts and ephemeral prompts with automatic fallback on rejection. Client versions cannot be detected.\n{usage}",
+                        "Display mode: {effective_mode}\nConfigured owner: {owner_label}\nCustom emoji capability: {emoji_label}\nRich layout: {}\nAuto enables rich layouts and ephemeral prompts with automatic fallback on rejection; custom emoji adapts to delivery results. Client versions cannot be detected.\n{usage}",
                         if rich { "enabled" } else { "compatible" }
                     )
                 } else {
                     format!(
-                        "当前会话展示：{effective_mode}\n已绑定主人：{owner_label}\n原生表情能力：{emoji_label}\n富媒体布局：{}\n自动模式默认启用富媒体布局与群内临时卡片（不支持时自动回退）；手动关闭与 compatible 优先。无法识别接收端版本。\n{usage}",
+                        "当前会话展示：{effective_mode}\n已绑定主人：{owner_label}\n原生表情能力：{emoji_label}\n富媒体布局：{}\n自动模式默认启用富媒体布局与群内临时卡片（不支持时自动回退）；原生表情按实际发送结果动态识别。手动关闭与 compatible 优先。无法识别接收端版本。\n{usage}",
                         if rich { "增强" } else { "兼容" }
                     )
                 };
@@ -12536,6 +13727,10 @@ impl Bridge {
                     match self.wx.twice_auto_auth(&wxid).await {
                         Ok(r) if r.code == 0 && r.success => {
                             *self.active_wxid.write().await = Some(wxid.clone());
+                            self.wechat_connected_at.store(
+                                Utc::now().timestamp(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             crate::notify::wechat_online(true);
                             if let Some(ref wui) = self.webui_state {
                                 wui.publish_event(WebUiEvent::StatusChanged {
@@ -12565,14 +13760,28 @@ impl Bridge {
                                 .await;
                             self.cancel_active_qr_login().await;
                             if let Err(e) = self.start_qr_login(msg.chat.id).await {
-                                format!("获取登录二维码失败：{}", escape_html(&e.to_string()))
+                                if en {
+                                    format!(
+                                        "Failed to fetch login QR code: {}",
+                                        escape_html(&e.to_string())
+                                    )
+                                } else {
+                                    format!("获取登录二维码失败：{}", escape_html(&e.to_string()))
+                                }
                             } else {
                                 return;
                             }
                         }
                     }
                 } else if let Err(e) = self.start_qr_login(msg.chat.id).await {
-                    format!("获取登录二维码失败：{}", escape_html(&e.to_string()))
+                    if en {
+                        format!(
+                            "Failed to fetch login QR code: {}",
+                            escape_html(&e.to_string())
+                        )
+                    } else {
+                        format!("获取登录二维码失败：{}", escape_html(&e.to_string()))
+                    }
                 } else {
                     return;
                 }
@@ -12587,11 +13796,16 @@ impl Bridge {
                     .unwrap_or_else(|e| escape_html(&e.to_string()))
             }
             "/quit" | "/unbind" => {
+                let en = self.runtime_cfg.read().await.language.starts_with("en");
                 let delete = cmd == "/quit" || arg.eq_ignore_ascii_case("delete");
                 match self.unbind_chat(msg, delete).await {
                     Ok(Some(reply)) => reply,
                     Ok(None) => return,
-                    Err(e) => format!("未完成解绑：{}", escape_html(&e.to_string())),
+                    Err(e) => if en {
+                        format!("Unbind failed: {}", escape_html(&e.to_string()))
+                    } else {
+                        format!("未完成解绑：{}", escape_html(&e.to_string()))
+                    },
                 }
             }
             "/popout" | "/fold" => {
@@ -12668,7 +13882,7 @@ impl Bridge {
                     let kb = InlineKeyboardMarkup::single_row(vec![
                         InlineButton::callback("⚠️ 确认退出群聊", format!("qg:{token}"))
                             .with_style("danger"),
-                        InlineButton::callback("取消", format!("atx:{token}")),
+                        InlineButton::callback("取消", "gm:cancel"),
                     ]);
                     let confirm_html = format!(
                         "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
@@ -12795,9 +14009,20 @@ impl Bridge {
                     return;
                 };
                 let target = {
-                    let inter = self.interactions.lock().await;
+                    let mut inter = self.interactions.lock().await;
                     let scope_key = (msg.chat.id, msg.message_thread_id);
-                    if inter.is_pending_prompt_fresh(&scope_key)
+                    if !arg.trim().is_empty() {
+                        if let Some(PendingTextPrompt::SolitaireJoinCustom {
+                            to_wxid,
+                            new_msg_id,
+                            title,
+                        }) = inter.take_pending_prompt(&scope_key)
+                        {
+                            Some((to_wxid, new_msg_id, title))
+                        } else {
+                            inter.latest_solitaire.get(&scope_key).cloned()
+                        }
+                    } else if inter.is_pending_prompt_fresh(&scope_key)
                         && let Some(PendingTextPrompt::SolitaireJoinCustom {
                             to_wxid,
                             new_msg_id,
@@ -12947,7 +14172,7 @@ impl Bridge {
                     .find_link_by_tg(msg.chat.id, reply.message_id)
                     .await
                 {
-                    Ok(Some(link)) => match self.revoke_owned(msg, &wxid, &link).await {
+                    Ok(Some(link)) => match self.revoke_owned(msg, &wxid, &link, en).await {
                         Ok(()) => if en {
                             "Revoke request sent"
                         } else {
@@ -12999,30 +14224,53 @@ impl Bridge {
                         "退出登录成功"
                     }
                     .into(),
-                    Err(e) => format!(
-                        "已清理本地微信会话（服务端提示：{}）。如需重新登录请执行 /login。",
-                        escape_html(&e.to_string())
-                    ),
+                    Err(e) => if en {
+                        format!(
+                            "Local WeChat session cleared (server notice: {}). Run /login to sign in again.",
+                            escape_html(&e.to_string())
+                        )
+                    } else {
+                        format!(
+                            "已清理本地微信会话（服务端提示：{}）。如需重新登录请执行 /login。",
+                            escape_html(&e.to_string())
+                        )
+                    },
                 }
             }
             "/ai" => {
                 let en = self.runtime_cfg.read().await.language.starts_with("en");
                 let compat =
                     self.compatible_display(msg.chat.id).await || !self.cfg.rich_messages_enabled;
-                if msg.chat.is_forum == Some(true) && msg.message_thread_id.is_none() {
-                    let _ = self
-                        .tg
-                        .send_message(
-                            msg.chat.id,
-                            if en {
-                                "Please use /ai inside a bound topic."
-                            } else {
-                                "请在已绑定的话题中使用 /ai。"
-                            },
-                            &opts,
-                        )
-                        .await;
-                    return;
+                let is_managed_forum = msg.chat.is_forum == Some(true)
+                    || self
+                        .store
+                        .managed_forum_ids()
+                        .await
+                        .unwrap_or_default()
+                        .contains(&msg.chat.id);
+                if is_managed_forum {
+                    let topic_bound = msg.message_thread_id.is_some()
+                        && matches!(
+                            self.store
+                                .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                                .await,
+                            Ok(Some(_))
+                        );
+                    if !topic_bound {
+                        let _ = self
+                            .tg
+                            .send_message(
+                                msg.chat.id,
+                                if en {
+                                    "Please use /ai inside a bound topic."
+                                } else {
+                                    "请在已绑定的话题中使用 /ai。"
+                                },
+                                &opts,
+                            )
+                            .await;
+                        return;
+                    }
                 }
                 if arg.is_empty() || arg.eq_ignore_ascii_case("help") {
                     let html = if en {
@@ -13114,7 +14362,7 @@ impl Bridge {
                         .await;
                     return;
                 }
-                let (limit, arg) = match self.ai_args(arg).await {
+                let (limit, arg) = match self.ai_args(arg, en).await {
                     Ok((0, count)) => {
                         let saved_msg = if en {
                             format!("Default AI context message count saved as {count}")
@@ -13164,22 +14412,48 @@ impl Bridge {
                         .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
                         .await
                     {
-                        self.store
-                            .list_inbox_messages(&b.wxid, None, limit)
+                        let fetch_limit = (limit.saturating_mul(3)).clamp(1, 600);
+                        let rows = self
+                            .store
+                            .list_inbox_messages(&b.wxid, None, fetch_limit)
                             .await
-                            .unwrap_or_default()
-                            .iter()
+                            .unwrap_or_default();
+                        let mut filtered: Vec<String> = rows
+                            .into_iter()
                             .filter(|m| !m.body.trim_start().starts_with('/'))
-                            .map(|m| {
+                            .filter_map(|m| {
                                 let who = if m.direction == "outgoing" {
                                     if en { "Me" } else { "我" }
                                 } else {
                                     m.sender_name.as_deref().unwrap_or(&m.direction)
                                 };
-                                format!("{who}: {}", m.body)
+                                let trimmed = m.body.trim();
+                                let content = if !trimmed.is_empty() {
+                                    trimmed.chars().take(1000).collect::<String>()
+                                } else {
+                                    match m.msg_type.as_deref().unwrap_or("") {
+                                        "image" => "[图片]".to_string(),
+                                        "voice" => "[语音]".to_string(),
+                                        "video" => "[视频]".to_string(),
+                                        "emoji" => "[表情]".to_string(),
+                                        "file" => "[文件]".to_string(),
+                                        "location" => "[位置]".to_string(),
+                                        "link" => "[链接]".to_string(),
+                                        "red_packet" => "[红包]".to_string(),
+                                        "transfer" => "[转账]".to_string(),
+                                        "channels" => "[视频号]".to_string(),
+                                        "mini_app" => "[小程序]".to_string(),
+                                        _ => return None,
+                                    }
+                                };
+                                Some(format!("{who}: {content}"))
                             })
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                            .collect();
+                        let keep = (limit as usize).max(1);
+                        if filtered.len() > keep {
+                            filtered = filtered.split_off(filtered.len() - keep);
+                        }
+                        filtered.join("\n")
                     } else {
                         String::new()
                     };
@@ -13347,23 +14621,24 @@ impl Bridge {
             }
             "/blacklist" => {
                 let mut sub = arg.splitn(2, char::is_whitespace);
-                let action = sub.next().unwrap_or("");
+                let action = sub.next().unwrap_or("").to_ascii_lowercase();
                 let rest_arg = sub.next().unwrap_or("").trim();
-                match action {
+                match action.as_str() {
                     "add" | "+" if !rest_arg.is_empty() => {
                         let (target, note) = rest_arg
                             .split_once(char::is_whitespace)
                             .map(|(a, b)| (a.trim(), b.trim()))
                             .unwrap_or((rest_arg, ""));
-                        // Search cached contacts/rooms first so `/blacklist add 张三` never writes raw display name as wxid!
-                        let exact_id = target.starts_with("wxid_")
-                            || target.starts_with("gh_")
-                            || target.contains('@');
+                        // Search cached contacts/rooms/bindings first so `/blacklist add 张三` never writes raw display name as wxid!
+                        let exact_id = is_likely_raw_wxid(target);
                         let mut matches: Vec<(String, String, i32)> = Vec::new();
                         if !exact_id {
+                            let mut seen_ids = std::collections::HashSet::new();
                             if let Ok(rooms) = self.store.list_rooms(Some(target), 20).await {
                                 for r in rooms {
-                                    matches.push((r.chatroom_id.clone(), r.display_name().to_string(), 1));
+                                    if seen_ids.insert(r.chatroom_id.clone()) {
+                                        matches.push((r.chatroom_id.clone(), r.display_name().to_string(), 1));
+                                    }
                                 }
                             }
                             if let Ok(contacts) = self.store.list_contacts(Some(target), 20).await {
@@ -13371,18 +14646,42 @@ impl Bridge {
                                     if c.wxid.ends_with("@chatroom") || c.wxid.ends_with("@im.chatroom") {
                                         continue;
                                     }
-                                    let kind = if !c.wxid.ends_with("@openim")
-                                        && is_official_verify_flag(c.verify_flag) == Some(true)
-                                    {
-                                        2
+                                    if seen_ids.insert(c.wxid.clone()) {
+                                        let kind = crate::commands::classify_blacklist_kind(
+                                            &c.wxid,
+                                            c.verify_flag,
+                                        );
+                                        matches.push((c.wxid.clone(), c.display_name().to_string(), kind));
+                                    }
+                                }
+                            }
+                            let q_low = target.to_ascii_lowercase();
+                            if let Ok(bindings) = self.store.list_bindings().await {
+                                for b in bindings {
+                                    if seen_ids.contains(&b.wxid) {
+                                        continue;
+                                    }
+                                    let name = if b.title.trim().is_empty() {
+                                        b.wxid.clone()
                                     } else {
-                                        0
+                                        b.title.trim().to_string()
                                     };
-                                    matches.push((c.wxid.clone(), c.display_name().to_string(), kind));
+                                    if b.wxid.to_ascii_lowercase().contains(&q_low)
+                                        || name.to_ascii_lowercase().contains(&q_low)
+                                    {
+                                        seen_ids.insert(b.wxid.clone());
+                                        let kind = if b.is_room {
+                                            1
+                                        } else {
+                                            crate::commands::classify_blacklist_kind(&b.wxid, None)
+                                        };
+                                        matches.push((b.wxid, name, kind));
+                                    }
                                 }
                             }
                         }
                         if matches.len() > 1 {
+                            let note_str: String = note.chars().take(200).collect();
                             let mut kb_rows: Vec<Vec<InlineButton>> = {
                                 let mut inter = self.interactions.lock().await;
                                 matches
@@ -13395,6 +14694,11 @@ impl Bridge {
                                             _ => "[友]",
                                         };
                                         let tok = inter.register_blacklist_target(&id);
+                                        if !note_str.is_empty() {
+                                            inter
+                                                .blacklist_pick_notes
+                                                .insert(tok.clone(), note_str.clone());
+                                        }
                                         vec![InlineButton::callback(
                                             format!(
                                                 "➕ {tag} {}",
@@ -13436,21 +14740,15 @@ impl Bridge {
                                 let is_room = target.ends_with("@chatroom")
                                     || target.ends_with("@im.chatroom");
                                 let (title, _) = self.conversation_meta(target, is_room).await;
-                                let kind = if is_room {
-                                    1
-                                } else if self
+                                let verify_flag = self
                                     .store
                                     .get_contact(target)
                                     .await
                                     .ok()
                                     .flatten()
-                                    .and_then(|c| is_official_verify_flag(c.verify_flag))
-                                    == Some(true)
-                                {
-                                    2
-                                } else {
-                                    0
-                                };
+                                    .and_then(|c| c.verify_flag);
+                                let kind =
+                                    crate::commands::classify_blacklist_kind(target, verify_flag);
                                 (target.to_string(), title, kind)
                             } else {
                                 let _ = self
@@ -13598,6 +14896,7 @@ impl Bridge {
                                 .blacklist_views
                                 .entry((msg.chat.id, msg.message_thread_id))
                                 .or_default();
+                            st.filter = "all".into();
                             st.query = arg.trim().to_string();
                             st.page = 1;
                         }
@@ -13606,6 +14905,15 @@ impl Bridge {
                         return;
                     }
                     _ => {
+                        {
+                            let mut guard = self.interactions.lock().await;
+                            let st = guard
+                                .blacklist_views
+                                .entry((msg.chat.id, msg.message_thread_id))
+                                .or_default();
+                            st.query.clear();
+                            st.page = 1;
+                        }
                         self.show_blacklist_card(msg.chat.id, msg.message_thread_id, None)
                             .await;
                         return;
@@ -13614,7 +14922,7 @@ impl Bridge {
             }
             "/moments" | "/savemoments" => {
                 let _guard = self.group_create_lock.read().await;
-                match self.moments_command(msg, cmd, arg).await {
+                match Box::pin(self.moments_command(msg, cmd, arg)).await {
                     Ok(value) if value.is_empty() => return,
                     Ok(value) => value,
                     Err(e) => escape_html(&e.to_string()),
@@ -13743,16 +15051,17 @@ impl Bridge {
                         .map(|_| ())
                         .unwrap_or(());
                 }
+                if force {
+                    // Reset WeChat session BEFORE checking Telegram User MTProto login so `/login force` always clears stale WeChat auth (`v6` parity).
+                    self.cancel_active_qr_login().await;
+                    *self.active_wxid.write().await = None;
+                    let _ = self.store.clear_session().await;
+                }
                 if let Some(u) = &self.user_mtproto
                     && !u.is_authorized().await
                 {
                     self.start_interactive_tg_login(msg.chat.id, true).await;
                     return;
-                }
-                if force {
-                    self.cancel_active_qr_login().await;
-                    *self.active_wxid.write().await = None;
-                    let _ = self.store.clear_session().await;
                 }
                 if let Err(err) = self.start_qr_login(msg.chat.id).await {
                     if en {
@@ -14089,6 +15398,10 @@ impl Bridge {
                     {
                         Ok(chat_id) => {
                             let _ = self.store.save_official_forum_chat_id(chat_id).await;
+                            let _ = self
+                                .store
+                                .set_kv("forum:official", &chat_id.to_string())
+                                .await;
                             format!(
                                 "已创建 Forum 超级群 <b>{}</b> (<code>{}</code>) 并授予机器人管理员权限。",
                                 escape_html(title),
@@ -14307,11 +15620,12 @@ impl Bridge {
                     };
                     match self.bind_route(&binding).await {
                         Ok(()) => {
-                            self.sync_telegram_binding_metadata(
+                            self.sync_telegram_binding_metadata_opts(
                                 &binding,
                                 &title,
                                 &avatar_url,
                                 false,
+                                true,
                             )
                             .await;
                             format!(
@@ -14731,7 +16045,7 @@ pub(crate) fn resolve_direct_room_mentions_from(
                     if !exact.iter().any(|(id, _)| *id == m.wxid.as_str()) {
                         exact.push((m.wxid.as_str(), m.best_name()));
                     }
-                } else if inner.chars().count() >= 2
+                } else if !inner.is_empty()
                     && names
                         .iter()
                         .any(|n| !n.is_empty() && n.to_lowercase().starts_with(&inner_lower))
@@ -14830,14 +16144,14 @@ pub(crate) fn resolve_direct_room_mentions_from(
             continue;
         }
 
-        // Pass 2: delimited token >=2 chars prefix match on member names
+        // Pass 2: delimited token non-empty prefix match on member names (`v6:TelegramGroupMentionService.ts:85-101`)
         let tok_end = tail
             .char_indices()
             .find(|(_, c)| is_mention_token_stop(*c))
             .map(|(i, _)| i)
             .unwrap_or(tail.len());
         let tok = &tail[..tok_end];
-        if tok.chars().count() >= 2 {
+        if !tok.is_empty() {
             let tok_lower = tok.to_lowercase();
             let mut prefix_hits: Vec<(&str, &str)> = Vec::new();
             for m in members
@@ -14924,10 +16238,16 @@ struct WechatAutomationExecutor {
 }
 
 impl WechatAutomationExecutor {
-    async fn record_and_mirror_wechat_send(&self, target_wxid: &str, new_msg_id: String, text: &str) {
+    async fn record_and_mirror_wechat_send(
+        &self,
+        target_wxid: &str,
+        new_msg_id: String,
+        text: &str,
+        request_id: Option<String>,
+    ) {
         let mut msg_row = bridge_core::InboxMessage {
             id: 0,
-            request_id: None,
+            request_id,
             wxid: target_wxid.to_string(),
             remote_id: Some(new_msg_id.clone()),
             sender_id: Some(self.self_wxid.clone()),
@@ -14935,7 +16255,7 @@ impl WechatAutomationExecutor {
             body: text.to_string(),
             direction: "outgoing".into(),
             msg_type: Some("text".into()),
-            status: "sent".into(),
+            status: "submitted".into(),
             timestamp: Utc::now().timestamp(),
             attachment_id: None,
             telegram_status: None,
@@ -15013,6 +16333,11 @@ impl WechatAutomationExecutor {
             .await
         {
             Ok(_) => ActionOutcome::Success,
+            // HTTP 408 (Request Timeout) and 429 (Too Many Requests) are ambiguous/transient, not permanent rejections (`v6` parity).
+            Err(TelegramError::Api {
+                code: 408 | 429,
+                ..
+            }) => ActionOutcome::Unknown,
             Err(TelegramError::Api {
                 code: 400..=499,
                 description,
@@ -15027,6 +16352,7 @@ impl bridge_automation::AutomationExecutor for WechatAutomationExecutor {
         &self,
         action: &bridge_automation::PlannedAction,
         event: &bridge_automation::V6Event,
+        request_id: &str,
     ) -> bridge_automation::ActionOutcome {
         match action {
             bridge_automation::PlannedAction::Reply { text } => {
@@ -15048,16 +16374,35 @@ impl bridge_automation::AutomationExecutor for WechatAutomationExecutor {
                 if event.source != "wechat" || event.account_id != self.self_wxid {
                     return bridge_automation::ActionOutcome::Rejected("accountMismatch".into());
                 }
+                let req_id = request_id.to_string();
+                match self.store.reserve_send(&req_id, &event.group_id).await {
+                    Ok(bridge_storage::SendReservation::Fresh) => {}
+                    Ok(bridge_storage::SendReservation::Completed(tag)) => {
+                        if tag == "rejected" {
+                            return bridge_automation::ActionOutcome::Rejected("rejected".into());
+                        }
+                        return bridge_automation::ActionOutcome::Success;
+                    }
+                    Ok(
+                        bridge_storage::SendReservation::Pending
+                        | bridge_storage::SendReservation::Conflict,
+                    )
+                    | Err(_) => {
+                        return bridge_automation::ActionOutcome::Unknown;
+                    }
+                }
                 match self
                     .wx
                     .send_text(&self.self_wxid, &event.group_id, text, "")
                     .await
                 {
                     Ok(receipt) if !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0" => {
+                        let _ = self.store.complete_send(&req_id, &receipt.new_msg_id).await;
                         self.record_and_mirror_wechat_send(
                             &event.group_id,
                             receipt.new_msg_id,
                             text,
+                            Some(req_id),
                         )
                         .await;
                         bridge_automation::ActionOutcome::Success
@@ -15066,7 +16411,8 @@ impl bridge_automation::AutomationExecutor for WechatAutomationExecutor {
                     Err(e) => {
                         let s = e.to_string();
                         warn!(group = %event.group_id, %e, "automation reply failed");
-                        if s.contains("Pad API error") || s.contains("HTTP 4") {
+                        if is_definite_wechat_send_rejection(&e) {
+                            let _ = self.store.complete_send(&req_id, "rejected").await;
                             bridge_automation::ActionOutcome::Rejected(s)
                         } else {
                             bridge_automation::ActionOutcome::Unknown
@@ -15092,16 +16438,35 @@ impl bridge_automation::AutomationExecutor for WechatAutomationExecutor {
                 if target.source != "wechat" || target.account_id != self.self_wxid {
                     return bridge_automation::ActionOutcome::Rejected("targetUnsupported".into());
                 }
+                let req_id = request_id.to_string();
+                match self.store.reserve_send(&req_id, &target.group_id).await {
+                    Ok(bridge_storage::SendReservation::Fresh) => {}
+                    Ok(bridge_storage::SendReservation::Completed(tag)) => {
+                        if tag == "rejected" {
+                            return bridge_automation::ActionOutcome::Rejected("rejected".into());
+                        }
+                        return bridge_automation::ActionOutcome::Success;
+                    }
+                    Ok(
+                        bridge_storage::SendReservation::Pending
+                        | bridge_storage::SendReservation::Conflict,
+                    )
+                    | Err(_) => {
+                        return bridge_automation::ActionOutcome::Unknown;
+                    }
+                }
                 match self
                     .wx
                     .send_text(&self.self_wxid, &target.group_id, text, "")
                     .await
                 {
                     Ok(receipt) if !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0" => {
+                        let _ = self.store.complete_send(&req_id, &receipt.new_msg_id).await;
                         self.record_and_mirror_wechat_send(
                             &target.group_id,
                             receipt.new_msg_id,
                             text,
+                            Some(req_id),
                         )
                         .await;
                         bridge_automation::ActionOutcome::Success
@@ -15110,7 +16475,8 @@ impl bridge_automation::AutomationExecutor for WechatAutomationExecutor {
                     Err(e) => {
                         let s = e.to_string();
                         warn!(group = %target.group_id, %e, "automation send failed");
-                        if s.contains("Pad API error") || s.contains("HTTP 4") {
+                        if is_definite_wechat_send_rejection(&e) {
+                            let _ = self.store.complete_send(&req_id, "rejected").await;
                             bridge_automation::ActionOutcome::Rejected(s)
                         } else {
                             bridge_automation::ActionOutcome::Unknown
@@ -15119,6 +16485,9 @@ impl bridge_automation::AutomationExecutor for WechatAutomationExecutor {
                 }
             }
             bridge_automation::PlannedAction::SolitaireJoin { entry, .. } => {
+                if self.self_wxid.is_empty() || !self.webui_state.is_wechat_online(true) {
+                    return bridge_automation::ActionOutcome::Rejected("wechatOffline".into());
+                }
                 if event.source != "wechat"
                     || event.account_id != self.self_wxid
                     || !(event.group_id.ends_with("@chatroom")
@@ -15179,6 +16548,9 @@ impl bridge_automation::AutomationExecutor for WechatAutomationExecutor {
                 }
             }
             bridge_automation::PlannedAction::SolitaireCreate { title, entry, tail } => {
+                if self.self_wxid.is_empty() || !self.webui_state.is_wechat_online(true) {
+                    return bridge_automation::ActionOutcome::Rejected("wechatOffline".into());
+                }
                 if event.source != "wechat"
                     || event.account_id != self.self_wxid
                     || !(event.group_id.ends_with("@chatroom")
@@ -15211,6 +16583,47 @@ impl bridge_automation::AutomationExecutor for WechatAutomationExecutor {
                 }
             }
         }
+    }
+
+    async fn verify_scope(&self, scope: &bridge_automation::V6Scope) -> bool {
+        if scope.source == "telegram" {
+            if scope.account_id != self.bot_id.to_string() {
+                return false;
+            }
+            let Ok(chat) = scope.group_id.parse::<i64>() else {
+                return false;
+            };
+            if chat >= 0 {
+                return false;
+            }
+            let thread = match scope.topic_id.as_deref() {
+                Some(t) => match t.parse::<i64>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => return false,
+                },
+                None => None,
+            };
+            return matches!(
+                self.store.get_binding_by_tg(chat, thread).await,
+                Ok(Some(b)) if b.enabled
+            );
+        }
+        if scope.source == "wechat" {
+            if self.self_wxid.is_empty() || scope.account_id != self.self_wxid {
+                return false;
+            }
+            if matches!(
+                self.store.get_binding_by_wxid(&scope.group_id).await,
+                Ok(Some(b)) if b.enabled
+            ) {
+                return true;
+            }
+            if scope.group_id.ends_with("@chatroom") || scope.group_id.ends_with("@im.chatroom") {
+                return matches!(self.store.get_room(&scope.group_id).await, Ok(Some(_)));
+            }
+            return matches!(self.store.get_contact(&scope.group_id).await, Ok(Some(_)));
+        }
+        false
     }
 }
 
@@ -15286,6 +16699,7 @@ fn synthetic_tg_message(message_id: i32, chat_id: i64) -> TgMessage {
             kind: String::new(),
             title: None,
             is_forum: None,
+            custom_emoji_sticker_set_name: None,
         },
         date: Utc::now().timestamp(),
         text: None,
@@ -15365,14 +16779,12 @@ fn is_new_friend_added_notice(text: &str) -> bool {
     if t.is_empty() || t.chars().count() > 240 {
         return false;
     }
-    ((t.starts_with("你已添加了") || t.starts_with("我通过了你的朋友验证请求"))
-        && (t.ends_with("现在可以开始聊天了")
-            || t.ends_with("现在可以开始聊天了。")
-            || t.ends_with("现在我们可以开始聊天了")
-            || t.ends_with("现在我们可以开始聊天了。")))
-        || (t.starts_with("You have added ")
-            && (t.ends_with("Start chatting!") || t.ends_with("WeChat contact.")))
-        || (t.starts_with("I've accepted your friend request") && t.ends_with("chat!"))
+    let lower = t.to_ascii_lowercase();
+    (t.contains("你已添加了") && t.contains("可以开始聊天了"))
+        || (t.contains("我通过了你的朋友验证请求") && t.contains("可以开始聊天了"))
+        || (lower.contains("you have added ")
+            && (lower.contains("start chatting") || lower.contains("wechat contact")))
+        || (lower.contains("accepted your friend request") && lower.contains("chat"))
 }
 
 fn clean_ai_suggestion(line: &str) -> String {
@@ -15608,7 +17020,7 @@ impl Bridge {
         self_wxid: &str,
         friend_wxid: &str,
         notice_text: &str,
-    ) {
+    ) -> bool {
         let profile = self
             .wx
             .get_contact_profile(self_wxid, friend_wxid)
@@ -15699,24 +17111,58 @@ impl Bridge {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or_default();
-        if !avatar_url.is_empty()
-            && bridge_core::visible_utf16_len(&html) <= 1024
-            && let Ok(bytes) = self
-                .wx
-                .download_url_bytes(&large_wechat_avatar_url(&avatar_url))
-                .await
-            && !bytes.is_empty()
-            && bytes.len() <= 5 * 1024 * 1024
-            && self
-                .tg
-                .send_photo(target_chat, "friend.jpg", bytes, Some(&html), &opts)
-                .await
-                .is_ok()
-        {
-            return;
+        if !avatar_url.is_empty() && bridge_core::visible_utf16_len(&html) <= 1024 {
+            let big_url = large_wechat_avatar_url(&avatar_url);
+            let avatar_bytes = match self.wx.download_url_bytes(&big_url).await {
+                Ok(b) if !b.is_empty() => Ok(b),
+                _ if big_url != avatar_url => self.wx.download_url_bytes(&avatar_url).await,
+                err => err,
+            };
+            if let Ok(bytes) = avatar_bytes
+                && !bytes.is_empty()
+                && bytes.len() <= 5 * 1024 * 1024
+                && self
+                    .tg
+                    .send_photo(target_chat, "friend.jpg", bytes, Some(&html), &opts)
+                    .await
+                    .is_ok()
+            {
+                return true;
+            }
         }
-        let _ = self.tg.send_message(target_chat, &html, &opts).await;
+        self.tg.send_message(target_chat, &html, &opts).await.is_ok()
     }
+}
+
+pub(crate) fn is_likely_raw_wxid(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && !t.contains(char::is_whitespace)
+        && (t == "app"
+            || t.starts_with("wxid_")
+            || t.starts_with("gh_")
+            || t.ends_with("@chatroom")
+            || t.ends_with("@im.chatroom")
+            || t.ends_with("@openim")
+            || t.ends_with("@app"))
+}
+
+pub(crate) fn is_definite_wechat_send_rejection(err: &anyhow::Error) -> bool {
+    let s = err.to_string();
+    let low = s.to_ascii_lowercase();
+    !low.contains("timeout")
+        && !low.contains("timed out")
+        && !low.contains("connection")
+        && (s.contains("failed (")
+            || s.contains("rejected")
+            || s.contains("Pad API error")
+            || s.contains("HTTP 4")
+            || s.contains("HTTP status client error (4")
+            || s.contains("微信文件上限")
+            || s.contains("MTProto unavailable")
+            || low.contains("download")
+            || low.contains("ffmpeg")
+            || low.contains("silk"))
 }
 
 /// Filters out inline buttons whose `callback_data` starts with `prefix`, preserving all other buttons.
@@ -15765,6 +17211,17 @@ fn remaining_markup_without_prefixes(
                 } else {
                     b
                 }
+            } else if let Some(ct) = btn
+                .get("copy_text")
+                .and_then(|v| v.get("text"))
+                .and_then(|v| v.as_str())
+            {
+                let b = InlineButton::copy_text(text, ct);
+                if let Some(s) = style {
+                    b.with_style(s)
+                } else {
+                    b
+                }
             } else {
                 continue;
             };
@@ -15775,6 +17232,84 @@ fn remaining_markup_without_prefixes(
         }
     }
     InlineKeyboardMarkup { rows }
+}
+
+/// Strips HTML tags and decodes basic entities to obtain clean plain text for Venue titles and Rich headers.
+fn strip_html_for_plain(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Top-level WeChat protocol control-plane filter matching `v6:src/webui/message-visibility.ts:isControlMessage`.
+fn is_control_wechat_message(msg_type: i32, raw_xml: &str) -> bool {
+    if msg_type == 1 {
+        return false;
+    }
+    let mut xml = raw_xml.trim();
+    if let Some(rest) = xml.strip_prefix("<?xml")
+        && let Some(end) = rest.find("?>")
+    {
+        xml = rest[end + 2..].trim();
+    }
+    if xml.is_empty() || xml.len() > 131_072 {
+        return false;
+    }
+    let lower = xml.to_ascii_lowercase();
+    let is_direct_msg_op = lower.starts_with("<msg")
+        && lower.find('>').is_some_and(|gt| {
+            let after = lower[gt + 1..].trim_start();
+            after.starts_with("<op")
+                && after
+                    .as_bytes()
+                    .get(3)
+                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        });
+    if lower.contains("<name>handoffmaster</name>")
+        || lower.contains("<handofflist")
+        || is_direct_msg_op
+    {
+        return true;
+    }
+    if lower.starts_with("<sysmsg") && lower.ends_with("</sysmsg>") {
+        if (lower.contains("type=\"functionmsg\"") || lower.contains("type='functionmsg'"))
+            && lower.contains("<functionmsg")
+        {
+            return true;
+        }
+        if (lower.contains("type=\"gamecenter\"") || lower.contains("type='gamecenter'"))
+            && lower.contains("<gamecenter")
+        {
+            return true;
+        }
+        // Silent `ilinkvoip` housekeeping (`<voipmt><cancel...>` / `<dismissapns...>`) with no real invite.
+        if (lower.contains("type=\"ilinkvoip\"") || lower.contains("type='ilinkvoip'"))
+            && lower.contains("<voipmt")
+            && !lower.contains("<invite")
+            && (lower.contains("<cancel") || lower.contains("<dismissapns"))
+        {
+            return true;
+        }
+    }
+    lower.starts_with("<newcount>")
+        && lower.ends_with("</version>")
+        && lower.contains("</newcount>")
+        && lower.contains("<version>")
 }
 
 /// Reads an HTTP response body into UTF-8 text up to `max_bytes`, aborting on oversize responses.

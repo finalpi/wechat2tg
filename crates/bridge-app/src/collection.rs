@@ -26,14 +26,7 @@ fn source(msg: &TgMessage) -> Option<(&str, Option<u64>)> {
     let d = msg.document.as_ref()?;
     matches!(
         d.mime_type.as_deref(),
-        Some(
-            "image/jpeg"
-                | "image/png"
-                | "image/gif"
-                | "image/webp"
-                | "video/webm"
-                | "video/mp4"
-        )
+        Some("image/jpeg" | "image/png" | "image/gif" | "image/webp" | "video/webm")
     )
     .then_some((d.file_id.as_str(), d.file_size))
 }
@@ -138,30 +131,97 @@ async fn probe_video_duration_secs(ffmpeg: &str, src: &std::path::Path) -> Optio
     String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok()
 }
 
-fn check_legacy_sticker_collection_json(digest: &str) -> Option<String> {
+fn check_legacy_sticker_collection_json(
+    bot_id: i64,
+    owner: i64,
+    digest: &str,
+) -> Option<(String, bool, String)> {
     let dir = std::env::var_os("STORAGE_DIR").unwrap_or_else(|| "storage".into());
     let path = std::path::PathBuf::from(dir).join("telegram-sticker-collection.json");
     let raw = std::fs::read_to_string(path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
-    let items = val.get("items").and_then(Value::as_object).or_else(|| val.as_object())?;
-    let entry = items.get(digest)?;
-    entry
+    let items = val
+        .get("items")
+        .and_then(Value::as_object)
+        .or_else(|| val.as_object())?;
+    let scoped_key = format!("{bot_id}:{owner}:{digest}");
+    let entry = items.get(&scoped_key).or_else(|| items.get(digest))?;
+    let set_name = entry
         .get("setName")
         .or_else(|| entry.get("set"))
         .or_else(|| entry.get("pack"))
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned)
+        .filter(|s| !s.trim().is_empty())?
+        .to_owned();
+    let status = entry
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("done");
+    let unique_id = entry
+        .get("uniqueId")
+        .or_else(|| entry.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Some((set_name, status != "pending", unique_id))
+}
+
+pub(crate) fn sanitize_collection_error(err: &anyhow::Error) -> String {
+    let msg = err.to_string();
+    // Only expose deliberate Chinese user-facing messages; replace internal Rust/HTTP/FFmpeg errors.
+    if msg.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) && msg.chars().count() <= 160 {
+        bridge_core::escape_html(&msg)
+    } else {
+        "收藏未完成，请稍后重试。".to_string()
+    }
+}
+
+fn encode_static_sticker_512(bytes: &[u8]) -> Result<Vec<u8>> {
+    use image::ImageDecoder;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    ensure!(u64::from(w) * u64::from(h) <= 40_000_000, "图片分辨率过大");
+    let orientation = decoder.orientation().ok();
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    if let Some(orient) = orientation {
+        img.apply_orientation(orient);
+    }
+    let resized = img
+        .resize(512, 512, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let mut canvas = image::RgbaImage::from_pixel(512, 512, image::Rgba([0, 0, 0, 0]));
+    let x = ((512u32.saturating_sub(resized.width())) / 2) as i64;
+    let y = ((512u32.saturating_sub(resized.height())) / 2) as i64;
+    image::imageops::overlay(&mut canvas, &resized, x, y);
+    let dyn_canvas = image::DynamicImage::ImageRgba8(canvas);
+    let mut out = Vec::new();
+    {
+        let enc = image::codecs::png::PngEncoder::new_with_quality(
+            &mut out,
+            image::codecs::png::CompressionType::Best,
+            image::codecs::png::FilterType::Adaptive,
+        );
+        dyn_canvas.write_with_encoder(enc)?;
+    }
+    if out.len() <= 512 * 1024 {
+        return Ok(out);
+    }
+    // Fall back to lossless WebP (valid Telegram static sticker format) if PNG > 512 KiB.
+    let mut webp = std::io::Cursor::new(Vec::new());
+    if dyn_canvas.write_to(&mut webp, image::ImageFormat::WebP).is_ok() {
+        let data = webp.into_inner();
+        if !data.is_empty() && data.len() <= 512 * 1024 {
+            return Ok(data);
+        }
+    }
+    bail!("静态表情压缩后仍超过 512 KB，未添加。")
 }
 fn sha(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 fn media_key(bot: i64, chat: i64, msg: i64) -> String {
-    let hash = Sha256::digest(format!("{bot}:{chat}:{msg}").as_bytes());
-    format!(
-        "sticker-cache:{bot}:{}",
-        u16::from_be_bytes([hash[0], hash[1]]) % 5000
-    )
+    format!("sticker-cache:{bot}:{chat}:{msg}")
 }
 
 async fn prepare(bytes: &[u8], ffmpeg: &str) -> Result<(&'static str, Vec<u8>, bool)> {
@@ -173,20 +233,8 @@ async fn prepare(bytes: &[u8], ffmpeg: &str) -> Result<(&'static str, Vec<u8>, b
     let input = if bytes.starts_with(b"GIF8") {
         let (frames, total_ms) = inspect_gif(bytes);
         if frames <= 1 {
-            // Single-frame GIF -> encode as static PNG sticker (`v6` parity).
-            let reader =
-                image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-            let (w, h) = reader.into_dimensions()?;
-            ensure!(u64::from(w) * u64::from(h) <= 40_000_000, "图片分辨率过大");
-            let img = image::load_from_memory(bytes)?.resize(
-                512,
-                512,
-                image::imageops::FilterType::Lanczos3,
-            );
-            let mut out = std::io::Cursor::new(vec![]);
-            img.write_to(&mut out, image::ImageFormat::Png)?;
-            let data = out.into_inner();
-            ensure!(data.len() <= 512 * 1024, "静态贴纸压缩后超过 512 KB");
+            // Single-frame GIF -> encode as static 512x512 sticker (`v6` parity).
+            let data = encode_static_sticker_512(bytes)?;
             return Ok(("static", data, false));
         }
         gif_trimmed_hint = Some(total_ms > 3050);
@@ -198,15 +246,7 @@ async fn prepare(bytes: &[u8], ffmpeg: &str) -> Result<(&'static str, Vec<u8>, b
     } else if bytes.get(8..12) == Some(b"WEBP") && bytes.windows(4).any(|w| w == b"ANIM") {
         "webp_pipe"
     } else {
-        let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-        let (w, h) = reader.into_dimensions()?;
-        ensure!(u64::from(w) * u64::from(h) <= 40_000_000, "图片分辨率过大");
-        let img =
-            image::load_from_memory(bytes)?.resize(512, 512, image::imageops::FilterType::Lanczos3);
-        let mut out = std::io::Cursor::new(vec![]);
-        img.write_to(&mut out, image::ImageFormat::Png)?;
-        let data = out.into_inner();
-        ensure!(data.len() <= 512 * 1024, "静态贴纸压缩后超过 512 KB");
+        let data = encode_static_sticker_512(bytes)?;
         return Ok(("static", data, false));
     };
     let tmp = std::env::temp_dir().join(format!("wx-sticker-{}", uuid::Uuid::new_v4()));
@@ -218,12 +258,42 @@ async fn prepare(bytes: &[u8], ffmpeg: &str) -> Result<(&'static str, Vec<u8>, b
 
 impl Bridge {
     pub(crate) async fn remember_sticker(&self, msg: &TgMessage) {
-        if let Some((file, size)) = source(msg)
+        let entry = if !msg.has_protected_content
+            && msg.sticker.as_ref().is_some_and(|s| s.is_animated)
+        {
+            Some(json!({"chat":msg.chat.id,"id":msg.message_id,"tgs":true,"owner":self.owner_id(),"topic":msg.message_thread_id}))
+        } else if let Some((file, size)) = source(msg)
             && size.unwrap_or_default() <= MAX_SIZE
         {
+            Some(json!({"chat":msg.chat.id,"id":msg.message_id,"file":file,"owner":self.owner_id(),"topic":msg.message_thread_id}))
+        } else {
+            None
+        };
+        if let Some(data) = entry {
             let key = media_key(self.bot_id, msg.chat.id, msg.message_id);
-            let data = json!({"chat":msg.chat.id,"id":msg.message_id,"file":file,"owner":self.owner_id(),"topic":msg.message_thread_id});
             let _ = self.store.set_kv(&key, &data.to_string()).await;
+            let idx_key = format!("sticker-cache-idx:{}", self.bot_id);
+            let mut ring: Vec<String> = self
+                .store
+                .get_kv(&idx_key)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            if ring.last().map(String::as_str) != Some(key.as_str()) {
+                ring.push(key);
+                if ring.len() > 5000 {
+                    let drop_n = ring.len() - 5000;
+                    let evicted: Vec<String> = ring.drain(..drop_n).collect();
+                    for old_k in evicted {
+                        let _ = self.store.set_kv(&old_k, "").await;
+                    }
+                }
+                if let Ok(raw) = serde_json::to_string(&ring) {
+                    let _ = self.store.set_kv(&idx_key, &raw).await;
+                }
+            }
         }
     }
     async fn sticker_allowed(&self, chat: i64, topic: Option<i64>) -> bool {
@@ -253,6 +323,30 @@ impl Bridge {
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        if let Some(ref c) = cached
+            && c["chat"] == chat
+            && c["id"] == msg
+            && c["owner"] == owner
+            && c["tgs"].as_bool() == Some(true)
+        {
+            let topic = c["topic"].as_i64();
+            if !self.sticker_allowed(chat, topic).await {
+                return;
+            }
+            let _ = self
+                .tg
+                .send_message(
+                    chat,
+                    "暂不支持收藏 TGS 矢量动画。",
+                    &SendOptions {
+                        topic_id: topic,
+                        reply_to_message_id: Some(msg),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            return;
+        }
         let (bytes, topic) = if let Some(c) = cached
             && c["chat"] == chat
             && c["id"] == msg
@@ -269,6 +363,9 @@ impl Bridge {
             (bytes, topic)
         } else {
             let Some(bot) = &self.bot_mtproto else {
+                if !self.sticker_allowed(chat, None).await {
+                    return;
+                }
                 let _ = self
                     .tg
                     .send_message(
@@ -297,26 +394,81 @@ impl Bridge {
             let Ok(mid) = i32::try_from(msg) else {
                 return;
             };
-            let Ok(Ok(data)) = tokio::time::timeout(
+            let fetched = tokio::time::timeout(
                 Duration::from_secs(20),
                 bot.historical_sticker(chat, mid, owner),
             )
-            .await
-            else {
-                let _ = self
-                    .tg
-                    .send_message(
-                        chat,
-                        "无法从这条消息读取原表情，请回复原消息发送 /collect。",
-                        &SendOptions {
-                            reply_to_message_id: Some(msg),
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                return;
+            .await;
+            let parse_err_topic = |s: &str| -> Option<i64> {
+                s.split_once(":topic=")
+                    .and_then(|(_, rest)| rest.trim().parse::<i64>().ok())
             };
-            data
+            match fetched {
+                Ok(Ok(data)) => data,
+                Ok(Err(err)) if err.to_string().contains("untrusted historical media") => {
+                    return;
+                }
+                Ok(Err(err)) if err.to_string().contains("sticker too large") => {
+                    let err_topic = parse_err_topic(&err.to_string());
+                    if !self.sticker_allowed(chat, err_topic).await {
+                        return;
+                    }
+                    let _ = self
+                        .tg
+                        .send_message(
+                            chat,
+                            "表情文件超过 20 MB，无法收藏。",
+                            &SendOptions {
+                                topic_id: err_topic,
+                                reply_to_message_id: Some(msg),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    return;
+                }
+                Ok(Err(err)) if err.to_string().contains("tgs_unsupported") => {
+                    let err_topic = parse_err_topic(&err.to_string());
+                    if !self.sticker_allowed(chat, err_topic).await {
+                        return;
+                    }
+                    let _ = self
+                        .tg
+                        .send_message(
+                            chat,
+                            "暂不支持收藏 TGS 矢量动画。",
+                            &SendOptions {
+                                topic_id: err_topic,
+                                reply_to_message_id: Some(msg),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    return;
+                }
+                other => {
+                    let err_topic = match &other {
+                        Ok(Err(err)) => parse_err_topic(&err.to_string()),
+                        _ => None,
+                    };
+                    if !self.sticker_allowed(chat, err_topic).await {
+                        return;
+                    }
+                    let _ = self
+                        .tg
+                        .send_message(
+                            chat,
+                            "无法从这条消息读取原表情，请回复原消息发送 /collect。",
+                            &SendOptions {
+                                topic_id: err_topic,
+                                reply_to_message_id: Some(msg),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    return;
+                }
+            }
         };
         if !self.sticker_allowed(chat, topic).await {
             return;
@@ -324,7 +476,7 @@ impl Bridge {
         let result = self
             .collect_media(bytes)
             .await
-            .unwrap_or_else(|e| bridge_core::escape_html(&e.to_string()));
+            .unwrap_or_else(|e| sanitize_collection_error(&e));
         let _ = self
             .tg
             .send_message(
@@ -333,24 +485,30 @@ impl Bridge {
                 &SendOptions {
                     topic_id: topic,
                     reply_to_message_id: Some(msg),
+                    disable_link_preview: Some(true),
                     ..Default::default()
                 },
             )
             .await;
     }
-    pub(crate) async fn collect_reply(&self, msg: &TgMessage) -> Result<String> {
-        ensure!(
-            msg.date >= self.started_at
-                && self
-                    .sticker_allowed(msg.chat.id, msg.message_thread_id)
-                    .await,
-            "请在机器人私聊或已绑定的会话中操作"
-        );
+    pub(crate) async fn collect_reply(&self, msg: &TgMessage) -> Result<Option<String>> {
+        if msg.date < self.started_at
+            || !self
+                .sticker_allowed(msg.chat.id, msg.message_thread_id)
+                .await
+        {
+            return Ok(None);
+        }
         let target = msg.real_reply()
             .filter(|t| t.chat.id == msg.chat.id && t.message_thread_id == msg.message_thread_id)
             .context("请回复图片、GIF 或视频贴纸发送“收藏”或 /collect。暂不支持 TGS 矢量动画。")?;
-        let (file, size) = source(target)
-            .context("暂不支持收藏 TGS 矢量动画；微信 GIF 和 TG 视频贴纸可以收藏。")?;
+        if target.sticker.as_ref().is_some_and(|s| s.is_animated) {
+            bail!("暂不支持收藏 TGS 矢量动画；微信 GIF 和 TG 视频贴纸可以收藏。");
+        }
+        let (file, size) = source(target).context(
+            "请回复图片、GIF 或视频贴纸发送“收藏”或 /collect。暂不支持 TGS 矢量动画。",
+        )?;
+        self.remember_sticker(target).await;
         ensure!(
             size.unwrap_or_default() <= MAX_SIZE,
             "原表情超过 20 MB，暂不支持收藏。"
@@ -359,8 +517,8 @@ impl Bridge {
             .tg
             .download_file_bytes(file)
             .await
-            .context("无法下载原表情")?;
-        self.collect_media(bytes).await
+            .context("表情下载失败、超时或超过 20 MB，请稍后再试。")?;
+        self.collect_media(bytes).await.map(Some)
     }
     async fn collect_media(&self, bytes: Vec<u8>) -> Result<String> {
         let _slot = QUEUE.try_acquire().context("收藏队列已满，请稍后再试。")?;
@@ -400,20 +558,47 @@ impl Bridge {
                 "已收藏过，不会重复添加。\nhttps://t.me/addstickers/{name}\n首次使用请打开链接添加贴纸包。有链接的人可能访问包内表情，请勿收藏私密图片。"
             ));
         }
-        if let Some(legacy_pack) = check_legacy_sticker_collection_json(&digest) {
+        if let Some((legacy_pack, is_done, unique_id)) =
+            check_legacy_sticker_collection_json(self.bot_id, owner, &digest)
+        {
+            if !is_done {
+                let pack = self
+                    .tg
+                    .get_sticker_pack(&legacy_pack)
+                    .await?
+                    .context("上次收藏结果尚未确认，已停止重复上传；请检查贴纸包后再试。")?;
+                ensure!(
+                    !unique_id.is_empty()
+                        && pack["stickers"]
+                            .as_array()
+                            .is_some_and(|list| list.iter().any(|s| s["file_unique_id"] == unique_id)),
+                    "上次收藏结果尚未确认，已停止重复上传；请检查贴纸包后再试。"
+                );
+            }
             return Ok(format!(
                 "已收藏过，不会重复添加。\nhttps://t.me/addstickers/{legacy_pack}\n首次使用请打开链接添加贴纸包。有链接的人可能访问包内表情，请勿收藏私密图片。"
             ));
         }
         let (format, data, trimmed) = prepare(&bytes, &self.cfg.ffmpeg_bin).await?;
         let owner_key = &sha(scope.as_bytes())[..12];
-        for idx in 1..=100 {
+        let pack_idx_key = format!("sticker-pack-idx:{scope}");
+        let start_idx: u32 = self
+            .store
+            .get_kv(&pack_idx_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&n| (1..=100).contains(&n))
+            .unwrap_or(1);
+        for idx in start_idx..=100 {
             let name = format!("wx_{owner_key}_{idx}_by_{user}");
             ensure!(name.len() <= 64, "贴纸包名称太长");
             let set = self.tg.get_sticker_pack(&name).await?;
             if let Some(pack) = &set
                 && pack["stickers"].as_array().context("无法读取贴纸包")?.len() >= 120
             {
+                let _ = self.store.set_kv(&pack_idx_key, &(idx + 1).to_string()).await;
                 continue;
             }
             let uploaded = self
@@ -434,6 +619,7 @@ impl Bridge {
                 Ok(true) => {
                     state["done"] = json!(true);
                     self.store.set_kv(&key, &state.to_string()).await?;
+                    let _ = self.store.set_kv(&pack_idx_key, &idx.to_string()).await;
                 }
                 Err(TelegramError::Api {
                     code: 400..=499, ..

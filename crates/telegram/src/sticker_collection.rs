@@ -23,6 +23,8 @@ impl TelegramClient {
     ) -> Result<Value, TelegramError> {
         let name = if format == "video" {
             "sticker.webm"
+        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "sticker.webp"
         } else {
             "sticker.png"
         };

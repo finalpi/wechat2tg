@@ -178,10 +178,10 @@ impl DirectoryKind {
         if en {
             match self {
                 Self::Us => "Contacts",
-                Self::Ct => "Contact Details",
+                Self::Ct => "Contact details",
                 Self::Of => "Official Accounts",
                 Self::Ro => "WeChat Groups",
-                Self::Gr => "View Group Members",
+                Self::Gr => "Browse WeChat group members",
                 Self::Gm => "Group Members",
             }
         } else {
@@ -351,6 +351,8 @@ pub struct InteractionStore {
     pub blacklist_views: HashMap<(i64, Option<i64>), BlacklistViewState>,
     /// Short callback tokens (`12-hex`) mapped to full `wxid` so Telegram's 64-byte `callback_data` limit never overflows.
     pub blacklist_targets: HashMap<String, String>,
+    /// Optional note carried by candidate picker tokens (`tok -> note`) for `/blacklist add <kw> | <note>`.
+    pub blacklist_pick_notes: HashMap<String, String>,
     /// Extra Telegram message IDs (e.g. compatible-mode photo albums) attached to the latest `/moments` card per scope.
     pub moment_extra_ids: HashMap<(i64, Option<i64>), Vec<i64>>,
     /// Back-stack of `(local, cursor)` visited in `/moments` per scope for `‹ 上一条`.
@@ -363,12 +365,18 @@ pub struct InteractionStore {
     pub tg_auth_state: Option<TgAuthInteractiveState>,
     /// Cancellation token for an active background `/forum` batch migration.
     pub forum_migration_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Live status string of an active background `/forum` batch migration.
+    pub forum_migration_progress: Option<String>,
     /// Short-lived per-(account, target) `/moments` online page buffer `(posts_by_id, next_cursor, tip, fetched_at)`.
     pub moment_page_cache: HashMap<String, MomentPageCacheEntry>,
     /// Active background `/savemoments` jobs (`"account:target"`) enforcing per-target + global (<2) lock (`v6` parity).
     pub moment_save_jobs: std::collections::HashSet<String>,
     /// Current photo index for Compat-mode in-place `/moments` photo flipping `(chat, topic, msg_id) -> idx`.
     pub moment_photo_index: HashMap<(i64, Option<i64>, i64), usize>,
+    /// Owners currently executing a `/moments` command or callback (`v6` busy guard).
+    pub moment_busy: std::collections::HashSet<i64>,
+    /// Latest displayed `/moments` card `(message_id, "text"|"photo"|"rich")` per scope for in-place editing.
+    pub moment_displayed_kind: HashMap<(i64, Option<i64>), (i64, &'static str)>,
     /// Single-flight active QR login card `(chat_id, message_id, started_at)` to avoid duplicate QR codes.
     pub active_qr_chat: Option<(i64, i64, std::time::Instant)>,
     /// Cancellation token for the currently active QR polling loop.
@@ -513,7 +521,7 @@ impl InteractionStore {
 
         let title = kind.title(en);
         let meta = if en {
-            format!("Page {page} / {page_count} · {total} total")
+            format!("Page {page} / {page_count} · {total} entries")
         } else {
             format!("第 {page} / {page_count} 页 · 共 {total} 条")
         };
@@ -529,7 +537,7 @@ impl InteractionStore {
         ];
 
         if !query.is_empty() {
-            let search_prefix = if en { "Search: " } else { "搜索： " };
+            let search_prefix = if en { "Search: " } else { "搜索：" };
             html_lines.push(format!("{search_prefix}<code>{}</code>", escape_html(query)));
             blocks.push(json!({
                 "type": "paragraph",
@@ -618,7 +626,7 @@ impl InteractionStore {
         let parent_row: Vec<(String, String)> = parent_token
             .map(|pt| {
                 vec![(
-                    if en { "↩️ Back to group list" } else { "↩️ 返回群组列表" }.into(),
+                    if en { "↩️ Back to groups" } else { "↩️ 返回群组列表" }.into(),
                     format!("dl:{pt}:b"),
                 )]
             })

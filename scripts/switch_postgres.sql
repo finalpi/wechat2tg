@@ -36,7 +36,8 @@ CREATE FUNCTION pg_temp.route_hash(side text) RETURNS text LANGUAGE SQL AS $$
    COALESCE((SELECT string_agg(md5(row_to_json(t)::text),'' ORDER BY wxid) FROM wechat2tg_rs.retired_bindings t),''))
  ELSE md5(
    COALESCE((SELECT string_agg(md5(row_to_json(t)::text),'' ORDER BY id) FROM public.bind_group t),'') ||
-   COALESCE((SELECT string_agg(md5(row_to_json(t)::text),'' ORDER BY "wxId") FROM public.chat_topic t),'')) END
+   COALESCE((SELECT string_agg(md5(row_to_json(t)::text),'' ORDER BY "wxId") FROM public.chat_topic t),'') ||
+   COALESCE((SELECT string_agg(md5(row_to_json(t)::text),'' ORDER BY "wxId") FROM public.official_account_topic t),'')) END
 $$;
 CREATE TEMP TABLE handoff AS
 SELECT current_setting('bridge.target') AS target,
@@ -56,11 +57,21 @@ BEGIN
   END IF;
   IF EXISTS (SELECT 1 FROM wechat2tg_rs.app_kv WHERE
     (key='account-owner' AND value<>s.wx) OR (key IN ('wx-signed-out','tg-user-signed-out') AND value='1')
-    OR (key LIKE 'telegram-inflight-v1:%' AND value::text IS DISTINCT FROM '{}'))
+    OR (key LIKE 'telegram-inflight-v1:%' AND value::text IS DISTINCT FROM '{}')
+    OR (key LIKE 'rp-state:%' AND value LIKE '%"state":"opening"%'))
     OR EXISTS(SELECT 1 FROM public.outbox WHERE state NOT IN ('sent','failed','unknown','cancelled','skipped'))
     OR EXISTS(SELECT 1 FROM wechat2tg_rs.rs_outbox WHERE status NOT IN ('sent','failed','unknown','cancelled'))
     OR EXISTS(SELECT 1 FROM public.inbox WHERE status='sending' OR revokestatus='revoking')
     THEN RAISE EXCEPTION 'account mismatch, signed out session or in-flight work'; END IF;
+  IF to_regclass('public.red_packets') IS NOT NULL THEN
+    DECLARE rp_opening boolean;
+    BEGIN
+      EXECUTE 'SELECT EXISTS(SELECT 1 FROM public.red_packets WHERE state=''opening'')' INTO rp_opening;
+      IF rp_opening THEN
+        RAISE EXCEPTION 'in-flight red packet opening';
+      END IF;
+    END;
+  END IF;
   SELECT * INTO prev FROM wechat2tg_rs.switch_ledger WHERE singleton=1;
   IF FOUND THEN
     IF prev.active=s.target OR prev.inactive_hash<>pg_temp.route_hash(s.target)
@@ -121,6 +132,14 @@ BEGIN
     INSERT INTO wechat2tg_rs.app_kv(key,value,updated_at)
       SELECT 'forum:'||category,"chatId"::text,now_sec FROM public.chat_forum
         WHERE "creationStatus"='ready' AND "chatId"<0 UNION ALL
+      SELECT 'forum:official',"chatId"::text,now_sec FROM (
+        SELECT "chatId" FROM public.official_account_forum
+        WHERE "chatId"<0
+          AND NOT EXISTS (
+            SELECT 1 FROM public.chat_forum WHERE category='official' AND "creationStatus"='ready' AND "chatId"<0
+          )
+        LIMIT 1
+      ) oaf UNION ALL
       SELECT 'active-topic:'||wxid,category,now_sec FROM chosen WHERE category IS NOT NULL;
   ELSE
     CREATE TEMP TABLE moving ON COMMIT DROP AS SELECT wxid FROM route_diff UNION SELECT wxid FROM wechat2tg_rs.retired_bindings;
@@ -133,15 +152,43 @@ BEGIN
          OR s.mode <> 'off')
       FROM wechat2tg_rs.bindings b
         WHERE b.tg_topic_id IS NULL AND b.wxid IN (SELECT wxid FROM moving);
-    -- Adopt forum IDs recorded by Rust, including rebuilt forums whose old chatId has no active Rust binding.
+    -- Adopt forum IDs recorded by Rust, including rebuilt forums and official_forum_chat_id.
     INSERT INTO public.chat_forum(category,"chatId",title,"creationStatus")
-      SELECT substring(k.key from 7),k.value::bigint,'WeChat','ready' FROM wechat2tg_rs.app_kv k
-      WHERE k.key IN ('forum:room','forum:contact','forum:unified','forum:official')
-        AND k.value ~ '^-[1-9][0-9]+$' AND EXISTS (SELECT 1 FROM wechat2tg_rs.bindings b
-            WHERE b.tg_chat_id::text=k.value AND b.tg_topic_id>1)
-        AND NOT EXISTS (SELECT 1 FROM public.chat_forum f WHERE f."chatId"::text=k.value AND f.category <> substring(k.key from 7))
+      SELECT cat,chat_id,'WeChat','ready' FROM (
+        SELECT substring(k.key from 7) AS cat, k.value::bigint AS chat_id
+        FROM wechat2tg_rs.app_kv k
+        WHERE k.key IN ('forum:room','forum:contact','forum:unified','forum:official')
+          AND k.value ~ '^-[1-9][0-9]+$'
+        UNION ALL
+        SELECT 'official' AS cat, k.value::bigint AS chat_id
+        FROM wechat2tg_rs.app_kv k
+        WHERE k.key = 'official_forum_chat_id'
+          AND k.value ~ '^-[1-9][0-9]+$'
+          AND NOT EXISTS (SELECT 1 FROM wechat2tg_rs.app_kv f2 WHERE f2.key = 'forum:official' AND f2.value ~ '^-[1-9][0-9]+$')
+        UNION ALL
+        SELECT 'official' AS cat, oaf."chatId"::bigint AS chat_id
+        FROM (SELECT "chatId" FROM public.official_account_forum WHERE "chatId"<0 LIMIT 1) oaf
+        WHERE NOT EXISTS (
+          SELECT 1 FROM wechat2tg_rs.app_kv f2
+          WHERE f2.key IN ('forum:official', 'official_forum_chat_id') AND f2.value ~ '^-[1-9][0-9]+$'
+        )
+      ) src
+      WHERE EXISTS (SELECT 1 FROM wechat2tg_rs.bindings b
+            WHERE b.tg_chat_id=src.chat_id AND b.tg_topic_id>1)
+        AND NOT EXISTS (SELECT 1 FROM public.chat_forum f WHERE f."chatId"=src.chat_id AND f.category <> src.cat)
       ON CONFLICT(category) DO UPDATE SET "chatId"=excluded."chatId","creationStatus"='ready'
         WHERE NOT EXISTS (SELECT 1 FROM wechat2tg_rs.bindings b WHERE b.tg_chat_id=public.chat_forum."chatId");
+    IF EXISTS (SELECT 1 FROM public.chat_forum WHERE category='official' AND "creationStatus"='ready' AND "chatId"<0) THEN
+      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='official_account_forum' AND column_name='id') THEN
+        INSERT INTO public.official_account_forum(id,"chatId","creationStatus")
+          SELECT 1,"chatId",'ready' FROM public.chat_forum WHERE category='official' AND "chatId"<0 LIMIT 1
+          ON CONFLICT(id) DO UPDATE SET "chatId"=excluded."chatId","creationStatus"='ready';
+      ELSE
+        DELETE FROM public.official_account_forum;
+        INSERT INTO public.official_account_forum("chatId")
+          SELECT "chatId" FROM public.chat_forum WHERE category='official' AND "chatId"<0 LIMIT 1;
+      END IF;
+    END IF;
     INSERT INTO public.chat_topic("wxId","chatId","threadId",category,name,type,"isReceive","isForwardOthers",status,"randomId")
       SELECT r.wxid,r.tg_chat_id,r.tg_topic_id,f.category,r.title,r.is_room::integer,r.enabled,r.forward_others,
         'ready',('x'||substr(md5(r.wxid||':'||r.tg_topic_id),1,16))::bit(64)::bigint::text
@@ -187,6 +234,82 @@ BEGIN
         AND (i.source IS NULL OR i.source='' OR i.source NOT LIKE '{%')
         AND COALESCE(l.wx_client_msg_id::text, CASE WHEN i.details LIKE '{%' THEN i.details::jsonb->>'clientMsgId' ELSE NULL END) IS NOT NULL;
     UPDATE public.inbox SET telegramstatus='unverified' WHERE telegramstatus='skipped';
+    -- Export terminal/unknown red-packet claims recorded in Rust `app_kv` into `public.red_packets`
+    -- so switching back to `v6` never allows duplicate red-packet open attempts.
+    IF EXISTS (SELECT 1 FROM wechat2tg_rs.app_kv WHERE key LIKE 'rp-state:%') THEN
+      CREATE TABLE IF NOT EXISTS public.red_packets (
+        key text PRIMARY KEY,
+        token text NOT NULL UNIQUE,
+        account text NOT NULL,
+        owner bigint NOT NULL,
+        conversation text NOT NULL,
+        remoteid text NOT NULL,
+        xml text,
+        state text NOT NULL,
+        amount bigint,
+        reason text,
+        chatid bigint,
+        threadid bigint,
+        updatedat bigint NOT NULL
+      );
+      INSERT INTO public.red_packets (key, token, account, owner, conversation, remoteid, xml, state, amount, reason, updatedat)
+      SELECT
+        rp.v6_key,
+        left(rp.v6_key, 32),
+        rp.acc,
+        s.owner,
+        rp.conv,
+        rp.rid,
+        NULL,
+        rp.norm_state,
+        rp.amt,
+        rp.rsn,
+        rp.upd_ms
+      FROM (
+        SELECT
+          encode(sha256(convert_to(format('[%s,%s]', to_json(acc)::text, to_json(send_id)::text), 'UTF8')), 'hex') AS v6_key,
+          acc,
+          conv,
+          rid,
+          norm_state,
+          amt,
+          rsn,
+          upd_ms
+        FROM (
+          SELECT
+            COALESCE(NULLIF(trim(COALESCE(j->>'account', split_part(k.key, ':', 2))), ''), s.wx) AS acc,
+            trim(split_part(k.key, ':', 3)) AS send_id,
+            COALESCE(j->>'conversation', '') AS conv,
+            COALESCE(j->>'remoteId', '') AS rid,
+            CASE COALESCE(NULLIF(trim(j->>'state'), ''), trim(j->>'status'), '')
+              WHEN 'opened' THEN 'received'
+              WHEN 'opening' THEN 'unknown'
+              ELSE COALESCE(NULLIF(trim(j->>'state'), ''), trim(j->>'status'), '')
+            END AS norm_state,
+            CASE WHEN (j->>'amountFen') ~ '^[0-9]+$' THEN (j->>'amountFen')::bigint
+                 WHEN (j->>'amount') ~ '^[0-9]+$' THEN (j->>'amount')::bigint
+                 ELSE NULL END AS amt,
+            NULLIF(COALESCE(j->>'reason', ''), '') AS rsn,
+            CASE WHEN (j->>'updatedAt') ~ '^[0-9]+$' THEN (j->>'updatedAt')::bigint
+                 ELSE now_sec * 1000 END AS upd_ms
+          FROM wechat2tg_rs.app_kv k
+          CROSS JOIN LATERAL (
+            SELECT CASE WHEN k.value LIKE '{%' THEN k.value::jsonb ELSE '{}'::jsonb END AS j
+          ) parsed
+          WHERE k.key LIKE 'rp-state:%'
+        ) raw_rp
+        WHERE send_id <> '' AND acc <> '' AND norm_state IN ('received', 'unavailable', 'unknown')
+      ) rp
+      ON CONFLICT (key) DO UPDATE SET
+        owner = CASE WHEN EXCLUDED.owner > 0 THEN EXCLUDED.owner ELSE public.red_packets.owner END,
+        remoteid = CASE WHEN EXCLUDED.remoteid <> '' THEN EXCLUDED.remoteid ELSE public.red_packets.remoteid END,
+        state = EXCLUDED.state,
+        amount = COALESCE(EXCLUDED.amount, public.red_packets.amount),
+        reason = COALESCE(EXCLUDED.reason, public.red_packets.reason),
+        xml = NULL,
+        updatedat = EXCLUDED.updatedat
+      WHERE public.red_packets.state NOT IN ('received');
+    END IF;
   END IF;
   IF EXISTS(SELECT 1 FROM route_diff) THEN RAISE EXCEPTION 'route validation failed; affected forum must be configured in v6'; END IF;
   INSERT INTO wechat2tg_rs.switch_ledger VALUES (1,s.target,1,md5(concat_ws(':',s.owner,s.bot,s.wx)),

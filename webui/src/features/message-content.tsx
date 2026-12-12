@@ -38,7 +38,7 @@ export const MessageText = memo(function MessageText({body, format}: {body: stri
       if (tag === 'img') {
         const src = node.getAttribute('src') || ''
         const alt = node.getAttribute('alt') || ''
-        return /^\/assets\/wechat-emoji\/emoji-[a-f0-9]{16}\.(png|webp)$/.test(src)
+        return /^\/(?:assets\/wechat-emoji|emoji)\/emoji-[a-f0-9]{16}\.(png|webp)$/.test(src)
           ? <img key={key} src={src} alt={alt} className="inline-block size-5 align-text-bottom" /> : alt
       }
       const children = Array.from(node.childNodes).map(render)
@@ -180,7 +180,7 @@ export const MessageBody = memo(function MessageBody({token, message, onLocate, 
   const quote = hideQuote ? undefined : message.details?.replyTo
   const articles = message.details?.articles?.length ? message.details.articles : (message.details?.url || message.type==='link' && message.details?.title ? [message.details!] : [])
   const hasRedPacket = message.type === 'red_packet'
-  const hasText = Boolean(message.body) && !hasRedPacket && !message.transcript && !(message.type === 'link' && articles.length)
+  const hasText = Boolean(message.body) && !hasRedPacket && !message.transcript && !(['link', 'official_account', 'article'].includes(message.type) && articles.length)
   const hasArticles = articles.length > 0
   const hasTranscript = Boolean(message.transcript) || message.type === 'chat_histroy'
   const hasMedia = ['image', 'emoji', 'video', 'voice', 'audio', 'file'].includes(message.type) && !message.details?.attachmentUnavailable

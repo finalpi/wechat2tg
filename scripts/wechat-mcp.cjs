@@ -106,8 +106,8 @@ async function handleMessage(cfg, msg) {
 
       const textEntry = resp?.result?.content?.find(c => c.type === 'text')
       const file = textEntry ? JSON.parse(textEntry.text) : null
-      if (!file || !/^\/mcp\/media\/[a-zA-Z0-9_-]{8,80}$/.test(file.downloadPath || '') || file.size > 50 * 1024 * 1024) {
-        return resp
+      if (!file || !/^\/mcp\/media\/[a-zA-Z0-9_-]{8,80}$/.test(file.downloadPath || '') || typeof file.size !== 'number' || file.size < 0 || file.size > 50 * 1024 * 1024) {
+        throw new Error('Invalid download descriptor')
       }
       let localPath = outputPath
       if (localPath) {
@@ -127,10 +127,18 @@ async function handleMessage(cfg, msg) {
           redirect: 'error',
           signal: AbortSignal.timeout(120000),
         })
-        if (!dl.ok) throw new Error(`Download failed (${dl.status})`)
-        const bytes = Buffer.from(await dl.arrayBuffer())
-        if (bytes.length > 50 * 1024 * 1024) throw new Error('Download exceeds 50 MiB')
-        await dest.writeFile(bytes)
+        if (!dl.ok || !dl.body) throw new Error(`Download failed (${dl.status})`)
+        let total = 0
+        for await (const chunk of dl.body) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          total += buf.length
+          if (total > 50 * 1024 * 1024) throw new Error('Download exceeds 50 MiB')
+          let written = 0
+          while (written < buf.length) {
+            written += (await dest.write(buf, written, buf.length - written)).bytesWritten
+          }
+        }
+        if (total !== file.size) throw new Error('Incomplete download')
         ok = true
       } finally {
         await dest.close()

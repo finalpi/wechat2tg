@@ -285,6 +285,7 @@ export function ChatInfoDialog({
   demo,
   onRenamed,
   onRemoved,
+  onChanged,
   onAuthError,
 }: {
   token: string
@@ -293,6 +294,7 @@ export function ChatInfoDialog({
   demo?: boolean
   onRenamed?: (newName: string) => void
   onRemoved?: () => void
+  onChanged?: () => void
   onAuthError: (error: unknown) => void
 }) {
   const isGroup = contact.kind === 'group' && contact.wxId.endsWith('@chatroom')
@@ -361,6 +363,7 @@ export function ChatInfoDialog({
       setInfo(prev => prev ? {...prev, name: res.name} : prev)
       setFeedback({kind: 'ok', text: `群名称已更新为「${res.name}」`})
       onRenamed?.(res.name)
+      onChanged?.()
     } catch (err) {
       setFeedback({kind: 'err', text: messageError(err)})
       onAuthError(err)
@@ -379,6 +382,7 @@ export function ChatInfoDialog({
       setAnnounceInput(res.announcement)
       setInfo(prev => prev ? {...prev, announcement: res.announcement} : prev)
       setFeedback({kind: 'ok', text: res.announcement ? '群公告已发布' : '群公告已清空'})
+      onChanged?.()
     } catch (err) {
       setFeedback({kind: 'err', text: messageError(err)})
       onAuthError(err)
@@ -403,6 +407,7 @@ export function ChatInfoDialog({
           ? `已直接拉入 ${res.memberWxIds.length} 位好友进群`
           : `已向 ${res.memberWxIds.length} 位好友发送入群邀请`,
       })
+      onChanged?.()
     } catch (err) {
       setFeedback({kind: 'err', text: messageError(err)})
       onAuthError(err)

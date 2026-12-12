@@ -147,22 +147,36 @@ pub(crate) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
                 overwrite_projection(&mut tx, "inbox", "history")
                     .await
                     .context("copy v6 inbox")?;
-                sqlx::query("UPDATE main.inbox SET hidden = COALESCE(hidden, 0)")
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE main.inbox SET hidden = COALESCE(hidden, 0),
+                     revokestatus = COALESCE(NULLIF(revokestatus, ''), 'none'),
+                     telegramtracked = COALESCE(telegramtracked, CASE WHEN direction='incoming' THEN 1 ELSE 0 END)",
+                )
+                .execute(&mut *tx)
+                .await?;
                 continue;
             }
             // Only constants from the allowlist above may be SQL identifiers.
-            let statement=match table {
-                "app_settings"=>"INSERT INTO main.app_settings (name,value) SELECT name,value FROM legacy.app_settings".into(),
-                "blacklist"=>"INSERT INTO main.blacklist (id,wxId,name,type,note,source,createdAt,updatedAt)
-                     SELECT id,wxId,name,type,note,source,createdAt,updatedAt FROM legacy.blacklist".into(),
-                _=>format!("CREATE TABLE main.{table} AS SELECT * FROM {schema}.{table}"),
-            };
-            sqlx::query(&statement)
-                .execute(&mut *tx)
-                .await
-                .with_context(|| format!("copy v6 {table}"))?;
+            match table {
+                "app_settings" => {
+                    sqlx::query("INSERT INTO main.app_settings (name,value) SELECT name,value FROM legacy.app_settings")
+                        .execute(&mut *tx)
+                        .await
+                        .context("copy v6 app_settings")?;
+                }
+                "blacklist" => {
+                    sqlx::query("INSERT INTO main.blacklist (id,wxId,name,type,note,source,createdAt,updatedAt)
+                     SELECT id,wxId,name,type,note,source,createdAt,updatedAt FROM legacy.blacklist")
+                        .execute(&mut *tx)
+                        .await
+                        .context("copy v6 blacklist")?;
+                }
+                _ => {
+                    clone_table_with_schema(&mut tx, schema, table)
+                        .await
+                        .with_context(|| format!("copy v6 {table}"))?;
+                }
+            }
         }
         if schema == "puppet" {
             if exists(&mut tx, schema, "config").await? {
@@ -173,6 +187,7 @@ pub(crate) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
                     SELECT userName,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(alias,''),
                     COALESCE(NULLIF(bigHeadImgUrl,''),smallHeadImgUrl,''),verifyFlag,
                     CASE WHEN userName LIKE '%@openim' THEN 'enterprise'
+                        WHEN verifyFlag IS NULL THEN 'unknown'
                         WHEN (verifyFlag & 8) <> 0 THEN 'official' ELSE 'personal' END,unixepoch()
                     FROM puppet.contact WHERE userName<>'' AND userName NOT LIKE '%@chatroom' AND userName NOT LIKE '%@im.chatroom'")
                     .execute(&mut *tx).await?;
@@ -202,8 +217,8 @@ pub(crate) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
     );
     if exists(&mut tx, "main", "message").await? {
         for idx in [
-            "CREATE INDEX main.idx_v6_wx ON message(wxMsgId)",
-            "CREATE INDEX main.idx_v6_tg ON message(chatId,tgBotMsgId)",
+            "CREATE INDEX IF NOT EXISTS main.idx_v6_wx ON message(wxMsgId)",
+            "CREATE INDEX IF NOT EXISTS main.idx_v6_tg ON message(chatId,tgBotMsgId)",
         ] {
             sqlx::query(idx).execute(&mut *tx).await?;
         }
@@ -215,6 +230,82 @@ pub(crate) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
         files,
         "v6 SQLite snapshots imported; archived legacy operations are not replayed"
     );
+    Ok(())
+}
+
+async fn clone_table_with_schema(
+    tx: &mut SqliteConnection,
+    schema: &str,
+    table: &str,
+) -> Result<()> {
+    let create_sql: Option<String> = sqlx::query_scalar(&format!(
+        "SELECT sql FROM {schema}.sqlite_master WHERE type='table' AND name=?"
+    ))
+    .bind(table)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(raw_ddl) = create_sql {
+        let mut rewritten = raw_ddl.trim().to_string();
+        let upper = rewritten.to_ascii_uppercase();
+        if let Some(pos) = upper.find("CREATE TABLE") {
+            let after_kw = rewritten[pos + "CREATE TABLE".len()..].trim_start();
+            let after_if = if after_kw.to_ascii_uppercase().starts_with("IF NOT EXISTS") {
+                after_kw["IF NOT EXISTS".len()..].trim_start()
+            } else {
+                after_kw
+            };
+            if let Some(paren_idx) = after_if.find('(') {
+                rewritten = format!("CREATE TABLE main.\"{table}\" {}", &after_if[paren_idx..]);
+            }
+        }
+        if sqlx::query(&rewritten).execute(&mut *tx).await.is_ok() {
+            sqlx::query(&format!(
+                "INSERT INTO main.\"{table}\" SELECT * FROM {schema}.\"{table}\""
+            ))
+            .execute(&mut *tx)
+            .await?;
+            let indexes: Vec<String> = sqlx::query_scalar(&format!(
+                "SELECT sql FROM {schema}.sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL"
+            ))
+            .bind(table)
+            .fetch_all(&mut *tx)
+            .await?;
+            for idx_sql in indexes {
+                let idx_trim = idx_sql.trim();
+                let idx_upper = idx_trim.to_ascii_uppercase();
+                let rewritten_idx = if idx_upper.starts_with("CREATE UNIQUE INDEX IF NOT EXISTS ") {
+                    format!(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS main.{}",
+                        &idx_trim["CREATE UNIQUE INDEX IF NOT EXISTS ".len()..]
+                    )
+                } else if idx_upper.starts_with("CREATE UNIQUE INDEX ") {
+                    format!(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS main.{}",
+                        &idx_trim["CREATE UNIQUE INDEX ".len()..]
+                    )
+                } else if idx_upper.starts_with("CREATE INDEX IF NOT EXISTS ") {
+                    format!(
+                        "CREATE INDEX IF NOT EXISTS main.{}",
+                        &idx_trim["CREATE INDEX IF NOT EXISTS ".len()..]
+                    )
+                } else if idx_upper.starts_with("CREATE INDEX ") {
+                    format!(
+                        "CREATE INDEX IF NOT EXISTS main.{}",
+                        &idx_trim["CREATE INDEX ".len()..]
+                    )
+                } else {
+                    continue;
+                };
+                let _ = sqlx::query(&rewritten_idx).execute(&mut *tx).await;
+            }
+            return Ok(());
+        }
+    }
+    sqlx::query(&format!(
+        "CREATE TABLE main.\"{table}\" AS SELECT * FROM {schema}.\"{table}\""
+    ))
+    .execute(&mut *tx)
+    .await?;
     Ok(())
 }
 
@@ -301,11 +392,7 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
                 if exists(&mut tx, "main", table).await? {
                     overwrite_projection(&mut tx, table, "legacy").await?;
                 } else {
-                    sqlx::query(&format!(
-                        "CREATE TABLE main.\"{table}\" AS SELECT * FROM legacy.\"{table}\""
-                    ))
-                    .execute(&mut *tx)
-                    .await?;
+                    clone_table_with_schema(&mut tx, "legacy", table).await?;
                 }
             }
         }
@@ -321,17 +408,13 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
                 .execute(&mut *tx)
                 .await?;
             if exists(&mut tx, "legacy", table).await? {
-                sqlx::query(&format!(
-                    "CREATE TABLE main.\"{table}\" AS SELECT * FROM legacy.\"{table}\""
-                ))
-                .execute(&mut *tx)
-                .await?;
+                clone_table_with_schema(&mut tx, "legacy", table).await?;
             }
         }
         if exists(&mut tx, "main", "message").await? {
             for idx in [
-                "CREATE INDEX main.idx_v6_wx ON message(wxMsgId)",
-                "CREATE INDEX main.idx_v6_tg ON message(chatId,tgBotMsgId)",
+                "CREATE INDEX IF NOT EXISTS main.idx_v6_wx ON message(wxMsgId)",
+                "CREATE INDEX IF NOT EXISTS main.idx_v6_tg ON message(chatId,tgBotMsgId)",
             ] {
                 sqlx::query(idx).execute(&mut *tx).await?;
             }
@@ -342,20 +425,20 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
     if attached.contains(&"history") {
         if exists(&mut tx, "history", "inbox").await? {
             overwrite_projection(&mut tx, "inbox", "history").await?;
-            sqlx::query("UPDATE main.inbox SET hidden = COALESCE(hidden, 0)")
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE main.inbox SET hidden = COALESCE(hidden, 0),
+                 revokestatus = COALESCE(NULLIF(revokestatus, ''), 'none'),
+                 telegramtracked = COALESCE(telegramtracked, CASE WHEN direction='incoming' THEN 1 ELSE 0 END)",
+            )
+            .execute(&mut *tx)
+            .await?;
         }
         for table in ["media", "transcript_media", "telegram_recalls"] {
             sqlx::query(&format!("DROP TABLE IF EXISTS main.\"{table}\""))
                 .execute(&mut *tx)
                 .await?;
             if exists(&mut tx, "history", table).await? {
-                sqlx::query(&format!(
-                    "CREATE TABLE main.\"{table}\" AS SELECT * FROM history.\"{table}\""
-                ))
-                .execute(&mut *tx)
-                .await?;
+                clone_table_with_schema(&mut tx, "history", table).await?;
             }
         }
     }
@@ -370,11 +453,7 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
             sqlx::query(&format!("DROP TABLE IF EXISTS main.\"{table}\""))
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query(&format!(
-                "CREATE TABLE main.\"{table}\" AS SELECT * FROM {schema}.\"{table}\""
-            ))
-            .execute(&mut *tx)
-            .await?;
+            clone_table_with_schema(&mut tx, schema, table).await?;
         }
     }
     if attached.contains(&"moments_db") {
@@ -383,11 +462,7 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
                 sqlx::query(&format!("DROP TABLE IF EXISTS main.\"{table}\""))
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query(&format!(
-                    "CREATE TABLE main.\"{table}\" AS SELECT * FROM moments_db.\"{table}\""
-                ))
-                .execute(&mut *tx)
-                .await?;
+                clone_table_with_schema(&mut tx, "moments_db", table).await?;
             }
         }
         sqlx::query(
@@ -443,6 +518,7 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
                  SELECT userName,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(alias,''),
                  COALESCE(NULLIF(bigHeadImgUrl,''),smallHeadImgUrl,''),verifyFlag,
                  CASE WHEN userName LIKE '%@openim' THEN 'enterprise'
+                      WHEN verifyFlag IS NULL THEN 'unknown'
                       WHEN (verifyFlag & 8) <> 0 THEN 'official' ELSE 'personal' END,unixepoch()
                  FROM puppet.contact WHERE userName<>'' AND userName NOT LIKE '%@chatroom' AND userName NOT LIKE '%@im.chatroom'",
             )
@@ -560,6 +636,10 @@ async fn import_puppet_room_members(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>
         else {
             continue;
         };
+        sqlx::query("DELETE FROM main.room_members WHERE chatroom_id = ?")
+            .bind(&room_id)
+            .execute(&mut **tx)
+            .await?;
         for item in list {
             let member_wxid = item
                 .get("UserName")

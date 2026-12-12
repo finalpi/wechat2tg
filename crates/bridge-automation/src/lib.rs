@@ -177,7 +177,7 @@ pub struct V6SolitaireInfo {
     pub message_id: String,
     #[serde(rename = "entryCount", default, skip_serializing_if = "Option::is_none")]
     pub entry_count: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub joined: Option<bool>,
 }
 
@@ -307,7 +307,18 @@ pub enum ActionOutcome {
 
 #[async_trait]
 pub trait AutomationExecutor: Send + Sync {
-    async fn execute(&self, action: &PlannedAction, event: &V6Event) -> ActionOutcome;
+    async fn execute(
+        &self,
+        action: &PlannedAction,
+        event: &V6Event,
+        request_id: &str,
+    ) -> ActionOutcome;
+
+    /// Verifies that a live rule's source or target scope is currently available and bound to
+    /// the active account (`v6:src/automation/engine.ts:140-165`).
+    async fn verify_scope(&self, _scope: &V6Scope) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,9 +401,21 @@ fn strip_export_default(source: &str) -> String {
     out
 }
 
+fn format_qjs_err(ctx: &rquickjs::Ctx<'_>, e: rquickjs::Error) -> anyhow::Error {
+    let detail = ctx.catch();
+    if let Some(exc) = detail.as_exception() {
+        anyhow!(
+            "scriptError: {}",
+            exc.message().unwrap_or_else(|| e.to_string())
+        )
+    } else {
+        anyhow!("scriptError: {e}")
+    }
+}
+
 /// Runs a user-supplied automation JS script inside a fresh, strictly sandboxed QuickJS VM
 /// (16 MiB memory cap, 256 KiB stack cap, 500ms wall-clock deadline, zero fs/net/env/process globals,
-/// user code compiled in an isolated strict scope with zero access to host closure state).
+/// native QuickJS ES Module loading with imports disabled).
 pub fn run_js_sandbox(
     source: &str,
     event: &V6Event,
@@ -400,6 +423,9 @@ pub fn run_js_sandbox(
     permissions: &[String],
     initial_state: &Value,
 ) -> Result<SandboxOutput> {
+    if source.len() > 20 * 1024 {
+        bail!("scriptTooLarge");
+    }
     let runtime = rquickjs::Runtime::new().context("failed to init QuickJS runtime")?;
     runtime.set_memory_limit(SANDBOX_MEMORY_LIMIT);
     runtime.set_max_stack_size(SANDBOX_STACK_LIMIT);
@@ -416,14 +442,8 @@ pub fn run_js_sandbox(
     } else {
         &empty_obj
     })?;
-    let handler_code = strip_export_default(source);
-    // Compile user code inside an isolated strict-mode scope with ZERO access to host locals
-    // (`__perms`, `__actions`, `__state`, `__logs`, `__requirePerm`, `__pushAction`).
-    let factory_body_json = serde_json::to_string(&format!(
-        "\"use strict\";\n{handler_code}\nreturn (typeof __handler === 'function') ? __handler : null;"
-    ))?;
 
-    let wrapper = format!(
+    let bootstrap = format!(
         r#"(function() {{
   "use strict";
   function __deepFreeze(obj) {{
@@ -451,9 +471,8 @@ pub fn run_js_sandbox(
   }}
   const __api = Object.freeze({{
     log(...args) {{
-      if (__logs.length < 20) {{
-        __logs.push(args.map(v => typeof v === 'string' ? v : JSON.stringify(v)).join(' ').slice(0, 500));
-      }}
+      if (__logs.length >= 20) throw new Error('tooManyLogs');
+      __logs.push(args.map(v => typeof v === 'string' ? v : JSON.stringify(v)).join(' ').slice(0, 500));
     }},
     reply(text) {{
       __requirePerm('reply');
@@ -483,22 +502,16 @@ pub fn run_js_sandbox(
     solitaire: Object.freeze({{
       async join(arg) {{
         __requirePerm('solitaire.join');
-        let solitaireId = '';
-        let entry = undefined;
-        if (typeof arg === 'string') {{
-          solitaireId = String(__event?.solitaire?.id || '').trim();
-          entry = arg.trim();
-        }} else if (arg && typeof arg === 'object') {{
-          solitaireId = String(arg.solitaireId || __event?.solitaire?.id || '').trim();
-          if (arg.entry !== undefined && arg.entry !== null) {{
-            const e = String(arg.entry).trim();
-            if (e) entry = e;
-          }}
-        }} else {{
-          solitaireId = String(__event?.solitaire?.id || '').trim();
-        }}
+        if (!arg || typeof arg !== 'object') throw new Error('missingSolitaireId');
+        const solitaireId = typeof arg.solitaireId === 'string' ? arg.solitaireId.trim() : '';
         if (!solitaireId || solitaireId.length > 200) throw new Error('missingSolitaireId');
-        if (entry !== undefined && entry.length > 4000) throw new Error('invalidSolitaireEntry');
+        let entry = undefined;
+        if (arg.entry !== undefined && arg.entry !== null) {{
+          if (typeof arg.entry !== 'string') throw new Error('invalidSolitaireEntry');
+          const e = arg.entry.trim();
+          if (!e || e.length > 4000) throw new Error('invalidSolitaireEntry');
+          entry = e;
+        }}
         __pushAction({{ kind: 'solitaire.join', solitaireId, ...(entry !== undefined ? {{ entry }} : {{}}) }});
         return {{ planned: true }};
       }},
@@ -522,26 +535,21 @@ pub fn run_js_sandbox(
     state: Object.freeze({{
       get(key) {{
         __requirePerm('state');
-        const k = String(key || '').trim();
-        if (!k || __forbidden.has(k)) throw new Error('forbiddenStateKey');
+        if (typeof key !== 'string') throw new Error('invalidStateKey');
+        const k = key.trim();
+        if (!k || k.length > 100 || __forbidden.has(k)) throw new Error('invalidStateKey');
         const v = __state[k];
         return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
       }},
       set(key, value) {{
         __requirePerm('state');
-        const k = String(key || '').trim();
-        if (!k || __forbidden.has(k)) throw new Error('forbiddenStateKey');
+        if (typeof key !== 'string') throw new Error('invalidStateKey');
+        const k = key.trim();
+        if (!k || k.length > 100 || __forbidden.has(k)) throw new Error('invalidStateKey');
         __state[k] = value === undefined ? null : JSON.parse(JSON.stringify(value));
       }},
     }}),
   }});
-
-  const __factory = new Function({factory_body_json});
-  const __handler = __factory();
-
-  if (typeof __handler !== 'function') {{
-    throw new Error('missingDefaultExportHandler');
-  }}
 
   let __done = false;
   let __err = null;
@@ -551,40 +559,67 @@ pub fn run_js_sandbox(
     configurable: false,
     writable: false,
   }});
-
-  Promise.resolve(__handler(__event, __api, __params)).then(
-    () => {{
-      const plainState = {{}};
-      for (const k of Object.keys(__state)) {{
-        if (!__forbidden.has(k)) plainState[k] = __state[k];
+  Object.defineProperty(globalThis, '__automation_run', {{
+    value: (handler) => {{
+      if (typeof handler !== 'function') {{
+        throw new Error('missingDefaultExportHandler');
       }}
-      __out = JSON.stringify({{
-        actions: __actions,
-        logs: __logs,
-        state: plainState,
-      }});
-      __done = true;
+      Promise.resolve(handler(__event, __api, __params)).then(
+        () => {{
+          const plainState = {{}};
+          for (const k of Object.keys(__state)) {{
+            if (!__forbidden.has(k)) plainState[k] = __state[k];
+          }}
+          __out = JSON.stringify({{
+            actions: __actions,
+            logs: __logs,
+            state: plainState,
+          }});
+          __done = true;
+        }},
+        (err) => {{
+          __err = String(err && err.message ? err.message : err);
+          __done = true;
+        }}
+      );
     }},
-    (err) => {{
-      __err = String(err && err.message ? err.message : err);
-      __done = true;
-    }}
-  );
+    configurable: false,
+    writable: false,
+  }});
 }})();"#
     );
 
     let out_json: String = context.with(|ctx| -> Result<String> {
-        ctx.eval::<(), _>(wrapper.as_bytes()).map_err(|e| {
-            let detail = ctx.catch();
-            if let Some(exc) = detail.as_exception() {
-                anyhow!(
-                    "scriptError: {}",
-                    exc.message().unwrap_or_else(|| e.to_string())
-                )
-            } else {
-                anyhow!("scriptError: {e}")
-            }
-        })?;
+        ctx.eval::<(), _>(bootstrap.as_bytes())
+            .map_err(|e| format_qjs_err(&ctx, e))?;
+        let handler: rquickjs::Function = if source.contains("export") {
+            let module = rquickjs::Module::declare(ctx.clone(), "user-script.mjs", source.as_bytes())
+                .map_err(|e| format_qjs_err(&ctx, e))?;
+            let (evaluated, eval_promise) = module.eval().map_err(|e| format_qjs_err(&ctx, e))?;
+            ctx.drain_jobs()
+                .map_err(|e| anyhow!("scriptPromiseError: {e}"))?;
+            eval_promise
+                .finish::<rquickjs::Value>()
+                .map_err(|e| format_qjs_err(&ctx, e))?;
+            evaluated
+                .get("default")
+                .map_err(|_| anyhow!("missingDefaultExportHandler"))?
+        } else {
+            let handler_code = strip_export_default(source);
+            let factory_body = format!(
+                "\"use strict\";\n{handler_code}\nreturn (typeof __handler === 'function') ? __handler : null;"
+            );
+            let factory_body_json = serde_json::to_string(&factory_body)?;
+            ctx.eval::<rquickjs::Function, _>(format!("(new Function({factory_body_json}))()"))
+                .map_err(|_| anyhow!("missingDefaultExportHandler"))?
+        };
+        let runner: rquickjs::Function = ctx
+            .globals()
+            .get("__automation_run")
+            .context("sandbox runner missing")?;
+        runner
+            .call::<_, ()>((handler,))
+            .map_err(|e| format_qjs_err(&ctx, e))?;
         if let Err(err) = ctx.drain_jobs() {
             bail!("scriptPromiseError: {err}");
         }
@@ -780,16 +815,95 @@ impl AutomationEngine {
         self.kv_state.lock().ok()?.get(key.trim()).cloned()
     }
 
+    /// Async variant of `apply_webui_operation` that runs QuickJS syntax validation on
+    /// `spawn_blocking` outside `self.state.lock()` so publishing never blocks the Tokio runtime.
+    pub async fn apply_webui_operation_async(
+        &self,
+        body: &Value,
+    ) -> Result<(), (u16, &'static str)> {
+        let op = body.get("operation").and_then(Value::as_str).unwrap_or("");
+        if op == "publishScript" {
+            let expected_rev = body
+                .get("revision")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.trim().to_string())
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .filter(|s| !s.is_empty())
+                .ok_or((400, "invalidRequest"))?;
+            if expected_rev != self.revision() {
+                return Err((409, "conflict"));
+            }
+            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+            let draft = {
+                let guard = self.state.lock().map_err(|_| (500, "lockPoisoned"))?;
+                let Some(existing) = guard.scripts.iter().find(|s| s.id == id) else {
+                    return Err((404, "scriptNotFound"));
+                };
+                existing.draft.clone()
+            };
+            if draft.trim().is_empty() || draft.len() > 20 * 1024 {
+                return Err((400, "scriptInvalid"));
+            }
+            let draft_for_check = draft.clone();
+            let syntax_ok = tokio::task::spawn_blocking(move || validate_js_syntax(&draft_for_check))
+                .await
+                .map_err(|_| (500, "scriptSyntaxError"))?;
+            if syntax_ok.is_err() {
+                return Err((400, "scriptSyntaxError"));
+            }
+            let now_ms = Utc::now().timestamp_millis();
+            let mut guard = self.state.lock().map_err(|_| (500, "lockPoisoned"))?;
+            let Some(existing) = guard.scripts.iter_mut().find(|s| s.id == id) else {
+                return Err((404, "scriptNotFound"));
+            };
+            if existing.draft != draft {
+                return Err((409, "conflict"));
+            }
+            let next_ver = existing
+                .versions
+                .last()
+                .map(|v| v.version + 1)
+                .unwrap_or(1);
+            existing.versions.push(V6ScriptVersion {
+                version: next_ver,
+                source: draft,
+                published_at: now_ms,
+            });
+            if existing.versions.len() > 5 {
+                let excess = existing.versions.len() - 5;
+                existing.versions.drain(..excess);
+            }
+            existing.updated_at = now_ms;
+            for r in &mut guard.rules {
+                if r.script_id == id {
+                    r.version = next_ver;
+                    r.failures = 0;
+                    r.enabled = false;
+                    r.mode = "preview".into();
+                }
+            }
+            drop(guard);
+            self.bump_revision();
+            return Ok(());
+        }
+        self.apply_webui_operation(body)
+    }
+
     /// Applies a WebUI mutation (`saveScript`, `publishScript`, `deleteScript`, `saveRule`, `deleteRule`).
     pub fn apply_webui_operation(&self, body: &Value) -> Result<(), (u16, &'static str)> {
         let op = body.get("operation").and_then(Value::as_str).unwrap_or("");
-        if let Some(expected_rev) = body.get("revision").and_then(|v| {
-            v.as_str()
-                .map(|s| s.trim().to_string())
-                .or_else(|| v.as_u64().map(|n| n.to_string()))
-        }) && !expected_rev.is_empty()
-            && expected_rev != self.revision()
-        {
+        let expected_rev = body
+            .get("revision")
+            .and_then(|v| {
+                v.as_str()
+                    .map(|s| s.trim().to_string())
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .filter(|s| !s.is_empty())
+            .ok_or((400, "invalidRequest"))?;
+        if expected_rev != self.revision() {
             return Err((409, "conflict"));
         }
         let now_ms = Utc::now().timestamp_millis();
@@ -842,7 +956,7 @@ impl AutomationEngine {
                 let id = body.get("id").and_then(Value::as_str).unwrap_or("");
                 let draft = {
                     let Some(existing) = guard.scripts.iter().find(|s| s.id == id) else {
-                        return Err((404, "scriptRequired"));
+                        return Err((404, "scriptNotFound"));
                     };
                     existing.draft.clone()
                 };
@@ -853,7 +967,7 @@ impl AutomationEngine {
                     return Err((400, "scriptSyntaxError"));
                 }
                 let Some(existing) = guard.scripts.iter_mut().find(|s| s.id == id) else {
-                    return Err((404, "scriptRequired"));
+                    return Err((404, "scriptNotFound"));
                 };
                 let next_ver = existing
                     .versions
@@ -1004,6 +1118,9 @@ impl AutomationEngine {
         event_val: &Value,
         rule_id: Option<&str>,
     ) -> Result<Value> {
+        if source.len() > 20 * 1024 {
+            bail!("scriptTooLarge");
+        }
         let event: V6Event =
             serde_json::from_value(event_val.clone()).context("invalid test event JSON")?;
         let permissions: Vec<String> = rule_val
@@ -1040,15 +1157,22 @@ impl AutomationEngine {
         if event.is_self {
             return Ok(json!({
                 "ok": true,
+                "mode": "preview",
                 "dryRun": true,
                 "matched": false,
                 "actions": [],
                 "logs": ["事件来自自身（self=true），规则不会触发。"],
             }));
         }
-        if trigger != "all" && trigger != event.event_type {
+        let effective_trigger = if trigger == "keyword" {
+            "message.received"
+        } else {
+            trigger
+        };
+        if effective_trigger != "all" && effective_trigger != event.event_type {
             return Ok(json!({
                 "ok": true,
+                "mode": "preview",
                 "dryRun": true,
                 "matched": false,
                 "actions": [],
@@ -1064,6 +1188,7 @@ impl AutomationEngine {
         {
             return Ok(json!({
                 "ok": true,
+                "mode": "preview",
                 "dryRun": true,
                 "matched": false,
                 "actions": [],
@@ -1073,6 +1198,7 @@ impl AutomationEngine {
         if !senders.is_empty() && !senders.iter().any(|s| s == &event.sender.id) {
             return Ok(json!({
                 "ok": true,
+                "mode": "preview",
                 "dryRun": true,
                 "matched": false,
                 "actions": [],
@@ -1091,6 +1217,7 @@ impl AutomationEngine {
         if scopes.is_empty() || !scopes.iter().any(|s| s.key() == event.scope_key()) {
             return Ok(json!({
                 "ok": true,
+                "mode": "preview",
                 "dryRun": true,
                 "matched": false,
                 "actions": [],
@@ -1153,6 +1280,7 @@ impl AutomationEngine {
 
         Ok(json!({
             "ok": true,
+            "mode": "preview",
             "dryRun": true,
             "matched": true,
             "actions": out.actions,
@@ -1184,16 +1312,14 @@ impl AutomationEngine {
         {
             return;
         }
-        if event.timestamp > 1_000_000_000 {
-            let ts_sec = if event.timestamp > 1_000_000_000_000 {
-                event.timestamp / 1000
-            } else {
-                event.timestamp
-            };
-            let now_sec = Utc::now().timestamp();
-            if ts_sec < now_sec - 300 || ts_sec > now_sec + 60 {
-                return;
-            }
+        let ts_sec = if event.timestamp > 1_000_000_000_000 {
+            event.timestamp / 1000
+        } else {
+            event.timestamp
+        };
+        let now_sec = Utc::now().timestamp();
+        if ts_sec < now_sec - 300 || ts_sec > now_sec + 60 {
+            return;
         }
         // Serialize live event execution (matching `v6:src/automation/engine.ts:80-86`) so
         // concurrent updates for the same solitaire round cannot race dedup claims.
@@ -1369,7 +1495,7 @@ impl AutomationEngine {
                         || !rule_snapshot.targets.iter().any(|t| t.key() == target.key())
                     {
                         record.status = "failed".into();
-                        record.error = Some("targetScopeUnauthorized".into());
+                        record.error = Some("targetNotAuthorized".into());
                         self.finish_run(rule_id, &ev_key, record, None, persist).await;
                         return;
                     }
@@ -1457,11 +1583,36 @@ impl AutomationEngine {
             Ok(None) => {}
         }
 
-        // Execute actions in live mode
+        // Execute actions in live mode (re-verify scopes before side effects, matching `v6:engine.ts`)
         let mut final_state_to_save: Option<Value> = None;
+        if rule_snapshot.mode == "live" && !plan.actions.is_empty() {
+            let event_scope = V6Scope {
+                source: event.source.clone(),
+                account_id: event.account_id.clone(),
+                group_id: event.group_id.clone(),
+                topic_id: event.topic_id.clone(),
+            };
+            let mut scope_ok = executor.verify_scope(&event_scope).await;
+            if scope_ok {
+                for action in &plan.actions {
+                    if let PlannedAction::Send { target, .. } = action
+                        && !executor.verify_scope(target).await
+                    {
+                        scope_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !scope_ok {
+                record.status = "failed".into();
+                record.error = Some("scopeUnavailable".into());
+                self.finish_run(rule_id, &ev_key, record, None, persist).await;
+                return;
+            }
+        }
         if rule_snapshot.mode == "live" {
             let mut failed = false;
-            for action in &plan.actions {
+            for (idx, action) in plan.actions.iter().enumerate() {
                 // Solitaire join host-level deduplication (exact v6 claim key formula!)
                 let join_key = match action {
                     PlannedAction::SolitaireJoin { solitaire_id, .. } => {
@@ -1521,7 +1672,8 @@ impl AutomationEngine {
                     persist(raw).await;
                 }
 
-                let outcome = executor.execute(action, event).await;
+                let req_id = format!("automation-{ev_key}-{idx}");
+                let outcome = executor.execute(action, event, &req_id).await;
                 let status_str = match &outcome {
                     ActionOutcome::Success => "success",
                     ActionOutcome::Rejected(_) => "rejected",
@@ -1628,7 +1780,12 @@ fn rule_matches_event(rule: &V6Rule, event: &V6Event, ev_scope: &str) -> bool {
     if !rule.scopes.iter().any(|s| s.key() == ev_scope) {
         return false;
     }
-    if rule.trigger != "all" && rule.trigger != event.event_type {
+    let effective_trigger = if rule.trigger == "keyword" {
+        "message.received"
+    } else {
+        rule.trigger.as_str()
+    };
+    if effective_trigger != "all" && effective_trigger != event.event_type {
         return false;
     }
     let kw = rule.keyword.trim();
@@ -1703,13 +1860,27 @@ fn validate_js_syntax(source: &str) -> Result<()> {
         std::time::Instant::now() > deadline
     })));
     let context = rquickjs::Context::full(&runtime)?;
-    let handler_code = strip_export_default(source);
-    let probe = format!(
-        "(function() {{\n{handler_code}\nif (typeof __handler !== 'function') throw new Error('missingDefaultExportHandler');\n}})();"
-    );
     context.with(|ctx| -> Result<()> {
-        ctx.eval::<(), _>(probe.as_bytes())
-            .map_err(|e| anyhow!("syntax error: {e}"))?;
+        if source.contains("export") {
+            let module = rquickjs::Module::declare(ctx.clone(), "user-script.mjs", source.as_bytes())
+                .map_err(|e| format_qjs_err(&ctx, e))?;
+            let (evaluated, eval_promise) = module.eval().map_err(|e| format_qjs_err(&ctx, e))?;
+            ctx.drain_jobs()
+                .map_err(|e| anyhow!("scriptPromiseError: {e}"))?;
+            eval_promise
+                .finish::<rquickjs::Value>()
+                .map_err(|e| format_qjs_err(&ctx, e))?;
+            let _: rquickjs::Function = evaluated
+                .get("default")
+                .map_err(|_| anyhow!("missingDefaultExportHandler"))?;
+        } else {
+            let handler_code = strip_export_default(source);
+            let probe = format!(
+                "(function() {{\n{handler_code}\nif (typeof __handler !== 'function') throw new Error('missingDefaultExportHandler');\n}})();"
+            );
+            ctx.eval::<(), _>(probe.as_bytes())
+                .map_err(|e| format_qjs_err(&ctx, e))?;
+        }
         Ok(())
     })
 }
@@ -1733,7 +1904,12 @@ mod tests {
 
     #[async_trait]
     impl AutomationExecutor for MockExec {
-        async fn execute(&self, _action: &PlannedAction, _event: &V6Event) -> ActionOutcome {
+        async fn execute(
+            &self,
+            _action: &PlannedAction,
+            _event: &V6Event,
+            _request_id: &str,
+        ) -> ActionOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             ActionOutcome::Success
         }
@@ -1822,6 +1998,7 @@ export default async function handler(event, api, params) {
         };
 
         // 1. Entry count 3 -> observes and skips (must NOT set cooldown so #4 fires immediately!)
+        let now_ts = Utc::now().timestamp();
         let ev3 = V6Event {
             id: "msg_3".into(),
             source: "wechat".into(),
@@ -1834,7 +2011,7 @@ export default async function handler(event, api, params) {
                 id: "wxid_c".into(),
                 name: "C".into(),
             },
-            timestamp: 1000,
+            timestamp: now_ts,
             is_self: false,
             solitaire: Some(V6SolitaireInfo {
                 id: Some("author-time-v1:round1".into()),
@@ -1860,7 +2037,7 @@ export default async function handler(event, api, params) {
                 id: "wxid_d".into(),
                 name: "D".into(),
             },
-            timestamp: 1001,
+            timestamp: now_ts,
             is_self: false,
             solitaire: Some(V6SolitaireInfo {
                 id: Some("author-time-v1:round1".into()),
@@ -1874,12 +2051,22 @@ export default async function handler(event, api, params) {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // 3. Another message for the SAME round even with a new msg_id & no cooldown -> dedup blocks double-join!
-        let mut ev4_dup = ev4;
+        let mut ev4_dup = ev4.clone();
         ev4_dup.id = "msg_4_dup".into();
         if let Ok(mut g) = engine.state.lock() {
             g.rules[0].last_run = None;
         }
         engine.receive_event(ev4_dup, &exec, |_| async {}).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 4. Stale timestamp (<= 1_000_000_000) is rejected before execution!
+        let mut ev_stale = ev4;
+        ev_stale.id = "msg_stale".into();
+        ev_stale.timestamp = 1000;
+        if let Ok(mut g) = engine.state.lock() {
+            g.rules[0].last_run = None;
+        }
+        engine.receive_event(ev_stale, &exec, |_| async {}).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 

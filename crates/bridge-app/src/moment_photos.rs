@@ -236,6 +236,7 @@ pub(crate) async fn preview(
         return Vec::new();
     };
     let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -279,6 +280,17 @@ pub(crate) async fn preview(
         }
     }
     list.sort_by(|a, b| a.id.cmp(&b.id));
+    // Enforce 8 MiB total album preview budget matching `v6:MomentsMedia.ts`.
+    const MAX_ALBUM_BYTES: usize = 8 * 1024 * 1024;
+    let mut total = 0usize;
+    list.retain(|p| {
+        if total.saturating_add(p.bytes.len()) <= MAX_ALBUM_BYTES {
+            total += p.bytes.len();
+            true
+        } else {
+            false
+        }
+    });
     list
 }
 

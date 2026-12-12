@@ -79,7 +79,7 @@ interface TelegramPollingStatus {
   lastAttemptAt:number|null; lastSuccessAt:number|null; lastFailureAt:number|null
   lastError:string|null; consecutiveFailures:number; lastDurationMs:number|null; requestTimeoutMs:number
 }
-export interface MessageStatus {available: boolean; wechatOnline: boolean; telegramOnline?: boolean; telegramPolling?:TelegramPollingStatus; directoryAvailable: boolean; demo?: boolean}
+export interface MessageStatus {available: boolean; wechatOnline: boolean; telegramOnline?: boolean; telegramEnabled?: boolean; mode?: string; telegramPolling?:TelegramPollingStatus; directoryAvailable: boolean; demo?: boolean}
 export interface Member {wxId: string; name: string; nickname: string; displayName: string; hasAvatar: boolean}
 export interface MembersPage {members: Member[]; hasMore: boolean; offset: number; total: number}
 export interface RoomManagementInfo {
@@ -156,7 +156,7 @@ export const messagesApi = {
   send: (token: string, body: SendMessage) => request<ChatMessage>('/api/messages', token, {method: 'POST', body: JSON.stringify(body)}),
   redPacket: (token:string,id:number) => request<RedPacketResult>(`/api/messages/${id}/red-packet`,token),
   openRedPacket: (token:string,id:number,confirmation:string) => request<RedPacketResult>(`/api/messages/${id}/red-packet`,token,{method:'POST',body:JSON.stringify({confirm:true,confirmation})}),
-  sync: (token: string, id: number, confirm = false) => request<{id: number; telegramStatus: string}>(`/api/messages/${id}/sync`, token, {method: 'POST', body: JSON.stringify({confirm})}),
+  sync: (token: string, id: number, confirm = false) => request<{id: number; telegramStatus: string; revokeTelegramStatus?: string}>(`/api/messages/${id}/sync`, token, {method: 'POST', body: JSON.stringify({confirm})}),
   revoke: (token: string, id: number, requestId: string, confirmUncertain = false) =>
     request<{id: number; revokeStatus: string; revokeTelegramStatus: string}>(`/api/messages/${id}/revoke`, token, {method: 'POST', body: JSON.stringify({requestId, confirm: true, confirmUncertain})}),
   media: (token: string, id: number, signal?: AbortSignal) => request<MediaFile>(`/api/media/message/${id}`, token, {signal}),
@@ -210,20 +210,37 @@ const errors: Record<string, string> = {
   invalidMessageCombination: '请分开发送文字和附件，引用消息不能同时带附件或艾特。',
   invalidMentions: '请重新选择群成员。不能同时艾特所有人和个别成员。',
   revokeUncertain: '上次撤回结果尚未确认，请先核对微信。',
+  revokeUnknown: '上次撤回结果尚未确认，请先核对微信。',
   revokeAlreadyAttempted: '这条消息已尝试撤回，请先在微信里确认结果。',
   revokeUnavailable: '缺少微信回执或已超过可撤回时间。',
+  revokeExpired: '已超过微信可撤回时间限制。',
+  revokeOwnOnly: '仅支持撤回自己发送的消息。',
+  revokeRejected: '微信拒绝了撤回请求，可能已超时或不支持撤回。',
   syncUnavailable: '当前消息或会话不支持同步。',
+  automaticGroupCreationDisabled: '已关闭自动建群，且该会话尚未绑定 Telegram 群组或话题。',
   syncMediaTooLarge: '附件超过手动同步的 45 MiB 限制，请使用原消息的文件转发。',
   redPacketUnavailable:'红包已失效、原始数据不足或不属于当前微信账号，请在微信查看。',
   redPacketConfirmationExpired:'确认已过期，请重新查看红包后确认。',
+  coverUnavailable: '封面图暂不可用。',
+  avatarUnavailable: '头像暂不可用。',
   demoReadOnly: '演示模式不支持上传附件或修改服务配置；可以预览示例附件、模拟发送文字。', demoLimit: '本次演示消息已达上限，请重启 dev:webui 重置。',
   wechatOffline: '微信未连接，暂时无法发送。', messagesUnavailable: '消息服务未连接。', telegramOffline: 'Telegram 未连接。',
   sendQueueFull: '发送队列已满，请稍后重试。', mediaMissing: '附件暂不可用。', downloadTooLarge: '附件超过下载限制。',
+  invalidTranscriptReference: '聊天记录附件引用无效。', emptyMedia: '上传的文件为空。', messageMissing: '消息不存在。',
+  invalidRequestId: '请求标识格式无效，请刷新页面后重试。',
   mediaTooLarge: '文件不能超过 50 MB。', invalidVoiceFormat: '请选择音频文件。', recipientMissing: '联系人不存在。',
   syncUncertain: '同步结果未知，重试可能重复。', telegramQueued: '消息正在同步。', messageExcluded: '此消息不参与同步。',
   messageNotSubmitted: '消息尚未发送成功。', requestConflict: '请求内容冲突，请刷新后重试。',
   groupMembersUnavailable: '无法获取群成员。', mentionMemberMissing: '群成员已变更，请重新选择。',
-  quoteUnavailable: '此消息无法引用。', quoteTextOnly: '引用回复仅支持文字。', unauthorized: '访问令牌已失效，请重新登录。',
+  mentionTextTooLong: '带艾特的消息正文过长，请精简后再试。',
+  mentionsTextOnly: '艾特成员仅支持文字消息。',
+  mentionsGroupOnly: '仅群聊支持艾特成员。',
+  mentionAllExclusive: '不能同时艾特所有人和个别成员。',
+  attachmentTextSeparate: '请分开发送文字和附件。',
+  quoteUnavailable: '此消息无法引用。', quoteTextOnly: '引用回复仅支持文字。',
+  quoteWrongConversation: '只能引用当前会话中的消息。',
+  quoteMentionsUnsupported: '引用消息不支持同时艾特成员。',
+  unauthorized: '访问令牌已失效，请重新登录。',
   notRoomAdmin: '权限不足：仅群主或群管理员可以修改群名称和群公告。',
   tooFewMembers: '选择的好友人数不足（创建群聊至少需要 2 位好友）。',
   tooManyMembers: '单次最多选择 40 位好友。',
@@ -232,6 +249,7 @@ const errors: Record<string, string> = {
   invalidFriend: '仅支持删除普通微信好友。',
   emptyName: '群名称不能为空。',
   tooLong: '输入内容超过长度限制。',
+  manageFailed: '微信管理操作失败，请稍后重试。',
   endpointUnsupported: '当前 wx2tg-server 协议服务端不支持此接口，请升级服务端镜像。',
 }
 export function messageError(error: unknown) {

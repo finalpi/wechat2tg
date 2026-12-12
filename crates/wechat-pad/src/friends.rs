@@ -14,15 +14,62 @@ fn valid_official_url(input: &str) -> bool {
             && url.username().is_empty()
             && url.password().is_none()
             && url.port().is_none()
-            && match url.host_str() {
+            && match url.host_str().map(str::to_ascii_lowercase).as_deref() {
                 Some("weixin.qq.com") => {
-                    (url.path().starts_with("/r/") || url.path().starts_with("/q/"))
-                        && !url.path()[3..].is_empty()
+                    let path = url.path();
+                    path.len() > 3
+                        && (path[..3].eq_ignore_ascii_case("/r/")
+                            || path[..3].eq_ignore_ascii_case("/q/"))
                 }
                 Some("u.wechat.com") => url.path().len() > 1,
                 _ => false,
             }
     })
+}
+
+fn moments_photo_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let host_ok = if let Some(prefix) = host.strip_suffix(".qpic.cn") {
+        prefix == "mmbiz"
+            || (prefix.ends_with("mmsns")
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+    } else {
+        false
+    };
+    if !host_ok {
+        return None;
+    }
+    let rest = url.path().strip_prefix("/mmsns/")?;
+    let (id, suffix) = rest.split_once('/')?;
+    if id.is_empty()
+        || id.len() > 512
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        || suffix.is_empty()
+        || suffix.len() > 5
+        || !suffix.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let _ = url.set_scheme("https");
+    Some(url.to_string())
 }
 
 impl WechatPadClient {
@@ -136,28 +183,43 @@ impl WechatPadClient {
         cursor: u64,
         md5: &str,
     ) -> Result<(Vec<Value>, u64, String, String)> {
+        let clean_md5 = if cursor > 0
+            && !md5.trim().is_empty()
+            && md5.trim().len() <= 64
+            && md5.trim().bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            md5.trim()
+        } else {
+            ""
+        };
         let d = self
             .friend_api(
                 "/FriendCircle/GetDetail",
-                json!({"Wxid":account,"Towxid":target,"Maxid":cursor,"Fristpagemd5":md5}),
+                json!({"Wxid":account,"Towxid":target,"Maxid":cursor,"Fristpagemd5":clean_md5}),
             )
             .await?;
         let ret = d["BaseResponse"]["ret"].as_i64().unwrap_or(0);
         if !matches!(ret, 0 | 2004 | 207) {
             bail!("朋友圈访问失败，微信返回 {ret}");
         }
-        let tip = string_value(&d["RetTips"]);
-        let tip = if tip.is_empty() {
-            string_value(&d["retTips"]).to_string()
-        } else {
-            tip.to_string()
-        };
+        let raw_tip = d
+            .get("RetTips")
+            .or_else(|| d.get("retTips"))
+            .and_then(|v| v.as_array().and_then(|a| a.first()).or(Some(v)));
+        let tip: String = raw_tip
+            .map(string_value)
+            .unwrap_or("")
+            .chars()
+            .filter(|c| *c >= ' ' || matches!(c, '\n' | '\r' | '\t'))
+            .take(240)
+            .collect();
         let mut posts = vec![];
+        let mut seen_ids = std::collections::HashSet::new();
         let mut next = 0;
         for row in d["ObjectList"].as_array().into_iter().flatten().take(50) {
             if let Some(post) = parse_post(row, target) {
                 let id = post["id"].as_u64().unwrap_or(0);
-                if cursor != 0 && id >= cursor {
+                if (cursor != 0 && id >= cursor) || !seen_ids.insert(id) {
                     continue;
                 }
                 if next == 0 || id < next {
@@ -185,8 +247,9 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
     }
     let mut reader = Reader::from_str(xml);
     let mut path = Vec::<String>::new();
-    let mut fields = std::collections::HashMap::new();
+    let mut fields: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut photos = Vec::new();
+    let mut media_count = 0usize;
     let mut other_media = false;
     let mut content_title = String::new();
     let mut content_url = String::new();
@@ -206,10 +269,26 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
             }
             Event::End(_) => {
                 if path == ["TimelineObject", "ContentObject", "mediaList", "media"] {
-                    if media["type"] == "2" {
-                        if photos.len() < 9 {
-                            photos.push(media.take());
+                    media_count += 1;
+                    if media_count > 9 {
+                        other_media = true;
+                        media = Value::Null;
+                    } else if media["type"] == "2" {
+                        let valid_url = media["url"].as_str().and_then(moments_photo_url);
+                        let valid_thumb = media["thumb"].as_str().and_then(moments_photo_url);
+                        if valid_url.is_some() || valid_thumb.is_some() {
+                            let mut entry = json!({ "type": "2" });
+                            if let Some(u) = valid_url {
+                                entry["url"] = json!(u);
+                            }
+                            if let Some(t) = valid_thumb {
+                                entry["thumb"] = json!(t);
+                            }
+                            photos.push(entry);
+                        } else {
+                            other_media = true;
                         }
+                        media = Value::Null;
                     } else if media.get("type").is_some() {
                         other_media = true;
                         media = Value::Null;
@@ -227,17 +306,20 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
         if path.len() == 5
             && path[..4] == ["TimelineObject", "ContentObject", "mediaList", "media"]
             && matches!(path[4].as_str(), "type" | "url" | "thumb")
-            && text.len() <= 768
         {
-            media[&path[4]] = json!(text.trim());
+            let existing = media[&path[4]].as_str().unwrap_or("");
+            if existing.len().saturating_add(text.len()) <= 768 {
+                let combined = format!("{existing}{text}");
+                media[&path[4]] = json!(combined.trim());
+            }
         }
         if path.len() == 3
             && path[0] == "TimelineObject"
             && path[1] == "ContentObject"
         {
             match path[2].as_str() {
-                "title" if content_title.is_empty() => content_title = text.trim().to_string(),
-                "contentUrl" if content_url.is_empty() => content_url = text.trim().to_string(),
+                "title" if content_title.len() < 512 => content_title.push_str(&text),
+                "contentUrl" if content_url.len() < 1024 => content_url.push_str(&text),
                 _ => {}
             }
         }
@@ -248,7 +330,7 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
                 "username" | "id" | "createTime" | "contentDesc"
             )
         {
-            fields.insert(path[1].clone(), text);
+            fields.entry(path[1].clone()).or_default().push_str(&text);
         }
     }
     let id = fields.get("id")?.trim().parse::<u64>().ok()?;
@@ -263,6 +345,8 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
     {
         return None;
     }
+    let content_title = content_title.trim().to_string();
+    let content_url = content_url.trim().to_string();
     let raw_desc = fields.get("contentDesc").map(String::as_str).unwrap_or("").trim();
     let combined_text = if !raw_desc.is_empty() {
         raw_desc.to_string()
@@ -273,8 +357,19 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
     } else {
         content_url.clone()
     };
+    let nick: String = string_value(&row["Nickname"])
+        .chars()
+        .filter(|c| *c >= ' ' || matches!(c, '\n' | '\r' | '\t'))
+        .take(100)
+        .collect();
+    let name = if nick.is_empty() {
+        target.to_string()
+    } else {
+        nick
+    };
     let mut obj = json!({
         "id": id,
+        "name": name,
         "time": ts,
         "text": combined_text.chars().take(2600).collect::<String>(),
         "likes": row["LikeCount"],

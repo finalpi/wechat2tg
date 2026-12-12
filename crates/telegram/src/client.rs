@@ -94,6 +94,8 @@ pub struct SendOptions {
     pub protect_content: bool,
     /// When `true` and `reply_markup` is `None`, sends `{ force_reply: true, selective: true }`.
     pub force_reply: bool,
+    /// When `true`, strips Bot API 9.4 inline button `style` colors (`compatible` display mode).
+    pub strip_button_styles: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +127,8 @@ pub struct TelegramClient {
     ephemeral_rejected: Arc<std::sync::Mutex<HashMap<i64, Instant>>>,
     custom_emoji_rejected: Arc<std::sync::Mutex<HashMap<i64, Instant>>>,
     custom_emoji_confirmed: Arc<std::sync::Mutex<HashMap<i64, Instant>>>,
+    supergroup_emoji_cache: Arc<std::sync::Mutex<HashMap<i64, (Instant, bool)>>>,
+    probe_receipts: Arc<std::sync::Mutex<HashMap<i64, i64>>>,
 }
 
 const CAPABILITY_REJECT_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -165,6 +169,8 @@ impl TelegramClient {
             ephemeral_rejected: Arc::new(std::sync::Mutex::new(HashMap::new())),
             custom_emoji_rejected: Arc::new(std::sync::Mutex::new(HashMap::new())),
             custom_emoji_confirmed: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            supergroup_emoji_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            probe_receipts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -273,42 +279,147 @@ impl TelegramClient {
         }
     }
 
-    /// Probes custom emoji & inline button `icon_custom_emoji_id` support on a silent control
-    /// message (matching `v6:src/util/TelegramEmojiProbe.ts`), deleting the probe immediately.
+    /// Reads/sets the persistent control message ID for custom-emoji probing (`v6:TelegramEmojiProbe.ts`).
+    pub fn probe_receipt_message_id(&self, chat_id: i64) -> Option<i64> {
+        self.probe_receipts
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&chat_id).copied())
+            .filter(|&id| id > 0)
+    }
+
+    pub fn set_probe_receipt_message_id(&self, chat_id: i64, message_id: i64) {
+        if chat_id != 0
+            && message_id > 0
+            && let Ok(mut m) = self.probe_receipts.lock()
+        {
+            m.insert(chat_id, message_id);
+        }
+    }
+
+    /// Checks whether a boosted supergroup has its own custom emoji sticker set
+    /// (`v6:TelegramBotClient.ts:6542-6550`), cached for 60s.
+    pub async fn is_supergroup_custom_emoji_allowed(&self, chat_id: i64) -> bool {
+        if chat_id >= 0 {
+            return false;
+        }
+        if let Ok(map) = self.supergroup_emoji_cache.lock()
+            && let Some(&(at, allowed)) = map.get(&chat_id)
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return allowed;
+        }
+        let allowed = self
+            .get_chat(chat_id)
+            .await
+            .ok()
+            .is_some_and(|chat| {
+                chat.kind == "supergroup"
+                    && chat
+                        .custom_emoji_sticker_set_name
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+            });
+        if let Ok(mut map) = self.supergroup_emoji_cache.lock() {
+            if map.len() >= 100 {
+                map.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
+                if map.len() >= 100 {
+                    map.clear();
+                }
+            }
+            map.insert(chat_id, (Instant::now(), allowed));
+        }
+        allowed
+    }
+
+    /// Probes custom emoji & inline button `icon_custom_emoji_id` support on a persistent silent
+    /// control message (matching `v6:TelegramBotClient.ts:6571-6585` + `TelegramEmojiCapability.ts:90-97`).
     pub async fn probe_custom_emoji_button(&self, chat_id: i64) -> Result<bool, TelegramError> {
+        let existing = self.probe_receipt_message_id(chat_id);
+        let (ok, _) = self
+            .probe_custom_emoji_button_with_receipt(chat_id, existing)
+            .await?;
+        Ok(ok)
+    }
+
+    pub async fn probe_custom_emoji_button_with_receipt(
+        &self,
+        chat_id: i64,
+        existing_msg_id: Option<i64>,
+    ) -> Result<(bool, Option<i64>), TelegramError> {
+        const PROBE_ICON_ID: &str = "5461028200781979412";
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let reply_markup = json!({
+            "inline_keyboard": [[{
+                "text": "原生表情检测",
+                "icon_custom_emoji_id": PROBE_ICON_ID,
+                "copy_text": { "text": format!("原生表情检测 {now_ms}") }
+            }]]
+        });
+        if let Some(mid) = existing_msg_id.filter(|&id| id > 0) {
+            let edit_body = json!({
+                "chat_id": chat_id,
+                "message_id": mid,
+                "reply_markup": reply_markup
+            });
+            match self
+                .post_json::<TgMessage>("editMessageReplyMarkup", &edit_body)
+                .await
+            {
+                Ok(edited) => {
+                    let supported = reply_markup_has_icon_id(&edited.reply_markup, PROBE_ICON_ID);
+                    if supported {
+                        self.mark_custom_emoji_confirmed(chat_id);
+                    } else {
+                        self.mark_custom_emoji_rejected(chat_id);
+                    }
+                    self.set_probe_receipt_message_id(chat_id, mid);
+                    return Ok((supported, Some(mid)));
+                }
+                Err(TelegramError::Api {
+                    code: 400,
+                    ref description,
+                }) if description
+                    .to_ascii_lowercase()
+                    .contains("message to edit not found")
+                    || description
+                        .to_ascii_lowercase()
+                        .contains("message can't be edited") =>
+                {
+                    // Stale control message deleted; recreate below.
+                }
+                Err(e) if is_custom_emoji_rejected_err(&e) => {
+                    self.mark_custom_emoji_rejected(chat_id);
+                    return Ok((false, Some(mid)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let body = json!({
             "chat_id": chat_id,
-            "text": "<tg-emoji emoji-id=\"5461028200781979412\">🙂</tg-emoji>",
-            "parse_mode": "HTML",
+            "text": "Telegram 原生表情能力检测\n此消息用于自动选择微信表情的展示方式。",
             "disable_notification": true,
-            "reply_markup": {
-                "inline_keyboard": [[{
-                    "text": "OK",
-                    "callback_data": "probe:noop",
-                    "icon_custom_emoji_id": "5461028200781979412"
-                }]]
-            }
+            "reply_markup": reply_markup
         });
         match self.post_json::<TgMessage>("sendMessage", &body).await {
             Ok(sent) => {
-                let _ = self.delete_message(chat_id, sent.message_id).await;
-                let has_entity = sent
-                    .entities
-                    .as_deref()
-                    .into_iter()
-                    .flatten()
-                    .any(|e| e.kind == "custom_emoji");
-                if has_entity {
+                if sent.message_id > 0 {
+                    self.set_probe_receipt_message_id(chat_id, sent.message_id);
+                }
+                let supported = reply_markup_has_icon_id(&sent.reply_markup, PROBE_ICON_ID);
+                if supported {
                     self.mark_custom_emoji_confirmed(chat_id);
-                    Ok(true)
                 } else {
                     self.mark_custom_emoji_rejected(chat_id);
-                    Ok(false)
                 }
+                Ok((supported, (sent.message_id > 0).then_some(sent.message_id)))
             }
             Err(e) if is_custom_emoji_rejected_err(&e) => {
                 self.mark_custom_emoji_rejected(chat_id);
-                Ok(false)
+                Ok((false, None))
             }
             Err(e) => Err(e),
         }
@@ -373,17 +484,28 @@ impl TelegramClient {
     /// Inspects a returned `TgMessage` after sending HTML containing `<tg-emoji` to detect
     /// silent Telegram stripping (`missingEntities` in `v6`). Returns `true` if stripped.
     pub fn observe_custom_emoji_result(&self, chat_id: i64, sent_html: &str, msg: &TgMessage) -> bool {
-        if !sent_html.contains("<tg-emoji") {
+        let expected = extract_expected_tg_emoji_ids(sent_html);
+        if expected.is_empty() {
             return false;
         }
-        let has_entity = msg
+        if msg.text.is_none() && msg.caption.is_none() {
+            return false;
+        }
+        let received: Vec<&str> = msg
             .entities
             .as_deref()
             .into_iter()
             .flatten()
             .chain(msg.caption_entities.as_deref().into_iter().flatten())
-            .any(|e| e.kind == "custom_emoji");
-        if has_entity {
+            .filter(|e| e.kind == "custom_emoji")
+            .map(|e| e.custom_emoji_id.as_deref().unwrap_or(""))
+            .collect();
+        let supported = expected.len() == received.len()
+            && expected
+                .iter()
+                .zip(received.iter())
+                .all(|(exp, got)| exp.as_str() == *got);
+        if supported {
             self.mark_custom_emoji_confirmed(chat_id);
             false
         } else {
@@ -672,7 +794,7 @@ impl TelegramClient {
             if let Some(markup) = opts
                 .reply_markup
                 .as_ref()
-                .and_then(InlineKeyboardMarkup::to_telegram_json)
+                .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
             {
                 body["reply_markup"] = markup;
             }
@@ -732,7 +854,7 @@ impl TelegramClient {
         if let Some(markup) = opts
             .reply_markup
             .as_ref()
-            .and_then(InlineKeyboardMarkup::to_telegram_json)
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
         {
             form = form.text("reply_markup", markup.to_string());
         }
@@ -802,7 +924,7 @@ impl TelegramClient {
         if let Some(markup) = opts
             .reply_markup
             .as_ref()
-            .and_then(InlineKeyboardMarkup::to_telegram_json)
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
         {
             body["reply_markup"] = markup;
         }
@@ -833,7 +955,7 @@ impl TelegramClient {
         if let Some(markup) = opts
             .reply_markup
             .as_ref()
-            .and_then(InlineKeyboardMarkup::to_telegram_json)
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
         {
             body["reply_markup"] = markup;
         }
@@ -859,7 +981,7 @@ impl TelegramClient {
         if let Some(markup) = opts
             .reply_markup
             .as_ref()
-            .and_then(InlineKeyboardMarkup::to_telegram_json)
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
         {
             body["reply_markup"] = markup;
         }
@@ -888,7 +1010,7 @@ impl TelegramClient {
         if let Some(markup) = opts
             .reply_markup
             .as_ref()
-            .and_then(InlineKeyboardMarkup::to_telegram_json)
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
         {
             body["reply_markup"] = markup;
         }
@@ -1192,6 +1314,8 @@ impl TelegramClient {
         }
 
         // Regular (non-ephemeral) delivery / edit path — strip ephemeral_user_id so fallbacks never resend it.
+        // Note: `v6` (`TelegramDisplayPolicy.ts` / `TelegramKeyboard.ts`) preserves Bot API 9.4 button `style`
+        // in `compatible` mode as well, only disabling `customEmoji`, `richMessage`, and `ephemeral`.
         let mut regular_opts = opts.clone();
         regular_opts.ephemeral_user_id = None;
         let regular_edit_id = edit_ref.and_then(|r| r.message_id.filter(|&id| id > 0));
@@ -1217,7 +1341,7 @@ impl TelegramClient {
                     Err(ref e) if is_rich_rejected_err(e) => {
                         self.reject_rich(chat_id);
                     }
-                    Err(_) => {
+                    Err(ref e) if is_uneditable_err(e) => {
                         // On uneditable transition (e.g. photo -> rich), retry `sendRichMessage`
                         // and clean up the old message before ever downgrading to plain HTML
                         // (`v6:TelegramRichCard.ts:386-399`).
@@ -1232,9 +1356,10 @@ impl TelegramClient {
                             Err(ref e) if is_rich_rejected_err(e) => {
                                 self.reject_rich(chat_id);
                             }
-                            Err(_) => {}
+                            Err(e) => return Err(e),
                         }
                     }
+                    Err(e) => return Err(e),
                 }
             } else {
                 match self.send_rich_payload(chat_id, rv, &regular_opts).await {
@@ -1247,7 +1372,7 @@ impl TelegramClient {
                     Err(ref e) if is_rich_rejected_err(e) => {
                         self.reject_rich(chat_id);
                     }
-                    Err(_) => {}
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -1266,7 +1391,8 @@ impl TelegramClient {
                         ephemeral: false,
                     });
                 }
-                Err(_) => {}
+                Err(ref e) if is_uneditable_err(e) => {}
+                Err(e) => return Err(e),
             }
         }
         let sent = self.send_message(chat_id, html, &regular_opts).await?;
@@ -1526,7 +1652,7 @@ impl TelegramClient {
         if let Some(markup) = opts
             .reply_markup
             .as_ref()
-            .and_then(InlineKeyboardMarkup::to_telegram_json)
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
         {
             body["reply_markup"] = markup;
         }
@@ -1568,7 +1694,7 @@ impl TelegramClient {
         if let Some(markup) = opts
             .reply_markup
             .as_ref()
-            .and_then(InlineKeyboardMarkup::to_telegram_json)
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
         {
             body["reply_markup"] = markup;
         }
@@ -1680,7 +1806,7 @@ impl TelegramClient {
         if let Some(markup) = opts
             .reply_markup
             .as_ref()
-            .and_then(InlineKeyboardMarkup::to_telegram_json)
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
         {
             form = form.text("reply_markup", markup.to_string());
         } else {
@@ -1720,7 +1846,7 @@ impl TelegramClient {
         if let Some(markup) = opts
             .reply_markup
             .as_ref()
-            .and_then(InlineKeyboardMarkup::to_telegram_json)
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
         {
             form = form.text("reply_markup", markup.to_string());
         }
@@ -1762,8 +1888,21 @@ impl TelegramClient {
         message: i64,
         text: Option<&str>,
     ) -> bool {
+        self.mark_revoked_in_topic_result(chat, topic_id, message, text)
+            .await
+            .is_ok()
+    }
+
+    pub async fn mark_revoked_in_topic_result(
+        &self,
+        chat: i64,
+        topic_id: Option<i64>,
+        message: i64,
+        text: Option<&str>,
+    ) -> Result<(), TelegramError> {
         // Match `origin/v6:src/webui/telegram-recall.ts:5-24`: pass `message_thread_id`,
-        // `allow_sending_without_reply: true`, and actual recall notice text.
+        // `allow_sending_without_reply: true`, and actual recall notice text, preserving
+        // `TelegramError` so callers can classify `"failed"` vs `"unknown"` accurately.
         self.pace_chat(chat).await;
         let mut body = json!({
             "chat_id": chat,
@@ -1776,9 +1915,8 @@ impl TelegramClient {
         if let Some(tid) = topic_id.filter(|&t| t > 0) {
             body["message_thread_id"] = json!(tid);
         }
-        self.post_json::<TgMessage>("sendMessage", &body)
-            .await
-            .is_ok()
+        self.post_json::<TgMessage>("sendMessage", &body).await?;
+        Ok(())
     }
 
     pub async fn set_message_reaction(
@@ -2064,7 +2202,7 @@ fn apply_json_send_opts(body: &mut Value, opts: &SendOptions) {
     if let Some(markup) = opts
         .reply_markup
         .as_ref()
-        .and_then(InlineKeyboardMarkup::to_telegram_json)
+        .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
     {
         body["reply_markup"] = markup;
     } else if opts.force_reply {
@@ -2171,7 +2309,7 @@ fn apply_media_form_opts(
     if let Some(markup) = opts
         .reply_markup
         .as_ref()
-        .and_then(InlineKeyboardMarkup::to_telegram_json)
+        .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
     {
         form = form.text("reply_markup", markup.to_string());
     }
@@ -2195,7 +2333,7 @@ fn apply_ephemeral_opt(body: &mut Value, chat_id: i64, opts: &SendOptions) {
     }
 }
 
-fn is_not_modified_err(err: &TelegramError) -> bool {
+pub fn is_not_modified_err(err: &TelegramError) -> bool {
     matches!(
         err,
         TelegramError::Api { code: 400, description }
@@ -2203,7 +2341,22 @@ fn is_not_modified_err(err: &TelegramError) -> bool {
     )
 }
 
-fn is_custom_emoji_rejected_err(err: &TelegramError) -> bool {
+pub fn is_uneditable_err(err: &TelegramError) -> bool {
+    matches!(
+        err,
+        TelegramError::Api { code: 400, description }
+            if {
+                let d = description.to_ascii_lowercase();
+                d.contains("message to edit not found")
+                    || d.contains("can't be edited")
+                    || d.contains("cannot be edited")
+                    || d.contains("was deleted")
+                    || d.contains("there is no text in the message to edit")
+            }
+    )
+}
+
+pub fn is_custom_emoji_rejected_err(err: &TelegramError) -> bool {
     match err {
         TelegramError::Api {
             code: 400,
@@ -2218,6 +2371,42 @@ fn is_custom_emoji_rejected_err(err: &TelegramError) -> bool {
         }
         _ => false,
     }
+}
+
+fn reply_markup_has_icon_id(markup: &Option<Value>, icon_id: &str) -> bool {
+    markup
+        .as_ref()
+        .and_then(|m| m.get("inline_keyboard"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .any(|btn| btn.get("icon_custom_emoji_id").and_then(Value::as_str) == Some(icon_id))
+}
+
+fn extract_expected_tg_emoji_ids(html: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find("<tg-emoji") {
+        let after = &rest[pos + "<tg-emoji".len()..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let attrs = &after[..gt];
+        if let Some(eq_pos) = attrs.find("emoji-id=") {
+            let val_part = &attrs[eq_pos + "emoji-id=".len()..];
+            let mut chars = val_part.chars();
+            if let Some(quote @ ('"' | '\'')) = chars.next() {
+                let inner: String = chars.take_while(|&c| c != quote).collect();
+                if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+                    ids.push(inner);
+                }
+            }
+        }
+        rest = &after[gt + 1..];
+    }
+    ids
 }
 
 pub fn is_rich_rejected_err(err: &TelegramError) -> bool {

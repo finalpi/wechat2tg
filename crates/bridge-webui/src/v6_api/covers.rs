@@ -37,15 +37,27 @@ fn url(article: &Value) -> Option<Url> {
 fn article_urls(source: Option<&str>) -> Vec<Option<Url>> {
     extract_source_xml(source)
         .map(|xml| {
-            bridge_core::parse_official_articles_xml(&xml)
-                .into_iter()
-                .take(20)
-                .map(|a| normalize(&a.cover_url))
-                .collect()
+            let articles = bridge_core::parse_official_articles_xml(&xml);
+            if !articles.is_empty() {
+                articles
+                    .into_iter()
+                    .take(20)
+                    .map(|a| normalize(&a.cover_url))
+                    .collect()
+            } else {
+                bridge_core::parse_app_msg(&xml)
+                    .and_then(|app| normalize(&app.thumb_url))
+                    .map(|u| vec![Some(u)])
+                    .unwrap_or_default()
+            }
         })
         .unwrap_or_default()
 }
 pub(super) fn enrich(details: &mut Option<Value>, source: Option<&str>, id: i64, revoked: bool) {
+    if revoked {
+        *details = Some(json!({}));
+        return;
+    }
     let Some(obj) = details.as_mut() else { return };
     let fallback = article_urls(source);
     let annotate = |i: usize, a: &mut Value| {
@@ -63,7 +75,7 @@ pub(super) fn enrich(details: &mut Option<Value>, source: Option<&str>, id: i64,
             ] {
                 item.remove(key);
             }
-            if has_cover && !revoked {
+            if has_cover {
                 item.insert(
                     "coverPath".into(),
                     json!(format!("/api/media/article/{id}/{i}")),
@@ -71,13 +83,14 @@ pub(super) fn enrich(details: &mut Option<Value>, source: Option<&str>, id: i64,
             }
         }
     };
-    if let Some(articles) = obj["articles"].as_array_mut() {
+    if let Some(articles) = obj.get_mut("articles").and_then(Value::as_array_mut) {
         for (i, a) in articles.iter_mut().take(20).enumerate() {
             annotate(i, a);
         }
-    } else {
-        annotate(0, obj);
     }
+    // Always strip raw remote cover URLs on the top-level object as well and attach
+    // `/api/media/article/{id}/0` for single-article / ordinary link shares (`v6:articles.ts`).
+    annotate(0, obj);
 }
 
 async fn fetch(mut url: Url) -> Option<Vec<u8>> {
@@ -158,7 +171,7 @@ pub(super) async fn article(
     (
         [
             (header::CONTENT_TYPE, "image/jpeg"),
-            (header::CACHE_CONTROL, "private, max-age=86400"),
+            (header::CACHE_CONTROL, "no-store"),
         ],
         bytes,
     )

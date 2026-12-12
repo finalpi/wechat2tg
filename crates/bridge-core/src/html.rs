@@ -355,7 +355,7 @@ struct RecordHeader {
     speaker_index: HashMap<String, usize>,
 }
 
-fn build_record_header(record: &ChatRecord) -> RecordHeader {
+fn build_record_header(record: &ChatRecord, hide_participants: bool) -> RecordHeader {
     let raw_title = record.title.as_deref().unwrap_or("").trim();
     let escaped_raw = escape_html(raw_title);
     // Exact parity with `origin/v6:src/util/handleMsg.ts:105-108`
@@ -378,8 +378,15 @@ fn build_record_header(record: &ChatRecord) -> RecordHeader {
     let multi_days = days.len() > 1;
     let title_date = if multi_days {
         format!("{} ～ {}", days[0], days[days.len() - 1])
+    } else if let Some(day) = days.first() {
+        let day_unix = record
+            .entries
+            .iter()
+            .find(|e| e.day == *day && e.unix_ts.is_some_and(|t| t > 0))
+            .and_then(|e| e.unix_ts);
+        format_record_time_html(day_unix, day, "d")
     } else {
-        days.first().cloned().unwrap_or_default()
+        String::new()
     };
 
     let mut speaker_index: HashMap<String, usize> = HashMap::new();
@@ -388,7 +395,7 @@ fn build_record_header(record: &ChatRecord) -> RecordHeader {
         if !entry.sender_key.is_empty() && !speaker_index.contains_key(&entry.sender_key) {
             let idx = speaker_index.len();
             speaker_index.insert(entry.sender_key.clone(), idx);
-            if !entry.sender_name.is_empty() {
+            if !hide_participants && !entry.sender_name.is_empty() {
                 speaker_names.push(escape_html(&entry.sender_name));
             }
         }
@@ -446,12 +453,27 @@ pub fn try_render_record_rich_html(
     embedded_image_ids: &HashSet<String>,
     forwarder_prefix: Option<&str>,
 ) -> Option<String> {
+    try_render_record_rich_html_with_display(record, embedded_image_ids, forwarder_prefix, None)
+}
+
+pub fn try_render_record_rich_html_with_display(
+    record: &ChatRecord,
+    embedded_image_ids: &HashSet<String>,
+    forwarder_prefix: Option<&str>,
+    message_display: Option<&str>,
+) -> Option<String> {
     const MAX_RICH_ROWS: usize = 150;
     const MAX_RICH_CHARS: usize = 30_000;
     if record.entries.len() > MAX_RICH_ROWS {
         return None;
     }
-    let html = render_record_rich_html_inner(record, embedded_image_ids, forwarder_prefix, false);
+    let html = render_record_rich_html_inner(
+        record,
+        embedded_image_ids,
+        forwarder_prefix,
+        message_display,
+        false,
+    );
     (html.len() <= MAX_RICH_CHARS).then_some(html)
 }
 
@@ -463,16 +485,37 @@ pub fn render_record_rich_html(
     embedded_image_ids: &HashSet<String>,
     forwarder_prefix: Option<&str>,
 ) -> String {
-    render_record_rich_html_inner(record, embedded_image_ids, forwarder_prefix, true)
+    render_record_rich_html_inner(record, embedded_image_ids, forwarder_prefix, None, true)
+}
+
+pub fn render_record_rich_html_with_display(
+    record: &ChatRecord,
+    embedded_image_ids: &HashSet<String>,
+    forwarder_prefix: Option<&str>,
+    message_display: Option<&str>,
+) -> String {
+    render_record_rich_html_inner(
+        record,
+        embedded_image_ids,
+        forwarder_prefix,
+        message_display,
+        true,
+    )
 }
 
 fn render_record_rich_html_inner(
     record: &ChatRecord,
     embedded_image_ids: &HashSet<String>,
     forwarder_prefix: Option<&str>,
+    message_display: Option<&str>,
     allow_truncate: bool,
 ) -> String {
-    let header = build_record_header(record);
+    let display_tpl = message_display
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.contains("#[body]"));
+    let body_only = display_tpl == Some("#[body]");
+    let standard = display_tpl.is_none() || display_tpl == Some("#[identity]#[br]#[body]");
+    let header = build_record_header(record, body_only);
     let mut blocks: Vec<String> = Vec::new();
     if let Some(prefix) = forwarder_prefix
         && !prefix.trim().is_empty()
@@ -536,11 +579,16 @@ fn render_record_rich_html_inner(
         }
         rendered_chars += entry.body_html.len() + entry.sender_name.len() + 32;
         let same_day = !entry.day.is_empty() && idx > 0 && entry.day == prev_day;
-        let same_turn = !entry.sender_key.is_empty()
+        let same_turn = standard
+            && !entry.sender_key.is_empty()
             && same_day
             && entry.sender_key == prev_speaker_key
             && entry.sender_name == prev_speaker_name;
-        let turn_break = !same_turn;
+        let turn_break = if body_only {
+            !same_day || idx == 0
+        } else {
+            !same_turn
+        };
         let time_changed = !entry.time.is_empty() && (turn_break || entry.time != prev_time);
 
         if header.multi_days && !entry.day.is_empty() && entry.day != current_day {
@@ -561,37 +609,101 @@ fn render_record_rich_html_inner(
             flush_photos(&mut pending_photos, &mut body_blocks);
         }
 
-        if turn_break && !entry.sender_name.is_empty() {
-            let name_html = format!("<b>{}</b>", escape_html(&entry.sender_name));
-            if !entry.time.is_empty() {
-                pending_lines.push(format!(
-                    "{name_html}  {}",
-                    format_record_time_html(entry.unix_ts, &entry.time, "t")
-                ));
-            } else {
-                pending_lines.push(name_html);
-            }
-        } else if time_changed && !entry.time.is_empty() {
-            pending_lines.push(format_record_time_html(entry.unix_ts, &entry.time, "t"));
-        }
-
         let embedded_img = entry
             .image_id
             .as_ref()
             .filter(|id| embedded_image_ids.contains(*id));
+        let body_clean = strip_blockquote_tags(&entry.body_html).replace('\n', "<br>");
 
-        if let Some(img_id) = embedded_img
-            && entry.is_image_only
-        {
-            flush_lines(&mut pending_lines, &mut body_blocks);
-            pending_photos.push(img_id.clone());
-        } else {
-            flush_photos(&mut pending_photos, &mut body_blocks);
-            let body = strip_blockquote_tags(&entry.body_html).replace('\n', "<br>");
-            pending_lines.push(body);
-            if let Some(img_id) = embedded_img {
+        if standard {
+            if turn_break && !entry.sender_name.is_empty() {
+                let name_html = format!("<b>{}</b>", escape_html(&entry.sender_name));
+                if !entry.time.is_empty() {
+                    pending_lines.push(format!(
+                        "{name_html}  {}",
+                        format_record_time_html(entry.unix_ts, &entry.time, "t")
+                    ));
+                } else {
+                    pending_lines.push(name_html);
+                }
+            } else if time_changed && !entry.time.is_empty() {
+                pending_lines.push(format_record_time_html(entry.unix_ts, &entry.time, "t"));
+            }
+
+            if let Some(img_id) = embedded_img
+                && entry.is_image_only
+            {
                 flush_lines(&mut pending_lines, &mut body_blocks);
                 pending_photos.push(img_id.clone());
+            } else {
+                flush_photos(&mut pending_photos, &mut body_blocks);
+                pending_lines.push(body_clean);
+                if let Some(img_id) = embedded_img {
+                    flush_lines(&mut pending_lines, &mut body_blocks);
+                    pending_photos.push(img_id.clone());
+                }
+            }
+        } else if body_only {
+            if time_changed && !entry.time.is_empty() {
+                pending_lines.push(format_record_time_html(entry.unix_ts, &entry.time, "t"));
+            }
+            if let Some(img_id) = embedded_img
+                && entry.is_image_only
+            {
+                flush_lines(&mut pending_lines, &mut body_blocks);
+                pending_photos.push(img_id.clone());
+            } else {
+                flush_photos(&mut pending_photos, &mut body_blocks);
+                pending_lines.push(body_clean);
+                if let Some(img_id) = embedded_img {
+                    flush_lines(&mut pending_lines, &mut body_blocks);
+                    pending_photos.push(img_id.clone());
+                }
+            }
+        } else {
+            let tpl = display_tpl.unwrap_or("#[identity]#[br]#[body]");
+            let identity = if !entry.sender_name.is_empty() {
+                format!("<b>{}</b>", escape_html(&entry.sender_name))
+            } else {
+                String::new()
+            };
+            let formatted = tpl
+                .replace("#[identity]", &identity)
+                .replace("#[br]", "<br>")
+                .replace("#[body]", &body_clean);
+            let with_time = if !entry.time.is_empty() {
+                format!(
+                    "{formatted}  {}",
+                    format_record_time_html(entry.unix_ts, &entry.time, "t")
+                )
+            } else {
+                formatted
+            };
+            if let Some(img_id) = embedded_img
+                && entry.is_image_only
+            {
+                if !identity.is_empty() || !entry.time.is_empty() {
+                    let header_line = if !identity.is_empty() && !entry.time.is_empty() {
+                        format!(
+                            "{identity}  {}",
+                            format_record_time_html(entry.unix_ts, &entry.time, "t")
+                        )
+                    } else if !identity.is_empty() {
+                        identity
+                    } else {
+                        format_record_time_html(entry.unix_ts, &entry.time, "t")
+                    };
+                    pending_lines.push(header_line);
+                }
+                flush_lines(&mut pending_lines, &mut body_blocks);
+                pending_photos.push(img_id.clone());
+            } else {
+                flush_photos(&mut pending_photos, &mut body_blocks);
+                pending_lines.push(with_time);
+                if let Some(img_id) = embedded_img {
+                    flush_lines(&mut pending_lines, &mut body_blocks);
+                    pending_photos.push(img_id.clone());
+                }
             }
         }
 
@@ -627,7 +739,21 @@ fn render_record_rich_html_inner(
 /// Renders ALL entries without truncation so long transcripts split cleanly across 4096-char
 /// messages instead of dropping messages (matching `v6:src/util/TelegramRecordMessage.ts`).
 pub fn render_record_compat_html(record: &ChatRecord) -> String {
-    let header = build_record_header(record);
+    render_record_compat_html_with_display(record, None)
+}
+
+/// Compatibility fallback renderer that optionally honors a custom `MESSAGE_DISPLAY` template
+/// (matching `v6:TelegramRecordMessage.ts`).
+pub fn render_record_compat_html_with_display(
+    record: &ChatRecord,
+    message_display: Option<&str>,
+) -> String {
+    let display_tpl = message_display
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.contains("#[body]"));
+    let body_only = display_tpl == Some("#[body]");
+    let standard = display_tpl.is_none() || display_tpl == Some("#[identity]#[br]#[body]");
+    let header = build_record_header(record, body_only);
     if record.entries.is_empty() {
         return format!(
             "<blockquote expandable><b>{}</b>\n<i>共 0 条</i></blockquote>",
@@ -650,7 +776,8 @@ pub fn render_record_compat_html(record: &ChatRecord) -> String {
 
     for (idx, entry) in record.entries.iter().enumerate() {
         let same_day = !entry.day.is_empty() && idx > 0 && entry.day == prev_day;
-        let same_turn = !entry.sender_key.is_empty()
+        let same_turn = standard
+            && !entry.sender_key.is_empty()
             && same_day
             && entry.sender_key == prev_speaker_key
             && entry.sender_name == prev_speaker_name;
@@ -669,34 +796,62 @@ pub fn render_record_compat_html(record: &ChatRecord) -> String {
             just_inserted_day = true;
         }
 
-        if turn_break {
+        let time_pill = if !entry.time.is_empty() {
+            format_record_time_html(entry.unix_ts, &entry.time, "t")
+        } else {
+            String::new()
+        };
+
+        if standard {
+            if turn_break {
+                if idx > 0 && !just_inserted_day {
+                    lines.push(String::new());
+                }
+                let speaker_line = if !entry.sender_name.is_empty() {
+                    let name = format!("<b>{}</b>", escape_html(&entry.sender_name));
+                    if !time_pill.is_empty() {
+                        format!("{name}  {time_pill}")
+                    } else {
+                        name
+                    }
+                } else {
+                    time_pill
+                };
+                if !speaker_line.is_empty() {
+                    lines.push(speaker_line);
+                }
+                lines.push(entry.body_html.clone());
+            } else if time_changed {
+                lines.push(time_pill);
+                lines.push(entry.body_html.clone());
+            } else {
+                lines.push(entry.body_html.clone());
+            }
+        } else if body_only {
+            let show_t = !entry.time.is_empty() && (!same_day || entry.time != prev_time || idx == 0);
+            if show_t {
+                lines.push(time_pill);
+            }
+            lines.push(entry.body_html.clone());
+        } else {
             if idx > 0 && !just_inserted_day {
                 lines.push(String::new());
             }
-            let speaker_line = if !entry.sender_name.is_empty() {
-                let name = format!("<b>{}</b>", escape_html(&entry.sender_name));
-                if !entry.time.is_empty() {
-                    format!(
-                        "{name}  {}",
-                        format_record_time_html(entry.unix_ts, &entry.time, "t")
-                    )
-                } else {
-                    name
-                }
-            } else if !entry.time.is_empty() {
-                format_record_time_html(entry.unix_ts, &entry.time, "t")
+            let tpl = display_tpl.unwrap_or("#[identity]#[br]#[body]");
+            let identity = if !entry.sender_name.is_empty() {
+                format!("<b>{}</b>", escape_html(&entry.sender_name))
             } else {
                 String::new()
             };
-            if !speaker_line.is_empty() {
-                lines.push(speaker_line);
+            let formatted = tpl
+                .replace("#[identity]", &identity)
+                .replace("#[br]", "\n")
+                .replace("#[body]", &entry.body_html);
+            if !time_pill.is_empty() {
+                lines.push(format!("{formatted}  {time_pill}"));
+            } else {
+                lines.push(formatted);
             }
-            lines.push(entry.body_html.clone());
-        } else if time_changed {
-            lines.push(format_record_time_html(entry.unix_ts, &entry.time, "t"));
-            lines.push(entry.body_html.clone());
-        } else {
-            lines.push(entry.body_html.clone());
         }
 
         just_inserted_day = false;

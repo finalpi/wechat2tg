@@ -425,6 +425,8 @@ pub struct ParsedRedPacket {
     pub ver: String,
     #[serde(default)]
     pub send_username: String,
+    #[serde(default)]
+    pub has_pay_msg_id: bool,
 }
 
 impl ParsedRedPacket {
@@ -432,6 +434,44 @@ impl ParsedRedPacket {
     /// OR `(ver == "2" && send_username.is_empty())`.
     pub fn is_wecom(&self) -> bool {
         self.scene_id == "1005" || (self.ver == "2" && self.send_username.trim().is_empty())
+    }
+
+    /// Strict nativeurl/paymsgid/sendid cross-check matching `v6:WechatRedPacket.ts:80-93`.
+    pub fn is_claimable(&self) -> bool {
+        if self.is_wecom() || !self.has_pay_msg_id {
+            return false;
+        }
+        let sid = self.send_id.trim();
+        let valid_sid = (6..=128).contains(&sid.len())
+            && sid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !valid_sid {
+            return false;
+        }
+        let lower_native = self.native_url.trim().to_ascii_lowercase();
+        let Some(rest) =
+            lower_native.strip_prefix("wxpay://c2cbizmessagehandler/hongbao/receivehongbao")
+        else {
+            return false;
+        };
+        if !rest.starts_with('?') {
+            return false;
+        }
+        let cleaned = self.native_url.trim().replace("&amp;", "&");
+        let query = cleaned
+            .split_once('?')
+            .map(|(_, q)| q.split('#').next().unwrap_or(""))
+            .unwrap_or("");
+        let send_ids: Vec<String> = query
+            .split('&')
+            .filter_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                k.eq_ignore_ascii_case("sendid")
+                    .then(|| percent_decode(&v.replace('+', " ")).trim().to_string())
+            })
+            .collect();
+        send_ids.len() == 1 && send_ids[0] == sid
     }
 }
 
@@ -507,6 +547,9 @@ pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
     let mut receiver_title = String::new();
     let mut sender_title = String::new();
     let mut pay_msg_id = String::new();
+    let mut rec_show_url = String::new();
+    let mut icon_url = String::new();
+    let mut thumb_url = String::new();
     walk_xml_text(xml, |path, val| match path {
         p if p.ends_with("wcpayinfo/paymsgid") => {
             saw_wcpay = true;
@@ -528,23 +571,21 @@ pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
         }
         p if p.ends_with("wcpayinfo/ver") => out.ver.push_str(val.trim()),
         p if p.ends_with("wcpayinfo/sendusername") => out.send_username.push_str(val.trim()),
-        p if p.ends_with("wcpayinfo/recshowsourceurl")
-            || p.ends_with("wcpayinfo/iconurl")
-            || p.ends_with("appmsg/thumburl")
-            || p.ends_with("wcpayinfo/bubbleimage")
-            || p.ends_with("wcpayinfo/coverimage")
-            || p.ends_with("wcpayinfo/newaaimage") =>
-        {
-            let v = val.trim();
-            if is_valid_red_packet_cover(v) && out.cover_url.is_none() {
-                out.cover_url = Some(v.to_string());
-            }
-        }
+        p if p.ends_with("wcpayinfo/recshowsourceurl") => rec_show_url.push_str(val.trim()),
+        p if p.ends_with("wcpayinfo/iconurl") => icon_url.push_str(val.trim()),
+        p if p.ends_with("appmsg/thumburl") => thumb_url.push_str(val.trim()),
         p if p.ends_with("appmsg/title") => out.title.push_str(val),
         _ => {}
     });
-    if out.send_id.is_empty() && !pay_msg_id.is_empty() {
+    for cand in [rec_show_url.trim(), icon_url.trim(), thumb_url.trim()] {
+        if is_valid_red_packet_cover(cand) {
+            out.cover_url = Some(cand.to_string());
+            break;
+        }
+    }
+    if !pay_msg_id.is_empty() {
         out.send_id = pay_msg_id;
+        out.has_pay_msg_id = true;
     }
     // Extract `ver` and `sendusername` from `<nativeurl>` query params (`v6:WechatRedPacket.ts:85-93`).
     if !out.native_url.is_empty() {
@@ -577,17 +618,66 @@ pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
     Some(out)
 }
 
-/// Filters out blurry low-res default `wx.gtimg.com/hongbao/*/hb.png` icons while allowing
-/// real custom covers (including `snssvp*.video.qq.com`, parity with `v6.1.2-dev.19`).
+/// Computes the `v6` `red_packets.key` (`sha256(JSON.stringify([account, sendId]))`), shared
+/// across `v6` and `wechat2tg-rs` so red-packet claims remain deduplicated across engine switches.
+pub fn v6_red_packet_key(account: &str, send_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let raw = serde_json::to_string(&[account, send_id]).unwrap_or_default();
+    let digest = Sha256::digest(raw.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Validates and normalizes a WeChat red-packet custom cover URL (`v6:RedPacketCover.ts`):
+/// restricts to `wx.gtimg.com` or `snssvp(pic[a-z])?.video.qq.com`, filters blurry default
+/// `/hongbao/<digits>/hb.png` icons, upgrades `http://` to `https://`, and strips `#hash`.
+pub fn normalize_red_packet_cover_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.len() > 4096 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let rest_raw = if trimmed.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        &trimmed[8..]
+    } else if trimmed.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let without_hash = rest_raw.split('#').next().unwrap_or(rest_raw);
+    let (authority_raw, path_q) = match without_hash.find('/') {
+        Some(idx) => (&without_hash[..idx], &without_hash[idx..]),
+        None => (without_hash, "/"),
+    };
+    let authority = authority_raw.to_ascii_lowercase();
+    if authority.contains('@') || authority.contains(':') {
+        return None;
+    }
+    let is_snssvp = if let Some(prefix) = authority.strip_suffix(".video.qq.com") {
+        prefix == "snssvp"
+            || (prefix.len() == 10
+                && prefix.starts_with("snssvppic")
+                && prefix.as_bytes()[9].is_ascii_lowercase())
+    } else {
+        false
+    };
+    if authority != "wx.gtimg.com" && !is_snssvp {
+        return None;
+    }
+    let path_only = path_q.split('?').next().unwrap_or("/");
+    if authority == "wx.gtimg.com"
+        && let Some(rest) = path_only.to_ascii_lowercase().strip_prefix("/hongbao/")
+        && let Some(digits) = rest.strip_suffix("/hb.png")
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("https://{authority}{path_q}"))
+}
+
+/// Filters out non-WeChat hosts and blurry low-res default `wx.gtimg.com/hongbao/*/hb.png` icons
+/// while allowing real custom covers (`wx.gtimg.com` and `snssvp(pic[a-z])?.video.qq.com`, `v6:RedPacketCover.ts`).
 pub fn is_valid_red_packet_cover(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return false;
-    }
-    if lower.contains("wx.gtimg.com/hongbao/") && lower.ends_with("/hb.png") {
-        return false;
-    }
-    true
+    normalize_red_packet_cover_url(url).is_some()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -601,6 +691,79 @@ pub struct ParsedTransfer {
     pub payer_username: String,
     #[serde(default)]
     pub receiver_username: String,
+}
+
+impl ParsedTransfer {
+    /// Strict validation matching `v6:src/util/WechatTransfer.ts:45-54` before allowing receive/receipt.
+    pub fn has_valid_identifiers(&self) -> bool {
+        let valid_id = |s: &str| {
+            (6..=128).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        let valid_person = |s: &str| {
+            (1..=128).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        };
+        let valid_invalid_time = self.invalid_time.len() == 10
+            && self.invalid_time.bytes().all(|b| b.is_ascii_digit());
+        valid_id(&self.transfer_id)
+            && valid_id(&self.transaction_id)
+            && valid_invalid_time
+            && valid_person(&self.receiver_username)
+            && (self.payer_username.is_empty()
+                || (valid_person(&self.payer_username)
+                    && self.payer_username != self.receiver_username))
+            && self.amount_fen().is_some_and(|fen| fen > 0)
+    }
+
+    pub fn amount_fen(&self) -> Option<i64> {
+        let rest = self
+            .fee_desc
+            .strip_prefix('¥')
+            .or_else(|| self.fee_desc.strip_prefix('￥'))?;
+        let (whole, frac) = match rest.split_once('.') {
+            Some((w, f)) => {
+                if f.is_empty() || f.len() > 2 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                (w, f)
+            }
+            None => (rest, ""),
+        };
+        if whole.is_empty() || whole.len() > 9 || !whole.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let whole_num: i64 = whole.parse().ok()?;
+        let frac_num: i64 = match frac.len() {
+            0 => 0,
+            1 => frac.parse::<i64>().ok()? * 10,
+            2 => frac.parse::<i64>().ok()?,
+            _ => return None,
+        };
+        whole_num.checked_mul(100)?.checked_add(frac_num)
+    }
+
+    pub fn is_claimable(&self) -> bool {
+        self.pay_sub_type == 1 && self.has_valid_identifiers()
+    }
+
+    pub fn is_received_receipt(&self) -> bool {
+        self.pay_sub_type == 3 && self.has_valid_identifiers()
+    }
+
+    pub fn is_expired(&self, now_unix: i64) -> bool {
+        if self.invalid_time.len() != 10
+            || !self.invalid_time.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+        self.invalid_time
+            .parse::<i64>()
+            .map(|t| t <= now_unix)
+            .unwrap_or(true)
+    }
 }
 
 pub fn parse_transfer_xml(xml: &str) -> Option<ParsedTransfer> {
@@ -736,13 +899,27 @@ pub fn format_channels_body_html(
     duration_sec: u32,
     is_live: bool,
 ) -> String {
+    format_channels_body_html_ex(nickname, description, duration_sec, is_live, false, 920)
+}
+
+/// Extended Channels body renderer supporting `is_fallback` ("视频号" badge when video download
+/// fell back to cover/text) and dynamic caption budget (`v6:WechatChannels.ts:511-549`).
+pub fn format_channels_body_html_ex(
+    nickname: &str,
+    description: &str,
+    duration_sec: u32,
+    is_live: bool,
+    is_fallback: bool,
+    max_chars: usize,
+) -> String {
     let mut lines: Vec<String> = Vec::new();
     let author = nickname.trim();
-    let badge = if is_live {
-        "直播".to_string()
-    } else {
+    let dur = if is_fallback {
         format_channels_duration(duration_sec)
+    } else {
+        String::new()
     };
+    let badge = if is_live { "直播".to_string() } else { dur };
     if !author.is_empty() && !badge.is_empty() {
         lines.push(format!("<b>{}</b> · <code>{badge}</code>", escape_html(author)));
     } else if !author.is_empty() {
@@ -773,7 +950,7 @@ pub fn format_channels_body_html(
     }
     if !clean_desc.is_empty() {
         let header_chars = lines.join("\n").chars().count();
-        let budget = 920usize.saturating_sub(header_chars).max(80);
+        let budget = max_chars.saturating_sub(header_chars).max(80);
         let char_count = clean_desc.chars().count();
         let bounded = if char_count <= budget {
             clean_desc
@@ -899,7 +1076,7 @@ pub fn parse_official_articles_xml(xml: &str) -> Vec<OfficialArticleItem> {
 fn assign_article_field(stack: &[String], val: &str, item: &mut OfficialArticleItem) {
     match stack.last().map(String::as_str) {
         Some("title") => item.title.push_str(val),
-        Some("digest") | Some("summary") => item.digest.push_str(val),
+        Some("digest") | Some("summary") | Some("des") => item.digest.push_str(val),
         Some("url") => item.url.push_str(val),
         Some(
             "cover" | "cover_235_1" | "coverurl" | "cover_url" | "thumburl" | "thumb_url"
@@ -917,6 +1094,10 @@ pub struct ParsedSticker {
     pub aes_key: String,
     pub tp_url: String,
     pub auth_key: String,
+    #[serde(default)]
+    pub extern_url: String,
+    #[serde(default)]
+    pub thumb_url: String,
     pub width: u32,
     pub height: u32,
     pub emoji_type: i32,
@@ -940,7 +1121,8 @@ pub fn parse_sticker_xml(xml: &str) -> Option<ParsedSticker> {
                         match k.as_str() {
                             "md5" => out.md5 = v,
                             "cdnurl" => out.cdn_url = v,
-                            "externurl" | "thumburl" if out.cdn_url.is_empty() => out.cdn_url = v,
+                            "externurl" => out.extern_url = v,
+                            "thumburl" => out.thumb_url = v,
                             "encrypturl" => out.encrypt_url = v,
                             "aeskey" => out.aes_key = v,
                             "tpurl" => out.tp_url = v,
@@ -1136,7 +1318,9 @@ pub fn parse_native_solitaire(xml: &str, account_id: &str) -> NativeSolitaire {
     {
         return empty;
     }
-    let source = if let Some((prefix, rest)) = xml.split_once(":\n")
+    let source = if let Some((prefix, rest)) = xml
+        .split_once(":\r\n")
+        .or_else(|| xml.split_once(":\n"))
         && prefix.len() <= 200
         && prefix
             .bytes()
@@ -1206,6 +1390,8 @@ pub fn parse_native_solitaire(xml: &str, account_id: &str) -> NativeSolitaire {
         let mut buf = Vec::new();
         let mut stack: Vec<String> = Vec::new();
         let mut in_item = false;
+        let mut in_id = false;
+        let mut cur_id = String::new();
         let mut cur_u = String::new();
         let mut cur_t = String::new();
         let mut seen_root = false;
@@ -1224,13 +1410,35 @@ pub fn parse_native_solitaire(xml: &str, account_id: &str) -> NativeSolitaire {
                         cur_u.clear();
                         cur_t.clear();
                     }
+                    if stack.len() == 1
+                        && matches!(name.as_str(), "id" | "solitaire_id" | "solitaireid")
+                    {
+                        in_id = true;
+                        cur_id.clear();
+                    }
                     stack.push(name);
+                }
+                Ok(Event::Empty(e)) => {
+                    let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    if stack.len() == 1
+                        && matches!(name.as_str(), "id" | "solitaire_id" | "solitaireid")
+                    {
+                        explicit_ids.push(String::new());
+                    }
                 }
                 Ok(Event::End(e)) => {
                     let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
                     if in_item && stack.len() == 3 && name == "i" {
                         items.push((cur_u.trim().to_string(), cur_t.trim().to_string()));
                         in_item = false;
+                    }
+                    if in_id
+                        && stack.len() == 2
+                        && matches!(name.as_str(), "id" | "solitaire_id" | "solitaireid")
+                    {
+                        explicit_ids.push(cur_id.trim().to_string());
+                        cur_id.clear();
+                        in_id = false;
                     }
                     stack.pop();
                 }
@@ -1243,11 +1451,8 @@ pub fn parse_native_solitaire(xml: &str, account_id: &str) -> NativeSolitaire {
                         cur_t.push_str(&val);
                     } else if path == "solitaire/au" {
                         author.push_str(&val);
-                    } else if matches!(
-                        path.as_str(),
-                        "solitaire/id" | "solitaire/solitaire_id" | "solitaire/solitaireid"
-                    ) {
-                        explicit_ids.push(val.trim().to_string());
+                    } else if in_id {
+                        cur_id.push_str(&val);
                     }
                 }
                 Ok(Event::CData(c)) => {
@@ -1259,11 +1464,8 @@ pub fn parse_native_solitaire(xml: &str, account_id: &str) -> NativeSolitaire {
                         cur_t.push_str(&val);
                     } else if path == "solitaire/au" {
                         author.push_str(&val);
-                    } else if matches!(
-                        path.as_str(),
-                        "solitaire/id" | "solitaire/solitaire_id" | "solitaire/solitaireid"
-                    ) {
-                        explicit_ids.push(val.trim().to_string());
+                    } else if in_id {
+                        cur_id.push_str(&val);
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -1438,6 +1640,13 @@ mod tests {
         .unwrap();
         assert_eq!(rp.wishing, "恭喜发财");
         assert!(rp.cover_url.is_none(), "blurry default hb.png must be filtered");
+        assert!(!rp.is_claimable(), "missing <paymsgid> must not be claimable");
+
+        let rp_ok = parse_red_packet_xml(
+            r#"<msg><appmsg><type>2001</type><wcpayinfo><paymsgid>1000039501202612120001</paymsgid><nativeurl>wxpay://c2cbizmessagehandler/hongbao/receivehongbao?msgtype=1&amp;sendid=1000039501202612120001</nativeurl><receivertitle>大吉大利</receivertitle></wcpayinfo></appmsg></msg>"#,
+        )
+        .unwrap();
+        assert!(rp_ok.is_claimable());
 
         let articles = parse_official_articles_xml(
             r#"<msg><appmsg><mmreader><category><item><title>文章一</title><url>https://mp.weixin.qq.com/s/1</url></item><item><title>文章二</title><url>https://mp.weixin.qq.com/s/2</url></item></category></mmreader></appmsg></msg>"#,
@@ -1452,7 +1661,16 @@ mod tests {
         assert_eq!(ch.duration_sec, 85);
         assert!(!ch.is_live);
         let ch_html = format_channels_body_html(&ch.nickname, &ch.description, ch.duration_sec, ch.is_live);
-        assert_eq!(ch_html, "<b>科技号</b> · <code>1:25</code>\n简短介绍");
+        assert_eq!(ch_html, "<b>科技号</b>\n简短介绍");
+        let ch_fallback_html = format_channels_body_html_ex(
+            &ch.nickname,
+            &ch.description,
+            ch.duration_sec,
+            ch.is_live,
+            true,
+            920,
+        );
+        assert_eq!(ch_fallback_html, "<b>科技号</b> · <code>1:25</code>\n简短介绍");
 
         let long_desc = "第一行\n第二行\n第三行\n第四行";
         let live_html = format_channels_body_html("直播间", long_desc, 0, true);

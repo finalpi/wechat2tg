@@ -86,20 +86,23 @@ function MessageActions({children}:{children:ReactNode}) {
 }
 
 function ConnectionDetails({state, status}: {state: MessageConnectionState; status: MessageStatus}) {
-  const healthy = state === 'connected' && status.wechatOnline && status.telegramOnline
+  const tgEnabled = status.telegramEnabled !== false
+  const healthy = state === 'connected' && status.wechatOnline && (!tgEnabled || Boolean(status.telegramOnline))
   const polling = status.telegramPolling
   const pollingLabel = polling && {starting:'等待首次轮询成功',healthy:'更新拉取正常',retrying:'轮询失败，正在重试',stalled:'轮询进度停滞',stopped:'轮询已停止'}[polling.state]
   const stamp = (value:number|null)=>value === null ? '暂无' : new Date(value).toLocaleString()
   const dotTone = status.demo ? 'bg-info' : healthy ? 'bg-success' : state === 'connected' ? 'bg-warning' : 'bg-destructive'
   return <Dialog><DialogTrigger asChild>
-    <Button variant="ghost" size="icon" className="size-8 rounded-xl" aria-label="连接状态" title={status.demo?'演示连接（未连接真实账号）':healthy?'实时连接':state==='connected'?(polling && !polling.healthy?`Telegram：${pollingLabel}`:'服务离线'):connectionLabels[state]}>
+    <Button variant="ghost" size="icon" className="size-8 rounded-xl" aria-label="连接状态" title={status.demo?'演示连接（未连接真实账号）':healthy?'实时连接':state==='connected'?(tgEnabled && polling && !polling.healthy?`Telegram：${pollingLabel}`:'服务离线'):connectionLabels[state]}>
       <span aria-hidden="true" className={cn('size-2.5 rounded-full', dotTone)} />
     </Button>
   </DialogTrigger><DialogContent>
-    <DialogHeader><DialogTitle>连接状态</DialogTitle><DialogDescription>{status.demo?'本地演示数据，没有连接微信或 Telegram。':'浏览器实时连接与 Telegram 更新轮询分别检测，连接 WebUI 不代表机器人正在正常收取消息。'}</DialogDescription></DialogHeader>
+    <DialogHeader><DialogTitle>连接状态</DialogTitle><DialogDescription>{status.demo?'本地演示数据，没有连接微信或 Telegram。':tgEnabled?'浏览器实时连接与 Telegram 更新轮询分别检测，连接 WebUI 不代表机器人正在正常收取消息。':'当前处于独立 WebUI 模式（未启用 Telegram 桥接）。'}</DialogDescription></DialogHeader>
     <div className="flex flex-wrap gap-2"><ConnectionBadge state={state} />
       <Badge variant={status.wechatOnline ? 'secondary' : 'outline'}>{status.demo ? '模拟微信连接' : status.wechatOnline ? '微信在线' : '微信离线'}</Badge>
-      <Badge variant={status.telegramOnline ? 'secondary' : 'outline'}>{status.demo ? '模拟 Telegram 连接' : status.telegramOnline ? 'Telegram 在线' : 'Telegram 离线'}</Badge>
+      {tgEnabled
+        ? <Badge variant={status.telegramOnline ? 'secondary' : 'outline'}>{status.demo ? '模拟 Telegram 连接' : status.telegramOnline ? 'Telegram 在线' : 'Telegram 离线'}</Badge>
+        : <Badge variant="secondary">独立模式（未启用 Telegram）</Badge>}
     </div>
     {polling && <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm" aria-label="Telegram 轮询详情">
       <dt className="text-muted-foreground">轮询状态</dt><dd>{pollingLabel}{polling.inFlight?' · 请求进行中':''}</dd>
@@ -336,7 +339,11 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
         revokeRequests.current.set(row.id, requestId)
         const result = await messagesApi.revoke(token, row.id, requestId, uncertainRecall)
         if (result.revokeStatus !== 'revoking') revokeRequests.current.delete(row.id)
-        if (mounted.current) updateRows(current => current.map(item => item.id === row.id ? {...item, ...result, canRevoke: !['revoked', 'revoking'].includes(result.revokeStatus) && item.canRevoke} : item))
+        if (mounted.current) {
+          updateRows(current => current.map(item => item.id === row.id ? {...item, ...result, canRevoke: !['revoked', 'revoking'].includes(result.revokeStatus) && item.canRevoke} : item))
+          if (result.revokeStatus === 'unknown') setError(messageError(new ApiError('revokeUncertain', 'revokeUncertain', 200)))
+          else if (result.revokeStatus === 'failed') setError(messageError(new ApiError('revokeRejected', 'revokeRejected', 200)))
+        }
       } else {
         const result = await messagesApi.sync(token, row.id, uncertain)
         if (mounted.current) updateRows(current => current.map(item => item.id === row.id ? {...item, ...result} : item))
@@ -624,7 +631,7 @@ export function MessagesPanel({
     return()=>{disposed = true;activeButton?.offClick(back);activeButton?.hide()}
   },[miniApp,visible,Boolean(active),back])
   const toggleFocus=()=>setFocused(current=>{localStorage.setItem('webui-chat-focus',String(!current));return !current})
-  const resizeList=(width:number)=>{const bounded=Math.min(440,Math.max(260,width));setListWidth(bounded);localStorage.setItem('webui-chat-list-width',String(bounded))}
+  const resizeList=(width:number)=>{const bounded=Math.min(420,Math.max(272,width));setListWidth(bounded);localStorage.setItem('webui-chat-list-width',String(bounded))}
   const [query, setQuery] = useState('')
   const [view,setView] = useState<'chats'|'directory'>('chats')
   const [category,setCategory] = useState<ContactCategory|null>(null)
@@ -635,7 +642,7 @@ export function MessagesPanel({
   const [counts,setCounts] = useState<ContactCounts>()
   const directoryCache = useRef(new Map<string, {contacts:Contact[]; offset:number; hasMore:boolean}>())
   const directoryRevision = useRef(0)
-  const kind = view==='chats'?'all':category || 'all'
+  const kind = view==='chats'?(chatFilter==='group' || chatFilter==='contact'?chatFilter:'all'):category || 'all'
   const order = view==='directory'?'letter':undefined
   const [loading, setLoading] = useState(false)
   const [moreBusy, setMoreBusy] = useState(false)
@@ -1000,8 +1007,8 @@ export function MessagesPanel({
       token={token}
       contacts={contacts}
       themeSystem={themeSystem}
-      onSelectContact={contact => {selectContact(contact); setView('chats')}}
-      onSwitchView={next => {setView(next); if (focused) toggleFocus()}}
+      onSelectContact={contact => {ensureChatRef.current?.(); selectContact(contact); setView('chats')}}
+      onSwitchView={next => {ensureChatRef.current?.(); setView(next); if (focused) toggleFocus()}}
       onOpenSettings={onManage}
       onOpenPalette={() => setPaletteOpen(true)}
     />
@@ -1193,9 +1200,16 @@ export function MessagesPanel({
           <button
             type="button"
             onClick={() => setView('chats')}
-            className={cn('flex flex-col items-center gap-0.5 rounded-xl py-1 text-[11px]', view === 'chats' ? 'text-primary font-medium' : 'text-muted-foreground')}
+            className={cn('relative flex flex-col items-center gap-0.5 rounded-xl py-1 text-[11px]', view === 'chats' ? 'text-primary font-medium' : 'text-muted-foreground')}
           >
-            <MessageSquare className="size-4" />
+            <span className="relative">
+              <MessageSquare className="size-4" />
+              {totalUnread > 0 && (
+                <span className="absolute -right-2.5 -top-1.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-1 text-[9px] font-semibold tabular-nums text-primary-foreground">
+                  {totalUnread > 99 ? '99+' : totalUnread}
+                </span>
+              )}
+            </span>
             <span>聊天</span>
           </button>
           <button

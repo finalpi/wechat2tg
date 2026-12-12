@@ -2,6 +2,7 @@ use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEADLINE: u64 = 85000;
+const STALE_MS: u64 = 90000;
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -9,8 +10,8 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 
-#[derive(Default)]
 pub(super) struct PollHealth {
+    started_at: u64,
     start: Option<u64>,
     success: Option<u64>,
     failure: Option<u64>,
@@ -19,16 +20,30 @@ pub(super) struct PollHealth {
     failures: u32,
     running: bool,
 }
+
+impl Default for PollHealth {
+    fn default() -> Self {
+        Self {
+            started_at: now(),
+            start: None,
+            success: None,
+            failure: None,
+            error: None,
+            elapsed: None,
+            failures: 0,
+            running: false,
+        }
+    }
+}
+
 impl PollHealth {
     fn report(&self, time: u64) -> Value {
-        let stalled = self.running
-            && self
-                .start
-                .is_some_and(|t| time.saturating_sub(t) > DEADLINE);
-        let state = if stalled {
-            "stalled"
-        } else if self.failures > 0 {
+        let progress_at = self.success.unwrap_or(0).max(self.started_at);
+        let stalled = self.failures == 0 && time.saturating_sub(progress_at) >= STALE_MS;
+        let state = if self.failures > 0 {
             "retrying"
+        } else if stalled {
+            "stalled"
         } else if self.success.is_some() {
             "healthy"
         } else {
@@ -54,6 +69,9 @@ impl TelegramClient {
         let start = now();
         {
             let mut state = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            if state.started_at == 0 {
+                state.started_at = start;
+            }
             state.running = true;
             state.start = Some(start);
         }
@@ -94,12 +112,17 @@ impl TelegramClient {
 }
 #[test]
 fn reports_stalled_poll_without_exposing_errors() {
-    let mut h = PollHealth::default();
+    let mut h = PollHealth {
+        started_at: 1,
+        ..Default::default()
+    };
     assert_eq!(h.report(1)["state"], "starting");
     h.start = Some(1);
     h.running = true;
-    assert_eq!(h.report(85002)["state"], "stalled");
+    assert_eq!(h.report(90001)["state"], "stalled");
     h.running = false;
+    // Still stalled even when no request is in-flight if progress has exceeded 90s.
+    assert_eq!(h.report(90002)["state"], "stalled");
     h.failures = 1;
-    assert_eq!(h.report(85003)["state"], "retrying");
+    assert_eq!(h.report(90003)["state"], "retrying");
 }

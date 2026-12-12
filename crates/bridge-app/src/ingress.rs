@@ -55,16 +55,16 @@ async fn deliver(b: Arc<Bridge>, u: TgUpdate) -> Result<()> {
         return Ok(());
     }
     if let Some(m) = u.message {
-        b.handle_telegram_message(m).await;
+        Box::pin(b.handle_telegram_message(m)).await;
     }
     if let Some(cb) = u.callback_query {
-        b.handle_callback_query(cb).await;
+        Box::pin(b.handle_callback_query(cb)).await;
     }
     if let Some(iq) = u.inline_query {
-        b.handle_inline_query(iq).await;
+        Box::pin(b.handle_inline_query(iq)).await;
     }
     if let Some(reaction) = u.message_reaction {
-        b.handle_sticker_reaction(reaction).await;
+        Box::pin(b.handle_sticker_reaction(reaction)).await;
     }
     if action {
         b.store.complete_send(&key, "done").await?;

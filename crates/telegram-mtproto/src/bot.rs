@@ -306,13 +306,15 @@ impl BotMtprotoClient {
 
         let mut topic = None;
         if let Some(owner) = sticker_owner {
+            let trusted_sender = msg
+                .sender_id()
+                .and_then(|id| id.bot_api_dialog_id())
+                .is_some_and(|id| id == owner || id == self.bot_id)
+                || (msg.outgoing() && chat_id == owner);
             if owner <= 0
                 || msg.id() != message_id
                 || msg.peer_id().bot_api_dialog_id() != Some(chat_id)
-                || !msg
-                    .sender_id()
-                    .and_then(|id| id.bot_api_dialog_id())
-                    .is_some_and(|id| id == owner || id == self.bot_id)
+                || !trusted_sender
             {
                 bail!("untrusted historical media");
             }
@@ -365,6 +367,14 @@ impl BotMtprotoClient {
         };
 
         if sticker_owner.is_some()
+            && mime_type.as_deref() == Some("application/x-tgsticker")
+        {
+            if let Some(tid) = topic {
+                bail!("tgs_unsupported:topic={tid}");
+            }
+            bail!("tgs_unsupported");
+        }
+        if sticker_owner.is_some()
             && !is_photo
             && !is_animated
             && !matches!(
@@ -372,6 +382,9 @@ impl BotMtprotoClient {
                 Some("image/jpeg" | "image/png" | "image/webp" | "image/gif" | "video/webm")
             )
         {
+            if let Some(tid) = topic {
+                bail!("not a sticker:topic={tid}");
+            }
             bail!("not a sticker");
         }
         let media = msg
@@ -386,6 +399,9 @@ impl BotMtprotoClient {
             .map_err(|e| anyhow!("MTProto download chunk failed: {e}"))?
         {
             if sticker_owner.is_some() && bytes.len() + chunk.len() > 20 * 1024 * 1024 {
+                if let Some(tid) = topic {
+                    bail!("sticker too large:topic={tid}");
+                }
                 bail!("sticker too large");
             }
             bytes.extend_from_slice(&chunk);
@@ -435,6 +451,38 @@ impl BotMtprotoClient {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub async fn send_large_file_checked(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i32>,
+        reply_to_msg_id: Option<i32>,
+        file_name: &str,
+        bytes: Vec<u8>,
+        caption_html: Option<&str>,
+        fallback_caption_html: Option<&str>,
+        as_photo: bool,
+    ) -> Result<(i32, bool)> {
+        let size = bytes.len();
+        self.send_large_stream_checked(
+            chat_id,
+            topic_id,
+            reply_to_msg_id,
+            file_name,
+            Cursor::new(bytes),
+            size,
+            caption_html,
+            fallback_caption_html,
+            as_photo,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_large_stream<S: tokio::io::AsyncRead + Unpin>(
         &self,
         chat_id: i64,
@@ -446,21 +494,25 @@ impl BotMtprotoClient {
         caption_html: Option<&str>,
         as_photo: bool,
     ) -> Result<i32> {
-        self.send_large_stream_with_video_meta(
-            chat_id,
-            topic_id,
-            reply_to_msg_id,
-            file_name,
-            cursor,
-            size,
-            caption_html,
-            as_photo,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
+        let (msg_id, _) = self
+            .send_large_stream_checked(
+                chat_id,
+                topic_id,
+                reply_to_msg_id,
+                file_name,
+                cursor,
+                size,
+                caption_html,
+                None,
+                as_photo,
+                false,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        Ok(msg_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -470,7 +522,7 @@ impl BotMtprotoClient {
         topic_id: Option<i32>,
         reply_to_msg_id: Option<i32>,
         file_name: &str,
-        mut cursor: S,
+        cursor: S,
         size: usize,
         caption_html: Option<&str>,
         as_photo: bool,
@@ -479,6 +531,48 @@ impl BotMtprotoClient {
         height: Option<u32>,
         thumb_jpeg: Option<Vec<u8>>,
     ) -> Result<i32> {
+        let (msg_id, _) = self
+            .send_large_stream_checked(
+                chat_id,
+                topic_id,
+                reply_to_msg_id,
+                file_name,
+                cursor,
+                size,
+                caption_html,
+                None,
+                as_photo,
+                true,
+                duration_sec,
+                width,
+                height,
+                thumb_jpeg,
+            )
+            .await?;
+        Ok(msg_id)
+    }
+
+    /// Uploads and sends a large media/document stream via Bot MTProto, downgrading `<tg-emoji>`
+    /// captions to `fallback_caption_html` on both RPC rejection and silent `missingEntities`
+    /// stripping. Returns `(message_id, custom_emoji_rejected_or_stripped)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_large_stream_checked<S: tokio::io::AsyncRead + Unpin>(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i32>,
+        reply_to_msg_id: Option<i32>,
+        file_name: &str,
+        mut cursor: S,
+        size: usize,
+        caption_html: Option<&str>,
+        fallback_caption_html: Option<&str>,
+        as_photo: bool,
+        as_video: bool,
+        duration_sec: Option<u32>,
+        width: Option<u32>,
+        height: Option<u32>,
+        thumb_jpeg: Option<Vec<u8>>,
+    ) -> Result<(i32, bool)> {
         let peer = self.resolve_peer_ref(chat_id).await?;
         let safe_name = file_name
             .rsplit(['/', '\\'])
@@ -494,7 +588,12 @@ impl BotMtprotoClient {
             .map_err(|e| anyhow!("MTProto upload_stream failed: {e}"))?;
 
         let mime = guess_mime(&safe_name);
-        let is_video = mime.starts_with("video/");
+        // Only treat uploads as streaming video when caller explicitly requested video
+        // (matching `v6`: `forceDocument: !isStreamingVideo`), never turning large `.mp4`
+        // file attachments into `0x0 / 0:00` streaming video widgets.
+        let is_video = as_video;
+        // Photos > 5 MiB must be uploaded as forced documents (matching `v6:TelegramApiMessageSender.ts:165-168`).
+        let is_photo = as_photo && size <= 5 * 1024 * 1024;
         let uploaded_thumb = if is_video
             && let Some(tb) = thumb_jpeg.filter(|b| !b.is_empty() && b.len() <= 200 * 1024)
         {
@@ -508,7 +607,7 @@ impl BotMtprotoClient {
             None
         };
 
-        let media = if as_photo && size <= 5 * 1024 * 1024 {
+        let media = if is_photo {
             tl::enums::InputMedia::UploadedPhoto(tl::types::InputMediaUploadedPhoto {
                 spoiler: false,
                 live_photo: false,
@@ -540,7 +639,7 @@ impl BotMtprotoClient {
             }
             tl::enums::InputMedia::UploadedDocument(tl::types::InputMediaUploadedDocument {
                 nosound_video: false,
-                force_file: !as_photo && !is_video,
+                force_file: !is_photo && !is_video,
                 spoiler: false,
                 file: uploaded.raw,
                 thumb: uploaded_thumb,
@@ -555,11 +654,15 @@ impl BotMtprotoClient {
 
         let (message, entities) = match caption_html.filter(|s| !s.is_empty()) {
             Some(html) => {
-                let (plain, ents) = parse_html_message(html);
+                let (plain, ents) = parse_caption_html_with_custom_emoji(html);
                 (plain, if ents.is_empty() { None } else { Some(ents) })
             }
             None => (String::new(), None),
         };
+        let has_custom_emoji = entities.as_ref().is_some_and(|list| {
+            list.iter()
+                .any(|e| matches!(e, tl::enums::MessageEntity::CustomEmoji(_)))
+        });
 
         let reply_to = match (topic_id, reply_to_msg_id) {
             (Some(top), Some(reply)) => Some(tl::enums::InputReplyTo::Message(
@@ -608,7 +711,8 @@ impl BotMtprotoClient {
         };
 
         let random_id = generate_random_i64();
-        let updates = self
+        let peer_tl: tl::enums::InputPeer = peer.into();
+        let first_res = self
             .client
             .invoke(&tl::functions::messages::SendMedia {
                 silent: false,
@@ -616,15 +720,15 @@ impl BotMtprotoClient {
                 clear_draft: false,
                 noforwards: false,
                 update_stickersets_order: false,
-                invert_media: !message.is_empty() && (as_photo || is_video),
+                invert_media: !message.is_empty() && (is_photo || is_video),
                 allow_paid_floodskip: false,
-                peer: peer.into(),
-                reply_to,
-                media,
-                message,
+                peer: peer_tl.clone(),
+                reply_to: reply_to.clone(),
+                media: media.clone(),
+                message: message.clone(),
                 random_id,
                 reply_markup: None,
-                entities,
+                entities: entities.clone(),
                 schedule_date: None,
                 schedule_repeat_period: None,
                 send_as: None,
@@ -633,11 +737,100 @@ impl BotMtprotoClient {
                 allow_paid_stars: None,
                 suggested_post: None,
             })
-            .await
-            .map_err(|e| anyhow!("MTProto messages.sendMedia failed: {e}"))?;
+            .await;
 
-        extract_sent_msg_id(&updates, random_id)
-            .ok_or_else(|| anyhow!("MTProto sendMedia returned no message id"))
+        let build_fallback = |fb_html: Option<&str>,
+                              orig_msg: &str,
+                              orig_ents: &Option<Vec<tl::enums::MessageEntity>>|
+         -> (String, Option<Vec<tl::enums::MessageEntity>>) {
+            if let Some(html) = fb_html.filter(|s| !s.is_empty()) {
+                let (plain, ents) = parse_caption_html_with_custom_emoji(html);
+                let ents: Vec<tl::enums::MessageEntity> = ents
+                    .into_iter()
+                    .filter(|e| !matches!(e, tl::enums::MessageEntity::CustomEmoji(_)))
+                    .collect();
+                (plain, (!ents.is_empty()).then_some(ents))
+            } else {
+                let stripped = orig_ents.as_ref().map(|list| {
+                    list.iter()
+                        .filter(|e| !matches!(e, tl::enums::MessageEntity::CustomEmoji(_)))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                });
+                (orig_msg.to_string(), stripped.filter(|v| !v.is_empty()))
+            }
+        };
+
+        let (updates, used_random_id, mut emoji_stripped) = match first_res {
+            Ok(u) => (u, random_id, false),
+            Err(err)
+                if has_custom_emoji && is_mtproto_custom_emoji_rejected(&err.to_string()) =>
+            {
+                // Reuse the already-uploaded `media` with fallback HTML (`[alias]` / `.webp` links)
+                // instead of keeping raw surrogate glyphs (`v6:TelegramPresentation.ts:60`).
+                let (fb_message, fb_entities) =
+                    build_fallback(fallback_caption_html, &message, &entities);
+                let retry_id = generate_random_i64();
+                let u = self
+                    .client
+                    .invoke(&tl::functions::messages::SendMedia {
+                        silent: false,
+                        background: false,
+                        clear_draft: false,
+                        noforwards: false,
+                        update_stickersets_order: false,
+                        invert_media: !fb_message.is_empty() && (is_photo || is_video),
+                        allow_paid_floodskip: false,
+                        peer: peer_tl.clone(),
+                        reply_to,
+                        media,
+                        message: fb_message,
+                        random_id: retry_id,
+                        reply_markup: None,
+                        entities: fb_entities,
+                        schedule_date: None,
+                        schedule_repeat_period: None,
+                        send_as: None,
+                        quick_reply_shortcut: None,
+                        effect: None,
+                        allow_paid_stars: None,
+                        suggested_post: None,
+                    })
+                    .await
+                    .map_err(|e| anyhow!("MTProto messages.sendMedia fallback failed: {e}"))?;
+                (u, retry_id, true)
+            }
+            Err(e) => return Err(anyhow!("MTProto messages.sendMedia failed: {e}")),
+        };
+
+        let msg_id = extract_sent_msg_id(&updates, used_random_id)
+            .ok_or_else(|| anyhow!("MTProto sendMedia returned no message id"))?;
+        // Detect silent Telegram `missingEntities` stripping on `200 OK` and immediately edit
+        // the caption to readable `[alias]` / `.webp` fallback HTML (`v6:TelegramBotClient.ts:873`).
+        if has_custom_emoji && !emoji_stripped && !updates_preserved_custom_emoji(&updates, msg_id) {
+            emoji_stripped = true;
+            if let Some(fb_html) = fallback_caption_html.filter(|s| !s.is_empty()) {
+                let (fb_message, fb_entities) = build_fallback(Some(fb_html), &message, &entities);
+                let _ = self
+                    .client
+                    .invoke(&tl::functions::messages::EditMessage {
+                        no_webpage: true,
+                        invert_media: !fb_message.is_empty() && (is_photo || is_video),
+                        peer: peer_tl,
+                        id: msg_id,
+                        message: Some(fb_message),
+                        media: None,
+                        reply_markup: None,
+                        entities: fb_entities,
+                        schedule_date: None,
+                        schedule_repeat_period: None,
+                        quick_reply_shortcut_id: None,
+                        rich_message: None,
+                    })
+                    .await;
+            }
+        }
+        Ok((msg_id, emoji_stripped))
     }
 
     pub async fn delete_messages(&self, chat_id: i64, msg_ids: &[i32]) -> Result<()> {
@@ -694,10 +887,220 @@ pub(crate) fn extract_sent_msg_id(updates: &tl::enums::Updates, random_id: i64) 
     None
 }
 
+/// Returns `true` when the `Updates` response for `msg_id` preserved at least one
+/// `MessageEntity::CustomEmoji` (or when Telegram returned a short update without message entities
+/// so we cannot prove stripping).
+fn updates_preserved_custom_emoji(updates: &tl::enums::Updates, msg_id: i32) -> bool {
+    let list = match updates {
+        tl::enums::Updates::Updates(u) => &u.updates,
+        tl::enums::Updates::Combined(u) => &u.updates,
+        _ => return true,
+    };
+    let mut saw_message = false;
+    for upd in list {
+        let msg = match upd {
+            tl::enums::Update::NewMessage(m) => Some(&m.message),
+            tl::enums::Update::NewChannelMessage(m) => Some(&m.message),
+            _ => None,
+        };
+        if let Some(tl::enums::Message::Message(inner)) = msg
+            && inner.id == msg_id
+        {
+            saw_message = true;
+            if inner.entities.as_ref().is_some_and(|ents| {
+                ents.iter()
+                    .any(|e| matches!(e, tl::enums::MessageEntity::CustomEmoji(_)))
+            }) {
+                return true;
+            }
+        }
+    }
+    !saw_message
+}
+
 pub(crate) fn generate_random_i64() -> i64 {
     let bytes = uuid::Uuid::new_v4();
     let arr: [u8; 8] = bytes.as_bytes()[..8].try_into().unwrap_or([0; 8]);
     i64::from_le_bytes(arr)
+}
+
+fn parse_caption_html_with_custom_emoji(html: &str) -> (String, Vec<tl::enums::MessageEntity>) {
+    // 1. Unwrap `<tg-time ...>inner</tg-time>` into its human-readable fallback text.
+    let unwrapped = unwrap_tg_time_tags(html);
+    // 2. Replace `<tg-emoji emoji-id="ID">fallback</tg-emoji>` with unique PUA placeholders so
+    // `grammers_client::parsers::parse_html_message` preserves all surrounding HTML entities.
+    let mut tokens: Vec<(String, i64, String)> = Vec::new();
+    let mut rewritten = String::with_capacity(unwrapped.len());
+    let mut rest = unwrapped.as_str();
+    while let Some(start) = rest.find("<tg-emoji") {
+        rewritten.push_str(&rest[..start]);
+        let after_open = &rest[start + "<tg-emoji".len()..];
+        let Some(gt) = after_open.find('>') else {
+            rewritten.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let attrs = &after_open[..gt];
+        let after_tag = &after_open[gt + 1..];
+        let Some(close) = after_tag.find("</tg-emoji>") else {
+            rewritten.push_str(&rest[start..start + "<tg-emoji".len() + gt + 1]);
+            rest = after_tag;
+            continue;
+        };
+        let inner = &after_tag[..close];
+        let doc_id = extract_attr_digits(attrs, "emoji-id");
+        if let Some(id) = doc_id
+            && !inner.is_empty()
+        {
+            let marker = format!("\u{E000}TGE{}\u{E001}", tokens.len());
+            rewritten.push_str(&marker);
+            tokens.push((marker, id, decode_basic_html(inner)));
+        } else {
+            rewritten.push_str(inner);
+        }
+        rest = &after_tag[close + "</tg-emoji>".len()..];
+    }
+    rewritten.push_str(rest);
+
+    let (mut plain, mut entities) = parse_html_message(&rewritten);
+    if tokens.is_empty() {
+        return (plain, entities);
+    }
+
+    for (marker, document_id, fallback) in tokens {
+        let Some(byte_pos) = plain.find(&marker) else {
+            continue;
+        };
+        let pos_u16 = plain[..byte_pos].encode_utf16().count() as i32;
+        let marker_u16 = marker.encode_utf16().count() as i32;
+        let fallback_u16 = fallback.encode_utf16().count() as i32;
+        let delta = fallback_u16 - marker_u16;
+        plain.replace_range(byte_pos..byte_pos + marker.len(), &fallback);
+        if delta != 0 {
+            for ent in &mut entities {
+                if let Some((off, len)) = entity_span_mut(ent) {
+                    if *off >= pos_u16 + marker_u16 {
+                        *off += delta;
+                    } else if *off <= pos_u16 && *off + *len >= pos_u16 + marker_u16 {
+                        *len += delta;
+                    }
+                }
+            }
+        }
+        entities.push(tl::enums::MessageEntity::CustomEmoji(
+            tl::types::MessageEntityCustomEmoji {
+                offset: pos_u16,
+                length: fallback_u16,
+                document_id,
+            },
+        ));
+    }
+    entities.sort_by_key(entity_offset);
+    (plain, entities)
+}
+
+fn unwrap_tg_time_tags(input: &str) -> String {
+    if !input.contains("<tg-time") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<tg-time") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<tg-time".len()..];
+        let Some(gt) = after.find('>') else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let body = &after[gt + 1..];
+        if let Some(close) = body.find("</tg-time>") {
+            out.push_str(&body[..close]);
+            rest = &body[close + "</tg-time>".len()..];
+        } else {
+            out.push_str(body);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_attr_digits(attrs: &str, name: &str) -> Option<i64> {
+    let needle = format!("{name}=");
+    let pos = attrs.find(&needle)?;
+    let val = &attrs[pos + needle.len()..];
+    let mut chars = val.chars();
+    let quote = chars.next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let digits: String = chars.take_while(|&c| c != quote).collect();
+    digits.parse::<i64>().ok()
+}
+
+fn decode_basic_html(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+fn entity_span_mut(ent: &mut tl::enums::MessageEntity) -> Option<(&mut i32, &mut i32)> {
+    Some(match ent {
+        tl::enums::MessageEntity::Unknown(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Mention(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Hashtag(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::BotCommand(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Url(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Email(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Bold(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Italic(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Code(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Pre(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::TextUrl(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::MentionName(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::InputMessageEntityMentionName(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Phone(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Cashtag(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Underline(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Strike(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::BankCard(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Spoiler(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::CustomEmoji(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::Blockquote(e) => (&mut e.offset, &mut e.length),
+        tl::enums::MessageEntity::FormattedDate(e) => (&mut e.offset, &mut e.length),
+        _ => return None,
+    })
+}
+
+fn entity_offset(ent: &tl::enums::MessageEntity) -> i32 {
+    match ent {
+        tl::enums::MessageEntity::Unknown(e) => e.offset,
+        tl::enums::MessageEntity::Mention(e) => e.offset,
+        tl::enums::MessageEntity::Hashtag(e) => e.offset,
+        tl::enums::MessageEntity::BotCommand(e) => e.offset,
+        tl::enums::MessageEntity::Url(e) => e.offset,
+        tl::enums::MessageEntity::Email(e) => e.offset,
+        tl::enums::MessageEntity::Bold(e) => e.offset,
+        tl::enums::MessageEntity::Italic(e) => e.offset,
+        tl::enums::MessageEntity::Code(e) => e.offset,
+        tl::enums::MessageEntity::Pre(e) => e.offset,
+        tl::enums::MessageEntity::TextUrl(e) => e.offset,
+        tl::enums::MessageEntity::MentionName(e) => e.offset,
+        tl::enums::MessageEntity::InputMessageEntityMentionName(e) => e.offset,
+        tl::enums::MessageEntity::Phone(e) => e.offset,
+        tl::enums::MessageEntity::Cashtag(e) => e.offset,
+        tl::enums::MessageEntity::Underline(e) => e.offset,
+        tl::enums::MessageEntity::Strike(e) => e.offset,
+        tl::enums::MessageEntity::BankCard(e) => e.offset,
+        tl::enums::MessageEntity::Spoiler(e) => e.offset,
+        tl::enums::MessageEntity::CustomEmoji(e) => e.offset,
+        tl::enums::MessageEntity::Blockquote(e) => e.offset,
+        tl::enums::MessageEntity::FormattedDate(e) => e.offset,
+        _ => i32::MAX,
+    }
 }
 
 fn guess_mime(name: &str) -> &'static str {
@@ -723,4 +1126,13 @@ fn guess_mime(name: &str) -> &'static str {
     } else {
         "application/octet-stream"
     }
+}
+
+fn is_mtproto_custom_emoji_rejected(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("premium_account_required")
+        || lower.contains("custom_emoji_not_allowed")
+        || lower.contains("custom_emoji_invalid")
+        || lower.contains("document_invalid")
+        || lower.contains("custom emoji")
 }

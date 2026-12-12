@@ -34,6 +34,8 @@ pub struct TgChat {
     pub kind: String,
     pub title: Option<String>,
     pub is_forum: Option<bool>,
+    #[serde(default)]
+    pub custom_emoji_sticker_set_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -436,6 +438,10 @@ impl InlineButton {
     }
 
     pub fn to_telegram_json(&self) -> Option<Value> {
+        self.to_telegram_json_with_style(true)
+    }
+
+    pub fn to_telegram_json_with_style(&self, allow_style: bool) -> Option<Value> {
         if self.text.trim().is_empty() {
             return None;
         }
@@ -466,7 +472,9 @@ impl InlineButton {
                 json!({ "text": text, "switch_inline_query_current_chat": q })
             }
         };
-        if let Some(style) = &self.style {
+        if allow_style
+            && let Some(style) = &self.style
+        {
             obj["style"] = json!(style);
         }
         Some(obj)
@@ -486,10 +494,18 @@ impl InlineKeyboardMarkup {
     }
 
     pub fn to_telegram_json(&self) -> Option<Value> {
+        self.to_telegram_json_with_style(true)
+    }
+
+    pub fn to_telegram_json_with_style(&self, allow_style: bool) -> Option<Value> {
         let rows: Vec<Vec<Value>> = self
             .rows
             .iter()
-            .map(|row| row.iter().filter_map(InlineButton::to_telegram_json).collect())
+            .map(|row| {
+                row.iter()
+                    .filter_map(|b| b.to_telegram_json_with_style(allow_style))
+                    .collect()
+            })
             .filter(|r: &Vec<Value>| !r.is_empty())
             .collect();
         if rows.is_empty() {

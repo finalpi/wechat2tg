@@ -95,12 +95,20 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
       setEditorSelection(root, Math.min(selection.start, props.value.length))
       return
     }
-    caret.current = selection
+    let nextValue = value
+    let nextStart = selection.start
+    let nextEnd = selection.end
     if (editorHasPlainEmoji(root)) {
       renderEditor(root, value)
-      setEditorSelection(root, selection.start, selection.end)
+      const canonical = editorText(root)
+      const delta = canonical.length - value.length
+      nextValue = canonical
+      nextStart = Math.max(0, Math.min(canonical.length, selection.start + delta))
+      nextEnd = Math.max(nextStart, Math.min(canonical.length, selection.end + delta))
+      setEditorSelection(root, nextStart, nextEnd)
     }
-    props.onChange(value, selection.start, selection.end)
+    caret.current = {start: nextStart, end: nextEnd}
+    props.onChange(nextValue, nextStart, nextEnd)
   }
   // Keep contentEditable permanently true: toggling contentEditable false->true during send
   // tears down the Windows TSF/IME context in Chromium, causing the next typed key to bypass

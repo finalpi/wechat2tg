@@ -70,9 +70,42 @@ impl Bridge {
         attachment_id: Option<String>,
         receipt: &SendReceipt,
     ) {
+        self.journal_telegram_with_failure(
+            binding,
+            mid,
+            account,
+            part,
+            kind,
+            body,
+            attachment_id,
+            receipt,
+            false,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn journal_telegram_with_failure(
+        &self,
+        binding: &Binding,
+        mid: i64,
+        account: &str,
+        part: &str,
+        kind: &str,
+        body: &str,
+        attachment_id: Option<String>,
+        receipt: &SendReceipt,
+        definite_failed: bool,
+    ) {
         let id = receipt.new_msg_id.trim();
         let confirmed = id.parse::<u64>().is_ok_and(|n| n != 0);
-        let status = if confirmed { "submitted" } else { "unknown" };
+        let status = if confirmed {
+            "submitted"
+        } else if definite_failed {
+            "failed"
+        } else {
+            "unknown"
+        };
         let timestamp = if receipt.create_time > 0 {
             receipt.create_time
         } else {
@@ -280,6 +313,8 @@ impl Bridge {
         };
         match send_res {
             Ok(receipt) => {
+                let confirmed = receipt.new_msg_id.parse::<u64>().is_ok_and(|id| id > 0);
+                crate::notify::wechat_delivery(confirmed);
                 self.journal_telegram(
                     binding,
                     m.message_id,
@@ -292,8 +327,10 @@ impl Bridge {
                 )
                 .await
             }
-            Err(_) => {
-                self.journal_telegram(
+            Err(err) => {
+                crate::notify::wechat_delivery(false);
+                let definite_fail = crate::bridge::is_definite_wechat_send_rejection(&err);
+                self.journal_telegram_with_failure(
                     binding,
                     m.message_id,
                     account,
@@ -302,13 +339,22 @@ impl Bridge {
                     &text,
                     None,
                     &SendReceipt::default(),
+                    definite_fail,
                 )
                 .await;
+                let notice = if definite_fail {
+                    format!(
+                        "❌ 附件说明发送失败：{}",
+                        bridge_core::escape_html(&err.to_string())
+                    )
+                } else {
+                    "附件说明的发送结果未确认，请在微信核对，避免重复发送。".to_string()
+                };
                 let _ = self
                     .tg
                     .send_message(
                         m.chat.id,
-                        "附件说明的发送结果未确认，请在微信核对，避免重复发送。",
+                        &notice,
                         &SendOptions {
                             topic_id: m.message_thread_id,
                             reply_to_message_id: Some(m.message_id),

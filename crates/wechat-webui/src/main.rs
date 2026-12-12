@@ -43,7 +43,30 @@ async fn main() -> Result<()> {
             format!("sqlite://{dir}/wechat2tg.db?mode=rwc")
         });
 
+    let is_token_cli = std::env::args().any(|arg| arg == "--webui-token");
+    let (_prelocked_sqlite, _handoff_outcome) = if !is_token_cli {
+        bridge_storage::handoff::prepare_sqlite_auto_handoff(&database_url, None, None).await?
+    } else {
+        (None, bridge_storage::handoff::HandoffOutcome::NotApplicable)
+    };
+    let _sqlite_lock = if !is_token_cli
+        && _prelocked_sqlite.is_none()
+        && database_url.trim().starts_with("sqlite:")
+    {
+        let p = bridge_storage::sqlite_path(&database_url)?;
+        if p.as_os_str() != ":memory:" {
+            Some(bridge_storage::handoff::acquire_sqlite_consumer_lock(&p)?)
+        } else {
+            None
+        }
+    } else {
+        _prelocked_sqlite
+    };
     let store = bridge_storage::connect(&database_url).await?;
+    if !is_token_cli {
+        bridge_storage::handoff::mark_rs_active(&database_url)?;
+        let _ = bridge_webui::migrate_legacy_message_templates(store.as_ref()).await;
+    }
     let saved = bridge_webui::v6_environment(store.as_ref()).await?;
     let option = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
     if option("WEBUI_ENABLED").is_some_and(|v| matches!(v.as_str(), "false" | "0" | "off")) {
@@ -101,8 +124,9 @@ async fn main() -> Result<()> {
 
     // Zero-rescan WeChat session attach (discovers existing session or legacy v6 wxid
     // and verifies inner `BaseResponse.ret == 0` via `heartbeat_alive`).
-    let candidate_wxid = match store.get_session().await? {
-        Some(s) => Some(s.wxid),
+    let existing_session = store.get_session().await?;
+    let candidate_wxid = match existing_session.as_ref() {
+        Some(s) => Some(s.wxid.clone()),
         None => std::env::var("WX_WXID")
             .ok()
             .filter(|s| !s.trim().is_empty()),
@@ -124,10 +148,14 @@ async fn main() -> Result<()> {
             .or_else(|| option("DEVICE_TYPE"))
             .or_else(|| saved.get("DEVICE_TYPE").cloned())
             .unwrap_or_else(|| "ipad".into());
+        let nickname = existing_session
+            .filter(|s| s.wxid == wxid)
+            .map(|s| s.nickname)
+            .unwrap_or_default();
         let _ = store
             .save_session(&bridge_core::AccountSession {
                 wxid: wxid.clone(),
-                nickname: String::new(),
+                nickname,
                 device_type,
                 device_id: dev_id,
                 device_name: dev_name,

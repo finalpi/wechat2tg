@@ -138,6 +138,23 @@ impl TelegramBridgePort for AttachedTelegramPort {
             .await)
     }
 
+    async fn mark_revoked_status(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        message_id: i64,
+    ) -> &'static str {
+        match self
+            .tg
+            .mark_revoked_in_topic_result(chat_id, topic_id, message_id, None)
+            .await
+        {
+            Ok(()) => "synced",
+            Err(err) if err.delivery_uncertain() => "unknown",
+            Err(_) => "failed",
+        }
+    }
+
     async fn ensure_binding_for_wxid(&self, wxid: &str) -> Result<Option<bridge_core::Binding>> {
         let Some(bridge) = self.bridge.get() else {
             return Ok(None);
@@ -408,7 +425,30 @@ async fn run_standalone_webui() -> Result<()> {
         .init();
 
     let database_url = config::database_url();
+    let is_token_cli = std::env::args().any(|arg| arg == "--webui-token");
+    let (prelocked_sqlite, _handoff_outcome) = if !is_token_cli {
+        bridge_storage::handoff::prepare_sqlite_auto_handoff(&database_url, None, None).await?
+    } else {
+        (None, bridge_storage::handoff::HandoffOutcome::NotApplicable)
+    };
+    let _sqlite_lock = if !is_token_cli
+        && prelocked_sqlite.is_none()
+        && database_url.trim().starts_with("sqlite:")
+    {
+        let p = bridge_storage::sqlite_path(&database_url)?;
+        if p.as_os_str() != ":memory:" {
+            Some(bridge_storage::handoff::acquire_sqlite_consumer_lock(&p)?)
+        } else {
+            None
+        }
+    } else {
+        prelocked_sqlite
+    };
     let store = bridge_storage::connect(&database_url).await?;
+    if !is_token_cli {
+        bridge_storage::handoff::mark_rs_active(&database_url)?;
+        let _ = bridge_webui::migrate_legacy_message_templates(store.as_ref()).await;
+    }
     let saved = bridge_webui::v6_environment(store.as_ref()).await?;
     let option = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
     if option("WEBUI_ENABLED").is_some_and(|v| {
@@ -537,6 +577,7 @@ fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
         .build()?;
     if bin_name == "wechat-webui" {
         rt.block_on(run_standalone_webui())
@@ -661,18 +702,35 @@ async fn run_bridge() -> Result<()> {
             "WX_WXID differs from the account in storage"
         );
     }
-    let _consumer = if cfg.tg_enabled {
-        Some(
-            consumer::Consumer::acquire_with_sqlite_lock(
-                &database_url,
-                store.clone(),
-                prelocked_sqlite,
-            )
-            .await?,
+    let (_consumer, _standalone_lock) = if cfg.tg_enabled {
+        (
+            Some(
+                consumer::Consumer::acquire_with_sqlite_lock(
+                    &database_url,
+                    store.clone(),
+                    prelocked_sqlite,
+                )
+                .await?,
+            ),
+            None,
         )
+    } else if !explicit_viewer {
+        let lock = match prelocked_sqlite {
+            Some(f) => Some(f),
+            None if database_url.trim().starts_with("sqlite:") => {
+                let p = bridge_storage::sqlite_path(&database_url)?;
+                if p.as_os_str() != ":memory:" {
+                    Some(bridge_storage::handoff::acquire_sqlite_consumer_lock(&p)?)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        (None, lock)
     } else {
         drop(prelocked_sqlite);
-        None
+        (None, None)
     };
     if !explicit_viewer {
         bridge_storage::handoff::mark_rs_active(&database_url)?;
@@ -686,8 +744,8 @@ async fn run_bridge() -> Result<()> {
     if cfg.forum_override.is_some() {
         cfg.official_account_forum_enabled = false;
     }
-    // A viewer may open the database concurrently; only a receiver owns recovery.
-    if cfg.tg_enabled || std::env::var_os("V6_SQLITE_DIR").is_some() {
+    // A viewer may open the database concurrently; only a receiver or lock-holding writer owns recovery.
+    if cfg.tg_enabled || _standalone_lock.is_some() || std::env::var_os("V6_SQLITE_DIR").is_some() {
         let summary = store.import_v6_for_mode(&forum_mode).await?;
         if summary.bind_group_imported
             + summary.chat_topic_imported
@@ -746,7 +804,9 @@ async fn run_bridge() -> Result<()> {
         "BOT_TOKEN does not match the bot associated with this database"
     );
     // Ensure default bot avatar on startup when the bot currently has no profile photo (`v6` parity).
+    // Prefer runtime static file if present, falling back to the bundled 512px PNG so custom CWDs still work.
     {
+        const DEFAULT_BOT_AVATAR_PNG: &[u8] = include_bytes!("../assets/icon-512.png");
         let tg_bg = tg.clone();
         let bid = me.id;
         let avatar_path = cfg
@@ -764,15 +824,17 @@ async fn run_bridge() -> Result<()> {
                 .map(std::path::PathBuf::from)
                 .find(|p| p.is_file())
             });
-        if let Some(path) = avatar_path {
-            tokio::spawn(async move {
-                if let Ok(bytes) = tokio::fs::read(&path).await
-                    && tg_bg.ensure_default_bot_avatar(bid, bytes).await
-                {
-                    info!(bot_id = bid, "installed default Telegram Bot profile photo");
-                }
-            });
-        }
+        tokio::spawn(async move {
+            let bytes = match avatar_path {
+                Some(path) => tokio::fs::read(&path)
+                    .await
+                    .unwrap_or_else(|_| DEFAULT_BOT_AVATAR_PNG.to_vec()),
+                None => DEFAULT_BOT_AVATAR_PNG.to_vec(),
+            };
+            if !bytes.is_empty() && tg_bg.ensure_default_bot_avatar(bid, bytes).await {
+                info!(bot_id = bid, "installed default Telegram Bot profile photo");
+            }
+        });
     }
     let reset_count = store.reset_inflight_outbox().await?;
     if reset_count > 0 {
@@ -1108,12 +1170,12 @@ async fn run_bridge() -> Result<()> {
                     .unwrap_or(7);
                 if (1..=36500).contains(&days) {
                     let cutoff = chrono::Utc::now().timestamp() - days * 86400;
-                    // Prune only bridge outbox/link/reservation rows; preserve WebUI inbox & media (`v6` parity).
-                    match daily.store.prune_outbox(cutoff).await {
-                        Ok(_) => {
-                            prune_orphaned_media_files(daily.store.as_ref(), cutoff).await;
-                        }
-                        Err(e) => warn!(%e, "history retention failed"),
+                    // Prune bridge outbox, link mappings & finalized reservations; preserve WebUI inbox (`v6` parity).
+                    if let Err(e) = daily.store.prune_outbox(cutoff).await {
+                        warn!(%e, "daily outbox retention failed");
+                    }
+                    if let Err(e) = daily.store.prune_links_and_reservations(cutoff).await {
+                        warn!(%e, "history retention failed");
                     }
                 }
             }
@@ -1166,39 +1228,6 @@ async fn run_bridge() -> Result<()> {
     polling.abort();
     info!("received shutdown signal, exiting cleanly");
     Ok(())
-}
-
-async fn prune_orphaned_media_files(store: &dyn BridgeStore, cutoff_secs: i64) {
-    let Ok(referenced) = store.referenced_attachment_ids().await else {
-        return;
-    };
-    let media_dir = config::storage_root().join("webui-media");
-    let Ok(mut dir) = tokio::fs::read_dir(&media_dir).await else {
-        return;
-    };
-    while let Ok(Some(entry)) = dir.next_entry().await {
-        let Ok(file_name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if referenced.contains(&file_name) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata().await else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let modified_secs = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(i64::MAX);
-        if modified_secs < cutoff_secs {
-            let _ = tokio::fs::remove_file(entry.path()).await;
-        }
-    }
 }
 
 async fn shutdown() -> std::io::Result<()> {

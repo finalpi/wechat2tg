@@ -8,11 +8,12 @@ mod v6_api;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path as AxumPath, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, put};
+use axum::routing::{delete, get};
 use axum::{Json, Router};
 use bridge_automation::AutomationEngine;
 use bridge_core::{BlacklistEntry, BotRuntimeConfig, InboxMessage};
@@ -30,6 +31,40 @@ use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast};
 use tracing::{debug, info, warn};
 use wechat_pad::WechatPadClient;
+
+pub(crate) struct MaybePeerAddr(pub Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybePeerAddr {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0),
+        ))
+    }
+}
+
+pub(crate) fn normalize_mini_app_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url.to_string())
+}
 
 /// Runtime status reported by an attached Telegram bridge (only present in coexist mode).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +114,20 @@ pub trait TelegramBridgePort: Send + Sync {
         self.mark_revoked(chat_id, message_id).await
     }
 
+    /// Sends a Telegram recall notice and classifies the outcome as `"synced"`, `"unknown"`,
+    /// or `"failed"` matching `v6:src/webui/telegram-recall.ts:20-23`.
+    async fn mark_revoked_status(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        message_id: i64,
+    ) -> &'static str {
+        match self.mark_revoked_in_topic(chat_id, topic_id, message_id).await {
+            Ok(true) => "synced",
+            Ok(false) | Err(_) => "failed",
+        }
+    }
+
     /// Auto-creates a Telegram binding for `wxid` when `AUTO_CREATE_GROUPS=true` (coexist mode).
     async fn ensure_binding_for_wxid(&self, _wxid: &str) -> Result<Option<bridge_core::Binding>> {
         Ok(None)
@@ -126,6 +175,7 @@ pub struct WebUiState {
     pub automation: Arc<AutomationEngine>,
     pub media: MediaConverter,
     config_write: tokio::sync::Mutex<()>,
+    pub automation_mutation: tokio::sync::Mutex<()>,
     pub started_at: String,
     pub restart_required: std::sync::atomic::AtomicBool,
     pub startup_env: RwLock<Option<BTreeMap<String, String>>>,
@@ -141,6 +191,8 @@ pub struct WebUiState {
     /// Mini App sessions expire after one hour and are bound to the issuing owner.
     pub mini_app_sessions: std::sync::RwLock<HashMap<String, (i64, Option<i64>)>>,
     pub(crate) emoji_probe: tokio::sync::Mutex<Option<(i64, Option<bool>)>>,
+    pub(crate) thumbnail_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) revoke_in_flight: tokio::sync::Mutex<std::collections::HashSet<i64>>,
 }
 
 impl WebUiState {
@@ -192,6 +244,7 @@ impl WebUiState {
                 "silk_v3_encoder".into(),
             ),
             config_write: tokio::sync::Mutex::new(()),
+            automation_mutation: tokio::sync::Mutex::new(()),
             started_at: chrono::Utc::now().to_rfc3339(),
             restart_required: std::sync::atomic::AtomicBool::new(false),
             startup_env: RwLock::new(None),
@@ -204,10 +257,17 @@ impl WebUiState {
             red_packet_confirmations: RwLock::new(HashMap::new()),
             mini_app_sessions: std::sync::RwLock::new(HashMap::new()),
             emoji_probe: tokio::sync::Mutex::new(None),
+            thumbnail_locks: tokio::sync::Mutex::new(HashMap::new()),
+            revoke_in_flight: tokio::sync::Mutex::new(std::collections::HashSet::new()),
         })
     }
 
     pub fn issue_mini_app_session(&self) -> (String, i64) {
+        let owner = self.telegram.as_ref().and_then(|tg| tg.mini_app_owner_id());
+        self.issue_mini_app_session_for(owner)
+    }
+
+    pub fn issue_mini_app_session_for(&self, resolved_owner: Option<i64>) -> (String, i64) {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let expires_at = now_ms + 3_600_000;
         let token = format!(
@@ -217,7 +277,9 @@ impl WebUiState {
         );
         let key = hash_token(&token);
         if let Ok(mut map) = self.mini_app_sessions.write() {
-            let owner = self.telegram.as_ref().and_then(|tg| tg.mini_app_owner_id());
+            let owner = resolved_owner.or_else(|| {
+                self.telegram.as_ref().and_then(|tg| tg.mini_app_owner_id())
+            });
             map.retain(|_, (exp, id)| *exp > now_ms && *id == owner);
             while map.len() >= 128 {
                 if let Some(oldest) = map.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| k.clone()) {
@@ -237,13 +299,29 @@ impl WebUiState {
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let key = hash_token(token);
-        if let Ok(map) = self.mini_app_sessions.read()
-            && let Some(&(exp, owner)) = map.get(&key)
-        {
-            return exp > now_ms
-                && owner == self.telegram.as_ref().and_then(|tg| tg.mini_app_owner_id());
+        let live_owner = self.telegram.as_ref().and_then(|tg| tg.mini_app_owner_id());
+        let verdict = if let Ok(map) = self.mini_app_sessions.read() {
+            match map.get(&key) {
+                Some(&(exp, owner)) if exp > now_ms => {
+                    let owner_ok = match live_owner {
+                        Some(live) => owner == Some(live),
+                        None => owner.is_some() || self.telegram.is_none(),
+                    };
+                    Some(owner_ok)
+                }
+                Some(_) => Some(false),
+                None => None,
+            }
+        } else {
+            None
+        };
+        if verdict == Some(false) {
+            if let Ok(mut map) = self.mini_app_sessions.write() {
+                map.remove(&key);
+            }
+            return false;
         }
-        false
+        verdict == Some(true)
     }
 
     pub fn revoke_mini_app_session(&self, token: &str) {
@@ -269,6 +347,18 @@ impl WebUiState {
             2 => true,
             1 => false,
             _ => session_present,
+        }
+    }
+
+    pub async fn require_live_wechat_session(&self) -> Result<bridge_core::AccountSession, Response> {
+        match self.store.get_session().await {
+            Ok(Some(s)) if self.is_wechat_online(true) => Ok(s),
+            Ok(_) => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "wechatOffline" })),
+            )
+                .into_response()),
+            Err(e) => Err(internal_err(e)),
         }
     }
 
@@ -387,6 +477,7 @@ pub async fn resolve_mcp_tokens(store: &dyn BridgeStore) -> (Option<String>, Opt
 }
 
 pub fn build_router(state: Arc<WebUiState>) -> Router {
+    let auth_state = Arc::clone(&state);
     let api = Router::new()
         .route("/health", get(handle_health))
         .route("/status", get(handle_status))
@@ -399,11 +490,7 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
         .route("/rooms", get(handle_list_rooms))
         .route("/rooms/{wxid}/members", get(handle_list_room_members))
         .route("/settings", get(handle_list_settings))
-        .route("/settings/{name}", put(handle_set_setting))
-        .route(
-            "/bot-config",
-            get(handle_get_bot_config).put(handle_put_bot_config),
-        )
+        .route("/bot-config", get(handle_get_bot_config))
         .route(
             "/blacklist",
             get(handle_list_blacklist).post(handle_upsert_blacklist),
@@ -411,7 +498,29 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
         .route("/blacklist/{wxid}", delete(handle_delete_blacklist))
         .route("/bindings", get(handle_list_bindings))
         .route("/events", get(handle_sse_events))
-        .merge(v6_api::v6_compat_routes());
+        .merge(v6_api::v6_compat_routes())
+        .layer(axum::middleware::from_fn(
+            move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+                let auth_state = Arc::clone(&auth_state);
+                async move {
+                    let path = req.uri().path();
+                    let skip = matches!(path, "/health" | "/api/health" | "/auth/telegram" | "/api/auth/telegram")
+                        || path.starts_with("/open/")
+                        || path.starts_with("/api/open/");
+                    if !skip {
+                        let peer_key = req
+                            .extensions()
+                            .get::<ConnectInfo<SocketAddr>>()
+                            .map(|ci| ci.0.ip().to_string())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        if let Err(resp) = check_auth_with_peer(&auth_state, req.headers(), &peer_key) {
+                            return resp;
+                        }
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
 
     let mcp_state = McpState::with_center(
         Arc::clone(&state.store),
@@ -432,18 +541,18 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
             move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
                 let csp_store = Arc::clone(&csp_store);
                 async move {
-                    let is_api = req.uri().path().starts_with("/api/");
                     let mut resp = next.run(req).await;
-                    // Read merged env + DB-saved `WEBUI_MINI_APP_URL` so saving it in WebUI Settings
-                    // immediately enables Telegram Web framing (matching `v6:src/webui/server.ts:166,245`).
+                    // Read merged env + DB-saved `WEBUI_MINI_APP_URL` with strict https origin validation.
                     let mini_app_enabled = std::env::var("WEBUI_MINI_APP_URL")
                         .ok()
-                        .is_some_and(|s| s.trim().starts_with("https://"))
+                        .and_then(|s| normalize_mini_app_url(&s))
+                        .is_some()
                         || v6_setting(csp_store.as_ref(), "WEBUI_MINI_APP_URL")
                             .await
                             .ok()
                             .flatten()
-                            .is_some_and(|s| s.trim().starts_with("https://"));
+                            .and_then(|s| normalize_mini_app_url(&s))
+                            .is_some();
                     let (script_src, frame_ancestors) = if mini_app_enabled {
                         (
                             "script-src 'self' https://telegram.org",
@@ -467,7 +576,7 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
                         axum::http::header::REFERRER_POLICY,
                         HeaderValue::from_static("no-referrer"),
                     );
-                    if is_api && !resp.headers().contains_key(axum::http::header::CACHE_CONTROL) {
+                    if !resp.headers().contains_key(axum::http::header::CACHE_CONTROL) {
                         resp.headers_mut().insert(
                             axum::http::header::CACHE_CONTROL,
                             HeaderValue::from_static("no-store"),
@@ -486,7 +595,11 @@ pub async fn serve(bind_addr: SocketAddr, state: Arc<WebUiState>) -> Result<()> 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     info!(%bind_addr, mode, "WebUI HTTP server listening");
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -496,19 +609,11 @@ pub async fn serve(bind_addr: SocketAddr, state: Arc<WebUiState>) -> Result<()> 
 
 #[derive(Debug, Deserialize, Default)]
 struct AuthQuery {
+    #[allow(dead_code)]
     token: Option<String>,
 }
 
-pub(crate) fn client_rate_key(_headers: &HeaderMap) -> String {
-    // Do NOT trust client-supplied `X-Forwarded-For` / `X-Real-IP` headers for auth rate limiting
-    // (spoofing them would bypass the 20/min brute-force limit; matches `v6:server.ts:283`).
-    "local".to_string()
-}
-
-pub(crate) fn check_origin_and_rate_limit(
-    state: &WebUiState,
-    headers: &HeaderMap,
-) -> Result<String, Response> {
+pub(crate) fn check_origin(headers: &HeaderMap) -> Result<(), Response> {
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         let Some(host) = headers
             .get(header::HOST)
@@ -518,52 +623,70 @@ pub(crate) fn check_origin_and_rate_limit(
         else {
             return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response());
         };
-        let origin_host = origin
-            .strip_prefix("https://")
-            .or_else(|| origin.strip_prefix("http://"))
-            .unwrap_or("")
-            .split('/')
-            .next()
-            .unwrap_or("");
-        if !origin_host.eq_ignore_ascii_case(host) {
+        if !origin.eq_ignore_ascii_case(&format!("https://{host}"))
+            && !origin.eq_ignore_ascii_case(&format!("http://{host}"))
+        {
             return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response());
         }
     }
-    let key = client_rate_key(headers);
-    let now_s = chrono::Utc::now().timestamp();
-    if let Ok(mut buckets) = state.auth_failures.lock() {
-        let fails = buckets.entry(key.clone()).or_default();
-        fails.retain(|t| *t >= now_s - 60);
-        if fails.len() >= 20 {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({ "error": "rateLimited" })),
-            )
-                .into_response());
-        }
-    }
-    Ok(key)
+    Ok(())
 }
 
-pub(crate) fn record_auth_failure(state: &WebUiState, key: &str) {
+/// Records an auth failure for `peer_key` and returns `429 rateLimited` if the peer has
+/// already reached 20 failed attempts within the last 60s (`v6:server.ts`).
+/// Only called on FAILED auth so unauthenticated spam never locks out valid callers.
+pub(crate) fn check_auth_rate_limited(state: &WebUiState, peer_key: &str) -> Option<Response> {
     let now_s = chrono::Utc::now().timestamp();
     if let Ok(mut buckets) = state.auth_failures.lock() {
-        let fails = buckets.entry(key.to_string()).or_default();
-        fails.retain(|t| *t >= now_s - 60);
-        fails.push(now_s);
-        if buckets.len() > 2048 {
-            buckets.retain(|_, v| {
-                v.retain(|t| *t >= now_s - 60);
-                !v.is_empty()
-            });
+        buckets.retain(|_, v| {
+            v.retain(|t| *t >= now_s - 60);
+            !v.is_empty()
+        });
+        if buckets.get(peer_key).map(Vec::len).unwrap_or(0) >= 20 {
+            return Some(
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "error": "rateLimited" })),
+                )
+                    .into_response(),
+            );
         }
     }
+    None
+}
+
+pub(crate) fn record_auth_failure_or_limit(state: &WebUiState, peer_key: &str) -> Option<Response> {
+    let now_s = chrono::Utc::now().timestamp();
+    if let Ok(mut buckets) = state.auth_failures.lock() {
+        buckets.retain(|_, v| {
+            v.retain(|t| *t >= now_s - 60);
+            !v.is_empty()
+        });
+        let count = buckets.get(peer_key).map(Vec::len).unwrap_or(0);
+        if count >= 20 {
+            return Some(
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "error": "rateLimited" })),
+                )
+                    .into_response(),
+            );
+        }
+        if buckets.len() >= 1024
+            && !buckets.contains_key(peer_key)
+            && let Some(oldest) = buckets.keys().next().cloned()
+        {
+            buckets.remove(&oldest);
+        }
+        buckets.entry(peer_key.to_string()).or_default().push(now_s);
+    }
+    None
 }
 
 pub(crate) fn check_auth_silent(
     state: &WebUiState,
     headers: &HeaderMap,
-    query_token: Option<&str>,
+    _query_token: Option<&str>,
 ) -> bool {
     let Some(expected) = state.auth_token.as_deref() else {
         return false;
@@ -575,17 +698,16 @@ pub(crate) fn check_auth_silent(
             s.strip_prefix("Bearer ")
                 .or_else(|| s.strip_prefix("bearer "))
         })
-        .or_else(|| headers.get("x-webui-token").and_then(|v| v.to_str().ok()))
-        .or(query_token);
+        .or_else(|| headers.get("x-webui-token").and_then(|v| v.to_str().ok()));
     candidate.is_some_and(|c| {
         constant_time_eq(c.as_bytes(), expected.as_bytes()) || state.verify_mini_app_session(c)
     })
 }
 
-pub(crate) fn check_auth(
+pub(crate) fn check_auth_with_peer(
     state: &WebUiState,
     headers: &HeaderMap,
-    query_token: Option<&str>,
+    peer_key: &str,
 ) -> Result<(), Response> {
     let Some(expected) = state.auth_token.as_deref() else {
         return Err((
@@ -594,7 +716,7 @@ pub(crate) fn check_auth(
         )
             .into_response());
     };
-    let rate_key = check_origin_and_rate_limit(state, headers)?;
+    check_origin(headers)?;
     let candidate = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -602,21 +724,30 @@ pub(crate) fn check_auth(
             s.strip_prefix("Bearer ")
                 .or_else(|| s.strip_prefix("bearer "))
         })
-        .or_else(|| headers.get("x-webui-token").and_then(|v| v.to_str().ok()))
-        .or(query_token);
+        .or_else(|| headers.get("x-webui-token").and_then(|v| v.to_str().ok()));
 
     if candidate.is_some_and(|c| {
         constant_time_eq(c.as_bytes(), expected.as_bytes()) || state.verify_mini_app_session(c)
     }) {
         Ok(())
     } else {
-        record_auth_failure(state, &rate_key);
+        if let Some(limit_resp) = record_auth_failure_or_limit(state, peer_key) {
+            return Err(limit_resp);
+        }
         Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized" })),
         )
             .into_response())
     }
+}
+
+pub(crate) fn check_auth(
+    state: &WebUiState,
+    headers: &HeaderMap,
+    _query_token: Option<&str>,
+) -> Result<(), Response> {
+    check_auth_with_peer(state, headers, "unknown")
 }
 
 fn hash_token(token: &str) -> String {
@@ -832,11 +963,6 @@ async fn handle_list_settings(
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct SetSettingRequest {
-    value: Value,
-}
-
 fn is_secret(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     if matches!(
@@ -868,29 +994,6 @@ fn is_secret(key: &str) -> bool {
     .any(|k| key.contains(k))
 }
 
-async fn handle_set_setting(
-    State(state): State<Arc<WebUiState>>,
-    headers: HeaderMap,
-    AxumPath(name): AxumPath<String>,
-    Query(auth): Query<AuthQuery>,
-    Json(body): Json<SetSettingRequest>,
-) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
-        return resp;
-    }
-    if is_secret(&name) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let val_str = match body.value {
-        Value::String(s) => s,
-        other => other.to_string(),
-    };
-    match state.store.set_app_setting(&name, &val_str).await {
-        Ok(()) => Json(json!({ "ok": true, "name": name, "value": val_str })).into_response(),
-        Err(e) => internal_err(e),
-    }
-}
-
 async fn handle_get_bot_config(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
@@ -905,26 +1008,6 @@ async fn handle_get_bot_config(
             "config": cfg.unwrap_or_default(),
         }))
         .into_response(),
-        Err(e) => internal_err(e),
-    }
-}
-
-async fn handle_put_bot_config(
-    State(state): State<Arc<WebUiState>>,
-    headers: HeaderMap,
-    Query(auth): Query<AuthQuery>,
-    Json(cfg): Json<BotRuntimeConfig>,
-) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
-        return resp;
-    }
-    match state.store.save_v6_bot_config(&cfg).await {
-        Ok(()) => {
-            if let Some(tg) = &state.telegram {
-                tg.on_bot_config_updated(&cfg).await;
-            }
-            Json(json!({ "ok": true, "config": cfg })).into_response()
-        }
         Err(e) => internal_err(e),
     }
 }
@@ -1061,14 +1144,17 @@ pub(crate) async fn handle_sse_events(
         state
             .sse_active
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        return (
+        let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "error": "streamLimit" })),
         )
             .into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+        return resp;
     }
     let rx = state.events_tx.subscribe();
-    let stream = async_stream_from_broadcast(rx, state, headers, auth.token);
+    let stream = async_stream_from_broadcast(rx, state, headers);
     let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
         .into_response();
@@ -1087,7 +1173,6 @@ fn async_stream_from_broadcast(
     rx: broadcast::Receiver<WebUiEvent>,
     state: Arc<WebUiState>,
     headers: HeaderMap,
-    query_token: Option<String>,
 ) -> impl futures_core::Stream<Item = Result<Event, Infallible>> {
     struct BroadcastStream {
         rx: broadcast::Receiver<WebUiEvent>,
@@ -1114,48 +1199,124 @@ fn async_stream_from_broadcast(
         {
             return;
         }
+        // Coalesce bursts over 150ms per `(type, wxId)` merging up to 100 message IDs (`v6:message-events.ts`).
+        let mut pending_msgs: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        let mut pending_status = false;
+        let mut pending_contacts = false;
+        let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+        async fn flush_pending(
+            tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+            pending_msgs: &mut BTreeMap<String, Vec<i64>>,
+            pending_status: &mut bool,
+            pending_contacts: &mut bool,
+        ) -> bool {
+            let msgs = std::mem::take(pending_msgs);
+            for (wx_id, ids) in msgs {
+                if let Ok(payload) = serde_json::to_string(&json!({
+                    "type": "messages",
+                    "wxId": wx_id,
+                    "ids": ids,
+                })) && tx
+                    .send(Ok(Event::default().event("change").data(payload)))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            if std::mem::take(pending_status)
+                && let Ok(payload) = serde_json::to_string(&json!({ "type": "status" }))
+                && tx
+                    .send(Ok(Event::default().event("change").data(payload)))
+                    .await
+                    .is_err()
+            {
+                return false;
+            }
+            if std::mem::take(pending_contacts)
+                && let Ok(payload) = serde_json::to_string(&json!({ "type": "contacts" }))
+                && tx
+                    .send(Ok(Event::default().event("change").data(payload)))
+                    .await
+                    .is_err()
+            {
+                return false;
+            }
+            true
+        }
+
         loop {
-            let event = tokio::select! {
-                _=tx.closed()=>break,
-                _=tokio::time::sleep(std::time::Duration::from_secs(15))=>None,
-                changed=bcast.rx.recv()=>Some(changed),
+            let sleep_dur = match flush_deadline {
+                Some(dl) => dl.saturating_duration_since(tokio::time::Instant::now()),
+                None => std::time::Duration::from_secs(15),
             };
-            if !check_auth_silent(&state, &headers, query_token.as_deref()) {
+            let event = tokio::select! {
+                _ = tx.closed() => break,
+                _ = tokio::time::sleep(sleep_dur) => None,
+                changed = bcast.rx.recv() => Some(changed),
+            };
+            if !check_auth_silent(&state, &headers, None) {
                 let _ = tx
                     .send(Ok(Event::default().event("auth-expired").data("{}")))
                     .await;
                 break;
             }
-            let Some(event) = event else { continue };
             match event {
-                Ok(ev) => {
-                    let change_json = match &ev {
-                        WebUiEvent::Message { message } => json!({
-                            "type": "messages",
-                            "wxId": message.wxid,
-                            "ids": [message.id],
-                        }),
-                        WebUiEvent::StatusChanged { .. } => json!({
-                            "type": "status",
-                        }),
-                        WebUiEvent::Contacts => json!({
-                            "type": "contacts",
-                        }),
-                    };
-                    if let Ok(payload) = serde_json::to_string(&change_json)
-                        && tx
-                            .send(Ok(Event::default().event("change").data(payload)))
-                            .await
-                            .is_err()
+                None => {
+                    if flush_deadline.take().is_some()
+                        && !flush_pending(
+                            &tx,
+                            &mut pending_msgs,
+                            &mut pending_status,
+                            &mut pending_contacts,
+                        )
+                        .await
                     {
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
+                Some(Ok(ev)) => {
+                    let mut force_flush = false;
+                    match ev {
+                        WebUiEvent::Message { message } => {
+                            let ids = pending_msgs.entry(message.wxid).or_default();
+                            if !ids.contains(&message.id) {
+                                ids.push(message.id);
+                            }
+                            if ids.len() >= 100 {
+                                force_flush = true;
+                            }
+                        }
+                        WebUiEvent::StatusChanged { .. } => {
+                            pending_status = true;
+                        }
+                        WebUiEvent::Contacts => {
+                            pending_contacts = true;
+                        }
+                    }
+                    if force_flush {
+                        flush_deadline = None;
+                        if !flush_pending(
+                            &tx,
+                            &mut pending_msgs,
+                            &mut pending_status,
+                            &mut pending_contacts,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    } else if flush_deadline.is_none() {
+                        flush_deadline =
+                            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(150));
+                    }
+                }
+                Some(Err(broadcast::error::RecvError::Lagged(_))) => {
                     // Opening a fresh stream triggers the client's catch-up refresh.
                     break;
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                Some(Err(broadcast::error::RecvError::Closed)) => break,
             }
         }
     });
@@ -1254,7 +1415,7 @@ async fn handle_static_fallback(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("no-cache, no-store, must-revalidate"),
                 );
-            } else if rel_path.starts_with("emoji/") {
+            } else if rel_path.starts_with("emoji/") || rel_path.starts_with("assets/") {
                 resp.headers_mut().insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("public, max-age=31536000, immutable"),

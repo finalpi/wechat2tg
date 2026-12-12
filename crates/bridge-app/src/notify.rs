@@ -30,16 +30,8 @@ fn options(uri: &str, client_id: &str) -> Result<MqttOptions> {
     let tls = match url.scheme() {
         "mqtt" => false,
         "mqtts" => true,
-        _ => anyhow::bail!("unsupported broker"),
+        _ => anyhow::bail!("unsupported broker scheme"),
     };
-    ensure!(
-        url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && matches!(url.path(), "" | "/"),
-        "expected a plain broker URL"
-    );
     let host = url
         .host_str()
         .context("missing broker host")?
@@ -53,6 +45,12 @@ fn options(uri: &str, client_id: &str) -> Result<MqttOptions> {
         host,
         url.port().unwrap_or(if tls { 8883 } else { 1883 }),
     );
+    if !url.username().is_empty() {
+        opts.set_credentials(
+            url.username().to_string(),
+            url.password().unwrap_or_default().to_string(),
+        );
+    }
     if tls {
         let certs = rustls_native_certs::load_native_certs();
         let mut roots = RootCertStore::empty();
@@ -150,10 +148,14 @@ impl Alerts {
         }
     }
 
-    fn publish(&self, title: &str, content: &str) {
+    fn publish(&self, title: &str, content: &str, level: &str) {
+        let safe_level = match level {
+            "info" | "warn" | "error" => level,
+            _ => "error",
+        };
         let body = serde_json::json!({
             "action":"notify","title":title,"content":content,
-            "level":"error","timestamp":Utc::now().timestamp_millis(),
+            "level":safe_level,"timestamp":Utc::now().timestamp_millis(),
         });
         if self
             .tx
@@ -168,7 +170,14 @@ impl Alerts {
         if ok {
             counter.store(0, Ordering::Relaxed);
         } else if counter.fetch_add(1, Ordering::Relaxed) == self.threshold - 1 {
-            self.publish(title,&format!("连续 {} 次发送失败，请检查连接和消息状态。结果不确定时，请先核对收件方再补发。",self.threshold));
+            self.publish(
+                title,
+                &format!(
+                    "连续 {} 次发送失败，请检查连接和消息状态。结果不确定时，请先核对收件方再补发。",
+                    self.threshold
+                ),
+                "error",
+            );
         }
     }
 
@@ -181,6 +190,7 @@ impl Alerts {
                     "单条消息已连续 {} 次发送失败，请检查连接和消息状态。结果不确定时，请先核对收件方再补发。",
                     self.threshold
                 ),
+                "error",
             );
         } else if prev == self.threshold - 1 {
             self.publish(
@@ -189,6 +199,7 @@ impl Alerts {
                     "连续 {} 次发送失败，请检查连接和消息状态。结果不确定时，请先核对收件方再补发。",
                     self.threshold
                 ),
+                "error",
             );
         }
     }
@@ -198,6 +209,7 @@ impl Alerts {
             self.publish(
                 "微信已离线",
                 "请检查微信登录状态，必要时在机器人私聊中重新登录。",
+                "error",
             );
         }
     }

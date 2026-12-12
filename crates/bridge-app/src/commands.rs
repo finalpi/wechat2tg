@@ -2,7 +2,7 @@ use crate::bridge::Bridge;
 #[path = "extra_commands.rs"]
 pub(crate) mod extra;
 #[path = "collection.rs"]
-mod collection;
+pub(crate) mod collection;
 #[path = "group_sessions.rs"]
 pub(crate) mod group_sessions;
 #[path = "command_guard.rs"]
@@ -129,10 +129,10 @@ impl Bridge {
                         .map(|c| c.remark.trim())
                         .filter(|s| !s.is_empty())
                         .unwrap_or("");
-                    let best_label = if !remark_str.is_empty() {
-                        remark_str.to_string()
-                    } else if !m.display_name.trim().is_empty() {
+                    let best_label = if !m.display_name.trim().is_empty() {
                         m.display_name.trim().to_string()
+                    } else if !remark_str.is_empty() {
+                        remark_str.to_string()
                     } else if !m.nickname.trim().is_empty() {
                         m.nickname.trim().to_string()
                     } else if let Some(c) = contact.as_ref() {
@@ -270,11 +270,12 @@ impl Bridge {
             };
             match rich_res {
                 Ok(_) => return,
+                Err(ref err) if telegram::is_not_modified_err(err) => return,
                 Err(ref err) if telegram::is_rich_rejected_err(err) => {
                     self.tg.reject_rich(chat_id);
                 }
-                Err(_) => {
-                    // If editing failed (e.g. returning from a photo profile card), send fresh Rich list and delete old photo.
+                Err(ref err) if telegram::is_uneditable_err(err) => {
+                    // Only resend + delete old message on explicit uneditable transitions (e.g. photo -> rich).
                     if let Some(old_mid) = edit_msg_id {
                         match self
                             .tg
@@ -288,10 +289,13 @@ impl Bridge {
                             Err(ref err) if telegram::is_rich_rejected_err(err) => {
                                 self.tg.reject_rich(chat_id);
                             }
-                            Err(_) => {}
+                            Err(_) => return,
                         }
+                    } else {
+                        return;
                     }
                 }
+                Err(_) => return,
             }
         }
 
@@ -373,12 +377,6 @@ impl Bridge {
             .or_else(|| profile.as_ref().map(|p| p.alias.trim().to_string()).filter(|s| !s.is_empty()))
             .unwrap_or_default();
         let is_wecom = wxid.ends_with("@openim");
-        let is_official = !is_wecom
-            && contact
-                .as_ref()
-                .and_then(|c| is_official_verify_flag(c.verify_flag))
-                == Some(true);
-
         let title = if !remark.is_empty() {
             remark.clone()
         } else if let Some(gn) = group_nickname.filter(|s| !s.trim().is_empty()) {
@@ -393,8 +391,6 @@ impl Bridge {
 
         let subtitle = if is_wecom {
             Some(if en { "WeCom" } else { "企业微信" })
-        } else if is_official {
-            Some(if en { "Official Account" } else { "公众号" })
         } else {
             None
         };
@@ -830,7 +826,10 @@ impl Bridge {
                             avatar_hash: String::new(),
                             updated_at: Utc::now().timestamp(),
                         };
-                        let html = match self.bind_route(&binding).await {
+                        let html = match self
+                            .bind_route_preserving_directory(&binding, Some(&state.token))
+                            .await
+                        {
                             Ok(()) => {
                                 let (title, avatar_url) =
                                     self.conversation_meta(&binding.wxid, is_room).await;
@@ -844,16 +843,17 @@ impl Bridge {
                                 } else {
                                     item.avatar_url.clone()
                                 };
-                                self.sync_telegram_binding_metadata(
+                                self.sync_telegram_binding_metadata_opts(
                                     &binding,
                                     &sync_title,
                                     &sync_avatar,
                                     false,
+                                    true,
                                 )
                                 .await;
                                 if en {
                                     format!(
-                                        "<b>✅ Bind succeeded</b>\n\nBound this chat to <b>{}</b> (<code>{}</code>).",
+                                        "<b>✅ Binding successful</b>\n\nBound this chat to <b>{}</b> (<code>{}</code>).",
                                         escape_html(&item.remark),
                                         escape_html(&item.action)
                                     )
@@ -921,7 +921,7 @@ impl Bridge {
                             if let Some(url) = jump_url {
                                 kb_rows.push(vec![
                                     InlineButton::url(
-                                        if en { "🚀 Open Group" } else { "🚀 打开群组" },
+                                        if en { "🚀 Open group" } else { "🚀 打开群组" },
                                         url,
                                     )
                                     .with_style("primary"),
@@ -948,10 +948,19 @@ impl Bridge {
                             return;
                         }
                         let rt_cfg = self.runtime_cfg.read().await.clone();
+                        // Apply configured `CREATE_CONTACT_NAME` / `CREATE_ROOM_NAME` templates
+                        // consistently with auto-creation and `/sync` (`v6:TelegramGroupOperateService`).
+                        let (fmt_title, avatar_url) =
+                            self.conversation_meta(&item.action, is_room).await;
+                        let target_title = if !fmt_title.trim().is_empty() {
+                            fmt_title
+                        } else {
+                            item.remark.clone()
+                        };
                         if let Some(category) = self.forum_for(
                             state.kind == DirectoryKind::Of, is_room, &rt_cfg.forum_topics_mode,
                         ) {
-                            let res = self.new_topic(category, &item.remark, &item.action).await;
+                            let res = self.new_topic(category, &target_title, &item.action).await;
                             let mut kb_rows = Vec::new();
                             let html = match res {
                                 Ok((fid, tid)) => {
@@ -959,7 +968,7 @@ impl Bridge {
                                         wxid: item.action.clone(),
                                         tg_chat_id: fid,
                                         tg_topic_id: Some(tid),
-                                        title: item.remark.clone(),
+                                        title: target_title.clone(),
                                         is_room,
                                         enabled: true,
                                         forward_others: false,
@@ -970,12 +979,12 @@ impl Bridge {
                                         return;
                                     }
                                     if state.kind == DirectoryKind::Of {
-                                        let _ = self.store.upsert_official_topic(&item.action, fid, tid, &item.remark).await;
+                                        let _ = self.store.upsert_official_topic(&item.action, fid, tid, &target_title).await;
                                     }
                                     if let Some(url) = self.build_chat_jump_url(fid, Some(tid)).await {
                                         kb_rows.push(vec![
                                             InlineButton::url(
-                                                if en { "🚀 Open Group" } else { "🚀 打开群组" },
+                                                if en { "🚀 Open group" } else { "🚀 打开群组" },
                                                 url,
                                             )
                                             .with_style("primary"),
@@ -1024,7 +1033,7 @@ impl Bridge {
                             Some(u) if u.is_authorized().await => {
                                 match u
                                     .create_bound_group(
-                                        &item.remark,
+                                        &target_title,
                                         self.owner_id(),
                                         self.bot_id,
                                         self.bot_username.as_deref(),
@@ -1036,7 +1045,7 @@ impl Bridge {
                                             wxid: item.action.clone(),
                                             tg_chat_id: chat_id,
                                             tg_topic_id: None,
-                                            title: item.remark.clone(),
+                                            title: target_title.clone(),
                                             is_room,
                                             enabled: true,
                                             forward_others: false,
@@ -1053,8 +1062,6 @@ impl Bridge {
                                         }
                                         // Sync full-res JPEG group avatar + cleanup notice without blocking the jump link.
                                         if self.cfg.auto_sync_group_meta {
-                                            let (_, avatar_url) =
-                                                self.conversation_meta(&item.action, is_room).await;
                                             self.spawn_sync_group_avatar(
                                                 u.clone(),
                                                 binding,
@@ -1065,7 +1072,7 @@ impl Bridge {
                                         if let Some(url) = self.build_chat_jump_url(chat_id, None).await {
                                             kb_rows.push(vec![
                                                 InlineButton::url(
-                                                    if en { "🚀 Open Group" } else { "🚀 打开群组" },
+                                                    if en { "🚀 Open group" } else { "🚀 打开群组" },
                                                     url,
                                                 )
                                                 .with_style("primary"),
@@ -1154,7 +1161,14 @@ impl Bridge {
             "unified" => "单一总群（全部收入 1 个群）",
             _ => "关闭（独立群模式 · 默认）",
         };
-        let rows = vec![
+        let (mig_running, mig_progress) = {
+            let inter = self.interactions.lock().await;
+            (
+                inter.forum_migration_cancel.is_some(),
+                inter.forum_migration_progress.clone(),
+            )
+        };
+        let mut rows = vec![
             RichTableRow::plain("当前模式", mode_label),
             RichTableRow::plain(
                 "话题总群",
@@ -1181,15 +1195,29 @@ impl Bridge {
                 ),
             ),
         ];
+        if mig_running {
+            rows.push(RichTableRow::plain(
+                "迁移任务",
+                mig_progress.as_deref().unwrap_or("正在执行后台批量迁移…"),
+            ));
+        }
         let footer = if env_locked {
             "当前模式由环境变量 FORUM_TOPICS_MODE 锁定；如需在 Bot 内切换请清空该环境变量。"
+        } else if mig_running {
+            "批量迁移正在后台运行；如需变更模式，请先等待完成或点击停止。"
         } else {
             "切换后新会话按新模式创建。已有会话可在主人私聊中预览迁移。"
         };
         let rich_html = build_rich_table_card_html(
             &rows,
             Some("话题聚合模式（Forum Topics）"),
-            Some(if effective_mode == "off" { "未开启" } else { "运行中" }),
+            Some(if mig_running {
+                "迁移中"
+            } else if effective_mode == "off" {
+                "未开启"
+            } else {
+                "运行中"
+            }),
             Some(footer),
             None,
         );
@@ -1213,7 +1241,7 @@ impl Bridge {
             }
         };
         let mut kb_rows: Vec<Vec<InlineButton>> = Vec::new();
-        if !env_locked {
+        if !env_locked && !mig_running {
             kb_rows.push(vec![
                 InlineButton::callback(mark("off", "独立群"), "fm:mode:off"),
                 InlineButton::callback(mark("official_only", "仅公众号话题"), "fm:mode:official_only"),
@@ -1223,12 +1251,6 @@ impl Bridge {
                 InlineButton::callback(mark("unified", "单一总群"), "fm:mode:unified"),
             ]);
         }
-        let mig_running = self
-            .interactions
-            .lock()
-            .await
-            .forum_migration_cancel
-            .is_some();
         if mig_running {
             kb_rows.push(vec![
                 InlineButton::callback("⏹ 停止批量迁移", "fm:cancel").with_style("danger"),
@@ -1315,9 +1337,41 @@ impl Bridge {
             None => None,
         };
         let has_legacy = legacy_chat_id.is_some();
+        let prefer_standalone = self
+            .store
+            .get_kv(&format!("prefer-standalone:{}", binding.wxid))
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
+        let watermark_key = format!(
+            "route-history-v2:{}:{}:{:?}",
+            binding.wxid, binding.tg_chat_id, binding.tg_topic_id
+        );
+        let watermark_val = self
+            .store
+            .get_kv(&watermark_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&n| n > 0);
+        let watermark_text = match watermark_val {
+            Some(id) => format!("已同步至消息 #{id}"),
+            None if has_legacy => "未复制旧群历史（免存两份）".to_string(),
+            None => "新会话".to_string(),
+        };
         let rows = vec![
             RichTableRow::plain("当前会话", &display_name),
-            RichTableRow::plain("当前形态", "话题模式"),
+            RichTableRow::plain(
+                "当前形态",
+                if prefer_standalone {
+                    "话题模式（已标记偏好独立群）"
+                } else {
+                    "话题模式"
+                },
+            ),
             RichTableRow::plain(
                 "原独立群",
                 if has_legacy {
@@ -1330,14 +1384,7 @@ impl Bridge {
                     "未创建（提取时自动新建）"
                 },
             ),
-            RichTableRow::plain(
-                "同步水位",
-                if has_legacy {
-                    "未复制旧群历史（免存两份）"
-                } else {
-                    "新会话"
-                },
-            ),
+            RichTableRow::plain("同步水位", watermark_text),
         ];
         let footer = if has_legacy {
             "提取为独立群会自动取消归档原群，同步默认仅搬运最近新增消息并附带原发送时间（防频控、零重复）；也可零复制直接切回。"
@@ -1376,12 +1423,15 @@ impl Bridge {
             "fm:pop:link",
         )]);
         if has_legacy {
-            kb_rows.push(vec![InlineButton::callback(
+            let mut legacy_row = vec![InlineButton::callback(
                 "拉取原群最近50条",
                 "fm:pull:g2t",
-            )]);
-        }
-        if let Some(url) = legacy_link {
+            )];
+            if let Some(url) = legacy_link {
+                legacy_row.push(InlineButton::url("打开原归档群历史", url));
+            }
+            kb_rows.push(legacy_row);
+        } else if let Some(url) = legacy_link {
             kb_rows.push(vec![InlineButton::url("打开原归档群历史", url)]);
         }
         kb_rows.push(vec![InlineButton::callback("关闭", "fm:close")]);
@@ -1406,17 +1456,36 @@ impl Bridge {
         let rt_mode = self.runtime_cfg.read().await.forum_topics_mode.clone();
         let mode = self.cfg.forum_mode(&rt_mode);
         let contact = self.store.get_contact(&binding.wxid).await.ok().flatten();
-        let is_official = binding.wxid == "app"
-            || (!binding.wxid.ends_with("@chatroom")
-                && !binding.wxid.ends_with("@im.chatroom")
-                && !binding.wxid.ends_with("@openim")
-                && contact
-                    .as_ref()
-                    .and_then(|c| is_official_verify_flag(c.verify_flag))
-                    == Some(true));
+        let is_official = if binding.wxid == "app" || binding.wxid.ends_with("@app") {
+            true
+        } else if binding.wxid.ends_with("@chatroom")
+            || binding.wxid.ends_with("@im.chatroom")
+            || binding.wxid.ends_with("@openim")
+        {
+            false
+        } else if let Some(flag) = contact
+            .as_ref()
+            .and_then(|c| is_official_verify_flag(c.verify_flag))
+        {
+            flag
+        } else if let Some(wx) = self.active_wxid().await {
+            self.is_official_account(&wx, &binding.wxid, false)
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
         let is_room = binding.wxid.ends_with("@chatroom") || binding.wxid.ends_with("@im.chatroom");
         let target_cat = self.forum_for(is_official, is_room, &rt_mode);
         let can_fold = target_cat.is_some();
+        let prefer_standalone = self
+            .store
+            .get_kv(&format!("prefer-standalone:{}", binding.wxid))
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
         let mut existing_topic: Option<(i64, i64)> = None;
         let mut cats_to_check: Vec<&str> = Vec::new();
         if let Some(c) = target_cat {
@@ -1467,7 +1536,14 @@ impl Bridge {
         };
         let rows = vec![
             RichTableRow::plain("当前会话", &display_name),
-            RichTableRow::plain("当前形态", "独立群模式"),
+            RichTableRow::plain(
+                "当前形态",
+                if prefer_standalone {
+                    "共存独立群（话题模式例外）"
+                } else {
+                    "独立群模式"
+                },
+            ),
             RichTableRow::plain("全局话题模式", mode_text),
             RichTableRow::plain("对应话题", &topic_status),
         ];
@@ -1552,6 +1628,7 @@ impl Bridge {
                 .tg
                 .answer_callback_query(&cb.id, Some("正在批量归档独立群…"), false)
                 .await;
+            let active_wx = self.active_wxid().await;
             let bindings = self.store.list_bindings().await.unwrap_or_default();
             let mut standalone_bindings: Vec<Binding> = Vec::new();
             for b in bindings {
@@ -1574,15 +1651,22 @@ impl Bridge {
                     if b.is_room || b.wxid.ends_with("@openim") {
                         continue;
                     }
-                    let is_official = b.wxid == "app"
-                        || self
-                            .store
-                            .get_contact(&b.wxid)
-                            .await
-                            .ok()
-                            .flatten()
-                            .and_then(|c| is_official_verify_flag(c.verify_flag))
-                            == Some(true);
+                    let cached_flag = self
+                        .store
+                        .get_contact(&b.wxid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|c| is_official_verify_flag(c.verify_flag));
+                    let is_official = if b.wxid == "app" || b.wxid.ends_with("@app") {
+                        true
+                    } else if let Some(f) = cached_flag {
+                        f
+                    } else if let Some(ref wx) = active_wx {
+                        self.is_official_account(wx, &b.wxid, false).await == Some(true)
+                    } else {
+                        false
+                    };
                     if !is_official {
                         continue;
                     }
@@ -1595,21 +1679,23 @@ impl Bridge {
                 let ids: Vec<i64> = chunk.iter().map(|b| b.tg_chat_id).collect();
                 match user.archive_chats(&ids, true).await {
                     Ok(()) => {
-                        // Persist standalone group snapshot and retire the active standalone binding
-                        // so subsequent WeChat traffic lazily opens a Forum Topic (and `/popout` can restore).
+                        // Retire the active standalone binding FIRST, then persist `route:standalone:{wxid}`
+                        // AFTER `delete_binding` (because `delete_binding` clears `route:standalone:{wxid}`),
+                        // keeping archived groups protected from `/orphans` and reusable by `/popout` & `/route`.
                         let _guard = self.group_create_lock.write().await;
                         for b in chunk {
                             if let Ok(Some(cur)) = self.store.get_binding_by_wxid(&b.wxid).await
                                 && cur.tg_topic_id.is_none()
                                 && cur.tg_chat_id == b.tg_chat_id
                             {
-                                if let Ok(raw) = serde_json::to_string(&cur) {
+                                let snap_raw = serde_json::to_string(&cur).ok();
+                                let _ = self.store.delete_binding(&b.wxid).await;
+                                if let Some(raw) = snap_raw {
                                     let _ = self
                                         .store
                                         .set_kv(&format!("route:standalone:{}", b.wxid), &raw)
                                         .await;
                                 }
-                                let _ = self.store.delete_binding(&b.wxid).await;
                             }
                         }
                         archived += chunk.len();
@@ -1660,10 +1746,10 @@ impl Bridge {
             return;
         }
         if matches!(action, "migrate" | "migrate_archive" | "migrate_t2g") {
-            if m.chat.kind != "private" || m.chat.id != self.owner_id() {
+            if cb.from.id != self.owner_id() {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("请在主人私聊中执行批量迁移"), true)
+                    .answer_callback_query(&cb.id, Some("仅机器人主人可执行批量迁移"), true)
                     .await;
                 return;
             }
@@ -1697,6 +1783,7 @@ impl Bridge {
                 }
                 let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 inter.forum_migration_cancel = Some(std::sync::Arc::clone(&flag));
+                inter.forum_migration_progress = Some("正在准备迁移队列…".into());
                 flag
             };
             let _ = self
@@ -1709,6 +1796,7 @@ impl Bridge {
             let card_ref_bg = card_ref.clone();
             tokio::spawn(async move {
                 let compat = b_bg.is_compat_mode(chat_id).await;
+                let active_wx = b_bg.active_wxid().await;
                 let bindings = b_bg.store.list_bindings().await.unwrap_or_default();
                 let mut queue: Vec<Binding> = Vec::new();
                 for b in bindings {
@@ -1727,17 +1815,25 @@ impl Bridge {
                         {
                             continue;
                         }
-                        let is_official = if b.wxid == "app" {
+                        let is_official = if b.wxid == "app" || b.wxid.ends_with("@app") {
                             Some(true)
                         } else if b.is_room || b.wxid.ends_with("@openim") {
                             Some(false)
                         } else {
-                            b_bg.store
+                            let cached = b_bg
+                                .store
                                 .get_contact(&b.wxid)
                                 .await
                                 .ok()
                                 .flatten()
-                                .and_then(|c| is_official_verify_flag(c.verify_flag))
+                                .and_then(|c| is_official_verify_flag(c.verify_flag));
+                            if cached.is_some() {
+                                cached
+                            } else if let Some(ref wx) = active_wx {
+                                b_bg.is_official_account(wx, &b.wxid, false).await
+                            } else {
+                                None
+                            }
                         };
                         if is_official.is_none() && effective != "unified" {
                             continue;
@@ -1803,14 +1899,17 @@ impl Bridge {
                         }
                     }
                     if (idx + 1) % 3 == 0 || idx + 1 == total {
+                        let progress_line = format!(
+                            "进度：{} / {total}（成功 {done} · 失败 {failed}）",
+                            idx + 1
+                        );
+                        b_bg.interactions.lock().await.forum_migration_progress =
+                            Some(progress_line.clone());
                         let _ = b_bg
                             .tg
                             .deliver_rich_card_ref(
                                 chat_id,
-                                &format!(
-                                    "<b>⏳ 正在批量迁移…</b>\n\n进度：{} / {total}（成功 {done} · 失败 {failed}）",
-                                    idx + 1
-                                ),
+                                &format!("<b>⏳ 正在批量迁移…</b>\n\n{progress_line}"),
                                 None,
                                 None,
                                 Some(&card_ref_bg),
@@ -1825,7 +1924,11 @@ impl Bridge {
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                 }
-                b_bg.interactions.lock().await.forum_migration_cancel = None;
+                {
+                    let mut inter = b_bg.interactions.lock().await;
+                    inter.forum_migration_cancel = None;
+                    inter.forum_migration_progress = None;
+                }
                 let summary = format!(
                     "<b>{}</b>\n\n• 计划处理：<b>{total}</b> 个\n• 已切换：<b>{done}</b> 个{}{}",
                     if aborted {
@@ -2361,6 +2464,9 @@ impl Bridge {
             let contact = self.store.get_contact(&b.wxid).await.ok().flatten();
             let is_blocked_friend = b.wxid == self_wxid
                 || is_system_wechat_id(&b.wxid)
+                || b.wxid.starts_with("gh_")
+                || b.wxid == "app"
+                || b.wxid.ends_with("@app")
                 || b.wxid.ends_with("@chatroom")
                 || b.wxid.ends_with("@im.chatroom")
                 || contact.as_ref().is_some_and(|v| {
@@ -2437,6 +2543,15 @@ impl Bridge {
         edit_msg_id: Option<i64>,
     ) {
         let Ok(Some(bound)) = self.store.get_binding_by_tg(chat_id, topic_id).await else {
+            if edit_msg_id.is_none() {
+                let mut guard = self.interactions.lock().await;
+                let st = guard
+                    .blacklist_views
+                    .entry((chat_id, topic_id))
+                    .or_default();
+                st.query.clear();
+                st.page = 1;
+            }
             self.show_blacklist_card(chat_id, topic_id, edit_msg_id).await;
             return;
         };
@@ -2449,21 +2564,24 @@ impl Bridge {
         } else {
             bound.wxid.as_str()
         };
-        let is_official = !bound.is_room
-            && self
-                .store
+        let verify_flag = if bound.is_room {
+            None
+        } else {
+            self.store
                 .get_contact(&bound.wxid)
                 .await
                 .ok()
                 .flatten()
-                .and_then(|c| is_official_verify_flag(c.verify_flag))
-                == Some(true);
+                .and_then(|c| c.verify_flag)
+        };
         let kind_tag = if bound.is_room {
             "微信群"
-        } else if is_official {
-            "公众号"
         } else {
-            "好友"
+            match classify_blacklist_kind(&bound.wxid, verify_flag) {
+                1 => "微信群",
+                2 => "公众号",
+                _ => "好友",
+            }
         };
         let status = if blocked {
             "已在黑名单中（已屏蔽消息）"
@@ -2519,7 +2637,7 @@ impl Bridge {
             rows: vec![
                 primary_row,
                 vec![
-                    InlineButton::callback("查看全部黑名单", "bl:list"),
+                    InlineButton::callback("查看全部黑名单", "bl:l:all:1"),
                     InlineButton::callback("关闭", "bl:close"),
                 ],
             ],
@@ -2559,23 +2677,17 @@ impl Bridge {
             if b.enabled || existing.contains(&b.wxid) {
                 continue;
             }
-            let is_room = b.is_room
-                || b.wxid.ends_with("@chatroom")
-                || b.wxid.ends_with("@im.chatroom");
-            let kind = if is_room {
-                1
-            } else if self
+            let verify_flag = self
                 .store
                 .get_contact(&b.wxid)
                 .await
                 .ok()
                 .flatten()
-                .and_then(|c| is_official_verify_flag(c.verify_flag))
-                == Some(true)
-            {
-                2
+                .and_then(|c| c.verify_flag);
+            let kind = if b.is_room {
+                1
             } else {
-                0
+                classify_blacklist_kind(&b.wxid, verify_flag)
             };
             let _ = self
                 .store
@@ -2703,13 +2815,32 @@ impl Bridge {
                 } else {
                     item.name.as_str()
                 };
+                let note_trimmed = item.note.trim();
+                let value_html = if note_trimmed.is_empty() {
+                    format!("<code>{}</code>", escape_html(&item.wxid))
+                } else {
+                    format!(
+                        "<code>{}</code> · {}",
+                        escape_html(&item.wxid),
+                        escape_html(&note_trimmed.chars().take(18).collect::<String>())
+                    )
+                };
                 rows_table.push(RichTableRow::raw(
                     format!("{tag} {label}"),
-                    format!("<code>{}</code>", escape_html(&item.wxid)),
+                    value_html,
                 ));
                 let tok = inter.register_blacklist_target(&item.wxid);
+                let btn_label = if note_trimmed.is_empty() {
+                    format!("{tag} {}", label.chars().take(24).collect::<String>())
+                } else {
+                    format!(
+                        "{tag} {} · {}",
+                        label.chars().take(14).collect::<String>(),
+                        note_trimmed.chars().take(10).collect::<String>()
+                    )
+                };
                 kb_rows.push(vec![InlineButton::callback(
-                    format!("{tag} {}", label.chars().take(24).collect::<String>()),
+                    btn_label,
                     format!("bl:v:{tok}"),
                 )]);
             }
@@ -2753,7 +2884,7 @@ impl Bridge {
         );
         let footer = if page_items.is_empty() {
             if !view.query.trim().is_empty() {
-                "未在黑名单中找到匹配项，可点击下方「添加黑名单」添加。"
+                "未在黑名单中找到匹配项，可直接去通讯录搜索并添加。"
             } else if all.is_empty() {
                 "当前黑名单为空。群内用 /message 屏蔽的群聊，或手动添加的会话都会统一显示在这里。"
             } else {
@@ -2789,6 +2920,114 @@ impl Bridge {
             .await;
     }
 
+    pub(crate) async fn show_blacklist_detail_card(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        wxid: &str,
+        edit_msg_id: Option<i64>,
+    ) {
+        let all = self.store.list_blacklist().await.unwrap_or_default();
+        let Some(item) = all.into_iter().find(|e| e.wxid == wxid) else {
+            self.show_blacklist_card(chat_id, topic_id, edit_msg_id)
+                .await;
+            return;
+        };
+        let kind_label = match item.kind {
+            1 => "群聊",
+            2 => "公众号",
+            _ => "好友",
+        };
+        let display = if item.name.trim().is_empty() {
+            item.wxid.as_str()
+        } else {
+            item.name.as_str()
+        };
+        let binding_status = match self.store.get_binding_by_wxid(&item.wxid).await {
+            Ok(Some(b)) => {
+                if b.tg_topic_id.is_some() {
+                    "已绑定（话题模式）"
+                } else if !b.enabled {
+                    "已绑定（独立群 · 已静音）"
+                } else {
+                    "已绑定（独立群 · 正常）"
+                }
+            }
+            _ => "未绑定（不会自动建群）",
+        };
+        let source_label = match item.source.as_str() {
+            "group" | "group_mute" | "message" => "群内 /message 屏蔽",
+            "webui" => "WebUI",
+            _ => "手动添加",
+        };
+        let tz = bridge_core::configured_tz_offset();
+        let updated_str = chrono::DateTime::from_timestamp_millis(item.updated_at)
+            .or_else(|| chrono::DateTime::from_timestamp(item.updated_at, 0))
+            .map(|dt| dt.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "未知".into());
+        let note_display = if item.note.trim().is_empty() {
+            "无"
+        } else {
+            item.note.trim()
+        };
+        let rows = vec![
+            RichTableRow::plain("名称", display),
+            RichTableRow::plain("类型", kind_label),
+            RichTableRow::raw("微信 ID", format!("<code>{}</code>", escape_html(&item.wxid))),
+            RichTableRow::plain("屏蔽来源", source_label),
+            RichTableRow::plain("绑定状态", binding_status),
+            RichTableRow::plain("屏蔽备注", note_display),
+            RichTableRow::plain("更新时间", &updated_str),
+        ];
+        let lines = [
+            "<b>黑名单详情</b>".to_string(),
+            format!("名称：<b>{}</b>", escape_html(display)),
+            format!("类型：{kind_label}"),
+            format!("微信 ID：<code>{}</code>", escape_html(&item.wxid)),
+            format!("屏蔽来源：{source_label}"),
+            format!("绑定状态：{binding_status}"),
+            format!("屏蔽备注：{}", escape_html(note_display)),
+            format!("更新时间：<code>{updated_str}</code>"),
+        ];
+        let rich_html =
+            build_rich_table_card_html(&rows, Some("黑名单详情"), Some(display), None, None);
+        let tok = self
+            .interactions
+            .lock()
+            .await
+            .register_blacklist_target(&item.wxid);
+        let kb = InlineKeyboardMarkup {
+            rows: vec![
+                vec![
+                    InlineButton::callback("✏️ 编辑备注", format!("bl:n:{tok}")),
+                    InlineButton::callback("🏷 编辑名称", format!("bl:m:{tok}")),
+                ],
+                vec![
+                    InlineButton::callback("移出黑名单", format!("bl:rm:{tok}"))
+                        .with_style("primary"),
+                ],
+                vec![InlineButton::callback("‹ 返回列表", "bl:list")],
+            ],
+        };
+        let compat = self.is_compat_mode(chat_id).await;
+        let _ = self
+            .tg
+            .deliver_rich_card(
+                chat_id,
+                &lines.join("\n"),
+                Some(&rich_html),
+                None,
+                edit_msg_id,
+                &SendOptions {
+                    topic_id,
+                    reply_markup: Some(kb),
+                    ..Default::default()
+                },
+                compat,
+            )
+            .await;
+    }
+
     pub(crate) async fn handle_blacklist_callback(&self, cb: &TgCallbackQuery, data: &str) {
         let Some(m) = cb.message.as_ref() else {
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
@@ -2800,14 +3039,35 @@ impl Bridge {
             return;
         }
         if rest == "close" || rest == "cancel" {
-            self.interactions
+            let prev_prompt = self
+                .interactions
                 .lock()
                 .await
-                .clear_pending_prompt(&(m.chat.id, m.message_thread_id));
+                .take_pending_prompt(&(m.chat.id, m.message_thread_id));
             if rest == "cancel" {
                 let _ = self.tg.answer_callback_query(&cb.id, Some("已取消"), false).await;
-                self.show_blacklist_card(m.chat.id, m.message_thread_id, Some(m.message_id))
-                    .await;
+                match prev_prompt {
+                    Some(
+                        PendingTextPrompt::BlacklistEditNote { wxid, .. }
+                        | PendingTextPrompt::BlacklistEditName { wxid, .. },
+                    ) => {
+                        self.show_blacklist_detail_card(
+                            m.chat.id,
+                            m.message_thread_id,
+                            &wxid,
+                            Some(m.message_id),
+                        )
+                        .await;
+                    }
+                    _ => {
+                        self.show_blacklist_card(
+                            m.chat.id,
+                            m.message_thread_id,
+                            Some(m.message_id),
+                        )
+                        .await;
+                    }
+                }
             } else {
                 let _ = self.tg.dismiss_rich_card(m, Some(cb.from.id), None).await;
                 let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
@@ -2941,9 +3201,12 @@ impl Bridge {
                 .map(|e| e.wxid)
                 .collect();
             let mut candidates: Vec<(String, String, &'static str, bool)> = Vec::new();
+            let mut seen_wxids = std::collections::HashSet::new();
             for r in self.store.list_rooms(Some(&query), 200).await.unwrap_or_default() {
-                let blocked = blocked_set.contains(&r.chatroom_id);
-                candidates.push((r.chatroom_id.clone(), r.display_name().to_string(), "[群]", blocked));
+                if seen_wxids.insert(r.chatroom_id.clone()) {
+                    let blocked = blocked_set.contains(&r.chatroom_id);
+                    candidates.push((r.chatroom_id.clone(), r.display_name().to_string(), "[群]", blocked));
+                }
             }
             for c in self
                 .store
@@ -2954,15 +3217,42 @@ impl Bridge {
                 if c.wxid.ends_with("@chatroom") || c.wxid.ends_with("@im.chatroom") {
                     continue;
                 }
-                let tag = if !c.wxid.ends_with("@openim")
-                    && is_official_verify_flag(c.verify_flag) == Some(true)
-                {
-                    "[公]"
+                if seen_wxids.insert(c.wxid.clone()) {
+                    let tag = match classify_blacklist_kind(&c.wxid, c.verify_flag) {
+                        1 => "[群]",
+                        2 => "[公]",
+                        _ => "[友]",
+                    };
+                    let blocked = blocked_set.contains(&c.wxid);
+                    candidates.push((c.wxid.clone(), c.display_name().to_string(), tag, blocked));
+                }
+            }
+            let q_low = query.to_ascii_lowercase();
+            for b in self.store.list_bindings().await.unwrap_or_default() {
+                if seen_wxids.contains(&b.wxid) {
+                    continue;
+                }
+                let name = if b.title.trim().is_empty() {
+                    b.wxid.clone()
                 } else {
-                    "[友]"
+                    b.title.trim().to_string()
                 };
-                let blocked = blocked_set.contains(&c.wxid);
-                candidates.push((c.wxid.clone(), c.display_name().to_string(), tag, blocked));
+                if b.wxid.to_ascii_lowercase().contains(&q_low)
+                    || name.to_ascii_lowercase().contains(&q_low)
+                {
+                    seen_wxids.insert(b.wxid.clone());
+                    let tag = if b.is_room {
+                        "[群]"
+                    } else {
+                        match classify_blacklist_kind(&b.wxid, None) {
+                            1 => "[群]",
+                            2 => "[公]",
+                            _ => "[友]",
+                        }
+                    };
+                    let blocked = blocked_set.contains(&b.wxid);
+                    candidates.push((b.wxid, name, tag, blocked));
+                }
             }
             const PAGE_SIZE: usize = 6;
             let total = candidates.len();
@@ -2989,12 +3279,17 @@ impl Bridge {
                     }
                 }
                 let looks_like_wxid = !query.contains(char::is_whitespace)
-                    && (query.starts_with("wxid_")
+                    && (query == "app"
+                        || query.ends_with("@app")
+                        || query.starts_with("wxid_")
                         || query.starts_with("gh_")
                         || query.ends_with("@chatroom")
                         || query.ends_with("@im.chatroom")
                         || query.ends_with("@openim"));
-                if looks_like_wxid && !blocked_set.contains(&query) {
+                if looks_like_wxid
+                    && !blocked_set.contains(&query)
+                    && !seen_wxids.contains(&query)
+                {
                     let tok = inter.register_blacklist_target(&query);
                     rows.push(vec![
                         InlineButton::callback(
@@ -3026,7 +3321,7 @@ impl Bridge {
                 rows.push(nav);
             }
             rows.push(vec![
-                InlineButton::callback("‹ 返回添加", "bl:add"),
+                InlineButton::callback("重新搜索", "bl:add"),
                 InlineButton::callback("‹ 返回列表", "bl:list"),
             ]);
             let html = if candidates.is_empty() {
@@ -3076,49 +3371,98 @@ impl Bridge {
                 .map(|e| e.wxid)
                 .collect();
             let mut candidates: Vec<(String, String, bool)> = match cat {
-                "room" => self
-                    .store
-                    .list_rooms(None, 100_000)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|r| {
-                        let b = blocked_set.contains(&r.chatroom_id);
-                        (r.chatroom_id.clone(), r.display_name().to_string(), b)
-                    })
-                    .collect(),
-                "official" => self
-                    .store
-                    .list_contacts(None, 100_000)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|c| {
-                        !c.wxid.ends_with("@openim")
-                            && is_official_verify_flag(c.verify_flag) == Some(true)
-                    })
-                    .map(|c| {
-                        let b = blocked_set.contains(&c.wxid);
-                        (c.wxid.clone(), c.display_name().to_string(), b)
-                    })
-                    .collect(),
-                _ => self
-                    .store
-                    .list_contacts(None, 100_000)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|c| {
-                        !c.wxid.ends_with("@chatroom")
-                            && !c.wxid.ends_with("@im.chatroom")
-                            && (c.wxid.ends_with("@openim")
-                                || is_official_verify_flag(c.verify_flag) != Some(true))
-                    })
-                    .map(|c| {
-                        let b = blocked_set.contains(&c.wxid);
-                        (c.wxid.clone(), c.display_name().to_string(), b)
-                    })
-                    .collect(),
+                "room" => {
+                    let mut out: Vec<(String, String, bool)> = self
+                        .store
+                        .list_rooms(None, 100_000)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|r| {
+                            let b = blocked_set.contains(&r.chatroom_id);
+                            (r.chatroom_id.clone(), r.display_name().to_string(), b)
+                        })
+                        .collect();
+                    let seen: std::collections::HashSet<String> =
+                        out.iter().map(|(id, _, _)| id.clone()).collect();
+                    for bd in self.store.list_bindings().await.unwrap_or_default() {
+                        if bd.is_room && !seen.contains(&bd.wxid) {
+                            let bl = blocked_set.contains(&bd.wxid);
+                            let name = if bd.title.trim().is_empty() {
+                                bd.wxid.clone()
+                            } else {
+                                bd.title.trim().to_string()
+                            };
+                            out.push((bd.wxid, name, bl));
+                        }
+                    }
+                    out
+                }
+                "official" => {
+                    let mut out: Vec<(String, String, bool)> = self
+                        .store
+                        .list_contacts(None, 100_000)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|c| classify_blacklist_kind(&c.wxid, c.verify_flag) == 2)
+                        .map(|c| {
+                            let b = blocked_set.contains(&c.wxid);
+                            (c.wxid.clone(), c.display_name().to_string(), b)
+                        })
+                        .collect();
+                    let seen: std::collections::HashSet<String> =
+                        out.iter().map(|(id, _, _)| id.clone()).collect();
+                    for bd in self.store.list_bindings().await.unwrap_or_default() {
+                        if !bd.is_room
+                            && !seen.contains(&bd.wxid)
+                            && classify_blacklist_kind(&bd.wxid, None) == 2
+                        {
+                            let bl = blocked_set.contains(&bd.wxid);
+                            let name = if bd.title.trim().is_empty() {
+                                bd.wxid.clone()
+                            } else {
+                                bd.title.trim().to_string()
+                            };
+                            out.push((bd.wxid, name, bl));
+                        }
+                    }
+                    out
+                }
+                _ => {
+                    let all_contacts = self
+                        .store
+                        .list_contacts(None, 100_000)
+                        .await
+                        .unwrap_or_default();
+                    // Track ALL known contacts BEFORE filtering so bound non-`gh_` official
+                    // accounts (classified via `verify_flag & 8`) never leak into Friends browse.
+                    let seen: std::collections::HashSet<String> =
+                        all_contacts.iter().map(|c| c.wxid.clone()).collect();
+                    let mut out: Vec<(String, String, bool)> = all_contacts
+                        .into_iter()
+                        .filter(|c| classify_blacklist_kind(&c.wxid, c.verify_flag) == 0)
+                        .map(|c| {
+                            let b = blocked_set.contains(&c.wxid);
+                            (c.wxid.clone(), c.display_name().to_string(), b)
+                        })
+                        .collect();
+                    for bd in self.store.list_bindings().await.unwrap_or_default() {
+                        if !bd.is_room
+                            && !seen.contains(&bd.wxid)
+                            && classify_blacklist_kind(&bd.wxid, None) == 0
+                        {
+                            let bl = blocked_set.contains(&bd.wxid);
+                            let name = if bd.title.trim().is_empty() {
+                                bd.wxid.clone()
+                            } else {
+                                bd.title.trim().to_string()
+                            };
+                            out.push((bd.wxid, name, bl));
+                        }
+                    }
+                    out
+                }
             };
             candidates.sort_by(|a, b| a.1.cmp(&b.1));
             const PAGE_SIZE: usize = 6;
@@ -3170,7 +3514,7 @@ impl Bridge {
                 rows.push(nav);
             }
             rows.push(vec![
-                InlineButton::callback("‹ 返回添加", "bl:add"),
+                InlineButton::callback("重新搜索", "bl:add"),
                 InlineButton::callback("‹ 返回列表", "bl:list"),
             ]);
             let html = if total == 0 {
@@ -3357,105 +3701,14 @@ impl Bridge {
                     .await;
                 return;
             };
-            let all = self.store.list_blacklist().await.unwrap_or_default();
-            let Some(item) = all.into_iter().find(|e| e.wxid == wxid) else {
-                let _ = self
-                    .tg
-                    .answer_callback_query(&cb.id, Some("该条目已不在黑名单中"), false)
-                    .await;
-                self.show_blacklist_card(m.chat.id, m.message_thread_id, Some(m.message_id))
-                    .await;
-                return;
-            };
-            let kind_label = match item.kind {
-                1 => "群聊",
-                2 => "公众号",
-                _ => "好友",
-            };
-            let display = if item.name.trim().is_empty() {
-                item.wxid.as_str()
-            } else {
-                item.name.as_str()
-            };
-            let binding_status = match self.store.get_binding_by_wxid(&item.wxid).await {
-                Ok(Some(b)) => {
-                    if b.tg_topic_id.is_some() {
-                        "已绑定（话题）"
-                    } else {
-                        "已绑定（独立群）"
-                    }
-                }
-                _ => "未绑定",
-            };
-            let source_label = match item.source.as_str() {
-                "group" | "group_mute" | "message" => "群内 /message 屏蔽",
-                "webui" => "WebUI",
-                _ => "手动添加",
-            };
-            let tz = bridge_core::configured_tz_offset();
-            let updated_str = chrono::DateTime::from_timestamp_millis(item.updated_at)
-                .or_else(|| chrono::DateTime::from_timestamp(item.updated_at, 0))
-                .map(|dt| dt.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string())
-                .unwrap_or_else(|| "未知".into());
-            let mut rows = vec![
-                RichTableRow::plain("名称", display),
-                RichTableRow::plain("类型", kind_label),
-                RichTableRow::raw("微信 ID", format!("<code>{}</code>", escape_html(&item.wxid))),
-                RichTableRow::plain("屏蔽来源", source_label),
-                RichTableRow::plain("绑定状态", binding_status),
-                RichTableRow::plain("更新时间", &updated_str),
-            ];
-            let mut lines = vec![
-                "<b>黑名单详情</b>".to_string(),
-                format!("名称：<b>{}</b>", escape_html(display)),
-                format!("类型：{kind_label}"),
-                format!("微信 ID：<code>{}</code>", escape_html(&item.wxid)),
-                format!("屏蔽来源：{source_label}"),
-                format!("绑定状态：{binding_status}"),
-                format!("更新时间：<code>{updated_str}</code>"),
-            ];
-            if !item.note.trim().is_empty() {
-                rows.push(RichTableRow::plain("备注", item.note.trim()));
-                lines.push(format!("备注：{}", escape_html(item.note.trim())));
-            }
-            let rich_html =
-                build_rich_table_card_html(&rows, Some("黑名单详情"), Some(display), None, None);
-            let tok = self
-                .interactions
-                .lock()
-                .await
-                .register_blacklist_target(&item.wxid);
-            let kb = InlineKeyboardMarkup {
-                rows: vec![
-                    vec![
-                        InlineButton::callback("✏️ 编辑备注", format!("bl:n:{tok}")),
-                        InlineButton::callback("🏷 编辑名称", format!("bl:m:{tok}")),
-                    ],
-                    vec![
-                        InlineButton::callback("移出黑名单", format!("bl:rm:{tok}"))
-                            .with_style("primary"),
-                    ],
-                    vec![InlineButton::callback("‹ 返回列表", "bl:list")],
-                ],
-            };
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
-            let compat = self.is_compat_mode(m.chat.id).await;
-            let _ = self
-                .tg
-                .deliver_rich_card(
-                    m.chat.id,
-                    &lines.join("\n"),
-                    Some(&rich_html),
-                    None,
-                    Some(m.message_id),
-                    &SendOptions {
-                        topic_id: m.message_thread_id,
-                        reply_markup: Some(kb),
-                        ..Default::default()
-                    },
-                    compat,
-                )
-                .await;
+            self.show_blacklist_detail_card(
+                m.chat.id,
+                m.message_thread_id,
+                &wxid,
+                Some(m.message_id),
+            )
+            .await;
             return;
         }
         if let Some(filter) = rest.strip_prefix("f:") {
@@ -3473,21 +3726,79 @@ impl Bridge {
                 .await;
             return;
         }
-        if let Some(p_str) = rest.strip_prefix("p:")
-            && let Ok(p) = p_str.parse::<usize>()
-        {
-            {
-                let mut guard = self.interactions.lock().await;
-                let st = guard
-                    .blacklist_views
-                    .entry((m.chat.id, m.message_thread_id))
-                    .or_default();
-                st.page = p.max(1);
+        if let Some(p_str) = rest.strip_prefix("p:") {
+            if let Ok(p) = p_str.parse::<usize>() {
+                {
+                    let mut guard = self.interactions.lock().await;
+                    let st = guard
+                        .blacklist_views
+                        .entry((m.chat.id, m.message_thread_id))
+                        .or_default();
+                    st.page = p.max(1);
+                }
+                let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+                self.show_blacklist_card(m.chat.id, m.message_thread_id, Some(m.message_id))
+                    .await;
+                return;
             }
-            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
-            self.show_blacklist_card(m.chat.id, m.message_thread_id, Some(m.message_id))
+            // Legacy v6 `bl:p:<tok>:<idx>` picker token support
+            if let Some((tok, _idx)) = p_str.split_once(':')
+                && let Some(wxid) = self
+                    .interactions
+                    .lock()
+                    .await
+                    .resolve_blacklist_target(tok)
+            {
+                let note = self
+                    .interactions
+                    .lock()
+                    .await
+                    .blacklist_pick_notes
+                    .remove(tok)
+                    .unwrap_or_default();
+                let is_room = wxid.ends_with("@chatroom") || wxid.ends_with("@im.chatroom");
+                let (title, _) = self.conversation_meta(&wxid, is_room).await;
+                let verify_flag = self
+                    .store
+                    .get_contact(&wxid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.verify_flag);
+                let kind = classify_blacklist_kind(&wxid, verify_flag);
+                let now = Utc::now().timestamp_millis();
+                let _ = self
+                    .store
+                    .upsert_blacklist(&BlacklistEntry {
+                        wxid: wxid.clone(),
+                        name: title,
+                        kind,
+                        note,
+                        source: "telegram".into(),
+                        created_at: now,
+                        updated_at: now,
+                    })
+                    .await;
+                if let Ok(Some(mut b)) = self.store.get_binding_by_wxid(&wxid).await
+                    && b.enabled
+                {
+                    b.enabled = false;
+                    b.updated_at = Utc::now().timestamp();
+                    let _ = self.store.update_binding(&b).await;
+                }
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("已加入黑名单"), false)
+                    .await;
+                self.show_blacklist_detail_card(
+                    m.chat.id,
+                    m.message_thread_id,
+                    &wxid,
+                    Some(m.message_id),
+                )
                 .await;
-            return;
+                return;
+            }
         }
         if rest == "cur:del" || rest.starts_with("cur:rm:") {
             let wxid_opt = if let Some(raw_tok) = rest.strip_prefix("cur:rm:") {
@@ -3572,23 +3883,29 @@ impl Bridge {
         }
         let is_cur_add = rest == "cur:add" || rest.starts_with("cur:add:") || rest.starts_with("cur:");
         if is_cur_add || rest.starts_with("addpick:") {
-            let wxid_opt = if rest == "cur:add" {
-                self.store
-                    .get_binding_by_tg(m.chat.id, m.message_thread_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|b| b.wxid)
+            let (wxid_opt, pick_note) = if rest == "cur:add" {
+                (
+                    self.store
+                        .get_binding_by_tg(m.chat.id, m.message_thread_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|b| b.wxid),
+                    String::new(),
+                )
             } else {
                 let raw_tok = rest
                     .strip_prefix("cur:add:")
                     .or_else(|| rest.strip_prefix("cur:"))
                     .or_else(|| rest.strip_prefix("addpick:"))
                     .unwrap_or("");
-                self.interactions
-                    .lock()
-                    .await
-                    .resolve_blacklist_target(raw_tok)
+                let mut inter = self.interactions.lock().await;
+                let resolved = inter.resolve_blacklist_target(raw_tok);
+                let note = inter
+                    .blacklist_pick_notes
+                    .remove(raw_tok)
+                    .unwrap_or_default();
+                (resolved, note)
             };
             let Some(wxid_owned) = wxid_opt else {
                 let _ = self
@@ -3611,21 +3928,14 @@ impl Bridge {
             let wxid = wxid_owned.as_str();
             let is_room = wxid.ends_with("@chatroom") || wxid.ends_with("@im.chatroom");
             let (title, _) = self.conversation_meta(wxid, is_room).await;
-            let kind = if is_room {
-                1
-            } else if self
+            let verify_flag = self
                 .store
                 .get_contact(wxid)
                 .await
                 .ok()
                 .flatten()
-                .and_then(|c| is_official_verify_flag(c.verify_flag))
-                == Some(true)
-            {
-                2
-            } else {
-                0
-            };
+                .and_then(|c| c.verify_flag);
+            let kind = classify_blacklist_kind(wxid, verify_flag);
             let now = Utc::now().timestamp_millis();
             let _ = self
                 .store
@@ -3633,7 +3943,7 @@ impl Bridge {
                     wxid: wxid.to_string(),
                     name: title,
                     kind,
-                    note: String::new(),
+                    note: pick_note,
                     source: "telegram".into(),
                     created_at: now,
                     updated_at: now,
@@ -3658,8 +3968,13 @@ impl Bridge {
                 )
                 .await;
             } else {
-                self.show_blacklist_card(m.chat.id, m.message_thread_id, Some(m.message_id))
-                    .await;
+                self.show_blacklist_detail_card(
+                    m.chat.id,
+                    m.message_thread_id,
+                    wxid,
+                    Some(m.message_id),
+                )
+                .await;
             }
         }
     }
@@ -3786,7 +4101,7 @@ impl Bridge {
                     .group_title(true, &actual_name, &remark, &bound.wxid)
                     .await;
                 let tg_synced = self
-                    .sync_telegram_binding_metadata(&bound, &target_title, &avatar_url, false)
+                    .sync_telegram_binding_metadata_opts(&bound, &target_title, &avatar_url, false, true)
                     .await;
                 let done_html = [
                     "<b>✅ 微信群信息同步完成</b>".to_string(),
@@ -3852,11 +4167,12 @@ impl Bridge {
                             .group_title(false, &c.nickname, &c.remark, &c.wxid)
                             .await;
                         let tg_synced = self
-                            .sync_telegram_binding_metadata(
+                            .sync_telegram_binding_metadata_opts(
                                 &bound,
                                 &target_title,
                                 &c.avatar_url,
                                 false,
+                                true,
                             )
                             .await;
                         let mut lines = vec![
@@ -4013,7 +4329,7 @@ impl Bridge {
                     } {
                         let title = bridge.group_title(b.is_room, name, remark, &b.wxid).await;
                         if bridge
-                            .sync_telegram_binding_metadata(&b, &title, avatar, false)
+                            .sync_telegram_binding_metadata_opts(&b, &title, avatar, false, true)
                             .await
                         {
                             tg_synced_cnt += 1;
@@ -4198,20 +4514,17 @@ impl Bridge {
                 }
                 // Sync mute state into blacklist table matching `origin/v6:syncReceiveState`.
                 if !b.enabled {
-                    let kind = if b.is_room {
-                        1
-                    } else if self
+                    let verify_flag = self
                         .store
                         .get_contact(&b.wxid)
                         .await
                         .ok()
                         .flatten()
-                        .and_then(|c| is_official_verify_flag(c.verify_flag))
-                        == Some(true)
-                    {
-                        2
+                        .and_then(|c| c.verify_flag);
+                    let kind = if b.is_room {
+                        1
                     } else {
-                        0
+                        classify_blacklist_kind(&b.wxid, verify_flag)
                     };
                     let now = Utc::now().timestamp_millis();
                     let _ = self
@@ -4557,16 +4870,54 @@ impl Bridge {
             return;
         }
 
-        // Snapshot protected/bound IDs without holding `group_create_lock.write()` across MTProto RPCs.
-        let mut protected: std::collections::HashSet<i64> = self
+        // Snapshot protected/bound IDs fail-closed without holding `group_create_lock.write()` across MTProto RPCs.
+        let mut protected: std::collections::HashSet<i64> = match self
             .store
             .protected_group_ids()
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        if let Ok(bindings) = self.store.list_bindings().await {
-            protected.extend(bindings.into_iter().map(|b| b.tg_chat_id));
+        {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(e) => {
+                let html = format!(
+                    "❌ 读取受保护群列表失败，已中止扫描：{}",
+                    escape_html(&e.to_string())
+                );
+                let _ = self
+                    .tg
+                    .deliver_rich_card_ref(
+                        chat_id,
+                        &html,
+                        None,
+                        None,
+                        edit_ref,
+                        &SendOptions::default(),
+                        compat,
+                    )
+                    .await;
+                return;
+            }
+        };
+        match self.store.list_bindings().await {
+            Ok(bindings) => protected.extend(bindings.into_iter().map(|b| b.tg_chat_id)),
+            Err(e) => {
+                let html = format!(
+                    "❌ 读取已绑定群列表失败，已中止扫描：{}",
+                    escape_html(&e.to_string())
+                );
+                let _ = self
+                    .tg
+                    .deliver_rich_card_ref(
+                        chat_id,
+                        &html,
+                        None,
+                        None,
+                        edit_ref,
+                        &SendOptions::default(),
+                        compat,
+                    )
+                    .await;
+                return;
+            }
         }
 
         let dialogs = match user.dialog_snapshots().await {
@@ -4646,7 +4997,7 @@ impl Bridge {
             )]);
             let empty_msg = match flood_wait_secs {
                 Some(wait) => format!(
-                    "⚠️ 扫描过程中触发 Telegram 频率限制（请等待约 <b>{wait}</b> 秒后重试）。"
+                    "✅ 未发现未绑定的双人孤儿群。\n\n⚠️ 扫描过程中触发 Telegram 频率限制（FloodWait {wait}s），部分群组未能完成校验，请稍后重试。"
                 ),
                 None => "✅ 未发现未绑定的双人孤儿群。".to_string(),
             };
@@ -4687,7 +5038,7 @@ impl Bridge {
 
         let unarchived_count = orphans.iter().filter(|o| !o.archived).count();
         let deletable_count = orphans.iter().filter(|o| o.is_owner_creator).count();
-        let total_skipped: usize = skipped_counts.values().sum();
+        let _ = skipped_counts;
         let mut lines = vec![
             format!("<b>🧹 扫描到 {} 个未绑定双人孤儿群</b>", orphans.len()),
             String::new(),
@@ -4699,17 +5050,9 @@ impl Bridge {
                 deletable_count
             ),
         ];
-        if total_skipped > 0 {
-            let mut parts: Vec<String> = skipped_counts
-                .iter()
-                .map(|(k, v)| format!("{k}×{v}"))
-                .collect();
-            parts.sort();
-            lines.push(format!("已跳过：{total_skipped} 个（{}）", parts.join("、")));
-        }
         if let Some(wait) = flood_wait_secs {
             lines.push(format!(
-                "⚠️ 扫描触发 Telegram 频率限制（需等待约 {wait} 秒），仅展示已校验的部分结果。"
+                "⚠️ 扫描触发 Telegram 频率限制（FloodWait {wait}s），仅展示已校验的部分结果。"
             ));
         }
         if truncated {
@@ -4733,7 +5076,7 @@ impl Bridge {
                 .date_ts
                 .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
                 .map(|dt| format!(" · {}", dt.format("%Y-%m-%d")))
-                .unwrap_or_default();
+                .unwrap_or_else(|| " · 未知时间".into());
             lines.push(format!(
                 "• <b>{}</b> (<code>{}</code>){date_suffix}{tag}",
                 escape_html(&item.title),
@@ -4894,21 +5237,41 @@ impl Bridge {
                     false,
                 )
                 .await;
-            let protected: std::collections::HashSet<i64> = self
+            let protected: std::collections::HashSet<i64> = match self
                 .store
                 .protected_group_ids()
                 .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+            {
+                Ok(ids) => ids.into_iter().collect(),
+                Err(e) => {
+                    let html = format!(
+                        "❌ 读取受保护群列表失败，已中止归档：{}",
+                        escape_html(&e.to_string())
+                    );
+                    let _ = self
+                        .tg
+                        .deliver_rich_card_ref(
+                            m.chat.id,
+                            &html,
+                            None,
+                            None,
+                            Some(&card_ref),
+                            &SendOptions::default(),
+                            compat,
+                        )
+                        .await;
+                    return;
+                }
+            };
             let mut verified = Vec::with_capacity(targets.len());
-            let mut skipped = 0usize;
-            let mut flood_hit = false;
+            let mut skip_reasons: std::collections::BTreeMap<&'static str, usize> =
+                std::collections::BTreeMap::new();
+            let mut flood_wait_secs: Option<u64> = None;
             for cid in targets {
                 let still_unbound = !protected.contains(&cid)
                     && matches!(self.store.get_binding_by_tg(cid, None).await, Ok(None));
                 if !still_unbound {
-                    skipped += 1;
+                    *skip_reasons.entry("已重新绑定/受保护").or_insert(0) += 1;
                     continue;
                 }
                 match user.basic_participants(cid).await {
@@ -4919,37 +5282,53 @@ impl Bridge {
                     {
                         verified.push(cid);
                     }
-                    Err(err) if parse_flood_wait_secs(&err.to_string()).is_some() => {
-                        flood_hit = true;
-                        break;
+                    Ok(_) => {
+                        *skip_reasons.entry("群成员已变化").or_insert(0) += 1;
                     }
-                    _ => {
-                        skipped += 1;
+                    Err(err) => {
+                        if let Some(wait) = parse_flood_wait_secs(&err.to_string()) {
+                            flood_wait_secs = Some(wait);
+                            break;
+                        }
+                        *skip_reasons.entry("读取成员失败").or_insert(0) += 1;
                     }
                 }
             }
             let mut archived = 0usize;
-            for chunk in verified.chunks(20) {
-                match user.archive_chats(chunk, true).await {
-                    Ok(()) => archived += chunk.len(),
-                    Err(err) => {
-                        skipped += chunk.len();
-                        if err.to_string().contains("FLOOD_WAIT") {
-                            flood_hit = true;
-                            break;
+            if flood_wait_secs.is_none() {
+                for chunk in verified.chunks(20) {
+                    match user.archive_chats(chunk, true).await {
+                        Ok(()) => archived += chunk.len(),
+                        Err(err) => {
+                            *skip_reasons.entry("归档接口失败").or_insert(0) += chunk.len();
+                            if let Some(wait) = parse_flood_wait_secs(&err.to_string()) {
+                                flood_wait_secs = Some(wait);
+                                break;
+                            } else if err.to_string().contains("FLOOD_WAIT") {
+                                flood_wait_secs = Some(60);
+                                break;
+                            }
                         }
                     }
                 }
             }
+            let skipped: usize = skip_reasons.values().sum();
             let mut lines = vec![
                 "<b>📦 孤儿群归档完成</b>".to_string(),
                 format!("• 已归档：<b>{archived}</b> 个（保留全部聊天记录）"),
             ];
             if skipped > 0 {
-                lines.push(format!("• 已跳过：<b>{skipped}</b> 个"));
+                let detail = skip_reasons
+                    .iter()
+                    .map(|(k, v)| format!("{k}×{v}"))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                lines.push(format!("• 已跳过：<b>{skipped}</b> 个（{detail}）"));
             }
-            if flood_hit {
-                lines.push("⚠️ 触发 Telegram 频率限制，已提前停止，请稍后重试。".to_string());
+            if let Some(wait) = flood_wait_secs {
+                lines.push(format!(
+                    "⚠️ 触发 Telegram 频率限制（FloodWait {wait}s），已提前停止，请稍后重试。"
+                ));
             }
             let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
                 "🔄 重新扫描",
@@ -5000,8 +5379,13 @@ impl Bridge {
             ];
             for item in deletable.iter().take(20) {
                 let tag = if item.archived { " [已归档]" } else { "" };
+                let date_suffix = item
+                    .date_ts
+                    .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                    .map(|dt| format!(" · {}", dt.format("%Y-%m-%d")))
+                    .unwrap_or_else(|| " · 未知时间".into());
                 lines.push(format!(
-                    "• <b>{}</b> (<code>{}</code>){tag}",
+                    "• <b>{}</b> (<code>{}</code>){date_suffix}{tag}",
                     escape_html(&item.title),
                     item.chat_id
                 ));
@@ -5080,17 +5464,37 @@ impl Bridge {
                 .await;
 
             let _guard = self.group_create_lock.write().await;
-            let protected: std::collections::HashSet<i64> = self
+            let protected: std::collections::HashSet<i64> = match self
                 .store
                 .protected_group_ids()
                 .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+            {
+                Ok(ids) => ids.into_iter().collect(),
+                Err(e) => {
+                    let html = format!(
+                        "❌ 读取受保护群列表失败，已中止清理：{}",
+                        escape_html(&e.to_string())
+                    );
+                    let _ = self
+                        .tg
+                        .deliver_rich_card_ref(
+                            m.chat.id,
+                            &html,
+                            None,
+                            None,
+                            Some(&card_ref),
+                            &SendOptions::default(),
+                            compat,
+                        )
+                        .await;
+                    return;
+                }
+            };
             let mut deleted = 0usize;
-            let mut skipped = 0usize;
+            let mut skip_reasons: std::collections::BTreeMap<&'static str, usize> =
+                std::collections::BTreeMap::new();
             let mut failed = 0usize;
-            let mut flood_hit = false;
+            let mut flood_wait_secs: Option<u64> = None;
             for item in deletable {
                 let still_unbound = !protected.contains(&item.chat_id)
                     && matches!(
@@ -5098,26 +5502,32 @@ impl Bridge {
                         Ok(None)
                     );
                 if !still_unbound {
-                    skipped += 1;
+                    *skip_reasons.entry("已重新绑定/受保护").or_insert(0) += 1;
                     continue;
                 }
                 let (ids, creator) = match user.basic_participants(item.chat_id).await {
                     Ok(v) => v,
                     Err(err) => {
-                        if err.to_string().contains("FLOOD_WAIT") {
-                            flood_hit = true;
+                        if let Some(wait) = parse_flood_wait_secs(&err.to_string()) {
+                            flood_wait_secs = Some(wait);
+                            break;
+                        } else if err.to_string().contains("FLOOD_WAIT") {
+                            flood_wait_secs = Some(60);
                             break;
                         }
-                        skipped += 1;
+                        *skip_reasons.entry("读取成员失败").or_insert(0) += 1;
                         continue;
                     }
                 };
                 if ids.len() != 2
                     || !ids.contains(&self.bot_id)
                     || !ids.contains(&self.owner_id())
-                    || creator != Some(self.owner_id())
                 {
-                    skipped += 1;
+                    *skip_reasons.entry("群成员已变化").or_insert(0) += 1;
+                    continue;
+                }
+                if creator != Some(self.owner_id()) {
+                    *skip_reasons.entry("非群主").or_insert(0) += 1;
                     continue;
                 }
                 match user.delete_or_quit_group(item.chat_id).await {
@@ -5127,8 +5537,11 @@ impl Bridge {
                     }
                     Err(err) => {
                         failed += 1;
-                        if err.to_string().contains("FLOOD_WAIT") {
-                            flood_hit = true;
+                        if let Some(wait) = parse_flood_wait_secs(&err.to_string()) {
+                            flood_wait_secs = Some(wait);
+                            break;
+                        } else if err.to_string().contains("FLOOD_WAIT") {
+                            flood_wait_secs = Some(60);
                             break;
                         }
                     }
@@ -5136,18 +5549,28 @@ impl Bridge {
             }
             drop(_guard);
 
+            let skipped: usize = skip_reasons.values().sum();
             let mut lines = vec![
                 "<b>🧹 孤儿群清理完成</b>".to_string(),
                 format!("• 已永久解散并删除：<b>{deleted}</b> 个"),
             ];
             if skipped > 0 {
-                lines.push(format!("• 安全跳过（二次校验未通过）：<b>{skipped}</b> 个"));
+                let detail = skip_reasons
+                    .iter()
+                    .map(|(k, v)| format!("{k}×{v}"))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                lines.push(format!(
+                    "• 安全跳过（二次校验未通过）：<b>{skipped}</b> 个（{detail}）"
+                ));
             }
             if failed > 0 {
                 lines.push(format!("• 删除失败：<b>{failed}</b> 个"));
             }
-            if flood_hit {
-                lines.push("⚠️ 触发 Telegram 频率限制，已安全暂停，请稍后重新扫描。".to_string());
+            if let Some(wait) = flood_wait_secs {
+                lines.push(format!(
+                    "⚠️ 触发 Telegram 频率限制（FloodWait {wait}s），已安全暂停，请稍后重新扫描。"
+                ));
             }
             let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
                 "🔄 重新扫描",
@@ -5172,6 +5595,20 @@ impl Bridge {
         }
 
         let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+    }
+}
+
+pub(crate) fn classify_blacklist_kind(wxid: &str, verify_flag: Option<i32>) -> i32 {
+    if wxid.ends_with("@chatroom") || wxid.ends_with("@im.chatroom") {
+        1
+    } else if wxid.starts_with("gh_")
+        || wxid == "app"
+        || wxid.ends_with("@app")
+        || (!wxid.ends_with("@openim") && is_official_verify_flag(verify_flag) == Some(true))
+    {
+        2
+    } else {
+        0
     }
 }
 

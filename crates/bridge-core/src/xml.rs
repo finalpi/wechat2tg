@@ -252,6 +252,8 @@ struct RawRecordItem {
     emoji_auth_key: String,
     emoji_aes_key: String,
     emoji_md5: String,
+    emoji_extern_url: String,
+    emoji_thumb_url: String,
 }
 
 /// Parses a WeChat `<recordinfo>` XML payload into a clean `ChatRecord` (flattening nested
@@ -293,6 +295,32 @@ fn collect_record(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if current.is_some()
+                    && matches!(name.as_str(), "recordxml" | "recorditem" | "recordinfo")
+                {
+                    if let Ok(span) = reader.read_to_end(e.name()) {
+                        let raw = record_xml[span.start as usize..span.end as usize].trim();
+                        let child = if let Some(text) = raw
+                            .strip_prefix("<![CDATA[")
+                            .and_then(|x| x.strip_suffix("]]>"))
+                        {
+                            text.to_owned()
+                        } else if !raw.contains('<') {
+                            quick_xml::escape::unescape(raw)
+                                .unwrap_or_default()
+                                .into_owned()
+                        } else {
+                            raw.to_owned()
+                        };
+                        if let Some(item) = current.as_mut()
+                            && !child.is_empty()
+                        {
+                            item.nested.push_str(&child);
+                        }
+                    }
+                    buf.clear();
+                    continue;
+                }
                 if name == "dataitem" {
                     let mut item = RawRecordItem::default();
                     for attr in e.attributes().flatten() {
@@ -396,6 +424,8 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                         tp_url: String::new(),
                         auth_key: String::new(),
                         encrypt_url: String::new(),
+                        extern_url: String::new(),
+                        thumb_url: String::new(),
                     });
                 }
                 image_id = Some(id.clone());
@@ -427,6 +457,8 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                         tp_url: String::new(),
                         auth_key: String::new(),
                         encrypt_url: String::new(),
+                        extern_url: String::new(),
+                        thumb_url: String::new(),
                     });
                 }
                 if item.data_title.is_empty() {
@@ -437,7 +469,8 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
             }
             5 => {
                 let link_title = escape_html(&item.data_title);
-                if item.link.starts_with("http://") || item.link.starts_with("https://") {
+                let lower_link = item.link.to_ascii_lowercase();
+                if lower_link.starts_with("http://") || lower_link.starts_with("https://") {
                     format!("<a href=\"{}\">{link_title}</a>", escape_html(&item.link))
                 } else {
                     link_title
@@ -466,6 +499,8 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                         tp_url: String::new(),
                         auth_key: String::new(),
                         encrypt_url: String::new(),
+                        extern_url: String::new(),
+                        thumb_url: String::new(),
                     });
                 }
                 if item.data_title.is_empty() {
@@ -510,7 +545,12 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                 } else {
                     item.cdn_key.clone()
                 };
-                if !cdn.is_empty() || !item.emoji_tp_url.is_empty() || !item.emoji_encrypt_url.is_empty() {
+                if !cdn.is_empty()
+                    || !item.emoji_tp_url.is_empty()
+                    || !item.emoji_encrypt_url.is_empty()
+                    || !item.emoji_extern_url.is_empty()
+                    || !item.emoji_thumb_url.is_empty()
+                {
                     let md5 = if !item.emoji_md5.is_empty() {
                         item.emoji_md5.clone()
                     } else {
@@ -533,6 +573,8 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                         tp_url: item.emoji_tp_url.clone(),
                         auth_key: item.emoji_auth_key.clone(),
                         encrypt_url: item.emoji_encrypt_url.clone(),
+                        extern_url: item.emoji_extern_url.clone(),
+                        thumb_url: item.emoji_thumb_url.clone(),
                     });
                     image_id = Some(id.clone());
                     is_image_only = true;
@@ -583,6 +625,9 @@ fn assign_record_field(
             Some("sourcename") => item.source_name.push_str(val),
             Some("hashusername") => item.hash_username.push_str(val.trim()),
             Some("sourcetime") => item.source_time.push_str(val.trim()),
+            Some("time") if path.ends_with("dataitemsource/time") && item.source_time.is_empty() => {
+                item.source_time.push_str(val.trim());
+            }
             Some("srcmsgcreatetime") => item.src_create_time.push_str(val.trim()),
             Some("recordxml" | "recorditem" | "recordinfo") => item.nested.push_str(val),
             Some("datadesc") => item.data_desc.push_str(val),
@@ -597,10 +642,14 @@ fn assign_record_field(
             }
             Some("datafmt") => item.data_fmt.push_str(val.trim()),
             Some("fullmd5") => item.full_md5.push_str(val.trim()),
-            Some("cdnurl" | "cdnurlstring" | "externurl" | "thumburl")
-                if item.emoji_cdn_url.is_empty() =>
-            {
+            Some("cdnurl" | "cdnurlstring") if item.emoji_cdn_url.is_empty() => {
                 item.emoji_cdn_url.push_str(val.trim());
+            }
+            Some("externurl" | "externurlstring") if item.emoji_extern_url.is_empty() => {
+                item.emoji_extern_url.push_str(val.trim());
+            }
+            Some("thumburl" | "thumburlstring") if item.emoji_thumb_url.is_empty() => {
+                item.emoji_thumb_url.push_str(val.trim());
             }
             Some("encrypturl" | "encrypturlstring") if item.emoji_encrypt_url.is_empty() => {
                 item.emoji_encrypt_url.push_str(val.trim());
@@ -842,6 +891,38 @@ mod tests {
         assert_eq!(rec.attachments.len(), 1);
         assert_eq!(rec.attachments[0].file_name, "2.jpg");
     }
+}
+
+#[test]
+fn direct_unescaped_recordxml_stays_nested_in_top_level_and_flattens_when_requested() {
+    let xml = r#"<recordinfo>
+        <title>外层记录</title>
+        <datalist>
+            <dataitem datatype="17" dataid="outer-1">
+                <sourcename>Alice</sourcename>
+                <datatitle>群聊的聊天记录</datatitle>
+                <recordxml>
+                    <recordinfo>
+                        <title>内层记录</title>
+                        <datalist>
+                            <dataitem datatype="1" dataid="inner-1">
+                                <sourcename>Bob</sourcename>
+                                <datadesc>里面的消息</datadesc>
+                            </dataitem>
+                        </datalist>
+                    </recordinfo>
+                </recordxml>
+            </dataitem>
+        </datalist>
+    </recordinfo>"#;
+    let top = parse_chat_record_top_level(xml);
+    assert_eq!(top.entries.len(), 1, "inner dataitem must not leak into top-level entries");
+    assert_eq!(top.nested_records.len(), 1, "level-1 direct <recordxml> must populate nested_records");
+    assert!(top.nested_records[0].raw_xml.contains("里面的消息"));
+
+    let flat = parse_chat_record(xml);
+    assert_eq!(flat.entries.len(), 2, "parse_chat_record must still flatten nested entries");
+    assert_eq!(flat.entries[1].body_html, "里面的消息");
 }
 
 #[test]

@@ -346,8 +346,11 @@ pub(crate) fn add_fields(
                 "MODE" => "polling",
                 "DEVICE_TYPE" => "ipad",
                 "TELEGRAM_DISPLAY_MODE" => "auto",
+                "TELEGRAM_EMOJI_FALLBACK" => "links",
                 "VOICE_TRANSCRIPT_PROVIDER" => "auto",
                 "CALLBACK_PORT" => "8056",
+                "AI_CONTEXT_LIMIT" => "20",
+                "MESSAGE_BUFFER_EXPIRE_TIME" => "300000",
                 "MESSAGE_RETENTION_DAYS" => "7",
                 "SEND_TO_TG_RETRY_DELAY" => "5000",
                 "SEND_TO_WX_TIMEOUT" => "30000",
@@ -423,6 +426,12 @@ pub(crate) fn patch_environment(
             _ => return Err("invalidSetting"),
         };
         if value.is_empty() && kind == "password" {
+            if matches!(key, "BOT_TOKEN" | "API_HASH")
+                && env.get(key).is_none_or(|v| v.trim().is_empty())
+                && read_env(key).is_none()
+            {
+                return Err("invalidSetting");
+            }
             if matches!(
                 key,
                 "OPEN_API_KEY"
@@ -508,6 +517,7 @@ pub(crate) fn patch_environment(
             "AI_API_KEY"
                 | "AI_API_URL"
                 | "AI_MODEL"
+                | "AI_CONTEXT_LIMIT"
                 | "OPEN_API_KEY"
                 | "VOICE_TRANSCRIPT_PROVIDER"
                 | "TENCENT_SECRET_ID"
@@ -531,13 +541,23 @@ pub(crate) fn patch_environment(
     if !p_proto.is_empty() && (p_host.is_empty() || p_port.is_empty()) {
         return Err("proxyIncomplete");
     }
+    let effective_mode = eff("MODE");
     let cb_port = eff("CALLBACK_PORT").parse::<u16>().unwrap_or(8056);
     let webui_port = std::env::var("WEBUI_PORT")
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
         .unwrap_or(17863);
-    if patch.contains_key("CALLBACK_PORT") && cb_port == webui_port {
+    if effective_mode == "callback" && cb_port == webui_port {
         return Err("portConflict");
     }
     Ok(restart)
+}
+
+pub(crate) fn is_known_environment_key(key: &str) -> bool {
+    FIELDS.iter().any(|(_, k, _, _)| *k == key)
+        || matches!(
+            key,
+            "AI_API_URL" | "AI_API_KEY" | "AI_MODEL" | "OPEN_API_KEY"
+        )
+        || crate::v6_api::TEMPLATES.iter().any(|(k, _, _)| *k == key)
 }

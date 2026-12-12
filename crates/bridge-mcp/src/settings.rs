@@ -83,6 +83,8 @@ impl McpSettings {
             if let Ok(encoded) = serde_json::to_string(&settings) {
                 let _ = store.set_app_setting("mcp", &encoded).await;
             }
+            let _ = store.set_app_setting("mcp-token", &settings.write).await;
+            let _ = store.set_app_setting("mcp-read-token", &settings.read).await;
         }
         Ok(settings)
     }
@@ -91,7 +93,7 @@ impl McpSettings {
         Self {
             enabled: from_env("MCP_ENABLED")
                 .as_deref()
-                .map(enabled)
+                .map(|s| !s.trim().eq_ignore_ascii_case("false"))
                 .unwrap_or(self.enabled),
             write: from_env("MCP_TOKEN").unwrap_or_else(|| self.write.clone()),
             read: from_env("MCP_READ_TOKEN").unwrap_or_else(|| self.read.clone()),
@@ -115,6 +117,30 @@ fn generate_hex_token_64() -> String {
         if let Ok(mut f) = std::fs::File::open("/dev/urandom")
             && f.read_exact(&mut bytes).is_ok()
         {
+            return bytes.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
             return bytes.iter().map(|b| format!("{b:02x}")).collect();
         }
     }

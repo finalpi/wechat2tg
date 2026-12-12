@@ -264,6 +264,41 @@ class SwitchTest(unittest.TestCase):
             self.switch(self.rs,"v6",self.back)
         self.assertFalse(self.back.exists())
 
+    def test_official_account_forum_notnull_and_creating_rollback(self):
+        # Empty TypeORM-schema `official_account_forum` (`creationStatus TEXT NOT NULL` without default)
+        # must succeed on `rs -> v6` rollback and populate `creationStatus = 'ready'`.
+        create(self.v6/tool.MAIN,"""
+            UPDATE configuration SET forumTopicsMode='official_only';
+            CREATE TABLE official_account_forum (
+                id INTEGER PRIMARY KEY,
+                chatId INTEGER NOT NULL,
+                creationStatus TEXT NOT NULL
+            );
+        """)
+        self.switch(self.v6,"rs",self.rs)
+        create(self.rs/tool.RS,"""
+            INSERT INTO bindings(wxid,tg_chat_id,tg_topic_id,title,is_room,enabled,forward_others,avatar_hash,updated_at)
+                VALUES ('gh_oaf_1',-100999888,42,'Official 1',0,1,0,'',1700000100);
+            INSERT OR REPLACE INTO app_kv(key,value,updated_at) VALUES
+                ('forum:official','-100999888',1700000100),
+                ('active-topic:gh_oaf_1','official',1700000100);
+        """)
+        self.switch(self.rs,"v6",self.back)
+        self.assertEqual(
+            read(self.back/tool.MAIN,"SELECT chatId,creationStatus FROM official_account_forum WHERE id=1"),
+            [(-100999888,"ready")],
+        )
+        # Existing row stuck in `'creating'` must also transition to `'ready'` on rollback.
+        create(self.back/tool.MAIN,"UPDATE official_account_forum SET creationStatus='creating' WHERE id=1;")
+        rs2=self.root/"rs2"
+        back2=self.root/"back2"
+        self.switch(self.back,"rs",rs2)
+        self.switch(rs2,"v6",back2)
+        self.assertEqual(
+            read(back2/tool.MAIN,"SELECT chatId,creationStatus FROM official_account_forum WHERE id=1"),
+            [(-100999888,"ready")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

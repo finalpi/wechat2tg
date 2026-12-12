@@ -4,11 +4,10 @@ import {Bubble, BubbleContent} from '@/components/ui/bubble'
 import {Card, CardHeader, CardTitle, CardContent, CardFooter} from '@/components/ui/card'
 import {cn} from '@/lib/utils'
 
-/** Authentic WeChat Desktop 4.0 message presentation:
- *  - Pure speech bubbles with zero internal timestamps/chrome
+/** WeChat-inspired message presentation on the OKLch surface system:
+ *  - Clean speech bubbles with external hover timestamps & actions
  *  - Frameless direct rendering for standalone images, stickers, videos & red packets
- *  - Detached quote chip positioned cleanly beneath the main bubble (WeChat 4.0 style)
- *  - External status indicators & hover actions alongside the bubble */
+ *  - Integrated quote preview inside standard bubbles (and detached beneath frameless media) */
 export function ChatMessageCard({
   author,
   avatar,

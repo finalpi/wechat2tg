@@ -1,16 +1,15 @@
 use crate::bridge::Bridge;
 use crate::interactions::{InteractionStore, PendingCallbackAction, PendingTextPrompt};
 use anyhow::{Result, ensure};
-use bridge_core::{Binding, MessageLink};
+use bridge_core::{Binding, InboxMessage, MessageLink};
+use bridge_webui::WebUiEvent;
 use sha2::{Digest, Sha256};
 use telegram::{SendOptions, TgMessage};
 
 impl PendingTextPrompt {
     pub(crate) fn applies_to(&self, binding: &Binding) -> bool {
         match self {
-            Self::SolitaireJoinCustom { to_wxid, .. } => {
-                binding.is_room && &binding.wxid == to_wxid
-            }
+            Self::SolitaireJoinCustom { to_wxid, .. } => &binding.wxid == to_wxid,
             Self::BlacklistAdd { .. }
             | Self::BlacklistSearch { .. }
             | Self::BlacklistEditNote { .. }
@@ -20,7 +19,7 @@ impl PendingTextPrompt {
 }
 
 impl InteractionStore {
-    fn invalidate_binding(&mut self, b: &Binding) {
+    fn invalidate_binding(&mut self, b: &Binding, keep_dir_token: Option<&str>) {
         let scope = (b.tg_chat_id, b.tg_topic_id);
         self.pending_mentions.remove(&scope);
         self.group_sessions.retain(|_, s| !s.matches_route(scope));
@@ -28,8 +27,10 @@ impl InteractionStore {
         self.latest_solitaire.remove(&scope);
         self.command_prompts.remove(&scope);
         self.command_cards.retain(|_, card| !card.is_scope(scope));
-        self.directories
-            .retain(|_, state| (state.scope.chat_id, state.scope.thread_id) != scope);
+        self.directories.retain(|tok, state| {
+            keep_dir_token == Some(tok.as_str())
+                || (state.scope.chat_id, state.scope.thread_id) != scope
+        });
         self.callbacks.retain(|_, action| match action {
             PendingCallbackAction::SolitaireJoin { to_wxid, .. } => *to_wxid != b.wxid,
             PendingCallbackAction::QuitGroupConfirm { room_wxid, .. } => *room_wxid != b.wxid,
@@ -50,6 +51,14 @@ pub(crate) fn toggle_key(b: &Binding) -> String {
 impl Bridge {
     /// All callers already hold the routing write lock. Expire both ends on a move.
     pub(crate) async fn bind_route(&self, b: &Binding) -> Result<()> {
+        self.bind_route_preserving_directory(b, None).await
+    }
+
+    pub(crate) async fn bind_route_preserving_directory(
+        &self,
+        b: &Binding,
+        keep_dir_token: Option<&str>,
+    ) -> Result<()> {
         let prev = self.store.get_binding_by_wxid(&b.wxid).await?;
         let dest = self
             .store
@@ -58,16 +67,22 @@ impl Bridge {
         self.store.upsert_binding(b).await?;
         let mut state = self.interactions.lock().await;
         if let Some(old) = prev {
-            state.invalidate_binding(&old);
+            state.invalidate_binding(&old, keep_dir_token);
         }
         if let Some(old) = dest {
-            state.invalidate_binding(&old);
+            state.invalidate_binding(&old, keep_dir_token);
         }
-        state.invalidate_binding(b);
+        state.invalidate_binding(b, keep_dir_token);
         Ok(())
     }
     pub(crate) async fn forget_route(&self, b: &Binding) {
-        self.interactions.lock().await.invalidate_binding(b);
+        self.interactions.lock().await.invalidate_binding(b, None);
+        if b.tg_topic_id.is_some()
+            && let Some(account) = self.active_wxid().await
+        {
+            let intent_key = format!("topic-intent:{account}:{}:{}", b.tg_chat_id, b.wxid);
+            let _ = self.store.set_kv(&intent_key, "").await;
+        }
     }
     pub(crate) async fn bound_target(&self, m: &TgMessage, expected: &str) -> bool {
         matches!(self.store.get_binding_by_tg(m.chat.id,m.message_thread_id).await,Ok(Some(b)) if b.wxid==expected)
@@ -77,23 +92,43 @@ impl Bridge {
         m: &TgMessage,
         wxid: &str,
         link: &MessageLink,
+        en: bool,
     ) -> Result<()> {
         ensure!(
             self.active_wxid().await.as_deref() == Some(wxid)
-                && link.wx_sender_id == wxid
                 && link.tg_chat_id == m.chat.id
                 && link.tg_topic_id == m.message_thread_id
                 && m.real_reply()
                     .is_some_and(|r| r.message_id == link.tg_message_id)
                 && self.bound_target(m, &link.wx_conversation_id).await,
-            "原消息不属于当前账号或绑定，已取消撤回。"
+            if en {
+                "Original message does not belong to the active account or binding; revocation cancelled."
+            } else {
+                "原消息不属于当前账号或绑定，已取消撤回。"
+            }
+        );
+        ensure!(
+            link.wx_sender_id == wxid,
+            if en {
+                "Cannot revoke messages sent by others"
+            } else {
+                "无法撤回他人发送的消息"
+            }
         );
         let Some(id) = link.wx_client_msg_id.filter(|id| *id > 0) else {
-            anyhow::bail!("缺少微信回执，未发起撤回。")
+            anyhow::bail!(if en {
+                "Missing WeChat receipt; revocation was not requested."
+            } else {
+                "缺少微信回执，未发起撤回。"
+            })
         };
         ensure!(
             link.wx_msg_id.parse::<u64>().is_ok_and(|id| id > 0),
-            "微信消息 ID 无效。"
+            if en {
+                "Invalid WeChat message ID."
+            } else {
+                "微信消息 ID 无效。"
+            }
         );
         let request = format!("revoke:{wxid}:{}", link.wx_msg_id);
         ensure!(
@@ -103,7 +138,11 @@ impl Bridge {
                     .await?,
                 bridge_storage::SendReservation::Fresh
             ),
-            "该消息已发起撤回，请先核对结果。"
+            if en {
+                "Revocation was already requested for this message. Please check the result first."
+            } else {
+                "该消息已发起撤回，请先核对结果。"
+            }
         );
         self.wx
             .revoke_msg(
@@ -114,10 +153,24 @@ impl Bridge {
                 link.created_at,
             )
             .await?;
-        let marked = self
+        let revoke_tg_status = match self
             .tg
-            .mark_revoked_in_topic(m.chat.id, m.message_thread_id, link.tg_message_id, None)
-            .await;
+            .mark_revoked_in_topic_result(
+                m.chat.id,
+                m.message_thread_id,
+                link.tg_message_id,
+                Some(if en {
+                    "Message revoked"
+                } else {
+                    "消息已撤回"
+                }),
+            )
+            .await
+        {
+            Ok(()) => "synced",
+            Err(err) if err.delivery_uncertain() => "unknown",
+            Err(_) => "failed",
+        };
         self.store.complete_send(&request, "revoked").await?;
         if let Some(id) = self
             .store
@@ -125,10 +178,97 @@ impl Bridge {
             .await?
             && let Some(mut row) = self.store.get_inbox_message(id).await?
         {
+            let now = chrono::Utc::now().timestamp();
             row.revoke_status = Some("revoked".into());
-            row.revoked_at = Some(chrono::Utc::now().timestamp());
-            row.revoke_telegram_status = Some(if marked { "synced" } else { "failed" }.into());
+            row.revoked_at = Some(now);
+            row.revoke_telegram_status = Some(revoke_tg_status.into());
             self.store.insert_inbox_message(&row).await?;
+            if let Some(ref wui) = self.webui_state {
+                wui.publish_event(WebUiEvent::Message {
+                    message: Box::new(row.clone()),
+                });
+            }
+            let notice_remote = format!("revoke:{}", link.wx_msg_id);
+            if self
+                .store
+                .get_inbox_by_remote(&link.wx_conversation_id, &notice_remote)
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                let reply_name = row
+                    .sender_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(row.sender_id.as_deref())
+                    .unwrap_or(wxid)
+                    .chars()
+                    .take(200)
+                    .collect::<String>();
+                let preview = {
+                    let b = row.body.trim();
+                    if !b.is_empty() {
+                        b.chars().take(500).collect::<String>()
+                    } else {
+                        match row.msg_type.as_deref() {
+                            Some("image") => "[图片]".into(),
+                            Some("video") => "[视频]".into(),
+                            Some("voice") => "[语音]".into(),
+                            Some("audio") => "[音频]".into(),
+                            Some("emoji" | "sticker") => "[表情]".into(),
+                            Some("file") => "[文件]".into(),
+                            Some("link" | "official_account" | "article") => "[链接]".into(),
+                            Some("chat_histroy") => "[聊天记录]".into(),
+                            Some("location") => "[位置]".into(),
+                            Some("red_packet") => "[红包]".into(),
+                            Some("transfer") => "[转账]".into(),
+                            _ => "[消息]".into(),
+                        }
+                    }
+                };
+                let mut notice = InboxMessage {
+                    id: 0,
+                    request_id: None,
+                    wxid: link.wx_conversation_id.clone(),
+                    remote_id: Some(notice_remote),
+                    sender_id: Some(wxid.to_string()),
+                    sender_name: row.sender_name.clone(),
+                    body: "你撤回了一条消息".into(),
+                    direction: "outgoing".into(),
+                    msg_type: Some("revoke_notice".into()),
+                    status: "submitted".into(),
+                    timestamp: now,
+                    attachment_id: None,
+                    telegram_status: Some("excluded".into()),
+                    source: None,
+                    details: Some(
+                        serde_json::json!({
+                            "replyTo": {
+                                "id": row.id,
+                                "remoteId": link.wx_msg_id,
+                                "wxId": link.wx_conversation_id,
+                                "name": reply_name,
+                                "preview": preview,
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    body_format: None,
+                    hidden: 0,
+                    revoke_status: None,
+                    revoked_at: None,
+                    revoke_telegram_status: None,
+                };
+                if let Ok(nid) = self.store.insert_inbox_message(&notice).await {
+                    notice.id = nid;
+                    if let Some(ref wui) = self.webui_state {
+                        wui.publish_event(WebUiEvent::Message {
+                            message: Box::new(notice),
+                        });
+                    }
+                }
+            }
         }
         Ok(())
     }

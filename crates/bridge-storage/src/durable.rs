@@ -207,10 +207,17 @@ pub(super) async fn import(store: &Store, mode: &str) -> Result<V6ImportSummary>
         .await?;
     }
     if oa_forum {
+        let now_ts = Utc::now().timestamp();
         sqlx::query(&sql(r#"INSERT INTO rs.app_kv (key,value,updated_at)
             SELECT 'official_forum_chat_id',CAST("chatId" AS TEXT),$1 FROM official_account_forum
             WHERE "creationStatus"='ready' AND "chatId"<0 ON CONFLICT(key) DO NOTHING"#))
-        .bind(Utc::now().timestamp())
+        .bind(now_ts)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&sql(r#"INSERT INTO rs.app_kv (key,value,updated_at)
+            SELECT 'forum:official',CAST("chatId" AS TEXT),$1 FROM official_account_forum
+            WHERE "creationStatus"='ready' AND "chatId"<0 ON CONFLICT(key) DO NOTHING"#))
+        .bind(now_ts)
         .execute(&mut *tx)
         .await?;
     }
@@ -369,6 +376,28 @@ pub(super) async fn reserve(
     Ok(result)
 }
 
+pub(super) async fn peek_reservation(
+    pool: &Pool<DB>,
+    request_id: &str,
+    fingerprint: &str,
+) -> Result<Option<SendReservation>> {
+    let row = sqlx::query(&sql(
+        "SELECT fingerprint,response FROM rs.send_reservations WHERE request_id=$1",
+    ))
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| {
+        if r.get::<String, _>("fingerprint") != fingerprint {
+            SendReservation::Conflict
+        } else if let Some(body) = r.get::<Option<String>, _>("response") {
+            SendReservation::Completed(body)
+        } else {
+            SendReservation::Pending
+        }
+    }))
+}
+
 pub(super) async fn complete(pool: &Pool<DB>, request_id: &str, response: &str) -> Result<()> {
     let affected = sqlx::query(&sql("UPDATE rs.send_reservations SET response=$1
         WHERE request_id=$2 AND response IS NULL"))
@@ -441,17 +470,33 @@ pub(super) async fn prune(pool: &Pool<DB>, before_ts: i64) -> Result<u64> {
     Ok(count)
 }
 
-/// Prunes only completed outbox rows, link mappings, and finalized reservations older than
-/// `before_ts`, keeping WebUI `inbox` history and `media` attachments intact (`v6` parity).
+/// Prunes only completed outbox rows older than `before_ts`, keeping `message_links`,
+/// finalized `send_reservations`, WebUI `inbox` history, and `media` intact (`v6` parity).
 pub(super) async fn prune_outbox(pool: &Pool<DB>, before_ts: i64) -> Result<u64> {
     ensure!(
         before_ts > 0 && before_ts < Utc::now().timestamp(),
         "invalid outbox cutoff"
     );
+    let count = sqlx::query(&sql(
+        "DELETE FROM rs.rs_outbox WHERE status IN ('sent','cancelled') AND updated_at < $1",
+    ))
+    .bind(before_ts)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(count)
+}
+
+/// Prunes `message_links` and finalized `send_reservations` older than `before_ts`.
+/// Invoked ONLY when `AUTO_DELETE_OLD_MESSAGES=true` with `MESSAGE_RETENTION_DAYS`.
+pub(super) async fn prune_links_and_reservations(pool: &Pool<DB>, before_ts: i64) -> Result<u64> {
+    ensure!(
+        before_ts > 0 && before_ts < Utc::now().timestamp(),
+        "invalid retention cutoff"
+    );
     let mut tx = pool.begin().await?;
     let mut count = 0;
     for stmt in [
-        "DELETE FROM rs.rs_outbox WHERE status IN ('sent','cancelled') AND updated_at < $1",
         "DELETE FROM rs.message_links WHERE created_at < $1",
         "DELETE FROM rs.send_reservations WHERE response IS NOT NULL AND created_at < $1",
     ] {
@@ -483,6 +528,45 @@ async fn sync_status(tx: &mut Tx<'_>, id: i64, status: &str) -> Result<()> {
         OR (remoteid IS NULL AND EXISTS (SELECT 1 FROM rs.rs_outbox o
           WHERE o.id=$2 AND o.wx_conversation_id=inbox.wxid AND o.wx_msg_id='webui_' || CAST(inbox.id AS TEXT)))"))
         .bind(status).bind(id).execute(&mut **tx).await?;
+    // For inbound WeChat recall notices (`dedup_key = "recall:{chat}:{target_msg_id}"`),
+    // propagate delivery status onto the original recalled inbox row's `revoketelegramstatus`
+    // so manual WebUI sync knows the Telegram recall notice was already delivered.
+    if let Some(row) = sqlx::query(&sql(
+        "SELECT dedup_key, wx_conversation_id FROM rs.rs_outbox WHERE id=$1",
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        let dedup_key: String = row.get("dedup_key");
+        let conv_id: String = row.get("wx_conversation_id");
+        if let Some(rest) = dedup_key.strip_prefix("recall:")
+            && let Some((_, target_msg_id)) = rest.rsplit_once(':')
+            && !target_msg_id.is_empty()
+            && target_msg_id != "0"
+        {
+            if status == "synced" {
+                sqlx::query(
+                    "UPDATE inbox SET revoketelegramstatus='synced'
+                     WHERE wxid=$1 AND remoteid=$2",
+                )
+                .bind(&conv_id)
+                .bind(target_msg_id)
+                .execute(&mut **tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE inbox SET revoketelegramstatus=$1
+                     WHERE wxid=$2 AND remoteid=$3 AND COALESCE(revoketelegramstatus,'')<>'synced'",
+                )
+                .bind(status)
+                .bind(&conv_id)
+                .bind(target_msg_id)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -496,6 +580,9 @@ pub(super) async fn cancel_pending_message(
     }
     let mut tx = pool.begin().await?;
     let now = Utc::now().timestamp();
+    // Keep `status IN ('pending','sending')` to honor `rs` `sqlite_delivery_regression`
+    // (`durable.rs:1146-1163`): cancelling a claimed `'sending'` row causes `ensure_sending`
+    // to abort delivery before hitting Telegram so revoked upstream messages cannot be resurrected.
     let affected = sqlx::query(&sql(
         "UPDATE rs.rs_outbox SET status='cancelled',payload_json='',updated_at=$1
         WHERE wx_conversation_id=$2 AND wx_msg_id=$3 AND status IN ('pending','sending')",
@@ -532,6 +619,22 @@ pub(super) async fn cancel_pending_message(
     }
     tx.commit().await?;
     Ok(affected > 0)
+}
+
+fn infer_outbox_lane(dedup_key: &str, payload_json: &str) -> &'static str {
+    if dedup_key.starts_with("recall:") || dedup_key.starts_with("revoke:") {
+        return "recall";
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload_json)
+        && let Some(mode) = val.get("mode").and_then(|v| v.as_str())
+    {
+        return match mode {
+            "photo" | "voice" | "video" | "animation" | "sticker" | "spool_document"
+            | "spool_video" | "document" => "media",
+            _ => "message",
+        };
+    }
+    "message"
 }
 
 pub(super) async fn enqueue(
@@ -604,13 +707,14 @@ pub(super) async fn enqueue(
             return Ok(None);
         }
     }
+    let lane = infer_outbox_lane(&item.dedup_key, &item.payload_json);
     let id=sqlx::query_scalar(&sql("INSERT INTO rs.rs_outbox
         (dedup_key,wx_msg_id,wx_conversation_id,tg_chat_id,tg_topic_id,reply_to_tg_msg_id,payload_json,
-            status,attempts,next_retry_at,created_at,updated_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',0,0,$8,$8)
+            lane,status,attempts,next_retry_at,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',0,0,$9,$9)
         ON CONFLICT (dedup_key) DO UPDATE SET status='pending',attempts=0,
-            next_retry_at=0,last_error=NULL,payload_json=excluded.payload_json,updated_at=excluded.updated_at
-          WHERE rs_outbox.status='failed' AND rs_outbox.dedup_key LIKE 'webui%'
+            next_retry_at=0,last_error=NULL,payload_json=excluded.payload_json,lane=excluded.lane,updated_at=excluded.updated_at
+          WHERE rs_outbox.status='failed' AND ($10 OR rs_outbox.dedup_key LIKE 'webui%')
             AND rs_outbox.tg_chat_id=excluded.tg_chat_id
             AND COALESCE(rs_outbox.tg_topic_id,0)=COALESCE(excluded.tg_topic_id,0)
             AND rs_outbox.wx_conversation_id=excluded.wx_conversation_id
@@ -618,7 +722,7 @@ pub(super) async fn enqueue(
           RETURNING id"))
         .bind(&item.dedup_key).bind(&item.wx_msg_id).bind(&item.wx_conversation_id)
         .bind(item.tg_chat_id).bind(item.tg_topic_id).bind(item.reply_to_tg_msg_id)
-        .bind(&item.payload_json).bind(Utc::now().timestamp())
+        .bind(&item.payload_json).bind(lane).bind(Utc::now().timestamp()).bind(manual)
         .fetch_optional(&mut *tx).await?;
     if let Some(id) = id {
         sync_status(&mut tx, id, "pending").await?;
@@ -799,8 +903,9 @@ pub(super) async fn save_inbox(pool: &Pool<DB>, msg: &InboxMessage) -> Result<i6
                     COALESCE($4,'') IN ('pending','queued','skipped','unverified')) THEN telegramstatus
                 ELSE COALESCE($4,telegramstatus) END,
             revokestatus=CASE WHEN revokestatus='revoked' THEN revokestatus ELSE COALESCE($5,revokestatus) END,revokedat=COALESCE($6,revokedat),
-            remoteid=COALESCE($7,remoteid),revoketelegramstatus=COALESCE($8,revoketelegramstatus)
-            WHERE id=$9 AND wxid=$10",
+            remoteid=COALESCE($7,remoteid),revoketelegramstatus=COALESCE($8,revoketelegramstatus),
+            body=COALESCE(NULLIF($9,''),body)
+            WHERE id=$10 AND wxid=$11",
         )
         .bind(&msg.status)
         .bind(&msg.attachment_id)
@@ -810,12 +915,27 @@ pub(super) async fn save_inbox(pool: &Pool<DB>, msg: &InboxMessage) -> Result<i6
         .bind(msg.revoked_at)
         .bind(remote)
         .bind(&msg.revoke_telegram_status)
+        .bind(&msg.body)
         .bind(msg.id)
         .bind(&msg.wxid)
         .execute(pool)
         .await?;
         ensure!(res.rows_affected() == 1, "inbox row no longer exists");
         return Ok(msg.id);
+    }
+    // When `remoteid` is absent (pre-receipt WebUI send) and `requestid` collides, reuse
+    // the existing row cleanly instead of throwing a unique-constraint error.
+    if remote.is_none()
+        && let Some(req_id) = msg.request_id.as_deref().filter(|s| !s.is_empty())
+        && let Some(existing_id) = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM inbox WHERE requestid=$1 AND wxid=$2 LIMIT 1",
+        )
+        .bind(req_id)
+        .bind(&msg.wxid)
+        .fetch_optional(pool)
+        .await?
+    {
+        return Ok(existing_id);
     }
     // A server echo and a send receipt may arrive in either order. Reuse the
     // original row id, preserving its tracking state and request ownership.

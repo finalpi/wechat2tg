@@ -113,7 +113,7 @@ impl MediaConverter {
     /// Convert supported Telegram stickers to GIF. Never return an oversized or partial file.
     pub async fn sticker_to_gif(&self, raw: &[u8], ext: &str) -> Result<Vec<u8>> {
         let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-        if !matches!(ext.as_str(), "tgs" | "webp" | "webm" | "mp4") || raw.is_empty() {
+        if !matches!(ext.as_str(), "tgs" | "webp" | "webm" | "mp4" | "gif") || raw.is_empty() {
             bail!("invalid sticker type or data");
         }
         let _permit = SLOTS.acquire().await?;
@@ -143,8 +143,9 @@ impl MediaConverter {
             (320, 20, 192),
             (256, 15, 128),
             (192, 12, 96),
-            (144, 10, 64),
-            (96, 6, 32),
+            (160, 10, 64),
+            (128, 10, 48),
+            (96, 10, 32),
         ] {
             let stats_mode = if is_static { "full" } else { "diff" };
             let filter = format!(
@@ -196,7 +197,7 @@ impl MediaConverter {
             if !status.success() {
                 bail!("ffmpeg sticker conversion failed: {status}");
             }
-            if tokio::fs::metadata(&output).await?.len() < MAX_GIF {
+            if tokio::fs::metadata(&output).await?.len() <= MAX_GIF {
                 let bytes = tokio::fs::read(&output).await?;
                 if bytes.starts_with(b"GIF") && bytes.last() == Some(&0x3b) {
                     return Ok(bytes);

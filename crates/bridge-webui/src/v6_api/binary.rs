@@ -120,7 +120,7 @@ pub(super) async fn file_response(
             | "image/gif"
             | "image/webp"
             | "video/mp4"
-            | "video/webm"
+            | "audio/webm"
             | "audio/mpeg"
             | "audio/ogg"
             | "audio/mp4"

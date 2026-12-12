@@ -51,6 +51,19 @@ struct MetadataCooldown {
     blocked_until: Option<Instant>,
 }
 
+#[derive(Clone, Copy)]
+struct FolderCaps {
+    chats: usize,
+    folders: Option<usize>,
+    expires: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServiceNoticeKind {
+    Title,
+    Avatar,
+}
+
 /// User-authenticated MTProto client (replaces `UserMTProtoClient`,
 /// `TelegramGroupOperateService`, `TelegramChatFolderService`, and `GramJsOfficialForumTelegram`).
 #[derive(Clone)]
@@ -66,6 +79,7 @@ pub struct UserMtprotoClient {
     self_user_id: Arc<Mutex<Option<i64>>>,
     metadata_cooldown: Arc<Mutex<MetadataCooldown>>,
     folder_lock: Arc<Mutex<()>>,
+    folder_caps: Arc<Mutex<Option<FolderCaps>>>,
 }
 
 impl UserMtprotoClient {
@@ -121,6 +135,7 @@ impl UserMtprotoClient {
                 blocked_until: None,
             })),
             folder_lock: Arc::new(Mutex::new(())),
+            folder_caps: Arc::new(Mutex::new(None)),
         };
 
         match this.client.is_authorized().await {
@@ -391,11 +406,12 @@ impl UserMtprotoClient {
                             .map(ToString::to_string);
                         let location = extract_geo_location(&msg.raw);
                         let has_media = msg.media().is_some() && location.is_none();
-                        let text = msg.text().trim().to_string();
-                        if text.is_empty() && location.is_none() && !has_media {
+                        let raw_text = msg.text().to_string();
+                        let trimmed_text = raw_text.trim();
+                        if trimmed_text.is_empty() && location.is_none() && !has_media {
                             continue;
                         }
-                        if text.starts_with('/') && location.is_none() && !has_media {
+                        if trimmed_text.starts_with('/') && location.is_none() && !has_media {
                             continue;
                         }
                         let custom_spans = extract_custom_emoji_spans(&msg.raw);
@@ -407,7 +423,7 @@ impl UserMtprotoClient {
                                 message_id: msg.id(),
                                 sender_user_id: sender_uid,
                                 sender_name,
-                                text,
+                                text: raw_text,
                                 custom_spans,
                                 location,
                                 has_media,
@@ -482,11 +498,11 @@ impl UserMtprotoClient {
                             }
                         }
                     }
-                    let kind = if is_sticker {
+                    let kind = if is_sticker || mime == "image/webp" {
                         "sticker"
                     } else if is_voice {
                         "voice"
-                    } else if is_anim {
+                    } else if is_anim || mime == "image/gif" {
                         "animation"
                     } else if is_video || mime.starts_with("video/") {
                         "video"
@@ -497,11 +513,27 @@ impl UserMtprotoClient {
                     };
                     if fname.is_empty() {
                         fname = match kind {
-                            "sticker" => "sticker.webp".into(),
+                            "sticker" => match mime.as_str() {
+                                "video/webm" => "sticker.webm".into(),
+                                "application/x-tgsticker" => "sticker.tgs".into(),
+                                _ => "sticker.webp".into(),
+                            },
                             "voice" => "voice.ogg".into(),
                             "video" => "video.mp4".into(),
-                            "animation" => "anim.mp4".into(),
-                            "photo" => "image.jpg".into(),
+                            "animation" => {
+                                if mime == "image/gif" {
+                                    "anim.gif".into()
+                                } else {
+                                    "anim.mp4".into()
+                                }
+                            }
+                            "photo" => {
+                                if mime == "image/png" {
+                                    "image.png".into()
+                                } else {
+                                    "image.jpg".into()
+                                }
+                            }
                             _ => "file.bin".into(),
                         };
                     }
@@ -707,8 +739,15 @@ impl UserMtprotoClient {
         };
 
         match result {
-            Ok(updates) => Ok(extract_service_notice_ids(&updates)),
+            Ok(updates) => Ok(extract_service_notice_ids(
+                &updates,
+                chat_id,
+                ServiceNoticeKind::Title,
+            )),
             Err(err) => {
+                if err.to_string().contains("CHAT_NOT_MODIFIED") {
+                    return Ok(Vec::new());
+                }
                 self.record_flood_wait(&err).await;
                 Err(anyhow!("update_group_title failed: {err}"))
             }
@@ -760,7 +799,11 @@ impl UserMtprotoClient {
         match result {
             Ok(updates) => {
                 debug!(chat_id, bytes = size, "updated Telegram group avatar");
-                Ok(extract_service_notice_ids(&updates))
+                Ok(extract_service_notice_ids(
+                    &updates,
+                    chat_id,
+                    ServiceNoticeKind::Avatar,
+                ))
             }
             Err(err) => {
                 self.record_flood_wait(&err).await;
@@ -828,6 +871,53 @@ impl UserMtprotoClient {
         self.place_peer_in_wechat_folder(peer, false).await
     }
 
+    async fn get_folder_caps(&self) -> FolderCaps {
+        {
+            let guard = self.folder_caps.lock().await;
+            if let Some(caps) = *guard
+                && caps.expires > Instant::now()
+            {
+                return caps;
+            }
+        }
+        let mut chats = 100usize;
+        let mut folders: Option<usize> = None;
+        if let Ok(tl::enums::help::AppConfig::Config(cfg)) = self
+            .client
+            .invoke(&tl::functions::help::GetAppConfig { hash: 0 })
+            .await
+            && let tl::enums::Jsonvalue::JsonObject(obj) = cfg.config
+        {
+            let suffix = if self.is_self_premium().await == Some(true) {
+                "premium"
+            } else {
+                "default"
+            };
+            let chats_key = format!("dialog_filters_chats_limit_{suffix}");
+            let folders_key = format!("dialog_filters_limit_{suffix}");
+            for tl::enums::JsonobjectValue::JsonObjectValue(kv) in obj.value {
+                if let tl::enums::Jsonvalue::JsonNumber(n) = kv.value
+                    && n.value.is_finite()
+                    && n.value >= 0.0
+                {
+                    let v = n.value as usize;
+                    if kv.key == chats_key && v >= 1 {
+                        chats = v;
+                    } else if kv.key == folders_key {
+                        folders = Some(v);
+                    }
+                }
+            }
+        }
+        let caps = FolderCaps {
+            chats,
+            folders,
+            expires: Instant::now() + Duration::from_secs(5 * 60),
+        };
+        *self.folder_caps.lock().await = Some(caps);
+        caps
+    }
+
     async fn place_peer_in_wechat_folder(
         &self,
         peer: tl::enums::InputPeer,
@@ -843,11 +933,13 @@ impl UserMtprotoClient {
         let mut managed: Vec<tl::types::DialogFilter> = Vec::new();
         let mut used_ids: HashSet<i32> = HashSet::new();
         let mut used_titles: HashSet<String> = HashSet::new();
+        let mut custom_count = 0usize;
 
         let mut has_primary_wechat_chatlist = false;
         for f in resp.filters {
             match f {
                 tl::enums::DialogFilter::Filter(df) => {
+                    custom_count += 1;
                     let title = dialog_filter_title(&df.title);
                     used_ids.insert(df.id);
                     used_titles.insert(title.clone());
@@ -856,6 +948,7 @@ impl UserMtprotoClient {
                     }
                 }
                 tl::enums::DialogFilter::Chatlist(cl) => {
+                    custom_count += 1;
                     let title = dialog_filter_title(&cl.title);
                     used_ids.insert(cl.id);
                     used_titles.insert(title.clone());
@@ -919,10 +1012,20 @@ impl UserMtprotoClient {
             return Ok(());
         }
 
-        // Try appending to an existing managed folder (rely on Telegram's server limit error
-        // so Premium accounts with 200-chat folders work seamlessly, matching origin/v6).
+        let caps = self.get_folder_caps().await;
+
+        // Try appending to an existing managed folder below `caps.chats`.
         if !primary {
             for folder in &managed {
+                let unique_peers: HashSet<(u8, i64)> = folder
+                    .include_peers
+                    .iter()
+                    .chain(folder.pinned_peers.iter())
+                    .map(input_peer_key)
+                    .collect();
+                if unique_peers.len() >= caps.chats {
+                    continue;
+                }
                 let folder_title = dialog_filter_title(&folder.title);
                 let mut updated = folder.clone();
                 updated.include_peers.push(peer.clone());
@@ -951,6 +1054,10 @@ impl UserMtprotoClient {
                     }
                 }
             }
+        }
+
+        if caps.folders.is_some_and(|max| custom_count >= max) {
+            return Ok(());
         }
 
         // Create a new `WeChat` / `WeChat N` folder.
@@ -1659,28 +1766,49 @@ fn extract_created_topic_id(updates: &tl::enums::Updates, random_id: i64) -> Opt
     None
 }
 
-fn extract_service_notice_ids(updates: &tl::enums::Updates) -> Vec<i32> {
-    let list = match updates {
-        tl::enums::Updates::Updates(u) => u.updates.as_slice(),
-        tl::enums::Updates::Combined(u) => u.updates.as_slice(),
-        _ => return Vec::new(),
-    };
+fn extract_service_notice_ids(
+    updates: &tl::enums::Updates,
+    expected_chat_id: i64,
+    kind: ServiceNoticeKind,
+) -> Vec<i32> {
     let mut ids = Vec::new();
-    for u in list {
+    let mut inspect = |u: &tl::enums::Update| {
         let msg = match u {
             tl::enums::Update::NewMessage(m) => &m.message,
             tl::enums::Update::NewChannelMessage(m) => &m.message,
-            _ => continue,
+            _ => return,
         };
         if let tl::enums::Message::Service(s) = msg
-            && matches!(
-                s.action,
-                tl::enums::MessageAction::ChatEditPhoto(_)
-                    | tl::enums::MessageAction::ChatEditTitle(_)
-            )
+            && tl_peer_to_bot_api_id(&s.peer_id) == Some(expected_chat_id)
         {
-            ids.push(s.id);
+            let matched = match kind {
+                ServiceNoticeKind::Title => {
+                    matches!(s.action, tl::enums::MessageAction::ChatEditTitle(_))
+                }
+                ServiceNoticeKind::Avatar => {
+                    matches!(s.action, tl::enums::MessageAction::ChatEditPhoto(_))
+                }
+            };
+            if matched {
+                ids.push(s.id);
+            }
         }
+    };
+    match updates {
+        tl::enums::Updates::Updates(u) => {
+            for item in &u.updates {
+                inspect(item);
+            }
+        }
+        tl::enums::Updates::Combined(u) => {
+            for item in &u.updates {
+                inspect(item);
+            }
+        }
+        tl::enums::Updates::UpdateShort(short) => {
+            inspect(&short.update);
+        }
+        _ => {}
     }
     ids
 }
@@ -1747,6 +1875,13 @@ fn extract_geo_location(
     };
     match m.media.as_ref()? {
         tl::enums::MessageMedia::Geo(g) => {
+            if let tl::enums::GeoPoint::Point(p) = &g.geo {
+                Some((p.lat, p.long, None, None))
+            } else {
+                None
+            }
+        }
+        tl::enums::MessageMedia::GeoLive(g) => {
             if let tl::enums::GeoPoint::Point(p) = &g.geo {
                 Some((p.lat, p.long, None, None))
             } else {

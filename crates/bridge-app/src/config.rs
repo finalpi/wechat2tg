@@ -203,13 +203,18 @@ impl AppConfig {
         );
         let forum_override = vars
             .get(&["FORUM_TOPICS_MODE"])
-            .map(|m| m.trim().to_ascii_lowercase());
-        anyhow::ensure!(
-            forum_override
-                .as_deref()
-                .is_none_or(|m| matches!(m, "off" | "official_only" | "categorized" | "unified")),
-            "Invalid FORUM_TOPICS_MODE"
-        );
+            .and_then(|m| {
+                let norm = m.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "off" | "official_only" | "categorized" | "unified") {
+                    Some(norm)
+                } else {
+                    tracing::warn!(
+                        value = %norm,
+                        "invalid FORUM_TOPICS_MODE; ignoring environment override"
+                    );
+                    None
+                }
+            });
 
         let root = storage_root();
         let tg_legacy_user_session_dir = std::env::var("TG_LEGACY_USER_SESSION_DIR")
@@ -254,6 +259,7 @@ impl AppConfig {
             webui_static_dir,
             webui_mini_app_url: vars
                 .get(&["WEBUI_MINI_APP_URL"])
+                .map(|v| v.trim().to_string())
                 .filter(|v| v.starts_with("https://")),
             wx_server_url: vars
                 .get(&["WX_SERVER_URL", "BASE_API"])

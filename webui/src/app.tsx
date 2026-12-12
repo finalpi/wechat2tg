@@ -184,7 +184,13 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
   useEffect(() => {
     if(chatOnly || snapshot)return
     const controller = new AbortController()
-    request<ConfigSnapshot>('/api/config',token,{signal:controller.signal}).then(value=>{if(!controller.signal.aborted){setSnapshot(value);setError('')}}).catch(e => {
+    request<ConfigSnapshot>('/api/config',token,{signal:controller.signal}).then(value=>{
+      if(!controller.signal.aborted){
+        setSnapshot(value)
+        setError('')
+        if(!value.runtimeAvailable) setActive(prev => prev === 'runtime' ? 'connection' : prev)
+      }
+    }).catch(e => {
       if(controller.signal.aborted)return
       if (e instanceof ApiError && e.code === 'unauthorized') onLogout()
       else setError(e.message)
@@ -262,6 +268,11 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
       const fieldErrors: Record<string, string> = {
         invalidSettingUrl: '服务地址格式不正确，请核对协议、域名和路径。',
         invalidSetting: '配置值不符合要求，请检查各项的类型和范围。',
+        validation: '配置值不符合要求，请检查各项的类型和范围。',
+        invalidRequest: '请求参数格式不正确，请核对后重试。',
+        proxyIncomplete: '代理配置不完整，请同时填写代理地址、协议与端口。',
+        portConflict: '回调端口与 WebUI 端口冲突，请修改其中一个端口。',
+        runtimeUnavailable: '当前处于独立 WebUI 模式，运行偏好暂不可用。',
         weakOpenApiKey: '开放接口密钥至少需要 16 个字符。',
         invalidTemplate: '模板最长 4000 个字符。',
         missingMessageBody: '正文格式中需要保留 #[body]，否则消息正文会丢失。',
@@ -375,7 +386,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
                   <Section title={active === 'templates' ? '消息样式（实时生效）' : active === 'ai' ? 'AI 接口配置（实时生效）' : '应用配置（重启生效）'} fields={environment} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} envOverridden={snapshot.envOverridden} />
                 )}
                 {runtime.length > 0 && (
-                  <Section title={active === 'ai' ? 'AI 接口配置（实时生效）' : '机器人偏好'} fields={runtime} envOverridden={snapshot.envOverridden} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} />
+                  <Section title={active === 'ai' ? 'AI 运行偏好（实时生效）' : '机器人偏好'} fields={runtime} envOverridden={snapshot.envOverridden} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} />
                 )}
                 {active === 'ai' && aiModelField && !snapshot.demo && (
                   <AITools token={token} url={aiUrl} model={aiModel} onModel={model => setField(aiModelField, model)} />

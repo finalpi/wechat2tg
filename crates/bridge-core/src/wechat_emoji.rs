@@ -264,33 +264,12 @@ const ENTRIES: &[(&[&str], &str, &str)] = &[
     (&["[耶]", "[Yeah!]"], "5460643711014672960", "✌️"),
 ];
 
-/// WeChat emojis absent from the public `WeChatPack` Telegram sticker set (e.g. `[發]` / `[爆竹]`
-/// and classic legacy panel emojis), mapped to crisp Unicode emojis so raw `[xxx]` tokens never leak.
+/// Unmapped aliases (like `[發]` / `[爆竹]`) are kept verbatim in Telegram rendering matching
+/// `v6:WechatCustomEmojiData.ts:4`. Keep `[發]` unicode reference accurate (`🀅`, U+1F005).
+#[allow(dead_code)]
 const UNICODE_ONLY_ENTRIES: &[(&[&str], &str)] = &[
-    (&["[發]", "[发]", "[发财]", "[發財]", "[Rich]"], "🀄"),
+    (&["[發]", "[发]", "[发财]", "[發財]", "[Rich]"], "🀅"),
     (&["[爆竹]", "[Firecracker]"], "🧨"),
-    (&["[左哼哼]", "[Bah！L]", "[Bah!L]"], "😤"),
-    (&["[冷汗]", "[Sweat]"], "😰"),
-    (&["[酷]", "[Cool]"], "😎"),
-    (&["[哈欠]", "[Yawn]"], "🥱"),
-    (&["[吓]", "[嚇]", "[Shock]"], "😱"),
-    (&["[怄火]", "[漚火]", "[Rage]"], "😡"),
-    (&["[西瓜]", "[Watermelon]"], "🍉"),
-    (&["[篮球]", "[籃球]", "[Basketball]"], "🏀"),
-    (&["[足球]", "[Soccer]"], "⚽️"),
-    (&["[乒乓]", "[PingPong]"], "🏓"),
-    (&["[饭]", "[飯]", "[Rice]"], "🍚"),
-    (&["[闪电]", "[閃電]", "[Lightning]"], "⚡️"),
-    (&["[刀]", "[Knife]"], "🔪"),
-    (&["[瓢虫]", "[瓢蟲]", "[Ladybug]"], "🐞"),
-    (&["[差劲]", "[差勁]", "[Lousy]"], "👎"),
-    (&["[爱你]", "[愛你]", "[LoveYou]"], "🤟"),
-    (&["[NO]", "[no]"], "🙅"),
-    (&["[爱情]", "[愛情]", "[Love]"], "💕"),
-    (&["[飞吻]", "[飛吻]", "[BlowKiss]"], "😘"),
-    (&["[献吻]", "[獻吻]"], "💋"),
-    (&["[投降]", "[Surrender]"], "🏳️"),
-    (&["[激动]", "[激動]"], "🤩"),
 ];
 
 fn emoji_map() -> &'static HashMap<&'static str, WechatCustomEmoji> {
@@ -359,10 +338,11 @@ pub fn emoji_fallback_links_enabled() -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("text"))
 }
 
+#[allow(dead_code)]
 fn unicode_fallback_map() -> &'static HashMap<&'static str, &'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let mut m = HashMap::with_capacity(64);
+        let mut m = HashMap::with_capacity(16);
         for &(aliases, emoji) in UNICODE_ONLY_ENTRIES {
             for &alias in aliases {
                 m.insert(alias, emoji);
@@ -391,10 +371,10 @@ pub fn render_wechat_emoji_html(
 pub fn render_wechat_emoji_html_bounded(
     html: &str,
     use_custom_emoji: bool,
-    emoji_picture: bool,
+    _emoji_picture: bool,
     max_length: Option<usize>,
 ) -> String {
-    let fallback_links = emoji_picture && emoji_fallback_links_enabled();
+    let fallback_links = emoji_fallback_links_enabled();
     render_wechat_emoji_html_with_fallback(html, use_custom_emoji, fallback_links, max_length)
 }
 
@@ -407,24 +387,34 @@ pub fn render_wechat_emoji_html_with_fallback(
     fallback_links: bool,
     max_length: Option<usize>,
 ) -> String {
-    if !html.contains('[') {
-        return html.to_string();
-    }
+    let has_tg_emoji = html.contains("<tg-emoji");
     if !use_custom_emoji {
-        if !fallback_links {
+        if !html.contains('[') && !has_tg_emoji {
             return html.to_string();
         }
-        let rendered = render_wechat_emoji_fallback_html(html, true);
+        // Match `v6:TelegramPresentation.ts:17-21`: convert `<tg-emoji>` (and aliases when
+        // `fallback_links = true`) via `render_wechat_emoji_fallback_html` so `fallback=text`
+        // renders canonical `[alias]` instead of misleading Unicode glyphs, falling back to
+        // `strip_telegram_custom_emoji` only if expanding exceeds `max_length`.
+        let rendered = render_wechat_emoji_fallback_html(html, fallback_links);
         if let Some(max_len) = max_length
             && crate::html::visible_utf16_len(&rendered) > max_len
-            && crate::html::visible_utf16_len(html) <= max_len
         {
-            return html.to_string();
+            let stripped = if has_tg_emoji {
+                strip_telegram_custom_emoji(html)
+            } else {
+                html.to_string()
+            };
+            if crate::html::visible_utf16_len(&stripped) <= max_len {
+                return stripped;
+            }
         }
         return rendered;
     }
+    if !html.contains('[') {
+        return html.to_string();
+    }
     let map = emoji_map();
-    let unicode_map = unicode_fallback_map();
     let mut out = String::with_capacity(html.len() + 64);
     let mut protected_depth: usize = 0;
     let existing_custom = html.matches("<tg-emoji").count();
@@ -476,11 +466,6 @@ pub fn render_wechat_emoji_html_with_fallback(
                 } else {
                     out.push_str(&fallback);
                 }
-                i += rel_close + 2;
-                continue;
-            }
-            if let Some(&unicode) = unicode_map.get(alias) {
-                out.push_str(&escape_html(unicode));
                 i += rel_close + 2;
                 continue;
             }
@@ -628,11 +613,11 @@ mod tests {
         assert!(rendered.contains(r#"<tg-emoji emoji-id="5458587289263282763">😬</tg-emoji>"#));
         assert!(rendered.contains(r#"<tg-emoji emoji-id="5461028200781979412">🙂</tg-emoji>"#));
         assert!(rendered.contains(r#"<tg-emoji emoji-id="5461015393189501988">💸</tg-emoji>"#));
-        assert!(rendered.contains("🀄🧨"));
+        assert!(rendered.contains("[發][爆竹]"));
         assert!(rendered.contains("<code>[大哭]</code>"));
 
         let stripped = strip_telegram_custom_emoji(&rendered);
-        assert_eq!(stripped, "<b>我</b>\n😎😬🙂🀄🧨💸 <code>[大哭]</code>");
+        assert_eq!(stripped, "<b>我</b>\n😎😬🙂[發][爆竹]💸 <code>[大哭]</code>");
     }
 }
 
@@ -715,4 +700,20 @@ fn reverse_mapping_uses_ids_and_utf16_not_plain_emoji() {
         "/[微笑]🙂"
     );
     assert_eq!(restore_wechat_aliases("🙂", vec![]), "🙂");
+}
+
+#[test]
+fn fallback_links_preserve_existing_tg_emoji_as_webp_links() {
+    let custom = render_wechat_emoji_html_with_fallback("hi [微笑]", true, true, None);
+    assert!(custom.contains("<tg-emoji"));
+    let downgraded = render_wechat_emoji_html_with_fallback(&custom, false, true, None);
+    assert!(
+        downgraded.contains("<a href=\"") && !downgraded.contains("<tg-emoji"),
+        "expected .webp link fallback for existing <tg-emoji>, got: {downgraded}"
+    );
+    let text_only = render_wechat_emoji_html_with_fallback(&custom, false, false, None);
+    assert!(
+        text_only.contains("[微笑]") && !text_only.contains("<tg-emoji") && !text_only.contains("<a href=\""),
+        "expected canonical [微笑] text fallback, got: {text_only}"
+    );
 }

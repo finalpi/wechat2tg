@@ -199,6 +199,10 @@ pub struct RecordAttachmentRef {
     pub auth_key: String,
     #[serde(default)]
     pub encrypt_url: String,
+    #[serde(default)]
+    pub extern_url: String,
+    #[serde(default)]
+    pub thumb_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +352,10 @@ pub enum MessageContent {
         tp_url: String,
         #[serde(default)]
         tp_auth_key: String,
+        #[serde(default)]
+        extern_url: String,
+        #[serde(default)]
+        thumb_url: String,
     },
     Channels {
         nickname: String,

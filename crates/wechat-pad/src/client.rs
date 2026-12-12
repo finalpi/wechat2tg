@@ -51,6 +51,7 @@ pub enum TransferSubmitOutcome {
 pub struct WechatPadClient {
     base_url: String,
     http: Client,
+    no_redirect_http: Client,
     proxy: Option<ProxyInfo>,
     send_timeout: Duration,
     connect_retries: u32,
@@ -63,9 +64,16 @@ impl WechatPadClient {
             .timeout(Duration::from_secs(90))
             .pool_idle_timeout(Duration::from_secs(60))
             .build()?;
+        let no_redirect_http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(90))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()?;
         Ok(Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http,
+            no_redirect_http,
             proxy: proxy.filter(ProxyInfo::is_configured),
             send_timeout: Duration::from_secs(30),
             connect_retries: 3,
@@ -489,7 +497,7 @@ impl WechatPadClient {
             let user_name = json_string_field(&item, "tpUserName")
                 .or_else(|| json_string_field(&item, "UserName"))
                 .unwrap_or_default();
-            if user_name.is_empty() || contacts.iter().any(|c| c.wxid == user_name) {
+            if user_name.is_empty() {
                 continue;
             }
             let nickname = json_string_field(&item, "nickname")
@@ -503,6 +511,23 @@ impl WechatPadClient {
                 .or_else(|| json_string_field(&item, "SmallHeadImgUrl"))
                 .or_else(|| json_string_field(&item, "BigHeadImgUrl"))
                 .unwrap_or_default();
+            // Merge into any existing `ContactList` stub for this `@openim` contact instead of
+            // discarding `OpenIMContactList` (`v6:WechatSyncService.ts:130-156`).
+            if let Some(existing) = contacts.iter_mut().find(|c| c.wxid == user_name) {
+                if existing.nickname.trim().is_empty() && !nickname.is_empty() {
+                    existing.nickname = nickname;
+                }
+                if existing.remark.trim().is_empty() && !remark.is_empty() {
+                    existing.remark = remark;
+                }
+                if existing.avatar_url.trim().is_empty() && !avatar_url.is_empty() {
+                    existing.avatar_url = avatar_url;
+                }
+                if existing.verify_flag.is_none() {
+                    existing.verify_flag = Some(0);
+                }
+                continue;
+            }
             let kind = ContactKind::classify(&user_name, Some(0));
             contacts.push(Contact {
                 wxid: user_name,
@@ -610,23 +635,71 @@ impl WechatPadClient {
 
     /// Downloads an HTTP(S) image/resource (such as WeChat `wx.qlogo.cn` avatar URLs) and returns `(bytes, content_type)`.
     pub async fn fetch_url_bytes(&self, url: &str) -> Result<(Vec<u8>, String)> {
-        let resp = self
-            .http
-            .get(url)
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            bail!("HTTP {} fetching {}", resp.status(), url);
+        self.fetch_url_with_hops(url, Duration::from_secs(12), false, 50 * 1024 * 1024)
+            .await
+    }
+
+    async fn fetch_url_with_hops(
+        &self,
+        initial_url: &str,
+        timeout: Duration,
+        avatar_only: bool,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, String)> {
+        let mut current = initial_url.trim().to_string();
+        for _hop in 0..=4 {
+            if avatar_only {
+                if !is_allowed_avatar_url(&current) {
+                    bail!("avatar url host not allowed");
+                }
+            } else {
+                validate_remote_media_url(&current)?;
+            }
+            let parsed = reqwest::Url::parse(&current).context("invalid remote URL")?;
+            let host = parsed.host_str().context("missing remote URL host")?;
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            validate_remote_host_ips(host, port).await?;
+
+            let mut resp = self
+                .no_redirect_http
+                .get(parsed.clone())
+                .timeout(timeout)
+                .send()
+                .await?;
+            if resp.status().is_redirection() {
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .context("redirect missing Location header")?;
+                let next = parsed.join(loc).context("invalid redirect URL")?;
+                current = next.to_string();
+                continue;
+            }
+            if !resp.status().is_success() {
+                bail!("HTTP {} fetching {}", resp.status(), current);
+            }
+            if let Some(len) = resp.content_length()
+                && len > max_bytes as u64
+            {
+                bail!("remote resource exceeds max size ({len} > {max_bytes})");
+            }
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("image/jpeg")
+                .to_string();
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    bail!("remote resource exceeded max size ({max_bytes})");
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            return Ok((buf, ct));
         }
-        let ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("image/jpeg")
-            .to_string();
-        let bytes = resp.bytes().await?.to_vec();
-        Ok((bytes, ct))
+        bail!("too many redirects fetching remote resource")
     }
 
     pub async fn get_chatroom_members(
@@ -787,7 +860,7 @@ impl WechatPadClient {
     ) -> Result<()> {
         let announcement = group_management::clearable(announcement, 2000)?;
         self.require_admin(wxid, chatroom_id).await?;
-        let resp: ApiResponse<Value> = self
+        let http_resp = self
             .http
             .post(self.url("/Group/SetChatRoomAnnouncement"))
             .timeout(Duration::from_secs(15))
@@ -797,9 +870,11 @@ impl WechatPadClient {
                 "Content": announcement
             }))
             .send()
-            .await?
-            .json()
             .await?;
+        if matches!(http_resp.status().as_u16(), 404 | 405) {
+            bail!("endpointUnsupported: /Group/SetChatRoomAnnouncement");
+        }
+        let resp: ApiResponse<Value> = http_resp.error_for_status()?.json().await?;
         if !group_management::accepted(&resp) {
             bail!(
                 "SetChatRoomAnnouncement failed ({}): {}",
@@ -831,10 +906,7 @@ impl WechatPadClient {
                     })),
             )
             .await?;
-        if resp.code != 0 {
-            bail!("SendTxt failed ({}): {}", resp.code, resp.message);
-        }
-        Ok(parse_receipt(resp.data))
+        verify_send_receipt("SendTxt", resp, to_wxid)
     }
 
     pub async fn send_image(
@@ -855,10 +927,7 @@ impl WechatPadClient {
                     })),
             )
             .await?;
-        if resp.code != 0 {
-            bail!("UploadImg failed ({}): {}", resp.code, resp.message);
-        }
-        Ok(parse_receipt(resp.data))
+        verify_send_receipt("UploadImg", resp, to_wxid)
     }
 
     pub async fn send_voice(
@@ -883,10 +952,7 @@ impl WechatPadClient {
                     })),
             )
             .await?;
-        if resp.code != 0 {
-            bail!("SendVoice failed ({}): {}", resp.code, resp.message);
-        }
-        Ok(parse_receipt(resp.data))
+        verify_send_receipt("SendVoice", resp, to_wxid)
     }
 
     pub async fn send_file(
@@ -945,9 +1011,10 @@ impl WechatPadClient {
             .text("toWxid", to_wxid.to_string())
             .text("fileName", file_name.to_string())
             .part("file", part);
-        // Scale timeout dynamically: 2.5s/MiB + 60s, clamped to [60s, 3600s] (matching `v6:WechatLargeFile.ts:27-33`).
+        // Scale timeout dynamically: 2.5s/MiB + 60s, clamped to [max(send_timeout, 180s), 3600s].
         let mib = size_bytes / (1024 * 1024);
-        let timeout_secs = (mib.saturating_mul(5) / 2 + 60).clamp(60, 3600);
+        let min_secs = self.send_timeout.as_secs().clamp(180, 3600);
+        let timeout_secs = (mib.saturating_mul(5) / 2 + 60).clamp(min_secs, 3600);
         let resp = self
             .submit_message(
                 self.http
@@ -956,14 +1023,7 @@ impl WechatPadClient {
                     .multipart(form),
             )
             .await?;
-        if resp.code != 0 || !resp.success {
-            bail!(
-                "SendLargeFileBinary failed ({}): {}",
-                resp.code,
-                resp.message
-            );
-        }
-        Ok(parse_receipt(resp.data))
+        verify_send_receipt("SendLargeFileBinary", resp, to_wxid)
     }
 
     async fn send_file_part(
@@ -986,7 +1046,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if upload_resp.code != 0 {
+        if upload_resp.code != 0 || !upload_resp.success {
             bail!(
                 "UploadFileBinary failed ({}): {}",
                 upload_resp.code,
@@ -999,11 +1059,13 @@ impl WechatPadClient {
             .and_then(Value::as_str)
             .context("UploadFileBinary missing mediaId")?;
         let total_len = data.get("totalLen").and_then(Value::as_u64).unwrap_or(0);
-        let ext = file_name.rsplit('.').next().unwrap_or("");
+        let ext = file_name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
 
         let escaped_title = bridge_core::escape_html(file_name);
+        let escaped_media_id = bridge_core::escape_html(media_id);
+        let escaped_ext = bridge_core::escape_html(ext);
         let xml = format!(
-            "<appmsg appid='wxeb7ec651dd0aefa9' sdkver=''><title>{escaped_title}</title><des></des><action></action><type>6</type><content></content><url></url><lowurl></lowurl><appattach><totallen>{total_len}</totallen><attachid>{media_id}</attachid><fileext>{ext}</fileext></appattach><extinfo></extinfo></appmsg>"
+            "<appmsg appid='wxeb7ec651dd0aefa9' sdkver=''><title>{escaped_title}</title><des></des><action></action><type>6</type><content></content><url></url><lowurl></lowurl><appattach><totallen>{total_len}</totallen><attachid>{escaped_media_id}</attachid><fileext>{escaped_ext}</fileext></appattach><extinfo></extinfo></appmsg>"
         );
         let send_resp = self
             .submit_message(
@@ -1018,14 +1080,7 @@ impl WechatPadClient {
                     })),
             )
             .await?;
-        if send_resp.code != 0 {
-            bail!(
-                "SendApp file failed ({}): {}",
-                send_resp.code,
-                send_resp.message
-            );
-        }
-        Ok(parse_receipt(send_resp.data))
+        verify_send_receipt("SendApp file", send_resp, to_wxid)
     }
 
     /// Downloads an image via `/Tools/CdnDownloadImage` (primary `v6` image path before chunked DownloadImg).
@@ -1371,7 +1426,7 @@ impl WechatPadClient {
             .ok()
             .filter(|n| *n > 0)
             .context("Revoke requires positive numeric NewMsgId")?;
-        let resp: ApiResponse<Value> = self
+        let http_resp = self
             .http
             .post(self.url("/Msg/Revoke"))
             .timeout(Duration::from_secs(10))
@@ -1383,36 +1438,53 @@ impl WechatPadClient {
                 "CreateTime": create_time
             }))
             .send()
-            .await?
-            .json()
             .await?;
-        if resp.code != 0 || !resp.success {
-            bail!("Revoke failed ({}): {}", resp.code, resp.message);
+        let status = http_resp.status();
+        if !status.is_success() {
+            if status.is_client_error() && status.as_u16() != 408 {
+                bail!("Revoke HTTP {} error", status.as_u16());
+            }
+            bail!("Revoke unconfirmed: HTTP {}", status.as_u16());
         }
-        if let Some(ret) = resp.data.as_ref().and_then(|d| {
+        let resp: ApiResponse<Value> = http_resp.json().await?;
+        let base_ret = resp.data.as_ref().and_then(|d| {
             d.pointer("/BaseResponse/ret")
                 .or_else(|| d.pointer("/BaseResponse/Ret"))
                 .or_else(|| d.pointer("/baseResponse/ret"))
+                .or_else(|| d.pointer("/baseResponse/Ret"))
+                .or_else(|| d.pointer("/base_response/ret"))
+                .or_else(|| d.pointer("/base_response/Ret"))
                 .and_then(Value::as_i64)
-        }) && ret != 0
-        {
-            bail!("Revoke rejected by BaseResponse.ret={ret}");
+        });
+        match base_ret {
+            Some(0) if resp.code == 0 && resp.success => Ok(()),
+            Some(ret) if ret != 0 => bail!("Revoke rejected by BaseResponse.ret={ret}"),
+            _ => bail!(
+                "Revoke unconfirmed ({}): {}",
+                resp.code,
+                if resp.message.is_empty() {
+                    "missing BaseResponse.ret"
+                } else {
+                    resp.message.as_str()
+                }
+            ),
         }
-        Ok(())
     }
 
-    /// Downloads arbitrary HTTP(S) image bytes (e.g. WeChat contact/group avatar URL).
-    pub async fn download_url_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        let resp = self
-            .http
-            .get(url)
-            .timeout(Duration::from_secs(15))
-            .send()
+    /// Downloads an allowlisted WeChat/WeCom avatar URL (rejecting arbitrary hosts/SSRF).
+    pub async fn download_avatar_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let (bytes, _) = self
+            .fetch_url_with_hops(url, Duration::from_secs(15), true, 10 * 1024 * 1024)
             .await?;
-        if !resp.status().is_success() {
-            bail!("download_url_bytes HTTP {}", resp.status());
-        }
-        Ok(resp.bytes().await?.to_vec())
+        Ok(bytes)
+    }
+
+    /// Downloads remote HTTP(S) media bytes (e.g. WeChat covers, avatars, CDN emojis) with SSRF guard.
+    pub async fn download_url_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let (bytes, _) = self
+            .fetch_url_with_hops(url, Duration::from_secs(15), false, 50 * 1024 * 1024)
+            .await?;
+        Ok(bytes)
     }
 
     /// Sends a raw AppMsg XML payload (`/Msg/SendApp`), used for quote/reply (`type=57`) and cards.
@@ -1436,10 +1508,7 @@ impl WechatPadClient {
                     })),
             )
             .await?;
-        if resp.code != 0 || !resp.success {
-            bail!("SendApp failed ({}): {}", resp.code, resp.message);
-        }
-        Ok(parse_receipt(resp.data))
+        verify_send_receipt("SendApp", resp, to_wxid)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1518,10 +1587,7 @@ impl WechatPadClient {
                     })),
             )
             .await?;
-        if resp.code != 0 || !resp.success {
-            bail!("SendVideo failed ({}): {}", resp.code, resp.message);
-        }
-        Ok(parse_receipt(resp.data))
+        verify_send_receipt("SendVideo", resp, to_wxid)
     }
 
     /// Sends an animated GIF/sticker emoji (`/Msg/SendEmoji`) by MD5/length (legacy signature).
@@ -1545,10 +1611,7 @@ impl WechatPadClient {
                     })),
             )
             .await?;
-        if resp.code != 0 || !resp.success {
-            bail!("SendEmoji failed ({}): {}", resp.code, resp.message);
-        }
-        Ok(parse_receipt(resp.data))
+        verify_send_receipt("SendEmoji", resp, to_wxid)
     }
 
     /// Sends raw GIF/sticker bytes as a native WeChat emoji (`MsgType=47`) via `/Msg/SendEmoji`.
@@ -1571,10 +1634,7 @@ impl WechatPadClient {
                     })),
             )
             .await?;
-        if resp.code != 0 || !resp.success {
-            bail!("SendEmoji failed ({}): {}", resp.code, resp.message);
-        }
-        Ok(parse_receipt(resp.data))
+        verify_send_receipt("SendEmoji", resp, to_wxid)
     }
 
     /// Sends a location message via `/Msg/SendTxt` with `Type: 48` and `<msg><location .../></msg>` XML
@@ -1620,10 +1680,7 @@ impl WechatPadClient {
                     })),
             )
             .await?;
-        if resp.code != 0 || !resp.success {
-            bail!("SendTxt location failed ({}): {}", resp.code, resp.message);
-        }
-        Ok(parse_receipt(resp.data))
+        verify_send_receipt("SendTxt location", resp, to_wxid)
     }
 
     /// Downloads a WeChat video message via chunked `/Tools/DownloadVideo`.
@@ -1917,8 +1974,45 @@ impl WechatPadClient {
         Ok(())
     }
 
-    /// Downloads WeCom (`@openim`) encrypted media (`tpurl` + `tpauthkey`) from `work.weixin.qq.com`
-    /// and decrypts using AES-128-ECB (files/images/videos) or AES-128-CBC (stickers, IV=key).
+    /// Downloads WeCom (`@openim`) encrypted media (`tpurl` + `tpauthkey`) from `wwfile.work.weixin.qq.com`
+    async fn fetch_tp_media_raw(&self, tp_url: &str, tp_auth_key: &str) -> Result<Vec<u8>> {
+        const MAX_TP_MEM_BYTES: usize = 50 * 1024 * 1024;
+        let parsed = validate_tp_url(tp_url).await?;
+        let mut req = self
+            .no_redirect_http
+            .get(parsed)
+            .header(reqwest::header::USER_AGENT, "MicroMessenger Client")
+            .timeout(Duration::from_secs(60));
+        if !tp_auth_key.trim().is_empty() {
+            req = req.header("authkey", tp_auth_key.trim());
+        }
+        let mut resp = req.send().await?;
+        if resp.status().is_redirection() {
+            bail!("tp_media redirects are forbidden (HTTP {})", resp.status());
+        }
+        if !resp.status().is_success() {
+            bail!("tp_media HTTP {}", resp.status());
+        }
+        if let Some(len) = resp.content_length()
+            && len > MAX_TP_MEM_BYTES as u64
+        {
+            bail!("tp_media exceeds 50 MiB memory limit ({len})");
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if raw.len().saturating_add(chunk.len()) > MAX_TP_MEM_BYTES {
+                bail!("tp_media exceeded 50 MiB memory limit");
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        if raw.is_empty() {
+            bail!("tp_media empty body");
+        }
+        Ok(raw)
+    }
+
+    /// with strict URL/DNS validation, zero redirects, and streaming byte cap (50 MiB in-memory),
+    /// then decrypts using AES-128-ECB (files/images/videos) or AES-128-CBC (stickers, IV=key).
     pub async fn download_tp_media(
         &self,
         tp_url: &str,
@@ -1926,39 +2020,7 @@ impl WechatPadClient {
         aes_key: &str,
         use_cbc: bool,
     ) -> Result<Vec<u8>> {
-        let trimmed = tp_url.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let after = lower
-            .strip_prefix("https://")
-            .or_else(|| lower.strip_prefix("http://"))
-            .context("tp_url must be http(s)")?;
-        let host = after
-            .split(['/', ':'])
-            .next()
-            .unwrap_or("");
-        if !(host.ends_with(".work.weixin.qq.com")
-            || host == "work.weixin.qq.com"
-            || host.ends_with(".qpic.cn")
-            || host.ends_with(".wechat.com"))
-        {
-            bail!("tp_url host not allowed: {host}");
-        }
-        let mut req = self
-            .http
-            .get(trimmed)
-            .header(reqwest::header::USER_AGENT, "MicroMessenger Client")
-            .timeout(Duration::from_secs(60));
-        if !tp_auth_key.trim().is_empty() {
-            req = req.header("authkey", tp_auth_key.trim());
-        }
-        let resp = req.send().await?;
-        if !resp.status().is_success() {
-            bail!("tp_media HTTP {}", resp.status());
-        }
-        let raw = resp.bytes().await?.to_vec();
-        if raw.is_empty() {
-            bail!("tp_media empty body");
-        }
+        let raw = self.fetch_tp_media_raw(tp_url, tp_auth_key).await?;
         if aes_key.trim().is_empty() || crate::aes128::has_plain_image_magic(&raw) {
             return Ok(raw);
         }
@@ -1970,9 +2032,9 @@ impl WechatPadClient {
         }
     }
 
-    /// Streams a WeCom (`@openim`) TP media file directly to disk with optional parallel Range
-    /// requests (`WECHAT_TP_DOWNLOAD_WORKERS`, default 4) and AES-128-ECB/CBC decryption,
-    /// avoiding buffering >50 MiB files in RAM (matching `v6:src/util/WechatTpMedia.ts:430-549`).
+    /// Streams a WeCom (`@openim`) TP media file directly to disk with strict host/DNS validation,
+    /// zero redirects, 1 GiB cap, optional parallel Range requests (`WECHAT_TP_DOWNLOAD_WORKERS`, default 4),
+    /// and streaming AES-128-ECB/CBC decryption (`v6:src/util/WechatTpMedia.ts:430-549`).
     pub async fn download_tp_media_to_file(
         &self,
         tp_url: &str,
@@ -1981,20 +2043,8 @@ impl WechatPadClient {
         use_cbc: bool,
         dest: &std::path::Path,
     ) -> Result<u64> {
-        let trimmed = tp_url.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let after = lower
-            .strip_prefix("https://")
-            .or_else(|| lower.strip_prefix("http://"))
-            .context("tp_url must be http(s)")?;
-        let host = after.split(['/', ':']).next().unwrap_or("");
-        if !(host.ends_with(".work.weixin.qq.com")
-            || host == "work.weixin.qq.com"
-            || host.ends_with(".qpic.cn")
-            || host.ends_with(".wechat.com"))
-        {
-            bail!("tp_url host not allowed: {host}");
-        }
+        const MAX_TP_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+        let parsed = validate_tp_url(tp_url).await?;
         let workers: usize = std::env::var("WECHAT_TP_DOWNLOAD_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
@@ -2002,8 +2052,8 @@ impl WechatPadClient {
             .clamp(1, 8);
         let head = {
             let mut req = self
-                .http
-                .head(trimmed)
+                .no_redirect_http
+                .head(parsed.clone())
                 .header(reqwest::header::USER_AGENT, "MicroMessenger Client")
                 .timeout(Duration::from_secs(20));
             if !tp_auth_key.trim().is_empty() {
@@ -2011,11 +2061,17 @@ impl WechatPadClient {
             }
             req.send().await.ok()
         };
+        if head.as_ref().is_some_and(|r| r.status().is_redirection()) {
+            bail!("tp_media HEAD redirect forbidden");
+        }
         let total_len = head
             .as_ref()
             .filter(|r| r.status().is_success())
             .and_then(|r| r.content_length())
             .unwrap_or(0);
+        if total_len > MAX_TP_FILE_BYTES {
+            bail!("tp_media exceeds 1 GiB limit ({total_len})");
+        }
         let accepts_ranges = head
             .as_ref()
             .and_then(|r| r.headers().get(reqwest::header::ACCEPT_RANGES))
@@ -2040,51 +2096,82 @@ impl WechatPadClient {
             let mut handles = Vec::with_capacity(ranges.len());
             for (start, end) in ranges {
                 let permit = sem.clone().acquire_owned().await?;
-                let http = self.http.clone();
-                let url = trimmed.to_string();
+                let http = self.no_redirect_http.clone();
+                let url = parsed.clone();
                 let auth = tp_auth_key.trim().to_string();
                 let path = raw_tmp.clone();
+                let expected_len = (end - start + 1) as usize;
                 handles.push(tokio::spawn(async move {
                     let _permit = permit;
                     let mut req = http
-                        .get(&url)
+                        .get(url)
                         .header(reqwest::header::USER_AGENT, "MicroMessenger Client")
                         .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
                         .timeout(Duration::from_secs(120));
                     if !auth.is_empty() {
                         req = req.header("authkey", &auth);
                     }
-                    let resp = req.send().await?;
-                    if !(resp.status().is_success() || resp.status().as_u16() == 206) {
+                    let mut resp = req.send().await?;
+                    if resp.status().is_redirection() {
+                        bail!("tp_media range redirect forbidden");
+                    }
+                    if resp.status().as_u16() != 206 {
                         bail!("tp_media range HTTP {}", resp.status());
                     }
-                    let chunk = resp.bytes().await?;
+                    let mut buf = Vec::with_capacity(expected_len.min(CHUNK_SIZE as usize));
+                    while let Some(part) = resp.chunk().await? {
+                        if buf.len().saturating_add(part.len()) > expected_len {
+                            bail!("tp_media range chunk overflow");
+                        }
+                        buf.extend_from_slice(&part);
+                    }
+                    if buf.len() != expected_len {
+                        bail!("tp_media range short read ({}/{})", buf.len(), expected_len);
+                    }
                     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
                     let mut f = tokio::fs::OpenOptions::new().write(true).open(&path).await?;
                     f.seek(std::io::SeekFrom::Start(start)).await?;
-                    f.write_all(&chunk).await?;
+                    f.write_all(&buf).await?;
                     Ok::<(), anyhow::Error>(())
                 }));
             }
             for h in handles {
-                h.await??;
+                if let Err(e) = h.await? {
+                    let _ = tokio::fs::remove_file(&raw_tmp).await;
+                    return Err(e);
+                }
             }
         } else {
             let mut req = self
-                .http
-                .get(trimmed)
+                .no_redirect_http
+                .get(parsed)
                 .header(reqwest::header::USER_AGENT, "MicroMessenger Client")
                 .timeout(Duration::from_secs(300));
             if !tp_auth_key.trim().is_empty() {
                 req = req.header("authkey", tp_auth_key.trim());
             }
             let mut resp = req.send().await?;
+            if resp.status().is_redirection() {
+                bail!("tp_media redirect forbidden (HTTP {})", resp.status());
+            }
             if !resp.status().is_success() {
                 bail!("tp_media HTTP {}", resp.status());
             }
+            if let Some(len) = resp.content_length()
+                && len > MAX_TP_FILE_BYTES
+            {
+                bail!("tp_media exceeds 1 GiB limit ({len})");
+            }
             use tokio::io::AsyncWriteExt;
             let mut f = tokio::fs::File::create(&raw_tmp).await?;
+            let mut written = 0u64;
             while let Some(chunk) = resp.chunk().await? {
+                written = written.saturating_add(chunk.len() as u64);
+                if written > MAX_TP_FILE_BYTES {
+                    drop(f);
+                    let _ = tokio::fs::remove_file(&raw_tmp).await;
+                    bail!("tp_media exceeded 1 GiB limit");
+                }
                 f.write_all(&chunk).await?;
             }
             f.flush().await?;
@@ -2187,8 +2274,9 @@ impl WechatPadClient {
     }
 
     /// Full WeChat / WeCom sticker downloader supporting `tpurl`+`tpauthkey` (AES-128-ECB,
-    /// matching `v6:WechatTpMedia.ts:175-243`), `encrypturl`+`aeskey` (AES-128-CBC),
-    /// plain `cdnurl`, and `/Tools/EmojiDownload` fallback.
+    /// Downloads a WeChat sticker/emoji with full WeCom `tpurl`+`tpauthkey` decryption
+    /// (`v6:WechatTpMedia.ts:175-243`), `encrypturl`+`aeskey` (AES-128-CBC/ECB),
+    /// plain `cdnurl`, `externurl`, `thumburl`, and `/Tools/EmojiDownload` fallback.
     #[allow(clippy::too_many_arguments)]
     pub async fn download_emoji_full(
         &self,
@@ -2200,56 +2288,107 @@ impl WechatPadClient {
         tp_url: &str,
         tp_auth_key: &str,
     ) -> Result<Vec<u8>> {
-        // Match `wx2tg-puppet/utils/emojiDownload.js:157-188`: try plaintext `cdnurl` first,
-        // then `tpurl`, then `encrypturl`, checking plaintext image magic before AES decrypt.
-        if !cdn_url.trim().is_empty()
-            && (cdn_url.trim().starts_with("http://") || cdn_url.trim().starts_with("https://"))
+        self.download_emoji_candidates(
+            wxid,
+            md5,
+            cdn_url,
+            encrypt_url,
+            aes_key,
+            tp_url,
+            tp_auth_key,
+            "",
+            "",
+        )
+        .await
+    }
+
+    /// Strict `v6` (`emojiDownload.js:157-195`) priority order:
+    /// `cdnurl` -> `tpurl` -> `encrypturl` -> `externurl` -> `thumburl` -> `/Tools/EmojiDownload`,
+    /// validating plaintext image magic on every candidate so encrypted/HTML/wxam bodies never
+    /// bypass `/Tools/EmojiDownload` or invert priority in favor of static thumbnails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_emoji_candidates(
+        &self,
+        wxid: &str,
+        md5: &str,
+        cdn_url: &str,
+        encrypt_url: &str,
+        aes_key: &str,
+        tp_url: &str,
+        tp_auth_key: &str,
+        extern_url: &str,
+        thumb_url: &str,
+    ) -> Result<Vec<u8>> {
+        let try_http_plain_or_aes = |raw: Vec<u8>| -> Option<Vec<u8>> {
+            if raw.is_empty() {
+                return None;
+            }
+            if crate::aes128::has_plain_image_magic(&raw) {
+                return Some(raw);
+            }
+            if !aes_key.trim().is_empty()
+                && let Ok(key) = crate::aes128::parse_aes128_key(aes_key)
+            {
+                if let Ok(dec) = crate::aes128::decrypt_aes128_cbc_pkcs7(&raw, &key, &key)
+                    && crate::aes128::has_plain_image_magic(&dec)
+                {
+                    return Some(dec);
+                }
+                if let Ok(dec) = crate::aes128::decrypt_aes128_ecb_pkcs7(&raw, &key)
+                    && crate::aes128::has_plain_image_magic(&dec)
+                {
+                    return Some(dec);
+                }
+            }
+            None
+        };
+        let is_http = |u: &str| {
+            let t = u.trim();
+            t.starts_with("http://") || t.starts_with("https://")
+        };
+        if is_http(cdn_url)
             && let Ok(bytes) = self.download_url_bytes(cdn_url).await
             && !bytes.is_empty()
             && crate::aes128::has_plain_image_magic(&bytes)
         {
             return Ok(bytes);
         }
-        if !tp_url.trim().is_empty() {
-            // WeCom `tpurl` stickers use AES-128-ECB (not CBC); try ECB first, fallback CBC.
-            if let Ok(b) = self
-                .download_tp_media(tp_url, tp_auth_key, aes_key, false)
-                .await
-                && !b.is_empty()
-            {
-                return Ok(b);
-            }
-            if let Ok(b) = self
-                .download_tp_media(tp_url, tp_auth_key, aes_key, true)
-                .await
-                && !b.is_empty()
-            {
-                return Ok(b);
-            }
+        if !tp_url.trim().is_empty()
+            && let Ok(raw) = self.fetch_tp_media_raw(tp_url, tp_auth_key).await
+            && let Some(valid) = try_http_plain_or_aes(raw)
+        {
+            return Ok(valid);
         }
         if !encrypt_url.trim().is_empty()
             && let Ok(raw) = self.download_url_bytes(encrypt_url).await
-            && !raw.is_empty()
+            && let Some(valid) = try_http_plain_or_aes(raw)
         {
-            if crate::aes128::has_plain_image_magic(&raw) {
-                return Ok(raw);
-            }
-            if !aes_key.trim().is_empty()
-                && let Ok(key) = crate::aes128::parse_aes128_key(aes_key)
-                && let Ok(dec) = crate::aes128::decrypt_aes128_cbc_pkcs7(&raw, &key, &key)
-                && !dec.is_empty()
-            {
-                return Ok(dec);
-            }
+            return Ok(valid);
         }
-        self.download_emoji(wxid, md5, cdn_url).await
+        if is_http(extern_url)
+            && let Ok(raw) = self.download_url_bytes(extern_url).await
+            && let Some(valid) = try_http_plain_or_aes(raw)
+        {
+            return Ok(valid);
+        }
+        if is_http(thumb_url)
+            && let Ok(bytes) = self.download_url_bytes(thumb_url).await
+            && !bytes.is_empty()
+            && crate::aes128::has_plain_image_magic(&bytes)
+        {
+            return Ok(bytes);
+        }
+        // Pass empty `cdn_url` so `/Tools/EmojiDownload` runs directly without re-fetching
+        // a previously rejected non-image `cdn_url`.
+        self.download_emoji(wxid, md5, "").await
     }
 
-    /// Downloads a WeChat sticker/emoji via `/Tools/EmojiDownload` or CDN URL fallback.
+    /// Downloads a WeChat sticker/emoji via `/Tools/EmojiDownload` or validated CDN URL fallback.
     pub async fn download_emoji(&self, wxid: &str, md5: &str, cdn_url: &str) -> Result<Vec<u8>> {
         if !cdn_url.trim().is_empty()
             && let Ok(bytes) = self.download_url_bytes(cdn_url).await
             && !bytes.is_empty()
+            && crate::aes128::has_plain_image_magic(&bytes)
         {
             return Ok(bytes);
         }
@@ -2262,7 +2401,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        extract_base64_payload(
+        let bytes = extract_base64_payload(
             &resp,
             &[
                 "data/buffer",
@@ -2275,7 +2414,11 @@ impl WechatPadClient {
                 "Base64",
                 "Data",
             ],
-        )
+        )?;
+        if !crate::aes128::has_plain_image_magic(&bytes) {
+            bail!("EmojiDownload returned non-image payload ({} bytes)", bytes.len());
+        }
+        Ok(bytes)
     }
 
     /// Modifies a friend's remark (`/Friend/SetRemarks`).
@@ -2297,7 +2440,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if resp.code != 0 || !resp.success {
+        if !group_management::accepted(&resp) {
             bail!("SetRemarks failed ({}): {}", resp.code, resp.message);
         }
         Ok(())
@@ -2367,7 +2510,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if resp.code != 0 || !resp.success {
+        if !group_management::accepted(&resp) {
             bail!("PassVerify failed ({}): {}", resp.code, resp.message);
         }
         Ok(())
@@ -2398,17 +2541,40 @@ impl WechatPadClient {
         let Some(data) = resp.data else {
             return Ok(None);
         };
-        let raw = data
+        let contact_item = data
             .get("ContactList")
             .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .or_else(|| {
-                data.get("OpenIMContactList")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
+            .and_then(|arr| arr.first());
+        let openim_item = data
+            .get("OpenIMContactList")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|v| {
+                        json_string_field(v, "tpUserName")
+                            .or_else(|| json_string_field(v, "UserName"))
+                            .as_deref()
+                            == Some(target_wxid)
+                    })
+                    .or_else(|| arr.first())
             });
-        let Some(item) = raw else {
+        let Some(item) = contact_item.or(openim_item) else {
             return Ok(None);
+        };
+        let pick = |primary_keys: &[&str]| -> String {
+            for &k in primary_keys {
+                if let Some(v) = json_string_field(item, k).filter(|s| !s.trim().is_empty()) {
+                    return v;
+                }
+            }
+            if let Some(oim) = openim_item {
+                for &k in primary_keys {
+                    if let Some(v) = json_string_field(oim, k).filter(|s| !s.trim().is_empty()) {
+                        return v;
+                    }
+                }
+            }
+            String::new()
         };
         let sex = item
             .get("Sex")
@@ -2421,26 +2587,17 @@ impl WechatPadClient {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        let signature = json_string_field(item, "Signature")
-            .or_else(|| json_string_field(item, "signature"))
-            .unwrap_or_default();
-        let description = json_string_field(item, "Description")
-            .or_else(|| json_string_field(item, "description"))
-            .unwrap_or_default();
-        let nickname = json_string_field(item, "NickName")
-            .or_else(|| json_string_field(item, "nickname"))
-            .unwrap_or_default();
-        let remark = json_string_field(item, "Remark")
-            .or_else(|| json_string_field(item, "remark"))
-            .unwrap_or_default();
-        let alias = json_string_field(item, "Alias")
-            .or_else(|| json_string_field(item, "alias"))
-            .unwrap_or_default();
-        let avatar_url = json_string_field(item, "BigHeadImgUrl")
-            .or_else(|| json_string_field(item, "SmallHeadImgUrl"))
-            .or_else(|| json_string_field(item, "bigHeadimg"))
-            .or_else(|| json_string_field(item, "smallHeadimg"))
-            .unwrap_or_default();
+        let signature = pick(&["Signature", "signature"]);
+        let description = pick(&["Description", "description"]);
+        let nickname = pick(&["NickName", "nickname"]);
+        let remark = pick(&["Remark", "remark"]);
+        let alias = pick(&["Alias", "alias"]);
+        let avatar_url = pick(&[
+            "BigHeadImgUrl",
+            "SmallHeadImgUrl",
+            "bigHeadimg",
+            "smallHeadimg",
+        ]);
         Ok(Some(ContactProfile {
             sex,
             region,
@@ -2461,7 +2618,7 @@ impl WechatPadClient {
             "群名必须为 1 至 64 字符"
         );
         self.require_admin(wxid, chatroom_id).await?;
-        let resp: ApiResponse<Value> = self
+        let http_resp = self
             .http
             .post(self.url("/Group/SetChatRoomName"))
             .json(&json!({
@@ -2470,9 +2627,11 @@ impl WechatPadClient {
                 "Content": name
             }))
             .send()
-            .await?
-            .json()
             .await?;
+        if matches!(http_resp.status().as_u16(), 404 | 405) {
+            bail!("endpointUnsupported: /Group/SetChatRoomName");
+        }
+        let resp: ApiResponse<Value> = http_resp.error_for_status()?.json().await?;
         if !group_management::accepted(&resp) {
             bail!("SetChatRoomName failed ({}): {}", resp.code, resp.message);
         }
@@ -2521,6 +2680,7 @@ impl WechatPadClient {
     ) -> Result<()> {
         anyhow::ensure!(group_management::valid_room(chatroom_id), "不支持的群聊");
         let nickname = group_management::clearable(nickname, 64)?;
+        anyhow::ensure!(!nickname.contains(['\r', '\n']), "群昵称不支持换行");
         let http_resp = self
             .http
             .post(self.url("/Group/SetNickname"))
@@ -2714,7 +2874,7 @@ impl WechatPadClient {
     /// Creates a new WeChat group (`/Group/CreateChatRoom`) and returns the new `@chatroom` wxid.
     pub async fn create_chatroom(&self, wxid: &str, member_wxids: &[String]) -> Result<String> {
         let to_wxids = group_management::members_csv(wxid, member_wxids, 2)?;
-        let resp: ApiResponse<Value> = self
+        let http_resp = self
             .http
             .post(self.url("/Group/CreateChatRoom"))
             .timeout(Duration::from_secs(20))
@@ -2723,9 +2883,12 @@ impl WechatPadClient {
                 "ToWxids": to_wxids,
             }))
             .send()
-            .await?
-            .json()
             .await?;
+        let status = http_resp.status();
+        if matches!(status.as_u16(), 404 | 405) {
+            bail!("endpointUnsupported: /Group/CreateChatRoom");
+        }
+        let resp: ApiResponse<Value> = http_resp.json().await?;
         if !group_management::accepted(&resp) {
             bail!("CreateChatRoom failed ({}): {}", resp.code, resp.message);
         }
@@ -2946,8 +3109,10 @@ impl WechatPadClient {
                 .and_then(|sr| {
                     sr.get("newMsgId")
                         .or_else(|| sr.get("NewMsgId"))
+                        .or_else(|| sr.get("NewMsgID"))
                         .or_else(|| sr.get("msgId"))
                         .or_else(|| sr.get("MsgId"))
+                        .or_else(|| sr.get("MsgID"))
                 })
                 .and_then(|v| {
                     v.as_str()
@@ -3121,15 +3286,177 @@ fn solitaire_title_from_xml(xml: &str) -> Option<String> {
         .strip_prefix("<![CDATA[")
         .and_then(|s| s.strip_suffix("]]>"))
         .unwrap_or(raw);
-    let decoded = stripped
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .trim()
-        .to_string();
+    let decoded = decode_xml_entities(stripped).trim().to_string();
     (!decoded.is_empty()).then_some(decoded)
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';')
+            && semi <= 12
+        {
+            let entity = &after[..semi];
+            let replacement = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = replacement {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn is_allowed_avatar_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    host == "wx.qlogo.cn"
+        || host == "thirdwx.qlogo.cn"
+        || host.ends_with(".qlogo.cn")
+        || host == "qlogo.cn"
+        || host.ends_with(".qpic.cn")
+        || host == "qpic.cn"
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(std::net::IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+async fn validate_remote_host_ips(host: &str, port: u16) -> Result<()> {
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+        if is_disallowed_ip(ip) {
+            bail!("private IP rejected in media URL");
+        }
+        return Ok(());
+    }
+    let addrs = tokio::net::lookup_host((host_unbracketed, port))
+        .await
+        .with_context(|| format!("DNS lookup failed for {host_unbracketed}"))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_disallowed_ip(addr.ip()) {
+            bail!("private/internal DNS IP rejected for {host_unbracketed}");
+        }
+    }
+    if !saw_any {
+        bail!("DNS lookup returned no addresses for {host_unbracketed}");
+    }
+    Ok(())
+}
+
+async fn validate_tp_url(raw: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw.trim()).context("invalid tp_url")?;
+    if parsed.scheme() != "https" {
+        bail!("tp_url must use https");
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.fragment().is_some()
+    {
+        bail!("tp_url contains disallowed authority/port/fragment");
+    }
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .context("tp_url missing host")?;
+    if host != "wwfile.work.weixin.qq.com" {
+        bail!("tp_url host not allowed: {host}");
+    }
+    validate_remote_host_ips(&host, 443).await?;
+    Ok(parsed)
+}
+
+fn validate_remote_media_url(raw: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(raw.trim()).context("invalid media URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("unsupported media URL scheme");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("credentials not allowed in media URL");
+    }
+    if let Some(port) = parsed.port()
+        && !matches!(port, 80 | 443)
+    {
+        bail!("disallowed port in media URL");
+    }
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .context("missing media URL host")?;
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        bail!("private media URL host rejected");
+    }
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>()
+        && is_disallowed_ip(ip)
+    {
+        bail!("private IP rejected in media URL");
+    }
+    Ok(())
 }
 
 fn extract_base64_payload(resp: &ApiResponse<Value>, pointers: &[&str]) -> Result<Vec<u8>> {
@@ -3209,6 +3536,62 @@ fn json_string_field(obj: &Value, key: &str) -> Option<String> {
         .or_else(|| val.get("String").and_then(Value::as_str))?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn verify_send_receipt(
+    op: &str,
+    resp: ApiResponse<Value>,
+    expected_to: &str,
+) -> Result<SendReceipt> {
+    if resp.code != 0 || !resp.success {
+        bail!("{op} failed ({}): {}", resp.code, resp.message);
+    }
+    if let Some(ref data) = resp.data {
+        let base_ret = data
+            .pointer("/BaseResponse/Ret")
+            .or_else(|| data.pointer("/BaseResponse/ret"))
+            .or_else(|| data.pointer("/baseResponse/ret"))
+            .and_then(Value::as_i64);
+        if let Some(ret) = base_ret
+            && ret != 0
+        {
+            bail!("{op} rejected by BaseResponse.Ret={ret}");
+        }
+        let first_row = data
+            .get("List")
+            .or_else(|| data.get("list"))
+            .or_else(|| data.get("EmojiItem"))
+            .or_else(|| data.get("emojiItem"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.first());
+        if let Some(row) = first_row {
+            let row_ret = row
+                .get("Ret")
+                .or_else(|| row.get("ret"))
+                .and_then(Value::as_i64);
+            if let Some(ret) = row_ret
+                && ret != 0
+            {
+                bail!("{op} rejected by item Ret={ret}");
+            }
+            if let Some(to) = json_string_field(row, "ToUserName")
+                .or_else(|| json_string_field(row, "toUserName"))
+                .or_else(|| json_string_field(row, "ToUsetName"))
+                && !expected_to.is_empty()
+                && to != expected_to
+            {
+                bail!("{op} receipt ToUserName mismatch ({to} != {expected_to})");
+            }
+        } else if let Some(to) = json_string_field(data, "ToUserName")
+            .or_else(|| json_string_field(data, "toUserName"))
+            .or_else(|| json_string_field(data, "ToUsetName"))
+            && !expected_to.is_empty()
+            && to != expected_to
+        {
+            bail!("{op} receipt ToUserName mismatch ({to} != {expected_to})");
+        }
+    }
+    Ok(parse_receipt(resp.data))
 }
 
 fn parse_receipt(data: Option<Value>) -> SendReceipt {

@@ -121,11 +121,7 @@ fn is_entity_name_callback(data: &str) -> bool {
     {
         return true;
     }
-    if data.starts_with("bl:v:")
-        || data.starts_with("bl:addpick:")
-        || data.starts_with("bl:rm:")
-        || data.starts_with("bl:d:")
-    {
+    if data.starts_with("bl:v:") {
         return true;
     }
     if let Some(rest) = data

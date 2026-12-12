@@ -120,17 +120,22 @@ fn arg_parts(input: &str) -> (&str, &str) {
         .map(|(a, b)| (a, b.trim()))
         .unwrap_or((input.trim(), ""))
 }
-fn parse_ai(arg: &str, default: i32) -> Result<(i64, String, bool)> {
+fn parse_ai(arg: &str, default: i32, en: bool) -> Result<(i64, String, bool)> {
     let trimmed = arg.trim();
     let (mode, rest) = arg_parts(trimmed);
     if mode == "context" {
         let (raw, prompt) = arg_parts(rest);
+        let msg = if en {
+            "Usage: /ai context 1-200"
+        } else {
+            "请使用 /ai context 1-200"
+        };
         let count = raw
             .parse::<i64>()
             .ok()
             .filter(|n| (1..=200).contains(n))
-            .context("请使用 /ai context 1-200")?;
-        ensure!(prompt.is_empty(), "请使用 /ai context 1-200");
+            .context(msg)?;
+        ensure!(prompt.is_empty(), "{msg}");
         return Ok((count, String::new(), true));
     }
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
@@ -144,7 +149,11 @@ fn parse_ai(arg: &str, default: i32) -> Result<(i64, String, bool)> {
                 .parse::<i64>()
                 .ok()
                 .filter(|n| (1..=200).contains(n))
-                .context("请使用 /ai context 1-200 或 /ai --context 1-200 问题")?;
+                .context(if en {
+                    "Usage: /ai context 1-200 or /ai --context 1-200 <question>"
+                } else {
+                    "请使用 /ai context 1-200 或 /ai --context 1-200 问题"
+                })?;
             count = Some(n);
             i += 1;
         } else if tok == "-n" || tok == "--context" {
@@ -153,7 +162,11 @@ fn parse_ai(arg: &str, default: i32) -> Result<(i64, String, bool)> {
                 .parse::<i64>()
                 .ok()
                 .filter(|n| (1..=200).contains(n))
-                .context("请使用 /ai context 1-200 或 /ai -n 1-200 问题")?;
+                .context(if en {
+                    "Usage: /ai context 1-200 or /ai -n 1-200 <question>"
+                } else {
+                    "请使用 /ai context 1-200 或 /ai -n 1-200 问题"
+                })?;
             count = Some(n);
             i += 2;
         } else {
@@ -481,6 +494,19 @@ impl Picker {
     }
 }
 
+fn decode_qr_luma(img: image::GrayImage) -> Result<Vec<String>> {
+    let mut prepared = rqrr::PreparedImage::prepare(img);
+    let mut out = Vec::new();
+    for g in prepared.detect_grids() {
+        if let Ok((_, s)) = g.decode()
+            && !out.contains(&s)
+        {
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
 fn decode_qr(bytes: Vec<u8>) -> Result<String> {
     ensure!(bytes.len() <= 10 * 1024 * 1024, "二维码图片过大");
     let reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()?;
@@ -492,16 +518,47 @@ fn decode_qr(bytes: Vec<u8>) -> Result<String> {
     let img = image::load_from_memory(&bytes)?
         .thumbnail(2048, 2048)
         .into_luma8();
-    let mut prepared = rqrr::PreparedImage::prepare(img);
-    let mut decoded = prepared
-        .detect_grids()
-        .into_iter()
-        .filter_map(|g| g.decode().ok().map(|(_, s)| s));
-    let url = decoded
-        .next()
-        .context("无法识别二维码，请发送清晰截图或链接")?;
-    ensure!(decoded.next().is_none(), "请一次只提供一个二维码");
-    Ok(url)
+    let mut candidates: Vec<image::GrayImage> = Vec::with_capacity(7);
+    candidates.push(img.clone());
+    // Inverted grayscale pass (light-on-dark QR codes).
+    let mut inverted = img.clone();
+    for px in inverted.pixels_mut() {
+        px.0[0] = 255u8.saturating_sub(px.0[0]);
+    }
+    candidates.push(inverted);
+    // Contrast-normalized grayscale pass (low-contrast screenshots).
+    let (mut min_v, mut max_v) = (255u8, 0u8);
+    for px in img.pixels() {
+        min_v = min_v.min(px.0[0]);
+        max_v = max_v.max(px.0[0]);
+    }
+    if max_v > min_v && (max_v - min_v) < 220 {
+        let span = u32::from(max_v - min_v);
+        let mut stretched = img.clone();
+        for px in stretched.pixels_mut() {
+            let v = u32::from(px.0[0].saturating_sub(min_v)) * 255 / span;
+            px.0[0] = v.min(255) as u8;
+        }
+        candidates.push(stretched);
+    }
+    // 4 half-crops (top, bottom, left, right) for tall/wide screenshots with QR in one region (`v6` parity).
+    let (iw, ih) = img.dimensions();
+    if iw >= 64 && ih >= 64 {
+        let half_h = ih / 2;
+        let half_w = iw / 2;
+        candidates.push(image::imageops::crop_imm(&img, 0, 0, iw, half_h).to_image());
+        candidates.push(image::imageops::crop_imm(&img, 0, ih - half_h, iw, half_h).to_image());
+        candidates.push(image::imageops::crop_imm(&img, 0, 0, half_w, ih).to_image());
+        candidates.push(image::imageops::crop_imm(&img, iw - half_w, 0, half_w, ih).to_image());
+    }
+    for pass in candidates {
+        let decoded = decode_qr_luma(pass)?;
+        if !decoded.is_empty() {
+            ensure!(decoded.len() == 1, "请一次只提供一个二维码");
+            return Ok(decoded.into_iter().next().unwrap());
+        }
+    }
+    anyhow::bail!("无法识别二维码，请发送清晰截图或链接")
 }
 impl Bridge {
     pub(crate) async fn effective_ai_context_limit(&self) -> i32 {
@@ -529,9 +586,9 @@ impl Bridge {
         }
     }
 
-    pub(crate) async fn ai_args(&self, arg: &str) -> Result<(i64, String)> {
+    pub(crate) async fn ai_args(&self, arg: &str, en: bool) -> Result<(i64, String)> {
         let default_limit = self.effective_ai_context_limit().await;
-        let (n, prompt, save) = parse_ai(arg, default_limit)?;
+        let (n, prompt, save) = parse_ai(arg, default_limit, en)?;
         if save {
             let mut cfg = self.runtime_cfg.write().await;
             let mut next = cfg.clone();
@@ -539,7 +596,11 @@ impl Bridge {
             self.store
                 .save_v6_bot_config(&next)
                 .await
-                .context("上下文设置保存失败")?;
+                .context(if en {
+                    "Failed to save AI context limit"
+                } else {
+                    "上下文设置保存失败"
+                })?;
             *cfg = next;
             // the caller displays this confirmation without making a model request
             return Ok((0, n.to_string()));
@@ -571,10 +632,11 @@ impl Bridge {
     }
     pub(crate) async fn handle_pending_command(&self, msg: &TgMessage) -> bool {
         if msg.real_reply().is_some() && msg.text.as_deref().is_some_and(|t| t.trim() == "收藏") {
-            let reply = self
-                .collect_reply(msg)
-                .await
-                .unwrap_or_else(|e| escape_html(&e.to_string()));
+            let reply = match self.collect_reply(msg).await {
+                Ok(Some(text)) => text,
+                Ok(None) => return false,
+                Err(e) => crate::commands::collection::sanitize_collection_error(&e),
+            };
             let target_id = msg.real_reply().map(|r| r.message_id).unwrap_or(msg.message_id);
             let _ = self
                 .tg
@@ -584,6 +646,7 @@ impl Bridge {
                     &SendOptions {
                         topic_id: msg.message_thread_id,
                         reply_to_message_id: Some(target_id),
+                        disable_link_preview: Some(true),
                         ..Default::default()
                     },
                 )
@@ -661,7 +724,7 @@ impl Bridge {
         true
     }
     pub(crate) async fn run_extra(&self, msg: &TgMessage, cmd: &str, arg: &str, prompted: bool) {
-        self.run_extra_with_ref(msg, cmd, arg, prompted, None).await;
+        Box::pin(self.run_extra_with_ref(msg, cmd, arg, prompted, None)).await;
     }
 
     pub(crate) async fn run_extra_with_ref(
@@ -672,8 +735,7 @@ impl Bridge {
         prompted: bool,
         edit_ref: Option<&telegram::CardMessageRef>,
     ) {
-        let reply = match self
-            .extra_action_with_ref(msg, cmd, arg, prompted, edit_ref)
+        let reply = match Box::pin(self.extra_action_with_ref(msg, cmd, arg, prompted, edit_ref))
             .await
         {
             Ok(Some(s)) => s,
@@ -681,17 +743,8 @@ impl Bridge {
             Err(e) => escape_html(&e.to_string()),
         };
         let mut opts = reply_opts(msg);
-        if cmd == "/at" && msg.chat.id < 0 {
-            opts.ephemeral_user_id = msg
-                .from
-                .as_ref()
-                .filter(|u| !u.is_bot)
-                .map(|u| u.id)
-                .or_else(|| {
-                    let owner = self.owner_id();
-                    (owner > 0).then_some(owner)
-                });
-            opts.reply_to_message_id = None;
+        if cmd == "/location" && msg.chat.is_forum != Some(true) {
+            opts.topic_id = None;
         }
         let _ = self.tg.send_message(msg.chat.id, &reply, &opts).await;
     }
@@ -736,6 +789,17 @@ impl Bridge {
                     .filter(|v| v.ends_with("@chatroom"))
                     .context("请在绑定微信群的会话中操作")?;
                 if arg.is_empty() && !prompted {
+                    if cmd == "/rename" {
+                        // Bare `/rename` opens the group management panel directly without early admin blocking (`v6` parity).
+                        self.show_group_panel_card_ref(
+                            msg.chat.id,
+                            msg.message_thread_id,
+                            edit_ref,
+                            None,
+                        )
+                        .await;
+                        return Ok(None);
+                    }
                     let meta = self
                         .wx
                         .get_chatroom_meta(&account, room)
@@ -752,41 +816,29 @@ impl Bridge {
                         .is_some_and(|m| m.is_admin || m.owner_wxid == account)
                         || cached_owner.as_deref() == Some(account.as_str());
                     if !is_admin {
-                        bail!(
-                            "{}",
-                            if cmd == "/announce" {
-                                "仅群主或群管理员可以修改群公告。"
-                            } else {
-                                "仅群主或群管理员可以修改群实际名称。"
-                            }
-                        );
+                        bail!("仅群主或群管理员可以修改群公告。");
                     }
-                    if cmd == "/announce" {
-                        self.prompt_for(msg, cmd, &account, binding).await;
-                        let html = "<b>📢 修改群公告</b>\n\n请直接回复新群公告内容（发送 <code>-</code> 清空，发送 <code>/cancel</code> 取消）：";
-                        let kb = InlineKeyboardMarkup::single_row(vec![
-                            InlineButton::callback("❌ 取消", "gm:cancel"),
-                        ]);
-                        let compat = self.is_compat_mode(msg.chat.id).await;
-                        let _ = self
-                            .tg
-                            .deliver_rich_card_ref(
-                                msg.chat.id,
-                                html,
-                                None,
-                                None,
-                                edit_ref,
-                                &SendOptions {
-                                    topic_id: msg.message_thread_id,
-                                    reply_markup: Some(kb),
-                                    ..Default::default()
-                                },
-                                compat,
-                            )
-                            .await;
-                        return Ok(None);
-                    }
-                    self.show_group_panel_card_ref(msg.chat.id, msg.message_thread_id, edit_ref, None)
+                    self.prompt_for(msg, cmd, &account, binding).await;
+                    let html = "<b>📢 修改群公告</b>\n\n请直接回复新群公告内容（发送 <code>-</code> 清空，发送 <code>/cancel</code> 取消）：";
+                    let kb = InlineKeyboardMarkup::single_row(vec![
+                        InlineButton::callback("❌ 取消", "gm:cancel"),
+                    ]);
+                    let compat = self.is_compat_mode(msg.chat.id).await;
+                    let _ = self
+                        .tg
+                        .deliver_rich_card_ref(
+                            msg.chat.id,
+                            html,
+                            None,
+                            None,
+                            edit_ref,
+                            &SendOptions {
+                                topic_id: msg.message_thread_id,
+                                reply_markup: Some(kb),
+                                ..Default::default()
+                            },
+                            compat,
+                        )
                         .await;
                     return Ok(None);
                 }
@@ -794,13 +846,18 @@ impl Bridge {
                 if cmd == "/rename" {
                     self.wx.set_chatroom_name(&account, room, arg).await?;
                     let mut tg_synced = false;
-                    let (target_title, avatar_url) = if let Some(mut info) = self.store.get_room(room).await? {
-                        info.name = arg.trim().into();
-                        let _ = self.store.upsert_room(&info).await;
-                        (info.display_name().to_string(), info.avatar_url)
-                    } else {
-                        (arg.trim().to_string(), String::new())
-                    };
+                    let (target_title, avatar_url) =
+                        if let Some(mut info) = self.store.get_room(room).await? {
+                            info.name = arg.trim().into();
+                            let _ = self.store.upsert_room(&info).await;
+                            let title = self
+                                .group_title(true, &info.name, &info.remark, room)
+                                .await;
+                            (title, info.avatar_url)
+                        } else {
+                            let title = self.group_title(true, arg.trim(), "", room).await;
+                            (title, String::new())
+                        };
                     if let Some(b) = self.store.get_binding_by_wxid(room).await? {
                         tg_synced = self
                             .sync_telegram_binding_metadata(
@@ -869,6 +926,23 @@ impl Bridge {
                 if cmd == "/nick" && !target.ends_with("@chatroom") {
                     bail!("仅支持在微信群聊对应的 Telegram 群组/话题中修改自己在群内的昵称。");
                 }
+                if cmd == "/remark" && !target.ends_with("@chatroom") {
+                    let is_official = target.starts_with("gh_")
+                        || target == "app"
+                        || target.ends_with("@app")
+                        || (!target.ends_with("@openim")
+                            && self
+                                .store
+                                .get_contact(&target)
+                                .await
+                                .ok()
+                                .flatten()
+                                .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
+                                == Some(true));
+                    if is_official || crate::commands::is_system_wechat_id(&target) {
+                        bail!("暂不支持修改公众号或系统账号备注。");
+                    }
+                }
                 let input = if override_target.is_some() {
                     arg
                 } else if msg.chat.id > 0 {
@@ -894,6 +968,17 @@ impl Bridge {
                         .unwrap_or_else(|| target.clone())
                 };
                 if input.is_empty() && !prompted {
+                    if cmd == "/remark" && target.ends_with("@chatroom") && msg.chat.id < 0 {
+                        // Bare `/remark` in a bound WeChat group opens the group panel (`v6` parity).
+                        self.show_group_panel_card_ref(
+                            msg.chat.id,
+                            msg.message_thread_id,
+                            edit_ref,
+                            None,
+                        )
+                        .await;
+                        return Ok(None);
+                    }
                     self.prompt_for(msg, cmd, &account, binding).await;
                     if msg.chat.id > 0
                         && let Some(p) = self
@@ -942,12 +1027,25 @@ impl Bridge {
                     }
                 } else if target.ends_with("@chatroom") {
                     if value.is_empty() {
-                        "✅ 已清空群备注".to_string()
+                        if tg_synced {
+                            "✅ 已清空群备注\n已同步更新绑定的 Telegram 群名称。".to_string()
+                        } else {
+                            "✅ 已清空群备注".to_string()
+                        }
+                    } else if tg_synced {
+                        format!(
+                            "✅ 群备注已更新为：<b>{}</b>\n已同步更新绑定的 Telegram 群名称。",
+                            escape_html(value)
+                        )
                     } else {
                         format!("✅ 群备注已更新为：<b>{}</b>", escape_html(value))
                     }
                 } else if value.is_empty() {
-                    "✅ 已清空好友备注".to_string()
+                    if tg_synced {
+                        "✅ 已清空好友备注\n已同步更新绑定的 Telegram 群名称。".to_string()
+                    } else {
+                        "✅ 已清空好友备注".to_string()
+                    }
                 } else if tg_synced {
                     format!(
                         "✅ 好友备注已更新为：<b>{}</b>\n已同步更新绑定的 Telegram 群名称。",
@@ -2291,35 +2389,65 @@ impl Bridge {
         }
         let (name, photo) = if room {
             self.wx.set_chatroom_remarks(account, target, value).await?;
-            let Some(mut r) = self.store.get_room(target).await? else {
-                return Ok(false);
-            };
-            r.remark = value.into();
-            self.store.set_room_remark(target, value).await?;
-            let title = self.group_title(true, &r.name, &r.remark, target).await;
-            (title, r.avatar_url)
+            let mut cached = self.store.get_room(target).await?;
+            if cached.is_none()
+                && let Ok((_, rooms)) = self
+                    .wx
+                    .get_contact_details(account, &[target.to_string()])
+                    .await
+                && let Some(fetched) = rooms.into_iter().find(|r| r.chatroom_id == target)
+            {
+                let _ = self.store.upsert_room(&fetched).await;
+                cached = Some(fetched);
+            }
+            if let Some(mut r) = cached {
+                r.remark = value.into();
+                self.store.set_room_remark(target, value).await?;
+                let title = self.group_title(true, &r.name, &r.remark, target).await;
+                (title, r.avatar_url)
+            } else {
+                if value.trim().is_empty() {
+                    // Preserve existing Telegram group/topic title when clearing remark without
+                    // cached or live room metadata so we never clobber `binding.title` with raw ID.
+                    return Ok(false);
+                }
+                let base_name = self
+                    .store
+                    .get_binding_by_wxid(target)
+                    .await?
+                    .map(|b| b.title)
+                    .unwrap_or_default();
+                let title = self.group_title(true, &base_name, value, target).await;
+                (title, String::new())
+            }
         } else {
-            let mut contact = self
-                .store
-                .get_contact(target)
-                .await?
-                .context("联系人不存在，请先 /sync")?;
+            let contact = self.store.get_contact(target).await?;
             ensure!(
                 !target.ends_with("@chatroom")
                     && !target.ends_with("@im.chatroom")
                     && !target.starts_with("gh_")
+                    && target != "app"
+                    && !target.ends_with("@app")
                     && !super::is_system_wechat_id(target)
                     && (target.ends_with("@openim")
-                        || is_official_verify_flag(contact.verify_flag) != Some(true)),
+                        || contact
+                            .as_ref()
+                            .and_then(|c| is_official_verify_flag(c.verify_flag))
+                            != Some(true)),
                 "只支持修改好友的备注"
             );
             self.wx.set_friend_remark(account, target, value).await?;
-            contact.remark = value.into();
-            self.store.set_contact_remark(target, value).await?;
-            let title = self
-                .group_title(false, &contact.nickname, &contact.remark, target)
-                .await;
-            (title, contact.avatar_url)
+            let _ = self.store.set_contact_remark(target, value).await;
+            if contact.is_none() && value.trim().is_empty() {
+                // Preserve existing Telegram group/topic title when clearing remark without
+                // cached contact metadata so we never clobber `binding.title` with raw `wxid`.
+                return Ok(false);
+            }
+            let (nick, avatar) = contact
+                .map(|c| (c.nickname, c.avatar_url))
+                .unwrap_or_default();
+            let title = self.group_title(false, &nick, value, target).await;
+            (title, avatar)
         };
         if let Some(b) = self.store.get_binding_by_wxid(target).await? {
             return Ok(self
@@ -2366,16 +2494,24 @@ impl Bridge {
             .store
             .find_link_by_tg(msg.chat.id, reply.message_id)
             .await?;
-        ensure!(
+        let is_forum = msg.chat.is_forum == Some(true);
+        let expected_topic = if is_forum { msg.message_thread_id } else { None };
+        let link_topic = if is_forum {
             link.as_ref()
                 .map(|l| l.tg_topic_id)
                 .unwrap_or(reply.message_thread_id)
-                == msg.message_thread_id,
-            "{unavailable_hint}"
-        );
+        } else {
+            None
+        };
+        ensure!(link_topic == expected_topic, "{unavailable_hint}");
+        let bound_target = self
+            .store
+            .get_binding_by_tg(msg.chat.id, expected_topic)
+            .await?
+            .map(|b| b.wxid);
         if (title.trim().is_empty() || address.trim().is_empty())
             && let Some(link) = link
-            && self.current_target(msg).await?.as_deref() == Some(&link.wx_conversation_id)
+            && bound_target.as_deref() == Some(&link.wx_conversation_id)
         {
             // Direct inbox lookup by (wx_conversation_id, wx_msg_id) without scanning 1000 rows (`v6` parity).
             let direct_row = if let Ok(Some(row_id)) = self
@@ -2412,6 +2548,24 @@ impl Bridge {
                 }
             }
         }
+        if title.trim().is_empty()
+            && let Some(rows) = reply
+                .reply_markup
+                .as_ref()
+                .and_then(|m| m.get("inline_keyboard"))
+                .and_then(|v| v.as_array())
+            && rows.len() == 1
+            && let Some(first_row) = rows[0].as_array()
+            && first_row.len() == 1
+            && first_row[0].get("callback_data").and_then(|v| v.as_str()) == Some("null")
+            && let Some(btn_text) = first_row[0]
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            title = btn_text.to_string();
+        }
         if title.trim().is_empty() && !address.trim().is_empty() {
             title = address.clone();
         }
@@ -2445,12 +2599,14 @@ impl Bridge {
             ));
         }
         let mut venue_opts = reply_opts(msg);
+        venue_opts.topic_id = expected_topic;
         if !copy_row.is_empty() {
             venue_opts.reply_markup = Some(InlineKeyboardMarkup::single_row(copy_row));
         }
         self.tg
             .send_venue(msg.chat.id, lat, lon, &title, &address, &venue_opts)
-            .await?;
+            .await
+            .map_err(|_| anyhow::anyhow!(if en { "Send failed" } else { "发送失败" }))?;
         Ok(())
     }
 
@@ -2468,13 +2624,12 @@ impl Bridge {
         let mut md5 = String::new();
         let mut complete = false;
         let deadline = Instant::now() + Duration::from_secs(15 * 60);
-        let checkpoint = if daily {
-            format!("moments-daily-cursor:{account}:{target}")
-        } else {
-            format!("moments-cursor:{account}:{target}")
-        };
+        let checkpoint = format!("moments-cursor:{account}:{target}");
         let mut pages = 0;
-        if let Some(v) = self.store.get_kv(&checkpoint).await? {
+        // Daily sync always starts from the top (`cursor = 0`); full archive resumes its saved checkpoint (`v6` parity).
+        if !daily
+            && let Some(v) = self.store.get_kv(&checkpoint).await?
+        {
             cursor = v.parse().unwrap_or_default();
         }
         while Instant::now() < deadline && pages < 200 {
@@ -2487,12 +2642,17 @@ impl Bridge {
                 .wx
                 .moments_for_contact(account, target, cursor, &md5)
                 .await?;
+            let page_empty = page.is_empty();
             let already_seen = daily
-                && !page.is_empty()
+                && !page_empty
                 && page
                     .iter()
                     .all(|p| p["id"].as_u64().is_some_and(|id| posts.contains_key(&id)));
-            let next = if already_seen { 0 } else { next };
+            let next = if page_empty || already_seen || next == cursor {
+                0
+            } else {
+                next
+            };
             for p in page {
                 if let Some(id) = p["id"].as_u64() {
                     posts.insert(id, p);
@@ -2508,7 +2668,9 @@ impl Bridge {
             self.store
                 .set_kv(&key, &serde_json::to_string(&posts)?)
                 .await?;
-            self.store.set_kv(&checkpoint, &next.to_string()).await?;
+            if !daily {
+                self.store.set_kv(&checkpoint, &next.to_string()).await?;
+            }
             if next == 0 {
                 complete = true;
                 break;
@@ -2533,6 +2695,9 @@ impl Bridge {
         let Some(account) = self.active_wxid().await else {
             return;
         };
+        if !self.interactions.lock().await.moment_save_jobs.is_empty() {
+            return;
+        }
         let mut targets = self
             .store
             .legacy_moments_targets(&legacy_scope(self.owner_id(), &account))
@@ -2543,10 +2708,9 @@ impl Bridge {
         if let Ok(binds) = self.store.list_bindings().await {
             targets.extend(binds.into_iter().filter(|b| !b.is_room).map(|b| b.wxid));
         }
+        let now = Utc::now().timestamp();
+        let mut due: Vec<(i64, String)> = Vec::new();
         for target in targets {
-            if self.active_wxid().await.as_deref() != Some(&account) {
-                break;
-            }
             let key = format!("moments-daily:{account}:{target}");
             let enabled = match self.store.get_kv(&key).await {
                 Ok(Some(value)) => value == "true",
@@ -2563,13 +2727,21 @@ impl Bridge {
             let Ok(last) = self.store.get_kv(&last_key).await else {
                 continue;
             };
-            let now = Utc::now().timestamp();
-            if last
-                .and_then(|s| s.parse::<i64>().ok())
-                .is_some_and(|s| now.saturating_sub(s) < 86400)
-            {
+            let last_ts = last.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            if now.saturating_sub(last_ts) < 86400 {
                 continue;
             }
+            due.push((last_ts, target));
+        }
+        // Cap each 15-minute daily sweep at 5 due contacts sorted by oldest run (`v6:MomentsArchive.due` parity).
+        due.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, target) in due.into_iter().take(5) {
+            if self.active_wxid().await.as_deref() != Some(&account)
+                || !self.interactions.lock().await.moment_save_jobs.is_empty()
+            {
+                break;
+            }
+            let last_key = format!("moments-daily-run:{account}:{target}");
             if self
                 .store
                 .set_kv(&last_key, &now.to_string())
@@ -2589,6 +2761,31 @@ impl Bridge {
         cmd: &str,
         arg: &str,
     ) -> Result<String> {
+        let owner = msg
+            .from
+            .as_ref()
+            .map(|u| u.id)
+            .unwrap_or_else(|| self.owner_id());
+        if owner > 0 {
+            let mut inter = self.interactions.lock().await;
+            if !inter.moment_busy.insert(owner) {
+                return Ok(String::new());
+            }
+        }
+        let res = Box::pin(self.moments_command_inner(msg, cmd, arg, None)).await;
+        if owner > 0 {
+            self.interactions.lock().await.moment_busy.remove(&owner);
+        }
+        res
+    }
+
+    async fn moments_command_inner(
+        self: &Arc<Self>,
+        msg: &TgMessage,
+        cmd: &str,
+        arg: &str,
+        previous_msg: Option<(i64, &'static str)>,
+    ) -> Result<String> {
         let account = self.active_wxid().await.context("微信未登录")?;
         let (target, arg) = if msg.chat.id > 0 {
             let (id, extra) = arg_parts(arg);
@@ -2605,21 +2802,38 @@ impl Bridge {
             !target.is_empty()
                 && !target.ends_with("@chatroom")
                 && !target.ends_with("@im.chatroom")
+                && !target.starts_with("gh_")
+                && target != "app"
+                && !target.ends_with("@app")
                 && !super::is_system_wechat_id(&target)
                 && target
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@')),
             "请在好友会话中使用，或在私聊中指定微信 ID"
         );
-        let contact = self
-            .store
-            .get_contact(&target)
-            .await?
-            .context("未找到该好友，请先 /sync")?;
+        let contact = self.store.get_contact(&target).await?;
         ensure!(
-            target.ends_with("@openim") || is_official_verify_flag(contact.verify_flag) != Some(true),
+            target.ends_with("@openim")
+                || contact
+                    .as_ref()
+                    .and_then(|c| is_official_verify_flag(c.verify_flag))
+                    != Some(true),
             "请指定普通好友"
         );
+        let binding_title = self
+            .store
+            .get_binding_by_wxid(&target)
+            .await
+            .ok()
+            .flatten()
+            .map(|b| b.title)
+            .filter(|s| !s.trim().is_empty());
+        let display_name = contact
+            .as_ref()
+            .map(|c| c.display_name().to_string())
+            .filter(|s| !s.trim().is_empty())
+            .or(binding_title)
+            .unwrap_or_else(|| target.clone());
         self.import_moments(&account, &target).await?;
         if cmd == "/moments" && !arg.starts_with("photo ") {
             let (local, cursor) = if arg == "local" {
@@ -2634,18 +2848,27 @@ impl Bridge {
             } else {
                 cursor.parse().context("请用 /moments 或 /moments local")?
             };
-            return self
-                .show_moment(
-                    msg,
-                    &account,
-                    &target,
-                    contact.display_name(),
-                    local,
-                    cursor,
-                    0,
-                    None,
-                )
-                .await;
+            if previous_msg.is_none() && cursor == 0 {
+                // Fresh `/moments` or `/moments local` starts a clean screen at page 1
+                // without stale `‹ 上一条` cursors from earlier contacts (`v6` parity).
+                self.interactions
+                    .lock()
+                    .await
+                    .moment_history
+                    .remove(&scope(msg));
+            }
+            return Box::pin(self.show_moment(
+                msg,
+                &account,
+                &target,
+                &display_name,
+                local,
+                cursor,
+                0,
+                previous_msg,
+                false,
+            ))
+            .await;
         }
         if cmd == "/savemoments" {
             if matches!(arg, "on" | "off") {
@@ -2691,6 +2914,8 @@ impl Bridge {
                     "⏳ 正在归档可见的朋友圈图文，请稍候…",
                     &SendOptions {
                         topic_id: topic,
+                        protect_content: true,
+                        disable_link_preview: Some(true),
                         ..Default::default()
                     },
                 )
@@ -2760,6 +2985,8 @@ impl Bridge {
                 let opts = SendOptions {
                     topic_id: topic,
                     reply_markup: kb,
+                    protect_content: true,
+                    disable_link_preview: Some(true),
                     ..Default::default()
                 };
                 if let Some(pid) = progress_id {
@@ -2811,7 +3038,7 @@ impl Bridge {
             return Ok("当前没有可见的朋友圈内容。".into());
         }
         posts.sort_by_key(|p| std::cmp::Reverse(p["id"].as_u64()));
-        let mut html = format!("<b>{} 的朋友圈</b>", escape_html(contact.display_name()));
+        let mut html = format!("<b>{} 的朋友圈</b>", escape_html(&display_name));
         let mut last = 0;
         for post in posts.iter().take(5) {
             let text = post["text"]
@@ -2874,29 +3101,29 @@ mod tests {
     use super::*;
     #[test]
     fn context_modes() {
-        assert_eq!(parse_ai("context 29", 15).unwrap(), (29, String::new(), true));
+        assert_eq!(parse_ai("context 29", 15, false).unwrap(), (29, String::new(), true));
         assert_eq!(
-            parse_ai("-n 16 hello there", 15).unwrap(),
+            parse_ai("-n 16 hello there", 15, false).unwrap(),
             (16, "hello there".to_string(), false)
         );
         assert_eq!(
-            parse_ai("hello -n 16 there", 15).unwrap(),
+            parse_ai("hello -n 16 there", 15, false).unwrap(),
             (16, "hello there".to_string(), false)
         );
         assert_eq!(
-            parse_ai("hello", 23).unwrap(),
+            parse_ai("hello", 23, false).unwrap(),
             (23, "hello".to_string(), false)
         );
         assert_eq!(
-            parse_ai("--context 25 hello", 15).unwrap(),
+            parse_ai("--context 25 hello", 15, false).unwrap(),
             (25, "hello".to_string(), false)
         );
         assert_eq!(
-            parse_ai("hello --context=30", 15).unwrap(),
+            parse_ai("hello --context=30", 15, false).unwrap(),
             (30, "hello".to_string(), false)
         );
-        assert!(parse_ai("-n 0", 23).is_err());
-        assert!(parse_ai("context 201", 23).is_err());
+        assert!(parse_ai("-n 0", 23, false).is_err());
+        assert!(parse_ai("context 201", 23, true).is_err());
     }
     #[test]
     fn named_group_needs_two_members_and_caps_selection() {
@@ -3029,6 +3256,55 @@ mod archive_tests {
     }
 }
 
+fn truncate_escaped_html_utf16(escaped: &str, max_utf16: usize) -> String {
+    if escaped.encode_utf16().count() <= max_utf16 {
+        return escaped.to_string();
+    }
+    let limit = max_utf16.saturating_sub(1);
+    let mut used = 0usize;
+    let mut cut = 0usize;
+    for (idx, ch) in escaped.char_indices() {
+        let w = ch.len_utf16();
+        if used + w > limit {
+            break;
+        }
+        used += w;
+        cut = idx + ch.len_utf8();
+    }
+    let mut prefix = &escaped[..cut];
+    if let Some(amp) = prefix.rfind('&')
+        && !prefix[amp..].contains(';')
+    {
+        prefix = &prefix[..amp];
+    }
+    format!("{prefix}…")
+}
+
+fn format_moment_html(
+    post_title: &str,
+    meta_html: &str,
+    text: &str,
+    stats: &str,
+    notes: &[String],
+    max_utf16: usize,
+) -> String {
+    let header = format!("<b>{}</b>\n{meta_html}", escape_html(post_title));
+    let notes_html: String = notes
+        .iter()
+        .map(|n| format!("\n{}", escape_html(n)))
+        .collect();
+    let footer = format!("\n\n{}{notes_html}", escape_html(stats));
+    if text.trim().is_empty() {
+        return format!("{header}{footer}");
+    }
+    let overhead = bridge_core::visible_utf16_len(&header)
+        + bridge_core::visible_utf16_len(&footer)
+        + 4; // `\n\n` + `\n\n`
+    let budget = max_utf16.saturating_sub(overhead);
+    let escaped = truncate_escaped_html_utf16(&escape_html(text), budget);
+    format!("{header}\n\n<blockquote>{escaped}</blockquote>{footer}")
+}
+
 impl Bridge {
     #[allow(clippy::too_many_arguments)]
     async fn show_moment(
@@ -3040,7 +3316,8 @@ impl Bridge {
         local: bool,
         cursor: u64,
         photo_idx: usize,
-        edit_photo_msg_id: Option<i64>,
+        previous_msg: Option<(i64, &'static str)>,
+        is_photo_flip: bool,
     ) -> Result<String> {
         let code = if m.chat.id < 0 {
             let binding = self
@@ -3057,6 +3334,16 @@ impl Bridge {
                 .await
                 .register_blacklist_target(target);
             format!("dm_{tok}")
+        };
+        let prev_extras = if previous_msg.is_some() {
+            self.interactions
+                .lock()
+                .await
+                .moment_extra_ids
+                .remove(&scope(m))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let mut tip_text: Option<String> = None;
         let (mut posts, more, position_label) = if local {
@@ -3087,7 +3374,7 @@ impl Bridge {
                     .retain(|_, (_, _, _, ts)| ts.elapsed() < Duration::from_secs(120));
                 if cursor == 0 {
                     // Fresh /moments fetch starts a new online page buffer unless flipping photos on the current post.
-                    if edit_photo_msg_id.is_some() {
+                    if is_photo_flip {
                         inter.moment_page_cache.get(&cache_key).cloned()
                     } else {
                         None
@@ -3169,22 +3456,38 @@ impl Bridge {
                 .get(&scope(m))
                 .map(|h| h.len() + 1)
                 .unwrap_or(1);
-            (posts, more, format!("第 {depth} 条"))
+            (posts, more, format!("{depth}"))
         };
         posts.sort_by_key(|p| std::cmp::Reverse(p["id"].as_u64()));
+        let short_name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(48).collect();
+        let short_name = if short_name.is_empty() {
+            target.chars().take(48).collect::<String>()
+        } else {
+            short_name
+        };
         let button =
             |label: &str, op: &str| InlineButton::callback(label, format!("mom:{code}:{op}"));
         let Some(post) = posts.first() else {
-            let empty_msg = if let Some(tip) = tip_text.filter(|t| !t.trim().is_empty()) {
-                escape_html(tip.trim())
-            } else if local {
-                "<b>📦 本地朋友圈归档为空</b>\n\n尚未保存该好友的朋友圈动态，可直接切换线上朋友圈浏览或打开保存设置。".to_string()
+            let empty_msg = if local {
+                format!("<b>{} · 本地归档</b>\n暂无已保存动态。", escape_html(&short_name))
             } else {
-                "没有更多可见动态。".to_string()
+                let mut msg_html = format!(
+                    "<b>{} · 朋友圈</b>\n{}",
+                    escape_html(&short_name),
+                    if cursor == 0 {
+                        "没有可查看的朋友圈。对方可能未发布，或当前微信账号不可见。"
+                    } else {
+                        "没有更多可查看的动态。"
+                    }
+                );
+                if let Some(tip) = tip_text.filter(|t| !t.trim().is_empty()) {
+                    msg_html.push_str(&format!("\n\n<i>{}</i>", escape_html(tip.trim())));
+                }
+                msg_html
             };
             let kb = InlineKeyboardMarkup::single_row(if local {
                 vec![
-                    button("🌐 线上朋友圈", "online").with_style("primary"),
+                    button("🌐 线上朋友圈", "online"),
                     button("⚙️ 保存设置", "cfg"),
                 ]
             } else {
@@ -3193,18 +3496,45 @@ impl Bridge {
                     button("⚙️ 保存设置", "cfg"),
                 ]
             });
-            let _ = self
-                .tg
-                .send_message(
-                    m.chat.id,
-                    &empty_msg,
-                    &SendOptions {
-                        topic_id: m.message_thread_id,
-                        reply_markup: Some(kb),
-                        ..Default::default()
-                    },
-                )
-                .await;
+            let empty_opts = SendOptions {
+                topic_id: m.message_thread_id,
+                reply_markup: Some(kb),
+                protect_content: true,
+                disable_link_preview: Some(true),
+                ..Default::default()
+            };
+            let mut edited_in_place = false;
+            if let Some((prev_id, "text")) = previous_msg
+                && self
+                    .tg
+                    .edit_message_text(m.chat.id, prev_id, &empty_msg, &empty_opts)
+                    .await
+                    .is_ok()
+            {
+                edited_in_place = true;
+                self.interactions
+                    .lock()
+                    .await
+                    .moment_displayed_kind
+                    .insert(scope(m), (prev_id, "text"));
+            }
+            if !edited_in_place
+                && let Ok(sent) = self.tg.send_message(m.chat.id, &empty_msg, &empty_opts).await
+            {
+                self.interactions
+                    .lock()
+                    .await
+                    .moment_displayed_kind
+                    .insert(scope(m), (sent.message_id, "text"));
+                if let Some((prev_id, _)) = previous_msg
+                    && prev_id != sent.message_id
+                {
+                    let _ = self.tg.delete_message(m.chat.id, prev_id).await;
+                }
+            }
+            for eid in prev_extras {
+                let _ = self.tg.delete_message(m.chat.id, eid).await;
+            }
             return Ok(String::new());
         };
         let id = post["id"].as_u64().context("无效的朋友圈 ID")?;
@@ -3284,6 +3614,7 @@ impl Bridge {
             }),
             raw_wechat_content: true,
             protect_content: true,
+            disable_link_preview: Some(true),
             ..Default::default()
         };
         let text = post["text"].as_str().unwrap_or_default();
@@ -3300,19 +3631,16 @@ impl Bridge {
         } else {
             local_time
         };
-        let post_title = if position_label.is_empty() {
-            format!(
-                "{} · {}",
-                name.chars().take(96).collect::<String>(),
-                if local { "本地归档" } else { "朋友圈" }
-            )
+        let meta_html = if position_label.is_empty() {
+            time_html.clone()
         } else {
-            format!(
-                "{} · {} ({position_label})",
-                name.chars().take(96).collect::<String>(),
-                if local { "本地归档" } else { "朋友圈" }
-            )
+            format!("{time_html} · 第 {position_label} 条")
         };
+        let post_title = format!(
+            "{} · {}",
+            short_name,
+            if local { "本地归档" } else { "朋友圈" }
+        );
         let expected_photos = post["photos"]
             .as_array()
             .map(Vec::len)
@@ -3328,26 +3656,24 @@ impl Bridge {
             post["comments"].as_u64().unwrap_or(0),
             photo_stat
         );
-        let content_escaped = escape_html(&text.chars().take(3000).collect::<String>());
-        let other_note = if has_other_media {
-            Some("🎬 含视频/非图片动态，请在微信查看")
-        } else {
-            None
-        };
-        if edit_photo_msg_id.is_none()
+        let mut notes: Vec<String> = Vec::new();
+        if has_other_media {
+            notes.push("另有暂不支持预览的附件。".to_string());
+        }
+        if let Some(tip) = tip_text.as_deref().filter(|t| !t.trim().is_empty()) {
+            notes.push(tip.trim().to_string());
+        }
+        if !is_photo_flip
             && self.cfg.rich_messages_enabled
             && !self.is_compat_mode(m.chat.id).await
         {
             let mut blocks = vec![
                 format!("<h4><b>{}</b></h4>", escape_html(&post_title)),
-                format!("<footer>{time_html}</footer>"),
+                format!("<footer>{meta_html}</footer>"),
                 "<hr/>".to_string(),
             ];
-            if !content_escaped.trim().is_empty() {
-                blocks.push(format!("<p>{}</p>", content_escaped.replace('\n', "<br>")));
-            }
-            if let Some(note) = other_note {
-                blocks.push(format!("<footer>{}</footer>", escape_html(note)));
+            if !text.trim().is_empty() {
+                blocks.push(format!("<p>{}</p>", escape_html(text).replace('\n', "<br>")));
             }
             if photos.len() == 1 {
                 blocks.push(format!("<img src=\"tg://photo?id=img_{}\"/>", photos[0].id));
@@ -3359,16 +3685,42 @@ impl Bridge {
                 blocks.push(format!("<tg-collage>{imgs}</tg-collage>"));
             }
             blocks.push(format!("<footer>{}</footer>", escape_html(&stats)));
-            if let Some(tip) = tip_text.as_deref().filter(|t| !t.trim().is_empty()) {
-                blocks.push(format!("<footer>{}</footer>", escape_html(tip.trim())));
+            for note in &notes {
+                blocks.push(format!("<footer>{}</footer>", escape_html(note)));
             }
             let rich = blocks.join("\n");
-            match self
+            let rich_res = match self
                 .tg
                 .send_rich_message(m.chat.id, &rich, &photos, &opts)
                 .await
             {
-                Ok(_) => return Ok(String::new()),
+                Err(telegram::TelegramError::Api { code: 400, .. })
+                    if rich.contains("<tg-time") =>
+                {
+                    let stripped = bridge_core::strip_tg_time_tags(&rich);
+                    self.tg
+                        .send_rich_message(m.chat.id, &stripped, &photos, &opts)
+                        .await
+                }
+                other => other,
+            };
+            match rich_res {
+                Ok(sent) => {
+                    self.interactions
+                        .lock()
+                        .await
+                        .moment_displayed_kind
+                        .insert(scope(m), (sent.message_id, "rich"));
+                    if let Some((prev_id, _)) = previous_msg
+                        && prev_id != sent.message_id
+                    {
+                        let _ = self.tg.delete_message(m.chat.id, prev_id).await;
+                    }
+                    for eid in prev_extras {
+                        let _ = self.tg.delete_message(m.chat.id, eid).await;
+                    }
+                    return Ok(String::new());
+                }
                 Err(ref err) if telegram::is_rich_rejected_err(err) => {
                     self.tg.reject_rich(m.chat.id);
                 }
@@ -3376,33 +3728,35 @@ impl Bridge {
                 Err(_) => return Ok("动态发送结果未确认，请核对当前会话。".into()),
             }
         }
-        let compat_stats = if photos.len() > 1 {
-            let safe_idx = photo_idx.min(photos.len() - 1);
-            format!(
-                "赞 {}  ·  评论 {}  ·  图片 {}/{}",
-                post["likes"].as_u64().unwrap_or(0),
-                post["comments"].as_u64().unwrap_or(0),
-                safe_idx + 1,
-                photos.len()
-            )
+        let safe_idx = if photos.is_empty() {
+            0
+        } else {
+            photo_idx.min(photos.len() - 1)
+        };
+        let compat_stats = if expected_photos > 0 {
+            if photos.len() > 1 {
+                let extra_exp = if photos.len() < expected_photos {
+                    format!("（共 {expected_photos} 张）")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "赞 {}  ·  评论 {}  ·  图片 {}/{}{}",
+                    post["likes"].as_u64().unwrap_or(0),
+                    post["comments"].as_u64().unwrap_or(0),
+                    safe_idx + 1,
+                    photos.len(),
+                    extra_exp
+                )
+            } else {
+                stats.clone()
+            }
         } else {
             stats.clone()
         };
-        let mut fallback_parts = vec![format!("<b>{}</b>\n{time_html}", escape_html(&post_title))];
-        if !content_escaped.trim().is_empty() {
-            fallback_parts.push(format!("<blockquote>{content_escaped}</blockquote>"));
-        }
-        if let Some(note) = other_note {
-            fallback_parts.push(format!("<i>{}</i>", escape_html(note)));
-        }
-        fallback_parts.push(escape_html(&compat_stats));
-        if let Some(tip) = tip_text.as_deref().filter(|t| !t.trim().is_empty()) {
-            fallback_parts.push(format!("<i>{}</i>", escape_html(tip.trim())));
-        }
-        let fallback_html = fallback_parts.join("\n\n");
-        // Compat mode single-photo in-place flipping (`editMessageMedia`) when photos fit Telegram's 1024-char caption budget (`v6` parity).
-        if !photos.is_empty() && bridge_core::visible_utf16_len(&fallback_html) <= 1024 {
-            let safe_idx = photo_idx.min(photos.len() - 1);
+        let fallback_html = format_moment_html(&post_title, &meta_html, text, &compat_stats, &notes, 4096);
+        // Compat mode single-photo card with in-place `editMessageMedia` flipping (`v6` parity).
+        if !photos.is_empty() {
             let mut kb_rows = Vec::new();
             if photos.len() > 1 {
                 let local_flag = if local { 1 } else { 0 };
@@ -3422,88 +3776,234 @@ impl Bridge {
                 }
                 kb_rows.push(pager_row);
             }
-            kb_rows.extend(base_rows);
+            kb_rows.extend(base_rows.clone());
             let photo_opts = SendOptions {
                 topic_id: m.message_thread_id,
                 reply_markup: Some(InlineKeyboardMarkup { rows: kb_rows }),
                 raw_wechat_content: true,
                 protect_content: true,
+                disable_link_preview: Some(true),
                 ..Default::default()
             };
             let photo = &photos[safe_idx];
-            if let Some(edit_mid) = edit_photo_msg_id {
-                let _ = self
+            if bridge_core::visible_utf16_len(&fallback_html) <= 1024 {
+                if let Some((edit_mid, "photo")) = previous_msg {
+                    let edit_res = match self
+                        .tg
+                        .edit_message_media_photo(
+                            m.chat.id,
+                            edit_mid,
+                            &photo.file_name,
+                            photo.bytes.clone(),
+                            Some(&fallback_html),
+                            &photo_opts,
+                        )
+                        .await
+                    {
+                        Err(telegram::TelegramError::Api { code: 400, .. })
+                            if fallback_html.contains("<tg-time") =>
+                        {
+                            let stripped = bridge_core::strip_tg_time_tags(&fallback_html);
+                            self.tg
+                                .edit_message_media_photo(
+                                    m.chat.id,
+                                    edit_mid,
+                                    &photo.file_name,
+                                    photo.bytes.clone(),
+                                    Some(&stripped),
+                                    &photo_opts,
+                                )
+                                .await
+                        }
+                        other => other,
+                    };
+                    if edit_res.is_ok() {
+                        let mut inter = self.interactions.lock().await;
+                        inter
+                            .moment_photo_index
+                            .insert((m.chat.id, m.message_thread_id, edit_mid), safe_idx);
+                        inter
+                            .moment_displayed_kind
+                            .insert(scope(m), (edit_mid, "photo"));
+                        drop(inter);
+                        for eid in prev_extras {
+                            let _ = self.tg.delete_message(m.chat.id, eid).await;
+                        }
+                        return Ok(String::new());
+                    }
+                }
+                let send_res = match self
                     .tg
-                    .edit_message_media_photo(
+                    .send_photo(
                         m.chat.id,
-                        edit_mid,
                         &photo.file_name,
                         photo.bytes.clone(),
                         Some(&fallback_html),
                         &photo_opts,
                     )
-                    .await;
-                self.interactions
-                    .lock()
                     .await
-                    .moment_photo_index
-                    .insert((m.chat.id, m.message_thread_id, edit_mid), safe_idx);
-                return Ok(String::new());
-            }
-            if let Ok(sent) = self
-                .tg
-                .send_photo(
-                    m.chat.id,
-                    &photo.file_name,
-                    photo.bytes.clone(),
-                    Some(&fallback_html),
-                    &photo_opts,
-                )
-                .await
-            {
-                self.interactions
-                    .lock()
+                {
+                    Err(telegram::TelegramError::Api { code: 400, .. })
+                        if fallback_html.contains("<tg-time") =>
+                    {
+                        let stripped = bridge_core::strip_tg_time_tags(&fallback_html);
+                        self.tg
+                            .send_photo(
+                                m.chat.id,
+                                &photo.file_name,
+                                photo.bytes.clone(),
+                                Some(&stripped),
+                                &photo_opts,
+                            )
+                            .await
+                    }
+                    other => other,
+                };
+                if let Ok(sent) = send_res {
+                    let mut inter = self.interactions.lock().await;
+                    inter
+                        .moment_photo_index
+                        .insert((m.chat.id, m.message_thread_id, sent.message_id), safe_idx);
+                    inter
+                        .moment_displayed_kind
+                        .insert(scope(m), (sent.message_id, "photo"));
+                    drop(inter);
+                    if let Some((prev_id, _)) = previous_msg
+                        && prev_id != sent.message_id
+                    {
+                        let _ = self.tg.delete_message(m.chat.id, prev_id).await;
+                    }
+                    for eid in prev_extras {
+                        let _ = self.tg.delete_message(m.chat.id, eid).await;
+                    }
+                    return Ok(String::new());
+                }
+            } else {
+                // Long caption (>1024 chars): send single photo + text card with full pager keyboard (`v6:294-313`).
+                let photo_only_opts = SendOptions {
+                    topic_id: m.message_thread_id,
+                    protect_content: true,
+                    ..Default::default()
+                };
+                let photo_id = self
+                    .tg
+                    .send_photo(
+                        m.chat.id,
+                        &photo.file_name,
+                        photo.bytes.clone(),
+                        None,
+                        &photo_only_opts,
+                    )
                     .await
-                    .moment_photo_index
-                    .insert((m.chat.id, m.message_thread_id, sent.message_id), safe_idx);
+                    .ok()
+                    .map(|s| s.message_id);
+                let sent_text = match self
+                    .tg
+                    .send_message(m.chat.id, &fallback_html, &photo_opts)
+                    .await
+                {
+                    Err(telegram::TelegramError::Api { code: 400, .. })
+                        if fallback_html.contains("<tg-time") =>
+                    {
+                        let stripped = bridge_core::strip_tg_time_tags(&fallback_html);
+                        self.tg
+                            .send_message(m.chat.id, &stripped, &photo_opts)
+                            .await?
+                    }
+                    other => other?,
+                };
+                {
+                    let mut inter = self.interactions.lock().await;
+                    inter
+                        .moment_displayed_kind
+                        .insert(scope(m), (sent_text.message_id, "text"));
+                    if let Some(pid) = photo_id {
+                        inter.moment_extra_ids.insert(scope(m), vec![pid]);
+                    }
+                }
+                if let Some((prev_id, _)) = previous_msg
+                    && prev_id != sent_text.message_id
+                {
+                    let _ = self.tg.delete_message(m.chat.id, prev_id).await;
+                }
+                for eid in prev_extras {
+                    let _ = self.tg.delete_message(m.chat.id, eid).await;
+                }
                 return Ok(String::new());
             }
         }
-        self.tg
-            .send_message(m.chat.id, &fallback_html, &opts)
-            .await?;
-        if !photos.is_empty() {
-            let images = photos.into_iter().map(|p| p.bytes).collect();
-            let photo_opts = SendOptions {
-                topic_id: m.message_thread_id,
-                protect_content: true,
-                ..Default::default()
-            };
-            match self
+        // Text-only post (or photo send fallback): edit in-place when previous message is also text (`v6:326-344`).
+        let mut edited_text = false;
+        if let Some((edit_mid, "text")) = previous_msg {
+            let edit_res = match self
                 .tg
-                .send_photo_album(m.chat.id, images, &photo_opts)
+                .edit_message_text(m.chat.id, edit_mid, &fallback_html, &opts)
                 .await
             {
-                Ok(sent_msgs) => {
-                    if !sent_msgs.is_empty() {
-                        let sent_ids: Vec<i64> =
-                            sent_msgs.into_iter().map(|x| x.message_id).collect();
-                        self.interactions
-                            .lock()
-                            .await
-                            .moment_extra_ids
-                            .insert(scope(m), sent_ids);
-                    }
+                Err(telegram::TelegramError::Api { code: 400, .. })
+                    if fallback_html.contains("<tg-time") =>
+                {
+                    let stripped = bridge_core::strip_tg_time_tags(&fallback_html);
+                    self.tg
+                        .edit_message_text(m.chat.id, edit_mid, &stripped, &opts)
+                        .await
                 }
-                Err(_) => {
-                    return Ok("图片发送结果未确认，请检查当前会话，未自动重发。".into());
-                }
+                other => other,
+            };
+            if edit_res.is_ok() {
+                edited_text = true;
+                self.interactions
+                    .lock()
+                    .await
+                    .moment_displayed_kind
+                    .insert(scope(m), (edit_mid, "text"));
             }
+        }
+        if !edited_text {
+            let sent = match self.tg.send_message(m.chat.id, &fallback_html, &opts).await {
+                Err(telegram::TelegramError::Api { code: 400, .. })
+                    if fallback_html.contains("<tg-time") =>
+                {
+                    let stripped = bridge_core::strip_tg_time_tags(&fallback_html);
+                    self.tg.send_message(m.chat.id, &stripped, &opts).await?
+                }
+                other => other?,
+            };
+            self.interactions
+                .lock()
+                .await
+                .moment_displayed_kind
+                .insert(scope(m), (sent.message_id, "text"));
+            if let Some((prev_id, _)) = previous_msg
+                && prev_id != sent.message_id
+            {
+                let _ = self.tg.delete_message(m.chat.id, prev_id).await;
+            }
+        }
+        for eid in prev_extras {
+            let _ = self.tg.delete_message(m.chat.id, eid).await;
         }
         Ok(String::new())
     }
 
     pub(crate) async fn moment_action(self: &Arc<Self>, cb: &TgCallbackQuery, data: &str) {
+        let owner = cb.from.id;
+        {
+            let mut inter = self.interactions.lock().await;
+            if !inter.moment_busy.insert(owner) {
+                drop(inter);
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("正在处理，请稍候。"), false)
+                    .await;
+                return;
+            }
+        }
+        self.moment_action_inner(cb, data).await;
+        self.interactions.lock().await.moment_busy.remove(&owner);
+    }
+
+    async fn moment_action_inner(self: &Arc<Self>, cb: &TgCallbackQuery, data: &str) {
         let Some(m) = cb.message.as_ref() else {
             return;
         };
@@ -3557,6 +4057,16 @@ impl Bridge {
             }
             binding.wxid
         };
+        let prev_kind: &'static str = self
+            .interactions
+            .lock()
+            .await
+            .moment_displayed_kind
+            .get(&scope(m))
+            .filter(|(id, _)| *id == m.message_id)
+            .map(|(_, k)| *k)
+            .unwrap_or(if m.photo.is_some() { "photo" } else { "text" });
+        let previous_msg = Some((m.message_id, prev_kind));
         let (action, cursor) = operation.split_once(':').unwrap_or((operation, ""));
         if action == "pic" {
             let Some(account) = self.active_wxid().await else {
@@ -3577,20 +4087,32 @@ impl Bridge {
                 .ok()
                 .flatten()
                 .map(|c| c.display_name().to_string())
-                .unwrap_or_else(|| target_wxid.clone());
+                .filter(|s| !s.trim().is_empty());
+            let display_name = match display_name {
+                Some(n) => n,
+                None => self
+                    .store
+                    .get_binding_by_wxid(&target_wxid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|b| b.title)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| target_wxid.clone()),
+            };
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
-            let _ = self
-                .show_moment(
-                    m,
-                    &account,
-                    &target_wxid,
-                    &display_name,
-                    is_local,
-                    cur_val,
-                    idx_val,
-                    Some(m.message_id),
-                )
-                .await;
+            let _ = Box::pin(self.show_moment(
+                m,
+                &account,
+                &target_wxid,
+                &display_name,
+                is_local,
+                cur_val,
+                idx_val,
+                Some((m.message_id, prev_kind)),
+                true,
+            ))
+            .await;
             return;
         }
         if matches!(
@@ -3605,21 +4127,39 @@ impl Bridge {
                 return;
             };
             let target = target_wxid.clone();
-            if action == "cfg" {
-                let extra = self
-                    .interactions
-                    .lock()
-                    .await
-                    .moment_extra_ids
-                    .remove(&scope(m))
-                    .unwrap_or_default();
-                for eid in extra {
-                    let _ = self.tg.delete_message(m.chat.id, eid).await;
-                }
+            let extra = self
+                .interactions
+                .lock()
+                .await
+                .moment_extra_ids
+                .remove(&scope(m))
+                .unwrap_or_default();
+            for eid in extra {
+                let _ = self.tg.delete_message(m.chat.id, eid).await;
             }
             let card_ref = m.card_ref(Some(cb.from.id));
             let compat = self.is_compat_mode(m.chat.id).await;
             let btn = |label: &str, op: &str| InlineButton::callback(label, format!("mom:{code}:{op}"));
+            let friend_name = match self
+                .store
+                .get_contact(&target)
+                .await
+                .ok()
+                .flatten()
+                .map(|c| c.display_name().to_string())
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(n) => n,
+                None => self
+                    .store
+                    .get_binding_by_wxid(&target)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|b| b.title)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| target.clone()),
+            };
             if action == "cfgon" || action == "cfgoff" {
                 let enable = action == "cfgon";
                 let _ = self
@@ -3654,7 +4194,7 @@ impl Bridge {
                         .tg
                         .answer_callback_query(
                             &cb.id,
-                            Some("该好友正在执行朋友圈归档任务，请等待完成后再清空。"),
+                            Some("朋友圈正在归档，请完成后再清空。"),
                             true,
                         )
                         .await;
@@ -3673,28 +4213,13 @@ impl Bridge {
                     .tg
                     .answer_callback_query(&cb.id, Some("已清空本地朋友圈归档"), false)
                     .await;
-                let html = "<b>✅ 已清空此人的本地朋友圈归档</b>\n\n可随时重新点击保存或返回线上朋友圈。";
-                let kb = InlineKeyboardMarkup::single_row(vec![btn("‹ 返回朋友圈", "online")]);
-                let _ = self
-                    .tg
-                    .deliver_rich_card_ref(
-                        m.chat.id,
-                        html,
-                        None,
-                        None,
-                        Some(&card_ref),
-                        &SendOptions {
-                            topic_id: m.message_thread_id,
-                            reply_markup: Some(kb),
-                            ..Default::default()
-                        },
-                        compat,
-                    )
-                    .await;
-                return;
+                // Fall through directly to settings screen (`v6:MomentsTelegram.ts:588`).
             } else if action == "clearask" {
                 let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
-                let html = "<b>⚠️ 确认清空此人归档？</b>\n\n清空后将删除该好友的本地朋友圈归档索引，不影响微信侧原始朋友圈。";
+                let html = format!(
+                    "确定删除 <b>{}</b> 的本地归档？不会影响微信里的朋友圈，也不会删除已发送到 Telegram 的消息。",
+                    escape_html(&friend_name)
+                );
                 let kb = InlineKeyboardMarkup::single_row(vec![
                     btn("🗑 确认清空归档", "clearconfirm").with_style("danger"),
                     btn("❌ 取消", "cfg"),
@@ -3703,13 +4228,15 @@ impl Bridge {
                     .tg
                     .deliver_rich_card_ref(
                         m.chat.id,
-                        html,
+                        &html,
                         None,
                         None,
                         Some(&card_ref),
                         &SendOptions {
                             topic_id: m.message_thread_id,
                             reply_markup: Some(kb),
+                            protect_content: true,
+                            disable_link_preview: Some(true),
                             ..Default::default()
                         },
                         compat,
@@ -3732,18 +4259,10 @@ impl Bridge {
                 .await
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let friend_name = self
-                .store
-                .get_contact(&target)
-                .await
-                .ok()
-                .flatten()
-                .map(|c| c.display_name().to_string())
-                .unwrap_or_else(|| target.clone());
             let html = format!(
-                "<b>{} · 朋友圈保存</b>\n\n本地已归档：<b>{archived_cnt}</b> 条\n每日自动同步：<b>{}</b>\n\n<i>每天最多检查一次。关闭不会删除已有内容。</i>",
+                "<b>{} · 朋友圈保存</b>\n\n每日同步：<b>{}</b>\n本地归档：<b>{archived_cnt}</b> 条\n\n<i>每天最多检查一次。关闭不会删除已有内容。</i>",
                 escape_html(&friend_name),
-                if daily { "已开启" } else { "未开启" }
+                if daily { "已开启" } else { "已关闭" }
             );
             let has_checkpoint = self
                 .store
@@ -3767,15 +4286,13 @@ impl Bridge {
             } else {
                 btn("▶️ 开启每日同步", "cfgon").with_style("primary")
             }]);
+            cfg_rows.push(vec![
+                btn("📦 本地归档", "local"),
+                btn("🌐 线上朋友圈", "online"),
+            ]);
             if archived_cnt > 0 {
-                cfg_rows.push(vec![
-                    btn("📦 本地归档", "local"),
-                    btn("🗑 清空此人归档…", "clearask").with_style("danger"),
-                ]);
-            } else {
-                cfg_rows.push(vec![btn("📦 本地归档", "local")]);
+                cfg_rows.push(vec![btn("🗑 清空此人归档…", "clearask").with_style("danger")]);
             }
-            cfg_rows.push(vec![btn("‹ 返回朋友圈", "online")]);
             let kb = InlineKeyboardMarkup { rows: cfg_rows };
             let _ = self
                 .tg
@@ -3788,6 +4305,8 @@ impl Bridge {
                     &SendOptions {
                         topic_id: m.message_thread_id,
                         reply_markup: Some(kb),
+                        protect_content: true,
+                        disable_link_preview: Some(true),
                         ..Default::default()
                     },
                     compat,
@@ -3801,12 +4320,15 @@ impl Bridge {
             String::new()
         };
         if matches!(action, "on" | "off") {
-            let reply = self
-                .moments_command(m, "/savemoments", &format!("{dm_prefix}{action}"))
-                .await
-                .unwrap_or_else(|e| e.to_string());
+            let reply = Box::pin(self.moments_command_inner(
+                m,
+                "/savemoments",
+                &format!("{dm_prefix}{action}"),
+                None,
+            ))
+            .await
+            .unwrap_or_else(|e| e.to_string());
             let _ = self.tg.answer_callback_query(&cb.id, Some(&reply), false).await;
-            // Re-render current page in-place / toast without posting spam text (`v6` parity).
             if let Some((cur_local, cur_cursor)) =
                 self.interactions.lock().await.moment_current.get(&scope(m)).copied()
             {
@@ -3821,13 +4343,8 @@ impl Bridge {
                 } else {
                     format!("{dm_prefix}{cur_cursor}")
                 };
-                if self
-                    .moments_command(m, "/moments", &cur_arg)
-                    .await
-                    .is_ok_and(|s| s.is_empty())
-                {
-                    let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
-                }
+                let _ = Box::pin(self.moments_command_inner(m, "/moments", &cur_arg, previous_msg))
+                    .await;
             }
             drop(lock);
             return;
@@ -3891,32 +4408,26 @@ impl Bridge {
             }
             _ => return,
         };
-        let prev_extras = if matches!(action, "local" | "online" | "prev") {
-            self.interactions
-                .lock()
-                .await
-                .moment_extra_ids
-                .remove(&scope(m))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
-        let reply = self
-            .moments_command(m, cmd, &arg)
+        let pass_prev = if matches!(action, "local" | "online" | "prev") {
+            previous_msg
+        } else {
+            None
+        };
+        let reply = Box::pin(self.moments_command_inner(m, cmd, &arg, pass_prev))
             .await
             .unwrap_or_else(|e| escape_html(&e.to_string()));
-        if matches!(action, "local" | "online" | "prev") && reply.is_empty() {
-            // Delete the previous card message and any compatible-mode photo album so paging doesn't spam the chat.
-            let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
-            for extra_id in prev_extras {
-                let _ = self.tg.delete_message(m.chat.id, extra_id).await;
-            }
-        }
         if !reply.is_empty() {
             let _ = self
                 .tg
-                .send_message(m.chat.id, &reply, &reply_opts(m))
+                .send_message(
+                    m.chat.id,
+                    &reply,
+                    &SendOptions {
+                        protect_content: true,
+                        ..reply_opts(m)
+                    },
+                )
                 .await;
         }
         drop(lock);

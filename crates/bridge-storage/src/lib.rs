@@ -183,6 +183,40 @@ pub trait BridgeStore: Send + Sync {
     async fn mark_outbox_sent(&self, id: i64) -> Result<()>;
     async fn mark_outbox_retry(&self, id: i64, next_retry_at: i64, error: &str) -> Result<()>;
     async fn mark_outbox_failed(&self, id: i64, error: &str) -> Result<()>;
+    /// Updates an in-flight outbox item's Telegram destination after dead-topic or binding recovery.
+    async fn update_outbox_destination(
+        &self,
+        _id: i64,
+        _tg_chat_id: i64,
+        _tg_topic_id: Option<i64>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Reads shared `v6` `red_packets` table state by `(account, send_id)` when present.
+    async fn get_v6_red_packet_state(
+        &self,
+        _account: &str,
+        _send_id: &str,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Mirrors terminal/in-flight red-packet state back into `v6` `red_packets` table when present.
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_v6_red_packet_state(
+        &self,
+        _account: &str,
+        _send_id: &str,
+        _conversation: &str,
+        _remote_id: &str,
+        _owner: i64,
+        _state: &str,
+        _amount_fen: Option<i64>,
+        _reason: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Loads serialized Telegram MTProto session JSON for `"user"` or `"bot"`.
     async fn load_mtproto_session(&self, role: &str) -> Result<Option<String>>;
@@ -246,15 +280,28 @@ pub trait BridgeStore: Send + Sync {
     async fn insert_inbox_message(&self, msg: &InboxMessage) -> Result<i64>;
 
     async fn reserve_send(&self, request_id: &str, fingerprint: &str) -> Result<SendReservation>;
+    /// Non-mutating lookup of an existing send reservation without claiming a fresh key.
+    async fn peek_send_reservation(
+        &self,
+        _request_id: &str,
+        _fingerprint: &str,
+    ) -> Result<Option<SendReservation>> {
+        Ok(None)
+    }
     async fn complete_send(&self, request_id: &str, response: &str) -> Result<()>;
     async fn list_inbox_after(&self, id: i64, limit: i64) -> Result<Vec<InboxMessage>>;
     async fn latest_inbox_id(&self) -> Result<i64>;
     async fn find_inbox_by_request(&self, request_id: &str) -> Result<Option<InboxMessage>>;
     async fn prune_history(&self, before_ts: i64) -> Result<u64>;
-    /// Prunes only completed delivery outbox rows, link mappings, and finalized reservations
-    /// older than `before_ts`, preserving WebUI `inbox` messages and `media` (`v6` parity).
+    /// Prunes only completed delivery outbox rows older than `before_ts`, preserving
+    /// `message_links`, WebUI `inbox` messages, and `media` (`v6` parity).
     async fn prune_outbox(&self, before_ts: i64) -> Result<u64> {
         self.prune_history(before_ts).await
+    }
+    /// Prunes `message_links` and finalized `send_reservations` older than `before_ts`
+    /// (invoked only when `AUTO_DELETE_OLD_MESSAGES=true`).
+    async fn prune_links_and_reservations(&self, _before_ts: i64) -> Result<u64> {
+        Ok(0)
     }
     async fn referenced_attachment_ids(&self) -> Result<std::collections::HashSet<String>> {
         Ok(std::collections::HashSet::new())

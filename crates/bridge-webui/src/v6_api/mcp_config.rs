@@ -23,22 +23,25 @@ fn metadata(data: &McpSettings) -> Value {
 fn overridden(k: &str) -> bool {
     std::env::var(k).is_ok_and(|v| !v.trim().is_empty())
 }
-fn valid_endpoint(value: &str) -> bool {
+fn validate_endpoint(value: &str) -> Result<(), &'static str> {
     if value.is_empty() {
-        return true;
+        return Ok(());
     }
-    let Ok(u) = reqwest::Url::parse(value) else {
-        return false;
-    };
-    value.len() <= 2048
-        && u.path() == "/mcp"
-        && u.username().is_empty()
-        && u.password().is_none()
-        && u.query().is_none()
-        && u.fragment().is_none()
-        && (u.scheme() == "https"
-            || u.scheme() == "http"
-                && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    let u = reqwest::Url::parse(value).map_err(|_| "mcpInvalidEndpoint")?;
+    if value.len() > 2048
+        || u.path() != "/mcp"
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+        || !matches!(u.scheme(), "https" | "http")
+    {
+        return Err("mcpInvalidEndpoint");
+    }
+    if u.scheme() == "http" && !matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+        return Err("mcpHTTPSRequired");
+    }
+    Ok(())
 }
 async fn load(state: &WebUiState) -> Result<McpSettings, Response> {
     let mut data = McpSettings::read(state.store.as_ref())
@@ -67,12 +70,7 @@ async fn save(state: &WebUiState, data: &McpSettings) -> Result<(), Response> {
     if !data.valid_credentials() || !data.effective().valid_credentials() {
         return Err(error(StatusCode::BAD_REQUEST, "mcpInvalidToken"));
     }
-    if !valid_endpoint(&data.endpoint) {
-        let code = if data.endpoint.starts_with("http://") {
-            "mcpHTTPSRequired"
-        } else {
-            "mcpInvalidEndpoint"
-        };
+    if let Err(code) = validate_endpoint(&data.endpoint) {
         return Err(error(StatusCode::BAD_REQUEST, code));
     }
     let path = &data.script_path;
@@ -113,9 +111,11 @@ pub(super) async fn handle_mcp_settings_patch(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
     Query(auth): Query<TokenOnly>,
-    Json(body): Json<McpSettingsPatchBody>,
+    raw_body: axum::body::Bytes,
 ) -> Result<Json<Value>, Response> {
     check_auth(&state, &headers, auth.token.as_deref())?;
+    let body: McpSettingsPatchBody = serde_json::from_slice(&raw_body)
+        .map_err(|_| error(StatusCode::BAD_REQUEST, "mcpInvalidSettings"))?;
     let _guard = state.config_write.lock().await;
     let mut cfg = load(&state).await?;
     if body.revision != digest(&cfg) {
@@ -145,9 +145,11 @@ pub(super) async fn handle_mcp_token(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
     Query(auth): Query<TokenOnly>,
-    Json(body): Json<McpTokenBody>,
+    raw_body: axum::body::Bytes,
 ) -> Result<Json<Value>, Response> {
     check_auth(&state, &headers, auth.token.as_deref())?;
+    let body: McpTokenBody = serde_json::from_slice(&raw_body)
+        .map_err(|_| error(StatusCode::BAD_REQUEST, "mcpInvalidSettings"))?;
     let _guard = state.config_write.lock().await;
     let mut cfg = load(&state).await?;
     if body.revision != digest(&cfg) {

@@ -1,5 +1,47 @@
 use super::*;
-use crate::constant_time_eq;
+use crate::{MaybePeerAddr, constant_time_eq};
+
+fn internal_auth_headers(state: &WebUiState) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    if let Some(tok) = state.auth_token.as_deref()
+        && let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}"))
+    {
+        h.insert(header::AUTHORIZATION, val);
+    }
+    h
+}
+
+fn parse_strict_limit(args: &Value, default: i64, max: i64) -> Result<i64, String> {
+    match args.get("limit") {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_i64()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(|| "invalidRequest".to_string()),
+    }
+}
+
+fn valid_transcript_path(p: &str) -> bool {
+    if p == "root" {
+        return true;
+    }
+    if p.is_empty() || p.len() > 80 {
+        return false;
+    }
+    let parts: Vec<&str> = p.split('.').collect();
+    parts.len() <= 6
+        && parts
+            .iter()
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn valid_transcript_item_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 
 async fn as_json(resp: Response) -> Result<Value, String> {
     let ok = resp.status().is_success();
@@ -63,8 +105,14 @@ impl bridge_mcp::MessageCenter for Center {
             .unwrap_or("")
             .trim();
         let query = args["query"].as_str().map(str::to_owned);
-        let offset = args["offset"].as_u64().unwrap_or(0).min(10000) as usize;
-        let limit = args["limit"].as_i64().unwrap_or(50).clamp(1, 100);
+        let offset = match args.get("offset") {
+            None | Some(Value::Null) => 0usize,
+            Some(v) => v
+                .as_u64()
+                .filter(|n| *n <= 10000)
+                .map(|n| n as usize)
+                .ok_or_else(|| "invalidRequest".to_string())?,
+        };
         let msg_id = || {
             args["messageId"]
                 .as_i64()
@@ -74,18 +122,14 @@ impl bridge_mcp::MessageCenter for Center {
         let req_id = || {
             args["requestId"]
                 .as_str()
-                .filter(|id| !id.trim().is_empty() && id.len() <= 128)
+                .filter(|id| is_valid_request_id(id))
                 .ok_or("invalidRequestId")
         };
         // The MCP transport has already authenticated this call and checked tool scope.
-        // Pass only the server's credential into the existing typed endpoint handlers.
-        let auth = || {
-            Query(TokenOnly {
-                token: s.auth_token.clone(),
-            })
-        };
+        // Pass only the server's Bearer credential into the existing typed endpoint handlers.
+        let auth = || Query(TokenOnly { token: None });
         let st = || State(s.clone());
-        let h = HeaderMap::new();
+        let h = internal_auth_headers(s);
         match name {
             "wechat_status" => {
                 let mut v = as_json(handle_messages_status(st(), h, auth()).await).await?;
@@ -96,6 +140,7 @@ impl bridge_mcp::MessageCenter for Center {
             }
             "wechat_search_contacts" | "wechat_list_conversations" => {
                 let recent = name == "wechat_list_conversations";
+                let limit = parse_strict_limit(args, if recent { 60 } else { 50 }, 100)?;
                 let kind = if recent {
                     Some("recent".into())
                 } else {
@@ -111,7 +156,7 @@ impl bridge_mcp::MessageCenter for Center {
                             offset: Some(offset),
                             limit: Some(limit as usize),
                             order: None,
-                            token: s.auth_token.clone(),
+                            token: None,
                         }),
                     )
                     .await,
@@ -138,7 +183,7 @@ impl bridge_mcp::MessageCenter for Center {
                             q: query,
                             offset: Some(offset),
                             refresh: args["refresh"].as_bool(),
-                            token: s.auth_token.clone(),
+                            token: None,
                         }),
                     )
                     .await,
@@ -149,6 +194,7 @@ impl bridge_mcp::MessageCenter for Center {
                 Ok(page)
             }
             "wechat_read_messages" if !wx.is_empty() => {
+                let limit = parse_strict_limit(args, 50, 100)?;
                 as_json(
                     handle_v6_messages_get(
                         st(),
@@ -158,7 +204,7 @@ impl bridge_mcp::MessageCenter for Center {
                             before: args["before"].as_i64(),
                             limit: Some(limit),
                             q: query,
-                            token: s.auth_token.clone(),
+                            token: None,
                         }),
                     )
                     .await,
@@ -166,9 +212,10 @@ impl bridge_mcp::MessageCenter for Center {
                 .await
             }
             "wechat_get_new_messages" => {
+                let limit = parse_strict_limit(args, 50, 100)?;
                 let max = s.store.latest_inbox_id().await.map_err(|_| "readFailed")?;
                 let mut cursor = match args.get("cursor") {
-                    None => max,
+                    None | Some(Value::Null) => max,
                     Some(n) => {
                         let v = n.as_i64().filter(|n| *n >= 0).ok_or("invalidCursor")?;
                         if v > max {
@@ -223,11 +270,17 @@ impl bridge_mcp::MessageCenter for Center {
                 {
                     return Err("invalidRequest".into());
                 }
-                // v6 clients always provide requestId. Older Rust clients used
-                // lowercase wxid and had no request ID field.
-                if args.get("wxid").is_none() || req.request_id.is_some() {
-                    req.request_id = Some(req_id()?.into());
+                if req.reply_to_id.is_some_and(|id| id < 1) {
+                    return Err("invalidRequest".into());
                 }
+                if req
+                    .mentions
+                    .as_ref()
+                    .is_some_and(|m| m.member_ids.len() > 20)
+                {
+                    return Err("invalidMentions".into());
+                }
+                req.request_id = Some(req_id()?.into());
                 let mut v = as_json(submit(s, req).await).await?;
                 v["ok"] = json!(v["status"] == "submitted");
                 v["wxid"] = json!(wx);
@@ -259,7 +312,9 @@ impl bridge_mcp::MessageCenter for Center {
                     (None, None) => {
                         as_json(handle_media_message(st(), h, id, auth()).await).await?
                     }
-                    (Some(path), Some(item)) if !path.is_empty() => {
+                    (Some(path), Some(item))
+                        if valid_transcript_path(path) && valid_transcript_item_id(item) =>
+                    {
                         as_json(
                             handle_media_transcript(
                                 st(),
@@ -268,7 +323,7 @@ impl bridge_mcp::MessageCenter for Center {
                                 Query(TranscriptMediaQuery {
                                     path: Some(path.into()),
                                     id: item.into(),
-                                    token: s.auth_token.clone(),
+                                    token: None,
                                 }),
                             )
                             .await,
@@ -292,13 +347,18 @@ impl bridge_mcp::MessageCenter for Center {
         kind: Option<String>,
         body: axum::body::Bytes,
     ) -> Response {
+        let mut h = internal_auth_headers(&self.0);
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
         handle_media_upload(
             State(self.0.clone()),
-            HeaderMap::new(),
+            h,
             Query(UploadMediaQuery {
                 name,
                 kind,
-                token: self.0.auth_token.clone(),
+                token: None,
             }),
             body,
         )
@@ -315,11 +375,9 @@ impl bridge_mcp::MessageCenter for Center {
         }
         let mut resp = handle_media_by_id(
             State(self.0.clone()),
-            HeaderMap::new(),
+            internal_auth_headers(&self.0),
             AxumPath(id),
-            Query(TokenOnly {
-                token: self.0.auth_token.clone(),
-            }),
+            Query(TokenOnly { token: None }),
         )
         .await;
         if resp.status().is_success() {
@@ -341,8 +399,12 @@ impl bridge_mcp::MessageCenter for Center {
     }
 }
 
-pub(super) async fn open_auth(s: &WebUiState, h: &HeaderMap) -> Result<(), Response> {
-    let rate_key = crate::check_origin_and_rate_limit(s, h)?;
+pub(super) async fn open_auth(
+    s: &WebUiState,
+    h: &HeaderMap,
+    peer_key: &str,
+) -> Result<(), Response> {
+    crate::check_origin(h)?;
     let key = h
         .get("x-api-key")
         .and_then(|h| h.to_str().ok())
@@ -367,7 +429,9 @@ pub(super) async fn open_auth(s: &WebUiState, h: &HeaderMap) -> Result<(), Respo
     if expected_open_ok || expected_auth_ok {
         Ok(())
     } else {
-        crate::record_auth_failure(s, &rate_key);
+        if let Some(limit_resp) = crate::record_auth_failure_or_limit(s, peer_key) {
+            return Err(limit_resp);
+        }
         Err(error(StatusCode::UNAUTHORIZED, "unauthorized"))
     }
 }
@@ -443,9 +507,9 @@ async fn resolve(s: &WebUiState, q: &Official) -> Result<bridge_core::Contact, R
                 .any(|v| v.to_lowercase().contains(&needle))
         })
         .collect::<Vec<_>>();
-    let mut exact = matches
-        .iter()
-        .filter(|c| c.nickname == name || c.display_name() == name);
+    let mut exact = matches.iter().filter(|c| {
+        c.nickname.to_lowercase() == needle || c.display_name().to_lowercase() == needle
+    });
     if let Some(c) = exact.next()
         && exact.next().is_none()
     {
@@ -476,10 +540,14 @@ async fn resolve(s: &WebUiState, q: &Official) -> Result<bridge_core::Contact, R
 }
 pub(super) async fn open_accounts(
     State(s): State<Arc<WebUiState>>,
+    MaybePeerAddr(peer): MaybePeerAddr,
     h: HeaderMap,
     Query(q): Query<Official>,
 ) -> Result<Json<Value>, Response> {
-    open_auth(&s, &h).await?;
+    let peer_key = peer
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    open_auth(&s, &h, &peer_key).await?;
     let limit = q.limit.unwrap_or(20);
     if q.q.chars().count() > 100 || !(1..=100).contains(&limit) {
         return Err(error(StatusCode::BAD_REQUEST, "invalidRequest"));
@@ -538,10 +606,14 @@ async fn messages(s: &WebUiState, wx: &str, q: &Official) -> Result<Vec<Value>, 
 }
 pub(super) async fn open_messages(
     State(s): State<Arc<WebUiState>>,
+    MaybePeerAddr(peer): MaybePeerAddr,
     h: HeaderMap,
     Query(q): Query<Official>,
 ) -> Result<Json<Value>, Response> {
-    open_auth(&s, &h).await?;
+    let peer_key = peer
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    open_auth(&s, &h, &peer_key).await?;
     let c = resolve(&s, &q).await?;
     let rows = messages(&s, &c.wxid, &q).await?;
     Ok(Json(
@@ -550,13 +622,17 @@ pub(super) async fn open_messages(
 }
 pub(super) async fn open_send(
     State(s): State<Arc<WebUiState>>,
+    MaybePeerAddr(peer): MaybePeerAddr,
     h: HeaderMap,
     Json(q): Json<Official>,
 ) -> Result<Json<Value>, Response> {
-    open_auth(&s, &h).await?;
+    let peer_key = peer
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    open_auth(&s, &h, &peer_key).await?;
     let c = resolve(&s, &q).await?;
     let after_id = s.store.latest_inbox_id().await.map_err(internal_err)?;
-    let resp = submit(
+    let resp = submit_with_options(
         &s,
         V6SendMessageBody {
             wx_id: c.wxid.clone(),
@@ -564,6 +640,7 @@ pub(super) async fn open_send(
             text: Some(q.message.clone()),
             ..Default::default()
         },
+        true,
     )
     .await;
     if !resp.status().is_success() {

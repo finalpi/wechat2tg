@@ -35,7 +35,7 @@ export function ContactDirectory({category,onCategory,counts,searching,children,
       </div>
       <CollapsibleContent>{category===item.id && children}</CollapsibleContent>
     </Collapsible>)}
-    {!onVisibilityChange && hiddenCategories.length===directoryCategories.length && <p className="p-3 text-sm text-muted-foreground">所有分类已隐藏，可在配置的「聊天界面」中恢复。</p>}
+    {!onVisibilityChange && hiddenCategories.length===directoryCategories.length && <p className="p-3 text-sm text-muted-foreground">所有分类已隐藏，可在配置的「外观与聊天界面」中恢复。</p>}
     {searching && <p className="px-3 py-2 text-xs text-muted-foreground">当前搜索结果</p>}
   </div>
 }

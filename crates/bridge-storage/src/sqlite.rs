@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS rs_outbox (
     tg_topic_id INTEGER,
     reply_to_tg_msg_id INTEGER,
     payload_json TEXT NOT NULL,
+    lane TEXT NOT NULL DEFAULT 'message',
     status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
     next_retry_at INTEGER NOT NULL DEFAULT 0,
@@ -148,6 +149,8 @@ CREATE TABLE IF NOT EXISTS inbox (
     revoketelegramstatus TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_wxid_ts ON inbox (wxid, timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS inbox_conversation ON inbox (wxid, id);
+CREATE INDEX IF NOT EXISTS inbox_chronology ON inbox (wxid, timestamp, id);
 CREATE INDEX IF NOT EXISTS inbox_remote ON inbox (remoteid);
 
 CREATE TABLE IF NOT EXISTS blacklist (
@@ -190,6 +193,11 @@ impl SqliteStore {
                 sqlx::query(trimmed).execute(&pool).await?;
             }
         }
+        let _ = sqlx::query(
+            "ALTER TABLE rs_outbox ADD COLUMN lane TEXT NOT NULL DEFAULT 'message'",
+        )
+        .execute(&pool)
+        .await;
         durable::migrate(&pool).await?;
         Ok(Self { pool })
     }
@@ -216,6 +224,27 @@ impl SqliteStore {
     }
     async fn has_standalone_flag(&self) -> Result<bool> {
         self.has_field("bind_group", "preferStandalone").await
+    }
+
+    async fn ensure_configuration_columns(&self) -> Result<()> {
+        for (col, ddl) in [
+            ("aiContextLimit", "INTEGER NOT NULL DEFAULT 20"),
+            ("botUiEmoji", "INTEGER NOT NULL DEFAULT 1"),
+            ("collapseConsecutiveSender", "INTEGER NOT NULL DEFAULT 1"),
+            ("autoArchive", "INTEGER NOT NULL DEFAULT 0"),
+            ("forumTopicsMode", "TEXT NOT NULL DEFAULT 'off'"),
+            ("onboardingCompleted", "INTEGER NOT NULL DEFAULT 0"),
+            ("deleteAvatarNotices", "INTEGER NOT NULL DEFAULT 0"),
+            ("deleteTitleNotices", "INTEGER NOT NULL DEFAULT 0"),
+            ("onlyReceiveOfficialNotify", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let _ = sqlx::query(&format!(
+                "ALTER TABLE configuration ADD COLUMN \"{col}\" {ddl}"
+            ))
+            .execute(&self.pool)
+            .await;
+        }
+        Ok(())
     }
 
     async fn table_exists(&self, table: &str) -> Result<bool> {
@@ -263,6 +292,11 @@ impl SqliteStore {
                 sqlx::query(trimmed).execute(&pool).await?;
             }
         }
+        let _ = sqlx::query(
+            "ALTER TABLE rs_outbox ADD COLUMN lane TEXT NOT NULL DEFAULT 'message'",
+        )
+        .execute(&pool)
+        .await;
         durable::migrate(&pool).await?;
         if let Some(source) = source {
             split::import(&pool, &source).await?;
@@ -876,8 +910,48 @@ impl BridgeStore for SqliteStore {
         .await?)
     }
     async fn inbox_next(&self, wxid: &str, after_id: i64, limit: i64) -> Result<Vec<InboxMessage>> {
-        let rows=sqlx::query("SELECT * FROM inbox WHERE wxid=$1 AND id>$2 AND COALESCE(hidden,0)=0 ORDER BY id LIMIT $3")
-            .bind(wxid).bind(after_id).bind(limit.clamp(1,1000)).fetch_all(&self.pool).await?;
+        let lim = limit.clamp(1, 1000);
+        let cursor_ts: Option<i64> = sqlx::query_scalar(
+            "SELECT CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END
+             FROM inbox WHERE id = ? LIMIT 1",
+        )
+        .bind(after_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let rows = if let Some(ats) = cursor_ts {
+            sqlx::query(
+                "SELECT * FROM inbox
+                 WHERE wxid = ? AND COALESCE(hidden, 0) = 0
+                   AND (
+                       (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) > ?
+                       OR (
+                           (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) = ?
+                           AND id > ?
+                       )
+                   )
+                 ORDER BY (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) ASC, id ASC
+                 LIMIT ?",
+            )
+            .bind(wxid)
+            .bind(ats)
+            .bind(ats)
+            .bind(after_id)
+            .bind(lim)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT * FROM inbox
+                 WHERE wxid = ? AND id > ? AND COALESCE(hidden, 0) = 0
+                 ORDER BY (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) ASC, id ASC
+                 LIMIT ?",
+            )
+            .bind(wxid)
+            .bind(after_id)
+            .bind(lim)
+            .fetch_all(&self.pool)
+            .await?
+        };
         Ok(rows.into_iter().map(map_inbox).collect())
     }
     async fn list_tracked_after(&self, id: i64, limit: i64) -> Result<Vec<InboxMessage>> {
@@ -909,23 +983,7 @@ impl BridgeStore for SqliteStore {
         if !self.table_exists("configuration").await? {
             return Ok(None);
         }
-        for (col, ddl) in [
-            ("aiContextLimit", "INTEGER NOT NULL DEFAULT 20"),
-            ("botUiEmoji", "INTEGER NOT NULL DEFAULT 1"),
-            ("collapseConsecutiveSender", "INTEGER NOT NULL DEFAULT 1"),
-            ("autoArchive", "INTEGER NOT NULL DEFAULT 0"),
-            ("forumTopicsMode", "TEXT NOT NULL DEFAULT 'off'"),
-            ("onboardingCompleted", "INTEGER NOT NULL DEFAULT 0"),
-            ("deleteAvatarNotices", "INTEGER NOT NULL DEFAULT 0"),
-            ("deleteTitleNotices", "INTEGER NOT NULL DEFAULT 0"),
-            ("onlyReceiveOfficialNotify", "INTEGER NOT NULL DEFAULT 0"),
-        ] {
-            let _ = sqlx::query(&format!(
-                "ALTER TABLE configuration ADD COLUMN \"{col}\" {ddl}"
-            ))
-            .execute(&self.pool)
-            .await;
-        }
+        self.ensure_configuration_columns().await?;
         let row = sqlx::query(
             "SELECT \"chatId\", \"botId\", compression, \"useFileHelper\", \"receivePublicAccount\",
                     \"emojiPicture\", \"selfMessage\", \"syncWechat\", \"deleteAvatarNotices\",
@@ -968,7 +1026,7 @@ impl BridgeStore for SqliteStore {
         if !self.table_exists("configuration").await? {
             sqlx::query(
                 "CREATE TABLE IF NOT EXISTS configuration (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id INTEGER PRIMARY KEY,
                     \"chatId\" INTEGER NOT NULL DEFAULT 0,
                     \"botId\" INTEGER NOT NULL DEFAULT 0,
                     compression INTEGER NOT NULL DEFAULT 1,
@@ -992,6 +1050,8 @@ impl BridgeStore for SqliteStore {
             )
             .execute(&self.pool)
             .await?;
+        } else {
+            self.ensure_configuration_columns().await?;
         }
         let existing_id: Option<i64> =
             sqlx::query_scalar("SELECT id FROM configuration ORDER BY id ASC LIMIT 1")
@@ -1033,12 +1093,12 @@ impl BridgeStore for SqliteStore {
         } else {
             sqlx::query(
                 "INSERT INTO configuration (
-                    \"chatId\", \"botId\", compression, \"useFileHelper\", \"receivePublicAccount\",
+                    id, \"chatId\", \"botId\", compression, \"useFileHelper\", \"receivePublicAccount\",
                     \"emojiPicture\", \"selfMessage\", \"syncWechat\", \"deleteAvatarNotices\",
                     \"deleteTitleNotices\", \"autoTranscript\", \"onlyReceiveOfficialNotify\",
                     language, \"aiContextLimit\", \"botUiEmoji\", \"collapseConsecutiveSender\",
                     \"autoArchive\", \"forumTopicsMode\", \"onboardingCompleted\"
-                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 ) VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             )
             .bind(cfg.chat_id)
             .bind(cfg.bot_id)
@@ -1221,6 +1281,21 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn reset_inflight_outbox(&self) -> Result<u64> {
+        // Mirror `v6:RedPacketService.ts:132`: any red packet stuck in `'opening'` across a crash
+        // transitions to `'unknown'` so neither engine can double-open or stay permanently stuck.
+        if self.table_exists("red_packets").await.unwrap_or(false) {
+            let _ = sqlx::query(
+                "UPDATE red_packets SET state = 'unknown', xml = NULL WHERE state = 'opening'",
+            )
+            .execute(&self.pool)
+            .await;
+        }
+        let _ = sqlx::query(
+            "UPDATE app_kv SET value = REPLACE(value, '\"state\":\"opening\"', '\"state\":\"unknown\"')
+             WHERE key LIKE 'rp-state:%' AND value LIKE '%\"state\":\"opening\"%'",
+        )
+        .execute(&self.pool)
+        .await;
         durable::quarantine_inflight(&self.pool).await
     }
 
@@ -1235,6 +1310,7 @@ impl BridgeStore for SqliteStore {
                WHERE earlier.tg_chat_id=candidate.tg_chat_id
                AND COALESCE(earlier.tg_topic_id,0)=COALESCE(candidate.tg_topic_id,0)
                AND earlier.status IN ('pending','sending') AND earlier.id<candidate.id
+               AND (candidate.lane = 'recall' OR earlier.lane = candidate.lane)
              ) AND next_retry_at <= ?
              ORDER BY id ASC LIMIT ?",
         )
@@ -1282,6 +1358,97 @@ impl BridgeStore for SqliteStore {
 
     async fn mark_outbox_failed(&self, id: i64, error: &str) -> Result<()> {
         durable::finish(&self.pool, id, Some(error), false).await
+    }
+
+    async fn update_outbox_destination(
+        &self,
+        id: i64,
+        tg_chat_id: i64,
+        tg_topic_id: Option<i64>,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "UPDATE rs_outbox
+             SET tg_chat_id = ?, tg_topic_id = ?, reply_to_tg_msg_id = NULL, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(tg_chat_id)
+        .bind(tg_topic_id)
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_v6_red_packet_state(
+        &self,
+        account: &str,
+        send_id: &str,
+    ) -> Result<Option<String>> {
+        if !self.table_exists("red_packets").await? {
+            return Ok(None);
+        }
+        let key = bridge_core::v6_red_packet_key(account, send_id);
+        let row = sqlx::query("SELECT state, amount, reason FROM red_packets WHERE key = ? LIMIT 1")
+            .bind(&key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| {
+            let state: String = r.try_get("state").unwrap_or_default();
+            let amount: Option<i64> = r.try_get("amount").ok();
+            let reason: Option<String> = r.try_get("reason").ok();
+            serde_json::json!({
+                "state": state,
+                "amount": amount,
+                "reason": reason,
+            })
+            .to_string()
+        }))
+    }
+
+    async fn upsert_v6_red_packet_state(
+        &self,
+        account: &str,
+        send_id: &str,
+        conversation: &str,
+        remote_id: &str,
+        owner: i64,
+        state: &str,
+        amount_fen: Option<i64>,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        if !self.table_exists("red_packets").await? {
+            return Ok(());
+        }
+        let key = bridge_core::v6_red_packet_key(account, send_id);
+        let token = &key[..32.min(key.len())];
+        let now_ms = Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO red_packets (key, token, account, owner, conversation, remoteId, xml, state, amount, reason, updatedAt)
+             VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET
+                owner = CASE WHEN excluded.owner > 0 THEN excluded.owner ELSE red_packets.owner END,
+                remoteId = CASE WHEN excluded.remoteId <> '' THEN excluded.remoteId ELSE red_packets.remoteId END,
+                state = excluded.state,
+                amount = COALESCE(excluded.amount, red_packets.amount),
+                reason = COALESCE(excluded.reason, red_packets.reason),
+                xml = NULL,
+                updatedAt = excluded.updatedAt",
+        )
+        .bind(&key)
+        .bind(token)
+        .bind(account)
+        .bind(owner)
+        .bind(conversation)
+        .bind(remote_id)
+        .bind(state)
+        .bind(amount_fen)
+        .bind(reason)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn load_mtproto_session(&self, role: &str) -> Result<Option<String>> {
@@ -1381,21 +1548,26 @@ impl BridgeStore for SqliteStore {
             .fetch_optional(&self.pool)
             .await?;
             if let Some(id) = existing {
-                let _ = sqlx::query(
+                if let Err(err) = sqlx::query(
                     "UPDATE official_account_forum SET \"chatId\" = ?, \"creationStatus\" = ? WHERE id = ?",
                 )
                 .bind(chat_id)
                 .bind(status)
                 .bind(id)
                 .execute(&self.pool)
-                .await;
-            } else if chat_id < 0 {
-                let _ = sqlx::query(
-                    "INSERT INTO official_account_forum (\"chatId\", \"creationStatus\") VALUES (?, 'ready')",
+                .await
+                {
+                    tracing::warn!(%err, "failed to update official_account_forum");
+                }
+            } else if chat_id < 0
+                && let Err(err) = sqlx::query(
+                    "INSERT INTO official_account_forum (id, \"chatId\", \"creationStatus\") VALUES (1, ?, 'ready')",
                 )
                 .bind(chat_id)
                 .execute(&self.pool)
-                .await;
+                .await
+            {
+                tracing::warn!(%err, "failed to insert official_account_forum");
             }
         }
         if self.table_exists("chat_forum").await? {
@@ -1405,26 +1577,46 @@ impl BridgeStore for SqliteStore {
             .fetch_optional(&self.pool)
             .await?;
             if existing.is_some() {
-                let _ = sqlx::query(
+                if let Err(err) = sqlx::query(
                     "UPDATE chat_forum SET \"chatId\" = ?, \"creationStatus\" = ? WHERE category = 'official'",
                 )
                 .bind(chat_id)
                 .bind(status)
                 .execute(&self.pool)
-                .await;
+                .await
+                {
+                    tracing::warn!(%err, "failed to update chat_forum official");
+                }
             } else if chat_id < 0 {
-                let _ = sqlx::query(
-                    "INSERT INTO chat_forum (category, \"chatId\", \"creationStatus\") VALUES ('official', ?, 'ready')",
-                )
-                .bind(chat_id)
-                .execute(&self.pool)
-                .await;
+                let has_title = self.has_field("chat_forum", "title").await.unwrap_or(false);
+                let res = if has_title {
+                    sqlx::query(
+                        "INSERT INTO chat_forum (category, \"chatId\", title, \"creationStatus\") VALUES ('official', ?, 'WeChat', 'ready')",
+                    )
+                    .bind(chat_id)
+                    .execute(&self.pool)
+                    .await
+                } else {
+                    sqlx::query(
+                        "INSERT INTO chat_forum (category, \"chatId\", \"creationStatus\") VALUES ('official', ?, 'ready')",
+                    )
+                    .bind(chat_id)
+                    .execute(&self.pool)
+                    .await
+                };
+                if let Err(err) = res {
+                    tracing::warn!(%err, "failed to insert chat_forum official");
+                }
             }
         }
         Ok(())
     }
 
     async fn is_official_topic_wxid(&self, wxid: &str) -> Result<bool> {
+        let kv_key = format!("active-topic:{wxid}");
+        if self.get_kv(&kv_key).await?.as_deref() == Some("official") {
+            return Ok(true);
+        }
         if !self.table_exists("official_account_topic").await? {
             return Ok(false);
         }
@@ -1440,37 +1632,14 @@ impl BridgeStore for SqliteStore {
     async fn upsert_official_topic(
         &self,
         wxid: &str,
-        chat_id: i64,
-        thread_id: i64,
-        name: &str,
+        _chat_id: i64,
+        _thread_id: i64,
+        _name: &str,
     ) -> Result<()> {
-        if !self.table_exists("official_account_topic").await? {
-            return Ok(());
-        }
-        let random_id = format!("{:016x}", {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            format!("{wxid}:{chat_id}:{thread_id}").hash(&mut h);
-            h.finish()
-        });
-        let _ = sqlx::query(
-            r#"INSERT INTO official_account_topic
-               ("wxId","chatId","threadId",name,"isReceive","isForwardOthers",status,"randomId")
-               VALUES (?,?,?,?,1,0,'ready',?)
-               ON CONFLICT("wxId") DO UPDATE SET
-                 "chatId" = excluded."chatId",
-                 "threadId" = excluded."threadId",
-                 name = excluded.name,
-                 status = 'ready'"#,
-        )
-        .bind(wxid)
-        .bind(chat_id)
-        .bind(thread_id)
-        .bind(name)
-        .bind(random_id)
-        .execute(&self.pool)
-        .await;
-        Ok(())
+        // Record official topic category in Rust-owned `app_kv` (`active-topic:{wxid}`) without
+        // mutating v6-owned `official_account_topic` (matching `postgres.rs` so `rs -> v6` handoff
+        // and `switch_state.py` remain authoritative and clean).
+        self.set_kv(&format!("active-topic:{wxid}"), "official").await
     }
 
     async fn list_inbox_conversations(
@@ -1635,6 +1804,14 @@ impl BridgeStore for SqliteStore {
         durable::reserve(&self.pool, request_id, fingerprint).await
     }
 
+    async fn peek_send_reservation(
+        &self,
+        request_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<SendReservation>> {
+        durable::peek_reservation(&self.pool, request_id, fingerprint).await
+    }
+
     async fn complete_send(&self, request_id: &str, response: &str) -> Result<()> {
         durable::complete(&self.pool, request_id, response).await
     }
@@ -1660,6 +1837,9 @@ impl BridgeStore for SqliteStore {
     async fn prune_outbox(&self, before_ts: i64) -> Result<u64> {
         durable::prune_outbox(&self.pool, before_ts).await
     }
+    async fn prune_links_and_reservations(&self, before_ts: i64) -> Result<u64> {
+        durable::prune_links_and_reservations(&self.pool, before_ts).await
+    }
 
     async fn referenced_attachment_ids(&self) -> Result<std::collections::HashSet<String>> {
         durable::referenced_attachments(&self.pool).await
@@ -1667,10 +1847,28 @@ impl BridgeStore for SqliteStore {
 
     async fn get_unsynced_counts(&self) -> Result<Vec<(String, i64)>> {
         Ok(sqlx::query_as(
-            "SELECT wxid, COUNT(*) FROM inbox
-             WHERE COALESCE(hidden,0) = 0
+            "SELECT wxid, COUNT(DISTINCT COALESCE(NULLIF(remoteid, ''), 'journal:' || CAST(id AS TEXT)))
+             FROM inbox
+             WHERE COALESCE(hidden, 0) = 0
                AND COALESCE(revokestatus, 'none') <> 'revoked'
-               AND telegramstatus IN ('failed','unknown')
+               AND COALESCE(telegramtracked, 0) = 1
+               -- Include 'unknown' per `durable.rs` delivery-safety contract (uncertain sends need deliberate retry).
+               AND (
+                   telegramstatus IN ('syncing', 'failed', 'unknown')
+                   OR (
+                       telegramstatus = 'pending'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM rs_outbox o
+                           WHERE o.wx_conversation_id = inbox.wxid
+                             AND (
+                                 o.wx_msg_id = inbox.remoteid
+                                 OR (inbox.remoteid IS NULL AND o.wx_msg_id = 'webui_' || CAST(inbox.id AS TEXT))
+                             )
+                             AND o.status IN ('pending', 'sending')
+                       )
+                   )
+               )
+               AND (direction = 'incoming' OR status = 'submitted')
              GROUP BY wxid",
         )
         .fetch_all(&self.pool)

@@ -113,7 +113,7 @@ pub fn prepare_static_sticker_png(raw: &[u8]) -> Option<Vec<u8>> {
     if w == 0 || h == 0 || (w as u64) * (h as u64) > 40_000_000 {
         return None;
     }
-    if w.max(h) / w.min(h) > 20 {
+    if w.max(h) > w.min(h).saturating_mul(20) {
         return None;
     }
     let resized = if w > 1280 || h > 1280 {
@@ -155,15 +155,51 @@ pub fn convert_image_to_png(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Resizes an image to fit within 1280x1280 and encodes it as JPEG (q=82) for inline Telegram rich cards.
+/// Normalizes an avatar image into a crisp 96×96 PNG for WebUI avatar caching (`v6:avatars.ts`).
+pub fn normalize_avatar_96_png(raw: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(raw).context("failed to decode avatar image")?;
+    let resized = img.resize_to_fill(96, 96, FilterType::Triangle).to_rgba8();
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out).write_image(
+        resized.as_raw(),
+        resized.width(),
+        resized.height(),
+        ColorType::Rgba8.into(),
+    )?;
+    Ok(out)
+}
+
+fn flatten_rgba_to_rgb(img: &image::DynamicImage, bg: [u8; 3]) -> image::RgbImage {
+    let rgba = img.to_rgba8();
+    let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let a = u16::from(px[3]);
+        let inv = 255u16 - a;
+        let r = ((u16::from(px[0]) * a + u16::from(bg[0]) * inv) / 255) as u8;
+        let g = ((u16::from(px[1]) * a + u16::from(bg[1]) * inv) / 255) as u8;
+        let b = ((u16::from(px[2]) * a + u16::from(bg[2]) * inv) / 255) as u8;
+        rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+    }
+    rgb
+}
+
+/// Resizes an image to fit within 1280×1280, composites transparency onto solid `#FFFFFF`
+/// (preventing black backgrounds on transparent emojis/covers), and encodes JPEG (q=82).
 pub fn prepare_record_preview_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
+    prepare_record_preview_jpeg_bounded(raw, 1280)
+}
+
+/// Resizes an image to fit within `max_dim×max_dim` (e.g. `512` for emoji, `1280` for photo),
+/// flattening alpha onto `#FFFFFF` before JPEG encoding.
+pub fn prepare_record_preview_jpeg_bounded(raw: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     let img = image::load_from_memory(raw).context("failed to decode preview image")?;
-    let resized = if img.width() > 1280 || img.height() > 1280 {
-        img.resize(1280, 1280, FilterType::Triangle)
+    let max_dim = max_dim.max(64);
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.resize(max_dim, max_dim, FilterType::Triangle)
     } else {
         img
     };
-    let rgb = resized.to_rgb8();
+    let rgb = flatten_rgba_to_rgb(&resized, [255, 255, 255]);
     let mut out = Cursor::new(Vec::new());
     let mut enc = JpegEncoder::new_with_quality(&mut out, 82);
     enc.encode(
@@ -175,18 +211,41 @@ pub fn prepare_record_preview_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+/// Normalizes a raw video cover frame to ≤1280px RGB JPEG (q=86, `#000000` background)
+/// suitable for Bot API `sendVideo(cover=...)` (`v6:VideoCover.ts`).
+pub fn prepare_video_cover_jpeg(raw: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(raw).ok()?;
+    let resized = if img.width() > 1280 || img.height() > 1280 {
+        img.resize(1280, 1280, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = flatten_rgba_to_rgb(&resized, [0, 0, 0]);
+    let mut out = Cursor::new(Vec::new());
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 86);
+    enc.encode(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        ColorType::Rgb8.into(),
+    )
+    .ok()?;
+    let bytes = out.into_inner();
+    (!bytes.is_empty()).then_some(bytes)
+}
+
 /// Normalizes a downloaded WeChat avatar into a clean RGB JPEG suitable for Telegram `EditChatPhoto`
-/// (ensures dimensions are within Telegram's 160..=640px safe range).
+/// (ensures dimensions are within Telegram's 160..=640px safe range without distorting aspect ratio).
 pub fn prepare_group_avatar_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
     let img = image::load_from_memory(raw).context("failed to decode avatar image")?;
     let resized = if img.width() > 640 || img.height() > 640 {
         img.resize(640, 640, FilterType::Triangle)
     } else if img.width() < 160 || img.height() < 160 {
-        img.resize_exact(320, 320, FilterType::Triangle)
+        img.resize_to_fill(320, 320, FilterType::Triangle)
     } else {
         img
     };
-    let rgb = resized.to_rgb8();
+    let rgb = flatten_rgba_to_rgb(&resized, [255, 255, 255]);
     let mut out = Cursor::new(Vec::new());
     let mut enc = JpegEncoder::new_with_quality(&mut out, 90);
     enc.encode(
@@ -278,15 +337,68 @@ pub fn prepare_profile_header_banner_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
-/// Upgrades a WeChat `wx.qlogo.cn` thumbnail avatar URL (`/132`, `/96`, `/64`, `/46`) to `/0`
-/// for full-resolution Telegram group photos (parity with `origin/v6:largeGroupAvatarURL`).
+/// Validates that an avatar URL points to an allowlisted WeChat/Tencent avatar CDN host
+/// without embedded credentials or non-standard ports (`v6:GroupAvatar.ts`).
+pub fn allowed_avatar_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let after_scheme = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return false;
+    }
+    authority == "wx.qlogo.cn"
+        || authority == "thirdwx.qlogo.cn"
+        || authority.ends_with(".qlogo.cn")
+        || authority.ends_with(".qpic.cn")
+        || authority.ends_with(".weixin.qq.com")
+}
+
+/// Upgrades a WeChat `*.qlogo.cn` thumbnail avatar URL (`/132`, `/96`, `/64`, `/46`) on
+/// `/mmhead`, `/mmcrhead`, or `/mmopen` paths to `/0` for full-resolution Telegram group photos
+/// (parity with `origin/v6:largeGroupAvatarURL`).
 pub fn large_wechat_avatar_url(url: &str) -> String {
     let trimmed = url.trim();
-    if trimmed.contains("qlogo.cn/") {
-        for suffix in ["/132", "/96", "/64", "/46"] {
-            if let Some(prefix) = trimmed.strip_suffix(suffix) {
-                return format!("{prefix}/0");
-            }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some((scheme_end, after_scheme)) = lower
+        .strip_prefix("https://")
+        .map(|r| (8usize, r))
+        .or_else(|| lower.strip_prefix("http://").map(|r| (7usize, r)))
+    else {
+        return trimmed.to_string();
+    };
+    let Some(slash_rel) = after_scheme.find('/') else {
+        return trimmed.to_string();
+    };
+    let host = &after_scheme[..slash_rel];
+    if host.contains('@') || host.contains(':') || !(host == "qlogo.cn" || host.ends_with(".qlogo.cn")) {
+        return trimmed.to_string();
+    }
+    let path_start = scheme_end + slash_rel;
+    let tail = &trimmed[path_start..];
+    let (path, rest) = match tail.find(['?', '#']) {
+        Some(idx) => (&tail[..idx], &tail[idx..]),
+        None => (tail, ""),
+    };
+    let lower_path = path.to_ascii_lowercase();
+    if !(lower_path.starts_with("/mmhead/")
+        || lower_path.starts_with("/mmcrhead/")
+        || lower_path.starts_with("/mmopen/"))
+    {
+        return trimmed.to_string();
+    }
+    for suffix in ["/132", "/96", "/64", "/46"] {
+        if let Some(prefix) = path.strip_suffix(suffix) {
+            return format!("{}{prefix}/0{rest}", &trimmed[..path_start]);
         }
     }
     trimmed.to_string()
@@ -327,7 +439,7 @@ pub fn compute_avatar_dhash(raw: &[u8]) -> Result<String> {
 }
 
 /// Returns true when two avatar images are visually equivalent (matching `v6:sameGroupAvatar`:
-/// dHash Hamming distance <= 8 or 16x16 grayscale mean absolute difference <= 12).
+/// dHash Hamming distance <= 8 AND/OR 32x32 RGB tile MAD <= 12 & RMSE <= 18).
 pub fn avatars_similar(a_raw: &[u8], b_raw: &[u8]) -> bool {
     if a_raw == b_raw {
         return true;
@@ -335,20 +447,28 @@ pub fn avatars_similar(a_raw: &[u8], b_raw: &[u8]) -> bool {
     let (Ok(ia), Ok(ib)) = (image::load_from_memory(a_raw), image::load_from_memory(b_raw)) else {
         return false;
     };
+    let ra = flatten_rgba_to_rgb(&ia.resize_to_fill(32, 32, FilterType::Triangle), [255, 255, 255]);
+    let rb = flatten_rgba_to_rgb(&ib.resize_to_fill(32, 32, FilterType::Triangle), [255, 255, 255]);
+    let n = ra.as_raw().len() as f64;
+    let mut sum_abs = 0u64;
+    let mut sum_sq = 0u64;
+    for (&x, &y) in ra.as_raw().iter().zip(rb.as_raw().iter()) {
+        let d = u64::from(x.abs_diff(y));
+        sum_abs += d;
+        sum_sq += d * d;
+    }
+    let mad = (sum_abs as f64) / n;
+    let rmse = ((sum_sq as f64) / n).sqrt();
+    if mad <= 12.0 && rmse <= 18.0 {
+        return true;
+    }
     if let (Ok(ha), Ok(hb)) = (compute_avatar_dhash(a_raw), compute_avatar_dhash(b_raw))
-        && dhash_distance(&ha, &hb).is_some_and(|d| d <= 8)
+        && dhash_distance(&ha, &hb).is_some_and(|d| d <= 6)
+        && mad <= 18.0
     {
         return true;
     }
-    let ga = flatten_to_luma(&ia, 16, 16);
-    let gb = flatten_to_luma(&ib, 16, 16);
-    let total_diff: u64 = ga
-        .as_raw()
-        .iter()
-        .zip(gb.as_raw().iter())
-        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
-        .sum();
-    (total_diff / 256) <= 12
+    false
 }
 
 /// Returns the Hamming distance between two 16-hex-char dHashes.
@@ -677,7 +797,8 @@ impl MediaConverter {
         res
     }
 
-    /// Probes `(width, height, duration_sec)` of a video file on disk via `ffmpeg -i` stderr parsing.
+    /// Probes `(display_width, display_height, duration_sec)` of a video file on disk via
+    /// `ffmpeg -i` stderr parsing, swapping `w`/`h` on ±90°/270° rotation metadata (`v6` parity).
     pub async fn probe_video_info_from_file(&self, file: &Path) -> Option<(u32, u32, Option<u32>)> {
         let output = tokio::time::timeout(
             Duration::from_secs(10),
@@ -691,31 +812,67 @@ impl MediaConverter {
         .ok()
         .and_then(|r| r.ok())?;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let dur_sec = stderr.find("Duration:").and_then(|idx| {
-            let rest = stderr[idx + "Duration:".len()..].trim_start();
-            let token = rest.split([',', ' ', '\r', '\n']).next()?;
-            let mut parts = token.split(':');
-            let h: f64 = parts.next()?.parse().ok()?;
-            let m: f64 = parts.next()?.parse().ok()?;
-            let s: f64 = parts.next()?.parse().ok()?;
-            let total = (h * 3600.0 + m * 60.0 + s).round() as u32;
-            (total > 0).then_some(total)
-        });
-        for line in stderr.lines() {
-            if !line.contains("Video:") {
-                continue;
-            }
-            for token in line.split([',', ' ', '(', ')']) {
-                if let Some((ws, hs)) = token.split_once('x')
-                    && let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>())
-                    && (16..=8192).contains(&w)
-                    && (16..=8192).contains(&h)
-                {
-                    return Some((w, h, dur_sec));
-                }
+        parse_ffmpeg_video_info(&stderr)
+    }
+
+    /// Extracts an HD cover JPEG (≤1280px, q=86, `#000000` bg) seeking `0.5s` (fallback `0s`)
+    /// from a video file on disk, skipping files > 60 MiB (`v6:VideoCover.ts`).
+    pub async fn extract_video_cover_jpeg_from_file(&self, input: &Path) -> Result<Vec<u8>> {
+        if tokio::fs::metadata(input)
+            .await
+            .is_ok_and(|m| m.len() > 60 * 1024 * 1024)
+        {
+            bail!("video exceeds 60 MiB cover extraction limit");
+        }
+        let dir = temp_job_dir()?;
+        let output = dir.join("cover.jpg");
+        let mut raw = Vec::new();
+        for seek in ["0.5", "0"] {
+            let status = tokio::time::timeout(
+                Duration::from_secs(20),
+                Command::new(&self.ffmpeg_bin)
+                    .kill_on_drop(true)
+                    .args(["-y", "-loglevel", "error", "-ss", seek, "-i"])
+                    .arg(input)
+                    .args([
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=1280:1280:force_original_aspect_ratio=decrease",
+                        "-q:v",
+                        "3",
+                    ])
+                    .arg(&output)
+                    .status(),
+            )
+            .await
+            .context("ffmpeg video cover timed out")??;
+            if status.success()
+                && let Ok(bytes) = tokio::fs::read(&output).await
+                && !bytes.is_empty()
+            {
+                raw = bytes;
+                break;
             }
         }
-        None
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        if raw.is_empty() {
+            bail!("ffmpeg video cover produced empty output");
+        }
+        prepare_video_cover_jpeg(&raw).ok_or_else(|| anyhow::anyhow!("invalid cover image"))
+    }
+
+    /// Extracts an HD cover JPEG (≤1280px, q=86) seeking `0.5s` (fallback `0s`) from video bytes.
+    pub async fn extract_video_cover_jpeg(&self, video_bytes: &[u8]) -> Result<Vec<u8>> {
+        if video_bytes.len() > 60 * 1024 * 1024 {
+            bail!("video exceeds 60 MiB cover extraction limit");
+        }
+        let dir = temp_job_dir()?;
+        let input = dir.join("in.mp4");
+        tokio::fs::write(&input, video_bytes).await?;
+        let res = self.extract_video_cover_jpeg_from_file(&input).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        res
     }
 
     /// Extracts a first-frame JPEG thumbnail from a video buffer.
@@ -789,7 +946,8 @@ impl MediaConverter {
         (total_ms > 0).then_some(total_ms)
     }
 
-    /// Probes `(width, height, duration_sec)` of a video buffer via `ffmpeg -i` stderr parsing.
+    /// Probes `(display_width, display_height, duration_sec)` of a video buffer via `ffmpeg -i`
+    /// stderr parsing, honoring ±90°/270° rotation displaymatrix metadata.
     pub async fn probe_video_info(&self, bytes: &[u8]) -> Option<(u32, u32, Option<u32>)> {
         let dir = temp_job_dir().ok()?;
         let file = dir.join("probe.mp4");
@@ -797,45 +955,9 @@ impl MediaConverter {
             let _ = tokio::fs::remove_dir_all(&dir).await;
             return None;
         }
-        let output = tokio::time::timeout(
-            Duration::from_secs(10),
-            Command::new(&self.ffmpeg_bin)
-                .kill_on_drop(true)
-                .args(["-hide_banner", "-i"])
-                .arg(&file)
-                .output(),
-        )
-        .await
-        .ok()
-        .and_then(|r| r.ok());
+        let res = self.probe_video_info_from_file(&file).await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
-        let output = output?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let dur_sec = stderr.find("Duration:").and_then(|idx| {
-            let rest = stderr[idx + "Duration:".len()..].trim_start();
-            let token = rest.split([',', ' ', '\r', '\n']).next()?;
-            let mut parts = token.split(':');
-            let h: f64 = parts.next()?.parse().ok()?;
-            let m: f64 = parts.next()?.parse().ok()?;
-            let s: f64 = parts.next()?.parse().ok()?;
-            let total = (h * 3600.0 + m * 60.0 + s).round() as u32;
-            (total > 0).then_some(total)
-        });
-        for line in stderr.lines() {
-            if !line.contains("Video:") {
-                continue;
-            }
-            for token in line.split([',', ' ', '(', ')']) {
-                if let Some((ws, hs)) = token.split_once('x')
-                    && let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>())
-                    && (16..=8192).contains(&w)
-                    && (16..=8192).contains(&h)
-                {
-                    return Some((w, h, dur_sec));
-                }
-            }
-        }
-        None
+        res
     }
 
     /// Converts an animated WebP WeChat sticker into a Telegram-playable GIF while
@@ -895,6 +1017,71 @@ impl MediaConverter {
     }
 }
 
+fn parse_ffmpeg_video_info(stderr: &str) -> Option<(u32, u32, Option<u32>)> {
+    let dur_sec = stderr.find("Duration:").and_then(|idx| {
+        let rest = stderr[idx + "Duration:".len()..].trim_start();
+        let token = rest.split([',', ' ', '\r', '\n']).next()?;
+        let mut parts = token.split(':');
+        let h: f64 = parts.next()?.parse().ok()?;
+        let m: f64 = parts.next()?.parse().ok()?;
+        let s: f64 = parts.next()?.parse().ok()?;
+        let total = (h * 3600.0 + m * 60.0 + s).round() as u32;
+        (total > 0).then_some(total)
+    });
+    let mut dims: Option<(u32, u32)> = None;
+    let mut in_video_stream = false;
+    let mut rotated_90 = false;
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Stream #") {
+            if dims.is_some() {
+                in_video_stream = false;
+            }
+            if line.contains("Video:") && dims.is_none() {
+                in_video_stream = true;
+                for token in line.split([',', ' ', '(', ')']) {
+                    if let Some((ws, hs)) = token.split_once('x')
+                        && let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>())
+                        && (16..=8192).contains(&w)
+                        && (16..=8192).contains(&h)
+                    {
+                        dims = Some((w, h));
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if in_video_stream {
+            let lower = trimmed.to_ascii_lowercase();
+            if let Some(after) = lower.split("rotation of ").nth(1) {
+                let deg_tok = after.split_whitespace().next().unwrap_or("");
+                if let Ok(deg) = deg_tok.parse::<f64>() {
+                    let norm = ((deg.round() as i32).rem_euclid(360)) as u32;
+                    if norm == 90 || norm == 270 {
+                        rotated_90 = true;
+                    }
+                }
+            } else if lower.starts_with("rotate")
+                && let Some((_, val)) = lower.split_once(':')
+                && let Ok(deg) = val.trim().parse::<i32>()
+            {
+                let norm = deg.rem_euclid(360);
+                if norm == 90 || norm == 270 {
+                    rotated_90 = true;
+                }
+            }
+        }
+    }
+    dims.map(|(w, h)| {
+        if rotated_90 {
+            (h, w, dur_sec)
+        } else {
+            (w, h, dur_sec)
+        }
+    })
+}
+
 /// Resizes a cover/thumbnail image into a Telegram-compliant ≤320px RGB JPEG (≤200 KiB).
 pub fn prepare_video_thumb_jpeg(raw: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(raw).ok()?;
@@ -903,7 +1090,7 @@ pub fn prepare_video_thumb_jpeg(raw: &[u8]) -> Option<Vec<u8>> {
     } else {
         img
     };
-    let rgb = resized.to_rgb8();
+    let rgb = flatten_rgba_to_rgb(&resized, [0, 0, 0]);
     for quality in [80u8, 65, 50] {
         let mut out = Cursor::new(Vec::new());
         let mut enc = JpegEncoder::new_with_quality(&mut out, quality);

@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing, contextmanager
 
 MAIN = "db/wx2tg.db"
@@ -356,6 +357,37 @@ def snapshot(db, path, alias):
     db.execute(f"ATTACH DATABASE ? AS {alias}", (path.resolve().as_uri()+"?mode=ro&immutable=1",))
 
 
+def clone_table_with_schema(db, src, table):
+    """Clone a SQLite table preserving PRIMARY KEY, UNIQUE constraints, and secondary indexes."""
+    row = db.execute(
+        f"SELECT sql FROM {src}.sqlite_master WHERE type='table' AND name=?",
+        (table,),
+    ).fetchone()
+    db.execute(f'DROP TABLE IF EXISTS main."{table}"')
+    if not row or not row[0]:
+        return
+    ddl = row[0]
+    m = re.match(r"^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[^\s(]+)", ddl, re.IGNORECASE)
+    if m:
+        ddl = f'CREATE TABLE main."{table}"' + ddl[m.end():]
+    db.execute(ddl)
+    db.execute(f'INSERT INTO main."{table}" SELECT * FROM {src}."{table}"')
+    for (idx_sql,) in db.execute(
+        f"SELECT sql FROM {src}.sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",
+        (table,),
+    ).fetchall():
+        im = re.match(
+            r"^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:\"([^\"]+)\"|`([^`]+)`|\[([^\]]+)\]|([^\s]+))",
+            idx_sql,
+            re.IGNORECASE,
+        )
+        if im:
+            uniq = im.group(1) or ""
+            idx_name = next(g for g in im.groups()[1:] if g)
+            rewritten = f'CREATE {uniq}INDEX IF NOT EXISTS main."{idx_name}"' + idx_sql[im.end():]
+            db.execute(rewritten)
+
+
 def refresh(root, expected):
     """Apply a new v6 generation, keeping Rust-only sessions, receipts and journals."""
     with closing(sqlite3.connect(root/RS, uri=True)) as db, db:
@@ -367,26 +399,25 @@ def refresh(root, expected):
                 overwrite_projection(db,table,"v")
         for table in (*LEGACY, "media", "transcript_media", "telegram_recalls"):
             src = "v" if table in LEGACY else "w"
-            db.execute(f'DROP TABLE IF EXISTS main."{table}"')
             if exists(db,table,src):
-                db.execute(f'CREATE TABLE main."{table}" AS SELECT * FROM {src}."{table}"')
+                clone_table_with_schema(db, src, table)
+            else:
+                db.execute(f'DROP TABLE IF EXISTS main."{table}"')
         if exists(db, "message"):
-            db.execute("CREATE INDEX main.idx_v6_wx ON message(wxMsgId)")
-            db.execute("CREATE INDEX main.idx_v6_tg ON message(chatId,tgBotMsgId)")
+            db.execute("CREATE INDEX IF NOT EXISTS main.idx_v6_wx ON message(wxMsgId)")
+            db.execute("CREATE INDEX IF NOT EXISTS main.idx_v6_tg ON message(chatId,tgBotMsgId)")
         overwrite_projection(db, "inbox", "w")
         for alias,filename,table in (("jobs",JOBS,"outbox"),("packets","db/red-packets.db","red_packets"),
                                      ("transfers_db","db/transfers.db","transfers")):
             if (root/filename).is_file():
                 snapshot(db,root/filename,alias)
                 if exists(db,table,alias):
-                    db.execute(f'DROP TABLE IF EXISTS main."{table}"')
-                    db.execute(f'CREATE TABLE main."{table}" AS SELECT * FROM {alias}."{table}"')
+                    clone_table_with_schema(db, alias, table)
         if (root/"db/moments.db").is_file():
             snapshot(db,root/"db/moments.db","m")
             for table in ("moments_contacts","moments_daily","moments_posts"):
                 if exists(db,table,"m"):
-                    db.execute(f'DROP TABLE IF EXISTS main."{table}"')
-                    db.execute(f'CREATE TABLE main."{table}" AS SELECT * FROM m."{table}"')
+                    clone_table_with_schema(db, "m", table)
             db.execute("""DELETE FROM app_kv WHERE key LIKE 'moments-daily:%' OR key LIKE 'moments:%'
                        OR key LIKE 'moments-imported:%' OR key LIKE 'moments-cursor:%' OR key LIKE 'moments-daily-cursor:%'""")
         # Retire every previously active route that vanished, including explicit
@@ -424,15 +455,21 @@ def refresh(root, expected):
                         continue
                     if not isinstance(parsed_ml, list):
                         continue
+                    db.execute("DELETE FROM room_members WHERE chatroom_id=?", (r_id,))
                     for m in parsed_ml:
                         if not isinstance(m, dict):
                             continue
-                        m_id = str(m.get("userName") or m.get("wxid") or "").strip()
+                        m_id = str(m.get("UserName") or m.get("userName") or m.get("wxid") or "").strip()
                         if not m_id:
                             continue
                         db.execute(
-                            "INSERT OR IGNORE INTO room_members(chatroom_id,wxid,nickname,display_name) VALUES(?,?,?,?)",
-                            (r_id, m_id, str(m.get("nickName") or ""), str(m.get("displayName") or "")),
+                            "INSERT OR REPLACE INTO room_members(chatroom_id,wxid,nickname,display_name) VALUES(?,?,?,?)",
+                            (
+                                r_id,
+                                m_id,
+                                str(m.get("NickName") or m.get("nickName") or ""),
+                                str(m.get("DisplayName") or m.get("displayName") or ""),
+                            ),
                         )
 
 def put(db, table, keys, values):
@@ -494,19 +531,34 @@ def export_routes(db, expected, mode):
             category=scalar(db,"SELECT category FROM chat_forum WHERE chatId=?",(chat,))
         if not category:
             category=scalar(db,"SELECT SUBSTR(key,7) FROM rs.app_kv WHERE key LIKE 'forum:%' AND value=?",(str(chat),))
+        if not category and scalar(db,"SELECT 1 FROM rs.app_kv WHERE key='official_forum_chat_id' AND value=?",(str(chat),)):
+            category="official"
+        if not category and exists(db,"official_account_forum") and scalar(db,"SELECT 1 FROM official_account_forum WHERE chatId=?",(chat,)):
+            category="official"
         if not category and mode in ("unified","official_only"):
             category="unified" if mode=="unified" else "official"
         require(category in ("room","contact","official","unified"), "missing topic category")
         require(mode!="official_only" or category=="official","incompatible official_only topic")
         existing_forum = scalar(db,"SELECT chatId FROM chat_forum WHERE category=?",(category,))
         if existing_forum not in (None, chat):
-            # Allow adopting a Rust-rebuilt forum when Rust recorded `forum:{category}` = chat
+            # Allow adopting a Rust-rebuilt forum when Rust recorded `forum:{category}` (or `official_forum_chat_id`) = chat
             # and no active Rust binding still targets the old deleted forum chatId.
             rs_forum = scalar(db,"SELECT value FROM rs.app_kv WHERE key=?",("forum:"+category,))
+            rs_oa_forum = scalar(db,"SELECT value FROM rs.app_kv WHERE key='official_forum_chat_id'") if category=="official" else None
             old_in_use = scalar(db,"SELECT 1 FROM rs.bindings WHERE tg_chat_id=?",(existing_forum,))
-            require(rs_forum == str(chat) and not old_in_use,
+            require((rs_forum == str(chat) or rs_oa_forum == str(chat)) and not old_in_use,
                     "v6 forum category already belongs to another destination")
         put(db,"chat_forum",{"category":category},{"chatId":chat,"creationStatus":"ready"})
+        if category == "official" and exists(db,"official_account_forum"):
+            oa_cols = cols(db,"official_account_forum")
+            oa_vals = {"chatId": chat}
+            if "creationstatus" in oa_cols:
+                oa_vals["creationStatus"] = "ready"
+            if "id" in oa_cols:
+                put(db,"official_account_forum",{"id":1},oa_vals)
+            else:
+                db.execute("DELETE FROM official_account_forum")
+                put(db,"official_account_forum",{"chatId":chat},oa_vals)
         if not same:
             common.update(randomId=str(secrets.randbelow(2**63-1)+1))
             if old.get(wx) and not old[wx][1]:
@@ -655,9 +707,177 @@ def export_revoke_info(db):
         origin["CreateTime"]=seconds(origin.get("CreateTime") or receipt.get("createTime") or stamp)
         db.execute("UPDATE inbox SET source=? WHERE id=?",(json.dumps(origin,ensure_ascii=False),ident))
 
+def export_stickers(root):
+    with closing(ro(root/RS)) as src:
+        rows = src.execute("SELECT key, value FROM app_kv WHERE key LIKE 'stickers:%'").fetchall()
+        if not rows:
+            return
+        bot_id = scalar(src, "SELECT botId FROM configuration ORDER BY id LIMIT 1") or 0
+        owner_id = scalar(src, "SELECT chatId FROM configuration ORDER BY id LIMIT 1") or 0
+    if bot_id <= 0 or owner_id <= 0:
+        return
+    target = root / "telegram-sticker-collection.json"
+    existing = {}
+    if target.is_file():
+        try:
+            existing = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = {}
+    if not isinstance(existing, dict):
+        existing = {}
+    items = existing.get("items")
+    if not isinstance(items, dict):
+        items = {}
+        existing["items"] = items
+    existing.setdefault("version", 1)
+    prefix = f"{bot_id}:{owner_id}:"
+    changed = False
+    for key, raw in rows:
+        try:
+            payload = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        entries = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(entries, dict):
+            continue
+        set_name = payload.get("set_name") or payload.get("setName") or ""
+        for digest, item in entries.items():
+            full_key = digest if ":" in digest else prefix + digest
+            if full_key not in items and isinstance(item, dict):
+                items[full_key] = {
+                    "status": item.get("status") or "added",
+                    "setName": item.get("set_name") or item.get("setName") or set_name,
+                    "addedAt": item.get("added_at") or item.get("addedAt") or int(time.time() * 1000),
+                }
+                changed = True
+    if changed:
+        target.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def export_red_packets(root):
+    entries = {}
+    with closing(ro(root/RS)) as src:
+        account = scalar(src, "SELECT value FROM app_kv WHERE key='account-owner'") or scalar(src, "SELECT value FROM app_kv WHERE key='v6-wxid'") or ""
+        owner_id = 0
+        if exists(src, "configuration"):
+            cfg_owner = scalar(src, 'SELECT "chatId" FROM configuration ORDER BY id ASC LIMIT 1')
+            if cfg_owner:
+                try:
+                    owner_id = int(cfg_owner)
+                except (ValueError, TypeError):
+                    owner_id = 0
+        if exists(src, "red_packets"):
+            rp_src_cols = cols(src, "red_packets")
+            if {"key", "account", "state"}.issubset(rp_src_cols):
+                for r in src.execute(
+                    'SELECT key, token, account, owner, conversation, "remoteId", state, amount, reason, "updatedAt" FROM red_packets'
+                ).fetchall():
+                    st = str(r[6] or "").strip()
+                    if st == "opened":
+                        st = "received"
+                    elif st == "opening":
+                        st = "unknown"
+                    if st not in ("received", "unavailable", "unknown"):
+                        continue
+                    entries[str(r[0])] = {
+                        "key": str(r[0]),
+                        "token": str(r[1] or r[0][:32]),
+                        "account": str(r[2] or account),
+                        "owner": int(r[3] or owner_id or 0),
+                        "conversation": str(r[4] or ""),
+                        "remoteId": str(r[5] or ""),
+                        "state": st,
+                        "amount": r[7],
+                        "reason": r[8],
+                        "updatedAt": int(r[9] or int(time.time() * 1000)),
+                    }
+        for key, raw in src.execute("SELECT key, value FROM app_kv WHERE key LIKE 'rp-state:%'").fetchall():
+            parts = key.split(":")
+            send_id = parts[-1].strip() if parts else ""
+            if not send_id:
+                continue
+            try:
+                data = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            st = str(data.get("state") or data.get("status") or "").strip()
+            if st == "opened":
+                st = "received"
+            elif st == "opening":
+                st = "unknown"
+            if st not in ("received", "unavailable", "unknown"):
+                continue
+            acc = str(data.get("account") or (parts[1] if len(parts) >= 3 else "") or account).strip()
+            if not acc:
+                continue
+            v6_key = hashlib.sha256(
+                json.dumps([acc, send_id], separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            amt = data.get("amountFen")
+            if amt is None:
+                amt = data.get("amount")
+            reason = data.get("reason")
+            updated_at = int(data.get("updatedAt") or int(time.time() * 1000))
+            prev = entries.get(v6_key, {})
+            entries[v6_key] = {
+                "key": v6_key,
+                "token": prev.get("token") or v6_key[:32],
+                "account": acc,
+                "owner": int(prev.get("owner") or owner_id or 0),
+                "conversation": str(data.get("conversation") or prev.get("conversation") or ""),
+                "remoteId": str(data.get("remoteId") or prev.get("remoteId") or ""),
+                "state": st,
+                "amount": amt if amt is not None else prev.get("amount"),
+                "reason": reason if reason is not None else prev.get("reason"),
+                "updatedAt": max(updated_at, int(prev.get("updatedAt") or 0)),
+            }
+    if not entries:
+        return
+    target_db = root / "db/red-packets.db"
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(target_db)) as dst, dst:
+        dst.execute("""CREATE TABLE IF NOT EXISTS red_packets (
+            key TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, account TEXT NOT NULL, owner INTEGER NOT NULL,
+            conversation TEXT NOT NULL, remoteId TEXT NOT NULL, xml TEXT, state TEXT NOT NULL,
+            amount INTEGER, reason TEXT, chatId INTEGER, threadId INTEGER, updatedAt INTEGER NOT NULL)""")
+        rp_cols = cols(dst, "red_packets")
+        has_key_schema = {"key", "state"}.issubset(rp_cols)
+        if not has_key_schema:
+            return
+        for item in entries.values():
+            dst.execute(
+                """INSERT INTO red_packets
+                   (key, token, account, owner, conversation, remoteId, xml, state, amount, reason, updatedAt)
+                   VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET
+                       state = excluded.state,
+                       amount = COALESCE(excluded.amount, red_packets.amount),
+                       reason = COALESCE(excluded.reason, red_packets.reason),
+                       xml = NULL,
+                       updatedAt = excluded.updatedAt
+                   WHERE red_packets.state NOT IN ('received')""",
+                (
+                    item["key"],
+                    item["token"],
+                    item["account"],
+                    item["owner"],
+                    item["conversation"],
+                    item["remoteId"],
+                    item["state"],
+                    item["amount"],
+                    item["reason"],
+                    item["updatedAt"],
+                ),
+            )
+
+
 def export(root, expected, mode):
     export_directory(root)
     export_moments(root)
+    export_stickers(root)
+    export_red_packets(root)
     with closing(sqlite3.connect(root/MAIN,uri=True)) as db,db:
         snapshot(db,root/RS,"rs")
         db.execute("BEGIN IMMEDIATE")
@@ -728,6 +948,10 @@ def _switch(source,target,output,mode,helper):
         else:
             export(dst,expected,report["mode"])
         (dst/".rs-switch-staging").unlink()
+        # Remove any stale `.engine-state.json` copied from an auto-handoff directory so target engine honors `.wechat2tg-switch-v1.json`.
+        engine_state_path = dst/".engine-state.json"
+        if engine_state_path.exists():
+            engine_state_path.unlink()
         require(identity(dst,target)[0]==who, "output identity mismatch")
         with closing(ro(dst/(RS if target=="rs" else WEB))) as db:
             count,cursor=db.execute("SELECT COUNT(*),COALESCE(MAX(id),0) FROM inbox").fetchone()

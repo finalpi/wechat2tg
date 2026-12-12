@@ -20,15 +20,33 @@ impl TelegramClient {
         photos: Vec<Vec<u8>>,
         opts: &SendOptions,
     ) -> Result<Vec<TgMessage>, TelegramError> {
+        self.send_photo_album_with_caption(chat, photos, None, opts)
+            .await
+    }
+
+    pub async fn send_photo_album_with_caption(
+        &self,
+        chat: i64,
+        photos: Vec<Vec<u8>>,
+        caption_html: Option<&str>,
+        opts: &SendOptions,
+    ) -> Result<Vec<TgMessage>, TelegramError> {
         let count = photos.len();
         if count == 1 {
             let image = photos.into_iter().next().expect("one photo");
             return self
-                .send_photo(chat, "photo.jpg", image, None, opts)
+                .send_photo(chat, "photo.jpg", image, caption_html, opts)
                 .await
                 .map(|receipt| vec![receipt]);
         }
-        let inputs = photo_inputs(count)?;
+        let mut inputs = photo_inputs(count)?;
+        if let Some(cap) = caption_html.filter(|s| !s.is_empty())
+            && let Some(first) = inputs.first_mut()
+        {
+            first["caption"] = json!(format_outgoing_text(cap, opts.raw_wechat_content));
+            first["parse_mode"] = json!("HTML");
+            first["show_caption_above_media"] = json!(true);
+        }
         let mut form = Form::new()
             .text("chat_id", chat.to_string())
             .text("media", Value::Array(inputs).to_string());
@@ -41,6 +59,8 @@ impl TelegramClient {
         let album_opts = SendOptions {
             topic_id: opts.topic_id,
             reply_to_message_id: opts.reply_to_message_id,
+            disable_notification: opts.disable_notification,
+            protect_content: opts.protect_content,
             ..Default::default()
         };
         form = apply_media_form_opts(form, None, &album_opts, false);
