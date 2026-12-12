@@ -1,4 +1,4 @@
-# wechat2tg-rs (`wechat2tg-rs`)
+# wechat2tg-rs (`wechat2tg-rs-v6`)
 
 Clean-slate Rust rewrite of `wechat2tg` + `wx2tg-puppet`, pairing directly with the existing Go Pad server (`wx2tg-server` / `fk-zhang`).
 
@@ -21,56 +21,41 @@ Clean-slate Rust rewrite of `wechat2tg` + `wx2tg-puppet`, pairing directly with 
 | `crates/telegram` | Lean Bot API 10.1+ client (`reqwest`), long-polling receiver, `sendMessage` / `sendRichMessage` / media upload & download with transient retry + token redaction, Forum Topic creation, per-chat send pacing. |
 | `crates/telegram-mtproto` | Pure-Rust Telegram Client API (`grammers 0.12`) with dual **Bot + User MTProto** sessions persisted in SQLite/PostgreSQL: auto-create dedicated groups, title/avatar sync, `WeChat` chat folders, Official Account Forum supergroup & topics, >20 MiB / >50 MiB (up to 2 GiB) large files, delete → WeChat revoke sync, and forwarding other users' group messages. |
 | `crates/bridge-media` | QR PNG generation, image preview resizing (`image` crate, no libvips), `ffmpeg` / SILK voice transcoding helpers. |
-| `crates/bridge-app` | Configuration, runtime orchestrator, WeChat → Telegram pipeline + durable Outbox worker, Telegram → WeChat pipeline + admin commands (`/start`, `/login`, `/tglogin`, `/tgcode`, `/tg2fa`, `/tglogout`, `/creategroup`, `/createforum`, `/forwardothers`, `/status`, `/bind`, `/unbind`, `/contacts`, `/rooms`). |
+| `crates/bridge-app` | Configuration, runtime orchestrator, WeChat → Telegram pipeline + durable Outbox worker, Telegram → WeChat pipeline + admin commands (`/start`, `/login`, `/tglogin`, `/tgcode`, `/tg2fa`, `/tglogout`, `/creategroup`, `/createtggroup`, `/createforum`, `/forwardothers`, `/status`, `/bind`, `/unbind`, `/contacts`, `/rooms`). |
 
 ## Quick Start
 
 ```bash
 cp .env.example .env
 # Edit BOT_TOKEN, TG_OWNER_ID, TG_API_ID, TG_API_HASH, WX_SERVER_URL, DATABASE_URL
-cargo test --workspace
-cargo run -p bridge-app
+cargo test --workspace --locked
+cargo run --locked -p bridge-app
 ```
 
 ---
 
-## Migration TODO List (Feature Parity with `v6`)
 
-### Implemented (Milestone 1)
+## Migrating from v6
 
-- [x] Cargo Workspace (7 crates) + Alpine multi-stage `Dockerfile` & `docker-compose.yml`
-- [x] SQLite (WAL) + PostgreSQL dual-backend storage (`sqlx`) & durable Outbox retry queue
-- [x] WeChat Pad direct client (`ipad`/`ipadX`/`mac`/`car`/`pad`/`win`), `GetCacheInfo` device fingerprint persistence, `HeartBeat` / `TwiceAutoAuth` / `LoginAwaken`, callback + polling receiver, `@openim`-safe group parser
-- [x] Bidirectional text, image, basic voice, file, quote (WeChat → TG), forwarded chat records (Plan 3 Bot API 10.1 Rich HTML + `<blockquote expandable>` fallback), revoke sync
-- [x] Telegram Bot API 10.1+ client + `grammers 0.12` Bot & User MTProto (auto-create bound group, title/avatar update, `WeChat` folder organizer, Official Account Forum & Topic creation, >20 MiB / >50 MiB up to 2 GiB media transfer, Telegram delete → WeChat revoke, `forward_others`)
+* Set a positive `TG_OWNER_ID` or import an existing owner. Telegram mode refuses to start without one. Login codes and two-factor passwords belong in the owner's private chat.
+* Set `WEBUI_TOKEN` or retrieve the generated token with `wechat2tg-rs --webui-token` in the same environment. Keep the token private. The main WebUI uses port 17863. The optional standalone viewer uses host port 17864 and needs a running receiver for live ingestion.
+* For SQLite, make a checkpointed snapshot of the stopped v6 `storage/db` directory. Mount the snapshot read-only, set `V6_SQLITE_DIR` to that directory and point `DATABASE_URL` at a separate empty SQLite database. The import marker prevents repeating the copy. Remove the variable once migration succeeds. Retain the original media and Telegram session directories. Historical jobs, payments and archives are not automatically replayed.
+* PostgreSQL can read legacy tables from the same database. Prefer a snapshot for rehearsals. Do not run both receivers against one account. `DATABASE_URL` takes priority over `BOT_POSTGRES_DSN`.
+* A binding is unique per Telegram chat and topic. Ambiguous legacy routes are quarantined. Inspect them and explicitly `/bind` again. `/unbind` persists across restarts and suppresses automatic recreation for that WeChat target.
+* `/forum` determines where **new** conversations go. Move existing conversations with `/fold` or `/popout`. The source history stays in place. Add `sync` to copy up to 50 recent saved text messages with a per-destination checkpoint. Review membership before copying.
+* `/creategroup` creates a WeChat group. Use `/createtggroup` for a Telegram group. `/orphans` lists unbound basic groups containing only the owner and bot. Removing a group requires an explicit confirmation.
+* `/moments` and `/savemoments` support text and photo archives. Videos and full historical reconstruction are not guaranteed. Large documents need Bot MTProto and writable space under `STORAGE_DIR/transfer`. Unrenderable stickers fall back to files.
+* WeChat transcription is the default. Selecting `tencent` or `auto` and configuring both Tencent credentials enables sending audio to Tencent ASR for automatic transcription. MQTT and history expiration are opt-in.
 
-### P0 — Core Messaging & Daily Usability
+## Regression checks
 
-- [ ] **Video & Animation bidirectional forwarding**: WeChat video (`MsgType=43`) download/transcode → Telegram `sendVideo`; Telegram `video` / `animation` (GIF/MP4) → WeChat video/GIF upload.
-- [ ] **WeChat Stickers & Telegram Stickers bidirectional conversion**:
-  - [ ] WeChat CDN sticker/emoji (`MsgType=47`) download and forwarding to Telegram.
-  - [ ] Telegram `.tgs` (Lottie) / `.webm` / `.webp` stickers converted to ≤1 MiB GIF for WeChat.
-  - [ ] WeChat built-in emoji (`[微笑]` etc.) ↔ Telegram Custom Emoji mapping, capability probing, and sticker collection history.
-- [ ] **Location messages bidirectional forwarding**: WeChat `MsgType=48` XML coordinates ↔ Telegram `location` / `venue`.
-- [ ] **Group `@` mention bidirectional resolution**: Telegram `@username` / reply → WeChat `At` list; WeChat `<atuserlist>` → Telegram highlight/mention.
-- [ ] **Telegram → WeChat quote/reply forwarding**: Reply to a bridged message in Telegram sends WeChat AppMsg `type=57` quote reference (not plain text).
-- [ ] **Voice-to-Text (ASR)**: Speech transcription via Tencent Cloud ASR / WeChat native speech-to-text, editing Telegram voice captions with transcripts.
-- [ ] **Custom naming & message templates**: Port `CREATE_ROOM_NAME`, `CREATE_CONTACT_NAME` (`#[alias_first]`, `#[alias]#[[name]]`), custom sender/message format templates, dHash avatar diffing, and optional auto-deletion of group title/avatar change service notices.
-- [ ] **Legacy `v6` database migration CLI**: One-shot importer for `bind_group`, contacts/rooms, and `wx2tg-puppet` device config from existing `v6` SQLite/PostgreSQL databases so switching requires zero group recreation and zero QR re-scan.
+Run from the repository root with Rust, a C toolchain and libclang available.
 
-### P1 — Rich WeChat Interactions & Ops
+```sh
+cargo build --workspace --locked
+cargo test --workspace --locked
+python3 scripts/test_bridge.py target/debug/wechat2tg-rs
+(cd webui && npm install && npm run build)
+```
 
-- [ ] **Official Account multi-article cards & link previews**: Multi-`<item>` Official Account pushes (`type=5`), article cover image rendering, Channels (视频号) & Mini Program card formatting.
-- [ ] **Red Packets & Transfers**: Red packet cover/status parsing, interactive Telegram button confirmation for opening red packets, transfer receipt state tracking.
-- [ ] **WeChat Moments (朋友圈)**: Sync, Telegram channel/group push, archive storage, and like/comment interactions.
-- [ ] **Voice/Video call status notifications**: Incoming/missed WeChat call alerts (`WechatCallStatus`).
-- [ ] **Friend request approval, Pat (拍一拍), & Solitaire (接龙)**: Interactive friend-request accept/reject buttons, group member join/leave notices, and solitaire parsing.
-- [ ] **Message retention & MQTT alerts**: Scheduled cleanup of old message records (`AUTO_DELETE_OLD_MESSAGES` / `MESSAGE_RETENTION_DAYS`) and MQTT failure/offline notifications.
-- [ ] **Full media & protocol integration tests**: Live `wx2tg-server` + Telegram Bot/MTProto + PostgreSQL end-to-end verification suite and `v6` vs `wechat2tg-rs` RSS/image-size benchmarks.
-
-### P2 — Extended Platforms & Ecosystem
-
-- [ ] **WebUI & Telegram Mini App**: Web chat client, live settings editor, log viewer, media proxy, and Telegram Mini App auth.
-- [ ] **AI Reply Suggestions & Automation Engine**: OpenAI-compatible reply suggestions and sandboxed rule/solitaire automation engine.
-- [ ] **Built-in MCP Server**: Expose WeChat status, contacts, history, send, and revoke tools over HTTP MCP.
-- [ ] **GitHub Actions CI/CD**: Automated `cargo clippy` / `cargo test` and multi-arch (`linux/amd64`, `linux/arm64`) Alpine Docker image build & publish pipeline.
+The Python tests use disposable SQLite and loopback API servers. They check routing after rebind, durable unbind, reply mentions, idempotent HTTP sends and skipped Telegram deliveries. PostgreSQL, ffmpeg rendering and serving a prebuilt frontend have separate opt-in tests.

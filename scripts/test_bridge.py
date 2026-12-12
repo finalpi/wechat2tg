@@ -25,6 +25,13 @@ HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class MockApi(BaseHTTPRequestHandler):
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionResetError:
+            # Stopping the bridge interrupts any outstanding local getUpdates request.
+            pass
+
     def log_message(self, *args):
         pass
 

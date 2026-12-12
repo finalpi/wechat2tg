@@ -31,6 +31,18 @@ jobs:
           SHORT_SHA="${GITHUB_SHA:0:7}"
           echo "dev_tag=rs-dev-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
+  verify:
+    name: Test Rust workspace and offline bridge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and run regression tests
+        run: |
+          cargo build --locked --workspace
+          cargo test --locked --workspace
+          python3 scripts/test_bridge.py target/debug/wechat2tg-rs
+
   build:
     name: Build Rust (${{ matrix.arch }})
     needs: meta
@@ -78,7 +90,7 @@ jobs:
 
   publish:
     name: Publish multi-arch rs-dev manifest
-    needs: [meta, build]
+    needs: [meta, build, verify]
     runs-on: ubuntu-24.04
     env:
       DEV_TAG: ${{ needs.meta.outputs.dev_tag }}

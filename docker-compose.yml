@@ -4,6 +4,8 @@ services:
     build: .
     container_name: wechat2tg-rs
     env_file: .env
+    environment:
+      WX_SERVER_URL: "${WX_SERVER_URL:-http://wx2tg-server:8058/api}"
     volumes:
       - ./config:/app/storage
       - ./save-files:/app/save-files
@@ -22,11 +24,13 @@ services:
     container_name: wechat-webui
     entrypoint: ["/usr/local/bin/wechat-webui"]
     env_file: .env
+    environment:
+      WX_SERVER_URL: "${WX_SERVER_URL:-http://wx2tg-server:8058/api}"
     volumes:
       - ./config:/app/storage
       - ./save-files:/app/save-files
     ports:
-      - "${WEBUI_PORT:-17863}:${WEBUI_PORT:-17863}"
+      - "${STANDALONE_WEBUI_PORT:-17864}:${WEBUI_PORT:-17863}"
     restart: unless-stopped
     depends_on:
       - wx2tg-server
