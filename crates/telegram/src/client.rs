@@ -808,6 +808,12 @@ impl TelegramClient {
         .await
     }
 
+    pub async fn export_chat_invite_link(&self, chat_id: i64) -> Result<String, TelegramError> {
+        self.pace_chat(chat_id).await;
+        self.post_json("exportChatInviteLink", &json!({ "chat_id": chat_id }))
+            .await
+    }
+
     pub async fn get_file(&self, file_id: &str) -> Result<TgFile, TelegramError> {
         self.post_json("getFile", &json!({ "file_id": file_id })).await
     }

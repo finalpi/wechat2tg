@@ -17,6 +17,30 @@ use telegram::{
 };
 
 impl Bridge {
+    /// Builds a clickable Telegram jump link (`https://t.me/c/<id>/<topic>` for forum topics,
+    /// or `exportChatInviteLink` for dedicated groups) matching `origin/v6:selectDirectoryItem`.
+    pub(crate) async fn build_chat_jump_url(
+        &self,
+        tg_chat_id: i64,
+        tg_topic_id: Option<i64>,
+    ) -> Option<String> {
+        if let Some(tid) = tg_topic_id {
+            let raw = tg_chat_id.to_string();
+            let stripped = raw.strip_prefix("-100").unwrap_or_else(|| raw.trim_start_matches('-'));
+            return Some(format!("https://t.me/c/{stripped}/{tid}"));
+        }
+        if let Ok(link) = self.tg.export_chat_invite_link(tg_chat_id).await
+            && !link.trim().is_empty()
+        {
+            return Some(link);
+        }
+        let raw = tg_chat_id.to_string();
+        if let Some(stripped) = raw.strip_prefix("-100") {
+            return Some(format!("https://t.me/c/{stripped}/1"));
+        }
+        None
+    }
+
     /// Exact `origin/v6` paginated directory card (`/user`, `/official`, `/room`, `/contacts`, `/members`, `/info`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn show_directory_page(
@@ -500,7 +524,14 @@ impl Bridge {
                             .await;
                     } else {
                         // In private chat: check existing binding or create Telegram group / official topic.
+                        let back_btn = InlineButton::callback(
+                            "‹ 返回列表",
+                            format!("dl:{}:b", state.token),
+                        );
                         if let Ok(Some(existing)) = self.store.get_binding_by_wxid(&item.action).await {
+                            let jump_url = self
+                                .build_chat_jump_url(existing.tg_chat_id, existing.tg_topic_id)
+                                .await;
                             let loc = match existing.tg_topic_id {
                                 Some(tid) => format!("群 <code>{}</code> · 话题 <code>#{}</code>", existing.tg_chat_id, tid),
                                 None => format!("群 <code>{}</code>", existing.tg_chat_id),
@@ -511,6 +542,13 @@ impl Bridge {
                                 escape_html(&item.action),
                                 loc
                             );
+                            let mut kb_rows = Vec::new();
+                            if let Some(url) = jump_url {
+                                kb_rows.push(vec![
+                                    InlineButton::url("🚀 打开群组", url).with_style("primary"),
+                                ]);
+                            }
+                            kb_rows.push(vec![back_btn]);
                             let rh = html_to_rich_html(&html);
                             let _ = self
                                 .tg
@@ -520,7 +558,11 @@ impl Bridge {
                                     Some(&rh),
                                     None,
                                     Some(m.message_id),
-                                    &reply_opts,
+                                    &SendOptions {
+                                        topic_id: m.message_thread_id,
+                                        reply_markup: Some(InlineKeyboardMarkup { rows: kb_rows }),
+                                        ..Default::default()
+                                    },
                                     false,
                                 )
                                 .await;
@@ -548,6 +590,7 @@ impl Bridge {
                             } else {
                                 Err(anyhow::anyhow!("未找到公众号 Forum 群，请先使用 /tglogin 登录个人账号"))
                             };
+                            let mut kb_rows = Vec::new();
                             let html = match res {
                                 Ok((fid, tid)) => {
                                     let _ = self
@@ -568,16 +611,21 @@ impl Bridge {
                                         .store
                                         .upsert_official_topic(&item.action, fid, tid, &item.remark)
                                         .await;
+                                    if let Some(url) = self.build_chat_jump_url(fid, Some(tid)).await {
+                                        kb_rows.push(vec![
+                                            InlineButton::url("🚀 打开群组", url).with_style("primary"),
+                                        ]);
+                                    }
                                     format!(
-                                        "<b>✅ 已创建公众号话题</b>\n\n<b>{}</b>（<code>{}</code>）→ Forum <code>{}</code> 话题 <code>#{}</code>",
+                                        "<b>创建群组成功</b>\n\n<b>{}</b>（<code>{}</code>）→ 话题 <code>#{}</code>",
                                         escape_html(&item.remark),
                                         escape_html(&item.action),
-                                        fid,
                                         tid
                                     )
                                 }
                                 Err(e) => format!("<b>❌ 创建话题失败</b>\n\n{}", escape_html(&e.to_string())),
                             };
+                            kb_rows.push(vec![back_btn]);
                             let rh = html_to_rich_html(&html);
                             let _ = self
                                 .tg
@@ -587,12 +635,17 @@ impl Bridge {
                                     Some(&rh),
                                     None,
                                     Some(m.message_id),
-                                    &reply_opts,
+                                    &SendOptions {
+                                        topic_id: m.message_thread_id,
+                                        reply_markup: Some(InlineKeyboardMarkup { rows: kb_rows }),
+                                        ..Default::default()
+                                    },
                                     false,
                                 )
                                 .await;
                             return;
                         }
+                        let mut kb_rows = Vec::new();
                         let html = match &self.user_mtproto {
                             Some(u) if u.is_authorized().await => {
                                 match u
@@ -619,11 +672,33 @@ impl Bridge {
                                                 updated_at: Utc::now().timestamp(),
                                             })
                                             .await;
+                                        // Place into WeChat folder immediately (matching origin/v6 TelegramGroupOperateService).
+                                        if self.cfg.auto_organize_folder {
+                                            let _ = u.add_chat_to_folder(chat_id).await;
+                                        }
+                                        // Best-effort avatar sync without delaying the jump link.
+                                        if self.cfg.auto_sync_group_meta {
+                                            let (_, avatar_url) =
+                                                self.conversation_meta(&item.action, is_room).await;
+                                            if !avatar_url.is_empty() {
+                                                let um = u.clone();
+                                                let wx = self.wx.clone();
+                                                tokio::spawn(async move {
+                                                    if let Ok(bytes) = wx.download_url_bytes(&avatar_url).await {
+                                                        let _ = um.update_group_avatar(chat_id, bytes).await;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        if let Some(url) = self.build_chat_jump_url(chat_id, None).await {
+                                            kb_rows.push(vec![
+                                                InlineButton::url("🚀 打开群组", url).with_style("primary"),
+                                            ]);
+                                        }
                                         format!(
-                                            "<b>✅ 已创建 Telegram 群并绑定</b>\n\n<b>{}</b>（<code>{}</code>）→ 群 <code>{}</code>",
+                                            "<b>创建群组成功</b>\n\n<b>{}</b>（<code>{}</code>）",
                                             escape_html(&item.remark),
                                             escape_html(&item.action),
-                                            chat_id
                                         )
                                     }
                                     Err(e) => format!(
@@ -634,6 +709,7 @@ impl Bridge {
                             }
                             _ => "请先登录 User MTProto 账号（/tglogin），或在目标 Telegram 群内直接发送 /user / /room 进行绑定。".into(),
                         };
+                        kb_rows.push(vec![back_btn]);
                         let rh = html_to_rich_html(&html);
                         let _ = self
                             .tg
@@ -643,7 +719,11 @@ impl Bridge {
                                 Some(&rh),
                                 None,
                                 Some(m.message_id),
-                                &reply_opts,
+                                &SendOptions {
+                                    topic_id: m.message_thread_id,
+                                    reply_markup: Some(InlineKeyboardMarkup { rows: kb_rows }),
+                                    ..Default::default()
+                                },
                                 false,
                             )
                             .await;

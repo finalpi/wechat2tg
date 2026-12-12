@@ -5096,10 +5096,7 @@ impl Bridge {
                                 };
                                 let _ = self.store.upsert_binding(&binding).await;
                                 if self.cfg.auto_organize_folder {
-                                    let um = u.clone();
-                                    tokio::spawn(async move {
-                                        let _ = um.add_chat_to_folder(chat_id).await;
-                                    });
+                                    let _ = u.add_chat_to_folder(chat_id).await;
                                 }
                                 if self.cfg.auto_sync_group_meta && !avatar_url.is_empty() {
                                     let um = u.clone();
@@ -5110,12 +5107,33 @@ impl Bridge {
                                         }
                                     });
                                 }
-                                format!(
-                                    "已创建独立 Telegram 群并绑定 <b>{}</b> (<code>{}</code> → <code>{}</code>)",
+                                let jump_kb = self
+                                    .build_chat_jump_url(chat_id, None)
+                                    .await
+                                    .map(|url| {
+                                        InlineKeyboardMarkup::single_row(vec![
+                                            InlineButton::url("🚀 打开群组", url)
+                                                .with_style("primary"),
+                                        ])
+                                    });
+                                let html = format!(
+                                    "<b>创建群组成功</b>\n\n<b>{}</b>（<code>{}</code>）",
                                     escape_html(&title),
                                     escape_html(arg),
-                                    chat_id
-                                )
+                                );
+                                let _ = self
+                                    .tg
+                                    .send_message(
+                                        msg.chat.id,
+                                        &html,
+                                        &SendOptions {
+                                            topic_id: msg.message_thread_id,
+                                            reply_markup: jump_kb,
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .await;
+                                return;
                             }
                             Err(e) => format!("创建群组失败：{}", escape_html(&e.to_string())),
                         }

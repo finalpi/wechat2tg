@@ -689,12 +689,11 @@ impl UserMtprotoClient {
             return Ok(());
         }
 
-        // Try appending to an existing managed folder (< 100 chats).
+        // Try appending to an existing managed folder (rely on Telegram's server limit error
+        // so Premium accounts with 200-chat folders work seamlessly, matching origin/v6).
         if !primary {
             for folder in &managed {
-                if folder.include_peers.len() + folder.pinned_peers.len() >= 100 {
-                    continue;
-                }
+                let folder_title = dialog_filter_title(&folder.title);
                 let mut updated = folder.clone();
                 updated.include_peers.push(peer.clone());
                 match self
@@ -705,15 +704,19 @@ impl UserMtprotoClient {
                     })
                     .await
                 {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        info!(folder = %folder_title, "placed bound group in Telegram folder");
+                        return Ok(());
+                    }
                     Err(err)
                         if err.is("DIALOG_FILTER_INCLUDE_TOO_MUCH")
                             || err.is("FILTER_INCLUDE_TOO_MUCH") =>
                     {
+                        debug!(folder = %folder_title, "Telegram folder is full; trying next");
                         continue;
                     }
                     Err(err) => {
-                        debug!(%err, "UpdateDialogFilter skipped");
+                        warn!(%err, folder = %folder_title, "UpdateDialogFilter failed");
                         return Ok(());
                     }
                 }
