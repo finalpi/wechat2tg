@@ -444,15 +444,26 @@ pub fn parse_paymsg_red_packet(xml: &str) -> Option<(Option<String>, String)> {
 
 /// Extracts `(to_username, msg_svrid, decoded_appmsg_xml)` from `<sysmsg type="paymsg"><PayMsgType>14</PayMsgType>`.
 pub fn parse_paymsg_red_packet_full(xml: &str) -> Option<(Option<String>, Option<String>, String)> {
+    parse_paymsg_red_packet_detail(xml).map(|(_from, to, svrid, decoded)| (to, svrid, decoded))
+}
+
+/// `(from_username, to_username, msg_svrid, decoded_appmsg_xml)` extracted from PayMsgType=14.
+pub type PayMsgRedPacketDetail = (Option<String>, Option<String>, Option<String>, String);
+
+/// Extracts `(from_username, to_username, msg_svrid, decoded_appmsg_xml)` from
+/// `<sysmsg type="paymsg"><PayMsgType>14</PayMsgType>` matching `v6:WechatRedPacket.ts:15-44`.
+pub fn parse_paymsg_red_packet_detail(xml: &str) -> Option<PayMsgRedPacketDetail> {
     if !(xml.contains("type=\"paymsg\"") || xml.contains("type='paymsg'")) {
         return None;
     }
     let mut pay_msg_type = String::new();
+    let mut from_username = String::new();
     let mut to_username = String::new();
     let mut msg_svrid = String::new();
     let mut app_msg_content = String::new();
     walk_xml_text(xml, |path, val| match path {
         p if p.ends_with("paymsg/paymsgtype") => pay_msg_type.push_str(val.trim()),
+        p if p.ends_with("paymsg/fromusername") => from_username.push_str(val.trim()),
         p if p.ends_with("paymsg/tousername") => to_username.push_str(val.trim()),
         p if p.ends_with("paymsg/msgsvrid") => msg_svrid.push_str(val.trim()),
         p if p.ends_with("paymsg/appmsgcontent") => app_msg_content.push_str(val),
@@ -461,13 +472,36 @@ pub fn parse_paymsg_red_packet_full(xml: &str) -> Option<(Option<String>, Option
     if pay_msg_type.trim() != "14" || app_msg_content.trim().is_empty() {
         return None;
     }
-    let decoded = percent_decode(app_msg_content.trim());
+    // Form-urlencoded `<appmsgcontent>` encodes spaces as `+` (`v6:WechatRedPacket.ts:34`).
+    let normalized = app_msg_content.trim().replace('+', " ");
+    let decoded = percent_decode(&normalized);
+    let from = (!from_username.trim().is_empty()).then(|| from_username.trim().to_string());
     let target = (!to_username.trim().is_empty()).then(|| to_username.trim().to_string());
     let svrid = (!msg_svrid.trim().is_empty()).then(|| msg_svrid.trim().to_string());
-    Some((target, svrid, decoded))
+    Some((from, target, svrid, decoded))
+}
+
+fn extract_query_param(url: &str, key: &str) -> Option<String> {
+    let cleaned = url.replace("&amp;", "&");
+    let query = cleaned.split_once('?')?.1.split('#').next().unwrap_or("");
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k.eq_ignore_ascii_case(key) {
+            let val = percent_decode(&v.replace('+', " "));
+            return Some(val.trim().to_string());
+        }
+    }
+    None
 }
 
 pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
+    // Support `<sysmsg type="paymsg"><PayMsgType>14</PayMsgType>` wrapper directly so both
+    // bridge & WebUI red-packet endpoints parse self-sent red packets seamlessly.
+    if let Some((_, _, _, decoded)) = parse_paymsg_red_packet_detail(xml)
+        && decoded != xml
+    {
+        return parse_red_packet_xml(&decoded);
+    }
     let mut out = ParsedRedPacket::default();
     let mut saw_wcpay = false;
     let mut receiver_title = String::new();
@@ -511,6 +545,24 @@ pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
     });
     if out.send_id.is_empty() && !pay_msg_id.is_empty() {
         out.send_id = pay_msg_id;
+    }
+    // Extract `ver` and `sendusername` from `<nativeurl>` query params (`v6:WechatRedPacket.ts:85-93`).
+    if !out.native_url.is_empty() {
+        if out.ver.is_empty()
+            && let Some(v) = extract_query_param(&out.native_url, "ver")
+        {
+            out.ver = v;
+        }
+        if out.send_username.is_empty()
+            && let Some(u) = extract_query_param(&out.native_url, "sendusername")
+        {
+            out.send_username = u;
+        }
+        if out.send_id.is_empty()
+            && let Some(sid) = extract_query_param(&out.native_url, "sendid")
+        {
+            out.send_id = sid;
+        }
     }
     if !saw_wcpay && out.native_url.is_empty() && out.send_id.is_empty() {
         return None;
@@ -779,6 +831,7 @@ pub fn parse_official_articles_xml(xml: &str) -> Vec<OfficialArticleItem> {
     let mut stack: Vec<String> = Vec::new();
     let mut items: Vec<OfficialArticleItem> = Vec::new();
     let mut current: Option<OfficialArticleItem> = None;
+    let mut top_thumb_url = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -805,15 +858,27 @@ pub fn parse_official_articles_xml(xml: &str) -> Vec<OfficialArticleItem> {
                 stack.pop();
             }
             Ok(Event::Text(t)) => {
+                let v = t.unescape().unwrap_or_default();
                 if let Some(item) = current.as_mut() {
-                    let v = t.unescape().unwrap_or_default();
                     assign_article_field(&stack, &v, item);
+                } else if stack.len() >= 2
+                    && stack[stack.len() - 2] == "appmsg"
+                    && stack[stack.len() - 1] == "thumburl"
+                    && top_thumb_url.is_empty()
+                {
+                    top_thumb_url.push_str(v.trim());
                 }
             }
             Ok(Event::CData(c)) => {
+                let v = String::from_utf8_lossy(c.as_ref());
                 if let Some(item) = current.as_mut() {
-                    let v = String::from_utf8_lossy(c.as_ref());
                     assign_article_field(&stack, &v, item);
+                } else if stack.len() >= 2
+                    && stack[stack.len() - 2] == "appmsg"
+                    && stack[stack.len() - 1] == "thumburl"
+                    && top_thumb_url.is_empty()
+                {
+                    top_thumb_url.push_str(v.trim());
                 }
             }
             Ok(Event::Eof) => break,
@@ -821,6 +886,12 @@ pub fn parse_official_articles_xml(xml: &str) -> Vec<OfficialArticleItem> {
             _ => {}
         }
         buf.clear();
+    }
+    if !top_thumb_url.is_empty()
+        && let Some(first) = items.first_mut()
+        && first.cover_url.is_empty()
+    {
+        first.cover_url = top_thumb_url;
     }
     items
 }

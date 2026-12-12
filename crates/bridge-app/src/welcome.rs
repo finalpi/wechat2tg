@@ -2,6 +2,40 @@ use super::*;
 use crate::interactions::{apply_settings_toggle, v6_bot_commands, v6_help_html};
 use bridge_core::BotRuntimeConfig;
 
+/// Normalizes `WEBUI_MINI_APP_URL` to a root-path `https://` origin URL matching
+/// `origin/v6:src/webui/mini-app-auth.ts` (`normalizeMiniAppUrl`).
+pub(crate) fn normalize_mini_app_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    if parsed.path() != "/" && !parsed.path().is_empty() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let mut out = format!("https://{host}");
+    if let Some(port) = parsed.port() {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    out.push('/');
+    Some(out)
+}
+
 pub(crate) fn english(key: &str) -> &'static str {
     match key {
         "receivePublicAccount" => "Official Msgs",
@@ -733,7 +767,10 @@ impl Bridge {
                 .await;
             return true;
         }
-        if msg.chat.id != self.cfg.tg_owner_id {
+        if self.owner_id() == 0 && msg.chat.id > 0 {
+            self.claim_owner(msg.chat.id).await;
+        }
+        if msg.chat.id != self.owner_id() {
             let notice = if en {
                 "This bot is already bound to another owner."
             } else {
@@ -750,21 +787,8 @@ impl Bridge {
             None => false,
         };
         let wx_ok = self.active_wxid().await.is_some();
-        // Refresh Telegram Mini App menu button when configured (`v6` parity).
-        if self.cfg.webui_enabled
-            && let Some(mini_url) = bridge_webui::v6_setting(self.store.as_ref(), "WEBUI_MINI_APP_URL")
-                .await
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| self.cfg.webui_mini_app_url.clone())
-        {
-            let _ = self
-                .tg
-                .set_chat_menu_button_webapp(msg.chat.id, "控制台", &mini_url)
-                .await;
-        }
-        let (html, rich_html, kb) = if cfg.onboarding_completed || (tg_ok && wx_ok) {
+        self.refresh_mini_app_menu(msg.chat.id).await;
+        let (html, rich_html, kb) = if tg_ok && wx_ok {
             self.render_status_dashboard(&cfg).await
         } else {
             self.render_welcome_card(&cfg).await
@@ -787,6 +811,25 @@ impl Bridge {
             .is_ok()
     }
 
+    pub(crate) async fn refresh_mini_app_menu(&self, chat_id: i64) {
+        if !self.cfg.webui_enabled || chat_id <= 0 {
+            return;
+        }
+        let raw = bridge_webui::v6_setting(self.store.as_ref(), "WEBUI_MINI_APP_URL")
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.cfg.webui_mini_app_url.clone());
+        let Some(mini_url) = raw.as_deref().and_then(normalize_mini_app_url) else {
+            return;
+        };
+        let _ = self
+            .tg
+            .set_chat_menu_button_webapp(chat_id, "控制台", &mini_url)
+            .await;
+    }
+
     pub(crate) async fn onboarding_action(
         self: &Arc<Self>,
         cb: &TgCallbackQuery,
@@ -795,7 +838,7 @@ impl Bridge {
         let Some(m) = cb
             .message
             .as_ref()
-            .filter(|m| m.chat.id == self.cfg.tg_owner_id)
+            .filter(|m| m.chat.id == self.owner_id())
         else {
             let _ = self
                 .tg
@@ -884,7 +927,7 @@ impl Bridge {
                 None => false,
             };
             let wx_ok = self.active_wxid().await.is_some();
-            let (html, rich_html, kb) = if snapshot.onboarding_completed || (tg_ok && wx_ok) {
+            let (html, rich_html, kb) = if tg_ok && wx_ok {
                 self.render_status_dashboard(&snapshot).await
             } else {
                 self.render_welcome_card(&snapshot).await
@@ -1251,7 +1294,7 @@ impl Bridge {
         let Some(m) = cb
             .message
             .as_ref()
-            .filter(|m| m.chat.id == self.cfg.tg_owner_id)
+            .filter(|m| m.chat.id == self.owner_id())
         else {
             return;
         };

@@ -27,6 +27,10 @@ pub struct DialogFolderSnapshot {
     pub pinned: bool,
     pub last_message_date: i64,
     pub title: String,
+    /// True only for active (not deactivated/left/kicked/migrated) basic groups.
+    pub is_active_basic_group: bool,
+    /// Reported participant count from `Chat.participants_count` (when available).
+    pub participants_count: Option<i32>,
 }
 
 /// Result of submitting a Telegram login code or 2FA password.
@@ -766,15 +770,26 @@ impl UserMtprotoClient {
 
         managed.sort_by_key(|f| wechat_folder_ordinal(&dialog_filter_title(&f.title)).unwrap_or(0));
 
-        // Do not alter an existing primary "WeChat" folder (including shareable Chatlist)
-        // during startup bootstrap (`v6:TelegramChatFolderService.ts:60-82`).
-        if primary
-            && (has_primary_wechat_chatlist
+        // Do not alter an existing primary "WeChat" managed folder during startup bootstrap;
+        // if a shareable Chatlist owns "WeChat", create "WeChat 2" unless already in a managed folder
+        // (`v6:TelegramChatFolderService.ts:107-113, 139-148`).
+        if primary {
+            let already_in_managed = managed.iter().any(|f| {
+                f.include_peers
+                    .iter()
+                    .chain(f.pinned_peers.iter())
+                    .any(|p| input_peer_key(p) == peer_key)
+            });
+            if already_in_managed
                 || managed
                     .iter()
-                    .any(|f| dialog_filter_title(&f.title) == "WeChat"))
-        {
-            return Ok(());
+                    .any(|f| dialog_filter_title(&f.title) == "WeChat")
+            {
+                return Ok(());
+            }
+            if has_primary_wechat_chatlist && !managed.is_empty() {
+                return Ok(());
+            }
         }
 
         // Respect explicit user exclusion.
@@ -894,6 +909,20 @@ impl UserMtprotoClient {
         bot_id: i64,
         bot_username: Option<&str>,
     ) -> Result<i64> {
+        self.create_official_forum_with_folder(title, bot_id, bot_username, true)
+            .await
+    }
+
+    /// Creates a private Forum supergroup (`megagroup: true, forum: true`), invites the Bot,
+    /// promotes it with topic/invite/delete rights, optionally organizes it into the WeChat folder,
+    /// and returns the Bot API dialog ID (`-100...`).
+    pub async fn create_official_forum_with_folder(
+        &self,
+        title: &str,
+        bot_id: i64,
+        bot_username: Option<&str>,
+        organize_folder: bool,
+    ) -> Result<i64> {
         let updates = self
             .client
             .invoke(&tl::functions::channels::CreateChannel {
@@ -960,9 +989,60 @@ impl UserMtprotoClient {
             .await
             .map_err(|e| anyhow!("channels.editAdmin for forum failed: {e}"))?;
 
-        let _ = self.add_chat_to_folder(chat_id).await;
+        if organize_folder {
+            let _ = self.add_chat_to_folder(chat_id).await;
+        }
         info!(chat_id, title, "created Forum supergroup with bot admin");
         Ok(chat_id)
+    }
+
+    /// Verifies that an existing forum supergroup has the Bot invited and promoted with
+    /// `manage_topics`, `invite_users`, and `delete_messages` (`v6:ensureForumReady`).
+    pub async fn ensure_forum_ready(
+        &self,
+        chat_id: i64,
+        bot_id: i64,
+        bot_username: Option<&str>,
+    ) -> Result<()> {
+        let input_channel = self.resolve_input_channel(chat_id).await?;
+        let bot_user = self.resolve_input_user(bot_id, bot_username).await?;
+        let _ = self
+            .client
+            .invoke(&tl::functions::channels::InviteToChannel {
+                channel: input_channel.clone(),
+                users: vec![bot_user.clone()],
+            })
+            .await;
+        self.client
+            .invoke(&tl::functions::channels::EditAdmin {
+                channel: input_channel,
+                user_id: bot_user,
+                admin_rights: tl::enums::ChatAdminRights::Rights(tl::types::ChatAdminRights {
+                    change_info: false,
+                    post_messages: false,
+                    edit_messages: false,
+                    delete_messages: true,
+                    ban_users: false,
+                    invite_users: true,
+                    pin_messages: false,
+                    add_admins: false,
+                    anonymous: false,
+                    manage_call: false,
+                    other: false,
+                    manage_topics: true,
+                    post_stories: false,
+                    edit_stories: false,
+                    delete_stories: false,
+                    manage_direct_messages: false,
+                    manage_ranks: false,
+                    manage_linked_peers: false,
+                    manage_welcome_messages: false,
+                }),
+                rank: Some("WeChat Bridge".to_string()),
+            })
+            .await
+            .map_err(|e| anyhow!("ensure_forum_ready channels.editAdmin failed: {e}"))?;
+        Ok(())
     }
 
     /// Creates a Forum Topic inside a supergroup via MTProto `messages.createForumTopic`.
@@ -1150,6 +1230,7 @@ impl UserMtprotoClient {
             };
 
             let mut titles: HashMap<i64, String> = HashMap::new();
+            let mut active_basic: HashMap<i64, (bool, Option<i32>)> = HashMap::new();
             let mut input_peers: HashMap<i64, tl::enums::InputPeer> = HashMap::new();
 
             for user in users {
@@ -1170,6 +1251,10 @@ impl UserMtprotoClient {
                             PeerId::chat(c.id).and_then(|p| p.bot_api_dialog_id())
                         {
                             titles.insert(bot_id, c.title.clone());
+                            let is_active = !c.deactivated
+                                && !c.left
+                                && c.migrated_to.is_none();
+                            active_basic.insert(bot_id, (is_active, Some(c.participants_count)));
                             input_peers.insert(
                                 bot_id,
                                 tl::enums::InputPeer::Chat(tl::types::InputPeerChat {
@@ -1256,12 +1341,16 @@ impl UserMtprotoClient {
                     next_peer = Some(ip.clone());
                 }
                 if bot_id < 0 && seen.insert(bot_id) {
+                    let (is_active_basic_group, participants_count) =
+                        active_basic.get(&bot_id).copied().unwrap_or((false, None));
                     out.push(DialogFolderSnapshot {
                         chat_id: bot_id,
                         archived: folder_id == 1 || d.folder_id == Some(1),
                         pinned: d.pinned,
                         last_message_date: msg_date,
                         title: titles.get(&bot_id).cloned().unwrap_or_default(),
+                        is_active_basic_group,
+                        participants_count,
                     });
                 }
             }

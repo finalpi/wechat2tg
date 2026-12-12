@@ -167,6 +167,31 @@ impl Bridge {
     }
 }
 
+pub(crate) async fn save_preview_bytes(
+    account: &str,
+    target: &str,
+    id: u64,
+    photos: &[telegram::RichMediaAttachment],
+) {
+    if photos.is_empty() {
+        return;
+    }
+    let folder = dir(account, target);
+    if tokio::fs::create_dir_all(&folder).await.is_err() {
+        return;
+    }
+    for (idx, photo) in photos.iter().take(9).enumerate() {
+        let dest = folder.join(format!("{id}-{idx}.jpg"));
+        if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+            continue;
+        }
+        let tmp = dest.with_extension("tmp");
+        if tokio::fs::write(&tmp, &photo.bytes).await.is_ok() {
+            let _ = tokio::fs::rename(&tmp, &dest).await;
+        }
+    }
+}
+
 pub(crate) async fn clear_images(account: &str, target: &str) {
     let folder = dir(account, target);
     let _ = tokio::fs::remove_dir_all(&folder).await;

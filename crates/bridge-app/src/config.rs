@@ -82,6 +82,11 @@ impl Values<'_> {
                     .find_map(|k| self.0.get(*k).filter(|v| !v.trim().is_empty()).cloned())
             })
     }
+    fn get_raw(&self, keys: &[&str]) -> Option<String> {
+        keys.iter()
+            .find_map(|k| std::env::var(k).ok())
+            .or_else(|| keys.iter().find_map(|k| self.0.get(*k).cloned()))
+    }
     fn boolean(&self, keys: &[&str], default: bool) -> bool {
         self.get(keys)
             .map(|v| {
@@ -274,7 +279,7 @@ impl AppConfig {
                 .unwrap_or(1500),
             wx_proxy,
             forum_override,
-            forward_self_messages: vars.boolean(&["FORWARD_SELF_MESSAGES"], false),
+            forward_self_messages: vars.boolean(&["FORWARD_SELF_MESSAGES"], true),
             tg_retries: vars
                 .get(&["SEND_TO_TG_MAX_RETRIES"])
                 .and_then(|s| s.parse().ok())
@@ -309,17 +314,23 @@ impl AppConfig {
 }
 
 fn legacy_proxy(vars: &Values<'_>) -> Result<Option<String>> {
-    let host = vars.get(&["PROXY_HOST"]);
-    let legacy = host.is_none();
-    let Some(host) = host.or_else(|| vars.get(&["HOST"])) else {
+    // Explicit empty `PROXY_PROTOCOL=""` selects Direct mode even if stale host/port remain (`v6` parity).
+    let raw_protocol = vars.get_raw(&["PROXY_PROTOCOL"]);
+    if let Some(ref proto) = raw_protocol
+        && proto.trim().is_empty()
+    {
+        return Ok(None);
+    }
+    let Some(host) = vars.get(&["PROXY_HOST"]) else {
         return Ok(None);
     };
-    let Some(port) = vars.get(if legacy { &["PORT"] } else { &["PROXY_PORT"] }) else {
+    let Some(port) = vars.get(&["PROXY_PORT"]) else {
         return Ok(None);
     };
-    let protocol = vars
-        .get(&["PROXY_PROTOCOL"])
+    let protocol = raw_protocol
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "socks5".into())
+        .trim()
         .trim_end_matches("://")
         .to_ascii_lowercase();
     anyhow::ensure!(
@@ -331,18 +342,10 @@ fn legacy_proxy(vars: &Values<'_>) -> Result<Option<String>> {
         .context("invalid proxy host")?;
     url.set_port(Some(port.parse()?))
         .map_err(|_| anyhow::anyhow!("invalid proxy port"))?;
-    if let Some(user) = vars.get(if legacy {
-        &["USERNAME"]
-    } else {
-        &["PROXY_USERNAME"]
-    }) {
+    if let Some(user) = vars.get(&["PROXY_USERNAME"]) {
         url.set_username(&user)
             .map_err(|_| anyhow::anyhow!("invalid proxy user"))?;
-        if let Some(pass) = vars.get(if legacy {
-            &["PASSWORD"]
-        } else {
-            &["PROXY_PASSWORD"]
-        }) {
+        if let Some(pass) = vars.get(&["PROXY_PASSWORD"]) {
             url.set_password(Some(&pass))
                 .map_err(|_| anyhow::anyhow!("invalid proxy password"))?;
         }

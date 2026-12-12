@@ -49,12 +49,25 @@ impl Bridge {
         let value = bridge_webui::display_policy(self.store.as_ref())
             .await
             .unwrap_or_default();
-        // Per-chat override has highest priority over `TELEGRAM_DISPLAY_MODE` env (`v6` parity).
+        // Priority matches Node `v6`: per-chat override > startup env `TELEGRAM_DISPLAY_MODE`
+        // > DB `display_policy["global"]` (`/display`) > WebUI saved `TELEGRAM_DISPLAY_MODE`.
         if let Some(chat_mode) = value["chats"][chat.to_string()]
             .as_str()
             .filter(|v| !v.is_empty() && *v != "inherit")
         {
             return chat_mode == "compatible";
+        }
+        if let Ok(env_mode) = std::env::var("TELEGRAM_DISPLAY_MODE") {
+            let mode = env_mode.trim().to_ascii_lowercase();
+            if matches!(mode.as_str(), "compatible" | "enhanced") {
+                return mode == "compatible";
+            }
+        }
+        if let Some(global_mode) = value["global"]
+            .as_str()
+            .filter(|v| !v.is_empty() && *v != "inherit")
+        {
+            return global_mode == "compatible";
         }
         if let Some(mode) = bridge_webui::v6_setting(self.store.as_ref(), "TELEGRAM_DISPLAY_MODE")
             .await
@@ -65,10 +78,7 @@ impl Bridge {
         {
             return mode == "compatible";
         }
-        value["global"]
-            .as_str()
-            .filter(|v| !v.is_empty() && *v != "inherit")
-            == Some("compatible")
+        false
     }
 
     pub(crate) async fn new_topic(
@@ -86,45 +96,104 @@ impl Bridge {
                 category.to_uppercase()
             }
         );
-        let mut chat = bridge_webui::v6_setting(self.store.as_ref(), &env_key)
+        let configured_raw = bridge_webui::v6_setting(self.store.as_ref(), &env_key)
             .await
             .ok()
             .flatten()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .filter(|n| *n < 0);
-        if chat.is_none() && category == "unified" {
-            chat = self.cfg.tg_forum_chat_id;
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let configured_chat = if let Some(ref raw) = configured_raw {
+            let parsed = raw
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n < 0)
+                .with_context(|| {
+                    format!("{env_key} must be a supergroup Bot API chat ID (-100…)")
+                })?;
+            if category == "official" {
+                ensure!(
+                    raw.starts_with("-100"),
+                    "OFFICIAL_ACCOUNT_FORUM_CHAT_ID must be a supergroup Bot API chat ID (-100…)"
+                );
+            }
+            Some(parsed)
+        } else if category == "unified" {
+            self.cfg.tg_forum_chat_id
+        } else {
+            None
+        };
+        let mut stored_chat = self.store.get_kv(&key).await?.and_then(|s| s.parse::<i64>().ok());
+        if category == "official" && stored_chat.is_none() {
+            stored_chat = self.store.get_official_forum_chat_id().await?;
         }
-        if chat.is_none() {
-            chat = self.store.get_kv(&key).await?.and_then(|s| s.parse().ok());
+        if let (Some(cfg_id), Some(existing_id)) = (configured_chat, stored_chat)
+            && cfg_id != existing_id
+        {
+            anyhow::bail!(
+                "{env_key} conflicts with the established forum ({existing_id}); no state was reset"
+            );
         }
-        if category == "official" && chat.is_none() {
-            chat = self.store.get_official_forum_chat_id().await?;
-        }
+        let chat = configured_chat.or(stored_chat);
+        let creating_key = format!("forum-creating:{category}");
         if let Some(user) = &self.user_mtproto
             && user.is_authorized().await
         {
             let id = if let Some(id) = chat {
+                // Recover stuck intent marker when an explicit forum ID is provided (`v6` parity).
+                let _ = self.store.set_kv(&creating_key, "").await;
+                if stored_chat != Some(id) {
+                    let _ = self.store.set_kv(&key, &id.to_string()).await;
+                    if category == "official" {
+                        let _ = self.store.save_official_forum_chat_id(id).await;
+                    }
+                }
+                let _ = user
+                    .ensure_forum_ready(id, self.bot_id, self.bot_username.as_deref())
+                    .await;
                 id
             } else {
+                if self
+                    .store
+                    .get_kv(&creating_key)
+                    .await?
+                    .as_deref()
+                    .is_some_and(|v| v == "creating")
+                {
+                    anyhow::bail!(
+                        "Previous {category} forum creation did not confirm; inspect Telegram groups and set {env_key} to recover without creating a duplicate forum."
+                    );
+                }
+                self.store.set_kv(&creating_key, "creating").await?;
                 let name = match category {
                     "contact" => "WeChat Contacts",
                     "room" => "WeChat Groups",
                     "official" => "WeChat Official Accounts",
                     _ => "WeChat",
                 };
-                let id = user
-                    .create_official_forum(name, self.bot_id, self.bot_username.as_deref())
-                    .await?;
-                self.store.set_kv(&key, &id.to_string()).await?;
-                if category == "official" {
-                    self.store.save_official_forum_chat_id(id).await?;
+                match user
+                    .create_official_forum_with_folder(
+                        name,
+                        self.bot_id,
+                        self.bot_username.as_deref(),
+                        self.cfg.auto_organize_folder,
+                    )
+                    .await
+                {
+                    Ok(id) => {
+                        self.store.set_kv(&key, &id.to_string()).await?;
+                        if category == "official" {
+                            self.store.save_official_forum_chat_id(id).await?;
+                        }
+                        let _ = self.store.set_kv(&creating_key, "").await;
+                        id
+                    }
+                    Err(err) => return Err(err),
                 }
-                id
             };
             return self.provision_topic(id, title, wxid, Some(user)).await;
         }
         let id = chat.context("请先登录 Telegram 个人账号或指定话题群")?;
+        let _ = self.store.set_kv(&creating_key, "").await;
         self.provision_topic(id, title, wxid, None).await
     }
 
@@ -311,6 +380,15 @@ impl Bridge {
     }
 
     pub(crate) async fn move_route(&self, old: Binding, fold: bool) -> Result<Binding> {
+        self.move_route_opts(old, fold, true).await
+    }
+
+    pub(crate) async fn move_route_opts(
+        &self,
+        old: Binding,
+        fold: bool,
+        archive_legacy: bool,
+    ) -> Result<Binding> {
         let mode = self
             .cfg
             .forum_mode(&self.runtime_cfg.read().await.forum_topics_mode);
@@ -361,7 +439,7 @@ impl Bridge {
             next.tg_chat_id = user
                 .create_bound_group(
                     &old.title,
-                    self.cfg.tg_owner_id,
+                    self.owner_id(),
                     self.bot_id,
                     self.bot_username.as_deref(),
                 )
@@ -398,18 +476,19 @@ impl Bridge {
         next.updated_at = Utc::now().timestamp();
         self.bind_route(&next).await?;
         if old.tg_topic_id.is_none() && fold {
-            if let Some(user) = &self.user_mtproto {
+            if archive_legacy && let Some(user) = &self.user_mtproto {
                 let _ = user.archive_chats(&[old.tg_chat_id], true).await;
             }
-            // Post a zero-copy jump anchor into the new topic pointing back to the archived group (`v6` parity).
+            // Post a zero-copy jump anchor into the new topic pointing back to the original group (`v6` parity).
             let jump_url = self.build_chat_jump_url(old.tg_chat_id, None).await;
+            let archive_note = if archive_legacy { "（已归档）" } else { "" };
             let anchor_text = match jump_url {
                 Some(url) => format!(
-                    "📌 历史记录保留在原独立群（已归档）：<a href=\"{}\">点此直达原群查看历史</a>",
+                    "📌 历史记录保留在原独立群{archive_note}：<a href=\"{}\">点此直达原群查看历史</a>",
                     escape_html(&url)
                 ),
                 None => format!(
-                    "📌 历史记录保留在原独立群（已归档，群 ID <code>{}</code>）。",
+                    "📌 历史记录保留在原独立群{archive_note}（群 ID <code>{}</code>）。",
                     old.tg_chat_id
                 ),
             };
@@ -439,7 +518,7 @@ impl Bridge {
     /// An explicit private command is required before changing any existing chat.
     pub(crate) async fn migrate_routes(&self, msg: &TgMessage, arg: &str) -> Result<String> {
         ensure!(
-            msg.chat.kind == "private" && msg.chat.id == self.cfg.tg_owner_id,
+            msg.chat.kind == "private" && msg.chat.id == self.owner_id(),
             "请在主人私聊中执行批量迁移"
         );
         let mode = self
@@ -807,8 +886,9 @@ impl Bridge {
         }
     }
     pub(crate) async fn orphan_groups(&self, msg: &TgMessage, arg: &str) -> Result<String> {
+        let owner_id = self.owner_id();
         ensure!(
-            msg.chat.kind == "private" && msg.chat.id == self.cfg.tg_owner_id,
+            msg.chat.kind == "private" && msg.chat.id == owner_id,
             "请在主人私聊中使用 /orphans"
         );
         let user = self
@@ -816,7 +896,7 @@ impl Bridge {
             .as_ref()
             .context("需要登录 Telegram 个人账号")?;
         ensure!(
-            user.self_user_id().await == Some(self.cfg.tg_owner_id),
+            user.self_user_id().await == Some(owner_id),
             "请登录主人账号"
         );
         let _guard = self.group_create_lock.write().await;
@@ -858,7 +938,7 @@ impl Bridge {
             let Ok((ids, creator)) = user.basic_participants(id).await else {
                 continue;
             };
-            if ids.len() != 2 || !ids.contains(&self.bot_id) || !ids.contains(&self.cfg.tg_owner_id)
+            if ids.len() != 2 || !ids.contains(&self.bot_id) || !ids.contains(&owner_id)
             {
                 continue;
             }
@@ -872,7 +952,7 @@ impl Bridge {
                     user.archive_chats(&[id], true).await?;
                     return Ok(format!("已归档 {id}，聊天记录保留。"));
                 }
-                ensure!(creator == Some(self.cfg.tg_owner_id), "仅能删除你创建的群");
+                ensure!(creator == Some(owner_id), "仅能删除你创建的群");
                 user.delete_or_quit_group(id).await?;
                 return Ok(format!("已删除未绑定双人群 {id}。"));
             }
@@ -892,7 +972,7 @@ impl Bridge {
             if !archived {
                 text += &format!("\n仅归档 <code>/orphans archive {id}</code>");
             }
-            if creator == Some(self.cfg.tg_owner_id) {
+            if creator == Some(owner_id) {
                 text += &format!("\n永久删除 <code>/orphans confirm {id}</code>");
             }
             rows.push(text);

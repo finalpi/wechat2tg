@@ -24,7 +24,7 @@ impl InteractionStore {
         let scope = (b.tg_chat_id, b.tg_topic_id);
         self.pending_mentions.remove(&scope);
         self.group_sessions.retain(|_, s| !s.matches_route(scope));
-        self.pending_prompts.remove(&scope);
+        self.clear_pending_prompt(&scope);
         self.latest_solitaire.remove(&scope);
         self.command_prompts.remove(&scope);
         self.command_cards.retain(|_, card| !card.is_scope(scope));

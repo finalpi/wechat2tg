@@ -67,6 +67,13 @@ impl Bridge {
     ) -> Result<TgMessage, TelegramError> {
         let key = checkpoint_key(item.id);
         let emoji_picture = self.runtime_cfg.read().await.emoji_picture;
+        let db_fallback_links = bridge_webui::v6_setting(self.store.as_ref(), "TELEGRAM_EMOJI_FALLBACK")
+            .await
+            .ok()
+            .flatten()
+            .map(|v| !v.trim().eq_ignore_ascii_case("text"))
+            .unwrap_or_else(bridge_core::emoji_fallback_links_enabled);
+        let fallback_links = emoji_picture || db_fallback_links;
         let effective_custom = custom && !self.tg.is_custom_emoji_rejected(item.tg_chat_id);
         let stored = self.store.get_kv(&key).await.map_err(preparation)?;
         let (chunks, mut receipts): (Vec<String>, Vec<i64>) = match stored.filter(|s| !s.is_empty())
@@ -74,10 +81,10 @@ impl Bridge {
             Some(raw) => serde_json::from_str(&raw).map_err(|_| unknown())?,
             None => {
                 let rendered = if opts.raw_wechat_content {
-                    bridge_core::render_wechat_emoji_html_bounded(
+                    bridge_core::render_wechat_emoji_html_with_fallback(
                         html,
                         effective_custom,
-                        emoji_picture,
+                        fallback_links,
                         Some(4096),
                     )
                 } else {
@@ -109,15 +116,33 @@ impl Bridge {
                 options.reply_markup = None;
             }
             let result = self.tg.send_message(item.tg_chat_id, part, &options).await;
-            let fallback_links = emoji_picture || bridge_core::emoji_fallback_links_enabled();
             let sent = match result {
                 Err(TelegramError::Api { code: 400, .. }) if part.contains("<tg-emoji") => {
                     self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                     let cache_json = self.tg.export_custom_emoji_cache().to_string();
                     let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
                     let fallback = bridge_core::render_wechat_emoji_fallback_html(part, fallback_links);
-                    self.tg
+                    match self
+                        .tg
                         .send_message(item.tg_chat_id, &fallback, &options)
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(TelegramError::Api { code: 400, .. })
+                            if fallback.contains("<tg-time") =>
+                        {
+                            let stripped = bridge_core::strip_tg_time_tags(&fallback);
+                            self.tg
+                                .send_message(item.tg_chat_id, &stripped, &options)
+                                .await?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(TelegramError::Api { code: 400, .. }) if part.contains("<tg-time") => {
+                    let stripped = bridge_core::strip_tg_time_tags(part);
+                    self.tg
+                        .send_message(item.tg_chat_id, &stripped, &options)
                         .await?
                 }
                 Ok(msg) => {

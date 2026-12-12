@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     revoketelegramstatus TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_wxid_ts ON inbox (wxid, timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS inbox_remote ON inbox (remoteid);
 
 CREATE TABLE IF NOT EXISTS blacklist (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1321,6 +1322,112 @@ impl BridgeStore for SqliteStore {
         Ok(())
     }
 
+    async fn get_official_forum_chat_id(&self) -> Result<Option<i64>> {
+        if self.table_exists("official_account_forum").await?
+            && let Some(cid) = sqlx::query_scalar::<_, i64>(
+                "SELECT \"chatId\" FROM official_account_forum
+                 WHERE \"creationStatus\"='ready' AND \"chatId\" < 0 ORDER BY id ASC LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?
+        {
+            return Ok(Some(cid));
+        }
+        if self.table_exists("chat_forum").await?
+            && let Some(cid) = sqlx::query_scalar::<_, i64>(
+                "SELECT \"chatId\" FROM chat_forum
+                 WHERE category='official' AND \"creationStatus\"='ready' AND \"chatId\" < 0 LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?
+        {
+            return Ok(Some(cid));
+        }
+        Ok(self
+            .get_kv("official_forum_chat_id")
+            .await?
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|&id| id != 0))
+    }
+
+    async fn save_official_forum_chat_id(&self, chat_id: i64) -> Result<()> {
+        self.set_kv("official_forum_chat_id", &chat_id.to_string())
+            .await?;
+        if self.table_exists("official_account_forum").await? {
+            let existing: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM official_account_forum ORDER BY id ASC LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(id) = existing {
+                let _ = sqlx::query(
+                    "UPDATE official_account_forum SET \"chatId\" = ?, \"creationStatus\" = 'ready' WHERE id = ?",
+                )
+                .bind(chat_id)
+                .bind(id)
+                .execute(&self.pool)
+                .await;
+            } else {
+                let _ = sqlx::query(
+                    "INSERT INTO official_account_forum (\"chatId\", \"creationStatus\") VALUES (?, 'ready')",
+                )
+                .bind(chat_id)
+                .execute(&self.pool)
+                .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn is_official_topic_wxid(&self, wxid: &str) -> Result<bool> {
+        if !self.table_exists("official_account_topic").await? {
+            return Ok(false);
+        }
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM official_account_topic WHERE \"wxId\" = ? LIMIT 1",
+        )
+        .bind(wxid)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    async fn upsert_official_topic(
+        &self,
+        wxid: &str,
+        chat_id: i64,
+        thread_id: i64,
+        name: &str,
+    ) -> Result<()> {
+        if !self.table_exists("official_account_topic").await? {
+            return Ok(());
+        }
+        let random_id = format!("{:016x}", {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{wxid}:{chat_id}:{thread_id}").hash(&mut h);
+            h.finish()
+        });
+        let _ = sqlx::query(
+            r#"INSERT INTO official_account_topic
+               ("wxId","chatId","threadId",name,"isReceive","isForwardOthers",status,"randomId")
+               VALUES (?,?,?,?,1,0,'ready',?)
+               ON CONFLICT("wxId") DO UPDATE SET
+                 "chatId" = excluded."chatId",
+                 "threadId" = excluded."threadId",
+                 name = excluded.name,
+                 status = 'ready'"#,
+        )
+        .bind(wxid)
+        .bind(chat_id)
+        .bind(thread_id)
+        .bind(name)
+        .bind(random_id)
+        .execute(&self.pool)
+        .await;
+        Ok(())
+    }
+
     async fn list_inbox_conversations(
         &self,
         query: Option<&str>,
@@ -1388,20 +1495,55 @@ impl BridgeStore for SqliteStore {
         before_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<InboxMessage>> {
+        // Order & paginate by normalized `(timestamp DESC, id DESC)` matching `v6:message-store.ts:240-253`.
         let rows = if let Some(bid) = before_id {
-            sqlx::query(
-                "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
-                        status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
-                        COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
-                 FROM inbox
-                 WHERE wxid = ? AND COALESCE(hidden, 0) = 0 AND id < ?
-                 ORDER BY id DESC LIMIT ?",
+            let cursor_ts: Option<i64> = sqlx::query_scalar(
+                "SELECT CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END
+                 FROM inbox WHERE id = ? LIMIT 1",
             )
-            .bind(wxid)
             .bind(bid)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(bts) = cursor_ts {
+                sqlx::query(
+                    "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
+                            status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
+                            COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
+                     FROM inbox
+                     WHERE wxid = ? AND COALESCE(hidden, 0) = 0
+                       AND (
+                           (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) < ?
+                           OR (
+                               (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) = ?
+                               AND id < ?
+                           )
+                       )
+                     ORDER BY (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) DESC, id DESC
+                     LIMIT ?",
+                )
+                .bind(wxid)
+                .bind(bts)
+                .bind(bts)
+                .bind(bid)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            } else {
+                sqlx::query(
+                    "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
+                            status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
+                            COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
+                     FROM inbox
+                     WHERE wxid = ? AND COALESCE(hidden, 0) = 0 AND id < ?
+                     ORDER BY (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) DESC, id DESC
+                     LIMIT ?",
+                )
+                .bind(wxid)
+                .bind(bid)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
         } else {
             sqlx::query(
                 "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
@@ -1409,7 +1551,8 @@ impl BridgeStore for SqliteStore {
                         COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
                  FROM inbox
                  WHERE wxid = ? AND COALESCE(hidden, 0) = 0
-                 ORDER BY id DESC LIMIT ?",
+                 ORDER BY (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) DESC, id DESC
+                 LIMIT ?",
             )
             .bind(wxid)
             .bind(limit)
@@ -1469,14 +1612,21 @@ impl BridgeStore for SqliteStore {
         durable::prune(&self.pool, before_ts).await
     }
 
+    async fn prune_outbox(&self, before_ts: i64) -> Result<u64> {
+        durable::prune_outbox(&self.pool, before_ts).await
+    }
+
     async fn referenced_attachment_ids(&self) -> Result<std::collections::HashSet<String>> {
         durable::referenced_attachments(&self.pool).await
     }
 
     async fn get_unsynced_counts(&self) -> Result<Vec<(String, i64)>> {
         Ok(sqlx::query_as(
-            "SELECT wxid,COUNT(*) FROM inbox WHERE COALESCE(hidden,0)=0
-            AND telegramstatus IN ('failed','unknown') GROUP BY wxid",
+            "SELECT wxid, COUNT(*) FROM inbox
+             WHERE COALESCE(hidden,0) = 0
+               AND COALESCE(revokestatus, 'none') <> 'revoked'
+               AND telegramstatus IN ('failed','unknown')
+             GROUP BY wxid",
         )
         .fetch_all(&self.pool)
         .await?)

@@ -222,13 +222,14 @@ impl Bridge {
             && size.unwrap_or_default() <= MAX_SIZE
         {
             let key = media_key(self.bot_id, msg.chat.id, msg.message_id);
-            let data = json!({"chat":msg.chat.id,"id":msg.message_id,"file":file,"owner":self.cfg.tg_owner_id,"topic":msg.message_thread_id});
+            let data = json!({"chat":msg.chat.id,"id":msg.message_id,"file":file,"owner":self.owner_id(),"topic":msg.message_thread_id});
             let _ = self.store.set_kv(&key, &data.to_string()).await;
         }
     }
     async fn sticker_allowed(&self, chat: i64, topic: Option<i64>) -> bool {
-        self.cfg.tg_owner_id > 0
-            && (chat == self.cfg.tg_owner_id
+        let owner = self.owner_id();
+        owner > 0
+            && (chat == owner
                 || self
                     .store
                     .get_binding_by_tg(chat, topic)
@@ -238,7 +239,8 @@ impl Bridge {
                     .is_some())
     }
     pub(crate) async fn handle_sticker_reaction(&self, r: TgMessageReaction) {
-        if !r.new_owner_thumb(self.cfg.tg_owner_id, self.started_at) {
+        let owner = self.owner_id();
+        if !r.new_owner_thumb(owner, self.started_at) {
             return;
         }
         let chat = r.chat.id;
@@ -254,7 +256,7 @@ impl Bridge {
         let (bytes, topic) = if let Some(c) = cached
             && c["chat"] == chat
             && c["id"] == msg
-            && c["owner"] == self.cfg.tg_owner_id
+            && c["owner"] == owner
             && let Some(file) = c["file"].as_str()
         {
             let topic = c["topic"].as_i64();
@@ -281,7 +283,7 @@ impl Bridge {
                 return;
             };
             if bot.bot_id() != self.bot_id
-                || (chat != self.cfg.tg_owner_id
+                || (chat != owner
                     && !self
                         .store
                         .list_bindings()
@@ -297,7 +299,7 @@ impl Bridge {
             };
             let Ok(Ok(data)) = tokio::time::timeout(
                 Duration::from_secs(20),
-                bot.historical_sticker(chat, mid, self.cfg.tg_owner_id),
+                bot.historical_sticker(chat, mid, owner),
             )
             .await
             else {
@@ -363,7 +365,7 @@ impl Bridge {
     async fn collect_media(&self, bytes: Vec<u8>) -> Result<String> {
         let _slot = QUEUE.try_acquire().context("收藏队列已满，请稍后再试。")?;
         let _guard = PACK_LOCK.lock().await;
-        let owner = self.cfg.tg_owner_id;
+        let owner = self.owner_id();
         let user = self.bot_username.as_deref().context("请先配置机器人账号")?;
         ensure!(
             owner > 0

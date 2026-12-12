@@ -172,6 +172,18 @@ impl Alerts {
         }
     }
 
+    fn message_failure(&self, attempts: u32, title: &str) {
+        if attempts == self.threshold {
+            self.publish(
+                title,
+                &format!(
+                    "单条消息已连续 {} 次发送失败，请检查连接和消息状态。结果不确定时，请先核对收件方再补发。",
+                    self.threshold
+                ),
+            );
+        }
+    }
+
     fn online(&self, online: bool) {
         if !self.offline.swap(!online, Ordering::Relaxed) && !online {
             self.publish(
@@ -185,6 +197,11 @@ impl Alerts {
 pub(crate) fn telegram_delivery(ok: bool) {
     if let Some(Some(alerts)) = ALERTS.get() {
         alerts.delivery(&alerts.telegram_failures, ok, "Telegram 转发尚未完成");
+    }
+}
+pub(crate) fn telegram_message_failure(attempts: u32) {
+    if let Some(Some(alerts)) = ALERTS.get() {
+        alerts.message_failure(attempts, "Telegram 转发尚未完成");
     }
 }
 pub(crate) fn wechat_delivery(ok: bool) {

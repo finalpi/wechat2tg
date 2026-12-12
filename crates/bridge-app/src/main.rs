@@ -67,6 +67,12 @@ impl TelegramBridgePort for AttachedTelegramPort {
     }
 
     fn mini_app_owner_id(&self) -> Option<i64> {
+        if let Some(b) = self.bridge.get() {
+            let live = b.owner_id();
+            if live > 0 {
+                return Some(live);
+            }
+        }
         (self.tg_owner_id > 0).then_some(self.tg_owner_id)
     }
 
@@ -93,8 +99,8 @@ impl TelegramBridgePort for AttachedTelegramPort {
         &self,
         init_data: &str,
     ) -> Result<bridge_webui::MiniAppAuthVerdict> {
-        let owner_id = if self.tg_owner_id > 0 {
-            self.tg_owner_id
+        let owner_id = if let Some(live) = self.mini_app_owner_id() {
+            live
         } else {
             self.store
                 .get_v6_bot_config()
@@ -385,8 +391,20 @@ async fn run_standalone_webui() -> Result<()> {
     use std::net::SocketAddr;
     use std::path::PathBuf;
 
+    let default_level = match std::env::var("LOG_LEVEL")
+        .unwrap_or_else(|_| "info".into())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "fatal" | "error" => "error",
+        "warn" => "warn",
+        "debug" => "debug",
+        "trace" => "trace",
+        _ => "info",
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(build_env_filter("info"))
+        .with_env_filter(build_env_filter(default_level))
         .init();
 
     let database_url = config::database_url();
@@ -622,13 +640,16 @@ async fn run_bridge() -> Result<()> {
     }
     if cfg.tg_enabled {
         anyhow::ensure!(
-            cfg.tg_owner_id > 0,
-            "Set a positive TG_OWNER_ID for the bot owner before enabling Telegram"
+            cfg.tg_owner_id >= 0,
+            "TG_OWNER_ID must be non-negative (or unset to claim on first /start)"
         );
         anyhow::ensure!(
-            previous.chat_id <= 0 || previous.chat_id == cfg.tg_owner_id,
+            previous.chat_id <= 0 || cfg.tg_owner_id == 0 || previous.chat_id == cfg.tg_owner_id,
             "TG_OWNER_ID differs from the stored owner. Use a separate database for a different account."
         );
+        if cfg.tg_owner_id == 0 {
+            info!("TG_OWNER_ID unset on fresh install; first private /start or /login will claim owner");
+        }
     }
     if let Some(expected) = cfg.wx_wxid.as_deref() {
         let existing = match store.get_session().await? {
@@ -807,7 +828,7 @@ async fn run_bridge() -> Result<()> {
                 &mtp_cfg,
                 Arc::clone(&store),
                 mtp_tx.clone(),
-                Some(cfg.tg_owner_id),
+                (cfg.tg_owner_id > 0).then_some(cfg.tg_owner_id),
             )
             .await
             {
@@ -834,10 +855,16 @@ async fn run_bridge() -> Result<()> {
     if let Some(ref user) = user_mtproto
         && user.has_server_authorization().await?
     {
-        anyhow::ensure!(
-            user.self_user_id().await == Some(cfg.tg_owner_id),
-            "User MTProto session does not match TG_OWNER_ID"
-        );
+        if cfg.tg_owner_id > 0 {
+            anyhow::ensure!(
+                user.self_user_id().await == Some(cfg.tg_owner_id),
+                "User MTProto session does not match TG_OWNER_ID"
+            );
+        } else if let Some(uid) = user.self_user_id().await
+            && uid > 0
+        {
+            cfg.tg_owner_id = uid;
+        }
     }
     // Shared live runtime config so WebUI PATCH /api/config updates Bridge immediately.
     let shared_runtime_cfg = Arc::new(tokio::sync::RwLock::new(bridge_core::BotRuntimeConfig {
@@ -851,10 +878,13 @@ async fn run_bridge() -> Result<()> {
     // Install Telegram Mini App menu button ("控制台") for owner if WEBUI_MINI_APP_URL is configured.
     if cfg.webui_enabled
         && cfg.tg_owner_id > 0
-        && let Some(ref mini_url) = cfg.webui_mini_app_url
+        && let Some(mini_url) = cfg
+            .webui_mini_app_url
+            .as_deref()
+            .and_then(commands::welcome::normalize_mini_app_url)
     {
         match tg
-            .set_chat_menu_button_webapp(cfg.tg_owner_id, "控制台", mini_url)
+            .set_chat_menu_button_webapp(cfg.tg_owner_id, "控制台", &mini_url)
             .await
         {
             Ok(_) => {
@@ -977,6 +1007,18 @@ async fn run_bridge() -> Result<()> {
             while let Some(ev) = rx.recv().await {
                 match ev {
                     CallbackEvent::Messages { wxid, msgs } => {
+                        let active = cb_bridge.active_wxid().await;
+                        if let Some(ref current) = active
+                            && !current.is_empty()
+                            && current != &wxid
+                        {
+                            warn!(
+                                callback_wxid = %wxid,
+                                active_wxid = %current,
+                                "ignoring WeChat callback batch for non-active account"
+                            );
+                            continue;
+                        }
                         cb_bridge.handle_raw_wechat_batch(&wxid, msgs).await;
                     }
                     CallbackEvent::WakeSync { .. } => {
@@ -1026,6 +1068,27 @@ async fn run_bridge() -> Result<()> {
             tokio::time::sleep(Duration::from_secs(900)).await;
         }
     });
+    // Hourly outbox/link retention cleanup (preserves WebUI inbox & media, matching `v6`).
+    let outbox_gc = Arc::clone(&bridge);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let expire_secs =
+                bridge_webui::v6_setting(outbox_gc.store.as_ref(), "MESSAGE_BUFFER_EXPIRE_TIME")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.trim().parse::<i64>().ok())
+                    .map(|ms| (ms / 1000).max(7 * 86400))
+                    .unwrap_or(7 * 86400);
+            let cutoff = chrono::Utc::now().timestamp() - expire_secs;
+            if let Err(e) = outbox_gc.store.prune_outbox(cutoff).await {
+                warn!(%e, "hourly outbox retention failed");
+            }
+        }
+    });
     let daily = Arc::clone(&bridge);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(300)).await;
@@ -1045,7 +1108,8 @@ async fn run_bridge() -> Result<()> {
                     .unwrap_or(7);
                 if (1..=36500).contains(&days) {
                     let cutoff = chrono::Utc::now().timestamp() - days * 86400;
-                    match daily.store.prune_history(cutoff).await {
+                    // Prune only bridge outbox/link/reservation rows; preserve WebUI inbox & media (`v6` parity).
+                    match daily.store.prune_outbox(cutoff).await {
                         Ok(_) => {
                             prune_orphaned_media_files(daily.store.as_ref(), cutoff).await;
                         }

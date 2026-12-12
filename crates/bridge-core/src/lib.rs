@@ -27,11 +27,12 @@ pub use streak::TelegramSenderStreak;
 pub use wechat_emoji::{
     emoji_fallback_links_enabled, render_wechat_custom_emoji_html,
     render_wechat_emoji_fallback_html, render_wechat_emoji_html, render_wechat_emoji_html_bounded,
-    strip_telegram_custom_emoji,
+    render_wechat_emoji_html_with_fallback, strip_telegram_custom_emoji,
 };
 pub use xml::{
     ParsedAppMsg, ParsedQuote, ParsedRevoke, configured_tz_offset, parse_app_msg,
-    parse_chat_record, parse_quote, parse_record_time_with_unix, parse_revoke, split_group_sender,
+    parse_chat_record, parse_chat_record_top_level, parse_quote, parse_record_time_with_unix,
+    parse_revoke, split_group_sender,
 };
 
 pub use wechat_emoji::{restore_wechat_aliases,may_have_pack_emoji};

@@ -237,6 +237,11 @@ pub trait BridgeStore: Send + Sync {
     async fn latest_inbox_id(&self) -> Result<i64>;
     async fn find_inbox_by_request(&self, request_id: &str) -> Result<Option<InboxMessage>>;
     async fn prune_history(&self, before_ts: i64) -> Result<u64>;
+    /// Prunes only completed delivery outbox rows, link mappings, and finalized reservations
+    /// older than `before_ts`, preserving WebUI `inbox` messages and `media` (`v6` parity).
+    async fn prune_outbox(&self, before_ts: i64) -> Result<u64> {
+        self.prune_history(before_ts).await
+    }
     async fn referenced_attachment_ids(&self) -> Result<std::collections::HashSet<String>> {
         Ok(std::collections::HashSet::new())
     }

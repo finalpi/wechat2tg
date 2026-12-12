@@ -251,11 +251,21 @@ struct RawRecordItem {
     emoji_md5: String,
 }
 
-/// Parses a WeChat `<recordinfo>` XML payload into a clean `ChatRecord`.
+/// Parses a WeChat `<recordinfo>` XML payload into a clean `ChatRecord` (flattening nested
+/// `datatype=17` inner items so legacy callers/tests see inner attachments).
 pub fn parse_chat_record(record_xml: &str) -> ChatRecord {
     let mut items = Vec::new();
     let mut title = String::new();
-    collect_record(record_xml, &mut items, &mut title, 0);
+    collect_record(record_xml, &mut items, &mut title, 0, true);
+    render_items(items, title)
+}
+
+/// Parses a WeChat `<recordinfo>` XML payload WITHOUT flattening nested `datatype=17` records
+/// into the parent list, keeping nested records behind interactive expand buttons (`v6` parity).
+pub fn parse_chat_record_top_level(record_xml: &str) -> ChatRecord {
+    let mut items = Vec::new();
+    let mut title = String::new();
+    collect_record(record_xml, &mut items, &mut title, 0, false);
     render_items(items, title)
 }
 
@@ -264,6 +274,7 @@ fn collect_record(
     items: &mut Vec<RawRecordItem>,
     title: &mut String,
     depth: usize,
+    flatten_nested: bool,
 ) {
     if depth > 6 || items.len() >= 1000 {
         return;
@@ -308,8 +319,10 @@ fn collect_record(
                         None
                     };
                     items.push(item);
-                    if let Some(inner) = nested.filter(|s| s.contains("<dataitem")) {
-                        collect_record(&inner, items, &mut String::new(), depth + 1);
+                    if flatten_nested
+                        && let Some(inner) = nested.filter(|s| s.contains("<dataitem"))
+                    {
+                        collect_record(&inner, items, &mut String::new(), depth + 1, true);
                     }
                     current = parents.pop();
                     if items.len() >= 1000 {
@@ -396,7 +409,13 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                         } else {
                             item.data_title.clone()
                         },
-                        file_name: format!("video-{id}.mp4"),
+                        file_name: if item.data_title.trim().is_empty() {
+                            format!("video-{id}.mp4")
+                        } else if item.data_title.trim().to_ascii_lowercase().ends_with(".mp4") {
+                            item.data_title.trim().to_string()
+                        } else {
+                            format!("{}.mp4", item.data_title.trim())
+                        },
                         data_id: item.data_id.clone(),
                         cdn_url: item.cdn_url.clone(),
                         cdn_key: item.cdn_key.clone(),
@@ -467,7 +486,7 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                 if item.data_title.is_empty() {
                     "[聊天记录]".to_string()
                 } else {
-                    format!("[聊天记录] {}", escape_html(&item.data_title))
+                    escape_html(&item.data_title)
                 }
             }
             19 => {
@@ -515,7 +534,11 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                     image_id = Some(id.clone());
                     is_image_only = true;
                 }
-                "[表情]".to_string()
+                if !item.data_desc.trim().is_empty() {
+                    escape_html(item.data_desc.trim())
+                } else {
+                    "[动画表情]".to_string()
+                }
             }
             _ => "[未知类型]".to_string(),
         };
@@ -629,6 +652,26 @@ pub fn configured_tz_offset() -> FixedOffset {
     }
     if tz.eq_ignore_ascii_case("Asia/Tokyo") || tz.eq_ignore_ascii_case("Asia/Seoul") {
         return FixedOffset::east_opt(9 * 3600).unwrap();
+    }
+    let named_hours: Option<i32> = match tz.to_ascii_lowercase().as_str() {
+        "asia/bangkok" | "asia/ho_chi_minh" | "asia/jakarta" => Some(7 * 3600),
+        "asia/kolkata" | "asia/calcutta" => Some(5 * 3600 + 1800),
+        "asia/dubai" => Some(4 * 3600),
+        "europe/moscow" => Some(3 * 3600),
+        "europe/berlin" | "europe/paris" | "europe/amsterdam" | "europe/zurich" => Some(3600),
+        "europe/london" => Some(0),
+        "australia/sydney" | "australia/melbourne" => Some(10 * 3600),
+        "pacific/auckland" => Some(12 * 3600),
+        "america/new_york" | "america/toronto" | "us/eastern" => Some(-5 * 3600),
+        "america/chicago" | "us/central" => Some(-6 * 3600),
+        "america/denver" | "us/mountain" => Some(-7 * 3600),
+        "america/los_angeles" | "america/vancouver" | "us/pacific" => Some(-8 * 3600),
+        _ => None,
+    };
+    if let Some(secs) = named_hours
+        && let Some(off) = FixedOffset::east_opt(secs)
+    {
+        return off;
     }
     if let Some(rest) = tz
         .strip_prefix("UTC")

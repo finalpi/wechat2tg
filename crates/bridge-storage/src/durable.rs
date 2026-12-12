@@ -431,6 +431,30 @@ pub(super) async fn prune(pool: &Pool<DB>, before_ts: i64) -> Result<u64> {
     Ok(count)
 }
 
+/// Prunes only completed outbox rows, link mappings, and finalized reservations older than
+/// `before_ts`, keeping WebUI `inbox` history and `media` attachments intact (`v6` parity).
+pub(super) async fn prune_outbox(pool: &Pool<DB>, before_ts: i64) -> Result<u64> {
+    ensure!(
+        before_ts > 0 && before_ts < Utc::now().timestamp(),
+        "invalid outbox cutoff"
+    );
+    let mut tx = pool.begin().await?;
+    let mut count = 0;
+    for stmt in [
+        "DELETE FROM rs.rs_outbox WHERE status IN ('sent','cancelled') AND updated_at < $1",
+        "DELETE FROM rs.message_links WHERE created_at < $1",
+        "DELETE FROM rs.send_reservations WHERE response IS NOT NULL AND created_at < $1",
+    ] {
+        count += sqlx::query(&sql(stmt))
+            .bind(before_ts)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    }
+    tx.commit().await?;
+    Ok(count)
+}
+
 pub(super) async fn referenced_attachments(
     pool: &Pool<DB>,
 ) -> Result<std::collections::HashSet<String>> {

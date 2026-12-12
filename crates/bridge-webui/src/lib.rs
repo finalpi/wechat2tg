@@ -130,6 +130,8 @@ pub struct WebUiState {
     pub restart_required: std::sync::atomic::AtomicBool,
     pub startup_env: RwLock<Option<BTreeMap<String, String>>>,
     pub sse_active: std::sync::atomic::AtomicUsize,
+    /// Live WeChat connection state: `0` = unknown/standalone, `1` = offline, `2` = online.
+    pub wechat_online_state: std::sync::atomic::AtomicU8,
     pub auth_failures: std::sync::Mutex<HashMap<String, Vec<i64>>>,
     pub ai_busy: tokio::sync::Mutex<()>,
     pub avatar_urls: RwLock<HashMap<String, String>>,
@@ -194,6 +196,7 @@ impl WebUiState {
             restart_required: std::sync::atomic::AtomicBool::new(false),
             startup_env: RwLock::new(None),
             sse_active: std::sync::atomic::AtomicUsize::new(0),
+            wechat_online_state: std::sync::atomic::AtomicU8::new(0),
             auth_failures: std::sync::Mutex::new(HashMap::new()),
             ai_busy: tokio::sync::Mutex::new(()),
             avatar_urls: RwLock::new(HashMap::new()),
@@ -258,7 +261,24 @@ impl WebUiState {
         }
     }
 
+    pub fn is_wechat_online(&self, session_present: bool) -> bool {
+        match self
+            .wechat_online_state
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            2 => true,
+            1 => false,
+            _ => session_present,
+        }
+    }
+
     pub fn publish_event(&self, event: WebUiEvent) {
+        if let WebUiEvent::StatusChanged { wechat_logged_in } = &event {
+            self.wechat_online_state.store(
+                if *wechat_logged_in { 2 } else { 1 },
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         let _ = self.events_tx.send(event);
     }
 
@@ -424,13 +444,16 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
                             .ok()
                             .flatten()
                             .is_some_and(|s| s.trim().starts_with("https://"));
-                    let frame_ancestors = if mini_app_enabled {
-                        "frame-ancestors https://web.telegram.org https://*.web.telegram.org"
+                    let (script_src, frame_ancestors) = if mini_app_enabled {
+                        (
+                            "script-src 'self' 'unsafe-inline' https://telegram.org",
+                            "frame-ancestors https://web.telegram.org https://*.web.telegram.org",
+                        )
                     } else {
-                        "frame-ancestors 'none'"
+                        ("script-src 'self' 'unsafe-inline'", "frame-ancestors 'none'")
                     };
                     let csp = format!(
-                        "default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'; {frame_ancestors}"
+                        "default-src 'self'; {script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'; {frame_ancestors}"
                     );
                     if let Ok(val) = axum::http::HeaderValue::from_str(&csp) {
                         resp.headers_mut()
@@ -476,31 +499,25 @@ struct AuthQuery {
     token: Option<String>,
 }
 
-pub(crate) fn client_rate_key(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("local")
-        .to_string()
+pub(crate) fn client_rate_key(_headers: &HeaderMap) -> String {
+    // Do NOT trust client-supplied `X-Forwarded-For` / `X-Real-IP` headers for auth rate limiting
+    // (spoofing them would bypass the 20/min brute-force limit; matches `v6:server.ts:283`).
+    "local".to_string()
 }
 
 pub(crate) fn check_origin_and_rate_limit(
     state: &WebUiState,
     headers: &HeaderMap,
 ) -> Result<String, Response> {
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
-    {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let Some(host) = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response());
+        };
         let origin_host = origin
             .strip_prefix("https://")
             .or_else(|| origin.strip_prefix("http://"))
@@ -510,8 +527,17 @@ pub(crate) fn check_origin_and_rate_limit(
             .unwrap_or("");
         let origin_hostname = origin_host.split(':').next().unwrap_or("");
         let is_https = origin.starts_with("https://");
+        let mini_app_configured = std::env::var("WEBUI_MINI_APP_URL")
+            .ok()
+            .is_some_and(|s| s.trim().starts_with("https://"))
+            || state
+                .telegram
+                .as_ref()
+                .and_then(|t| t.mini_app_owner_id())
+                .is_some();
         // Exact host match (prevents `https://web.telegram.org.evil.com` prefix bypass).
-        let allowed_mini_app = is_https
+        let allowed_mini_app = mini_app_configured
+            && is_https
             && (origin_hostname.eq_ignore_ascii_case("web.telegram.org")
                 || origin_hostname
                     .to_ascii_lowercase()
@@ -1118,8 +1144,12 @@ async fn handle_static_fallback(
     State(state): State<Arc<WebUiState>>,
     uri: axum::http::Uri,
 ) -> Response {
-    // NEVER return index.html for unknown /api/* routes (prevents HTML-as-JSON / HTML-as-image errors).
-    if uri.path().starts_with("/api/") || uri.path() == "/api" {
+    // NEVER return index.html for unknown /api/* or /mcp/* routes (prevents HTML-as-JSON / unguarded MCP fallback).
+    if uri.path().starts_with("/api/")
+        || uri.path() == "/api"
+        || uri.path().starts_with("/mcp/")
+        || uri.path() == "/mcp"
+    {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "notFound" }))).into_response();
     }
     let Some(root) = state.static_dir.as_deref() else {

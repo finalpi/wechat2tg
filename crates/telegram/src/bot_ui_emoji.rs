@@ -125,7 +125,6 @@ fn is_entity_name_callback(data: &str) -> bool {
         || data.starts_with("bl:addpick:")
         || data.starts_with("bl:rm:")
         || data.starts_with("bl:d:")
-        || data.starts_with("bl:n:")
     {
         return true;
     }

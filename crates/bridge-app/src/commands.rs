@@ -72,11 +72,16 @@ impl Bridge {
         parent_token: Option<String>,
     ) {
         let Some(self_wxid) = self.active_wxid().await else {
+            let en = self.is_en().await;
             let _ = self
                 .tg
                 .send_message(
                     chat_id,
-                    "请先登录微信",
+                    if en {
+                        "Please log in to WeChat first."
+                    } else {
+                        "请先登录微信"
+                    },
                     &SendOptions {
                         topic_id,
                         ..Default::default()
@@ -263,19 +268,30 @@ impl Bridge {
                     .await
                     .map(|m| m.message_id)
             };
-            if rich_res.is_ok() {
-                return;
-            }
-            // If editing failed (e.g. returning from a photo profile card), send fresh Rich list and delete old photo.
-            if let Some(old_mid) = edit_msg_id
-                && self
-                    .tg
-                    .send_rich_payload(chat_id, &view.rich_message, &send_opts)
-                    .await
-                    .is_ok()
-            {
-                let _ = self.tg.delete_message(chat_id, old_mid).await;
-                return;
+            match rich_res {
+                Ok(_) => return,
+                Err(ref err) if telegram::is_rich_rejected_err(err) => {
+                    self.tg.reject_rich(chat_id);
+                }
+                Err(_) => {
+                    // If editing failed (e.g. returning from a photo profile card), send fresh Rich list and delete old photo.
+                    if let Some(old_mid) = edit_msg_id {
+                        match self
+                            .tg
+                            .send_rich_payload(chat_id, &view.rich_message, &send_opts)
+                            .await
+                        {
+                            Ok(_) => {
+                                let _ = self.tg.delete_message(chat_id, old_mid).await;
+                                return;
+                            }
+                            Err(ref err) if telegram::is_rich_rejected_err(err) => {
+                                self.tg.reject_rich(chat_id);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
             }
         }
 
@@ -296,7 +312,9 @@ impl Bridge {
     }
 
     pub(crate) async fn is_compat_mode(&self, chat_id: i64) -> bool {
-        self.compatible_display(chat_id).await || !self.cfg.rich_messages_enabled
+        self.compatible_display(chat_id).await
+            || !self.cfg.rich_messages_enabled
+            || self.tg.is_rich_rejected(chat_id)
     }
 
     pub(crate) async fn is_en(&self) -> bool {
@@ -390,7 +408,7 @@ impl Bridge {
         let mut field_lines: Vec<String> = Vec::new();
 
         if let Some(gn) = group_nickname.filter(|s| !s.trim().is_empty() && s.trim() != title) {
-            let lbl = if en { "Group Nickname" } else { "群内名称" };
+            let lbl = if en { "Name in group" } else { "群内名称" };
             rows.push(RichTableRow::plain(lbl, gn.trim()));
             field_lines.push(format!("{lbl}：{}", escape_html(gn.trim())));
         }
@@ -416,7 +434,7 @@ impl Bridge {
             field_lines.push(format!("{lbl}：{}", escape_html(&remark)));
         }
         if !alias.is_empty() {
-            let lbl = if en { "WeChat ID" } else { "微信号" };
+            let lbl = if en { "WeChat username" } else { "微信号" };
             rows.push(RichTableRow::raw(
                 lbl,
                 format!("<code>{}</code>", escape_html(&alias)),
@@ -440,7 +458,7 @@ impl Bridge {
                 field_lines.push(format!("{lbl}：{}", escape_html(p.region.trim())));
             }
             if !p.signature.trim().is_empty() {
-                let lbl = if en { "Bio" } else { "个性签名" };
+                let lbl = if en { "Signature" } else { "个性签名" };
                 rows.push(RichTableRow::raw(
                     lbl,
                     format!("<i>{}</i>", escape_html(p.signature.trim())),
@@ -459,7 +477,7 @@ impl Bridge {
                 ));
             }
         }
-        let wxid_lbl = if en { "WXID" } else { "微信 ID" };
+        let wxid_lbl = if en { "WeChat ID" } else { "微信 ID" };
         rows.push(RichTableRow::raw(
             wxid_lbl,
             format!("<code>{}</code>", escape_html(wxid)),
@@ -506,7 +524,7 @@ impl Bridge {
         let html = sections.join("\n\n");
         let reply_markup = back_token.map(|tok| {
             InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
-                if en { "‹ Back" } else { "‹ 返回列表" },
+                if en { "‹ Back to list" } else { "‹ 返回列表" },
                 format!("dl:{tok}:b"),
             )])
         });
@@ -532,16 +550,21 @@ impl Bridge {
                     file_name: "avatar.jpg".into(),
                     bytes: rich_bytes,
                 };
-                if self
+                match self
                     .tg
                     .send_rich_message(chat_id, &rich_with_photo, &[attach], &opts)
                     .await
-                    .is_ok()
                 {
-                    if let Some(old_mid) = edit_msg_id {
-                        let _ = self.tg.delete_message(chat_id, old_mid).await;
+                    Ok(_) => {
+                        if let Some(old_mid) = edit_msg_id {
+                            let _ = self.tg.delete_message(chat_id, old_mid).await;
+                        }
+                        return;
                     }
-                    return;
+                    Err(ref err) if telegram::is_rich_rejected_err(err) => {
+                        self.tg.reject_rich(chat_id);
+                    }
+                    Err(_) => {}
                 }
             }
             let caption_fits = bridge_core::visible_utf16_len(&html) <= 1024;
@@ -619,11 +642,16 @@ impl Bridge {
             .await
             .resolve_directory(&scope, data);
         let Some(res) = resolved else {
+            let en = self.is_en().await;
             let _ = self
                 .tg
                 .answer_callback_query(
                     &cb.id,
-                    Some("该列表已过期，请重新发送 /user、/room、/official、/contacts 或 /members。"),
+                    Some(if en {
+                        "This list has expired. Please run /user, /room, /official, /contacts, or /members again."
+                    } else {
+                        "该列表已过期，请重新发送 /user、/room、/official、/contacts 或 /members。"
+                    }),
                     true,
                 )
                 .await;
@@ -745,13 +773,28 @@ impl Bridge {
                 DirectoryKind::Us | DirectoryKind::Of | DirectoryKind::Ro => {
                     let is_room = state.kind == DirectoryKind::Ro;
                     let _route_guard = self.group_create_lock.write().await;
+                    let en = self.is_en().await;
                     let live = self.interactions.lock().await.directories.contains_key(&state.token);
                     if !live {
-                        let _ = self.tg.send_message(m.chat.id, "原列表已失效，请重新选择。", &SendOptions{topic_id:m.message_thread_id,..Default::default()}).await;
+                        let _ = self
+                            .tg
+                            .send_message(
+                                m.chat.id,
+                                if en {
+                                    "This list has expired. Please select again."
+                                } else {
+                                    "原列表已失效，请重新选择。"
+                                },
+                                &SendOptions {
+                                    topic_id: m.message_thread_id,
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
                         return;
                     }
                     let back_kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
-                        "‹ 返回列表",
+                        if en { "‹ Back to list" } else { "‹ 返回列表" },
                         format!("dl:{}:b", state.token),
                     )]);
                     let reply_opts = SendOptions {
@@ -808,13 +851,27 @@ impl Bridge {
                                     false,
                                 )
                                 .await;
-                                format!(
-                                    "<b>✅ 绑定成功</b>\n\n已将当前会话绑定至 <b>{}</b>（<code>{}</code>）。",
-                                    escape_html(&item.remark),
-                                    escape_html(&item.action)
-                                )
+                                if en {
+                                    format!(
+                                        "<b>✅ Bind succeeded</b>\n\nBound this chat to <b>{}</b> (<code>{}</code>).",
+                                        escape_html(&item.remark),
+                                        escape_html(&item.action)
+                                    )
+                                } else {
+                                    format!(
+                                        "<b>✅ 绑定成功</b>\n\n已将当前会话绑定至 <b>{}</b>（<code>{}</code>）。",
+                                        escape_html(&item.remark),
+                                        escape_html(&item.action)
+                                    )
+                                }
                             }
-                            Err(e) => format!("<b>❌ 绑定失败</b>\n\n{}", escape_html(&e.to_string())),
+                            Err(e) => {
+                                if en {
+                                    format!("<b>❌ Bind failed</b>\n\n{}", escape_html(&e.to_string()))
+                                } else {
+                                    format!("<b>❌ 绑定失败</b>\n\n{}", escape_html(&e.to_string()))
+                                }
+                            }
                         };
                         let rh = html_to_rich_html(&html);
                         let compat = self.is_compat_mode(m.chat.id).await;
@@ -835,7 +892,7 @@ impl Bridge {
                         let en = self.is_en().await;
                         let compat = self.is_compat_mode(m.chat.id).await;
                         let back_btn = InlineButton::callback(
-                            if en { "‹ Back" } else { "‹ 返回列表" },
+                            if en { "‹ Back to list" } else { "‹ 返回列表" },
                             format!("dl:{}:b", state.token),
                         );
                         if let Ok(Some(existing)) = self.store.get_binding_by_wxid(&item.action).await {
@@ -968,7 +1025,7 @@ impl Bridge {
                                 match u
                                     .create_bound_group(
                                         &item.remark,
-                                        self.cfg.tg_owner_id,
+                                        self.owner_id(),
                                         self.bot_id,
                                         self.bot_username.as_deref(),
                                     )
@@ -987,7 +1044,7 @@ impl Bridge {
                                             updated_at: Utc::now().timestamp(),
                                         };
                                         if self.bind_route(&binding).await.is_err() {
-                                            let _ = self.tg.send_message(m.chat.id, "群组已创建，但保存绑定失败，请先核对绑定。", &reply_opts).await;
+                                            let _ = self.tg.send_message(m.chat.id, if en { "Group created, but saving binding failed. Please verify the binding." } else { "群组已创建，但保存绑定失败，请先核对绑定。" }, &reply_opts).await;
                                             return;
                                         }
                                         // Place into WeChat folder immediately (matching origin/v6 TelegramGroupOperateService).
@@ -1007,22 +1064,48 @@ impl Bridge {
                                         }
                                         if let Some(url) = self.build_chat_jump_url(chat_id, None).await {
                                             kb_rows.push(vec![
-                                                InlineButton::url("🚀 打开群组", url).with_style("primary"),
+                                                InlineButton::url(
+                                                    if en { "🚀 Open Group" } else { "🚀 打开群组" },
+                                                    url,
+                                                )
+                                                .with_style("primary"),
                                             ]);
                                         }
-                                        format!(
-                                            "<b>创建群组成功</b>\n\n<b>{}</b>（<code>{}</code>）",
-                                            escape_html(&item.remark),
-                                            escape_html(&item.action),
-                                        )
+                                        if en {
+                                            format!(
+                                                "<b>Group created</b>\n\n<b>{}</b> (<code>{}</code>)",
+                                                escape_html(&item.remark),
+                                                escape_html(&item.action),
+                                            )
+                                        } else {
+                                            format!(
+                                                "<b>创建群组成功</b>\n\n<b>{}</b>（<code>{}</code>）",
+                                                escape_html(&item.remark),
+                                                escape_html(&item.action),
+                                            )
+                                        }
                                     }
-                                    Err(e) => format!(
-                                        "<b>❌ 创建 Telegram 群失败</b>\n\n{}",
-                                        escape_html(&e.to_string())
-                                    ),
+                                    Err(e) => {
+                                        if en {
+                                            format!(
+                                                "<b>❌ Failed to create Telegram group</b>\n\n{}",
+                                                escape_html(&e.to_string())
+                                            )
+                                        } else {
+                                            format!(
+                                                "<b>❌ 创建 Telegram 群失败</b>\n\n{}",
+                                                escape_html(&e.to_string())
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                            _ => "请先登录 User MTProto 账号（/tglogin），或在目标 Telegram 群内直接发送 /user / /room 进行绑定。".into(),
+                            _ => if en {
+                                "Please log in to your Telegram user account (/tglogin) first, or run /user or /room inside the target Telegram group to bind."
+                            } else {
+                                "请先登录 User MTProto 账号（/tglogin），或在目标 Telegram 群内直接发送 /user / /room 进行绑定。"
+                            }
+                            .into(),
                         };
                         kb_rows.push(vec![back_btn]);
                         let rh = html_to_rich_html(&html);
@@ -1150,20 +1233,24 @@ impl Bridge {
             kb_rows.push(vec![
                 InlineButton::callback("⏹ 停止批量迁移", "fm:cancel").with_style("danger"),
             ]);
-        } else if effective_mode != "off" && legacy_count > 0 {
-            kb_rows.push(vec![
-                InlineButton::callback("📦 仅归档旧群（零风控推荐）", "fm:archive_only")
-                    .with_style("primary"),
-            ]);
-            kb_rows.push(vec![
-                InlineButton::callback("🚀 批量迁入话题（零复制）", "fm:migrate_archive"),
-                InlineButton::callback("🚀 批量迁移+同步历史", "fm:migrate"),
-            ]);
-        } else if effective_mode == "off" && topic_count > 0 {
-            kb_rows.push(vec![
-                InlineButton::callback("🔄 话题批量还原为独立群", "fm:migrate_t2g")
-                    .with_style("primary"),
-            ]);
+        } else {
+            if effective_mode != "off" && legacy_count > 0 {
+                kb_rows.push(vec![
+                    InlineButton::callback("📦 仅归档旧群（零风控推荐）", "fm:archive_only")
+                        .with_style("primary"),
+                ]);
+                kb_rows.push(vec![
+                    InlineButton::callback("🚀 同步最近50条 → 话题", "fm:migrate"),
+                    InlineButton::callback("🚀 同步50条并归档", "fm:migrate_archive"),
+                ]);
+            }
+            if topic_count > 0 {
+                let mut t2g = InlineButton::callback("🔄 话题批量还原为独立群", "fm:migrate_t2g");
+                if effective_mode == "off" {
+                    t2g = t2g.with_style("primary");
+                }
+                kb_rows.push(vec![t2g]);
+            }
         }
         let mut done_btn = InlineButton::callback("完成", "fm:close");
         if effective_mode == "off" && topic_count == 0 {
@@ -1534,7 +1621,7 @@ impl Bridge {
             return;
         }
         if matches!(action, "migrate" | "migrate_archive" | "migrate_t2g") {
-            if m.chat.kind != "private" || m.chat.id != self.cfg.tg_owner_id {
+            if m.chat.kind != "private" || m.chat.id != self.owner_id() {
                 let _ = self
                     .tg
                     .answer_callback_query(&cb.id, Some("请在主人私聊中执行批量迁移"), true)
@@ -1551,7 +1638,8 @@ impl Bridge {
             let rt_mode = self.runtime_cfg.read().await.forum_topics_mode.clone();
             let effective = self.cfg.forum_mode(&rt_mode);
             let target_fold = action != "migrate_t2g";
-            let sync_hist = action == "migrate";
+            let sync_hist = true;
+            let archive_legacy = action == "migrate_archive";
             if target_fold && effective == "off" {
                 let _ = self
                     .tg
@@ -1645,7 +1733,7 @@ impl Bridge {
                     }
                     let moved = {
                         let _g = b_bg.group_create_lock.write().await;
-                        b_bg.move_route(item, target_fold).await
+                        b_bg.move_route_opts(item, target_fold, archive_legacy).await
                     };
                     match moved {
                         Ok(next_b) => {
@@ -2048,11 +2136,16 @@ impl Bridge {
         status_banner: Option<&str>,
     ) {
         let Some(self_wxid) = self.active_wxid().await else {
+            let en = self.is_en().await;
             let _ = self
                 .tg
                 .send_message(
                     chat_id,
-                    "请先登录微信",
+                    if en {
+                        "Please log in to WeChat first."
+                    } else {
+                        "请先登录微信"
+                    },
                     &SendOptions {
                         topic_id,
                         ..Default::default()
@@ -2295,6 +2388,7 @@ impl Bridge {
             self.show_blacklist_card(chat_id, topic_id, edit_msg_id).await;
             return;
         };
+        self.sync_disabled_bindings_into_blacklist().await;
         let all = self.store.list_blacklist().await.unwrap_or_default();
         let entry = all.iter().find(|e| e.wxid == bound.wxid);
         let blocked = entry.is_some() || !bound.enabled;
@@ -2355,11 +2449,14 @@ impl Bridge {
             .await
             .register_blacklist_target(&bound.wxid);
         let primary_row = if blocked {
-            vec![
+            let mut row = vec![
                 InlineButton::callback("移出黑名单", format!("bl:cur:rm:{bl_tok}"))
                     .with_style("primary"),
-                InlineButton::callback("✏️ 编辑备注", format!("bl:n:{bl_tok}")),
-            ]
+            ];
+            if entry.is_some() {
+                row.push(InlineButton::callback("✏️ 编辑备注", format!("bl:n:{bl_tok}")));
+            }
+            row
         } else {
             vec![
                 InlineButton::callback("拉黑当前会话", format!("bl:cur:add:{bl_tok}"))
@@ -2653,8 +2750,7 @@ impl Bridge {
             self.interactions
                 .lock()
                 .await
-                .pending_prompts
-                .remove(&(m.chat.id, m.message_thread_id));
+                .clear_pending_prompt(&(m.chat.id, m.message_thread_id));
             if rest == "cancel" {
                 let _ = self.tg.answer_callback_query(&cb.id, Some("已取消"), false).await;
                 self.show_blacklist_card(m.chat.id, m.message_thread_id, Some(m.message_id))
@@ -2665,10 +2761,25 @@ impl Bridge {
             }
             return;
         }
+        // Clear any pending text prompt on all non-prompt-entering blacklist callbacks (`v6` parity).
+        let enters_prompt = matches!(rest, "add" | "a" | "search" | "s")
+            || rest.starts_with("n:")
+            || rest.starts_with("m:");
+        if !enters_prompt {
+            self.interactions
+                .lock()
+                .await
+                .clear_pending_prompt(&(m.chat.id, m.message_thread_id));
+        }
         // Legacy v6 `bl:l:<filter>:<page>` alias
         if let Some(l_rest) = rest.strip_prefix("l:") {
             let mut parts = l_rest.splitn(2, ':');
-            let filter = parts.next().unwrap_or("all");
+            let raw_filter = parts.next().unwrap_or("all");
+            let filter = if raw_filter == "contact" {
+                "friend"
+            } else {
+                raw_filter
+            };
             let page: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
             {
                 let mut guard = self.interactions.lock().await;
@@ -2685,11 +2796,6 @@ impl Bridge {
             return;
         }
         if rest == "list" {
-            self.interactions
-                .lock()
-                .await
-                .pending_prompts
-                .remove(&(m.chat.id, m.message_thread_id));
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             self.show_blacklist_card(m.chat.id, m.message_thread_id, Some(m.message_id))
                 .await;
@@ -2717,7 +2823,7 @@ impl Bridge {
             return;
         }
         if rest == "add" || rest == "a" {
-            self.interactions.lock().await.pending_prompts.insert(
+            self.interactions.lock().await.set_pending_prompt(
                 (m.chat.id, m.message_thread_id),
                 PendingTextPrompt::BlacklistAdd {
                     panel_msg_id: Some(m.message_id),
@@ -3048,7 +3154,7 @@ impl Bridge {
                 let mut inter = self.interactions.lock().await;
                 if let Some(wxid) = inter.resolve_blacklist_target(raw_tok) {
                     let tok = inter.register_blacklist_target(&wxid);
-                    inter.pending_prompts.insert(
+                    inter.set_pending_prompt(
                         (m.chat.id, m.message_thread_id),
                         PendingTextPrompt::BlacklistEditNote {
                             wxid: wxid.clone(),
@@ -3102,7 +3208,7 @@ impl Bridge {
                 let mut inter = self.interactions.lock().await;
                 if let Some(wxid) = inter.resolve_blacklist_target(raw_tok) {
                     let tok = inter.register_blacklist_target(&wxid);
-                    inter.pending_prompts.insert(
+                    inter.set_pending_prompt(
                         (m.chat.id, m.message_thread_id),
                         PendingTextPrompt::BlacklistEditName {
                             wxid: wxid.clone(),
@@ -3152,7 +3258,7 @@ impl Bridge {
             return;
         }
         if rest == "search" || rest == "s" {
-            self.interactions.lock().await.pending_prompts.insert(
+            self.interactions.lock().await.set_pending_prompt(
                 (m.chat.id, m.message_thread_id),
                 PendingTextPrompt::BlacklistSearch {
                     panel_msg_id: Some(m.message_id),
@@ -3229,7 +3335,7 @@ impl Bridge {
                 _ => "未绑定",
             };
             let source_label = match item.source.as_str() {
-                "group_mute" | "message" => "群内 /message 屏蔽",
+                "group" | "group_mute" | "message" => "群内 /message 屏蔽",
                 "webui" => "WebUI",
                 _ => "手动添加",
             };
@@ -3962,7 +4068,15 @@ impl Bridge {
                 if key != guard::toggle_key(&b) {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("绑定已改变，请重新发送命令。"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Binding changed. Please run the command again."
+                            } else {
+                                "绑定已改变，请重新发送命令。"
+                            }),
+                            true,
+                        )
                         .await;
                     return true;
                 }
@@ -3973,7 +4087,11 @@ impl Bridge {
                         .tg
                         .answer_callback_query(
                             &cb.id,
-                            Some("绑定已改变或保存失败，请重新检查"),
+                            Some(if en {
+                                "Binding changed or save failed. Please check again."
+                            } else {
+                                "绑定已改变或保存失败，请重新检查"
+                            }),
                             true,
                         )
                         .await;
@@ -4034,7 +4152,15 @@ impl Bridge {
             } else {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("该群组暂未绑定"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "This group is not bound yet"
+                        } else {
+                            "该群组暂未绑定"
+                        }),
+                        true,
+                    )
                     .await;
             }
             return true;
@@ -4049,7 +4175,15 @@ impl Bridge {
                 if key != guard::toggle_key(&b) {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("绑定已改变，请重新发送命令。"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Binding changed. Please run the command again."
+                            } else {
+                                "绑定已改变，请重新发送命令。"
+                            }),
+                            true,
+                        )
                         .await;
                     return true;
                 }
@@ -4060,7 +4194,11 @@ impl Bridge {
                         .tg
                         .answer_callback_query(
                             &cb.id,
-                            Some("绑定已改变或保存失败，请重新检查"),
+                            Some(if en {
+                                "Binding changed or save failed. Please check again."
+                            } else {
+                                "绑定已改变或保存失败，请重新检查"
+                            }),
                             true,
                         )
                         .await;
@@ -4088,7 +4226,15 @@ impl Bridge {
             } else {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("该群组暂未绑定"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "This group is not bound yet"
+                        } else {
+                            "该群组暂未绑定"
+                        }),
+                        true,
+                    )
                     .await;
             }
             return true;
@@ -4265,7 +4411,8 @@ impl Bridge {
     ) {
         let en = self.is_en().await;
         let compat = self.is_compat_mode(chat_id).await;
-        if chat_id != self.cfg.tg_owner_id {
+        let owner_id = self.owner_id();
+        if chat_id != owner_id {
             let _ = self
                 .tg
                 .send_message(
@@ -4295,7 +4442,7 @@ impl Bridge {
                 .await;
             return;
         };
-        if user.self_user_id().await != Some(self.cfg.tg_owner_id) {
+        if user.self_user_id().await != Some(owner_id) {
             let _ = self
                 .tg
                 .send_message(
@@ -4354,6 +4501,10 @@ impl Bridge {
             if id >= 0 || id <= -1_000_000_000_000 {
                 continue;
             }
+            if !snap.is_active_basic_group || snap.participants_count != Some(2) {
+                *skipped_counts.entry("非仅你与 Bot 双人群".into()).or_insert(0) += 1;
+                continue;
+            }
             if protected.contains(&id) {
                 *skipped_counts.entry("已绑定/受保护".into()).or_insert(0) += 1;
                 continue;
@@ -4374,8 +4525,7 @@ impl Bridge {
                     continue;
                 }
             };
-            if ids.len() != 2 || !ids.contains(&self.bot_id) || !ids.contains(&self.cfg.tg_owner_id)
-            {
+            if ids.len() != 2 || !ids.contains(&self.bot_id) || !ids.contains(&owner_id) {
                 *skipped_counts.entry("非仅你与 Bot 双人群".into()).or_insert(0) += 1;
                 continue;
             }
@@ -4383,7 +4533,7 @@ impl Bridge {
                 chat_id: id,
                 title: snap.title,
                 archived: snap.archived,
-                is_owner_creator: creator == Some(self.cfg.tg_owner_id),
+                is_owner_creator: creator == Some(owner_id),
                 date_ts: (snap.last_message_date > 0).then_some(snap.last_message_date),
             });
         }
@@ -4545,7 +4695,7 @@ impl Bridge {
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             return;
         };
-        if cb.from.id != self.cfg.tg_owner_id {
+        if cb.from.id != self.owner_id() {
             let _ = self
                 .tg
                 .answer_callback_query(&cb.id, Some("仅机器人主人可操作。"), true)
@@ -4666,7 +4816,7 @@ impl Bridge {
                     Ok((ids, _))
                         if ids.len() == 2
                             && ids.contains(&self.bot_id)
-                            && ids.contains(&self.cfg.tg_owner_id) =>
+                            && ids.contains(&self.owner_id()) =>
                     {
                         verified.push(cid);
                     }
@@ -4858,8 +5008,8 @@ impl Bridge {
                 };
                 if ids.len() != 2
                     || !ids.contains(&self.bot_id)
-                    || !ids.contains(&self.cfg.tg_owner_id)
-                    || creator != Some(self.cfg.tg_owner_id)
+                    || !ids.contains(&self.owner_id())
+                    || creator != Some(self.owner_id())
                 {
                     skipped += 1;
                     continue;

@@ -399,7 +399,7 @@ async fn resolve(s: &WebUiState, q: &Official) -> Result<bridge_core::Contact, R
     if !q.username.trim().is_empty() {
         let u = q.username.trim();
         if let Some(c) = s.store.get_contact(u).await.map_err(internal_err)? {
-            if is_official(&c) {
+            if is_official(&c) || (c.verify_flag.is_none() && is_valid_gh_username(u)) {
                 return Ok(c);
             }
             return Err(error(StatusCode::NOT_FOUND, "officialNotFound"));
@@ -487,7 +487,8 @@ pub(super) async fn open_accounts(
     ))
 }
 async fn messages(s: &WebUiState, wx: &str, q: &Official) -> Result<Vec<Value>, Response> {
-    let dir = match q.direction.as_str() {
+    let dir_lower = q.direction.trim().to_ascii_lowercase();
+    let dir = match dir_lower.as_str() {
         "" | "all" => None,
         "in" | "incoming" => Some("in"),
         "out" | "outgoing" => Some("out"),

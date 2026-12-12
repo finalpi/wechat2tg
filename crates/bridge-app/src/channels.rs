@@ -173,12 +173,12 @@ impl Bridge {
         ensure!(binding.enabled && binding.wxid == row.wxid, "stale binding");
         let xml = bridge_webui::extract_source_xml(row.source.as_deref()).context("missing XML")?;
         let app = bridge_core::parse_app_msg(&xml).context("missing record")?;
-        let record = bridge_core::parse_chat_record(&app.record_item);
+        let record = bridge_core::parse_chat_record_top_level(&app.record_item);
         let att = record.attachments.get(n).context("missing attachment")?;
         self.download_record_item(cb, att).await
     }
 
-    async fn download_record_item(
+    pub(crate) async fn download_record_item(
         &self,
         cb: &TgCallbackQuery,
         att: &bridge_core::RecordAttachmentRef,
@@ -701,10 +701,11 @@ impl Bridge {
         };
         if written > 45 * 1024 * 1024 {
             let file = tokio::fs::File::open(&tmp_path).await?;
-            self.bot_mtproto
+            let sent_mid = self
+                .bot_mtproto
                 .as_ref()
                 .context("MTProto offline")?
-                .send_large_stream(
+                .send_large_stream_with_video_meta(
                     msg.chat.id,
                     msg.message_thread_id.map(|id| id as i32),
                     Some(msg.message_id as i32),
@@ -713,8 +714,20 @@ impl Bridge {
                     written,
                     final_caption.as_deref(),
                     false,
+                    duration,
+                    width,
+                    height,
+                    cover_bytes.clone(),
                 )
                 .await?;
+            if sent_mid > 0
+                && let Ok(Some(mut orig_link)) =
+                    self.store.find_link_by_tg(msg.chat.id, msg.message_id).await
+            {
+                orig_link.tg_message_id = sent_mid as i64;
+                orig_link.created_at = chrono::Utc::now().timestamp();
+                let _ = self.store.save_message_link(&orig_link).await;
+            }
             // Clear "⏳ 正在上传到 Telegram…" from original cover card and remove the button (`v6` parity).
             let restore_opts = SendOptions {
                 raw_wechat_content: true,
@@ -756,7 +769,7 @@ impl Bridge {
                     width,
                     height,
                     cover_bytes.clone(),
-                    cover_bytes,
+                    cover_bytes.clone(),
                     final_caption.as_deref(),
                     &SendOptions {
                         raw_wechat_content: true,
@@ -766,16 +779,29 @@ impl Bridge {
                 .await
                 .is_err()
             {
-                self.tg
-                    .send_video(
+                let sent = self
+                    .tg
+                    .send_video_full(
                         msg.chat.id,
                         "channels.mp4",
                         bytes,
                         duration,
+                        width,
+                        height,
+                        cover_bytes.clone(),
+                        cover_bytes,
                         final_caption.as_deref(),
                         &opts,
                     )
                     .await?;
+                if sent.message_id > 0
+                    && let Ok(Some(mut orig_link)) =
+                        self.store.find_link_by_tg(msg.chat.id, msg.message_id).await
+                {
+                    orig_link.tg_message_id = sent.message_id;
+                    orig_link.created_at = chrono::Utc::now().timestamp();
+                    let _ = self.store.save_message_link(&orig_link).await;
+                }
                 let _ = self
                     .tg
                     .edit_message_reply_markup(msg.chat.id, msg.message_id, None)
@@ -783,16 +809,29 @@ impl Bridge {
             }
         } else {
             let bytes = tokio::fs::read(&tmp_path).await?;
-            self.tg
-                .send_video(
+            let sent = self
+                .tg
+                .send_video_full(
                     msg.chat.id,
                     "channels.mp4",
                     bytes,
                     duration,
+                    width,
+                    height,
+                    cover_bytes.clone(),
+                    cover_bytes,
                     final_caption.as_deref(),
                     &opts,
                 )
                 .await?;
+            if sent.message_id > 0
+                && let Ok(Some(mut orig_link)) =
+                    self.store.find_link_by_tg(msg.chat.id, msg.message_id).await
+            {
+                orig_link.tg_message_id = sent.message_id;
+                orig_link.created_at = chrono::Utc::now().timestamp();
+                let _ = self.store.save_message_link(&orig_link).await;
+            }
             let _ = self
                 .tg
                 .edit_message_reply_markup(msg.chat.id, msg.message_id, None)

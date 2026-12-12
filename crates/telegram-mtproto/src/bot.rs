@@ -441,10 +441,43 @@ impl BotMtprotoClient {
         topic_id: Option<i32>,
         reply_to_msg_id: Option<i32>,
         file_name: &str,
+        cursor: S,
+        size: usize,
+        caption_html: Option<&str>,
+        as_photo: bool,
+    ) -> Result<i32> {
+        self.send_large_stream_with_video_meta(
+            chat_id,
+            topic_id,
+            reply_to_msg_id,
+            file_name,
+            cursor,
+            size,
+            caption_html,
+            as_photo,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_large_stream_with_video_meta<S: tokio::io::AsyncRead + Unpin>(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i32>,
+        reply_to_msg_id: Option<i32>,
+        file_name: &str,
         mut cursor: S,
         size: usize,
         caption_html: Option<&str>,
         as_photo: bool,
+        duration_sec: Option<u32>,
+        width: Option<u32>,
+        height: Option<u32>,
+        thumb_jpeg: Option<Vec<u8>>,
     ) -> Result<i32> {
         let peer = self.resolve_peer_ref(chat_id).await?;
         let safe_name = file_name
@@ -460,6 +493,21 @@ impl BotMtprotoClient {
             .await
             .map_err(|e| anyhow!("MTProto upload_stream failed: {e}"))?;
 
+        let mime = guess_mime(&safe_name);
+        let is_video = mime.starts_with("video/");
+        let uploaded_thumb = if is_video
+            && let Some(tb) = thumb_jpeg.filter(|b| !b.is_empty() && b.len() <= 200 * 1024)
+        {
+            let tlen = tb.len();
+            self.client
+                .upload_stream(&mut Cursor::new(tb), tlen, "thumb.jpg".to_string())
+                .await
+                .ok()
+                .map(|u| u.raw)
+        } else {
+            None
+        };
+
         let media = if as_photo && size <= 5 * 1024 * 1024 {
             tl::enums::InputMedia::UploadedPhoto(tl::types::InputMediaUploadedPhoto {
                 spoiler: false,
@@ -470,8 +518,6 @@ impl BotMtprotoClient {
                 video: None,
             })
         } else {
-            let mime = guess_mime(&safe_name);
-            let is_video = mime.starts_with("video/");
             let mut attrs = vec![tl::enums::DocumentAttribute::Filename(
                 tl::types::DocumentAttributeFilename {
                     file_name: safe_name,
@@ -483,9 +529,9 @@ impl BotMtprotoClient {
                         round_message: false,
                         supports_streaming: true,
                         nosound: false,
-                        duration: 0.0,
-                        w: 0,
-                        h: 0,
+                        duration: duration_sec.unwrap_or(0) as f64,
+                        w: width.unwrap_or(0) as i32,
+                        h: height.unwrap_or(0) as i32,
                         preload_prefix_size: None,
                         video_start_ts: None,
                         video_codec: None,
@@ -497,7 +543,7 @@ impl BotMtprotoClient {
                 force_file: !as_photo && !is_video,
                 spoiler: false,
                 file: uploaded.raw,
-                thumb: None,
+                thumb: uploaded_thumb,
                 mime_type: mime.to_string(),
                 attributes: attrs,
                 stickers: None,
@@ -570,7 +616,7 @@ impl BotMtprotoClient {
                 clear_draft: false,
                 noforwards: false,
                 update_stickersets_order: false,
-                invert_media: !message.is_empty(),
+                invert_media: !message.is_empty() && (as_photo || is_video),
                 allow_paid_floodskip: false,
                 peer: peer.into(),
                 reply_to,

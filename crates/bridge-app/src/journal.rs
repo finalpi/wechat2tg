@@ -162,57 +162,105 @@ impl Bridge {
         {
             return;
         }
-        let text = if let Some(u) = &m.from
-            && u.id != self.cfg.tg_owner_id
+        // Match Node `v6`: do not prepend Telegram username on `forward_others` relays.
+        let mut text = caption.to_string();
+        let mut at_list = String::new();
+        if binding.is_room
+            && let Some((out_text, ids)) = self
+                .resolve_direct_room_mentions_for_caption(account, &binding.wxid, &text)
+                .await
         {
-            format!("{}: {caption}", u.first_name)
-        } else {
-            caption.to_string()
-        };
+            text = out_text;
+            at_list = ids;
+        }
         let send_res = if let Some(reply) = m.real_reply()
             && let Ok(Some(link)) = self.store.find_link_by_tg(m.chat.id, reply.message_id).await
             && link.wx_conversation_id == binding.wxid
             && link.tg_topic_id == m.message_thread_id
         {
-            let orig_text = reply
-                .text
-                .as_deref()
+            let inbox_row = if let Ok(Some(row_id)) =
+                self.store.find_inbox_id(&binding.wxid, &link.wx_msg_id).await
+            {
+                self.store.get_inbox_message(row_id).await.ok().flatten()
+            } else {
+                None
+            };
+            let orig_text = inbox_row
+                .as_ref()
+                .map(|r| r.body.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or(reply.text.as_deref())
                 .or(reply.caption.as_deref())
-                .unwrap_or("[消息]");
-            let orig_type = if reply.photo.is_some() {
-                3
-            } else if reply.voice.is_some() {
-                34
-            } else if reply.video.is_some() || reply.video_note.is_some() {
-                43
-            } else if reply.sticker.is_some() {
-                47
-            } else if reply.location.is_some() || reply.venue.is_some() {
-                48
-            } else if reply.document.is_some() {
-                49
-            } else {
-                1
-            };
+                .unwrap_or("[消息]")
+                .to_string();
+            let orig_type = inbox_row
+                .as_ref()
+                .and_then(|r| r.msg_type.as_deref())
+                .map(|t| match t {
+                    "text" => 1,
+                    "image" => 3,
+                    "voice" => 34,
+                    "contact" => 42,
+                    "video" => 43,
+                    "emoji" => 47,
+                    "location" => 48,
+                    "file" | "link" | "quote" | "chat_histroy" | "video_channel" | "red_packet"
+                    | "transfer" | "mini_app" => 49,
+                    _ => 1,
+                })
+                .unwrap_or_else(|| {
+                    if reply.photo.is_some() {
+                        3
+                    } else if reply.voice.is_some() {
+                        34
+                    } else if reply.video.is_some() || reply.video_note.is_some() {
+                        43
+                    } else if reply.sticker.is_some() {
+                        47
+                    } else if reply.location.is_some() || reply.venue.is_some() {
+                        48
+                    } else if reply.document.is_some() {
+                        49
+                    } else {
+                        1
+                    }
+                });
             let refer_name = if link.wx_sender_id.is_empty() {
-                binding.title.as_str()
+                binding.title.clone()
+            } else if link.wx_sender_id == account {
+                self.store
+                    .get_session()
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.nickname)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| account.to_string())
             } else {
-                link.wx_sender_id.as_str()
-            };
-            self.wx
-                .send_quote_reply_typed(
-                    account,
-                    &binding.wxid,
-                    &text,
-                    orig_type,
-                    &link.wx_msg_id,
+                self.resolve_display_name(
                     &link.wx_sender_id,
-                    refer_name,
-                    orig_text,
+                    binding.is_room.then_some(binding.wxid.as_str()),
                 )
                 .await
+            };
+            if at_list.is_empty() {
+                self.wx
+                    .send_quote_reply_typed(
+                        account,
+                        &binding.wxid,
+                        &text,
+                        orig_type,
+                        &link.wx_msg_id,
+                        &link.wx_sender_id,
+                        &refer_name,
+                        &orig_text,
+                    )
+                    .await
+            } else {
+                self.wx.send_text(account, &binding.wxid, &text, &at_list).await
+            }
         } else {
-            self.wx.send_text(account, &binding.wxid, &text, "").await
+            self.wx.send_text(account, &binding.wxid, &text, &at_list).await
         };
         match send_res {
             Ok(receipt) => {

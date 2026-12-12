@@ -314,6 +314,24 @@ impl TelegramClient {
         }
     }
 
+    /// Downloads the live Telegram chat's current big profile photo via `getChat` + `getFile`
+    /// so avatar sync can visually compare against the existing group photo before calling `EditPhoto`.
+    pub async fn get_chat_photo_bytes(&self, chat_id: i64) -> Option<Vec<u8>> {
+        let chat: Value = self
+            .post_json("getChat", &json!({ "chat_id": chat_id }))
+            .await
+            .ok()?;
+        let file_id = chat
+            .pointer("/photo/big_file_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?;
+        self.download_file_bytes(file_id)
+            .await
+            .ok()
+            .map(|(_, b)| b)
+            .filter(|b| !b.is_empty())
+    }
+
     /// Sets the bot's default profile photo via Bot API 9.4 `setMyProfilePhoto` if it currently
     /// has no profile photo (`v6:src/service/TelegramBotAvatar.ts:11-23`).
     pub async fn ensure_default_bot_avatar(&self, bot_id: i64, png_bytes: Vec<u8>) -> bool {
@@ -663,25 +681,27 @@ impl TelegramClient {
             return self.post_json("sendRichMessage", &body).await;
         }
 
-        let media: Vec<Value> = attachments
-            .iter()
-            .map(|a| {
-                json!({
-                    "id": format!("img_{}", a.id),
-                    "media": {
-                        "type": "photo",
-                        "media": format!("attach://img_{}", a.id)
-                    }
-                })
-            })
-            .collect();
+        let is_blocks_mode = rich_json_blocks.is_some();
         let rich = if let Some(mut obj) = rich_json_blocks {
-            obj["media"] = json!(media);
+            // Bot API 10.1+ `blocks` mode (`v6:TelegramArticleMessage.ts:39`) must NOT include a
+            // top-level `media` array; photo blocks reference `attach://<id>` directly.
             if obj.get("skip_entity_detection").is_none() {
                 obj["skip_entity_detection"] = json!(true);
             }
             obj
         } else {
+            let media: Vec<Value> = attachments
+                .iter()
+                .map(|a| {
+                    json!({
+                        "id": format!("img_{}", a.id),
+                        "media": {
+                            "type": "photo",
+                            "media": format!("attach://img_{}", a.id)
+                        }
+                    })
+                })
+                .collect();
             json!({
                 "html": rich_html,
                 "media": media,
@@ -728,7 +748,11 @@ impl TelegramClient {
             );
         }
         for a in attachments {
-            let field = format!("img_{}", a.id);
+            let field = if is_blocks_mode {
+                a.id.clone()
+            } else {
+                format!("img_{}", a.id)
+            };
             let mime = if a.bytes.starts_with(b"\x89PNG\r\n\x1A\n") {
                 "image/png"
             } else if a.bytes.starts_with(b"GIF87a") || a.bytes.starts_with(b"GIF89a") {
@@ -965,7 +989,7 @@ impl TelegramClient {
             .unwrap_or(true)
     }
 
-    fn reject_rich(&self, chat_id: i64) {
+    pub fn reject_rich(&self, chat_id: i64) {
         if let Ok(mut g) = self.rich_rejected.lock() {
             if g.len() >= 1024 {
                 g.retain(|_, ts| ts.elapsed() < CAPABILITY_REJECT_TTL);
@@ -2191,7 +2215,7 @@ fn is_custom_emoji_rejected_err(err: &TelegramError) -> bool {
     }
 }
 
-fn is_rich_rejected_err(err: &TelegramError) -> bool {
+pub fn is_rich_rejected_err(err: &TelegramError) -> bool {
     match err {
         TelegramError::RichUnsupported { .. } => true,
         TelegramError::Api { code, description } => {

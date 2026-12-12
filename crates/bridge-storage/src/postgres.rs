@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     revoketelegramstatus TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_wxid_ts ON inbox (wxid, timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS inbox_remote ON inbox (remoteid);
 
 CREATE TABLE IF NOT EXISTS blacklist (
     id SERIAL PRIMARY KEY,
@@ -169,6 +170,98 @@ impl PostgresStore {
     }
     async fn has_standalone_flag(&self) -> Result<bool> {
         self.has_field("bind_group", "preferStandalone").await
+    }
+
+    /// Best-effort dual-engine mirror into `public.bind_group` / `public.chat_topic` when present
+    /// on PostgreSQL so switching back to Node `v6` preserves Rust-created bindings.
+    async fn mirror_binding_to_v6_public(&self, b: &Binding) {
+        let kind: i32 = if b.is_room { 1 } else { 0 };
+        if let Some(tid) = b.tg_topic_id {
+            if self.table_exists("chat_topic").await.unwrap_or(false)
+                && let Ok(tid32) = i32::try_from(tid)
+            {
+                let _ = sqlx::query(
+                    r#"INSERT INTO public.chat_topic
+                       ("wxId","chatId","threadId",name,type,"isReceive","isForwardOthers",status,"randomId")
+                       VALUES ($1,$2,$3,$4,$5,$6,$7,'ready',('x'||substr(md5($1||':'||$2::bigint::text||':'||$3::integer::text),1,16))::bit(64)::bigint::text)
+                       ON CONFLICT("wxId") DO UPDATE SET
+                         "chatId"=excluded."chatId","threadId"=excluded."threadId",
+                         name=excluded.name,type=excluded.type,
+                         "isReceive"=excluded."isReceive","isForwardOthers"=excluded."isForwardOthers",
+                         status='ready'"#,
+                )
+                .bind(&b.wxid)
+                .bind(b.tg_chat_id)
+                .bind(tid32)
+                .bind(&b.title)
+                .bind(kind)
+                .bind(b.enabled)
+                .bind(b.forward_others)
+                .execute(&self.pool)
+                .await;
+            }
+        } else if self.table_exists("bind_group").await.unwrap_or(false) {
+            let existing: Option<i32> = sqlx::query_scalar(
+                "SELECT id FROM public.bind_group WHERE \"wxId\" = $1 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&b.wxid)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
+            if let Some(id) = existing {
+                let _ = sqlx::query(
+                    r#"UPDATE public.bind_group
+                       SET "chatId"=$1, name=$2, type=$3, "isReceive"=$4, "isForwardOthers"=$5, "avatarHash"=$6
+                       WHERE id=$7"#,
+                )
+                .bind(b.tg_chat_id)
+                .bind(&b.title)
+                .bind(kind)
+                .bind(b.enabled)
+                .bind(b.forward_others)
+                .bind(&b.avatar_hash)
+                .bind(id)
+                .execute(&self.pool)
+                .await;
+            } else {
+                let _ = sqlx::query(
+                    r#"INSERT INTO public.bind_group
+                       ("wxId","chatId",name,type,"isReceive","isForwardOthers","avatarHash")
+                       VALUES ($1,$2,$3,$4,$5,$6,$7)"#,
+                )
+                .bind(&b.wxid)
+                .bind(b.tg_chat_id)
+                .bind(&b.title)
+                .bind(kind)
+                .bind(b.enabled)
+                .bind(b.forward_others)
+                .bind(&b.avatar_hash)
+                .execute(&self.pool)
+                .await;
+            }
+        }
+    }
+
+    async fn delete_binding_from_v6_public(&self, wxid: &str) {
+        if self.table_exists("bind_group").await.unwrap_or(false) {
+            let _ = sqlx::query("DELETE FROM public.bind_group WHERE \"wxId\" = $1")
+                .bind(wxid)
+                .execute(&self.pool)
+                .await;
+        }
+        if self.table_exists("chat_topic").await.unwrap_or(false) {
+            let _ = sqlx::query("DELETE FROM public.chat_topic WHERE \"wxId\" = $1")
+                .bind(wxid)
+                .execute(&self.pool)
+                .await;
+        }
+        if self.table_exists("official_account_topic").await.unwrap_or(false) {
+            let _ = sqlx::query("DELETE FROM public.official_account_topic WHERE \"wxId\" = $1")
+                .bind(wxid)
+                .execute(&self.pool)
+                .await;
+        }
     }
 
     pub async fn connect(url: &str) -> Result<Self> {
@@ -202,14 +295,26 @@ impl PostgresStore {
                 .fetch_one(&mut *tx)
                 .await?;
         if sequence.is_none() {
+            // Use the exact `v6` BIGSERIAL sequence name `public.inbox_id_seq` so switching
+            // from a fresh Rust Postgres database to Node `v6` (`FROM inbox_id_seq`) never crashes!
             sqlx::query(
-                "CREATE SEQUENCE IF NOT EXISTS public.rs_inbox_id_seq OWNED BY public.inbox.id",
+                "CREATE SEQUENCE IF NOT EXISTS public.inbox_id_seq OWNED BY public.inbox.id",
             )
             .execute(&mut *tx)
             .await?;
-            sqlx::query("ALTER TABLE public.inbox ALTER COLUMN id SET DEFAULT nextval('public.rs_inbox_id_seq')")
+            sqlx::query("ALTER TABLE public.inbox ALTER COLUMN id SET DEFAULT nextval('public.inbox_id_seq')")
                 .execute(&mut *tx).await?;
-            sequence = Some("public.rs_inbox_id_seq".into());
+            sequence = Some("public.inbox_id_seq".into());
+        } else if sequence.as_deref() == Some("public.rs_inbox_id_seq") {
+            // Migrate legacy Rust-named sequence to `public.inbox_id_seq` for v6 switch safety.
+            sqlx::query(
+                "CREATE SEQUENCE IF NOT EXISTS public.inbox_id_seq OWNED BY public.inbox.id",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("ALTER TABLE public.inbox ALTER COLUMN id SET DEFAULT nextval('public.inbox_id_seq')")
+                .execute(&mut *tx).await?;
+            sequence = Some("public.inbox_id_seq".into());
         }
         // Never lower a shared sequence. Rows written with explicit ids by older
         // versions may be ahead of it.
@@ -682,11 +787,15 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn upsert_binding(&self, b: &Binding) -> Result<()> {
-        durable::upsert_binding(&self.pool, b).await
+        durable::upsert_binding(&self.pool, b).await?;
+        self.mirror_binding_to_v6_public(b).await;
+        Ok(())
     }
 
     async fn update_binding(&self, b: &Binding) -> Result<()> {
-        durable::update_binding(&self.pool, b).await
+        durable::update_binding(&self.pool, b).await?;
+        self.mirror_binding_to_v6_public(b).await;
+        Ok(())
     }
 
     async fn is_binding_retired(&self, wxid: &str) -> Result<bool> {
@@ -767,7 +876,11 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn delete_binding(&self, wxid: &str) -> Result<bool> {
-        durable::delete_binding(&self.pool, wxid).await
+        let deleted = durable::delete_binding(&self.pool, wxid).await?;
+        if deleted {
+            self.delete_binding_from_v6_public(wxid).await;
+        }
+        Ok(deleted)
     }
 
     async fn list_bindings(&self) -> Result<Vec<Binding>> {
@@ -1491,20 +1604,54 @@ impl BridgeStore for PostgresStore {
         before_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<InboxMessage>> {
+        // Order & paginate by normalized `(timestamp DESC, id DESC)` matching `v6:message-store.ts:240-253`.
         let rows = if let Some(bid) = before_id {
-            sqlx::query(
-                "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
-                        status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
-                        COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
-                 FROM inbox
-                 WHERE wxid = $1 AND COALESCE(hidden, 0) = 0 AND id < $2
-                 ORDER BY id DESC LIMIT $3",
+            let cursor_ts: Option<i64> = sqlx::query_scalar(
+                "SELECT CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END
+                 FROM inbox WHERE id = $1 LIMIT 1",
             )
-            .bind(wxid)
             .bind(bid)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(bts) = cursor_ts {
+                sqlx::query(
+                    "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
+                            status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
+                            COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
+                     FROM inbox
+                     WHERE wxid = $1 AND COALESCE(hidden, 0) = 0
+                       AND (
+                           (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) < $2
+                           OR (
+                               (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) = $2
+                               AND id < $3
+                           )
+                       )
+                     ORDER BY (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) DESC, id DESC
+                     LIMIT $4",
+                )
+                .bind(wxid)
+                .bind(bts)
+                .bind(bid)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            } else {
+                sqlx::query(
+                    "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
+                            status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
+                            COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
+                     FROM inbox
+                     WHERE wxid = $1 AND COALESCE(hidden, 0) = 0 AND id < $2
+                     ORDER BY (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) DESC, id DESC
+                     LIMIT $3",
+                )
+                .bind(wxid)
+                .bind(bid)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
         } else {
             sqlx::query(
                 "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
@@ -1512,7 +1659,8 @@ impl BridgeStore for PostgresStore {
                         COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
                  FROM inbox
                  WHERE wxid = $1 AND COALESCE(hidden, 0) = 0
-                 ORDER BY id DESC LIMIT $2",
+                 ORDER BY (CASE WHEN timestamp > 100000000000 THEN timestamp / 1000 ELSE timestamp END) DESC, id DESC
+                 LIMIT $2",
             )
             .bind(wxid)
             .bind(limit)
@@ -1572,14 +1720,21 @@ impl BridgeStore for PostgresStore {
         durable::prune(&self.pool, before_ts).await
     }
 
+    async fn prune_outbox(&self, before_ts: i64) -> Result<u64> {
+        durable::prune_outbox(&self.pool, before_ts).await
+    }
+
     async fn referenced_attachment_ids(&self) -> Result<std::collections::HashSet<String>> {
         durable::referenced_attachments(&self.pool).await
     }
 
     async fn get_unsynced_counts(&self) -> Result<Vec<(String, i64)>> {
         Ok(sqlx::query_as(
-            "SELECT wxid,COUNT(*) FROM inbox WHERE COALESCE(hidden,0)=0
-            AND telegramstatus IN ('failed','unknown') GROUP BY wxid",
+            "SELECT wxid, COUNT(*) FROM inbox
+             WHERE COALESCE(hidden,0) = 0
+               AND COALESCE(revokestatus, 'none') <> 'revoked'
+               AND telegramstatus IN ('failed','unknown')
+             GROUP BY wxid",
         )
         .fetch_all(&self.pool)
         .await?)

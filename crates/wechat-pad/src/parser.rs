@@ -1,7 +1,7 @@
 use crate::types::RawAddMsg;
 use bridge_core::{
-    CanonicalMessage, MessageContent, parse_app_msg, parse_channels_xml, parse_chat_record,
-    parse_friend_card_xml, parse_friend_request_xml, parse_location_xml, parse_mini_program_xml,
+    CanonicalMessage, MessageContent, parse_app_msg, parse_channels_xml,
+    parse_chat_record_top_level, parse_friend_card_xml, parse_friend_request_xml, parse_location_xml, parse_mini_program_xml,
     parse_official_articles_xml, parse_pat_xml, parse_quote, parse_red_packet_xml, parse_revoke,
     parse_solitaire, parse_sticker_xml, parse_transfer_xml, split_group_sender,
 };
@@ -55,24 +55,33 @@ pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
 
     let mut new_msg_id = raw.new_msg_id.clone();
     let mut is_self = is_self;
+    let mut sender_id_owned = sender_id.to_string();
+    let mut raw_content_owned = body_str.to_string();
     let mut content = parse_content(raw.msg_type, body_str, &thumb_b64);
 
     // Self-sent / WeCom `<sysmsg type="paymsg"><PayMsgType>14</PayMsgType>` carries
-    // URL-encoded `<appmsgcontent>`, target `<tousername>`, and `<msgsvrid>` (matching `v6`).
+    // URL-encoded `<appmsgcontent>`, `<fromusername>`, target `<tousername>`, and `<msgsvrid>`
+    // (`v6:WechatClient.ts:619-629, 783, 794`).
     if matches!(raw.msg_type, 10000 | 10002)
-        && let Some((target_override, svrid_override, decoded_xml)) =
-            bridge_core::parse_paymsg_red_packet_full(body_str)
+        && let Some((from_override, target_override, svrid_override, decoded_xml)) =
+            bridge_core::parse_paymsg_red_packet_detail(body_str)
     {
-        if let Some(target) = target_override
-            && (conversation_id == self_wxid || conversation_id.is_empty())
-        {
+        if let Some(target) = target_override {
             conversation_id = target;
+        }
+        if let Some(from) = from_override {
+            if from == self_wxid {
+                is_self = true;
+            }
+            sender_id_owned = from;
+        } else {
             is_self = true;
         }
         if let Some(svrid) = svrid_override {
             new_msg_id = svrid;
         }
         if let Some(rp) = parse_red_packet_xml(&decoded_xml) {
+            raw_content_owned = decoded_xml.clone();
             content = MessageContent::RedPacket {
                 is_wecom: rp.is_wecom(),
                 send_id: rp.send_id,
@@ -94,12 +103,12 @@ pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
         new_msg_id,
         msg_id: raw.msg_id,
         conversation_id,
-        sender_id: sender_id.to_string(),
+        sender_id: sender_id_owned,
         is_room,
         is_self,
         create_time: raw.create_time,
         push_content: raw.push_content.clone(),
-        raw_content: body_str.to_string(),
+        raw_content: raw_content_owned,
         content,
     }
 }
@@ -286,7 +295,7 @@ fn parse_content(msg_type: i32, body: &str, thumb_b64: &str) -> MessageContent {
                         label: String::new(),
                     }
                 } else if plain.contains("收到红包") && plain.contains("手机上查看") {
-                    MessageContent::Pat {
+                    MessageContent::Text {
                         text: "🧧 收到红包，请在微信客户端查看。".into(),
                     }
                 } else if plain.contains("你已添加了")
@@ -384,7 +393,7 @@ fn parse_app_content(body: &str) -> MessageContent {
             },
             19 | 24 => {
                 if !app.record_item.trim().is_empty() {
-                    let record = parse_chat_record(&app.record_item);
+                    let record = parse_chat_record_top_level(&app.record_item);
                     MessageContent::ChatRecord {
                         record,
                         raw_xml: body.to_string(),
@@ -547,6 +556,19 @@ fn parse_app_content(body: &str) -> MessageContent {
                 }
             }
             _ => {
+                // Channels `<finderFeed`/`<finderLive` fallback for any app_type (`v6:WechatClient.ts:1103`).
+                if (body.contains("<finderFeed") || body.contains("<finderLive"))
+                    && let Some(ch) = parse_channels_xml(body)
+                {
+                    return MessageContent::Channels {
+                        nickname: ch.nickname,
+                        description: ch.description,
+                        duration_sec: ch.duration_sec,
+                        cover_url: ch.cover_url,
+                        object_id: ch.object_id,
+                        is_live: ch.is_live,
+                    };
+                }
                 // Self-sent group red packets sometimes have PayMsgType=14 / unusual app_type
                 if let Some(rp) = parse_red_packet_xml(body) {
                     return MessageContent::RedPacket {

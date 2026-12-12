@@ -23,6 +23,8 @@ pub struct TgUser {
     pub first_name: String,
     pub last_name: Option<String>,
     pub username: Option<String>,
+    #[serde(default)]
+    pub is_premium: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

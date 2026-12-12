@@ -16,6 +16,7 @@ use wechat_pad::WechatPadClient;
 async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
     let base = std::env::var("RUST_LOG")
+        .or_else(|_| std::env::var("LOG_LEVEL"))
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -77,10 +78,22 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let (mcp_write, mcp_read) = bridge_webui::resolve_mcp_tokens(store.as_ref()).await;
-    let wx = Arc::new(WechatPadClient::new(&wx_server_url, None)?.with_send_settings(&saved));
+    let setting = |key: &str| {
+        option(key).or_else(|| saved.get(key).cloned().filter(|v| !v.trim().is_empty()))
+    };
+    let wx_proxy = setting("WX_PROXY_IP")
+        .or_else(|| setting("WX_PROXY_HOST"))
+        .map(|proxy_ip| wechat_pad::ProxyInfo {
+            proxy_ip,
+            proxy_user: setting("WX_PROXY_USER")
+                .or_else(|| setting("WX_PROXY_USERNAME"))
+                .unwrap_or_default(),
+            proxy_password: setting("WX_PROXY_PASSWORD").unwrap_or_default(),
+        });
+    let wx = Arc::new(WechatPadClient::new(&wx_server_url, wx_proxy)?.with_send_settings(&saved));
 
     // Zero-rescan WeChat session attach (discovers existing session or legacy v6 wxid
-    // and verifies it via HeartBeat + GetCacheInfo against wx2tg-server).
+    // and verifies inner `BaseResponse.ret == 0` via `heartbeat_alive`).
     let candidate_wxid = match store.get_session().await? {
         Some(s) => Some(s.wxid),
         None => std::env::var("WX_WXID")
@@ -92,9 +105,7 @@ async fn main() -> Result<()> {
         None => store.discover_legacy_v6_wxid().await.ok().flatten(),
     };
     if let Some(wxid) = candidate_wxid
-        && let Ok(resp) = wx.heartbeat(&wxid).await
-        && resp.code == 0
-        && resp.success
+        && wx.heartbeat_alive(&wxid).await.unwrap_or(false)
     {
         let (dev_id, dev_name) = wx
             .get_cache_info(&wxid)

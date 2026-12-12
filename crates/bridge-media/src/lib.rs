@@ -292,11 +292,28 @@ pub fn large_wechat_avatar_url(url: &str) -> String {
     trimmed.to_string()
 }
 
+/// Flattens an RGBA image onto a solid `#FFFFFF` background before grayscale conversion so
+/// transparent PNG avatars match `v6:src/util/GroupAvatar.ts:23-35` dHash behavior.
+fn flatten_to_luma(img: &image::DynamicImage, w: u32, h: u32) -> image::GrayImage {
+    let rgba = img.resize_exact(w, h, FilterType::Triangle).to_rgba8();
+    let mut gray = image::GrayImage::new(w, h);
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let a = px[3] as u32;
+        let inv = 255 - a;
+        let r = (px[0] as u32 * a + 255 * inv) / 255;
+        let g = (px[1] as u32 * a + 255 * inv) / 255;
+        let b = (px[2] as u32 * a + 255 * inv) / 255;
+        let luma = ((299 * r + 587 * g + 114 * b) / 1000) as u8;
+        gray.put_pixel(x, y, image::Luma([luma]));
+    }
+    gray
+}
+
 /// Computes a 64-bit perceptual difference hash (dHash) of an avatar image so
 /// unchanged avatars skip redundant Telegram `EditChatPhoto` / `EditPhoto` calls.
 pub fn compute_avatar_dhash(raw: &[u8]) -> Result<String> {
     let img = image::load_from_memory(raw).context("failed to decode avatar image")?;
-    let small = img.resize_exact(9, 8, FilterType::Triangle).to_luma8();
+    let small = flatten_to_luma(&img, 9, 8);
     let mut hash = 0u64;
     for y in 0..8 {
         for x in 0..8 {
@@ -307,6 +324,31 @@ pub fn compute_avatar_dhash(raw: &[u8]) -> Result<String> {
         }
     }
     Ok(format!("{hash:016x}"))
+}
+
+/// Returns true when two avatar images are visually equivalent (matching `v6:sameGroupAvatar`:
+/// dHash Hamming distance <= 8 or 16x16 grayscale mean absolute difference <= 12).
+pub fn avatars_similar(a_raw: &[u8], b_raw: &[u8]) -> bool {
+    if a_raw == b_raw {
+        return true;
+    }
+    let (Ok(ia), Ok(ib)) = (image::load_from_memory(a_raw), image::load_from_memory(b_raw)) else {
+        return false;
+    };
+    if let (Ok(ha), Ok(hb)) = (compute_avatar_dhash(a_raw), compute_avatar_dhash(b_raw))
+        && dhash_distance(&ha, &hb).is_some_and(|d| d <= 8)
+    {
+        return true;
+    }
+    let ga = flatten_to_luma(&ia, 16, 16);
+    let gb = flatten_to_luma(&ib, 16, 16);
+    let total_diff: u64 = ga
+        .as_raw()
+        .iter()
+        .zip(gb.as_raw().iter())
+        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+        .sum();
+    (total_diff / 256) <= 12
 }
 
 /// Returns the Hamming distance between two 16-hex-char dHashes.

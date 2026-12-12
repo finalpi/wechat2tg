@@ -394,11 +394,24 @@ pub fn render_wechat_emoji_html_bounded(
     emoji_picture: bool,
     max_length: Option<usize>,
 ) -> String {
+    let fallback_links = emoji_picture && emoji_fallback_links_enabled();
+    render_wechat_emoji_html_with_fallback(html, use_custom_emoji, fallback_links, max_length)
+}
+
+/// Renders WeChat emoji aliases as `<tg-emoji>` when `use_custom_emoji = true`, or falls back
+/// to `.webp` links when `fallback_links = true` (independent of `emojiPicture`, matching
+/// `v6:TelegramPresentation.ts:15-17` when `WECHAT_CUSTOM_EMOJI_ENABLED=true` & `TELEGRAM_EMOJI_FALLBACK != "text"`).
+pub fn render_wechat_emoji_html_with_fallback(
+    html: &str,
+    use_custom_emoji: bool,
+    fallback_links: bool,
+    max_length: Option<usize>,
+) -> String {
     if !html.contains('[') {
         return html.to_string();
     }
     if !use_custom_emoji {
-        if !emoji_picture || !emoji_fallback_links_enabled() {
+        if !fallback_links {
             return html.to_string();
         }
         let rendered = render_wechat_emoji_fallback_html(html, true);

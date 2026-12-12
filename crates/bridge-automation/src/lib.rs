@@ -802,9 +802,12 @@ impl AutomationEngine {
                 let name = script
                     .get("name")
                     .and_then(Value::as_str)
-                    .unwrap_or("新函数")
+                    .unwrap_or("")
                     .trim();
                 let source = script.get("source").and_then(Value::as_str).unwrap_or("");
+                if name.is_empty() || name.chars().count() > 100 || source.trim().is_empty() {
+                    return Err((400, "automationValidation"));
+                }
                 if source.len() > 20 * 1024 {
                     return Err((400, "scriptTooLarge"));
                 }
@@ -889,6 +892,30 @@ impl AutomationEngine {
                 };
                 let mut rule: V6Rule = serde_json::from_value(rule_in.clone())
                     .map_err(|_| (400, "automationValidation"))?;
+                rule.name = rule.name.trim().to_string();
+                if rule.name.is_empty() || rule.name.chars().count() > 100 {
+                    return Err((400, "automationValidation"));
+                }
+                if !matches!(rule.mode.as_str(), "preview" | "live") {
+                    return Err((400, "automationValidation"));
+                }
+                if !matches!(
+                    rule.trigger.as_str(),
+                    "message" | "keyword" | "solitaire" | "all"
+                ) {
+                    return Err((400, "automationValidation"));
+                }
+                if rule.trigger == "keyword" && rule.keyword.trim().is_empty() {
+                    return Err((400, "automationValidation"));
+                }
+                if rule.permissions.iter().any(|p| {
+                    !matches!(
+                        p.as_str(),
+                        "reply" | "send" | "joinSolitaire" | "state"
+                    )
+                }) {
+                    return Err((400, "automationValidation"));
+                }
                 if serde_json::to_string(&rule.params)
                     .map(|s| s.len())
                     .unwrap_or(0)
@@ -1165,16 +1192,18 @@ impl AutomationEngine {
         let _serial = self.dispatch_lock.lock().await;
         let ev_scope = event.scope_key();
 
-        // 1. Record recent sample & collect matching enabled rules
+        // 1. Record deduplicated recent sample (even before any rule exists, matching `v6:engine.ts:218-220`)
+        //    and collect matching enabled rules.
         let matching_rule_ids: Vec<String> = {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
-            let any_scope_match = guard
-                .rules
-                .iter()
-                .any(|r| r.scopes.iter().any(|s| s.key() == ev_scope));
-            if any_scope_match {
+            let already_sampled = !event.id.is_empty()
+                && guard
+                    .samples
+                    .iter()
+                    .any(|s| s.id == event.id && s.scope_key() == ev_scope);
+            if !already_sampled {
                 let mut sample = event.clone();
                 sample.text = sample.text.chars().take(1000).collect();
                 guard.samples.push(sample);
@@ -1661,6 +1690,10 @@ fn validate_js_syntax(source: &str) -> Result<()> {
     let runtime = rquickjs::Runtime::new()?;
     runtime.set_memory_limit(SANDBOX_MEMORY_LIMIT);
     runtime.set_max_stack_size(SANDBOX_STACK_LIMIT);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        std::time::Instant::now() > deadline
+    })));
     let context = rquickjs::Context::full(&runtime)?;
     let handler_code = strip_export_default(source);
     let probe = format!(

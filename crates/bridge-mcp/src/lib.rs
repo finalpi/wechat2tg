@@ -100,6 +100,11 @@ async fn handle_mcp_rpc(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
+    // Enforce disabled / Origin / rate-limit / Bearer auth BEFORE reading or parsing body (`v6:mcp/http.ts:51-72`).
+    let scope = match authenticate(&state, &headers, &None).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let raw = match axum::body::to_bytes(body, 64 * 1024).await {
         Ok(b) => b,
         Err(_) => {
@@ -123,10 +128,6 @@ async fn handle_mcp_rpc(
             )
                 .into_response();
         }
-    };
-    let scope = match authenticate(&state, &headers, &req.id).await {
-        Ok(s) => s,
-        Err(resp) => return resp,
     };
     let id = req.id.clone().unwrap_or(Value::Null);
     match req.method.as_str() {
@@ -581,14 +582,14 @@ fn compat_tools(scope: McpScope) -> Vec<Value> {
         let mut props = json!({});
         for key in keys {
             props[*key] = match *key {
-                "messageId" | "limit" | "before" | "replyToId" => {
+                "messageId" | "limit" | "replyToId" => {
                     json!({"type":"integer","minimum":1})
                 }
-                "cursor" | "offset" => {
+                "before" | "cursor" | "offset" => {
                     json!({"type":"integer","minimum":0})
                 }
                 "kind" => {
-                    json!({"type":"string","enum":["all","contacts","rooms","official","friends","wecom"]})
+                    json!({"type":"string","enum":["all","contact","group","contacts","official"]})
                 }
                 "confirm" | "confirmUncertain" | "refresh" => json!({"type":"boolean"}),
                 "mentions" => {

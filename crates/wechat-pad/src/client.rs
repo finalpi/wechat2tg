@@ -785,10 +785,7 @@ impl WechatPadClient {
         chatroom_id: &str,
         announcement: &str,
     ) -> Result<()> {
-        let announcement = announcement.trim();
-        if announcement.encode_utf16().count() > 2000 {
-            bail!("最多允许 2000 个字符");
-        }
+        let announcement = group_management::clearable(announcement, 2000)?;
         self.require_admin(wxid, chatroom_id).await?;
         let resp: ApiResponse<Value> = self
             .http
@@ -2544,7 +2541,7 @@ impl WechatPadClient {
         scene_id: &str,
     ) -> RedPacketOpenOutcome {
         if scene_id.trim() == "1005"
-            || (xml.contains("<ver>2</ver>") && !xml.contains("<sendusername>"))
+            || bridge_core::parse_red_packet_xml(xml).is_some_and(|p| p.is_wecom())
         {
             return RedPacketOpenOutcome::Unavailable {
                 reason: "wecomGroup",

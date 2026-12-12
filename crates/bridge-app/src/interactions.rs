@@ -89,6 +89,11 @@ pub enum PendingCallbackAction {
     NestedRecord {
         title: String,
         raw_xml: String,
+        conversation: String,
+    },
+    RecordAttachment {
+        att: bridge_core::RecordAttachmentRef,
+        conversation: String,
     },
     StatusAlert {
         text: String,
@@ -320,6 +325,12 @@ impl Default for BlacklistViewState {
 }
 
 pub type MomentCursor = (bool, u64);
+pub type MomentPageCacheEntry = (
+    std::collections::BTreeMap<u64, Value>,
+    u64,
+    Option<String>,
+    std::time::Instant,
+);
 
 #[derive(Default)]
 pub struct InteractionStore {
@@ -331,6 +342,7 @@ pub struct InteractionStore {
     pub callbacks: HashMap<String, PendingCallbackAction>,
     pub pending_mentions: HashMap<(i64, Option<i64>), PendingMentionSend>,
     pub pending_prompts: HashMap<(i64, Option<i64>), PendingTextPrompt>,
+    pub pending_prompt_ts: HashMap<(i64, Option<i64>), std::time::Instant>,
     /// Latest solitaire `(to_wxid, new_msg_id, title)` per `(chat_id, topic_id)` for `/join`.
     pub latest_solitaire: HashMap<(i64, Option<i64>), (String, String, String)>,
     /// Active paginated directory cards (`dl:<token>:...`).
@@ -351,16 +363,60 @@ pub struct InteractionStore {
     pub tg_auth_state: Option<TgAuthInteractiveState>,
     /// Cancellation token for an active background `/forum` batch migration.
     pub forum_migration_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// Short-lived in-memory `/moments` page cache keyed by `account:target:cursor`.
-    pub moment_page_cache: HashMap<String, (Vec<Value>, u64, Option<String>, std::time::Instant)>,
+    /// Short-lived per-(account, target) `/moments` online page buffer `(posts_by_id, next_cursor, tip, fetched_at)`.
+    pub moment_page_cache: HashMap<String, MomentPageCacheEntry>,
+    /// Active background `/savemoments` jobs (`"account:target"`) enforcing per-target + global (<2) lock (`v6` parity).
+    pub moment_save_jobs: std::collections::HashSet<String>,
     /// Current photo index for Compat-mode in-place `/moments` photo flipping `(chat, topic, msg_id) -> idx`.
     pub moment_photo_index: HashMap<(i64, Option<i64>, i64), usize>,
+    /// Single-flight active QR login card `(chat_id, message_id, started_at)` to avoid duplicate QR codes.
+    pub active_qr_chat: Option<(i64, i64, std::time::Instant)>,
+    /// Owner's Telegram Premium status observed from Bot API `from.is_premium` (`v6` parity).
+    pub owner_is_premium: Option<bool>,
     /// In-flight / recent WeChat native voice-to-text requests (`talker:new_msg_id` -> started time)
     /// to prevent parallel duplicate ASR calls on double-tap (10-min dedup matching `v6`).
     pub wvt_recent: HashMap<String, std::time::Instant>,
 }
 
 impl InteractionStore {
+    pub fn set_pending_prompt(&mut self, scope: (i64, Option<i64>), prompt: PendingTextPrompt) {
+        let now = std::time::Instant::now();
+        self.pending_prompt_ts
+            .retain(|_, ts| now.duration_since(*ts).as_secs() < 300);
+        self.pending_prompts
+            .retain(|k, _| self.pending_prompt_ts.contains_key(k));
+        self.pending_prompts.insert(scope, prompt);
+        self.pending_prompt_ts.insert(scope, now);
+    }
+
+    pub fn clear_pending_prompt(&mut self, scope: &(i64, Option<i64>)) {
+        self.pending_prompts.remove(scope);
+        self.pending_prompt_ts.remove(scope);
+    }
+
+    pub fn take_pending_prompt(
+        &mut self,
+        scope: &(i64, Option<i64>),
+    ) -> Option<PendingTextPrompt> {
+        let now = std::time::Instant::now();
+        let prompt = self.pending_prompts.remove(scope)?;
+        let ts = self.pending_prompt_ts.remove(scope);
+        if let Some(t) = ts
+            && now.duration_since(t).as_secs() >= 300
+        {
+            return None;
+        }
+        Some(prompt)
+    }
+
+    pub fn is_pending_prompt_fresh(&self, scope: &(i64, Option<i64>)) -> bool {
+        if !self.pending_prompts.contains_key(scope) {
+            return false;
+        }
+        self.pending_prompt_ts
+            .get(scope)
+            .is_none_or(|t| t.elapsed().as_secs() < 300)
+    }
     pub fn prune_callbacks(&mut self) {
         let now=std::time::Instant::now();
         self.callback_expiry.retain(|_,deadline|*deadline>now);
@@ -514,7 +570,9 @@ impl InteractionStore {
             item_buttons.push(InlineButton::callback(truncate_chars(label, 36), cb));
         }
 
-        if visible.is_empty() {
+        if visible.is_empty()
+            && (kind == DirectoryKind::Gm || notice.is_none_or(|n| n.trim().is_empty()))
+        {
             let empty = kind.empty_text(en);
             html_lines.push(escape_html(empty));
             blocks.push(json!({ "type": "paragraph", "text": empty }));
@@ -528,7 +586,7 @@ impl InteractionStore {
         let mut nav: Vec<(String, String)> = Vec::new();
         if page > 1 {
             nav.push((
-                if en { "‹ Prev" } else { "‹ 上一页" }.into(),
+                if en { "‹ Previous" } else { "‹ 上一页" }.into(),
                 format!("dl:{token}:p:{}", page - 1),
             ));
         }
@@ -547,14 +605,14 @@ impl InteractionStore {
         }
         if !query.is_empty() {
             shortcuts.push((
-                if en { "📋 Full List" } else { "📋 返回完整列表" }.into(),
+                if en { "📋 Back to full list" } else { "📋 返回完整列表" }.into(),
                 format!("dl:{token}:a"),
             ));
         }
         let parent_row: Vec<(String, String)> = parent_token
             .map(|pt| {
                 vec![(
-                    if en { "↩️ Group List" } else { "↩️ 返回群组列表" }.into(),
+                    if en { "↩️ Back to group list" } else { "↩️ 返回群组列表" }.into(),
                     format!("dl:{pt}:b"),
                 )]
             })
@@ -592,7 +650,11 @@ impl InteractionStore {
         DirectoryView {
             rich_message: json!({ "blocks": blocks, "skip_entity_detection": true }),
             rich_reply_markup: InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
-                if en { "🔁 Compat Mode" } else { "🔁 兼容模式" },
+                if en {
+                    "🔁 Compatibility mode"
+                } else {
+                    "🔁 兼容模式"
+                },
                 format!("dl:{token}:c"),
             )]),
             html: html_lines.join("\n"),
