@@ -743,8 +743,25 @@ async function resolveEffectiveForumMode(
     const envForum = env.FORUM_TOPICS_MODE?.trim().toLowerCase()
     if (envForum && VALID_FORUM_MODES.has(envForum)) return envForum
 
+    let savedEnvMap: Record<string, string> = {}
     if (await tableExists(db, 'app_settings')) {
-        const savedForum = (await scalar<string>(db, 'SELECT value FROM app_settings WHERE name=?', ['FORUM_TOPICS_MODE']))
+        const rawEnvJson = await scalar<string>(db, 'SELECT value FROM app_settings WHERE name=?', ['environment'])
+        if (rawEnvJson) {
+            try {
+                const parsed = JSON.parse(rawEnvJson)
+                if (parsed && typeof parsed === 'object') {
+                    for (const [k, v] of Object.entries(parsed)) {
+                        if (typeof v === 'string' && v.trim()) savedEnvMap[k] = v.trim()
+                    }
+                }
+            } catch {
+                // ignore malformed environment JSON
+            }
+        }
+        const savedForum = (
+            savedEnvMap.FORUM_TOPICS_MODE
+            || (await scalar<string>(db, 'SELECT value FROM app_settings WHERE name=?', ['FORUM_TOPICS_MODE']))
+        )
             ?.trim()
             .toLowerCase()
         if (savedForum && VALID_FORUM_MODES.has(savedForum)) return savedForum
@@ -761,10 +778,12 @@ async function resolveEffectiveForumMode(
     if (officialEnvRaw !== undefined && officialEnvRaw.trim() !== '') {
         if (isTruthyEnv(officialEnvRaw)) return 'official_only'
     } else if (await tableExists(db, 'app_settings')) {
-        const savedOfficial = await scalar<string>(
-            db,
-            'SELECT value FROM app_settings WHERE name IN (\'OFFICIAL_ACCOUNT_FORUM_ENABLED\',\'OFFICIAL_ACCOUNT_TOPICS_ENABLED\') LIMIT 1',
-        )
+        const savedOfficial = savedEnvMap.OFFICIAL_ACCOUNT_FORUM_ENABLED
+            || savedEnvMap.OFFICIAL_ACCOUNT_TOPICS_ENABLED
+            || (await scalar<string>(
+                db,
+                'SELECT value FROM app_settings WHERE name IN (\'OFFICIAL_ACCOUNT_FORUM_ENABLED\',\'OFFICIAL_ACCOUNT_TOPICS_ENABLED\') LIMIT 1',
+            ))
         if (isTruthyEnv(savedOfficial)) return 'official_only'
     }
 
@@ -856,6 +875,10 @@ async function exportDirectory(puppetDbPath: string, rsDbPath: string): Promise<
                 if (hasAppSettings) {
                     const menu = await scalar<string>(db, 'SELECT value FROM rs.app_settings WHERE name=?', [`official-menu:${c.wxid}`])
                     if (menu) fields.officialMenu = menu
+                    const svcTypeRaw = await scalar<string>(db, 'SELECT value FROM rs.app_settings WHERE name=?', [`official-service-type:${c.wxid}`])
+                    if (svcTypeRaw !== undefined && svcTypeRaw !== null && /^\d+$/.test(String(svcTypeRaw).trim())) {
+                        fields.serviceType = Number(String(svcTypeRaw).trim())
+                    }
                 }
                 await putRow(db, 'contact', {userName: c.wxid}, fields)
             }
@@ -1454,6 +1477,237 @@ async function exportWebMessages(webDbPath: string, rsDbPath: string, storageDir
     }
 }
 
+async function exportRedPackets(stageRedPackets: string, rsDbPath: string): Promise<boolean> {
+    const src = await SqlDb.open(rsDbPath, sqlite3.OPEN_READONLY)
+    const entries = new Map<string, {
+        key: string
+        token: string
+        account: string
+        owner: number
+        conversation: string
+        remoteId: string
+        state: string
+        amount: number | null
+        reason: string | null
+        updatedAt: number
+    }>()
+    try {
+        const hasKv = await tableExists(src, 'app_kv')
+        const account = hasKv
+            ? ((await scalar<string>(src, 'SELECT value FROM app_kv WHERE key=\'account-owner\''))
+                || (await scalar<string>(src, 'SELECT value FROM app_kv WHERE key=\'v6-wxid\''))
+                || '')
+            : ''
+        const ownerId = (await tableExists(src, 'configuration'))
+            ? Number((await scalar<number>(src, 'SELECT chatId FROM configuration ORDER BY id ASC LIMIT 1')) ?? 0) || 0
+            : 0
+        if (await tableExists(src, 'red_packets')) {
+            const rows = await src.all<{
+                key?: string
+                token?: string
+                account?: string
+                owner?: number
+                conversation?: string
+                remoteId?: string
+                state?: string
+                amount?: number | null
+                reason?: string | null
+                updatedAt?: number
+            }>('SELECT key, token, account, owner, conversation, remoteId, state, amount, reason, updatedAt FROM red_packets')
+            for (const r of rows) {
+                let st = String(r.state || '').trim()
+                if (st === 'opened') st = 'received'
+                else if (st === 'opening') st = 'unknown'
+                if (!['received', 'unavailable', 'unknown'].includes(st)) continue
+                const k = String(r.key || '').trim()
+                if (!k) continue
+                entries.set(k, {
+                    key: k,
+                    token: String(r.token || k.slice(0, 32)),
+                    account: String(r.account || account),
+                    owner: Number(r.owner || ownerId || 0),
+                    conversation: String(r.conversation || ''),
+                    remoteId: String(r.remoteId || ''),
+                    state: st,
+                    amount: r.amount ?? null,
+                    reason: r.reason ?? null,
+                    updatedAt: Number(r.updatedAt || Date.now()),
+                })
+            }
+        }
+        if (hasKv) {
+            const kvRows = await src.all<{key: string; value: string}>(
+                'SELECT key, value FROM app_kv WHERE key LIKE \'rp-state:%\'',
+            )
+            for (const row of kvRows) {
+                const parts = row.key.split(':')
+                const sendId = (parts[parts.length - 1] || '').trim()
+                if (!sendId) continue
+                let data: Record<string, unknown>
+                try {
+                    data = JSON.parse(row.value)
+                } catch {
+                    continue
+                }
+                if (!data || typeof data !== 'object') continue
+                let st = String(data.state || data.status || '').trim()
+                if (st === 'opened') st = 'received'
+                else if (st === 'opening') st = 'unknown'
+                if (!['received', 'unavailable', 'unknown'].includes(st)) continue
+                const acc = String(data.account || (parts.length >= 3 ? parts[1] : '') || account).trim()
+                if (!acc) continue
+                const v6Key = crypto.createHash('sha256').update(JSON.stringify([acc, sendId])).digest('hex')
+                const prev = entries.get(v6Key)
+                const rawAmt = data.amountFen ?? data.amount
+                const amt = typeof rawAmt === 'number' && Number.isFinite(rawAmt) ? rawAmt : (prev?.amount ?? null)
+                const reason = typeof data.reason === 'string' && data.reason ? data.reason : (prev?.reason ?? null)
+                const updatedAt = Math.max(Number(data.updatedAt || Date.now()), prev?.updatedAt ?? 0)
+                entries.set(v6Key, {
+                    key: v6Key,
+                    token: prev?.token || v6Key.slice(0, 32),
+                    account: acc,
+                    owner: prev?.owner || ownerId || 0,
+                    conversation: String(data.conversation || prev?.conversation || ''),
+                    remoteId: String(data.remoteId || prev?.remoteId || ''),
+                    state: prev?.state === 'received' && st !== 'received' ? 'received' : st,
+                    amount: amt,
+                    reason,
+                    updatedAt,
+                })
+            }
+        }
+    } finally {
+        await src.close()
+    }
+    if (entries.size === 0) return false
+    const dst = await SqlDb.open(stageRedPackets)
+    try {
+        await dst.exec(`
+            CREATE TABLE IF NOT EXISTS red_packets (
+                key TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, account TEXT NOT NULL, owner INTEGER NOT NULL,
+                conversation TEXT NOT NULL, remoteId TEXT NOT NULL, xml TEXT, state TEXT NOT NULL,
+                amount INTEGER, reason TEXT, chatId INTEGER, threadId INTEGER, updatedAt INTEGER NOT NULL
+            )
+        `)
+        await dst.exec('BEGIN IMMEDIATE')
+        for (const item of entries.values()) {
+            await dst.run(
+                `INSERT INTO red_packets (key, token, account, owner, conversation, remoteId, xml, state, amount, reason, updatedAt)
+                 VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET
+                   state = excluded.state,
+                   amount = COALESCE(excluded.amount, red_packets.amount),
+                   reason = COALESCE(excluded.reason, red_packets.reason),
+                   xml = NULL,
+                   updatedAt = excluded.updatedAt
+                 WHERE red_packets.state NOT IN ('received')`,
+                [
+                    item.key,
+                    item.token,
+                    item.account,
+                    item.owner,
+                    item.conversation,
+                    item.remoteId,
+                    item.state,
+                    item.amount,
+                    item.reason,
+                    item.updatedAt,
+                ],
+            )
+        }
+        await dst.exec('COMMIT')
+        return true
+    } catch (error) {
+        try {
+            await dst.exec('ROLLBACK')
+        } catch {
+            // ignore
+        }
+        throw error
+    } finally {
+        await dst.close()
+    }
+}
+
+async function exportStickers(storageDir: string, rsDbPath: string): Promise<void> {
+    const src = await SqlDb.open(rsDbPath, sqlite3.OPEN_READONLY)
+    let itemRows: {key: string; value: string}[] = []
+    let packRows: {key: string; value: string}[] = []
+    try {
+        if (!(await tableExists(src, 'app_kv'))) return
+        itemRows = await src.all<{key: string; value: string}>(
+            "SELECT key, value FROM app_kv WHERE key LIKE 'stickers:%' AND value <> ''"
+        )
+        packRows = await src.all<{key: string; value: string}>(
+            "SELECT key, value FROM app_kv WHERE key LIKE 'sticker-pack-idx:%' AND value <> ''"
+        )
+        if (itemRows.length === 0 && packRows.length === 0) return
+    } finally {
+        await src.close()
+    }
+    const target = path.join(storageDir, 'telegram-sticker-collection.json')
+    let existing: Record<string, unknown> = {}
+    if (fs.existsSync(target)) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(target, 'utf8'))
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) existing = parsed
+        } catch {
+            existing = {}
+        }
+    }
+    const messages: Record<string, unknown> =
+        existing.messages && typeof existing.messages === 'object' && !Array.isArray(existing.messages)
+            ? (existing.messages as Record<string, unknown>)
+            : {}
+    const items: Record<string, Record<string, unknown>> =
+        existing.items && typeof existing.items === 'object' && !Array.isArray(existing.items)
+            ? (existing.items as Record<string, Record<string, unknown>>)
+            : {}
+    const packs: Record<string, number> =
+        existing.packs && typeof existing.packs === 'object' && !Array.isArray(existing.packs)
+            ? (existing.packs as Record<string, number>)
+            : {}
+    existing.messages = messages
+    existing.items = items
+    existing.packs = packs
+    let changed = false
+    for (const row of itemRows) {
+        // Rust `collection.rs` stores `stickers:{bot_id}:{owner}:{digest}` -> `{"set": name, "id": unique_id, "done": bool}`
+        const itemKey = row.key.slice('stickers:'.length)
+        if (!itemKey || itemKey.split(':').length < 3) continue
+        let payload: Record<string, unknown>
+        try {
+            payload = JSON.parse(row.value)
+        } catch {
+            continue
+        }
+        const setName = typeof payload.set === 'string' ? payload.set.trim() : ''
+        const uniqueId = typeof payload.id === 'string' ? payload.id.trim() : ''
+        if (!setName || !uniqueId) continue
+        const status: 'done' | 'pending' = payload.done === true ? 'done' : 'pending'
+        const prev = items[itemKey]
+        if (!prev || (prev.status !== 'done' && status === 'done')) {
+            items[itemKey] = {set: setName, uniqueId, status}
+            changed = true
+        }
+    }
+    for (const row of packRows) {
+        const scope = row.key.slice('sticker-pack-idx:'.length)
+        const idx = Number.parseInt(String(row.value || '').trim(), 10)
+        if (!scope || !Number.isFinite(idx) || idx < 1 || idx > 100) continue
+        const prevIdx = Number(packs[scope] || 0)
+        if (idx > prevIdx) {
+            packs[scope] = idx
+            changed = true
+        }
+    }
+    if (changed) {
+        const tmp = `${target}.tmp-${process.pid}-${Date.now()}`
+        fs.writeFileSync(tmp, JSON.stringify(existing, null, 2), {encoding: 'utf8', mode: 0o600})
+        atomicReplaceFile(tmp, target)
+    }
+}
+
 async function verifyQuickCheck(dbPath: string): Promise<void> {
     const db = await SqlDb.open(dbPath, sqlite3.OPEN_READONLY)
     try {
@@ -1521,7 +1775,7 @@ export async function prepareNodeStartupHandoff(options: NodeHandoffOptions = {}
         await checkpointSqliteFile(stageRs)
 
         // 2. Stage existing v6 DBs (checkpointing copies) or bootstrap missing schemas for fresh Rust installs.
-        for (const name of ['wx2tg.db', 'webui-messages.db', 'puppet.db', 'moments.db'] as const) {
+        for (const name of ['wx2tg.db', 'webui-messages.db', 'puppet.db', 'moments.db', 'red-packets.db'] as const) {
             const src = path.join(v6DbDir, name)
             const dst = path.join(stageDbDir, name)
             if (fs.existsSync(src) && fs.statSync(src).size > 0) {
@@ -1533,6 +1787,7 @@ export async function prepareNodeStartupHandoff(options: NodeHandoffOptions = {}
         const stageWeb = path.join(stageDbDir, 'webui-messages.db')
         const stagePuppet = path.join(stageDbDir, 'puppet.db')
         const stageMoments = path.join(stageDbDir, 'moments.db')
+        const stageRedPackets = path.join(stageDbDir, 'red-packets.db')
 
         if (!fs.existsSync(stageMain)) await ensureBootstrapMainSchema(stageMain)
         if (!fs.existsSync(stageWeb)) await ensureBootstrapWebSchema(stageWeb)
@@ -1541,13 +1796,21 @@ export async function prepareNodeStartupHandoff(options: NodeHandoffOptions = {}
         // 3. Export Rust state -> v6 split DBs faithfully.
         await exportDirectory(stagePuppet, stageRs)
         const momentsWritten = await exportMoments(stageMoments, stageRs, storageDir)
+        const redPacketsWritten = await exportRedPackets(stageRedPackets, stageRs)
         const {mode, bindingsExported} = await exportMain(stageMain, stageRs, env)
         const inboxRows = await exportWebMessages(stageWeb, stageRs, storageDir)
+        await exportStickers(storageDir, stageRs)
 
         // 4. Integrity check + checkpoint all staged outputs cleanly before publishing.
         await verifyQuickCheck(stageMain)
         await verifyQuickCheck(stageWeb)
-        const outputs = ['wx2tg.db', 'webui-messages.db', 'puppet.db', ...(momentsWritten ? ['moments.db'] : [])]
+        const outputs = [
+            'wx2tg.db',
+            'webui-messages.db',
+            'puppet.db',
+            ...(momentsWritten ? ['moments.db'] : []),
+            ...(redPacketsWritten ? ['red-packets.db'] : []),
+        ]
         for (const name of outputs) {
             await checkpointSqliteFile(path.join(stageDbDir, name))
         }
