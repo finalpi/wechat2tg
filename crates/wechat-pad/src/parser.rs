@@ -201,6 +201,16 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
                 }
             } else if let Some(pat) = parse_pat_xml(body) {
                 MessageContent::Pat { text: pat }
+            } else if body.contains("type=\"ilinkvoip\"") || body.contains("type='ilinkvoip'") {
+                MessageContent::CallStatus {
+                    text: String::new(),
+                }
+            } else if (body.contains("type=\"paymsg\"") || body.contains("type='paymsg'"))
+                && body.contains("<PayMsgType>14</PayMsgType>")
+            {
+                MessageContent::Pat {
+                    text: "🧧 收到红包，请在微信客户端查看。".into(),
+                }
             } else if msg_type == 10002
                 || body.contains("<sysmsg")
                 || body.contains("pullfunctionmsg")
@@ -217,6 +227,10 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
                     MessageContent::Unsupported {
                         msg_type,
                         label: String::new(),
+                    }
+                } else if plain.contains("收到红包") && plain.contains("手机上查看") {
+                    MessageContent::Pat {
+                        text: "🧧 收到红包，请在微信客户端查看。".into(),
                     }
                 } else {
                     MessageContent::Pat { text: plain }

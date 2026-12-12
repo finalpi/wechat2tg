@@ -74,11 +74,58 @@ pub(crate) fn help_for(lang: &str) -> String {
     if !lang.starts_with("en") {
         return v6_help_html();
     }
-    commands_for(lang)
+    let sections: &[(&str, &[&str])] = &[
+        ("Read-only lookup", &["info", "contacts", "members"]),
+        ("Search & Bind", &["user", "room", "official", "sync"]),
+        (
+            "Message Forwarding",
+            &["message", "blacklist", "forward", "revoke", "location", "collect"],
+        ),
+        (
+            "Actions & Tools",
+            &[
+                "add",
+                "creategroup",
+                "group",
+                "invite",
+                "announce",
+                "quitgroup",
+                "remark",
+                "nick",
+                "at",
+                "follow",
+                "getqr",
+                "ai",
+                "solitaire",
+                "join",
+                "moments",
+                "savemoments",
+            ],
+        ),
+        (
+            "Login, Settings & Help",
+            &[
+                "start", "login", "relogin", "settings", "forum", "popout", "fold", "display",
+                "help",
+            ],
+        ),
+        (
+            "Unbind, Disband & Logout",
+            &["unbind", "quit", "orphans", "logout"],
+        ),
+    ];
+    sections
         .iter()
-        .map(|c| format!("/{} — {}", c.command, c.description))
+        .map(|(title, cmds)| {
+            let mut lines = Vec::with_capacity(cmds.len() + 1);
+            lines.push(format!("<b>{}</b>", escape_html(title)));
+            for cmd in *cmds {
+                lines.push(format!("/{cmd} — {}", escape_html(english(cmd))));
+            }
+            lines.join("\n")
+        })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n\n")
 }
 fn mode_display(mode: &str, en: bool) -> &'static str {
     match mode {
@@ -407,6 +454,20 @@ impl Bridge {
     }
 
     pub(crate) async fn welcome(&self, msg: &TgMessage) -> bool {
+        if msg.chat.id < 0 {
+            let _ = self
+                .tg
+                .send_message(
+                    msg.chat.id,
+                    "请在机器人私聊中发送 /start 打开初始化向导与状态面板。",
+                    &SendOptions {
+                        topic_id: msg.message_thread_id,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            return true;
+        }
         if msg.chat.id != self.cfg.tg_owner_id {
             return false;
         }

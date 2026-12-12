@@ -426,7 +426,14 @@ pub struct ParsedRedPacket {
 pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
     let mut out = ParsedRedPacket::default();
     let mut saw_wcpay = false;
+    let mut receiver_title = String::new();
+    let mut sender_title = String::new();
+    let mut pay_msg_id = String::new();
     walk_xml_text(xml, |path, val| match path {
+        p if p.ends_with("wcpayinfo/paymsgid") => {
+            saw_wcpay = true;
+            pay_msg_id.push_str(val.trim());
+        }
         p if p.ends_with("wcpayinfo/sendid") => {
             saw_wcpay = true;
             out.send_id.push_str(val.trim());
@@ -435,19 +442,16 @@ pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
             saw_wcpay = true;
             out.native_url.push_str(val.trim());
         }
-        p if p.ends_with("wcpayinfo/sendertitle") => {
-            if out.wishing.is_empty() {
-                out.wishing.push_str(val.trim());
-            }
-        }
-        p if p.ends_with("wcpayinfo/receivertitle") && out.wishing.is_empty() => {
-            out.wishing.push_str(val.trim())
-        }
+        p if p.ends_with("wcpayinfo/receivertitle") => receiver_title.push_str(val.trim()),
+        p if p.ends_with("wcpayinfo/sendertitle") => sender_title.push_str(val.trim()),
         p if p.ends_with("wcpayinfo/sceneid") => out.scene_id.push_str(val.trim()),
         p if p.ends_with("wcpayinfo/paysubtype") => {
             out.pay_sub_type = val.trim().parse().unwrap_or(0)
         }
-        p if p.ends_with("wcpayinfo/bubbleimage")
+        p if p.ends_with("wcpayinfo/recshowsourceurl")
+            || p.ends_with("wcpayinfo/iconurl")
+            || p.ends_with("appmsg/thumburl")
+            || p.ends_with("wcpayinfo/bubbleimage")
             || p.ends_with("wcpayinfo/coverimage")
             || p.ends_with("wcpayinfo/newaaimage") =>
         {
@@ -459,10 +463,18 @@ pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
         p if p.ends_with("appmsg/title") => out.title.push_str(val),
         _ => {}
     });
+    if out.send_id.is_empty() && !pay_msg_id.is_empty() {
+        out.send_id = pay_msg_id;
+    }
     if !saw_wcpay && out.native_url.is_empty() && out.send_id.is_empty() {
         return None;
     }
-    out.wishing = out.wishing.trim().to_string();
+    // Prefer `receivertitle` before `sendertitle` matching `origin/v6:src/util/WechatRedPacket.ts:64`.
+    out.wishing = if !receiver_title.trim().is_empty() {
+        receiver_title.trim().to_string()
+    } else {
+        sender_title.trim().to_string()
+    };
     out.title = out.title.trim().to_string();
     Some(out)
 }
@@ -771,9 +783,10 @@ fn assign_article_field(stack: &[String], val: &str, item: &mut OfficialArticleI
         Some("title") => item.title.push_str(val),
         Some("digest") | Some("summary") => item.digest.push_str(val),
         Some("url") => item.url.push_str(val),
-        Some("cover") | Some("cover_235_1") if item.cover_url.is_empty() => {
-            item.cover_url.push_str(val)
-        }
+        Some(
+            "cover" | "cover_235_1" | "coverurl" | "cover_url" | "thumburl" | "thumb_url"
+            | "picurl",
+        ) if item.cover_url.is_empty() => item.cover_url.push_str(val),
         _ => {}
     }
 }

@@ -6,6 +6,20 @@ use std::collections::HashMap;
 use telegram::{BotCommand, InlineButton, InlineKeyboardMarkup};
 
 #[derive(Debug, Clone)]
+pub struct OrphanEntry {
+    pub chat_id: i64,
+    pub title: String,
+    pub archived: bool,
+    pub is_owner_creator: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct OrphanScanSession {
+    pub orphans: Vec<OrphanEntry>,
+    pub created: std::time::Instant,
+}
+
+#[derive(Debug, Clone)]
 pub enum PendingCallbackAction {
     RedPacket {
         xml: String,
@@ -45,6 +59,7 @@ pub enum PendingCallbackAction {
         inbox_row_id: Option<i64>,
     },
     FriendRequest {
+        from_username: String,
         encrypt_username: String,
         ticket: String,
         scene: i32,
@@ -95,23 +110,25 @@ pub enum DirectoryKind {
 impl DirectoryKind {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Us | Self::Ct => "联系人",
+            Self::Us => "联系人",
+            Self::Ct => "联系人详情",
             Self::Of => "公众号",
-            Self::Ro | Self::Gr => "微信群",
+            Self::Ro => "微信群",
+            Self::Gr => "查看微信群成员",
             Self::Gm => "群成员",
         }
     }
 
     pub fn prompt(self, in_group: bool) -> &'static str {
         match (self, in_group) {
-            (Self::Us, true) => "请选择要绑定当前群的联系人：",
-            (Self::Us, false) => "请选择要创建会话的联系人：",
-            (Self::Of, true) => "请选择要绑定当前群的公众号：",
-            (Self::Of, false) => "请选择要创建会话的公众号：",
-            (Self::Ro, true) => "请选择要绑定当前群的微信群：",
-            (Self::Ro, false) => "请选择要创建会话的微信群：",
-            (Self::Ct, _) => "点击联系人查看资料。",
-            (Self::Gr, _) => "点击微信群查看成员。",
+            (Self::Us, true) => "绑定联系人",
+            (Self::Us, false) => "创建联系人群组",
+            (Self::Of, true) => "绑定公众号",
+            (Self::Of, false) => "创建公众号群组",
+            (Self::Ro, true) => "绑定微信群",
+            (Self::Ro, false) => "创建微信群群组",
+            (Self::Ct, _) => "点击姓名查看资料（不会绑定或建群）。",
+            (Self::Gr, _) => "点击微信群查看成员（不会修改绑定）。",
             (Self::Gm, _) => "点击成员查看资料。",
         }
     }
@@ -222,6 +239,8 @@ pub struct InteractionStore {
     pub directories: HashMap<String, DirectoryState>,
     /// Active `/blacklist` view state per `(chat_id, topic_id)`.
     pub blacklist_views: HashMap<(i64, Option<i64>), BlacklistViewState>,
+    /// Active `/orphans` scan sessions keyed by token (`orp:<action>:<token>`).
+    pub orphan_sessions: HashMap<String, OrphanScanSession>,
 }
 
 impl InteractionStore {
@@ -298,7 +317,7 @@ impl InteractionStore {
         };
 
         let title = kind.title();
-        let meta = format!("第 {page}/{page_count} 页 · 共 {total} 条");
+        let meta = format!("第 {page} / {page_count} 页 · 共 {total} 条");
         let prompt = kind.prompt(in_group);
 
         let mut html_lines = vec![
@@ -311,9 +330,11 @@ impl InteractionStore {
         ];
 
         if !query.is_empty() {
-            let search_line = format!("搜索：{query}");
-            html_lines.push(escape_html(&search_line));
-            blocks.push(json!({ "type": "paragraph", "text": search_line }));
+            html_lines.push(format!("搜索： <code>{}</code>", escape_html(query)));
+            blocks.push(json!({
+                "type": "paragraph",
+                "text": ["搜索： ", { "type": "code", "text": query }]
+            }));
         }
         if let Some(n) = notice
             && !n.trim().is_empty()
@@ -381,7 +402,7 @@ impl InteractionStore {
             shortcuts.push(("📋 返回完整列表".into(), format!("dl:{token}:a")));
         }
         let parent_row: Vec<(String, String)> = parent_token
-            .map(|pt| vec![("‹ 返回群列表".into(), format!("dl:{pt}:b"))])
+            .map(|pt| vec![("↩️ 返回群组列表".into(), format!("dl:{pt}:b"))])
             .unwrap_or_default();
 
         for ctrl_row in [&nav, &shortcuts, &parent_row] {
@@ -719,10 +740,10 @@ pub fn render_receive_status_card(
 /// Exact `origin/v6` `/forward` forward-others toggle card.
 pub fn render_forward_status_card(
     is_forward_others: bool,
-    key:&str,
+    key: &str,
 ) -> (String, String, InlineKeyboardMarkup) {
-    let status = if is_forward_others { "开启转发" } else { "关闭转发" };
-    let next_status = if is_forward_others { "关闭转发" } else { "开启转发" };
+    let status = if is_forward_others { "转发" } else { "不转发" };
+    let next_status = if is_forward_others { "不转发" } else { "转发" };
     let note = if is_forward_others {
         "当前会转发本群其他 Telegram 成员的消息到微信。"
     } else {

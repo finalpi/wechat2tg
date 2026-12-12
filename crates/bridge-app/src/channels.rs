@@ -211,19 +211,38 @@ impl Bridge {
             !bytes.is_empty() && bytes.len() <= 45 * 1024 * 1024,
             "invalid length"
         );
-        self.tg
-            .send_document(
-                msg.chat.id,
-                &att.file_name,
-                bytes,
-                None,
-                &SendOptions {
-                    topic_id: msg.message_thread_id,
-                    reply_to_message_id: Some(msg.message_id),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let reply_opts = SendOptions {
+            topic_id: msg.message_thread_id,
+            reply_to_message_id: Some(msg.message_id),
+            ..Default::default()
+        };
+        match att.kind.as_str() {
+            "image" => {
+                if bytes.starts_with(b"GIF8") {
+                    self.tg
+                        .send_animation(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
+                        .await?;
+                } else if bytes.len() <= 5 * 1024 * 1024 {
+                    self.tg
+                        .send_photo(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
+                        .await?;
+                } else {
+                    self.tg
+                        .send_document(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
+                        .await?;
+                }
+            }
+            "video" => {
+                self.tg
+                    .send_video(msg.chat.id, &att.file_name, bytes, None, None, &reply_opts)
+                    .await?;
+            }
+            _ => {
+                self.tg
+                    .send_document(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
+                    .await?;
+            }
+        }
         Ok(())
     }
     pub(crate) async fn channel_download(&self, cb: &TgCallbackQuery, row_id: i64) -> Result<()> {
@@ -247,13 +266,54 @@ impl Bridge {
             .tg
             .answer_callback_query(&cb.id, Some("正在解析视频号…"), false)
             .await;
+        let is_photo_card = msg.photo.is_some();
+        let base_caption = msg
+            .caption
+            .as_deref()
+            .or(msg.text.as_deref())
+            .unwrap_or("")
+            .to_string();
+        let update_progress = |stage: &str| {
+            let tg = self.tg.clone();
+            let chat_id = msg.chat.id;
+            let message_id = msg.message_id;
+            let cap = if base_caption.is_empty() {
+                stage.to_string()
+            } else {
+                format!("{}\n\n{stage}", bridge_core::escape_html(&base_caption))
+            };
+            async move {
+                let opts = SendOptions {
+                    raw_wechat_content: true,
+                    ..Default::default()
+                };
+                if is_photo_card {
+                    let _ = tg.edit_message_caption(chat_id, message_id, &cap, &opts).await;
+                } else {
+                    let _ = tg.edit_message_text(chat_id, message_id, &cap, &opts).await;
+                }
+            }
+        };
+        update_progress("⏳ 正在获取视频号链接…").await;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()?;
-        let detail:serde_json::Value=http.post(format!("{}/Finder/GetCommentDetail",self.cfg.wx_server_url.trim_end_matches('/')))
-            .json(&serde_json::json!({"Wxid":wxid,"ObjectId":feed.object_id,"ObjectNonceId":feed.object_nonce_id}))
-            .send().await?.error_for_status()?.json().await?;
+        let detail: serde_json::Value = http
+            .post(format!(
+                "{}/Finder/GetCommentDetail",
+                self.cfg.wx_server_url.trim_end_matches('/')
+            ))
+            .json(&serde_json::json!({
+                "Wxid": wxid,
+                "ObjectId": feed.object_id,
+                "ObjectNonceId": feed.object_nonce_id
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
         let media = &detail["Data"]["media"][0];
         let mut link = media["url"].as_str().context("missing URL")?.to_owned();
         if let Some(token) = media["urlToken"]
@@ -272,6 +332,7 @@ impl Bridge {
                     .any(|h| host == *h || host.ends_with(&format!(".{h}"))),
             "invalid media host"
         );
+        update_progress("⏳ 正在下载并解密视频…").await;
         let mut resp = http.get(url).send().await?.error_for_status()?;
         let mut bytes = Vec::new();
         let max = if self.bot_mtproto.is_some() { 512 } else { 45 } * 1024 * 1024;
@@ -287,9 +348,13 @@ impl Bridge {
             decode_prefix(&mut bytes, key);
         }
         ensure!(bytes.get(4..8) == Some(b"ftyp"), "invalid MP4");
+        update_progress("⏳ 正在上传到 Telegram…").await;
+        let duration = media["videoPlayLen"].as_u64().map(|n| n as u32);
+        let final_caption = (!base_caption.is_empty()).then(|| bridge_core::escape_html(&base_caption));
         let opts = SendOptions {
             topic_id: msg.message_thread_id,
             reply_to_message_id: Some(msg.message_id),
+            raw_wechat_content: true,
             ..Default::default()
         };
         if bytes.len() > 45 * 1024 * 1024 {
@@ -302,21 +367,64 @@ impl Bridge {
                     Some(msg.message_id as i32),
                     "channels.mp4",
                     bytes,
-                    None,
+                    final_caption.as_deref(),
                     false,
                 )
                 .await?;
+            let _ = self
+                .tg
+                .edit_message_reply_markup(msg.chat.id, msg.message_id, None)
+                .await;
+        } else if is_photo_card {
+            // Exact `origin/v6` UX: replace cover preview in-place via `editMessageMedia`
+            // with `show_caption_above_media: true`, clearing the resolve button.
+            if self
+                .tg
+                .edit_message_media_video(
+                    msg.chat.id,
+                    msg.message_id,
+                    "channels.mp4",
+                    bytes.clone(),
+                    duration,
+                    final_caption.as_deref(),
+                    &SendOptions {
+                        raw_wechat_content: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err()
+            {
+                self.tg
+                    .send_video(
+                        msg.chat.id,
+                        "channels.mp4",
+                        bytes,
+                        duration,
+                        final_caption.as_deref(),
+                        &opts,
+                    )
+                    .await?;
+                let _ = self
+                    .tg
+                    .edit_message_reply_markup(msg.chat.id, msg.message_id, None)
+                    .await;
+            }
         } else {
             self.tg
                 .send_video(
                     msg.chat.id,
                     "channels.mp4",
                     bytes,
-                    media["videoPlayLen"].as_u64().map(|n| n as u32),
-                    None,
+                    duration,
+                    final_caption.as_deref(),
                     &opts,
                 )
                 .await?;
+            let _ = self
+                .tg
+                .edit_message_reply_markup(msg.chat.id, msg.message_id, None)
+                .await;
         }
         Ok(())
     }

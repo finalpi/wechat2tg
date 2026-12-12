@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::interactions::{
-    DirectoryKind, InteractionStore, PendingCallbackAction, PendingTextPrompt,
+    DirectoryKind, DirectoryScope, InteractionStore, PendingCallbackAction, PendingTextPrompt,
     render_forward_status_card, render_receive_status_card, render_settings_card,
 };
 use anyhow::Result;
@@ -9,11 +9,10 @@ use base64::engine::general_purpose::STANDARD as B64;
 use bridge_core::{
     AccountSession, Binding, BlacklistEntry, BotRuntimeConfig, CanonicalMessage, Contact,
     ContactKind, InboxMessage, InlinePhotoPayload, MessageContent, MessageLink, OutboxButton,
-    OutboxItem, ParsedMiniProgram, RichTableRow, SelfMentionDetection, TelegramDeliveryPayload,
-    TelegramSenderStreak, build_rich_table_card_html, detect_wechat_self_mention, escape_html,
-    format_channels_body_html, format_quote_html, is_official_verify_flag,
-    link_wechat_self_mentions_html, render_mini_program_html, render_record_compat_html,
-    render_record_rich_html,
+    OutboxItem, ParsedMiniProgram, SelfMentionDetection, TelegramDeliveryPayload,
+    TelegramSenderStreak, detect_wechat_self_mention, escape_html, format_channels_body_html,
+    format_quote_html, is_official_verify_flag, link_wechat_self_mentions_html,
+    render_mini_program_html, render_record_compat_html, render_record_rich_html,
 };
 use bridge_media::{
     MediaConverter, compute_avatar_dhash, dhash_distance, large_wechat_avatar_url,
@@ -66,7 +65,7 @@ pub struct Bridge {
     pub media: MediaConverter,
     pub webui_state: Option<Arc<WebUiState>>,
     pub(crate) runtime_cfg: Arc<RwLock<BotRuntimeConfig>>,
-    sender_streak: TelegramSenderStreak,
+    pub(crate) sender_streak: TelegramSenderStreak,
     pub(crate) interactions: Mutex<InteractionStore>,
     active_wxid: RwLock<Option<String>>,
     recent_ids: Mutex<(HashSet<String>, VecDeque<String>)>,
@@ -282,6 +281,30 @@ impl Bridge {
                     device_name = %session.device_name,
                     "WeChat session restored with preserved device identity"
                 );
+                if self.cfg.tg_owner_id != 0 {
+                    let en = self
+                        .runtime_cfg
+                        .read()
+                        .await
+                        .language
+                        .starts_with("en");
+                    let online_html = if en {
+                        "🟢 <b>Service reconnected</b> · WeChat &amp; Telegram online"
+                    } else {
+                        "🟢 <b>服务已重新上线</b> · 微信与 Telegram 已恢复连接"
+                    };
+                    let _ = self
+                        .tg
+                        .send_message(
+                            self.cfg.tg_owner_id,
+                            online_html,
+                            &SendOptions {
+                                disable_notification: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
                 if self.runtime_cfg.read().await.sync_wechat {
                     self.spawn_background_directory_sync(session.wxid);
                 }
@@ -342,7 +365,8 @@ impl Bridge {
             anyhow::bail!("wx2tg-server returned empty QR code");
         };
 
-        self.tg
+        let qr_msg = self
+            .tg
             .send_photo(
                 notify_chat_id,
                 "wechat-login-qr.png",
@@ -351,6 +375,7 @@ impl Bridge {
                 &SendOptions::default(),
             )
             .await?;
+        let qr_msg_id = qr_msg.message_id;
 
         let bridge = Arc::clone(self);
         let uuid = qr.uuid;
@@ -437,18 +462,60 @@ impl Bridge {
                         *bridge.active_wxid.write().await = Some(wxid.to_string());
                         crate::notify::wechat_online(true);
                         let _ = bridge.wx.enable_auto_heartbeat(wxid).await;
+                        let _ = bridge.tg.delete_message(notify_chat_id, qr_msg_id).await;
+                        let (en, rt_mode) = {
+                            let cfg = bridge.runtime_cfg.read().await;
+                            (cfg.language.starts_with("en"), cfg.forum_topics_mode.clone())
+                        };
+                        let mode = bridge.cfg.forum_mode(&rt_mode);
+                        let mode_label = match (mode.as_str(), en) {
+                            ("off", true) => "Separate groups (default)",
+                            ("off", false) => "独立群模式（默认）",
+                            ("official_only", true) => "Official accounts in 1 topic group",
+                            ("official_only", false) => "仅公众号/服务号话题",
+                            ("categorized", true) => "3 topic groups by category",
+                            ("categorized", false) => "分类 3 个话题群",
+                            (_, true) => "Single unified topic group",
+                            (_, false) => "单一总群话题",
+                        };
+                        let ready_html = if en {
+                            format!(
+                                "<b>WeChat Connected!</b>\nChat layout: <b>{}</b>",
+                                escape_html(mode_label)
+                            )
+                        } else {
+                            format!(
+                                "<b>微信客户端登录成功！</b>\n当前收纳模式：<b>{}</b>",
+                                escape_html(mode_label)
+                            )
+                        };
+                        let ready_kb = InlineKeyboardMarkup::single_row(vec![
+                            InlineButton::callback(
+                                if en { "Settings" } else { "设置" },
+                                "ob:open:settings",
+                            ),
+                            InlineButton::callback(
+                                if en { "Topic Mode" } else { "话题模式" },
+                                "ob:open:forum",
+                            ),
+                            InlineButton::callback(
+                                if en { "Blacklist" } else { "黑名单" },
+                                "ob:open:blacklist",
+                            ),
+                        ]);
                         let _ = bridge
                             .tg
-                            .send_message(
+                            .deliver_rich_card_ref(
                                 notify_chat_id,
-                                &format!(
-                                    "微信登录成功：<b>{}</b> (<code>{}</code>)\n设备：<code>{}</code> / <code>{}</code>",
-                                    escape_html(&nickname),
-                                    escape_html(wxid),
-                                    escape_html(&session.device_type),
-                                    escape_html(&session.device_name),
-                                ),
-                                &SendOptions::default(),
+                                &ready_html,
+                                None,
+                                None,
+                                None,
+                                &SendOptions {
+                                    reply_markup: Some(ready_kb),
+                                    ..Default::default()
+                                },
+                                false,
                             )
                             .await;
                         if bridge.runtime_cfg.read().await.sync_wechat {
@@ -661,6 +728,7 @@ impl Bridge {
         // Friend verification requests (MsgType=37, conversation_id="fmessage") go directly to the
         // owner's private chat with an Accept button (never blocked by official-account VerifyFlag!).
         if let MessageContent::FriendRequest {
+            from_username,
             from_nickname,
             content,
             encrypt_username,
@@ -677,6 +745,7 @@ impl Bridge {
             if owner_chat != 0 {
                 let token = self.interactions.lock().await.register_callback(
                     PendingCallbackAction::FriendRequest {
+                        from_username: from_username.clone(),
                         encrypt_username: encrypt_username.clone(),
                         ticket: ticket.clone(),
                         scene: *scene,
@@ -684,7 +753,7 @@ impl Bridge {
                     },
                 );
                 let hello = if content.trim().is_empty() {
-                    "请求添加您为好友"
+                    "—"
                 } else {
                     content.trim()
                 };
@@ -880,21 +949,13 @@ impl Bridge {
                 | MessageContent::FriendCard { .. }
                 | MessageContent::Location { .. }
                 | MessageContent::Pat { .. }
-                | MessageContent::Revoke { .. }
         );
-        let streak_collapsible = msg.is_room
+        let has_sender_prefix = !raw_prefix.is_empty();
+        let streak_collapsible = has_sender_prefix
             && !resets_streak
-            && matches!(
+            && !matches!(
                 msg.content,
-                MessageContent::Text { .. }
-                    | MessageContent::Quote { .. }
-                    | MessageContent::Image { .. }
-                    | MessageContent::Voice { .. }
-                    | MessageContent::Video { .. }
-                    | MessageContent::File { .. }
-                    | MessageContent::Link { .. }
-                    | MessageContent::MiniApp { .. }
-                    | MessageContent::Solitaire { .. }
+                MessageContent::FriendRequest { .. } | MessageContent::Revoke { .. }
             );
         let collapse_prefix = streak_collapsible
             && self.sender_streak.should_collapse(
@@ -964,7 +1025,7 @@ impl Bridge {
                 TelegramDeliveryPayload::HtmlText {
                     html: with_prefix(&body),
                     buttons: Vec::new(),
-                    enable_link_preview: text.contains("http://") || text.contains("https://"),
+                    enable_link_preview: contains_http_url(text),
                     raw_wechat_content: true,
                 }
             }
@@ -1024,16 +1085,26 @@ impl Bridge {
                 let body = if reply_to_tg.is_some() {
                     reply_html
                 } else {
-                    let resolved_refer = self
-                        .resolve_quote_sender_name(&msg, refer_sender_id, refer_sender_name)
-                        .await;
+                    let resolved_refer = if msg.is_room
+                        || !self
+                            .template("CONTACT_MESSAGE_GROUP", "")
+                            .await
+                            .trim()
+                            .is_empty()
+                    {
+                        self.resolve_quote_sender_name(&msg, refer_sender_id, refer_sender_name)
+                            .await
+                    } else {
+                        String::new()
+                    };
                     let q = format_quote_html(&resolved_refer, &escape_html(refer_content));
                     format!("{q}\n{reply_html}")
                 };
                 TelegramDeliveryPayload::HtmlText {
                     html: with_prefix(&body),
                     buttons: Vec::new(),
-                    enable_link_preview: text.contains("http://") || text.contains("https://"),
+                    enable_link_preview: contains_http_url(text)
+                        || contains_http_url(refer_content),
                     raw_wechat_content: true,
                 }
             }
@@ -1075,22 +1146,61 @@ impl Bridge {
                 let compat_html = with_prefix(&render_record_compat_html(record));
                 let buttons = inbox_row_id
                     .map(|row| {
-                        record
+                        let hide_embedded = self.cfg.rich_messages_enabled && !inline_photos.is_empty();
+                        let candidates: Vec<(usize, &bridge_core::RecordAttachmentRef)> = record
                             .attachments
                             .iter()
-                            .take(50)
                             .enumerate()
+                            .filter(|(_, att)| !(hide_embedded && embedded_ids.contains(&att.id)))
+                            .take(50)
+                            .collect();
+                        let mut totals: HashMap<&str, usize> = HashMap::new();
+                        for (_, att) in &candidates {
+                            *totals.entry(att.kind.as_str()).or_insert(0) += 1;
+                        }
+                        let mut seen: HashMap<&str, usize> = HashMap::new();
+                        candidates
+                            .into_iter()
                             .map(|(n, att)| {
+                                let seq = {
+                                    let c = seen.entry(att.kind.as_str()).or_insert(0);
+                                    *c += 1;
+                                    *c
+                                };
+                                let many = totals.get(att.kind.as_str()).copied().unwrap_or(0) > 1;
+                                let label = match att.kind.as_str() {
+                                    "image" => {
+                                        if many {
+                                            format!("📥 下载图片 {seq}")
+                                        } else {
+                                            "📥 下载图片".into()
+                                        }
+                                    }
+                                    "video" => {
+                                        if many {
+                                            format!("📥 下载视频 {seq}")
+                                        } else {
+                                            "📥 下载视频".into()
+                                        }
+                                    }
+                                    _ => {
+                                        let short: String =
+                                            att.file_name.trim().chars().take(24).collect();
+                                        if !short.is_empty() {
+                                            format!("📥 下载文件 {short}")
+                                        } else if many {
+                                            format!("📥 下载文件 {seq}")
+                                        } else {
+                                            "📥 下载文件".into()
+                                        }
+                                    }
+                                };
                                 vec![OutboxButton {
-                                    text: format!(
-                                        "📎 {} {}",
-                                        att.id,
-                                        att.file_name.chars().take(32).collect::<String>()
-                                    ),
+                                    text: label,
                                     callback_data: Some(format!("record:{row}:{n}")),
                                     url: None,
                                     copy_text: None,
-                                    style: None,
+                                    style: Some("primary".into()),
                                 }]
                             })
                             .collect()
@@ -1343,67 +1453,66 @@ impl Bridge {
                 }
             }
             MessageContent::Sticker { md5, cdn_url, .. } => {
-                if rt_cfg.emoji_picture && !cdn_url.trim().is_empty() {
-                    TelegramDeliveryPayload::HtmlText {
-                        html: with_prefix(&format!(
-                            "<a href=\"{}\">[微信表情]</a>",
-                            escape_html(cdn_url.trim())
-                        )),
-                        buttons: Vec::new(),
-                        enable_link_preview: true,
-                        raw_wechat_content: false,
-                    }
-                } else {
-                    match self.wx.download_emoji(self_wxid, md5, cdn_url).await {
-                        Ok(bytes) if !bytes.is_empty() => {
-                            self.attach_media_to_inbox(inbox_row_id, &bytes).await;
-                            let stem = if md5.is_empty() { &msg.new_msg_id } else { md5 };
-                            let is_gif = bytes.starts_with(b"GIF8");
-                            let is_webp = bytes.len() >= 12
-                                && &bytes[0..4] == b"RIFF"
-                                && &bytes[8..12] == b"WEBP";
-                            // Match v6 (`TelegramMedia.ts`): proven static stickers (PNG, JPEG,
-                            // single-frame GIF, static WebP) render as white-background PNG Photos
-                            // so group sender headers appear cleanly above them (`show_caption_above_media`).
-                            if let Some(static_png) = prepare_static_sticker_png(&bytes) {
-                                TelegramDeliveryPayload::Photo {
-                                    caption_html: (!prefix.is_empty()).then_some(prefix),
-                                    file_name: format!("{stem}.png"),
-                                    data_b64: B64.encode(&static_png),
-                                    buttons: Vec::new(),
-                                }
-                            } else if is_gif {
+                match self.wx.download_emoji(self_wxid, md5, cdn_url).await {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        self.attach_media_to_inbox(inbox_row_id, &bytes).await;
+                        let stem = if md5.is_empty() { &msg.new_msg_id } else { md5 };
+                        let is_gif = bytes.starts_with(b"GIF8");
+                        let is_webp = bytes.len() >= 12
+                            && &bytes[0..4] == b"RIFF"
+                            && &bytes[8..12] == b"WEBP";
+                        // Match v6 (`TelegramMedia.ts`): proven static stickers (PNG, JPEG,
+                        // single-frame GIF, static WebP) render as white-background PNG Photos;
+                        // animated GIF/WebP render via sendAnimation so group sender headers
+                        // appear cleanly above them (`show_caption_above_media`).
+                        if let Some(static_png) = prepare_static_sticker_png(&bytes) {
+                            TelegramDeliveryPayload::Photo {
+                                caption_html: (!prefix.is_empty()).then_some(prefix),
+                                file_name: format!("{stem}.png"),
+                                data_b64: B64.encode(&static_png),
+                                buttons: Vec::new(),
+                            }
+                        } else if is_gif {
+                            TelegramDeliveryPayload::Animation {
+                                caption_html: (!prefix.is_empty()).then_some(prefix),
+                                file_name: format!("{stem}.gif"),
+                                data_b64: B64.encode(&bytes),
+                            }
+                        } else if is_webp {
+                            if let Ok(gif) = self.media.animated_webp_to_gif(&bytes).await
+                                && !gif.is_empty()
+                            {
                                 TelegramDeliveryPayload::Animation {
                                     caption_html: (!prefix.is_empty()).then_some(prefix),
                                     file_name: format!("{stem}.gif"),
-                                    data_b64: B64.encode(&bytes),
+                                    data_b64: B64.encode(&gif),
                                 }
-                            } else if is_webp {
+                            } else {
                                 TelegramDeliveryPayload::Sticker {
                                     file_name: format!("{stem}.webp"),
                                     data_b64: B64.encode(&bytes),
                                 }
+                            }
+                        } else {
+                            let ext = if bytes.starts_with(b"\x89PNG") {
+                                "png"
                             } else {
-                                let ext = if bytes.starts_with(b"\x89PNG") {
-                                    "png"
-                                } else {
-                                    "jpg"
-                                };
-                                TelegramDeliveryPayload::Photo {
-                                    caption_html: (!prefix.is_empty()).then_some(prefix),
-                                    file_name: format!("{stem}.{ext}"),
-                                    data_b64: B64.encode(&bytes),
-                                    buttons: Vec::new(),
-                                }
+                                "jpg"
+                            };
+                            TelegramDeliveryPayload::Photo {
+                                caption_html: (!prefix.is_empty()).then_some(prefix),
+                                file_name: format!("{stem}.{ext}"),
+                                data_b64: B64.encode(&bytes),
+                                buttons: Vec::new(),
                             }
                         }
-                        _ => TelegramDeliveryPayload::HtmlText {
-                            html: with_prefix("[动画表情]"),
-                            buttons: Vec::new(),
-                            enable_link_preview: false,
-                            raw_wechat_content: false,
-                        },
                     }
+                    _ => TelegramDeliveryPayload::HtmlText {
+                        html: with_prefix("[动画表情]"),
+                        buttons: Vec::new(),
+                        enable_link_preview: false,
+                        raw_wechat_content: false,
+                    },
                 }
             }
             MessageContent::Location {
@@ -1413,41 +1522,43 @@ impl Bridge {
                 label,
                 ..
             } => {
-                let base_title = if !poi_name.is_empty() {
-                    poi_name.clone()
-                } else if !label.is_empty() {
-                    label.clone()
-                } else {
-                    format!("{wgs84_lat:.6}, {wgs84_lon:.6}")
-                };
-                // Match v6: include sender name in group venue card title since sendVenue has no caption.
-                let title = if msg.is_room && !sender_display.trim().is_empty() {
-                    format!("{} · {base_title}", sender_display.trim())
-                } else {
-                    base_title
-                };
-                let address = if !label.is_empty() {
-                    label.clone()
-                } else {
-                    format!("{wgs84_lat:.6}, {wgs84_lon:.6}")
-                };
+                let poi = poi_name.trim();
+                let addr = label.trim();
                 let coords = format!("{wgs84_lat:.6}, {wgs84_lon:.6}");
+                let (title, address) = if poi.is_empty() && addr.is_empty() {
+                    // Empty POI & address -> deliver via native sendLocation (`v6` parity).
+                    (String::new(), String::new())
+                } else {
+                    let base_title = if !poi.is_empty() { poi } else { addr };
+                    // Match v6: include sender name in group venue card title only when prefix is shown.
+                    let title = if msg.is_room && has_sender_prefix && !sender_display.trim().is_empty() {
+                        format!("{} · {base_title}", sender_display.trim())
+                    } else {
+                        base_title.to_string()
+                    };
+                    let address = if !addr.is_empty() {
+                        addr.to_string()
+                    } else {
+                        coords.clone()
+                    };
+                    (title, address)
+                };
                 let mut row = Vec::new();
-                if !poi_name.is_empty() {
+                if !poi.is_empty() {
                     row.push(OutboxButton {
                         text: "📋 复制地名".into(),
                         callback_data: None,
                         url: None,
-                        copy_text: Some(poi_name.clone()),
+                        copy_text: Some(clip_utf8(poi, 256)),
                         style: None,
                     });
                 }
-                if !label.is_empty() && label != poi_name {
+                if !addr.is_empty() && addr != poi {
                     row.push(OutboxButton {
                         text: "📋 复制地址".into(),
                         callback_data: None,
                         url: None,
-                        copy_text: Some(label.clone()),
+                        copy_text: Some(clip_utf8(addr, 256)),
                         style: None,
                     });
                 }
@@ -1456,7 +1567,7 @@ impl Bridge {
                         text: "📋 复制坐标".into(),
                         callback_data: None,
                         url: None,
-                        copy_text: Some(coords),
+                        copy_text: Some(clip_utf8(&coords, 256)),
                         style: None,
                     });
                 }
@@ -1479,10 +1590,10 @@ impl Bridge {
                 } else {
                     title.as_str()
                 };
-                let title_html = if url.starts_with("http://") || url.starts_with("https://") {
+                let title_html = if starts_with_http_url(url) {
                     format!(
                         "<a href=\"{}\">{}</a>",
-                        escape_html(url),
+                        escape_html(url.trim()),
                         escape_html(label)
                     )
                 } else {
@@ -1501,7 +1612,8 @@ impl Bridge {
                 }
             }
             MessageContent::OfficialArticles { articles } => {
-                let compat_blocks: Vec<String> = articles
+                let shown: Vec<&bridge_core::OfficialArticleItem> = articles.iter().take(20).collect();
+                let compat_blocks: Vec<String> = shown
                     .iter()
                     .map(|a| {
                         let label = if a.title.trim().is_empty() {
@@ -1509,11 +1621,10 @@ impl Bridge {
                         } else {
                             a.title.as_str()
                         };
-                        let head = if a.url.starts_with("http://") || a.url.starts_with("https://")
-                        {
+                        let head = if starts_with_http_url(&a.url) {
                             format!(
                                 "<a href=\"{}\">{}</a>",
-                                escape_html(&a.url),
+                                escape_html(a.url.trim()),
                                 escape_html(label)
                             )
                         } else {
@@ -1536,7 +1647,7 @@ impl Bridge {
                         rich.push(format!("<p>{prefix}</p>"));
                     }
                     let mut pending = tokio::task::JoinSet::new();
-                    for (idx, article) in articles.iter().take(6).enumerate() {
+                    for (idx, article) in shown.iter().take(10).enumerate() {
                         let url = article.cover_url.clone();
                         pending.spawn(async move { (idx, crate::channels::cover(&url).await) });
                     }
@@ -1550,7 +1661,7 @@ impl Bridge {
                             data_b64: B64.encode(bytes),
                         });
                     }
-                    for (idx, article) in articles.iter().enumerate() {
+                    for (idx, article) in shown.iter().enumerate() {
                         if idx > 0 {
                             rich.push("<hr/>".to_string());
                         }
@@ -1562,12 +1673,10 @@ impl Bridge {
                         } else {
                             article.title.as_str()
                         };
-                        let title_link = if article.url.starts_with("http://")
-                            || article.url.starts_with("https://")
-                        {
+                        let title_link = if starts_with_http_url(&article.url) {
                             format!(
                                 "<a href=\"{}\">{}</a>",
-                                escape_html(&article.url),
+                                escape_html(article.url.trim()),
                                 escape_html(label)
                             )
                         } else {
@@ -1759,11 +1868,12 @@ impl Bridge {
                     1 => "收到转账",
                     _ => "请在微信查看",
                 };
-                let mut text = if !fee_desc.trim().is_empty() {
+                let fee_norm = fee_desc.trim().replace('￥', "¥");
+                let mut text = if !fee_norm.is_empty() {
                     format!(
                         "{}<b>{label}</b>  <code>{}</code>",
                         telegram::bot_ui_prefix("💰 "),
-                        escape_html(fee_desc.trim())
+                        escape_html(&fee_norm)
                     )
                 } else {
                     format!("{}<b>{label}</b>", telegram::bot_ui_prefix("💰 "))
@@ -1792,11 +1902,16 @@ impl Bridge {
                                 transfer_id: transfer_id.clone(),
                                 transaction_id: transaction_id.clone(),
                                 invalid_time: invalid_time.clone(),
-                                fee_desc: fee_desc.clone(),
+                                fee_desc: fee_norm.clone(),
                             },
                         );
+                        let btn_text = if fee_norm.is_empty() {
+                            "✅ 接收转账".into()
+                        } else {
+                            format!("✅ 接收转账 {fee_norm}")
+                        };
                         buttons.push(vec![OutboxButton {
-                            text: format!("✅ 接收转账 {fee_desc}"),
+                            text: btn_text,
                             callback_data: Some(format!("tr:{token}")),
                             url: None,
                             copy_text: None,
@@ -1872,6 +1987,7 @@ impl Bridge {
                 }
             }
             MessageContent::FriendRequest {
+                from_username,
                 from_nickname,
                 content,
                 encrypt_username,
@@ -1881,21 +1997,27 @@ impl Bridge {
             } => {
                 let token = self.interactions.lock().await.register_callback(
                     PendingCallbackAction::FriendRequest {
+                        from_username: from_username.clone(),
                         encrypt_username: encrypt_username.clone(),
                         ticket: ticket.clone(),
                         scene: *scene,
                         nickname: from_nickname.clone(),
                     },
                 );
+                let hello = if content.trim().is_empty() {
+                    "—"
+                } else {
+                    content.trim()
+                };
                 let text = format!(
-                    "<b>好友申请</b>\n申请人：{}\n附言：{}",
+                    "👋 <b>{}</b> 请求添加您为好友\n\n<blockquote>{}</blockquote>",
                     escape_html(from_nickname),
-                    escape_html(content)
+                    escape_html(hello)
                 );
                 TelegramDeliveryPayload::HtmlText {
                     html: text,
                     buttons: vec![vec![OutboxButton {
-                        text: "✅ 同意好友".into(),
+                        text: "✅ 接受".into(),
                         callback_data: Some(format!("fr:{token}")),
                         url: None,
                         copy_text: None,
@@ -1911,18 +2033,32 @@ impl Bridge {
                 enable_link_preview: false,
                 raw_wechat_content: true,
             },
-            MessageContent::CallStatus { text } => TelegramDeliveryPayload::HtmlText {
-                html: with_prefix(&format!("[视频/语音] {}", escape_html(text))),
-                buttons: Vec::new(),
-                enable_link_preview: false,
-                raw_wechat_content: false,
-            },
-            MessageContent::Revoke { replace_text, .. } => TelegramDeliveryPayload::HtmlText {
-                html: format!("<i>{}</i>", escape_html(replace_text)),
-                buttons: Vec::new(),
-                enable_link_preview: false,
-                raw_wechat_content: true,
-            },
+            MessageContent::CallStatus { text } => {
+                let body = if text.trim().is_empty() {
+                    "[视频/语音]".to_string()
+                } else {
+                    format!("[视频/语音] {}", escape_html(text.trim()))
+                };
+                TelegramDeliveryPayload::HtmlText {
+                    html: with_prefix(&body),
+                    buttons: Vec::new(),
+                    enable_link_preview: false,
+                    raw_wechat_content: false,
+                }
+            }
+            MessageContent::Revoke { replace_text, .. } => {
+                let text = if replace_text.trim().is_empty() {
+                    "消息已撤回"
+                } else {
+                    replace_text.trim()
+                };
+                TelegramDeliveryPayload::HtmlText {
+                    html: escape_html(text),
+                    buttons: Vec::new(),
+                    enable_link_preview: false,
+                    raw_wechat_content: true,
+                }
+            }
             MessageContent::Unsupported { label, .. } => TelegramDeliveryPayload::HtmlText {
                 html: with_prefix(&escape_html(label)),
                 buttons: Vec::new(),
@@ -3171,10 +3307,14 @@ impl Bridge {
                             TelegramError::RichUnsupported { .. }
                             | TelegramError::Api { code: 400, .. },
                         ) => {
+                            let mut fallback_opts = base_opts.clone();
+                            if compat_html.to_ascii_lowercase().contains("<a href=\"http") {
+                                fallback_opts.disable_link_preview = Some(false);
+                            }
                             self.deliver_text_parts(
                                 item,
                                 &compat_html,
-                                &base_opts,
+                                &fallback_opts,
                                 use_custom_emoji,
                             )
                             .await?
@@ -3182,7 +3322,11 @@ impl Bridge {
                         Err(err) => return Err(err),
                     }
                 } else {
-                    self.deliver_text_parts(item, &compat_html, &base_opts, use_custom_emoji)
+                    let mut fallback_opts = base_opts.clone();
+                    if compat_html.to_ascii_lowercase().contains("<a href=\"http") {
+                        fallback_opts.disable_link_preview = Some(false);
+                    }
+                    self.deliver_text_parts(item, &compat_html, &fallback_opts, use_custom_emoji)
                         .await?
                 }
             }
@@ -3469,16 +3613,22 @@ impl Bridge {
             } => {
                 let mut opts = base_opts.clone();
                 opts.reply_markup = outbox_buttons_to_markup(&buttons);
-                self.tg
-                    .send_venue(
-                        item.tg_chat_id,
-                        latitude,
-                        longitude,
-                        &title,
-                        &address,
-                        &opts,
-                    )
-                    .await?
+                if title.trim().is_empty() && address.trim().is_empty() {
+                    self.tg
+                        .send_location(item.tg_chat_id, latitude, longitude, &opts)
+                        .await?
+                } else {
+                    self.tg
+                        .send_venue(
+                            item.tg_chat_id,
+                            latitude,
+                            longitude,
+                            &title,
+                            &address,
+                            &opts,
+                        )
+                        .await?
+                }
             }
             TelegramDeliveryPayload::Document {
                 caption_html,
@@ -4677,30 +4827,24 @@ impl Bridge {
             return;
         }
         let msg = cb.message.as_ref();
-        if data == "message"
-            || data == "forward"
-            || matches!(
-                data.split(':').next(),
-                Some(
-                    "ga" | "tfo"
-                        | "tfs"
-                        | "rps"
-                        | "rpc"
-                        | "rpx"
-                        | "wof"
-                        | "wofc"
-                        | "atm"
-                        | "atp"
-                        | "ata"
-                        | "atg"
-                        | "atd"
-                        | "atr"
-                        | "rmk"
-                        | "ob"
-                        | "orp"
-                )
+        if matches!(
+            data.split(':').next(),
+            Some(
+                "ga" | "tfo"
+                    | "tfs"
+                    | "rps"
+                    | "rpc"
+                    | "rpx"
+                    | "wof"
+                    | "wofc"
+                    | "atm"
+                    | "atp"
+                    | "ata"
+                    | "atg"
+                    | "atd"
+                    | "atr"
             )
-            || (data.starts_with("gm:") && data.matches(':').count() == 1)
+        ) || (data.starts_with("gm:") && data.matches(':').count() == 1)
         {
             let _ = self
                 .tg
@@ -4759,14 +4903,28 @@ impl Bridge {
         {
             let service = self.clone();
             tokio::spawn(async move {
-                if service.channel_download(&cb, id).await.is_err()
+                if let Err(err) = service.channel_download(&cb, id).await
                     && let Some(m) = cb.message
                 {
+                    let retry_kb = InlineKeyboardMarkup::single_row(vec![
+                        InlineButton::callback("🔄 重试解析视频", format!("channel:{id}"))
+                            .with_style("primary"),
+                    ]);
+                    let _ = service
+                        .tg
+                        .edit_message_reply_markup(m.chat.id, m.message_id, Some(&retry_kb))
+                        .await;
+                    let reason = err.to_string();
+                    let note = if reason.trim().is_empty() {
+                        "视频解析失败或原消息已过期，请点击上方按钮重试或在微信查看。".to_string()
+                    } else {
+                        format!("视频解析失败：{}（可点上方按钮重试）", escape_html(&reason))
+                    };
                     let _ = service
                         .tg
                         .send_message(
                             m.chat.id,
-                            "视频解析失败或原消息已过期，请在微信查看。",
+                            &note,
                             &SendOptions {
                                 topic_id: m.message_thread_id,
                                 reply_to_message_id: Some(m.message_id),
@@ -4818,6 +4976,11 @@ impl Bridge {
         // 1d. Blacklist interactive card callbacks (`bl:...`)
         if data.starts_with("bl:") {
             self.handle_blacklist_callback(&cb, data).await;
+            return;
+        }
+        // 1e. Orphan group scan/archive/delete callbacks (`orp:...`)
+        if data.starts_with("orp:") {
+            self.handle_orphans_callback(&cb, data).await;
             return;
         }
 
@@ -5091,6 +5254,7 @@ impl Bridge {
             }
             let action = self.interactions.lock().await.callbacks.remove(tok);
             if let Some(PendingCallbackAction::FriendRequest {
+                from_username,
                 encrypt_username,
                 ticket,
                 scene,
@@ -5112,28 +5276,212 @@ impl Bridge {
                     Ok(()) => {
                         let _ = self
                             .tg
-                            .answer_callback_query(
-                                &cb.id,
-                                Some(&format!("已同意 {nickname} 的好友申请")),
-                                false,
-                            )
+                            .answer_callback_query(&cb.id, Some("已通过好友请求"), false)
                             .await;
                         if let Some(m) = msg {
-                            let _ = self
-                                .tg
-                                .edit_message_reply_markup(m.chat.id, m.message_id, None)
-                                .await;
+                            let contact = if !from_username.trim().is_empty() {
+                                if let Ok((contacts, _)) = self
+                                    .wx
+                                    .get_contact_details(&wxid, &[from_username.clone()])
+                                    .await
+                                    && let Some(fresh) = contacts.into_iter().next()
+                                {
+                                    let _ = self.store.upsert_contact(&fresh).await;
+                                    Some(fresh)
+                                } else {
+                                    self.store.get_contact(&from_username).await.ok().flatten()
+                                }
+                            } else {
+                                None
+                            };
+                            let display_name = contact
+                                .as_ref()
+                                .map(|c| c.display_name().to_string())
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    let n = nickname.trim();
+                                    (!n.is_empty()).then(|| n.to_string())
+                                })
+                                .unwrap_or_else(|| {
+                                    if !from_username.trim().is_empty() {
+                                        from_username.trim().to_string()
+                                    } else {
+                                        "新好友".to_string()
+                                    }
+                                });
+                            let mut meta = Vec::new();
+                            if let Some(c) = contact.as_ref() {
+                                if !c.remark.trim().is_empty()
+                                    && !c.nickname.trim().is_empty()
+                                    && c.remark.trim() != c.nickname.trim()
+                                {
+                                    meta.push(format!("昵称：{}", escape_html(c.nickname.trim())));
+                                }
+                                let id_val = if !c.alias.trim().is_empty() {
+                                    c.alias.trim()
+                                } else if !from_username.trim().is_empty()
+                                    && !from_username.contains('@')
+                                {
+                                    from_username.trim()
+                                } else {
+                                    ""
+                                };
+                                if !id_val.is_empty() {
+                                    meta.push(format!("微信号：<code>{}</code>", escape_html(id_val)));
+                                }
+                            } else if !from_username.trim().is_empty()
+                                && !from_username.contains('@')
+                            {
+                                meta.push(format!(
+                                    "微信号：<code>{}</code>",
+                                    escape_html(from_username.trim())
+                                ));
+                            }
+                            let mut card_lines = vec![
+                                format!("<b>{}</b>", escape_html(&display_name)),
+                                format!(
+                                    "{}已通过好友验证，现在可以开始聊天了",
+                                    telegram::bot_ui_prefix("✅ ")
+                                ),
+                            ];
+                            if !meta.is_empty() {
+                                card_lines.push(String::new());
+                                card_lines.extend(meta);
+                            }
+                            let card_html = card_lines.join("\n");
+                            let target_wxid = from_username.trim();
+                            let remark_cb = if !target_wxid.is_empty()
+                                && !target_wxid.contains('@')
+                                && format!("rmk:{target_wxid}").len() <= 64
+                            {
+                                Some(format!("rmk:{target_wxid}"))
+                            } else {
+                                None
+                            };
+                            let reply_markup = remark_cb.map(|cb_data| {
+                                InlineKeyboardMarkup::single_row(vec![
+                                    InlineButton::callback("✏️ 修改备注", cb_data)
+                                        .with_style("primary"),
+                                ])
+                            });
+                            let card_opts = SendOptions {
+                                topic_id: m.message_thread_id,
+                                reply_markup,
+                                ..Default::default()
+                            };
+                            let avatar_url = contact
+                                .as_ref()
+                                .map(|c| c.avatar_url.trim().to_string())
+                                .unwrap_or_default();
+                            let mut sent_photo = false;
+                            if !avatar_url.is_empty()
+                                && let Ok(bytes) = self.wx.download_url_bytes(&avatar_url).await
+                                && !bytes.is_empty()
+                                && bytes.len() <= 5 * 1024 * 1024
+                            {
+                                sent_photo = self
+                                    .tg
+                                    .send_photo(
+                                        m.chat.id,
+                                        "friend-card.jpg",
+                                        bytes,
+                                        Some(&card_html),
+                                        &card_opts,
+                                    )
+                                    .await
+                                    .is_ok();
+                            }
+                            if !sent_photo {
+                                let _ = self
+                                    .tg
+                                    .send_message(m.chat.id, &card_html, &card_opts)
+                                    .await;
+                            }
+                            let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
                         }
                     }
                     Err(e) => {
                         let _ = self
                             .tg
-                            .answer_callback_query(&cb.id, Some(&format!("同意失败：{e}")), true)
+                            .answer_callback_query(&cb.id, Some("通过好友请求失败"), false)
                             .await;
+                        if let Some(m) = msg {
+                            let _ = self
+                                .tg
+                                .send_message(
+                                    m.chat.id,
+                                    &format!("通过好友请求失败：{}", escape_html(&e.to_string())),
+                                    &SendOptions {
+                                        topic_id: m.message_thread_id,
+                                        ..Default::default()
+                                    },
+                                )
+                                .await;
+                        }
                     }
                 }
                 return;
             }
+        }
+
+        // 3a. Friend remark quick button from New Friend Card (`rmk:<wxid>`)
+        if let Some(target_wxid) = data.strip_prefix("rmk:") {
+            let target_wxid = target_wxid.trim();
+            let Some(m) = msg else {
+                let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+                return;
+            };
+            if m.chat.id != self.cfg.tg_owner_id || m.chat.kind != "private" {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("请在机器人私聊中修改备注。"), true)
+                    .await;
+                return;
+            }
+            let Some(account) = self.active_wxid().await else {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                    .await;
+                return;
+            };
+            if target_wxid.is_empty() {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("无效的好友 ID"), true)
+                    .await;
+                return;
+            }
+            let scope = (m.chat.id, m.message_thread_id);
+            {
+                let mut state = self.interactions.lock().await;
+                state.pending_prompts.remove(&scope);
+                state.pending_mentions.remove(&scope);
+                state.command_prompts.insert(
+                    scope,
+                    crate::commands::extra::CommandPrompt {
+                        command: "/remark".into(),
+                        subject: Some(target_wxid.to_string()),
+                        account,
+                        binding: None,
+                        created: std::time::Instant::now(),
+                    },
+                );
+            }
+            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            let _ = self
+                .tg
+                .send_message(
+                    m.chat.id,
+                    "请直接发送新的好友备注（发送 - 清空，/cancel 取消）：",
+                    &SendOptions {
+                        topic_id: m.message_thread_id,
+                        reply_to_message_id: Some(m.message_id),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            return;
         }
 
         // 3b. Transfer accept (`tr:<token>`)
@@ -5507,6 +5855,7 @@ impl Bridge {
                         "请输入接龙内容，发送即提交（发送 /cancel 取消）。",
                         &SendOptions {
                             topic_id: m.message_thread_id,
+                            reply_to_message_id: Some(m.message_id),
                             ..Default::default()
                         },
                     )
@@ -6062,51 +6411,60 @@ impl Bridge {
                         return;
                     }
                 };
+                let en = self
+                    .runtime_cfg
+                    .read()
+                    .await
+                    .language
+                    .starts_with("en");
+                let usage = "/display auto | compatible | enhanced | inherit\n/display global auto | compatible | enhanced | inherit";
                 let tokens: Vec<&str> = arg.split_whitespace().collect();
-                let mut note = "用法：<code>/display auto|compatible|enhanced|inherit</code> 或 <code>/display global auto|compatible|enhanced</code>".to_string();
-                if let Some(&first) = tokens.first() {
-                    let is_global = first.eq_ignore_ascii_case("global");
+                if !tokens.is_empty() {
+                    let is_global = tokens[0].eq_ignore_ascii_case("global");
                     let mode_raw = if is_global {
                         tokens.get(1).copied().unwrap_or("")
                     } else {
-                        first
+                        tokens[0]
                     };
                     let mode = mode_raw.to_ascii_lowercase();
-                    if matches!(
-                        mode.as_str(),
-                        "auto" | "compatible" | "enhanced" | "inherit"
-                    ) {
-                        if is_global || msg.chat.id > 0 {
-                            policy["global"] = serde_json::json!(if mode == "inherit" {
-                                "auto"
-                            } else {
-                                mode.as_str()
-                            });
-                            note = format!(
-                                "已保存全局展示模式：{}",
-                                policy["global"].as_str().unwrap_or("auto")
-                            );
+                    let expected_len = if is_global { 2 } else { 1 };
+                    if tokens.len() != expected_len
+                        || !matches!(
+                            mode.as_str(),
+                            "auto" | "compatible" | "enhanced" | "inherit"
+                        )
+                    {
+                        let _ = self.tg.send_message(msg.chat.id, usage, &opts).await;
+                        return;
+                    }
+                    if is_global || msg.chat.id > 0 {
+                        policy["global"] = serde_json::json!(if mode == "inherit" {
+                            "auto"
                         } else {
-                            if let Some(chats) =
-                                policy.get_mut("chats").and_then(|v| v.as_object_mut())
-                            {
-                                if mode == "inherit" {
-                                    chats.remove(&msg.chat.id.to_string());
-                                    note = "已清除当前聊天的展示覆盖（恢复继承全局模式）。".into();
-                                } else {
-                                    chats.insert(msg.chat.id.to_string(), serde_json::json!(mode));
-                                    note = format!("已保存当前聊天展示模式：{mode}");
-                                }
-                            }
+                            mode.as_str()
+                        });
+                    } else if let Some(chats) =
+                        policy.get_mut("chats").and_then(|v| v.as_object_mut())
+                    {
+                        if mode == "inherit" {
+                            chats.remove(&msg.chat.id.to_string());
+                        } else {
+                            chats.insert(msg.chat.id.to_string(), serde_json::json!(mode));
                         }
-                        policy["revision"] =
-                            serde_json::json!(Utc::now().timestamp_millis().to_string());
-                        if bridge_webui::save_display_policy(self.store.as_ref(), &policy)
-                            .await
-                            .is_err()
-                        {
-                            note = "配置保存失败，请刷新后重试。".into();
-                        }
+                    }
+                    policy["revision"] =
+                        serde_json::json!(Utc::now().timestamp_millis().to_string());
+                    if bridge_webui::save_display_policy(self.store.as_ref(), &policy)
+                        .await
+                        .is_err()
+                    {
+                        let err_msg = if en {
+                            "Could not save display settings. Previous settings remain active."
+                        } else {
+                            "展示设置保存失败，仍使用原设置。"
+                        };
+                        let _ = self.tg.send_message(msg.chat.id, err_msg, &opts).await;
+                        return;
                     }
                 }
                 let global_mode = policy
@@ -6118,43 +6476,24 @@ impl Bridge {
                     .and_then(|v| v.get(msg.chat.id.to_string()))
                     .and_then(|v| v.as_str())
                     .unwrap_or("inherit");
-                let rows = vec![
-                    RichTableRow::plain("全局模式", global_mode),
-                    RichTableRow::plain("当前聊天覆盖", chat_override),
-                    RichTableRow::plain(
-                        "MTProto 通道",
-                        if self.bot_mtproto.is_some() {
-                            "已启用（2GB 大文件与撤回同步）"
-                        } else {
-                            "未启用"
-                        },
-                    ),
-                ];
-                let rich_html = build_rich_table_card_html(
-                    &rows,
-                    Some("Telegram 展示模式"),
-                    Some("实时生效"),
-                    Some(&note),
-                    None,
-                );
-                let html = format!(
-                    "<b>Telegram 展示模式</b>\n全局模式：<code>{}</code>\n当前聊天：<code>{}</code>\n{}",
-                    escape_html(global_mode),
-                    escape_html(chat_override),
-                    note
-                );
-                let _ = self
-                    .tg
-                    .deliver_rich_card(
-                        msg.chat.id,
-                        &html,
-                        Some(&rich_html),
-                        None,
-                        None,
-                        &opts,
-                        false,
+                let effective_mode = if chat_override != "inherit" {
+                    chat_override
+                } else {
+                    global_mode
+                };
+                let rich = self.cfg.rich_messages_enabled && !self.compatible_display(msg.chat.id).await;
+                let text = if en {
+                    format!(
+                        "Display mode: {effective_mode}\nRich layout: {}\nAuto enables rich layouts and ephemeral prompts with automatic fallback on rejection. Client versions cannot be detected.\n{usage}",
+                        if rich { "enabled" } else { "compatible" }
                     )
-                    .await;
+                } else {
+                    format!(
+                        "当前会话展示：{effective_mode}\n富媒体布局：{}\n自动模式默认启用富媒体布局与群内临时卡片（不支持时自动回退）；手动关闭与 compatible 优先。无法识别接收端版本。\n{usage}",
+                        if rich { "增强" } else { "兼容" }
+                    )
+                };
+                let _ = self.tg.send_message(msg.chat.id, &text, &opts).await;
                 return;
             }
             "/relogin" => {
@@ -6187,10 +6526,15 @@ impl Bridge {
                     return;
                 }
             }
-            "/orphans" => self
-                .orphan_groups(msg, arg)
-                .await
-                .unwrap_or_else(|e| escape_html(&e.to_string())),
+            "/orphans" => {
+                if arg.is_empty() {
+                    self.show_orphans_card(msg.chat.id, None).await;
+                    return;
+                }
+                self.orphan_groups(msg, arg)
+                    .await
+                    .unwrap_or_else(|e| escape_html(&e.to_string()))
+            }
             "/quit" | "/unbind" => {
                 let delete = cmd == "/quit" || arg.eq_ignore_ascii_case("delete");
                 match self.unbind_chat(msg, delete).await {
@@ -6199,10 +6543,51 @@ impl Bridge {
                     Err(e) => format!("未完成解绑：{}", escape_html(&e.to_string())),
                 }
             }
-            "/popout" | "/fold" => self
-                .switch_route(msg, cmd == "/fold", arg)
-                .await
-                .unwrap_or_else(|e| format!("切换未完成：{}", escape_html(&e.to_string()))),
+            "/popout" | "/fold" => {
+                if arg.is_empty() {
+                    let is_fold = cmd == "/fold";
+                    let card = if !is_fold {
+                        if let Some(tid) = msg.message_thread_id {
+                            self.render_topic_switch_card(msg.chat.id, tid).await
+                        } else {
+                            None
+                        }
+                    } else if msg.chat.id < 0 && msg.message_thread_id.is_none() {
+                        self.render_standalone_switch_card(msg.chat.id).await
+                    } else {
+                        None
+                    };
+                    if let Some((html, rich_html, kb)) = card {
+                        let _ = self
+                            .tg
+                            .deliver_rich_card(
+                                msg.chat.id,
+                                &html,
+                                Some(&rich_html),
+                                None,
+                                None,
+                                &SendOptions {
+                                    topic_id: msg.message_thread_id,
+                                    reply_markup: Some(kb),
+                                    ephemeral_user_id: msg.from.as_ref().map(|u| u.id),
+                                    ..Default::default()
+                                },
+                                false,
+                            )
+                            .await;
+                        return;
+                    }
+                    if is_fold {
+                        "请在已绑定的独立群内使用 /fold 将该群收进话题；或在话题内使用 /popout 提取为独立群。".into()
+                    } else {
+                        "请在话题群的具体话题内使用 /popout 将该会话提取为独立群；或在独立群内使用 /fold 收入话题。".into()
+                    }
+                } else {
+                    self.switch_route(msg, cmd == "/fold", arg)
+                        .await
+                        .unwrap_or_else(|e| format!("切换未完成：{}", escape_html(&e.to_string())))
+                }
+            }
             "/add" | "/follow" | "/location" | "/creategroup" | "/invite" | "/remark" | "/nick"
             | "/at" => {
                 self.run_extra(msg, cmd, arg, false).await;
@@ -6703,7 +7088,7 @@ impl Bridge {
                                 msg.chat.id,
                                 "wechat_qr.png",
                                 bytes,
-                                Some("我的微信二维码"),
+                                Some("<b>我的微信二维码名片</b>"),
                                 &opts,
                             )
                             .await;
@@ -6989,6 +7374,33 @@ impl Bridge {
                 .await
                 .unwrap_or_else(|err| escape_html(&err.to_string())),
             "/forum" => {
+                if arg.is_empty() && msg.chat.id < 0 {
+                    let context_card = if let Some(tid) = msg.message_thread_id {
+                        self.render_topic_switch_card(msg.chat.id, tid).await
+                    } else {
+                        self.render_standalone_switch_card(msg.chat.id).await
+                    };
+                    if let Some((html, rich_html, kb)) = context_card {
+                        let _ = self
+                            .tg
+                            .deliver_rich_card(
+                                msg.chat.id,
+                                &html,
+                                Some(&rich_html),
+                                None,
+                                None,
+                                &SendOptions {
+                                    topic_id: msg.message_thread_id,
+                                    reply_markup: Some(kb),
+                                    ephemeral_user_id: msg.from.as_ref().map(|u| u.id),
+                                    ..Default::default()
+                                },
+                                false,
+                            )
+                            .await;
+                        return;
+                    }
+                }
                 if !arg.is_empty() {
                     let lower = arg.to_ascii_lowercase();
                     if let Some(next_mode) = match lower.as_str() {
@@ -7124,13 +7536,36 @@ impl Bridge {
                         .await
                     && !b.is_room
                 {
+                    let back_token = self
+                        .interactions
+                        .lock()
+                        .await
+                        .render_directory(
+                            DirectoryScope {
+                                chat_id: msg.chat.id,
+                                user_id: msg.from.as_ref().map(|u| u.id).unwrap_or(0),
+                                thread_id: msg.message_thread_id,
+                            },
+                            DirectoryKind::Ct,
+                            "",
+                            1,
+                            true,
+                            &[],
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                        )
+                        .state
+                        .token;
                     self.show_contact_detail_card(
                         msg.chat.id,
                         msg.message_thread_id,
                         &b.wxid,
                         Some(&b.title),
                         None,
-                        None,
+                        Some(&back_token),
                         None,
                     )
                     .await;
@@ -7268,6 +7703,7 @@ impl Bridge {
                 &SendOptions {
                     topic_id,
                     reply_markup,
+                    raw_wechat_content: true,
                     ..Default::default()
                 },
             )
@@ -7752,6 +8188,27 @@ fn synthetic_tg_message(message_id: i32, chat_id: i64) -> TgMessage {
 fn mentions_owner(source: &str, owner: &str) -> bool {
     let d = detect_wechat_self_mention(Some(source), owner);
     d.mentioned_self || d.mentioned_all
+}
+
+fn contains_http_url(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("http://") || lower.contains("https://")
+}
+
+fn starts_with_http_url(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn clip_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
 }
 
 fn spool_path(id: &str) -> Result<std::path::PathBuf> {

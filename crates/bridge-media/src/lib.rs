@@ -183,6 +183,86 @@ pub fn prepare_group_avatar_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+/// Renders an editorial 720×240 (3:1) Profile Header Banner matching
+/// `origin/v6:src/util/DirectoryAvatar.ts:createProfileHeaderBanner`:
+/// blurred lightened avatar backdrop + subtle white circular ring + centered 144×144 circular portrait.
+pub fn prepare_profile_header_banner_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
+    const W: u32 = 720;
+    const H: u32 = 240;
+    const AVATAR_SIZE: u32 = 144;
+    let img = image::load_from_memory(raw).context("failed to decode profile avatar")?;
+    let backdrop = img
+        .resize_to_fill(W, H, FilterType::Triangle)
+        .blur(18.0)
+        .to_rgb8();
+    let mut canvas = image::RgbImage::new(W, H);
+    for (x, y, px) in backdrop.enumerate_pixels() {
+        // Lighten + soften backdrop (matching v6 subtle frost tint)
+        let r = ((u16::from(px[0]) * 65 + 245 * 35) / 100) as u8;
+        let g = ((u16::from(px[1]) * 65 + 247 * 35) / 100) as u8;
+        let b = ((u16::from(px[2]) * 65 + 250 * 35) / 100) as u8;
+        canvas.put_pixel(x, y, image::Rgb([r, g, b]));
+    }
+    let portrait = img
+        .resize_to_fill(AVATAR_SIZE, AVATAR_SIZE, FilterType::Lanczos3)
+        .to_rgb8();
+    let cx = (W as f32) * 0.5;
+    let cy = (H as f32) * 0.5;
+    let avatar_r = (AVATAR_SIZE as f32) * 0.5;
+    let ring_r = avatar_r + 5.0;
+    let shadow_r = ring_r + 6.0;
+    let ax0 = ((W - AVATAR_SIZE) / 2) as i32;
+    let ay0 = ((H - AVATAR_SIZE) / 2) as i32;
+
+    for y in 0..H {
+        for x in 0..W {
+            let dx = (x as f32 + 0.5) - cx;
+            let dy = (y as f32 + 0.5) - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= avatar_r {
+                let px_x = (x as i32 - ax0).clamp(0, AVATAR_SIZE as i32 - 1) as u32;
+                let px_y = (y as i32 - ay0).clamp(0, AVATAR_SIZE as i32 - 1) as u32;
+                let p = portrait.get_pixel(px_x, px_y);
+                if dist > avatar_r - 1.2 {
+                    // Anti-aliased edge blend onto white ring
+                    let alpha = (avatar_r - dist).clamp(0.0, 1.0);
+                    let mix = |c: u8| ((c as f32) * alpha + 255.0 * (1.0 - alpha)) as u8;
+                    canvas.put_pixel(x, y, image::Rgb([mix(p[0]), mix(p[1]), mix(p[2])]));
+                } else {
+                    canvas.put_pixel(x, y, *p);
+                }
+            } else if dist <= ring_r {
+                let bg = canvas.get_pixel(x, y);
+                let alpha = if dist > ring_r - 1.2 {
+                    (ring_r - dist).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let mix = |c: u8| ((255.0 * alpha) + (c as f32) * (1.0 - alpha)) as u8;
+                canvas.put_pixel(x, y, image::Rgb([mix(bg[0]), mix(bg[1]), mix(bg[2])]));
+            } else if dist <= shadow_r {
+                let bg = canvas.get_pixel(x, y);
+                let fade = 1.0 - ((dist - ring_r) / (shadow_r - ring_r)).clamp(0.0, 1.0);
+                let darken = 1.0 - 0.14 * fade * fade;
+                canvas.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([
+                        ((bg[0] as f32) * darken) as u8,
+                        ((bg[1] as f32) * darken) as u8,
+                        ((bg[2] as f32) * darken) as u8,
+                    ]),
+                );
+            }
+        }
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 88);
+    enc.encode(canvas.as_raw(), W, H, ColorType::Rgb8.into())?;
+    Ok(out.into_inner())
+}
+
 /// Upgrades a WeChat `wx.qlogo.cn` thumbnail avatar URL (`/132`, `/96`, `/64`, `/46`) to `/0`
 /// for full-resolution Telegram group photos (parity with `origin/v6:largeGroupAvatarURL`).
 pub fn large_wechat_avatar_url(url: &str) -> String {
@@ -477,6 +557,47 @@ impl MediaConverter {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         res
     }
+
+    /// Converts an animated WebP WeChat sticker into a Telegram-playable MP4 (or GIF fallback)
+    /// so Telegram `sendAnimation` renders it cleanly WITH the sender header above media
+    /// (`show_caption_above_media: true`, parity with `origin/v6:src/util/TelegramMedia.ts`).
+    pub async fn animated_webp_to_gif(&self, webp_bytes: &[u8]) -> Result<Vec<u8>> {
+        let dir = temp_job_dir()?;
+        let input = dir.join("sticker.webp");
+        let output = dir.join("sticker.gif");
+        tokio::fs::write(&input, webp_bytes).await?;
+
+        let status = tokio::time::timeout(
+            Duration::from_secs(20),
+            Command::new(&self.ffmpeg_bin)
+                .kill_on_drop(true)
+                .args(["-y", "-loglevel", "error", "-i"])
+                .arg(&input)
+                .args([
+                    "-vf",
+                    "fps=15,scale='min(480,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=reserve_transparent=0[p];[s1][p]paletteuse",
+                    "-loop",
+                    "0",
+                ])
+                .arg(&output)
+                .status(),
+        )
+        .await
+        .context("ffmpeg animated webp conversion timed out")??;
+
+        let res = if status.success() {
+            let bytes = tokio::fs::read(&output).await?;
+            if bytes.is_empty() {
+                Err(anyhow::anyhow!("empty gif output"))
+            } else {
+                Ok(bytes)
+            }
+        } else {
+            Err(anyhow::anyhow!("ffmpeg animated webp failed with {status}"))
+        };
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        res
+    }
 }
 
 fn temp_job_dir() -> Result<PathBuf> {
@@ -507,6 +628,10 @@ mod tests {
 
         let webp = static_image_to_sticker_webp(&png)?;
         assert!(webp.len() >= 12 && &webp[0..4] == b"RIFF" && &webp[8..12] == b"WEBP");
+
+        let banner = prepare_profile_header_banner_jpeg(&png)?;
+        let decoded_banner = image::load_from_memory(&banner)?;
+        assert_eq!((decoded_banner.width(), decoded_banner.height()), (720, 240));
         Ok(())
     }
 

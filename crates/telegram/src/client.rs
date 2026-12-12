@@ -88,6 +88,10 @@ pub struct SendOptions {
     /// When set in a group chat (`chat_id < 0`), deliver as a Bot API 10.2+ ephemeral
     /// message visible only to this user (`ephemeral_message_parameters: { receiver_user_id }`).
     pub ephemeral_user_id: Option<i64>,
+    /// Send silently (`disable_notification: true`) for background probes/notices.
+    pub disable_notification: bool,
+    /// Prevent forwarding/saving (`protect_content: true`, e.g., Moments cards).
+    pub protect_content: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -424,6 +428,13 @@ impl TelegramClient {
             {
                 body["reply_markup"] = markup;
             }
+            if opts.disable_notification {
+                body["disable_notification"] = json!(true);
+            }
+            if opts.protect_content {
+                body["protect_content"] = json!(true);
+            }
+            apply_ephemeral_opt(&mut body, chat_id, opts);
             return self.post_json("sendRichMessage", &body).await;
         }
 
@@ -467,6 +478,12 @@ impl TelegramClient {
         {
             form = form.text("reply_markup", markup.to_string());
         }
+        if opts.disable_notification {
+            form = form.text("disable_notification", "true");
+        }
+        if opts.protect_content {
+            form = form.text("protect_content", "true");
+        }
         for a in attachments {
             let field = format!("img_{}", a.id);
             let part = Part::bytes(a.bytes.clone())
@@ -486,9 +503,10 @@ impl TelegramClient {
         opts: &SendOptions,
     ) -> Result<TgMessage, TelegramError> {
         self.pace_chat(chat_id).await;
+        let rich_formatted = format_rich_payload_json(rich_message, opts.raw_wechat_content);
         let mut body = json!({
             "chat_id": chat_id,
-            "rich_message": rich_message,
+            "rich_message": rich_formatted,
         });
         if let Some(tid) = opts.topic_id {
             body["message_thread_id"] = json!(tid);
@@ -506,6 +524,12 @@ impl TelegramClient {
         {
             body["reply_markup"] = markup;
         }
+        if opts.disable_notification {
+            body["disable_notification"] = json!(true);
+        }
+        if opts.protect_content {
+            body["protect_content"] = json!(true);
+        }
         apply_ephemeral_opt(&mut body, chat_id, opts);
         self.post_json("sendRichMessage", &body).await
     }
@@ -518,10 +542,11 @@ impl TelegramClient {
         rich_message: &Value,
         opts: &SendOptions,
     ) -> Result<Value, TelegramError> {
+        let rich_formatted = format_rich_payload_json(rich_message, opts.raw_wechat_content);
         let mut body = json!({
             "chat_id": chat_id,
             "message_id": message_id,
-            "rich_message": rich_message,
+            "rich_message": rich_formatted,
         });
         if let Some(markup) = opts
             .reply_markup
@@ -1148,16 +1173,63 @@ impl TelegramClient {
         self.post_json("editMessageReplyMarkup", &body).await
     }
 
-    pub async fn mark_revoked(&self, chat: i64, message: i64) -> bool {
-        let opts = SendOptions::default();
-        if self
-            .edit_message_text(chat, message, "[消息已撤回]", &opts)
-            .await
-            .is_ok()
-        {
-            return true;
+    pub async fn edit_message_media_video(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        file_name: &str,
+        bytes: Vec<u8>,
+        duration_sec: Option<u32>,
+        caption_html: Option<&str>,
+        opts: &SendOptions,
+    ) -> Result<Value, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let mut media = json!({
+            "type": "video",
+            "media": "attach://video_file",
+            "supports_streaming": true,
+        });
+        if let Some(dur) = duration_sec {
+            media["duration"] = json!(dur);
         }
-        self.edit_message_caption(chat, message, "[消息已撤回]", &opts)
+        if let Some(cap) = caption_html
+            && !cap.is_empty()
+        {
+            media["caption"] = json!(format_outgoing_text(cap, opts.raw_wechat_content));
+            media["parse_mode"] = json!("HTML");
+            media["show_caption_above_media"] = json!(true);
+        }
+        let part = Part::bytes(bytes).file_name(file_name.to_string());
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("message_id", message_id.to_string())
+            .text("media", media.to_string())
+            .part("video_file", part);
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(InlineKeyboardMarkup::to_telegram_json)
+        {
+            form = form.text("reply_markup", markup.to_string());
+        } else {
+            form = form.text("reply_markup", json!({ "inline_keyboard": [] }).to_string());
+        }
+        self.post_multipart("editMessageMedia", form).await
+    }
+
+    pub async fn mark_revoked(&self, chat: i64, message: i64) -> bool {
+        // Match `origin/v6:src/webui/telegram-recall.ts`: reply cleanly to the original
+        // Telegram message instead of destructively overwriting its content.
+        self.pace_chat(chat).await;
+        let body = json!({
+            "chat_id": chat,
+            "text": "消息已撤回",
+            "reply_parameters": {
+                "message_id": message,
+                "allow_sending_without_reply": false
+            }
+        });
+        self.post_json::<TgMessage>("sendMessage", &body)
             .await
             .is_ok()
     }
@@ -1370,6 +1442,46 @@ fn format_outgoing_text(html: &str, raw_wechat_content: bool) -> String {
     }
 }
 
+fn format_rich_payload_json(value: &Value, raw_wechat_content: bool) -> Value {
+    if raw_wechat_content || is_bot_ui_emoji_enabled() {
+        return value.clone();
+    }
+    fn walk(v: &Value) -> Value {
+        match v {
+            Value::String(s) => Value::String(strip_bot_ui_emojis(s)),
+            Value::Array(arr) => Value::Array(arr.iter().map(walk).collect()),
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("button")
+                    && let Some(btn) = map.get("button").and_then(Value::as_object)
+                {
+                    let cb = btn.get("callback_data").and_then(Value::as_str);
+                    let mut out_btn = btn.clone();
+                    if let Some(t) = btn.get("text").and_then(Value::as_str) {
+                        out_btn.insert(
+                            "text".into(),
+                            Value::String(crate::bot_ui_emoji::format_bot_ui_button_text(t, cb)),
+                        );
+                    }
+                    let mut out = map.clone();
+                    out.insert("button".into(), Value::Object(out_btn));
+                    return Value::Object(out);
+                }
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, val) in map {
+                    let next = match k.as_str() {
+                        "type" | "style" | "url" | "callback_data" | "id" | "media" => val.clone(),
+                        _ => walk(val),
+                    };
+                    out.insert(k.clone(), next);
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+    walk(value)
+}
+
 fn apply_json_send_opts(body: &mut Value, opts: &SendOptions) {
     if let Some(tid) = opts.topic_id {
         body["message_thread_id"] = json!(tid);
@@ -1386,6 +1498,12 @@ fn apply_json_send_opts(body: &mut Value, opts: &SendOptions) {
         .and_then(InlineKeyboardMarkup::to_telegram_json)
     {
         body["reply_markup"] = markup;
+    }
+    if opts.disable_notification {
+        body["disable_notification"] = json!(true);
+    }
+    if opts.protect_content {
+        body["protect_content"] = json!(true);
     }
 }
 
@@ -1482,6 +1600,12 @@ fn apply_media_form_opts(
         .and_then(InlineKeyboardMarkup::to_telegram_json)
     {
         form = form.text("reply_markup", markup.to_string());
+    }
+    if opts.disable_notification {
+        form = form.text("disable_notification", "true");
+    }
+    if opts.protect_content {
+        form = form.text("protect_content", "true");
     }
     form
 }

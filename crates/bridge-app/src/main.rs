@@ -84,6 +84,7 @@ impl TelegramBridgePort for AttachedTelegramPort {
                 &text,
                 &telegram::SendOptions {
                     raw_wechat_content: true,
+                    disable_notification: true,
                     ..Default::default()
                 },
             )

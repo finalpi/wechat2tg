@@ -1,7 +1,6 @@
 use crate::model::ChatRecord;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-const SPEAKER_DOTS: &[&str] = &["🔵", "🟢", "🟠", "🟣", "🔴", "🟡"];
 const COLLAPSE_ROW_THRESHOLD: usize = 12;
 const COLLAPSE_CHAR_THRESHOLD: usize = 1500;
 const MAX_HR_BLOCKS: usize = 420;
@@ -245,20 +244,14 @@ struct RecordHeader {
 fn build_record_header(record: &ChatRecord) -> RecordHeader {
     let raw_title = record.title.as_deref().unwrap_or("").trim();
     let escaped_raw = escape_html(raw_title);
-    let rich_title = if !raw_title.is_empty() {
-        if raw_title.contains("聊天记录") {
-            escaped_raw.clone()
-        } else {
-            format!("[聊天记录] {escaped_raw}")
-        }
+    // Exact parity with `origin/v6:src/util/handleMsg.ts:105-108`
+    let title = if !raw_title.is_empty() {
+        escaped_raw
     } else {
-        "[聊天记录]".to_string()
+        "聊天记录".to_string()
     };
-    let compat_title = if !raw_title.is_empty() && raw_title != "[聊天记录]" {
-        format!("[聊天记录] {escaped_raw}")
-    } else {
-        "[聊天记录]".to_string()
-    };
+    let rich_title = title.clone();
+    let compat_title = title;
 
     let days: Vec<String> = record
         .entries
@@ -378,7 +371,7 @@ pub fn render_record_rich_html(
         }
     };
 
-    let multi_speaker = header.speaker_index.len() > 1;
+    let _multi_speaker = header.speaker_index.len() > 1;
 
     for (idx, entry) in record.entries.iter().enumerate() {
         let same_day = !entry.day.is_empty() && idx > 0 && entry.day == prev_day;
@@ -405,23 +398,14 @@ pub fn render_record_rich_html(
         }
 
         if turn_break && !entry.sender_name.is_empty() {
-            let dot = if multi_speaker {
-                header
-                    .speaker_index
-                    .get(&entry.sender_key)
-                    .map(|i| format!("{} ", SPEAKER_DOTS[i % SPEAKER_DOTS.len()]))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
             let name_html = format!("<b>{}</b>", escape_html(&entry.sender_name));
             if !entry.time.is_empty() {
                 pending_lines.push(format!(
-                    "{dot}{name_html}  <code>{}</code>",
+                    "{name_html}  <code>{}</code>",
                     escape_html(&entry.time)
                 ));
             } else {
-                pending_lines.push(format!("{dot}{name_html}"));
+                pending_lines.push(name_html);
             }
         } else if time_changed && !entry.time.is_empty() {
             pending_lines.push(format!("<code>{}</code>", escape_html(&entry.time)));
@@ -752,9 +736,9 @@ mod tests {
         let embedded: HashSet<String> = ["3".into(), "4".into()].into_iter().collect();
         let html = render_record_rich_html(&record, &embedded, None);
         assert!(html.starts_with("<h4>群聊的聊天记录</h4>\n<footer>2026/12/01 ～ 2026/12/02 · 共 6 条 · 张三、李四</footer>\n<hr/>"));
-        assert!(html.contains("<p>🔵 <b>张三</b>  <code>09:10</code><br>早安<br>开会吗</p>"));
+        assert!(html.contains("<p><b>张三</b>  <code>09:10</code><br>早安<br>开会吗</p>"));
         assert!(html.contains("<tg-collage><img src=\"tg://photo?id=img_3\"/><img src=\"tg://photo?id=img_4\"/></tg-collage>"));
-        assert!(html.contains("<hr/>\n<footer>2026/12/02</footer>\n<p>🟢 <b>李四</b>  <code>09:11</code><br>开的</p>\n<p><code>09:12</code><br>10点见</p>"));
+        assert!(html.contains("<hr/>\n<footer>2026/12/02</footer>\n<p><b>李四</b>  <code>09:11</code><br>开的</p>\n<p><code>09:12</code><br>10点见</p>"));
         assert!(!html.contains("<tg-button"));
     }
 
@@ -769,11 +753,9 @@ mod tests {
             attachments: vec![],
         };
         let html = render_record_rich_html(&record, &HashSet::new(), None);
+        assert!(html.contains("<h4>聊天记录</h4>"));
         assert!(html.contains("<details><summary>展开全部 14 条消息</summary>"));
-        assert!(
-            !html.contains("🔵"),
-            "single-speaker records omit color dots"
-        );
+        assert!(!html.contains("🔵"));
     }
 
     #[test]
@@ -788,7 +770,7 @@ mod tests {
             attachments: vec![],
         };
         let compat = render_record_compat_html(&record);
-        assert!(compat.starts_with("<blockquote expandable><b>[聊天记录] 测试群</b>"));
+        assert!(compat.starts_with("<blockquote expandable><b>测试群</b>"));
         assert!(compat.contains(
             "<b>A</b>  <code>09:10</code>\n第一句\n第二句\n\n<b>B</b>  <code>09:11</code>\n收到"
         ));

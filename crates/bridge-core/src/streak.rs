@@ -182,6 +182,12 @@ impl TelegramSenderStreak {
             map.remove(&lane_key(chat_id, topic_id));
         }
     }
+
+    pub fn clear(&self) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.clear();
+        }
+    }
 }
 
 #[cfg(test)]

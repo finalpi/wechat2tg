@@ -91,11 +91,11 @@ pub(crate) struct CommandCard {
 }
 #[derive(Debug, Clone)]
 pub(crate) struct CommandPrompt {
-    command: String,
-    subject: Option<String>,
-    account: String,
-    binding: Option<String>,
-    created: Instant,
+    pub(crate) command: String,
+    pub(crate) subject: Option<String>,
+    pub(crate) account: String,
+    pub(crate) binding: Option<String>,
+    pub(crate) created: Instant,
 }
 fn button(title: impl Into<String>, token: &str, op: &str) -> InlineButton {
     InlineButton::callback(title, format!("op:{token}:{op}"))
@@ -1472,10 +1472,6 @@ impl Bridge {
                                 created_at: Utc::now().timestamp(),
                             })
                             .await;
-                        let _ = self
-                            .tg
-                            .set_message_reaction(msg.chat.id, source_msg_id, "👌")
-                            .await;
                     }
                     "✅ 已按原文本直接发送（未带 @ 提醒）。".into()
                 } else {
@@ -1556,20 +1552,33 @@ impl Bridge {
                         {
                             let _ = self.store.upsert_room(&r).await;
                         }
-                        let label = if renamed {
-                            format!("\n群名称：<b>{}</b>", escape_html(&name))
+                        let member_preview = labels
+                            .iter()
+                            .take(6)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        let more = if labels.len() > 6 {
+                            format!(" 等 {} 人", labels.len())
+                        } else {
+                            String::new()
+                        };
+                        let name_line = if renamed {
+                            format!("群名称：<b>{}</b>\n", escape_html(&name))
                         } else if !name.is_empty() {
-                            "\n群已创建，改名未确认。请在微信检查，勿重复建群。".to_owned()
+                            "群名称：<i>已创建但改名未确认，请在微信核对</i>\n".to_owned()
                         } else {
                             String::new()
                         };
                         format!(
-                            "<b>✅ 微信群聊已创建</b>\n\n群 ID：<code>{}</code>\n已邀好友：{} 人{label}",
-                            escape_html(&id),
-                            ids.len()
+                            "<b>✅ 微信群聊创建成功</b>\n\n{name_line}初始成员：{}{}（{}人）\n微信群 ID：<code>{}</code>\n\n<i>后续可通过 /room 绑定或等待群内新消息自动创建会话。</i>",
+                            escape_html(&member_preview),
+                            more,
+                            ids.len(),
+                            escape_html(&id)
                         )
                     }
-                    Purpose::Invite { .. } => {
+                    Purpose::Invite { room_name } => {
                         let room = current.context("未绑定微信群")?;
                         let members = self.wx.get_chatroom_members(&account, &room).await?;
                         let ids = ids
@@ -1581,11 +1590,16 @@ impl Bridge {
                             .wx
                             .invite_chatroom_members(&account, &room, &ids, members.len())
                             .await?;
-                        if mode == "added" {
-                            format!("<b>✅ 已添加 {} 位好友进群</b>", ids.len())
+                        let verb = if mode == "added" {
+                            "已添加"
                         } else {
-                            format!("<b>✅ 已向 {} 位好友发送群邀请</b>", ids.len())
-                        }
+                            "已发送邀请给"
+                        };
+                        format!(
+                            "<b>✅ 邀请操作已完成</b>\n\n{verb} <b>{}</b> 位好友。\n\n<i>目标群：{}</i>",
+                            ids.len(),
+                            escape_html(&room_name)
+                        )
                     }
                     Purpose::Mention { body, .. } => {
                         let room = current.context("未绑定微信群")?;
@@ -1706,8 +1720,31 @@ impl Bridge {
         if address.is_empty() {
             address = title.clone();
         }
+        let mut copy_row = Vec::new();
+        let clip_copy = |s: &str| -> String {
+            let mut out = String::new();
+            for ch in s.trim().chars() {
+                if out.len() + ch.len_utf8() > 256 {
+                    break;
+                }
+                out.push(ch);
+            }
+            out
+        };
+        let t_copy = clip_copy(&title);
+        if !t_copy.is_empty() {
+            copy_row.push(InlineButton::copy_text("📋 复制地名", t_copy));
+        }
+        let a_copy = clip_copy(&address);
+        if !a_copy.is_empty() && a_copy != title.trim() {
+            copy_row.push(InlineButton::copy_text("📋 复制地址", a_copy));
+        }
+        let mut venue_opts = reply_opts(msg);
+        if !copy_row.is_empty() {
+            venue_opts.reply_markup = Some(InlineKeyboardMarkup::single_row(copy_row));
+        }
         self.tg
-            .send_venue(msg.chat.id, lat, lon, &title, &address, &reply_opts(msg))
+            .send_venue(msg.chat.id, lat, lon, &title, &address, &venue_opts)
             .await?;
         Ok(())
     }
@@ -2259,15 +2296,18 @@ impl Bridge {
         let button =
             |label: &str, op: &str| InlineButton::callback(label, format!("mom:{code}:{op}"));
         let mut nav = vec![if local {
-            button("查看微信", "online")
+            button("🌐 线上朋友圈", "online")
         } else {
-            button("本地归档", "local")
+            button("📦 本地归档", "local")
         }];
         if more {
-            nav.push(button(
-                "下一条",
-                &format!("{}:{id}", if local { "local" } else { "online" }),
-            ));
+            nav.push(
+                button(
+                    "下一条 ›",
+                    &format!("{}:{id}", if local { "local" } else { "online" }),
+                )
+                .with_style("primary"),
+            );
         }
         let opts = SendOptions {
             topic_id: m.message_thread_id,
@@ -2275,41 +2315,72 @@ impl Bridge {
                 rows: vec![
                     nav,
                     vec![
-                        button("保存当前可见动态", "save"),
+                        button("💾 保存当前可见动态", "save").with_style("primary"),
                         if daily {
-                            button("关闭每日同步", "off")
+                            button("⏹ 关闭每日同步", "off").with_style("danger")
                         } else {
-                            button("开启每日同步", "on")
+                            button("▶️ 开启每日同步", "on").with_style("primary")
                         },
                     ],
                 ],
             }),
             raw_wechat_content: true,
+            protect_content: true,
             ..Default::default()
         };
         let text = post["text"].as_str().unwrap_or_default();
-        let time = chrono::DateTime::from_timestamp(post["time"].as_i64().unwrap_or_default(), 0)
+        let unix_ts = post["time"].as_i64().unwrap_or_default();
+        let local_time = chrono::DateTime::from_timestamp(unix_ts, 0)
             .unwrap_or_default()
-            .format("%Y-%m-%d %H:%M UTC")
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
             .to_string();
-        let title = format!(
-            "<b>{}</b> · {}{}",
-            escape_html(&name.chars().take(96).collect::<String>()),
-            time,
-            if local { " · 本地" } else { "" }
+        let time_html = if unix_ts > 0 {
+            format!("<tg-time unix=\"{unix_ts}\" format=\"dt\">{local_time}</tg-time>")
+        } else {
+            local_time
+        };
+        let post_title = format!(
+            "{} · {}",
+            name.chars().take(96).collect::<String>(),
+            if local { "本地归档" } else { "朋友圈" }
         );
-        let details = format!(
-            "👍 {}   💬 {}",
+        let expected_photos = post["photos"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(photos.len());
+        let photo_stat = if expected_photos > 0 {
+            format!("  ·  图片 {}/{}", photos.len(), expected_photos)
+        } else {
+            String::new()
+        };
+        let stats = format!(
+            "赞 {}  ·  评论 {}{}",
             post["likes"].as_u64().unwrap_or(0),
-            post["comments"].as_u64().unwrap_or(0)
+            post["comments"].as_u64().unwrap_or(0),
+            photo_stat
         );
-        let content = escape_html(&text.chars().take(3000).collect::<String>());
+        let content_escaped = escape_html(&text.chars().take(3000).collect::<String>());
         if self.cfg.rich_messages_enabled && !self.compatible_display(m.chat.id).await {
-            let mut rich = format!("<p>{title}</p><p>{content}</p>");
-            for p in &photos {
-                rich.push_str(&format!("<img src=\"tg://photo?id=img_{}\"/>", p.id));
+            let mut blocks = vec![
+                format!("<h4><b>{}</b></h4>", escape_html(&post_title)),
+                format!("<footer>{time_html}</footer>"),
+                "<hr/>".to_string(),
+            ];
+            if !content_escaped.trim().is_empty() {
+                blocks.push(format!("<p>{}</p>", content_escaped.replace('\n', "<br>")));
             }
-            rich.push_str(&format!("<footer>{details}</footer>"));
+            if photos.len() == 1 {
+                blocks.push(format!("<img src=\"tg://photo?id=img_{}\"/>", photos[0].id));
+            } else if photos.len() > 1 {
+                let imgs: String = photos
+                    .iter()
+                    .map(|p| format!("<img src=\"tg://photo?id=img_{}\"/>", p.id))
+                    .collect();
+                blocks.push(format!("<tg-collage>{imgs}</tg-collage>"));
+            }
+            blocks.push(format!("<footer>{}</footer>", escape_html(&stats)));
+            let rich = blocks.join("\n");
             match self
                 .tg
                 .send_rich_message(m.chat.id, &rich, &photos, &opts)
@@ -2323,18 +2394,32 @@ impl Bridge {
                 Err(_) => return Ok("动态发送结果未确认，请核对当前会话。".into()),
             }
         }
+        let fallback_html = if content_escaped.trim().is_empty() {
+            format!(
+                "<b>{}</b>\n{time_html}\n\n{}",
+                escape_html(&post_title),
+                escape_html(&stats)
+            )
+        } else {
+            format!(
+                "<b>{}</b>\n{time_html}\n\n<blockquote>{content_escaped}</blockquote>\n\n{}",
+                escape_html(&post_title),
+                escape_html(&stats)
+            )
+        };
         self.tg
-            .send_message(m.chat.id, &format!("{title}\n{content}\n{details}"), &opts)
+            .send_message(m.chat.id, &fallback_html, &opts)
             .await?;
         if !photos.is_empty() {
             let images = photos.into_iter().map(|p| p.bytes).collect();
-            let opts = SendOptions {
+            let photo_opts = SendOptions {
                 topic_id: m.message_thread_id,
+                protect_content: true,
                 ..Default::default()
             };
             if self
                 .tg
-                .send_photo_album(m.chat.id, images, &opts)
+                .send_photo_album(m.chat.id, images, &photo_opts)
                 .await
                 .is_err()
             {

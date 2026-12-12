@@ -12,15 +12,17 @@ pub(crate) mod welcome;
 #[path = "moment_photos.rs"]
 mod moment_photos;
 use crate::interactions::{
-    DirectoryItem, DirectoryKind, DirectoryResolution, DirectoryScope, PendingCallbackAction,
-    PendingTextPrompt, render_forward_status_card,
+    DirectoryItem, DirectoryKind, DirectoryResolution, DirectoryScope, OrphanEntry,
+    OrphanScanSession, PendingCallbackAction, PendingTextPrompt, render_forward_status_card,
     render_receive_status_card, render_settings_card,
 };
 use bridge_core::{
     Binding, BlacklistEntry, RichTableRow, build_rich_table_card_html, escape_html,
     html_to_rich_html, is_official_verify_flag,
 };
-use bridge_media::{large_wechat_avatar_url, prepare_group_avatar_jpeg};
+use bridge_media::{
+    large_wechat_avatar_url, prepare_group_avatar_jpeg, prepare_profile_header_banner_jpeg,
+};
 use chrono::Utc;
 use std::sync::Arc;
 use telegram::{
@@ -299,10 +301,10 @@ impl Bridge {
 
         let title = if !remark.is_empty() {
             remark.clone()
-        } else if !nickname.is_empty() {
-            nickname.clone()
         } else if let Some(gn) = group_nickname.filter(|s| !s.trim().is_empty()) {
             gn.trim().to_string()
+        } else if !nickname.is_empty() {
+            nickname.clone()
         } else if let Some(bn) = bound_name.filter(|s| !s.trim().is_empty()) {
             bn.trim().to_string()
         } else {
@@ -318,15 +320,16 @@ impl Bridge {
         };
 
         let mut rows: Vec<RichTableRow> = Vec::new();
-        let mut html_lines: Vec<String> = vec![if let Some(sub) = subtitle {
+        let header_html = if let Some(sub) = subtitle {
             format!("<b>{}</b> · <i>{}</i>", escape_html(&title), escape_html(sub))
         } else {
             format!("<b>{}</b>", escape_html(&title))
-        }];
+        };
+        let mut field_lines: Vec<String> = Vec::new();
 
         if let Some(gn) = group_nickname.filter(|s| !s.trim().is_empty() && s.trim() != title) {
-            rows.push(RichTableRow::plain("群昵称", gn.trim()));
-            html_lines.push(format!("群昵称：{}", escape_html(gn.trim())));
+            rows.push(RichTableRow::plain("群内名称", gn.trim()));
+            field_lines.push(format!("群内名称：{}", escape_html(gn.trim())));
         }
         if let Some(bn) = bound_name.filter(|s| {
             !s.trim().is_empty()
@@ -336,36 +339,36 @@ impl Bridge {
                 && s.trim() != remark
         }) {
             rows.push(RichTableRow::plain("绑定名称", bn.trim()));
-            html_lines.push(format!("绑定名称：{}", escape_html(bn.trim())));
+            field_lines.push(format!("绑定名称：{}", escape_html(bn.trim())));
         }
         if !nickname.is_empty() && nickname != title {
             rows.push(RichTableRow::plain("昵称", &nickname));
-            html_lines.push(format!("昵称：{}", escape_html(&nickname)));
+            field_lines.push(format!("昵称：{}", escape_html(&nickname)));
         }
         if !remark.is_empty() && remark != title {
             rows.push(RichTableRow::plain("备注", &remark));
-            html_lines.push(format!("备注：{}", escape_html(&remark)));
+            field_lines.push(format!("备注：{}", escape_html(&remark)));
         }
         if !alias.is_empty() {
             rows.push(RichTableRow::raw(
                 "微信号",
                 format!("<code>{}</code>", escape_html(&alias)),
             ));
-            html_lines.push(format!("微信号：<code>{}</code>", escape_html(&alias)));
+            field_lines.push(format!("微信号：<code>{}</code>", escape_html(&alias)));
         }
         rows.push(RichTableRow::raw(
             "微信 ID",
             format!("<code>{}</code>", escape_html(wxid)),
         ));
-        html_lines.push(format!("微信 ID：<code>{}</code>", escape_html(wxid)));
+        let wxid_html = format!("微信 ID：<code>{}</code>", escape_html(wxid));
 
         let avatar_url = contact
             .as_ref()
             .map(|c| c.avatar_url.trim().to_string())
             .unwrap_or_default();
-        let avatar_jpeg = if !avatar_url.is_empty() {
+        let raw_avatar = if !avatar_url.is_empty() {
             let hi_res = large_wechat_avatar_url(&avatar_url);
-            let raw = match self.wx.download_url_bytes(&hi_res).await {
+            match self.wx.download_url_bytes(&hi_res).await {
                 Ok(b) if !b.is_empty() => Some(b),
                 _ => self
                     .wx
@@ -373,13 +376,23 @@ impl Bridge {
                     .await
                     .ok()
                     .filter(|b| !b.is_empty()),
-            };
-            raw.map(|b| prepare_group_avatar_jpeg(&b).unwrap_or(b))
+            }
         } else {
             None
         };
+        let avatar_jpeg = raw_avatar
+            .as_ref()
+            .map(|b| prepare_group_avatar_jpeg(b).unwrap_or_else(|_| b.clone()));
+        let banner_jpeg = raw_avatar
+            .as_ref()
+            .and_then(|b| prepare_profile_header_banner_jpeg(b).ok());
 
-        let html = html_lines.join("\n");
+        let mut sections = vec![header_html];
+        if !field_lines.is_empty() {
+            sections.push(field_lines.join("\n"));
+        }
+        sections.push(wxid_html);
+        let html = sections.join("\n\n");
         let reply_markup = back_token.map(|tok| {
             InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
                 "‹ 返回列表",
@@ -392,33 +405,37 @@ impl Bridge {
             ..Default::default()
         };
 
-        if let Some(bytes) = avatar_jpeg {
-            let rich_with_photo = build_rich_table_card_html(
-                &rows,
-                Some(&title),
-                subtitle,
-                None,
-                Some("img_profile"),
-            );
-            let attach = RichMediaAttachment {
-                id: "profile".into(),
-                file_name: "avatar.jpg".into(),
-                bytes: bytes.clone(),
-            };
-            if self
-                .tg
-                .send_rich_message(chat_id, &rich_with_photo, &[attach], &opts)
-                .await
-                .is_ok()
-            {
-                if let Some(old_mid) = edit_msg_id {
-                    let _ = self.tg.delete_message(chat_id, old_mid).await;
+        let compatible = self.compatible_display(chat_id).await;
+        if let Some(photo_bytes) = avatar_jpeg {
+            if !compatible {
+                let rich_bytes = banner_jpeg.unwrap_or_else(|| photo_bytes.clone());
+                let rich_with_photo = build_rich_table_card_html(
+                    &rows,
+                    Some(&title),
+                    subtitle,
+                    None,
+                    Some("img_profile"),
+                );
+                let attach = RichMediaAttachment {
+                    id: "profile".into(),
+                    file_name: "avatar.jpg".into(),
+                    bytes: rich_bytes,
+                };
+                if self
+                    .tg
+                    .send_rich_message(chat_id, &rich_with_photo, &[attach], &opts)
+                    .await
+                    .is_ok()
+                {
+                    if let Some(old_mid) = edit_msg_id {
+                        let _ = self.tg.delete_message(chat_id, old_mid).await;
+                    }
+                    return;
                 }
-                return;
             }
             if self
                 .tg
-                .send_photo(chat_id, "avatar.jpg", bytes, Some(&html), &opts)
+                .send_photo(chat_id, "avatar.jpg", photo_bytes, Some(&html), &opts)
                 .await
                 .is_ok()
             {
@@ -432,7 +449,15 @@ impl Bridge {
         let rich_html = build_rich_table_card_html(&rows, Some(&title), subtitle, None, None);
         let _ = self
             .tg
-            .deliver_rich_card(chat_id, &html, Some(&rich_html), None, edit_msg_id, &opts, false)
+            .deliver_rich_card(
+                chat_id,
+                &html,
+                Some(&rich_html),
+                None,
+                edit_msg_id,
+                &opts,
+                compatible,
+            )
             .await;
     }
 
@@ -922,6 +947,171 @@ impl Bridge {
         (html, rich_html, InlineKeyboardMarkup { rows: kb_rows })
     }
 
+    /// Exact `origin/v6` `/forum` or `/popout` card inside a bound forum topic (`renderTopicSwitchCard`).
+    pub(crate) async fn render_topic_switch_card(
+        &self,
+        chat_id: i64,
+        thread_id: i64,
+    ) -> Option<(String, String, InlineKeyboardMarkup)> {
+        let binding = self
+            .store
+            .get_binding_by_tg(chat_id, Some(thread_id))
+            .await
+            .ok()??;
+        let display_name = if !binding.title.trim().is_empty() {
+            binding.title.trim().to_string()
+        } else {
+            binding.wxid.clone()
+        };
+        let legacy_chat_id = self
+            .store
+            .get_kv(&format!("legacy-group:{}", binding.wxid))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|id| *id < 0);
+        let legacy_link = match legacy_chat_id {
+            Some(cid) => self.build_chat_jump_url(cid, None).await,
+            None => None,
+        };
+        let has_legacy = legacy_chat_id.is_some();
+        let rows = vec![
+            RichTableRow::plain("当前会话", &display_name),
+            RichTableRow::plain("当前形态", "话题模式"),
+            RichTableRow::plain(
+                "原独立群",
+                if has_legacy {
+                    if legacy_link.is_some() {
+                        "已存在（可复用且支持直达）"
+                    } else {
+                        "已存在普通群（位于已归档列表，可复用）"
+                    }
+                } else {
+                    "未创建（提取时自动新建）"
+                },
+            ),
+            RichTableRow::plain(
+                "同步水位",
+                if has_legacy {
+                    "未复制旧群历史（免存两份）"
+                } else {
+                    "新会话"
+                },
+            ),
+        ];
+        let footer = if has_legacy {
+            "提取为独立群会自动取消归档原群，同步默认仅搬运最近新增消息并附带原发送时间（防频控、零重复）；也可零复制直接切回。"
+        } else {
+            "提取为独立群会新建专属私人群组并同步本话题历史消息（附带原发送时间），与全局话题模式共存。"
+        };
+        let rich_html = build_rich_table_card_html(
+            &rows,
+            Some("话题 ↔ 独立群切换"),
+            Some(&display_name),
+            Some(footer),
+            None,
+        );
+        let mut html_lines = vec!["<b>话题 ↔ 独立群切换</b>".to_string()];
+        for r in &rows {
+            html_lines.push(format!("{}：{}", escape_html(&r.label), escape_html(&r.value)));
+        }
+        html_lines.push(escape_html(footer));
+        let mut kb_rows = vec![vec![
+            InlineButton::callback("提取为独立群（同步最近50条·带时间）", "fm:pop:sync")
+                .with_style("primary"),
+        ]];
+        kb_rows.push(vec![InlineButton::callback(
+            if has_legacy {
+                "仅切回原群（零复制）"
+            } else {
+                "仅提取为独立群（零复制）"
+            },
+            "fm:pop:link",
+        )]);
+        if let Some(url) = legacy_link {
+            kb_rows.push(vec![InlineButton::url("打开原归档群历史", url)]);
+        }
+        kb_rows.push(vec![InlineButton::callback("关闭", "fm:close")]);
+        Some((
+            html_lines.join("\n"),
+            rich_html,
+            InlineKeyboardMarkup { rows: kb_rows },
+        ))
+    }
+
+    /// Exact `origin/v6` `/forum` or `/fold` card inside a bound standalone group (`renderStandaloneSwitchCard`).
+    pub(crate) async fn render_standalone_switch_card(
+        &self,
+        chat_id: i64,
+    ) -> Option<(String, String, InlineKeyboardMarkup)> {
+        let binding = self.store.get_binding_by_tg(chat_id, None).await.ok()??;
+        let display_name = if !binding.title.trim().is_empty() {
+            binding.title.trim().to_string()
+        } else {
+            binding.wxid.clone()
+        };
+        let rt_mode = self.runtime_cfg.read().await.forum_topics_mode.clone();
+        let mode = self.cfg.forum_mode(&rt_mode);
+        let contact = self.store.get_contact(&binding.wxid).await.ok().flatten();
+        let is_official = !binding.wxid.ends_with("@chatroom")
+            && !binding.wxid.ends_with("@openim")
+            && contact
+                .as_ref()
+                .and_then(|c| is_official_verify_flag(c.verify_flag))
+                == Some(true);
+        let is_room = binding.wxid.ends_with("@chatroom");
+        let can_fold = self.forum_for(is_official, is_room, &rt_mode).is_some();
+        let mode_text = match mode.as_str() {
+            "off" => "未开启（请先私聊 /forum 开启）",
+            "official_only" => "仅公众号/服务号话题",
+            "categorized" => "分类 3 大群",
+            _ => "单一总群",
+        };
+        let rows = vec![
+            RichTableRow::plain("当前会话", &display_name),
+            RichTableRow::plain("当前形态", "独立群模式"),
+            RichTableRow::plain("全局话题模式", mode_text),
+            RichTableRow::plain("对应话题", "切换时自动创建/复用"),
+        ];
+        let footer = if mode == "off" {
+            "先在 Bot 私聊发送 /forum 开启话题聚合模式后，即可将本群收进话题。"
+        } else if !can_fold {
+            "当前为「仅公众号/服务号话题」模式，普通好友与群聊保持独立群；如需收进话题请先在私聊 /forum 切换为分类 3 群或单一总群。"
+        } else {
+            "推荐「零复制仅归档」（防频控、原群保留直达链接）；如需带上下文，可选「同步最近 50 条并附带原发送时间」。"
+        };
+        let rich_html = build_rich_table_card_html(
+            &rows,
+            Some("独立群 ↔ 话题切换"),
+            Some(&display_name),
+            Some(footer),
+            None,
+        );
+        let mut html_lines = vec!["<b>独立群 ↔ 话题切换</b>".to_string()];
+        for r in &rows {
+            html_lines.push(format!("{}：{}", escape_html(&r.label), escape_html(&r.value)));
+        }
+        html_lines.push(escape_html(footer));
+        let mut kb_rows = Vec::new();
+        if can_fold {
+            kb_rows.push(vec![
+                InlineButton::callback("仅切入话题并归档（零复制推荐）", "fm:fold:link")
+                    .with_style("primary"),
+            ]);
+            kb_rows.push(vec![InlineButton::callback(
+                "收入话题并同步最近50条（带时间）",
+                "fm:fold:sync",
+            )]);
+        }
+        kb_rows.push(vec![InlineButton::callback("关闭", "fm:close")]);
+        Some((
+            html_lines.join("\n"),
+            rich_html,
+            InlineKeyboardMarkup { rows: kb_rows },
+        ))
+    }
+
     pub(crate) async fn handle_forum_callback(&self, cb: &TgCallbackQuery, data: &str) {
         let Some(m) = cb.message.as_ref() else {
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
@@ -931,6 +1121,102 @@ impl Bridge {
         if action == "close" {
             let _ = self.tg.dismiss_rich_card(m, Some(cb.from.id), None).await;
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            return;
+        }
+        let card_ref = m.card_ref(Some(cb.from.id));
+        if matches!(action, "pop:sync" | "pop:link" | "fold:sync" | "fold:link") {
+            let is_fold = action.starts_with("fold:");
+            let sync_arg = if action.ends_with(":sync") { "sync" } else { "" };
+            let toast = match action {
+                "fold:sync" => "正在同步增量并收入话题…",
+                "fold:link" => "正在切入话题并归档…",
+                _ => "正在切换为独立群…",
+            };
+            let _ = self.tg.answer_callback_query(&cb.id, Some(toast), false).await;
+            let binding_before = self
+                .store
+                .get_binding_by_tg(m.chat.id, m.message_thread_id)
+                .await
+                .ok()
+                .flatten();
+            let display_name = binding_before
+                .as_ref()
+                .map(|b| {
+                    if !b.title.trim().is_empty() {
+                        b.title.trim().to_string()
+                    } else {
+                        b.wxid.clone()
+                    }
+                })
+                .unwrap_or_else(|| "当前会话".into());
+            let wxid_opt = binding_before.as_ref().map(|b| b.wxid.clone());
+            match self.switch_route(m, is_fold, sync_arg).await {
+                Ok(report) => {
+                    let jump_url = if let Some(wxid) = wxid_opt.as_deref()
+                        && let Ok(Some(next_b)) = self.store.get_binding_by_wxid(wxid).await
+                    {
+                        self.build_chat_jump_url(next_b.tg_chat_id, next_b.tg_topic_id)
+                            .await
+                    } else {
+                        None
+                    };
+                    let header = if is_fold {
+                        format!("<b>已收入话题模式</b> · {}", escape_html(&display_name))
+                    } else {
+                        format!("<b>已提取为独立群</b> · {}", escape_html(&display_name))
+                    };
+                    let html = format!("{header}\n• {report}");
+                    let mut kb_rows = Vec::new();
+                    if let Some(url) = jump_url {
+                        kb_rows.push(vec![InlineButton::url(
+                            if is_fold { "打开对应话题" } else { "打开独立群" },
+                            url,
+                        )]);
+                    }
+                    kb_rows.push(vec![InlineButton::callback("关闭提示", "fm:close")]);
+                    let _ = self
+                        .tg
+                        .deliver_rich_card_ref(
+                            m.chat.id,
+                            &html,
+                            None,
+                            None,
+                            Some(&card_ref),
+                            &SendOptions {
+                                topic_id: m.message_thread_id,
+                                reply_markup: Some(InlineKeyboardMarkup { rows: kb_rows }),
+                                ..Default::default()
+                            },
+                            false,
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    let html = if is_fold {
+                        format!("❌ 收入话题失败：{}", escape_html(&err.to_string()))
+                    } else {
+                        format!("❌ 操作失败：{}", escape_html(&err.to_string()))
+                    };
+                    let _ = self
+                        .tg
+                        .deliver_rich_card_ref(
+                            m.chat.id,
+                            &html,
+                            None,
+                            None,
+                            Some(&card_ref),
+                            &SendOptions {
+                                topic_id: m.message_thread_id,
+                                reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
+                                    InlineButton::callback("关闭", "fm:close"),
+                                ])),
+                                ..Default::default()
+                            },
+                            false,
+                        )
+                        .await;
+                }
+            }
             return;
         }
         if action == "preview" || action.starts_with("apply:") {
@@ -1903,6 +2189,11 @@ impl Bridge {
                 let snapshot = cfg.clone();
                 drop(cfg);
                 let _ = self.store.save_v6_bot_config(&snapshot).await;
+                if matches!(key, "collapseConsecutiveSender" | "collapse_consecutive_sender")
+                    && !snapshot.collapse_consecutive_sender
+                {
+                    self.sender_streak.clear();
+                }
                 if matches!(key, "autoArchive" | "auto_archive") && snapshot.auto_archive {
                     self.trigger_auto_archive_sweep();
                 }
@@ -2210,5 +2501,548 @@ impl Bridge {
             return true;
         }
         false
+    }
+
+    /// Exact `origin/v6` interactive `/orphans` scan & management card (`TelegramOrphanCommandHandler`).
+    pub(crate) async fn show_orphans_card(
+        &self,
+        chat_id: i64,
+        edit_ref: Option<&telegram::CardMessageRef>,
+    ) {
+        if chat_id != self.cfg.tg_owner_id {
+            let _ = self
+                .tg
+                .send_message(
+                    chat_id,
+                    "请在与机器人的私聊中使用 /orphans 扫描和清理未绑定的孤儿群。",
+                    &SendOptions::default(),
+                )
+                .await;
+            return;
+        }
+        let Some(user) = self.user_mtproto.as_ref() else {
+            let _ = self
+                .tg
+                .send_message(chat_id, "请先登录 Telegram 个人账号。", &SendOptions::default())
+                .await;
+            return;
+        };
+        if user.self_user_id().await != Some(self.cfg.tg_owner_id) {
+            let _ = self
+                .tg
+                .send_message(
+                    chat_id,
+                    "请先登录机器人主人的 Telegram 个人账号。",
+                    &SendOptions::default(),
+                )
+                .await;
+            return;
+        }
+
+        let _guard = self.group_create_lock.write().await;
+        let mut protected: std::collections::HashSet<i64> = self
+            .store
+            .protected_group_ids()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if let Ok(bindings) = self.store.list_bindings().await {
+            protected.extend(bindings.into_iter().map(|b| b.tg_chat_id));
+        }
+
+        let dialogs = match user.orphan_dialogs().await {
+            Ok(d) => d,
+            Err(e) => {
+                let html = format!("❌ 扫描孤儿群失败：{}", escape_html(&e.to_string()));
+                let _ = self
+                    .tg
+                    .deliver_rich_card_ref(
+                        chat_id,
+                        &html,
+                        None,
+                        None,
+                        edit_ref,
+                        &SendOptions::default(),
+                        false,
+                    )
+                    .await;
+                return;
+            }
+        };
+
+        let mut orphans: Vec<OrphanEntry> = Vec::new();
+        let mut truncated = false;
+        for (id, archived, title) in dialogs {
+            if id >= 0 || id <= -1_000_000_000_000 || protected.contains(&id) {
+                continue;
+            }
+            if orphans.len() >= 100 {
+                truncated = true;
+                break;
+            }
+            let Ok((ids, creator)) = user.basic_participants(id).await else {
+                continue;
+            };
+            if ids.len() != 2 || !ids.contains(&self.bot_id) || !ids.contains(&self.cfg.tg_owner_id)
+            {
+                continue;
+            }
+            orphans.push(OrphanEntry {
+                chat_id: id,
+                title,
+                archived,
+                is_owner_creator: creator == Some(self.cfg.tg_owner_id),
+            });
+        }
+        drop(_guard);
+
+        if orphans.is_empty() {
+            let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
+                "重新扫描",
+                "orp:rescan",
+            )]);
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(
+                    chat_id,
+                    "✅ 未发现未绑定的双人孤儿群。",
+                    None,
+                    None,
+                    edit_ref,
+                    &SendOptions {
+                        reply_markup: Some(kb),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await;
+            return;
+        }
+
+        let token = {
+            let mut inter = self.interactions.lock().await;
+            let now = std::time::Instant::now();
+            inter
+                .orphan_sessions
+                .retain(|_, s| now.duration_since(s.created).as_secs() < 600);
+            let tok = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+            inter.orphan_sessions.insert(
+                tok.clone(),
+                OrphanScanSession {
+                    orphans: orphans.clone(),
+                    created: now,
+                },
+            );
+            tok
+        };
+
+        let unarchived_count = orphans.iter().filter(|o| !o.archived).count();
+        let deletable_count = orphans.iter().filter(|o| o.is_owner_creator).count();
+        let mut lines = vec![
+            format!("<b>🧹 扫描到 {} 个未绑定双人孤儿群</b>", orphans.len()),
+            String::new(),
+            "安全筛选条件：未在绑定表、非管理话题群、普通群、且实时校验群成员<b>严格为 2 人（仅你和当前 Bot）</b>。".to_string(),
+            format!(
+                "状态统计：主列表未归档 <b>{}</b> 个 · 已归档 <b>{}</b> 个 · 可安全清理（你是群主）<b>{}</b> 个",
+                unarchived_count,
+                orphans.len() - unarchived_count,
+                deletable_count
+            ),
+        ];
+        if truncated {
+            lines.push("⚠️ 候选群数量较多，本次仅展示前 100 个已实时校验的结果。".to_string());
+        }
+        lines.push(String::new());
+        for item in orphans.iter().take(20) {
+            let mut flags = Vec::new();
+            if item.archived {
+                flags.push("已归档");
+            }
+            if !item.is_owner_creator {
+                flags.push("非群主-不可删除");
+            }
+            let tag = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", flags.join(" · "))
+            };
+            lines.push(format!(
+                "• <b>{}</b> (<code>{}</code>){tag}",
+                escape_html(&item.title),
+                item.chat_id
+            ));
+        }
+        if orphans.len() > 20 {
+            lines.push(format!("…及其他 <b>{}</b> 个群", orphans.len() - 20));
+        }
+        lines.push(String::new());
+        lines.push(
+            "⚠️ 提示：选择「清理并删除」会进入二次确认，确认后将永久解散群组并删除聊天记录；如只想收起，可先点「仅归档」。".to_string(),
+        );
+
+        let mut kb_rows = Vec::new();
+        if unarchived_count > 0 {
+            kb_rows.push(vec![
+                InlineButton::callback(
+                    format!("📦 仅归档未归档的 {unarchived_count} 个群（不删记录）"),
+                    format!("orp:arc:{token}"),
+                )
+                .with_style("primary"),
+            ]);
+        }
+        if deletable_count > 0 {
+            kb_rows.push(vec![
+                InlineButton::callback(
+                    format!("🗑 清理并删除这 {deletable_count} 个孤儿群…"),
+                    format!("orp:ask:{token}"),
+                )
+                .with_style("danger"),
+            ]);
+        }
+        kb_rows.push(vec![
+            InlineButton::callback("🔄 重新扫描", "orp:rescan"),
+            InlineButton::callback("取消", format!("orp:cancel:{token}")),
+        ]);
+        let html = lines.join("\n");
+        let _ = self
+            .tg
+            .deliver_rich_card_ref(
+                chat_id,
+                &html,
+                None,
+                None,
+                edit_ref,
+                &SendOptions {
+                    reply_markup: Some(InlineKeyboardMarkup { rows: kb_rows }),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await;
+    }
+
+    pub(crate) async fn handle_orphans_callback(&self, cb: &TgCallbackQuery, data: &str) {
+        let Some(m) = cb.message.as_ref() else {
+            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            return;
+        };
+        if cb.from.id != self.cfg.tg_owner_id {
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("仅机器人主人可操作。"), true)
+                .await;
+            return;
+        }
+        let card_ref = m.card_ref(Some(cb.from.id));
+        let mut parts = data.split(':');
+        let _prefix = parts.next();
+        let action = parts.next().unwrap_or("");
+        let token = parts.next().unwrap_or("");
+
+        if action == "cancel" {
+            if !token.is_empty() {
+                self.interactions.lock().await.orphan_sessions.remove(token);
+            }
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(
+                    m.chat.id,
+                    "已取消孤儿群操作，未删除任何群组或聊天记录。",
+                    None,
+                    None,
+                    Some(&card_ref),
+                    &SendOptions::default(),
+                    false,
+                )
+                .await;
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("已取消"), false)
+                .await;
+            return;
+        }
+
+        if action == "rescan" {
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("正在重新扫描…"), false)
+                .await;
+            self.show_orphans_card(m.chat.id, Some(&card_ref)).await;
+            return;
+        }
+
+        let Some(user) = self.user_mtproto.as_ref() else {
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("请先登录 Telegram 个人账号。"), true)
+                .await;
+            return;
+        };
+
+        let session = {
+            let mut inter = self.interactions.lock().await;
+            let now = std::time::Instant::now();
+            inter
+                .orphan_sessions
+                .retain(|_, s| now.duration_since(s.created).as_secs() < 600);
+            if action == "del" {
+                inter.orphan_sessions.remove(token)
+            } else {
+                inter.orphan_sessions.get(token).cloned()
+            }
+        };
+        let Some(session) = session else {
+            let _ = self
+                .tg
+                .answer_callback_query(
+                    &cb.id,
+                    Some("操作已过期或已执行，请重新发送 /orphans 扫描。"),
+                    true,
+                )
+                .await;
+            return;
+        };
+
+        if action == "arc" {
+            let targets: Vec<i64> = session
+                .orphans
+                .iter()
+                .filter(|o| !o.archived)
+                .map(|o| o.chat_id)
+                .collect();
+            if targets.is_empty() {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("没有需要归档的孤儿群。"), false)
+                    .await;
+                return;
+            }
+            let _ = self
+                .tg
+                .answer_callback_query(
+                    &cb.id,
+                    Some(&format!("正在归档 {} 个孤儿群…", targets.len())),
+                    false,
+                )
+                .await;
+            let mut archived = 0usize;
+            let mut skipped = 0usize;
+            for cid in targets {
+                if user.archive_chats(&[cid], true).await.is_ok() {
+                    archived += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+            let mut lines = vec![
+                "<b>📦 孤儿群归档完成</b>".to_string(),
+                format!("• 已归档：<b>{archived}</b> 个（保留全部聊天记录）"),
+            ];
+            if skipped > 0 {
+                lines.push(format!("• 已跳过：<b>{skipped}</b> 个"));
+            }
+            let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
+                "🔄 重新扫描",
+                "orp:rescan",
+            )]);
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(
+                    m.chat.id,
+                    &lines.join("\n"),
+                    None,
+                    None,
+                    Some(&card_ref),
+                    &SendOptions {
+                        reply_markup: Some(kb),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await;
+            return;
+        }
+
+        if action == "ask" {
+            let deletable: Vec<&OrphanEntry> = session
+                .orphans
+                .iter()
+                .filter(|o| o.is_owner_creator)
+                .collect();
+            if deletable.is_empty() {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("没有可由你作为群主删除的孤儿群。"), true)
+                    .await;
+                return;
+            }
+            let mut lines = vec![
+                format!(
+                    "<b>⚠️ 危险操作警告：即将永久解散并删除 {} 个孤儿群</b>",
+                    deletable.len()
+                ),
+                String::new(),
+                "• <b>会永久删除这些 Telegram 群组及其全部 Telegram 聊天记录，无法恢复！</b>".to_string(),
+                "• 不会影响微信侧群聊或联系人，也不会触碰任何当前已绑定的群。".to_string(),
+                "• 删除前会再次逐群实时校验：仍未绑定、群成员<b>严格为 2 人（仅你和当前 Bot）</b>、且你是群主；任一条件不符会自动跳过。".to_string(),
+                String::new(),
+                format!("<b>待删除列表（共 {} 个）：</b>", deletable.len()),
+            ];
+            for item in deletable.iter().take(20) {
+                let tag = if item.archived { " [已归档]" } else { "" };
+                lines.push(format!(
+                    "• <b>{}</b> (<code>{}</code>){tag}",
+                    escape_html(&item.title),
+                    item.chat_id
+                ));
+            }
+            if deletable.len() > 20 {
+                lines.push(format!("…及其他 <b>{}</b> 个群", deletable.len() - 20));
+            }
+            let kb = InlineKeyboardMarkup {
+                rows: vec![
+                    vec![
+                        InlineButton::callback(
+                            format!("⚠️ 确认永久删除这 {} 个群", deletable.len()),
+                            format!("orp:del:{token}"),
+                        )
+                        .with_style("danger"),
+                    ],
+                    vec![InlineButton::callback(
+                        "返回 / 取消",
+                        format!("orp:cancel:{token}"),
+                    )],
+                ],
+            };
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(
+                    m.chat.id,
+                    &lines.join("\n"),
+                    None,
+                    None,
+                    Some(&card_ref),
+                    &SendOptions {
+                        reply_markup: Some(kb),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await;
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("请仔细核对列表后再确认删除"), false)
+                .await;
+            return;
+        }
+
+        if action == "del" {
+            let deletable: Vec<OrphanEntry> = session
+                .orphans
+                .into_iter()
+                .filter(|o| o.is_owner_creator)
+                .collect();
+            if deletable.is_empty() {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("没有可删除的孤儿群。"), false)
+                    .await;
+                return;
+            }
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("开始二次校验并清理…"), false)
+                .await;
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(
+                    m.chat.id,
+                    &format!(
+                        "⏳ 正在二次校验并永久清理 <b>{}</b> 个双人孤儿群，请稍候…",
+                        deletable.len()
+                    ),
+                    None,
+                    None,
+                    Some(&card_ref),
+                    &SendOptions::default(),
+                    false,
+                )
+                .await;
+
+            let _guard = self.group_create_lock.write().await;
+            let protected: std::collections::HashSet<i64> = self
+                .store
+                .protected_group_ids()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let mut deleted = 0usize;
+            let mut skipped = 0usize;
+            let mut failed = 0usize;
+            for item in deletable {
+                let still_unbound = !protected.contains(&item.chat_id)
+                    && matches!(
+                        self.store.get_binding_by_tg(item.chat_id, None).await,
+                        Ok(None)
+                    );
+                if !still_unbound {
+                    skipped += 1;
+                    continue;
+                }
+                let Ok((ids, creator)) = user.basic_participants(item.chat_id).await else {
+                    skipped += 1;
+                    continue;
+                };
+                if ids.len() != 2
+                    || !ids.contains(&self.bot_id)
+                    || !ids.contains(&self.cfg.tg_owner_id)
+                    || creator != Some(self.cfg.tg_owner_id)
+                {
+                    skipped += 1;
+                    continue;
+                }
+                if user.delete_or_quit_group(item.chat_id).await.is_ok() {
+                    deleted += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            drop(_guard);
+
+            let mut lines = vec![
+                "<b>🧹 孤儿群清理完成</b>".to_string(),
+                format!("• 已永久解散并删除：<b>{deleted}</b> 个"),
+            ];
+            if skipped > 0 {
+                lines.push(format!("• 安全跳过（二次校验未通过）：<b>{skipped}</b> 个"));
+            }
+            if failed > 0 {
+                lines.push(format!("• 删除失败：<b>{failed}</b> 个"));
+            }
+            let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
+                "🔄 重新扫描",
+                "orp:rescan",
+            )]);
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(
+                    m.chat.id,
+                    &lines.join("\n"),
+                    None,
+                    None,
+                    Some(&card_ref),
+                    &SendOptions {
+                        reply_markup: Some(kb),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await;
+            return;
+        }
+
+        let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
     }
 }
