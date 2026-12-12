@@ -212,11 +212,24 @@ impl WechatPadClient {
         ))
     }
 
+    #[allow(dead_code)]
     pub(super) async fn require_admin(&self, account: &str, room: &str) -> Result<()> {
-        ensure!(
-            self.get_chatroom_meta(account, room).await?.is_admin,
-            "仅微信群主或管理员可以修改群名和群公告"
-        );
+        self.require_admin_with_fallback(account, room, None).await
+    }
+
+    /// Checks live group admin/owner status, falling back to `cached_owner` ONLY when WeChat's
+    /// live `ChatRoomOwner` is empty (`v6:WechatGroupManageService.ts:221-224`).
+    pub(super) async fn require_admin_with_fallback(
+        &self,
+        account: &str,
+        room: &str,
+        cached_owner: Option<&str>,
+    ) -> Result<()> {
+        let meta = self.get_chatroom_meta(account, room).await?;
+        let allowed = meta.is_admin
+            || (meta.owner_wxid.trim().is_empty()
+                && cached_owner.map(str::trim) == Some(account));
+        ensure!(allowed, "仅微信群主或管理员可以修改群名和群公告");
         Ok(())
     }
 

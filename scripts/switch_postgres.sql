@@ -60,7 +60,7 @@ BEGIN
     OR (key LIKE 'telegram-inflight-v1:%' AND value::text IS DISTINCT FROM '{}')
     OR (key LIKE 'rp-state:%' AND value LIKE '%"state":"opening"%'))
     OR EXISTS(SELECT 1 FROM public.outbox WHERE state NOT IN ('sent','failed','unknown','cancelled','skipped'))
-    OR EXISTS(SELECT 1 FROM wechat2tg_rs.rs_outbox WHERE status NOT IN ('sent','failed','unknown','cancelled'))
+    OR (s.target='v6' AND EXISTS(SELECT 1 FROM wechat2tg_rs.rs_outbox WHERE status NOT IN ('sent','failed','unknown','cancelled')))
     OR EXISTS(SELECT 1 FROM public.inbox WHERE status='sending' OR revokestatus='revoking')
     THEN RAISE EXCEPTION 'account mismatch, signed out session or in-flight work'; END IF;
   IF to_regclass('public.red_packets') IS NOT NULL THEN
@@ -128,7 +128,12 @@ BEGIN
       SELECT wxid,chat,topic,title,room,enabled,others,now_sec FROM chosen
       ON CONFLICT(wxid) DO UPDATE SET title=excluded.title,is_room=excluded.is_room,
       enabled=excluded.enabled,forward_others=excluded.forward_others;
-    DELETE FROM wechat2tg_rs.app_kv WHERE key LIKE 'forum:%' OR key LIKE 'active-topic:%' OR key='official_forum_chat_id';
+    UPDATE wechat2tg_rs.rs_outbox SET status='cancelled' WHERE status IN ('pending','sending');
+    DELETE FROM wechat2tg_rs.app_kv
+      WHERE key LIKE 'forum:%' OR key LIKE 'active-topic:%' OR key='official_forum_chat_id'
+         OR key LIKE 'rp-state:%' OR key LIKE 'prefer-standalone:%'
+         OR key LIKE 'moments-daily:%' OR key LIKE 'moments:%'
+         OR key LIKE 'moments-imported:%' OR key LIKE 'moments-cursor:%' OR key LIKE 'moments-daily-cursor:%';
     INSERT INTO wechat2tg_rs.app_kv(key,value,updated_at)
       SELECT 'forum:'||category,"chatId"::text,now_sec FROM public.chat_forum
         WHERE "creationStatus"='ready' AND "chatId"<0 UNION ALL
@@ -309,6 +314,75 @@ BEGIN
         xml = NULL,
         updatedat = EXCLUDED.updatedat
       WHERE public.red_packets.state NOT IN ('received');
+    END IF;
+    -- Export Rust `app_kv` Moments daily switches & post archives back to `public.moments_*`.
+    IF EXISTS (SELECT 1 FROM wechat2tg_rs.app_kv WHERE key LIKE 'moments-daily:%' OR key LIKE 'moments:%') THEN
+      CREATE TABLE IF NOT EXISTS public.moments_contacts (
+        scope text NOT NULL,
+        target text NOT NULL,
+        name text NOT NULL,
+        enabled integer NOT NULL,
+        PRIMARY KEY (scope, target)
+      );
+      CREATE TABLE IF NOT EXISTS public.moments_posts (
+        scope text NOT NULL,
+        target text NOT NULL,
+        id text NOT NULL,
+        published bigint NOT NULL,
+        post text NOT NULL,
+        images text NOT NULL,
+        bytes bigint NOT NULL DEFAULT 0,
+        PRIMARY KEY (scope, target, id)
+      );
+      CREATE TABLE IF NOT EXISTS public.moments_daily (
+        scope text NOT NULL,
+        target text NOT NULL,
+        last_attempt bigint NOT NULL,
+        PRIMARY KEY (scope, target)
+      );
+      INSERT INTO public.moments_contacts (scope, target, name, enabled)
+      SELECT
+        s.owner::text || ':' || split_part(k.key, ':', 2),
+        split_part(k.key, ':', 3),
+        split_part(k.key, ':', 3),
+        CASE WHEN k.value = 'true' THEN 1 ELSE 0 END
+      FROM wechat2tg_rs.app_kv k
+      WHERE k.key LIKE 'moments-daily:%'
+        AND split_part(k.key, ':', 2) <> ''
+        AND split_part(k.key, ':', 3) <> ''
+      ON CONFLICT (scope, target) DO UPDATE SET enabled = EXCLUDED.enabled;
+      INSERT INTO public.moments_contacts (scope, target, name, enabled)
+      SELECT DISTINCT
+        s.owner::text || ':' || split_part(k.key, ':', 2),
+        split_part(k.key, ':', 3),
+        split_part(k.key, ':', 3),
+        0
+      FROM wechat2tg_rs.app_kv k
+      WHERE k.key LIKE 'moments:%'
+        AND split_part(k.key, ':', 2) <> ''
+        AND split_part(k.key, ':', 3) <> ''
+      ON CONFLICT (scope, target) DO NOTHING;
+      INSERT INTO public.moments_posts (scope, target, id, published, post, images, bytes)
+      SELECT
+        s.owner::text || ':' || split_part(k.key, ':', 2),
+        split_part(k.key, ':', 3),
+        e.key,
+        CASE WHEN (e.value->>'time') ~ '^[0-9]+$' THEN (e.value->>'time')::bigint
+             WHEN (e.value->>'createTime') ~ '^[0-9]+$' THEN (e.value->>'createTime')::bigint
+             WHEN (e.value->>'published') ~ '^[0-9]+$' THEN (e.value->>'published')::bigint
+             ELSE 0 END,
+        e.value::text,
+        '[]',
+        0
+      FROM wechat2tg_rs.app_kv k
+      CROSS JOIN LATERAL jsonb_each(CASE WHEN k.value LIKE '{%' THEN k.value::jsonb ELSE '{}'::jsonb END) AS e(key, value)
+      WHERE k.key LIKE 'moments:%'
+        AND split_part(k.key, ':', 2) <> ''
+        AND split_part(k.key, ':', 3) <> ''
+        AND e.key <> ''
+      ON CONFLICT (scope, target, id) DO UPDATE SET
+        published = CASE WHEN EXCLUDED.published > 0 THEN EXCLUDED.published ELSE public.moments_posts.published END,
+        post = EXCLUDED.post;
     END IF;
   END IF;
   IF EXISTS(SELECT 1 FROM route_diff) THEN RAISE EXCEPTION 'route validation failed; affected forum must be configured in v6'; END IF;

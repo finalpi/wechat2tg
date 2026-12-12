@@ -64,6 +64,12 @@ UPDATE public.configuration SET "forumTopicsMode"='official_only';
 INSERT INTO public.official_account_forum VALUES (-100123456);
 INSERT INTO wechat2tg_rs.bindings VALUES ('gh_new_official',-100123456,42,'New Official',false,true,false,1700000001);
 INSERT INTO wechat2tg_rs.app_kv VALUES ('active-topic:gh_new_official','official',1700000001) ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+-- P0-2: RS moments KV must export to `public.moments_contacts` / `public.moments_posts` on `rs -> v6`.
+INSERT INTO wechat2tg_rs.app_kv VALUES
+  ('moments-daily:account:wx_friend', 'true', 1700000002),
+  ('moments:account:wx_friend', '{"100":{"id":100,"time":1700000000,"text":"hello moments"}}', 1700000002),
+  ('rp-state:wx_friend:1001', '{"status":"unknown","updatedAt":1700000000}', 1700000000)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value;
 \set target v6
 \ir switch_postgres.sql
 DO $$ BEGIN
@@ -72,5 +78,24 @@ DO $$ BEGIN
  END IF;
  IF (SELECT "threadId" FROM public.chat_topic WHERE "wxId"='gh_new_official') IS DISTINCT FROM 42 THEN
    RAISE EXCEPTION 'new official topic lost on rs -> v6 rollback';
+ END IF;
+ IF (SELECT count(*) FROM public.moments_contacts WHERE scope='88:account' AND target='wx_friend' AND enabled=1) <> 1 THEN
+   RAISE EXCEPTION 'moments_contacts not exported on rs -> v6';
+ END IF;
+ IF (SELECT count(*) FROM public.moments_posts WHERE scope='88:account' AND target='wx_friend' AND id='100' AND published=1700000000) <> 1 THEN
+   RAISE EXCEPTION 'moments_posts not exported on rs -> v6';
+ END IF;
+END $$;
+
+-- P0-1: Switching `v6 -> rs` must cancel stale `rs_outbox` (`pending`/`sending`) and purge stale `rp-state:*`.
+INSERT INTO wechat2tg_rs.rs_outbox VALUES ('pending'), ('sending'), ('sent');
+\set target rs
+\ir switch_postgres.sql
+DO $$ BEGIN
+ IF (SELECT count(*) FROM wechat2tg_rs.rs_outbox WHERE status IN ('pending','sending')) <> 0 THEN
+   RAISE EXCEPTION 'stale rs_outbox rows not cancelled on v6 -> rs';
+ END IF;
+ IF (SELECT count(*) FROM wechat2tg_rs.app_kv WHERE key LIKE 'rp-state:%') <> 0 THEN
+   RAISE EXCEPTION 'stale rp-state kv not purged on v6 -> rs';
  END IF;
 END $$;

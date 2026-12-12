@@ -84,7 +84,7 @@ fn identity(
         .into_iter()
         .find(|s| !s.is_empty())
         .unwrap_or_default();
-    let best = [alias, member, name, topic]
+    let best = [alias, member, name]
         .into_iter()
         .find(|s| !s.is_empty() && (sender_id.is_empty() || *s != sender_id))
         .or_else(|| {

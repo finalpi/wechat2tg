@@ -415,11 +415,14 @@ impl Bridge {
                 && s.trim() != nickname
                 && s.trim() != remark
         }) {
-            let lbl = if en { "Bound Name" } else { "绑定名称" };
+            let lbl = if en { "Binding name" } else { "绑定名称" };
             rows.push(RichTableRow::plain(lbl, bn.trim()));
             field_lines.push(format!("{lbl}：{}", escape_html(bn.trim())));
         }
-        if !nickname.is_empty() && nickname != title {
+        if !nickname.is_empty()
+            && nickname != title
+            && group_nickname.map(str::trim) != Some(nickname.as_str())
+        {
             let lbl = if en { "Nickname" } else { "昵称" };
             rows.push(RichTableRow::plain(lbl, &nickname));
             field_lines.push(format!("{lbl}：{}", escape_html(&nickname)));
@@ -1253,7 +1256,8 @@ impl Bridge {
         }
         if mig_running {
             kb_rows.push(vec![
-                InlineButton::callback("⏹ 停止批量迁移", "fm:cancel").with_style("danger"),
+                InlineButton::callback("刷新进度", "fm:refresh"),
+                InlineButton::callback("暂停迁移", "fm:cancel").with_style("danger"),
             ]);
         } else {
             if effective_mode != "off" && legacy_count > 0 {
@@ -1273,16 +1277,16 @@ impl Bridge {
                 }
                 kb_rows.push(vec![t2g]);
             }
+            let mut done_btn = InlineButton::callback("完成", "fm:close");
+            if effective_mode == "off" && topic_count == 0 {
+                done_btn = done_btn.with_style("primary");
+            }
+            kb_rows.push(vec![
+                InlineButton::callback("预览迁移", "fm:preview"),
+                InlineButton::callback("刷新状态", "fm:refresh"),
+                done_btn,
+            ]);
         }
-        let mut done_btn = InlineButton::callback("完成", "fm:close");
-        if effective_mode == "off" && topic_count == 0 {
-            done_btn = done_btn.with_style("primary");
-        }
-        kb_rows.push(vec![
-            InlineButton::callback("预览迁移", "fm:preview"),
-            InlineButton::callback("刷新状态", "fm:refresh"),
-            done_btn,
-        ]);
         (html, rich_html, InlineKeyboardMarkup { rows: kb_rows })
     }
 
@@ -2376,10 +2380,15 @@ impl Bridge {
                 .ok()
                 .flatten();
             let is_cached_owner = cached_owner.as_deref() == Some(self_wxid.as_str());
-            let is_admin = live.as_ref().is_some_and(|m| m.is_admin) || is_cached_owner;
+            let live_owner_known = live
+                .as_ref()
+                .is_some_and(|m| !m.owner_wxid.trim().is_empty());
+            let is_admin = live.as_ref().is_some_and(|m| m.is_admin)
+                || (!live_owner_known && is_cached_owner);
             let role = match live.as_ref() {
                 Some(m) if m.owner_wxid == self_wxid => "群主",
                 Some(m) if m.is_admin => "群管理员",
+                Some(m) if m.owner_wxid.trim().is_empty() && is_cached_owner => "群主",
                 None if is_cached_owner => "群主",
                 _ => "普通成员",
             };
@@ -2757,7 +2766,6 @@ impl Bridge {
             .take(PAGE_SIZE)
             .collect();
 
-        let mut rows_table: Vec<RichTableRow> = Vec::new();
         let mut html_lines = vec![
             "<b>黑名单管理</b>".to_string(),
             format!(
@@ -2816,19 +2824,6 @@ impl Bridge {
                     item.name.as_str()
                 };
                 let note_trimmed = item.note.trim();
-                let value_html = if note_trimmed.is_empty() {
-                    format!("<code>{}</code>", escape_html(&item.wxid))
-                } else {
-                    format!(
-                        "<code>{}</code> · {}",
-                        escape_html(&item.wxid),
-                        escape_html(&note_trimmed.chars().take(18).collect::<String>())
-                    )
-                };
-                rows_table.push(RichTableRow::raw(
-                    format!("{tag} {label}"),
-                    value_html,
-                ));
                 let tok = inter.register_blacklist_target(&item.wxid);
                 let btn_label = if note_trimmed.is_empty() {
                     format!("{tag} {}", label.chars().take(24).collect::<String>())
@@ -2893,13 +2888,20 @@ impl Bridge {
         } else {
             "点击条目查看详情或移出黑名单，或使用下方按钮添加 / 搜索。"
         };
-        let rich_html = build_rich_table_card_html(
-            &rows_table,
-            Some("黑名单管理"),
-            Some(&subtitle),
-            Some(footer),
-            None,
-        );
+        let mut rich_blocks = vec![
+            "<h4><b>黑名单管理</b></h4>".to_string(),
+            format!("<footer>{}</footer>", escape_html(&subtitle)),
+        ];
+        if !view.query.trim().is_empty() {
+            rich_blocks.push(format!(
+                "<p>当前搜索：<code>{}</code>（命中 {} 项）</p>",
+                escape_html(view.query.trim()),
+                total
+            ));
+        }
+        rich_blocks.push("<hr/>".to_string());
+        rich_blocks.push(format!("<footer>{}</footer>", escape_html(footer)));
+        let rich_html = rich_blocks.join("\n");
         let html = html_lines.join("\n");
         let compat = self.compatible_display(chat_id).await || !self.cfg.rich_messages_enabled;
         let _ = self
@@ -2908,6 +2910,109 @@ impl Bridge {
                 chat_id,
                 &html,
                 Some(&rich_html),
+                None,
+                edit_msg_id,
+                &SendOptions {
+                    topic_id,
+                    reply_markup: Some(InlineKeyboardMarkup { rows: kb_rows }),
+                    ..Default::default()
+                },
+                compat,
+            )
+            .await;
+    }
+
+    pub(crate) async fn show_blacklist_candidate_picker(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        sess_tok: &str,
+        page: usize,
+        edit_msg_id: Option<i64>,
+    ) {
+        const PAGE_SIZE: usize = 8;
+        let snapshot = {
+            let mut inter = self.interactions.lock().await;
+            inter
+                .blacklist_pick_sessions
+                .retain(|_, s| s.created.elapsed() < std::time::Duration::from_secs(600));
+            inter.blacklist_pick_sessions.get(sess_tok).cloned()
+        };
+        let Some(sess) = snapshot else {
+            self.show_blacklist_card(chat_id, topic_id, edit_msg_id)
+                .await;
+            return;
+        };
+        let total = sess.candidates.len();
+        let total_pages = total.div_ceil(PAGE_SIZE).max(1);
+        let cur_page = page.clamp(1, total_pages);
+        let start = (cur_page - 1) * PAGE_SIZE;
+        let slice = &sess.candidates[start..total.min(start + PAGE_SIZE)];
+        let mut kb_rows: Vec<Vec<InlineButton>> = {
+            let mut inter = self.interactions.lock().await;
+            slice
+                .iter()
+                .map(|(id, name, kind)| {
+                    let tag = match kind {
+                        1 => "[群]",
+                        2 => "[公]",
+                        _ => "[友]",
+                    };
+                    let tok = inter.register_blacklist_target(id);
+                    if !sess.note.is_empty() {
+                        inter
+                            .blacklist_pick_notes
+                            .insert(tok.clone(), sess.note.clone());
+                    }
+                    vec![InlineButton::callback(
+                        format!(
+                            "➕ {tag} {}",
+                            name.chars().take(20).collect::<String>()
+                        ),
+                        format!("bl:addpick:{tok}"),
+                    )]
+                })
+                .collect()
+        };
+        if total_pages > 1 {
+            let mut nav = Vec::new();
+            if cur_page > 1 {
+                nav.push(InlineButton::callback(
+                    "‹ 上一页",
+                    format!("bl:addpage:{sess_tok}:{}", cur_page - 1),
+                ));
+            }
+            nav.push(InlineButton::callback(
+                format!("{cur_page}/{total_pages}"),
+                "bl:noop",
+            ));
+            if cur_page < total_pages {
+                nav.push(InlineButton::callback(
+                    "下一页 ›",
+                    format!("bl:addpage:{sess_tok}:{}", cur_page + 1),
+                ));
+            }
+            kb_rows.push(nav);
+        }
+        if sess.include_research {
+            kb_rows.push(vec![
+                InlineButton::callback("重新搜索", "bl:add"),
+                InlineButton::callback("‹ 返回列表", "bl:list"),
+            ]);
+        } else {
+            kb_rows.push(vec![InlineButton::callback("‹ 返回列表", "bl:list")]);
+        }
+        let html = format!(
+            "<b>选择要拉黑的会话</b>\n\n关键词：<code>{}</code>（共 {total} 项）\n点击下方候选条目确认加入黑名单：",
+            escape_html(&sess.query)
+        );
+        let compat = self.compatible_display(chat_id).await || !self.cfg.rich_messages_enabled;
+        let _ = self
+            .tg
+            .deliver_rich_card(
+                chat_id,
+                &html,
+                None,
                 None,
                 edit_msg_id,
                 &SendOptions {
@@ -3573,9 +3678,27 @@ impl Bridge {
                 return;
             };
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            let entry = self
+                .store
+                .list_blacklist()
+                .await
+                .ok()
+                .and_then(|list| list.into_iter().find(|e| e.wxid == wxid));
+            let display_name = entry
+                .as_ref()
+                .map(|e| e.name.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&wxid);
+            let cur_note = entry
+                .as_ref()
+                .map(|e| e.note.trim())
+                .filter(|s| !s.is_empty())
+                .map(escape_html)
+                .unwrap_or_else(|| "无".to_string());
             let html = format!(
-                "<b>✏️ 编辑黑名单备注</b>\n\n目标：<code>{}</code>\n请直接发送新备注（发送 <code>-</code> 清空，发送 <code>/cancel</code> 取消）：",
-                escape_html(&wxid)
+                "<b>编辑屏蔽备注</b> · {}\n当前备注：{}\n\n请直接发送新的屏蔽备注（发送 <code>-</code> 可清空备注，发送 <code>/cancel</code> 取消）：",
+                escape_html(display_name),
+                cur_note
             );
             let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
                 "取消",
@@ -3627,9 +3750,21 @@ impl Bridge {
                 return;
             };
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            let entry = self
+                .store
+                .list_blacklist()
+                .await
+                .ok()
+                .and_then(|list| list.into_iter().find(|e| e.wxid == wxid));
+            let cur_name = entry
+                .as_ref()
+                .map(|e| e.name.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&wxid);
             let html = format!(
-                "<b>🏷 编辑黑名单显示名称</b>\n\n目标：<code>{}</code>\n请直接发送新名称（发送 <code>/cancel</code> 取消）：",
-                escape_html(&wxid)
+                "<b>编辑显示名称</b> · <code>{}</code>\n当前名称：{}\n\n请直接发送新的显示名称（发送 <code>/cancel</code> 取消）：",
+                escape_html(&wxid),
+                escape_html(cur_name)
             );
             let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
                 "取消",
@@ -3652,6 +3787,23 @@ impl Bridge {
                     compat,
                 )
                 .await;
+            return;
+        }
+        if let Some(rest_page) = rest.strip_prefix("addpage:") {
+            let Some((sess_tok, page_str)) = rest_page.split_once(':') else {
+                let _ = self.tg.answer_callback_query(&cb.id, Some("分页参数无效"), false).await;
+                return;
+            };
+            let page = page_str.parse::<usize>().unwrap_or(1).max(1);
+            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            self.show_blacklist_candidate_picker(
+                m.chat.id,
+                m.message_thread_id,
+                sess_tok,
+                page,
+                Some(m.message_id),
+            )
+            .await;
             return;
         }
         if rest == "search" || rest == "s" {

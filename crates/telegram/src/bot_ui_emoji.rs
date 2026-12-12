@@ -49,7 +49,14 @@ pub fn strip_bot_ui_emojis(input: &str) -> String {
             i += if chars[i + 1] == '\u{20E3}' { 2 } else { 3 };
             if i < chars.len() && chars[i] == ' ' {
                 let prev = out.chars().last();
-                if prev.is_none() || matches!(prev, Some(' ' | '\n' | '>' | '「' | '(' | '（')) {
+                let next = chars.get(i + 1).copied();
+                if prev.is_none()
+                    || matches!(
+                        prev,
+                        Some(' ' | '\n' | '>' | '「' | '『' | '(' | '（' | '[' | '【')
+                    )
+                    || matches!(next, Some('」' | '』' | ')' | '）' | ']' | '】' | ' '))
+                {
                     i += 1;
                 }
             }
@@ -66,7 +73,14 @@ pub fn strip_bot_ui_emojis(input: &str) -> String {
             // Skip a single following space if stripping left a leading/double space
             if i < chars.len() && chars[i] == ' ' {
                 let prev = out.chars().last();
-                if prev.is_none() || matches!(prev, Some(' ' | '\n' | '>' | '「' | '(' | '（')) {
+                let next = chars.get(i + 1).copied();
+                if prev.is_none()
+                    || matches!(
+                        prev,
+                        Some(' ' | '\n' | '>' | '「' | '『' | '(' | '（' | '[' | '【')
+                    )
+                    || matches!(next, Some('」' | '』' | ')' | '）' | ']' | '】' | ' '))
+                {
                     i += 1;
                 }
             }
@@ -75,11 +89,29 @@ pub fn strip_bot_ui_emojis(input: &str) -> String {
         out.push(ch);
         i += 1;
     }
-    // Trim trailing spaces per line while preserving intentional leading/trailing blank lines.
+    // Collapse duplicate spaces left by emoji removal and trim trailing spaces per line.
     let had_trailing_nl = out.ends_with('\n');
     let mut joined = out
         .lines()
-        .map(str::trim_end)
+        .map(|line| {
+            let mut collapsed = String::with_capacity(line.len());
+            let mut prev_space = false;
+            for c in line.trim_end().chars() {
+                if c == ' ' {
+                    if !prev_space {
+                        collapsed.push(' ');
+                    }
+                    prev_space = true;
+                } else {
+                    if prev_space && matches!(c, '」' | '』' | ')' | '）' | ']' | '】') {
+                        collapsed.pop();
+                    }
+                    collapsed.push(c);
+                    prev_space = false;
+                }
+            }
+            collapsed
+        })
         .collect::<Vec<_>>()
         .join("\n");
     if had_trailing_nl && !joined.ends_with('\n') {
@@ -121,7 +153,7 @@ fn is_entity_name_callback(data: &str) -> bool {
     {
         return true;
     }
-    if data.starts_with("bl:v:") {
+    if data.starts_with("bl:v:") || data.starts_with("bl:addpick:") {
         return true;
     }
     if let Some(rest) = data

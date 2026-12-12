@@ -49,7 +49,17 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybePeerAddr {
 
 pub(crate) fn normalize_mini_app_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.contains("..")
+    {
         return None;
     }
     let url = reqwest::Url::parse(trimmed).ok()?;
@@ -299,13 +309,18 @@ impl WebUiState {
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let key = hash_token(token);
-        let live_owner = self.telegram.as_ref().and_then(|tg| tg.mini_app_owner_id());
+        let live_owner = self
+            .telegram
+            .as_ref()
+            .and_then(|tg| tg.mini_app_owner_id())
+            .filter(|&id| id > 0);
         let verdict = if let Ok(map) = self.mini_app_sessions.read() {
             match map.get(&key) {
                 Some(&(exp, owner)) if exp > now_ms => {
-                    let owner_ok = match live_owner {
-                        Some(live) => owner == Some(live),
-                        None => owner.is_some() || self.telegram.is_none(),
+                    let owner_ok = match (&self.telegram, live_owner) {
+                        (Some(_), Some(live)) => owner == Some(live),
+                        (Some(_), None) => false,
+                        (None, _) => owner.is_none(),
                     };
                     Some(owner_ok)
                 }
@@ -1028,11 +1043,43 @@ async fn handle_list_blacklist(
         let have: std::collections::HashSet<String> =
             existing.into_iter().map(|e| e.wxid).collect();
         let now = Utc::now().timestamp_millis();
+        let official_hints: std::collections::HashSet<String> = state
+            .store
+            .list_kv_prefix("active-topic:")
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                (v.trim() == "official")
+                    .then(|| k.strip_prefix("active-topic:").map(str::to_string))
+                    .flatten()
+            })
+            .collect();
         for b in bindings.into_iter().filter(|b| !b.enabled) {
             if !have.contains(&b.wxid) {
+                let is_official = if b.is_room {
+                    false
+                } else if b.wxid == "app"
+                    || b.wxid.starts_with("gh_")
+                    || b.wxid.ends_with("@app")
+                    || official_hints.contains(&b.wxid)
+                {
+                    true
+                } else if !b.wxid.ends_with("@openim") {
+                    state
+                        .store
+                        .get_contact(&b.wxid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
+                        == Some(true)
+                } else {
+                    false
+                };
                 let kind: i32 = if b.is_room {
                     1
-                } else if b.wxid == "app" {
+                } else if is_official {
                     2
                 } else {
                     0

@@ -138,7 +138,37 @@ async fn config_is_redacted_and_stale_revision_is_rejected() -> Result<()> {
     s.store
         .set_app_setting("ai-api-key", "secret-never-shown")
         .await?;
-    let url = listen(build_router(s)).await?;
+    // Standalone WebUI (`telegram: None`) must reject runtime config writes (`503 runtimeUnavailable`).
+    let standalone_url = listen(build_router(s.clone())).await?;
+    let standalone_snap = client
+        .get(format!("{standalone_url}/api/config"))
+        .bearer_auth("web-test-session-token")
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(standalone_snap["runtimeAvailable"], false);
+    assert_eq!(
+        client
+            .patch(format!("{standalone_url}/api/config"))
+            .bearer_auth("web-test-session-token")
+            .json(&json!({"values":{"aiContextLimit":32},"revision":standalone_snap["revision"]}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Coexist mode with attached Telegram runtime permits runtime config updates & checks revision.
+    let tg: Arc<dyn TelegramBridgePort> = Arc::new(super::tests::MockTgPort);
+    let coexist = WebUiState::new(
+        s.store.clone(),
+        s.wx.clone(),
+        s.auth_token.clone(),
+        None,
+        Some(tg),
+    );
+    let url = listen(build_router(coexist)).await?;
     let get = || {
         client
             .get(format!("{url}/api/config"))
@@ -167,7 +197,12 @@ async fn config_is_redacted_and_stale_revision_is_rejected() -> Result<()> {
 #[tokio::test]
 async fn official_api_rejects_nonofficial_and_ambiguous_names() -> Result<()> {
     let (s, count, c) = setup().await?;
-    for (id, flag) in [("a", 8), ("b", 8), ("gh_private", 0)] {
+    for (id, flag) in [
+        ("gh_alpha1", 8),
+        ("gh_beta2", 8),
+        ("non_gh_verified", 8),
+        ("gh_private", 0),
+    ] {
         s.store
             .upsert_contact(&Contact {
                 wxid: id.into(),
@@ -199,6 +234,10 @@ async fn official_api_rejects_nonofficial_and_ambiguous_names() -> Result<()> {
         (
             json!({"username":"gh_private","message":"hi"}),
             StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({"username":"non_gh_verified","message":"hi"}),
+            StatusCode::BAD_REQUEST,
         ),
     ] {
         assert_eq!(
@@ -724,6 +763,13 @@ async fn mini_app_rejects_previous_owner_and_probe_requires_confirmation() -> Re
     assert!(state.verify_mini_app_session(&session));
     port.0.store(200, Ordering::SeqCst);
     assert!(!state.verify_mini_app_session(&session));
+    // P0-3: When Telegram is attached and live owner is unavailable (<=0), fail closed!
+    port.0.store(0, Ordering::SeqCst);
+    assert!(!state.verify_mini_app_session(&session));
+    assert!(normalize_mini_app_url("https://mini.example/").is_some());
+    assert!(normalize_mini_app_url("https://mini.example/a/..").is_none());
+    assert!(normalize_mini_app_url("https://user@mini.example/").is_none());
+    assert!(normalize_mini_app_url("https://mini.example\\").is_none());
     let url = listen(build_router(state)).await?;
     let auth = "web-test-session-token";
     let status = client

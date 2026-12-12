@@ -20,11 +20,21 @@ pub enum CallbackEvent {
 
 struct CallbackState {
     tx: mpsc::Sender<CallbackEvent>,
+    active_wxid: Option<Arc<tokio::sync::RwLock<Option<String>>>>,
 }
 
 /// Builds the Axum router handling `POST /message/callback/{wxid}`.
 pub fn build_callback_router(tx: mpsc::Sender<CallbackEvent>) -> Router {
-    let state = Arc::new(CallbackState { tx });
+    build_callback_router_with_active(tx, None)
+}
+
+/// Builds the Axum callback router enforcing active-account routing (returning 404 while logged out
+/// or when `{wxid}` does not match the active logged-in WeChat account, matching `v6:wx2tg-puppet`).
+pub fn build_callback_router_with_active(
+    tx: mpsc::Sender<CallbackEvent>,
+    active_wxid: Option<Arc<tokio::sync::RwLock<Option<String>>>>,
+) -> Router {
+    let state = Arc::new(CallbackState { tx, active_wxid });
     Router::new()
         .route("/message/callback/{wxid}", post(handle_callback))
         .layer(DefaultBodyLimit::max(MAX_CALLBACK_BYTES))
@@ -36,7 +46,15 @@ pub async fn run_callback_server(
     bind_addr: SocketAddr,
     tx: mpsc::Sender<CallbackEvent>,
 ) -> Result<()> {
-    let app = build_callback_router(tx);
+    run_callback_server_with_active(bind_addr, tx, None).await
+}
+
+pub async fn run_callback_server_with_active(
+    bind_addr: SocketAddr,
+    tx: mpsc::Sender<CallbackEvent>,
+    active_wxid: Option<Arc<tokio::sync::RwLock<Option<String>>>>,
+) -> Result<()> {
+    let app = build_callback_router_with_active(tx, active_wxid);
 
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     tracing::info!("WeChat callback server listening on http://{bind_addr}/message/callback/{{wxid}}");
@@ -49,6 +67,12 @@ async fn handle_callback(
     Path(wxid): Path<String>,
     body: Bytes,
 ) -> StatusCode {
+    if let Some(ref active_lock) = state.active_wxid {
+        let active = active_lock.read().await;
+        if active.as_deref() != Some(wxid.as_str()) {
+            return StatusCode::NOT_FOUND;
+        }
+    }
     let text = String::from_utf8_lossy(&body);
     let trimmed = text.trim();
 

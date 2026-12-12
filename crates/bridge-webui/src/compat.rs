@@ -113,7 +113,7 @@ pub async fn v6_setting(store: &dyn BridgeStore, key: &str) -> Result<Option<Str
         .unwrap_or(key);
     store.get_app_setting(alias).await
 }
-async fn display_identity(store: &dyn BridgeStore) -> Result<Option<(i64, i64)>> {
+pub(crate) async fn display_identity(store: &dyn BridgeStore) -> Result<Option<(i64, i64)>> {
     let cfg = store.get_v6_bot_config().await?.unwrap_or_default();
     let bot = std::env::var("BOT_TOKEN")
         .ok()
@@ -317,6 +317,11 @@ pub(crate) fn read_env(key: &str) -> Option<String> {
         "AUTO_CREATE_GROUPS" => "AUTO_CREATE_GROUP",
         "WX_PROXY_HOST" => "WX_PROXY_IP",
         "WX_PROXY_USERNAME" => "WX_PROXY_USER",
+        "PROXY_PROTOCOL" => "PROTOCOL",
+        "PROXY_HOST" => "HOST",
+        "PROXY_PORT" => "PORT",
+        "PROXY_USERNAME" => "USERNAME",
+        "PROXY_PASSWORD" => "PASSWORD",
         _ => key,
     };
     [alias, key]

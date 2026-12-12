@@ -306,7 +306,8 @@ async fn handle_emoji_probe(
                 return internal_err(e);
             }
         } else {
-            return error(StatusCode::BAD_GATEWAY, "emojiProbeFailed");
+            // Match `v6:TelegramEmojiProbe.ts:41-68`: record failure + retryAfter cooldown and return HTTP 200 snapshot.
+            *slot = Some((now, None));
         }
     }
     handle_emoji_capability(State(state), headers, Query(auth)).await
@@ -396,12 +397,12 @@ async fn handle_emoji_capability(
         .as_ref()
         .and_then(|tg| tg.mini_app_owner_id())
         .and_then(|id| policy.chats.get(&id.to_string()).cloned())
-        .or(
-            crate::v6_setting(state.store.as_ref(), "TELEGRAM_DISPLAY_MODE")
-                .await
+        .or_else(|| {
+            std::env::var("TELEGRAM_DISPLAY_MODE")
                 .ok()
-                .flatten(),
-        )
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or(policy.global);
     let mode = if raw_mode == "inherit" || raw_mode.trim().is_empty() {
         "auto".to_string()
@@ -532,9 +533,20 @@ pub(crate) async fn handle_v6_contacts(
     let mut name_map: HashMap<String, (String, String)> = HashMap::new();
     let mut verify_flag_map: HashMap<String, Option<i32>> = HashMap::new();
     let mut avatar_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut aliases_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut push_alias = |wxid: &str, candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            let list = aliases_map.entry(wxid.to_string()).or_default();
+            if !list.iter().any(|s| s == trimmed) {
+                list.push(trimmed.to_string());
+            }
+        }
+    };
     if let Ok(bindings) = state.store.list_bindings().await {
         for b in bindings {
             if !b.title.trim().is_empty() {
+                push_alias(&b.wxid, &b.title);
                 name_map.insert(b.wxid, (b.title.clone(), b.title));
             }
         }
@@ -545,6 +557,10 @@ pub(crate) async fn handle_v6_contacts(
             if !c.avatar_url.trim().is_empty() {
                 avatar_set.insert(c.wxid.clone());
             }
+            push_alias(&c.wxid, c.display_name());
+            push_alias(&c.wxid, &c.nickname);
+            push_alias(&c.wxid, &c.remark);
+            push_alias(&c.wxid, &c.alias);
             name_map.insert(
                 c.wxid.clone(),
                 (c.display_name().to_string(), c.nickname.clone()),
@@ -556,12 +572,27 @@ pub(crate) async fn handle_v6_contacts(
             if !r.avatar_url.trim().is_empty() {
                 avatar_set.insert(r.chatroom_id.clone());
             }
+            push_alias(&r.chatroom_id, r.display_name());
+            push_alias(&r.chatroom_id, &r.name);
+            push_alias(&r.chatroom_id, &r.remark);
             name_map.insert(
                 r.chatroom_id.clone(),
                 (r.display_name().to_string(), r.name.clone()),
             );
         }
     }
+    let official_hints: std::collections::HashSet<String> = state
+        .store
+        .list_kv_prefix("active-topic:")
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            (v.trim() == "official")
+                .then(|| k.strip_prefix("active-topic:").map(str::to_string))
+                .flatten()
+        })
+        .collect();
 
     let mut convs = state
         .store
@@ -656,6 +687,8 @@ pub(crate) async fn handle_v6_contacts(
                 None => {
                     if let Some(&st) = service_types.get(&c.wxid) {
                         if st == 1 { "service" } else { "official" }
+                    } else if official_hints.contains(&c.wxid) {
+                        "official"
                     } else {
                         "unknown"
                     }
@@ -672,7 +705,12 @@ pub(crate) async fn handle_v6_contacts(
         });
 
         if let Some(ref needle) = kw {
-            let matches = bridge_core::matches_directory_query(&name, needle)
+            let alias_hit = aliases_map.get(&c.wxid).is_some_and(|list| {
+                list.iter()
+                    .any(|a| bridge_core::matches_directory_query(a, needle))
+            });
+            let matches = alias_hit
+                || bridge_core::matches_directory_query(&name, needle)
                 || bridge_core::matches_directory_query(&nickname, needle)
                 || c.wxid.to_ascii_lowercase().contains(needle);
             if !matches {
@@ -1273,6 +1311,23 @@ fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageFormatCtx<'_>) -
                     details = Some(json!({
                         "title": if !loc.poi_name.is_empty() { loc.poi_name } else { loc.label.clone() },
                         "description": loc.label,
+                        "latitude": loc.latitude,
+                        "longitude": loc.longitude,
+                    }));
+                }
+            }
+            "contact" if details.is_none() => {
+                if let Some(card) = bridge_core::parse_friend_card_xml(xml) {
+                    let title = if !card.nickname.trim().is_empty() {
+                        card.nickname
+                    } else if !card.alias.trim().is_empty() {
+                        card.alias
+                    } else {
+                        card.username.clone()
+                    };
+                    details = Some(json!({
+                        "title": title,
+                        "wxId": card.username,
                     }));
                 }
             }
@@ -1377,9 +1432,14 @@ fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageFormatCtx<'_>) -
         .remote_id
         .as_deref()
         .is_some_and(|s| !s.is_empty() && s != "0");
-    let revoke_unavailable_reason: Option<&'static str> = if m.direction != "outgoing" {
-        Some("revokeOwnOnly")
-    } else if revoke_status == "revoked" {
+    let own_account_match = match ctx.self_wxid {
+        Some(me) if !me.is_empty() => m.sender_id.as_deref() == Some(me),
+        _ => m.sender_id.as_deref().is_some_and(|s| !s.trim().is_empty()),
+    };
+    let revoke_unavailable_reason: Option<&'static str> =
+        if m.direction != "outgoing" || !own_account_match {
+            Some("revokeOwnOnly")
+        } else if revoke_status == "revoked" {
         Some("revoked")
     } else if !matches!(m.status.as_str(), "sent" | "submitted") {
         Some("messageNotSubmitted")
@@ -1508,7 +1568,7 @@ async fn handle_v6_messages_get(
                     rows.remove(0);
                 }
                 // Enrich group sender names from cached contacts remarks & room_members so raw wxids / "undefined" never leak.
-                if wxid.ends_with("@chatroom") {
+                if wxid.ends_with("@chatroom") || wxid.ends_with("@im.chatroom") {
                     let mut member_map: HashMap<String, String> = HashMap::new();
                     if let Ok(members) = state.store.list_room_members(wxid).await {
                         for mb in members {
@@ -1610,7 +1670,7 @@ async fn handle_messages_updates(
         return error(StatusCode::BAD_REQUEST, "invalidRequest");
     }
     let mut member_map: HashMap<String, String> = HashMap::new();
-    if wxid.ends_with("@chatroom")
+    if (wxid.ends_with("@chatroom") || wxid.ends_with("@im.chatroom"))
         && let Ok(members) = state.store.list_room_members(wxid).await
     {
         for mb in members {
@@ -1892,7 +1952,9 @@ async fn submit_with_options(
     if raw_text_opt.as_deref().is_some_and(|s| s.len() > 20_000) {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "tooLarge");
     }
-    req.text = raw_text_opt.map(|s| s.trim().to_owned());
+    // Preserve intentional leading/trailing whitespace in outbound text (`v6:server.ts:668`),
+    // checking `.trim().is_empty()` only for emptiness validation.
+    req.text = raw_text_opt;
     req.body = None;
     let request_id = req
         .request_id
@@ -1905,8 +1967,7 @@ async fn submit_with_options(
         .text
         .as_deref()
         .or(req.body.as_deref())
-        .unwrap_or("")
-        .trim();
+        .unwrap_or("");
     let attachment_id = req
         .attachment_id
         .as_deref()
@@ -1918,7 +1979,7 @@ async fn submit_with_options(
     {
         return error(StatusCode::BAD_REQUEST, "invalidRequest");
     }
-    if req.wx_id.trim().is_empty() || (text.is_empty() && attachment_id.is_none()) {
+    if req.wx_id.trim().is_empty() || (text.trim().is_empty() && attachment_id.is_none()) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalidRequest" })),
@@ -2046,10 +2107,10 @@ async fn submit_with_options(
     }
     let quoting = req.reply_to_id.is_some();
     if text.chars().count() > 4000 {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "tooLarge");
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
     }
     if attachment_id.is_some() {
-        if !text.is_empty() {
+        if !text.trim().is_empty() {
             return error(StatusCode::BAD_REQUEST, "attachmentTextSeparate");
         }
         if quoting {
@@ -2121,16 +2182,18 @@ async fn submit_with_options(
         quote_msg_id = target.remote_id;
         quote_name = target.sender_name;
         quote_sender = target.sender_id.filter(|s| !s.trim().is_empty());
-        if is_room_target
+        if target.direction == "outgoing"
             && quote_sender
                 .as_deref()
                 .is_none_or(|s| s.ends_with("@chatroom") || s.ends_with("@im.chatroom"))
         {
-            if target.direction == "outgoing" {
-                quote_sender = Some(session.wxid.clone());
-            } else {
-                return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
-            }
+            quote_sender = Some(session.wxid.clone());
+        } else if is_room_target
+            && quote_sender
+                .as_deref()
+                .is_none_or(|s| s.ends_with("@chatroom") || s.ends_with("@im.chatroom"))
+        {
+            return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
         }
         // Keep human-readable `quote_preview` separate from raw WeChat XML `quote_content`
         // so AES keys / CDN URLs never leak into `details.replyTo.preview` (`v6:quotes.ts:14-22`).
@@ -2294,7 +2357,11 @@ async fn submit_with_options(
                 dur_sec,
             })
         } else {
-            sent_msg_type = "file".into();
+            sent_msg_type = if meta_kind == "audio" || mime.starts_with("audio/") {
+                "audio".into()
+            } else {
+                "file".into()
+            };
             if sent_body.is_empty() {
                 sent_body = orig_name.clone();
             }
@@ -3229,27 +3296,93 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
             .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
             == Some(true)
     };
+    let is_topic = binding.tg_topic_id.is_some();
     let group_tpl = if is_room_wx {
-        tpl_val(
-            "ROOM_MESSAGE_GROUP",
-            "<a href=\"https://wx.invalid\">#[wechat_name]</a>",
-        )
+        let key = if is_topic {
+            "ROOM_MESSAGE"
+        } else {
+            "ROOM_MESSAGE_GROUP"
+        };
+        tpl_val(key, "<a href=\"https://wx.invalid\">#[wechat_name]</a>")
     } else if is_official_wx {
-        tpl_val(
-            "OFFICIAL_MESSAGE_GROUP",
-            "<a href=\"https://wx.invalid\">#[name]</a>",
-        )
+        let key = if is_topic {
+            "OFFICIAL_MESSAGE"
+        } else {
+            "OFFICIAL_MESSAGE_GROUP"
+        };
+        tpl_val(key, "<a href=\"https://wx.invalid\">#[name]</a>")
+    } else if is_topic {
+        tpl_val("CONTACT_MESSAGE", "")
     } else {
         tpl_val("CONTACT_MESSAGE_GROUP", "")
     };
     let display_tpl = tpl_val("MESSAGE_DISPLAY", "#[identity]#[br]#[body]");
-    let escaped_sender = bridge_core::escape_html(sender);
+    let sender_id = msg.sender_id.as_deref().unwrap_or("").trim();
+    let contact_for_sender = if !sender_id.is_empty() {
+        state.store.get_contact(sender_id).await.ok().flatten()
+    } else if !is_room_wx {
+        state.store.get_contact(&msg.wxid).await.ok().flatten()
+    } else {
+        None
+    };
+    let member_for_sender = if is_room_wx && !sender_id.is_empty() {
+        state
+            .store
+            .get_room_member(&msg.wxid, sender_id)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let alias_raw = contact_for_sender
+        .as_ref()
+        .map(|c| c.remark.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let member_raw = member_for_sender
+        .as_ref()
+        .map(|m| m.best_name().trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(sender);
+    let name_raw = contact_for_sender
+        .as_ref()
+        .map(|c| c.nickname.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(sender);
+    let first_raw = [alias_raw, name_raw, binding.title.as_str()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or(sender);
+    let best_raw = [alias_raw, member_raw, name_raw]
+        .into_iter()
+        .find(|s| !s.is_empty() && (sender_id.is_empty() || *s != sender_id))
+        .or_else(|| {
+            [alias_raw, member_raw, name_raw, binding.title.as_str()]
+                .into_iter()
+                .find(|s| !s.is_empty())
+        })
+        .unwrap_or(sender);
+    let member_tag_raw = if member_raw.is_empty()
+        || member_raw == first_raw
+        || (!sender_id.is_empty() && member_raw == sender_id && !first_raw.is_empty())
+    {
+        ""
+    } else {
+        member_raw
+    };
+    let escaped_best = bridge_core::escape_html(best_raw);
+    let escaped_name = bridge_core::escape_html(name_raw);
+    let escaped_alias = bridge_core::escape_html(alias_raw);
+    let escaped_member = bridge_core::escape_html(member_raw);
+    let escaped_member_tag = bridge_core::escape_html(member_tag_raw);
+    let escaped_first = bridge_core::escape_html(first_raw);
     let escaped_body = bridge_core::escape_html(&body_text);
     let escaped_topic = bridge_core::escape_html(&binding.title);
     let identity = if group_tpl.trim().is_empty() {
         if msg.direction == "outgoing" {
             format!(
-                "<a href=\"{}\">{escaped_sender}</a>",
+                "<a href=\"{}\">{escaped_best}</a>",
                 bridge_core::SENDER_LINK_URL
             )
         } else {
@@ -3257,14 +3390,14 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
         }
     } else {
         group_tpl
-            .replace("#[wechat_name]", &escaped_sender)
-            .replace("#[member_name]", &escaped_sender)
-            .replace("#[member_tag]", &escaped_sender)
-            .replace("#[alias_first]", &escaped_sender)
+            .replace("#[wechat_name]", &escaped_best)
+            .replace("#[member_name]", &escaped_member)
+            .replace("#[member_tag]", &escaped_member_tag)
+            .replace("#[alias_first]", &escaped_first)
             .replace("#[topic]", &escaped_topic)
-            .replace("#[[name]]", &escaped_sender)
-            .replace("#[name]", &escaped_sender)
-            .replace("#[alias]", "")
+            .replace("#[[name]]", &escaped_name)
+            .replace("#[name]", &escaped_name)
+            .replace("#[alias]", &escaped_alias)
             .replace("#[br]", "\n")
             .replace("<i></i>", "")
             .trim()
@@ -3369,8 +3502,8 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
             .replace("#[identity]", &identity)
             .replace("#[br]", "\n")
             .replace("#[body]", &body_with_quote)
-            .replace("#[wechat_name]", &escaped_sender)
-            .replace("#[member_name]", &escaped_sender)
+            .replace("#[wechat_name]", &escaped_best)
+            .replace("#[member_name]", &escaped_member)
             .replace("#[topic]", &escaped_topic)
     };
     // For received WeChat file messages without a local cached attachment (`MsgType 49 / AppType 6`),
@@ -4159,9 +4292,21 @@ async fn handle_group_name(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    let cached_owner = state
+        .store
+        .get_kv(&format!("room-owner:{}", body.wx_id))
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
     match state
         .wx
-        .set_chatroom_name(&session.wxid, &body.wx_id, trimmed)
+        .set_chatroom_name_with_fallback(
+            &session.wxid,
+            &body.wx_id,
+            trimmed,
+            cached_owner.as_deref(),
+        )
         .await
     {
         Ok(()) => {
@@ -4504,6 +4649,9 @@ async fn handle_v6_config_patch(
             if requested_source == Some("runtime") && !is_rt {
                 return error(StatusCode::BAD_REQUEST, "invalidRequest");
             }
+            if is_rt && state.telegram.is_none() {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "runtimeUnavailable");
+            }
         }
         let mut templates = Vec::new();
         for (key, _, default) in TEMPLATES {
@@ -4700,7 +4848,13 @@ async fn handle_telegram_display_get(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    if state.telegram.is_none() {
+    if state.telegram.is_none()
+        || crate::compat::display_identity(state.store.as_ref())
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+    {
         return Json(json!({ "available": false })).into_response();
     }
     let policy = load_display_policy(state.store.as_ref()).await;
@@ -4735,7 +4889,13 @@ async fn handle_telegram_display_patch(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    if state.telegram.is_none() {
+    if state.telegram.is_none()
+        || crate::compat::display_identity(state.store.as_ref())
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+    {
         return error(StatusCode::SERVICE_UNAVAILABLE, "telegramOffline");
     }
     let mode = patch.mode.as_deref().unwrap_or("inherit");
@@ -4813,6 +4973,17 @@ async fn handle_avatar(
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
+    }
+    let wx_trimmed = q.wx_id.trim();
+    if wx_trimmed.is_empty() || wx_trimmed.len() > 256 {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    if let Some(ref room_id) = q.room_id
+        && !room_id.is_empty()
+        && (room_id.len() > 256
+            || (!room_id.ends_with("@chatroom") && !room_id.ends_with("@im.chatroom")))
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
     }
     // 1. In-memory image byte cache
     if let Some((bytes, ct)) = state.avatar_bytes.read().await.get(&q.wx_id).cloned() {
@@ -5017,10 +5188,29 @@ fn detect_mime_and_ext(bytes: &[u8], hint_name: Option<&str>) -> (&'static str, 
         return ("audio/flac", "flac");
     }
     if bytes.starts_with(b"\x1A\x45\xDF\xA3") {
+        // EBML covers both Matroska (.mkv) and WebM (video or audio). Avoid misclassifying
+        // `.mkv` or video `.webm` streams as `audio/webm` (`v6:src/webui/media.ts:18-26`).
+        let probe = &bytes[..bytes.len().min(4096)];
+        let has_video_codec = [b"V_VP8".as_slice(), b"V_VP9", b"V_AV1", b"V_MPEG", b"V_THEORA"]
+            .iter()
+            .any(|needle| probe.windows(needle.len()).any(|w| w == *needle));
+        if hint_lower.ends_with(".mkv") {
+            return ("application/octet-stream", "mkv");
+        }
+        if has_video_codec {
+            return (
+                "application/octet-stream",
+                if hint_lower.ends_with(".webm") {
+                    "webm"
+                } else {
+                    "mkv"
+                },
+            );
+        }
         if hint_lower.ends_with(".webm") {
             return ("audio/webm", "webm");
         }
-        return ("audio/webm", "webm");
+        return ("application/octet-stream", "bin");
     }
     if bytes.starts_with(b"OggS") {
         return ("audio/ogg", "ogg");
@@ -5696,17 +5886,16 @@ async fn handle_media_transcript(
     let valid_path = path == "root"
         || (!path.is_empty()
             && path.len() <= 80
-            && path.split('.').count() <= 6
             && path
-                .split('.')
-                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit())));
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')));
     let valid_id = !q.id.is_empty()
         && q.id.len() <= 128
         && q.id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
     if !valid_path || !valid_id {
-        return error(StatusCode::BAD_REQUEST, "invalidTranscriptReference");
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
     }
     let Ok(Some(msg)) = state.store.get_inbox_message(msg_id).await else {
         return (
@@ -5947,36 +6136,11 @@ async fn handle_red_packet_info(
     if !red_packet_owned_by_account(msg.source.as_deref(), &session.wxid) {
         return error(StatusCode::CONFLICT, "redPacketUnavailable");
     }
-    if !rp.send_id.is_empty() {
-        if let Ok(Some(saved)) = state
-            .store
-            .get_kv(&format!("rp-state:{}:{}", session.wxid, rp.send_id))
-            .await
-            && let Ok(parsed) = serde_json::from_str::<Value>(&saved)
-        {
-            return Json(project_red_packet_public_state(&parsed)).into_response();
-        }
-        if let Ok(Some(v6_saved)) = state
-            .store
-            .get_v6_red_packet_state(&session.wxid, &rp.send_id)
-            .await
-            && let Ok(parsed) = serde_json::from_str::<Value>(&v6_saved)
-            && parsed.get("state").and_then(Value::as_str) != Some("ready")
-        {
-            let st = parsed.get("state").and_then(Value::as_str).unwrap_or("unknown");
-            let mut resp_obj = json!({ "state": st, "canOpen": false });
-            if st == "received"
-                && let Some(amt) = parsed.get("amount").and_then(Value::as_i64)
-            {
-                resp_obj["amountFen"] = json!(amt);
-            }
-            if let Some(reason) = parsed.get("reason").and_then(Value::as_str)
-                && !reason.is_empty()
-            {
-                resp_obj["reason"] = json!(reason);
-            }
-            return Json(resp_obj).into_response();
-        }
+    if !rp.send_id.is_empty()
+        && let Some(resp_obj) =
+            resolve_stored_red_packet_state(state.store.as_ref(), &session.wxid, &rp.send_id).await
+    {
+        return Json(resp_obj).into_response();
     }
     if rp.is_wecom() {
         return error(StatusCode::CONFLICT, "wecomGroup");
@@ -6093,33 +6257,11 @@ async fn handle_red_packet_open(
     }
     let key = format!("packet:{}:{}", session.wxid, rp.send_id);
     let state_kv_key = format!("rp-state:{}:{}", session.wxid, rp.send_id);
-    if !rp.send_id.is_empty() {
-        if let Ok(Some(saved)) = state.store.get_kv(&state_kv_key).await
-            && let Ok(parsed) = serde_json::from_str::<Value>(&saved)
-        {
-            return Json(project_red_packet_public_state(&parsed)).into_response();
-        }
-        if let Ok(Some(v6_saved)) = state
-            .store
-            .get_v6_red_packet_state(&session.wxid, &rp.send_id)
-            .await
-            && let Ok(parsed) = serde_json::from_str::<Value>(&v6_saved)
-            && parsed.get("state").and_then(Value::as_str) != Some("ready")
-        {
-            let st = parsed.get("state").and_then(Value::as_str).unwrap_or("unknown");
-            let mut resp_obj = json!({ "state": st, "canOpen": false });
-            if st == "received"
-                && let Some(amt) = parsed.get("amount").and_then(Value::as_i64)
-            {
-                resp_obj["amountFen"] = json!(amt);
-            }
-            if let Some(reason) = parsed.get("reason").and_then(Value::as_str)
-                && !reason.is_empty()
-            {
-                resp_obj["reason"] = json!(reason);
-            }
-            return Json(resp_obj).into_response();
-        }
+    if !rp.send_id.is_empty()
+        && let Some(resp_obj) =
+            resolve_stored_red_packet_state(state.store.as_ref(), &session.wxid, &rp.send_id).await
+    {
+        return Json(resp_obj).into_response();
     }
     let now = Utc::now().timestamp();
     let valid = {
@@ -6249,6 +6391,59 @@ fn project_red_packet_public_state(parsed: &Value) -> Value {
     out
 }
 
+/// Resolves authoritative stored red-packet state across both Rust `app_kv` (`rp-state:*`)
+/// and shared `red_packets` table so newer `v6` terminal states are never shadowed by stale `app_kv`.
+async fn resolve_stored_red_packet_state(
+    store: &dyn bridge_storage::BridgeStore,
+    account: &str,
+    send_id: &str,
+) -> Option<Value> {
+    let kv_val = store
+        .get_kv(&format!("rp-state:{account}:{send_id}"))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let tbl_val = store
+        .get_v6_red_packet_state(account, send_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| v.get("state").and_then(Value::as_str) != Some("ready"));
+
+    let rank = |v: &Value| -> (u8, i64) {
+        let st = v.get("state").and_then(Value::as_str).unwrap_or("unknown");
+        let prio = match st {
+            "received" => 3,
+            "unavailable" => 2,
+            _ => 1,
+        };
+        let ts = v
+            .get("updatedAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        (prio, ts)
+    };
+
+    match (kv_val, tbl_val) {
+        (Some(kv), Some(tbl)) => {
+            let (kp, kt) = rank(&kv);
+            let (tp, tt) = rank(&tbl);
+            // Terminal `received` wins over `unknown`; otherwise prefer newer `updatedAt`, breaking ties toward `red_packets`.
+            let chosen = if tp > kp || (tp == kp && tt >= kt) {
+                tbl
+            } else {
+                kv
+            };
+            Some(project_red_packet_public_state(&chosen))
+        }
+        (Some(kv), None) => Some(project_red_packet_public_state(&kv)),
+        (None, Some(tbl)) => Some(project_red_packet_public_state(&tbl)),
+        (None, None) => None,
+    }
+}
+
 async fn resolve_red_packet_owner_id(state: &WebUiState) -> i64 {
     if let Some(id) = state
         .telegram
@@ -6316,7 +6511,7 @@ async fn handle_group_create(
             let applied_name = if !desired_name.is_empty()
                 && state
                     .wx
-                    .set_chatroom_name(&session.wxid, &room_id, desired_name)
+                    .set_chatroom_name_unchecked(&session.wxid, &room_id, desired_name)
                     .await
                     .is_ok()
             {
@@ -6551,7 +6746,11 @@ async fn handle_group_announcement(
         return error(StatusCode::BAD_REQUEST, "invalidRoom");
     }
     let raw_trimmed = body.announcement.trim();
-    let normalized = if raw_trimmed == "-" { "" } else { raw_trimmed };
+    let normalized = if raw_trimmed == "-" || raw_trimmed.eq_ignore_ascii_case("clear") {
+        ""
+    } else {
+        raw_trimmed
+    };
     if normalized.chars().count() > 2000 {
         return error(StatusCode::BAD_REQUEST, "tooLong");
     }
@@ -6559,9 +6758,21 @@ async fn handle_group_announcement(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    let cached_owner = state
+        .store
+        .get_kv(&format!("room-owner:{}", body.wx_id))
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
     match state
         .wx
-        .set_chatroom_announcement(&session.wxid, &body.wx_id, normalized)
+        .set_chatroom_announcement_with_fallback(
+            &session.wxid,
+            &body.wx_id,
+            normalized,
+            cached_owner.as_deref(),
+        )
         .await
     {
         Ok(()) => Json(json!({
@@ -7365,7 +7576,7 @@ async fn build_automation_metadata(state: &WebUiState) -> Value {
     if let Some(tg) = state.telegram.as_ref()
         && let Some(bot_id) = tg.status().await.bot_id
     {
-        for b in bindings_all.iter().filter(|b| b.tg_chat_id < 0) {
+        for b in bindings_all.iter().filter(|b| b.tg_chat_id < 0 && b.enabled) {
             let mut scope = json!({"source":"telegram","accountId":bot_id.to_string(),"groupId":b.tg_chat_id.to_string(),"name":b.title});
             if let Some(topic) = b.tg_topic_id {
                 scope["topicId"] = json!(topic.to_string());

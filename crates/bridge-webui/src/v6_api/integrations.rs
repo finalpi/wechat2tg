@@ -452,9 +452,24 @@ pub(super) struct Official {
     request_id: Option<String>,
     wait_reply_ms: u64,
 }
-fn is_official(c: &bridge_core::Contact) -> bool {
-    !c.wxid.ends_with("@openim")
-        && bridge_core::is_official_verify_flag(c.verify_flag) == Some(true)
+fn is_official(c: &bridge_core::Contact, hints: &std::collections::HashSet<String>) -> bool {
+    is_valid_gh_username(&c.wxid)
+        && !c.wxid.ends_with("@openim")
+        && (bridge_core::is_official_verify_flag(c.verify_flag) == Some(true)
+            || (c.verify_flag.is_none() && hints.contains(&c.wxid)))
+}
+async fn load_official_hints(s: &WebUiState) -> std::collections::HashSet<String> {
+    s.store
+        .list_kv_prefix("active-topic:")
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            (v.trim() == "official")
+                .then(|| k.strip_prefix("active-topic:").map(str::to_string))
+                .flatten()
+        })
+        .collect()
 }
 fn is_valid_gh_username(u: &str) -> bool {
     u.starts_with("gh_")
@@ -464,27 +479,28 @@ fn is_valid_gh_username(u: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 async fn resolve(s: &WebUiState, q: &Official) -> Result<bridge_core::Contact, Response> {
+    let hints = load_official_hints(s).await;
     if !q.username.trim().is_empty() {
         let u = q.username.trim();
+        if !is_valid_gh_username(u) {
+            return Err(error(StatusCode::BAD_REQUEST, "invalidOfficialUsername"));
+        }
         if let Some(c) = s.store.get_contact(u).await.map_err(internal_err)? {
-            if is_official(&c) || (c.verify_flag.is_none() && is_valid_gh_username(u)) {
+            if is_official(&c, &hints) || c.verify_flag.is_none() {
                 return Ok(c);
             }
             return Err(error(StatusCode::NOT_FOUND, "officialNotFound"));
         }
-        if is_valid_gh_username(u) {
-            return Ok(bridge_core::Contact {
-                wxid: u.to_string(),
-                nickname: u.to_string(),
-                remark: String::new(),
-                alias: String::new(),
-                avatar_url: String::new(),
-                verify_flag: Some(8),
-                kind: bridge_core::ContactKind::Official,
-                updated_at: Utc::now().timestamp(),
-            });
-        }
-        return Err(error(StatusCode::BAD_REQUEST, "invalidOfficialUsername"));
+        return Ok(bridge_core::Contact {
+            wxid: u.to_string(),
+            nickname: u.to_string(),
+            remark: String::new(),
+            alias: String::new(),
+            avatar_url: String::new(),
+            verify_flag: Some(8),
+            kind: bridge_core::ContactKind::Official,
+            updated_at: Utc::now().timestamp(),
+        });
     }
     let name = q.name.trim();
     if name.is_empty() {
@@ -500,7 +516,7 @@ async fn resolve(s: &WebUiState, q: &Official) -> Result<bridge_core::Contact, R
         .await
         .map_err(internal_err)?
         .into_iter()
-        .filter(is_official)
+        .filter(|c| is_official(c, &hints))
         .filter(|c| {
             [c.nickname.as_str(), c.display_name(), &c.wxid]
                 .iter()
@@ -552,7 +568,8 @@ pub(super) async fn open_accounts(
     if q.q.chars().count() > 100 || !(1..=100).contains(&limit) {
         return Err(error(StatusCode::BAD_REQUEST, "invalidRequest"));
     }
-    let accounts=s.store.list_contacts(Some(q.q.trim()),10000).await.map_err(internal_err)?.into_iter().filter(is_official)
+    let hints = load_official_hints(&s).await;
+    let accounts=s.store.list_contacts(Some(q.q.trim()),10000).await.map_err(internal_err)?.into_iter().filter(|c| is_official(c, &hints))
         .take(limit as usize).map(|c|json!({"username":c.wxid,"name":c.display_name(),"nickname":c.nickname,"alias":c.alias})).collect::<Vec<_>>();
     Ok(Json(
         json!({"ok":true,"total":accounts.len(),"accounts":accounts}),
@@ -630,6 +647,9 @@ pub(super) async fn open_send(
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|| "unknown".into());
     open_auth(&s, &h, &peer_key).await?;
+    if q.message.trim().is_empty() || q.message.chars().count() > 2000 {
+        return Err(error(StatusCode::BAD_REQUEST, "invalidRequest"));
+    }
     let c = resolve(&s, &q).await?;
     let after_id = s.store.latest_inbox_id().await.map_err(internal_err)?;
     let resp = submit_with_options(
@@ -650,10 +670,13 @@ pub(super) async fn open_send(
         .await
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "invalidResult"))?;
     let confirmed = result["status"] == "submitted";
+    if !confirmed {
+        return Err(error(StatusCode::BAD_GATEWAY, "sendFailed"));
+    }
     let mut replies = vec![];
     let end =
         tokio::time::Instant::now() + std::time::Duration::from_millis(q.wait_reply_ms.min(30000));
-    while confirmed && replies.is_empty() && tokio::time::Instant::now() < end {
+    while replies.is_empty() && tokio::time::Instant::now() < end {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         replies = messages(
             &s,
@@ -667,7 +690,29 @@ pub(super) async fn open_send(
         .await
         .unwrap_or_default();
     }
+    // Wait a 600ms settle window after first reply to collect multi-bubble auto-replies (`v6:WechatOfficialFollowService.ts:349-354`).
+    if !replies.is_empty() {
+        let now = tokio::time::Instant::now();
+        let settle = std::time::Duration::from_millis(600).min(end.saturating_duration_since(now));
+        if !settle.is_zero() {
+            tokio::time::sleep(settle).await;
+            if let Ok(more) = messages(
+                &s,
+                &c.wxid,
+                &Official {
+                    after_id,
+                    direction: "in".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+                && !more.is_empty()
+            {
+                replies = more;
+            }
+        }
+    }
     Ok(Json(
-        json!({"ok":confirmed,"username":c.wxid,"name":c.display_name(),"message":q.message,"requestId":result["requestId"],"status":result["status"],"sent":confirmed,"newMsgId":result["remoteId"],"replies":replies}),
+        json!({"ok":true,"username":c.wxid,"name":c.display_name(),"message":q.message,"requestId":result["requestId"],"status":result["status"],"sent":true,"newMsgId":result["remoteId"],"replies":replies}),
     ))
 }

@@ -1390,7 +1390,7 @@ impl BridgeStore for SqliteStore {
             return Ok(None);
         }
         let key = bridge_core::v6_red_packet_key(account, send_id);
-        let row = sqlx::query("SELECT state, amount, reason FROM red_packets WHERE key = ? LIMIT 1")
+        let row = sqlx::query("SELECT state, amount, reason, updatedAt FROM red_packets WHERE key = ? LIMIT 1")
             .bind(&key)
             .fetch_optional(&self.pool)
             .await?;
@@ -1398,10 +1398,12 @@ impl BridgeStore for SqliteStore {
             let state: String = r.try_get("state").unwrap_or_default();
             let amount: Option<i64> = r.try_get("amount").ok();
             let reason: Option<String> = r.try_get("reason").ok();
+            let updated_at: Option<i64> = r.try_get("updatedAt").ok();
             serde_json::json!({
                 "state": state,
                 "amount": amount,
                 "reason": reason,
+                "updatedAt": updated_at,
             })
             .to_string()
         }))
@@ -1418,9 +1420,25 @@ impl BridgeStore for SqliteStore {
         amount_fen: Option<i64>,
         reason: Option<&str>,
     ) -> Result<()> {
-        if !self.table_exists("red_packets").await? {
-            return Ok(());
-        }
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS red_packets (
+                key TEXT PRIMARY KEY,
+                token TEXT NOT NULL UNIQUE,
+                account TEXT NOT NULL,
+                owner INTEGER NOT NULL,
+                conversation TEXT NOT NULL,
+                remoteId TEXT NOT NULL,
+                xml TEXT,
+                state TEXT NOT NULL,
+                amount INTEGER,
+                reason TEXT,
+                chatId INTEGER,
+                threadId INTEGER,
+                updatedAt INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
         let key = bridge_core::v6_red_packet_key(account, send_id);
         let token = &key[..32.min(key.len())];
         let now_ms = Utc::now().timestamp_millis();
@@ -1507,6 +1525,18 @@ impl BridgeStore for SqliteStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn list_kv_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let like = format!("{prefix}%");
+        let rows = sqlx::query("SELECT key, value FROM app_kv WHERE key LIKE ?")
+            .bind(like)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get::<String, _>("key"), r.get::<String, _>("value")))
+            .collect())
     }
 
     async fn get_official_forum_chat_id(&self) -> Result<Option<i64>> {

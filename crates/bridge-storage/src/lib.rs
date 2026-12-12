@@ -226,6 +226,9 @@ pub trait BridgeStore: Send + Sync {
     /// General persisted key-value config (e.g. `official_forum_chat_id`, `tg_updates_offset`).
     async fn get_kv(&self, key: &str) -> Result<Option<String>>;
     async fn set_kv(&self, key: &str, value: &str) -> Result<()>;
+    async fn list_kv_prefix(&self, _prefix: &str) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
 
     /// Resolves the Official Accounts Forum supergroup chat ID (from `public.official_account_forum`,
     /// `public.chat_forum`, or `kv["official_forum_chat_id"]`).

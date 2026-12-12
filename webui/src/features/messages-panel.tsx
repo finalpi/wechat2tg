@@ -154,8 +154,8 @@ function GroupReadingPosition({viewport,capture,rows}:{viewport:{current:HTMLDiv
   return null
 }
 
-function Conversation({token, contact, online, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, focused, onFocus, drawerOpen, onToggleDrawer, controls, networkOnline, visible}: {
-  token: string; contact: Contact; online: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; focused:boolean;onFocus:()=>void;drawerOpen:boolean;onToggleDrawer:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean
+function Conversation({token, contact, online, telegramEnabled, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, focused, onFocus, drawerOpen, onToggleDrawer, controls, networkOnline, visible}: {
+  token: string; contact: Contact; online: boolean; telegramEnabled: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; focused:boolean;onFocus:()=>void;drawerOpen:boolean;onToggleDrawer:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean
 }) {
   const [query, setQuery] = useState('')
   const [showSearch, setShowSearch] = useState(false)
@@ -457,7 +457,7 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
               const outgoing = row.direction === 'outgoing'
               const revoked = row.revokeStatus === 'revoked'
               const canQuote = !revoked && ['received', 'submitted'].includes(row.status) && Boolean(row.remoteId)
-              const canSync = Boolean(row.telegramTracked) && ['failed', 'unknown', 'unverified', 'pending'].includes(row.telegramStatus) && ['received', 'submitted'].includes(row.status)
+              const canSync = telegramEnabled && Boolean(row.telegramTracked) && ['failed', 'unknown', 'unverified', 'pending'].includes(row.telegramStatus) && ['received', 'submitted'].includes(row.status)
               const canRevoke = Boolean(row.canRevoke) && (!row.revokeDeadline || row.revokeDeadline * 1000 > now + clockOffset.current)
               const showInlineTime = index > 0 && shouldShowTimeDivider(group.messages[index - 1].timestamp, row.timestamp)
               const frameless = !publication && isFramelessMessage(row)
@@ -1252,6 +1252,7 @@ export function MessagesPanel({
             draft={getDraft(active.wxId)}
             contact={contacts.find(contact => contact.wxId === active.wxId) || active}
             online={status.wechatOnline}
+            telegramEnabled={status.telegramEnabled !== false}
             demo={status.demo}
             onBack={back}
             onAuthError={onAuthError}

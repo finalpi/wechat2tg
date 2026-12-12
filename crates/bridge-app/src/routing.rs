@@ -622,8 +622,12 @@ impl Bridge {
             {
                 let _ = self.tg.reopen_forum_topic(prev.tg_chat_id, tid).await;
             }
-            if !fold && let Some(user) = &self.user_mtproto {
-                user.archive_chats(&[prev.tg_chat_id], false).await?;
+            if !fold
+                && let Some(user) = &self.user_mtproto
+                && user.is_authorized().await
+            {
+                // Best-effort unarchive matching `v6:ForumMigrationService.ts:875` so offline/rate-limited MTProto never aborts `/popout`.
+                let _ = user.archive_chats(&[prev.tg_chat_id], false).await;
             }
         } else if fold {
             let (chat, topic) = self.new_topic(to, &old.title, &old.wxid).await?;
@@ -1085,14 +1089,29 @@ impl Bridge {
         self.store.set_kv(key, "unknown").await?;
         for attempt in 0..3u8 {
             let result = if let Some(src) = link {
-                self.tg
-                    .copy_history_message(
+                match self
+                    .tg
+                    .forward_history_message(
                         src.tg_chat_id,
                         src.tg_message_id,
                         b.tg_chat_id,
                         b.tg_topic_id,
                     )
                     .await
+                {
+                    Ok(id) => Ok(id),
+                    Err(telegram::TelegramError::Api { code: 400, .. }) => {
+                        self.tg
+                            .copy_history_message(
+                                src.tg_chat_id,
+                                src.tg_message_id,
+                                b.tg_chat_id,
+                                b.tg_topic_id,
+                            )
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
             } else {
                 self.tg
                     .send_message(b.tg_chat_id, body, opts)

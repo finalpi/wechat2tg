@@ -332,6 +332,71 @@ pub struct SandboxOutput {
 // Sandboxed QuickJS Executor (`export default async function handler(event, api, params)`)
 // -----------------------------------------------------------------------------
 
+/// Detects top-level ESM `export` keywords after stripping JS line/block comments and string
+/// literals so comments like `// export` or strings containing `"export"` do not misroute a
+/// script into QuickJS module evaluation.
+fn has_esm_export(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut cleaned = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        match bytes[i] {
+            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                cleaned.push(' ');
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+                cleaned.push(' ');
+            }
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                cleaned.push(' ');
+            }
+            _ => {
+                if let Some(ch) = source[i..].chars().next() {
+                    cleaned.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    let cb = cleaned.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = cleaned[pos..].find("export") {
+        let start = pos + rel;
+        let end = start + 6;
+        let left_ok = start == 0 || !(cb[start - 1].is_ascii_alphanumeric() || matches!(cb[start - 1], b'_' | b'$'));
+        let right_ok = end == cb.len() || !(cb[end].is_ascii_alphanumeric() || matches!(cb[end], b'_' | b'$'));
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = end;
+    }
+    false
+}
+
 /// Transforms an ES module default export handler into a callable JS expression,
 /// handling leading comments/whitespace, `export default ...`, and `export const/function`.
 fn strip_export_default(source: &str) -> String {
@@ -521,14 +586,22 @@ pub fn run_js_sandbox(
         if (argOrTitle && typeof argOrTitle === 'object') {{
           title = String(argOrTitle.title || '').trim();
           entry = String(argOrTitle.entry || '').trim();
-          if (argOrTitle.tail !== undefined) tail = String(argOrTitle.tail).slice(0, 500);
+          if (argOrTitle.tail !== undefined && argOrTitle.tail !== null) {{
+            if (typeof argOrTitle.tail !== 'string') throw new Error('invalidSolitaireCreate');
+            tail = argOrTitle.tail.trim();
+          }}
         }} else {{
           title = String(argOrTitle || '').trim();
           entry = String(maybeEntry || '').trim();
-          if (maybeTail !== undefined) tail = String(maybeTail).slice(0, 500);
+          if (maybeTail !== undefined && maybeTail !== null) {{
+            if (typeof maybeTail !== 'string') throw new Error('invalidSolitaireCreate');
+            tail = maybeTail.trim();
+          }}
         }}
-        if (!title || !entry) throw new Error('invalidSolitaireCreate');
-        __pushAction({{ kind: 'solitaire.create', title: title.slice(0, 500), entry: entry.slice(0, 4000), ...(tail ? {{ tail }} : {{}}) }});
+        if (!title || title.length > 500 || !entry || entry.length > 4000 || (tail !== undefined && tail.length > 500)) {{
+          throw new Error('invalidSolitaireCreate');
+        }}
+        __pushAction({{ kind: 'solitaire.create', title, entry, ...(tail ? {{ tail }} : {{}}) }});
         return {{ planned: true }};
       }},
     }}),
@@ -592,7 +665,7 @@ pub fn run_js_sandbox(
     let out_json: String = context.with(|ctx| -> Result<String> {
         ctx.eval::<(), _>(bootstrap.as_bytes())
             .map_err(|e| format_qjs_err(&ctx, e))?;
-        let handler: rquickjs::Function = if source.contains("export") {
+        let handler: rquickjs::Function = if has_esm_export(source) {
             let module = rquickjs::Module::declare(ctx.clone(), "user-script.mjs", source.as_bytes())
                 .map_err(|e| format_qjs_err(&ctx, e))?;
             let (evaluated, eval_promise) = module.eval().map_err(|e| format_qjs_err(&ctx, e))?;
@@ -1014,15 +1087,14 @@ impl AutomationEngine {
                 if !matches!(rule.mode.as_str(), "preview" | "live") {
                     return Err((400, "automationValidation"));
                 }
+                let was_keyword = rule.trigger == "keyword";
                 rule.trigger = match rule.trigger.as_str() {
-                    "message" => "message.received".to_string(),
+                    "message" | "keyword" => "message.received".to_string(),
                     "solitaire" => "solitaire.received".to_string(),
-                    "message.received" | "solitaire.received" | "keyword" | "all" => {
-                        rule.trigger.clone()
-                    }
+                    "message.received" | "solitaire.received" | "all" => rule.trigger.clone(),
                     _ => return Err((400, "automationValidation")),
                 };
-                if rule.trigger == "keyword" && rule.keyword.trim().is_empty() {
+                if was_keyword && rule.keyword.trim().is_empty() {
                     return Err((400, "automationValidation"));
                 }
                 for p in &mut rule.permissions {
@@ -1225,9 +1297,14 @@ impl AutomationEngine {
             }));
         }
 
-        let initial_state = rule_id
-            .and_then(|rid| self.snapshot().values.get(rid).cloned())
-            .unwrap_or_else(|| json!({}));
+        let has_state_perm = permissions.iter().any(|p| p == "state");
+        let initial_state = if has_state_perm {
+            rule_id
+                .and_then(|rid| self.snapshot().values.get(rid).cloned())
+                .unwrap_or_else(|| json!({}))
+        } else {
+            json!({})
+        };
         let src = source.to_string();
         let ev_clone = event.clone();
         let perms_for_js = permissions.clone();
@@ -1285,7 +1362,7 @@ impl AutomationEngine {
             "matched": true,
             "actions": out.actions,
             "logs": out.logs,
-            "state": out.state,
+            "state": if has_state_perm { out.state } else { json!({}) },
         }))
     }
 
@@ -1449,7 +1526,12 @@ impl AutomationEngine {
         let ev_for_js = event.clone();
         let params_for_js = rule_snapshot.params.clone();
         let perms_for_js = rule_snapshot.permissions.clone();
-        let state_for_js = initial_state.clone();
+        let has_state_perm = rule_snapshot.permissions.iter().any(|p| p == "state");
+        let state_for_js = if has_state_perm {
+            initial_state.clone()
+        } else {
+            json!({})
+        };
         let sandbox_res = tokio::task::spawn_blocking(move || {
             run_js_sandbox(&src, &ev_for_js, &params_for_js, &perms_for_js, &state_for_js)
         })
@@ -1672,7 +1754,8 @@ impl AutomationEngine {
                     persist(raw).await;
                 }
 
-                let req_id = format!("automation-{ev_key}-{idx}");
+                let raw_event_hex = ev_key.strip_prefix("event:").unwrap_or(&ev_key);
+                let req_id = format!("automation-{raw_event_hex}-{idx}");
                 let outcome = executor.execute(action, event, &req_id).await;
                 let status_str = match &outcome {
                     ActionOutcome::Success => "success",

@@ -493,8 +493,21 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
             .await?;
         }
     }
+    if exists(&mut tx, "main", "rs_outbox").await? {
+        sqlx::query(
+            "UPDATE main.rs_outbox SET status = 'cancelled', updated_at = unixepoch()
+             WHERE status IN ('pending', 'sending')",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
-        "DELETE FROM main.app_kv WHERE key LIKE 'forum:%' OR key LIKE 'active-topic:%' OR key = 'official_forum_chat_id'",
+        "DELETE FROM main.app_kv
+         WHERE key LIKE 'forum:%'
+            OR key LIKE 'active-topic:%'
+            OR key = 'official_forum_chat_id'
+            OR key LIKE 'rp-state:%'
+            OR key LIKE 'prefer-standalone:%'",
     )
     .execute(&mut *tx)
     .await?;
@@ -641,28 +654,49 @@ async fn import_puppet_room_members(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>
             .execute(&mut **tx)
             .await?;
         for item in list {
-            let member_wxid = item
-                .get("UserName")
-                .or_else(|| item.get("userName"))
-                .or_else(|| item.get("wxid"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
+            let (member_wxid, nick, display) = if let Some(raw_str) = item.as_str() {
+                (raw_str.trim(), "", "")
+            } else if let Some(raw_str) = item.get("string").and_then(|v| v.as_str()) {
+                (raw_str.trim(), "", "")
+            } else {
+                let id = item
+                    .get("UserName")
+                    .or_else(|| item.get("userName"))
+                    .or_else(|| item.get("wxid"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let n = item
+                    .get("NickName")
+                    .or_else(|| item.get("nickName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let d = item
+                    .get("DisplayName")
+                    .or_else(|| item.get("displayName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                (id, n, d)
+            };
             if member_wxid.is_empty() {
                 continue;
             }
-            let nick = item
-                .get("NickName")
-                .or_else(|| item.get("nickName"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let display = item
-                .get("DisplayName")
-                .or_else(|| item.get("displayName"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
+            let final_nick = if !nick.is_empty() {
+                nick.to_string()
+            } else {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT COALESCE(NULLIF(remark,''), nickname, '') FROM main.contacts WHERE wxid = ? LIMIT 1",
+                )
+                .bind(member_wxid)
+                .fetch_optional(&mut **tx)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+            };
+            let nick = final_nick.as_str();
             sqlx::query(
                 "INSERT OR REPLACE INTO main.room_members (chatroom_id, wxid, nickname, display_name)
                  VALUES (?, ?, ?, ?)",

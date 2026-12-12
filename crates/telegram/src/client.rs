@@ -709,6 +709,26 @@ impl TelegramClient {
         self.parse_response("getUpdates", resp).await
     }
 
+    /// Forward a previously linked history message preserving native `forward_origin.date` (`v6` parity).
+    pub async fn forward_history_message(
+        &self,
+        source_chat: i64,
+        source_id: i64,
+        target_chat: i64,
+        topic: Option<i64>,
+    ) -> Result<i64, TelegramError> {
+        self.pace_chat(target_chat).await;
+        let mut body = json!({"from_chat_id":source_chat, "message_id":source_id, "chat_id":target_chat, "disable_notification":true});
+        if let Some(id) = topic {
+            body["message_thread_id"] = json!(id);
+        }
+        let result: Value = self.post_json("forwardMessage", &body).await?;
+        result["message_id"]
+            .as_i64()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| TelegramError::Transport("missing forwardMessage receipt".to_owned()))
+    }
+
     /// Copy just the previously linked message. Never enumerate other chats or topics.
     pub async fn copy_history_message(
         &self,
@@ -743,6 +763,26 @@ impl TelegramClient {
             "text": text,
             "parse_mode": "HTML",
             "link_preview_options": link_preview_options_for_html(&text, disable_preview)
+        });
+        apply_json_send_opts(&mut body, opts);
+        apply_ephemeral_opt(&mut body, chat_id, opts);
+        self.post_json("sendMessage", &body).await
+    }
+
+    /// Plain-text `sendMessage` without `parse_mode`, used as fallback when HTML parsing fails.
+    pub async fn send_plain_message(
+        &self,
+        chat_id: i64,
+        plain: &str,
+        opts: &SendOptions,
+    ) -> Result<TgMessage, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let text = format_outgoing_text(plain, opts.raw_wechat_content);
+        let disable_preview = opts.disable_link_preview.unwrap_or(true);
+        let mut body = json!({
+            "chat_id": chat_id,
+            "text": text,
+            "link_preview_options": { "is_disabled": disable_preview }
         });
         apply_json_send_opts(&mut body, opts);
         apply_ephemeral_opt(&mut body, chat_id, opts);
@@ -1395,7 +1435,20 @@ impl TelegramClient {
                 Err(e) => return Err(e),
             }
         }
-        let sent = self.send_message(chat_id, html, &regular_opts).await?;
+        let sent = match self.send_message(chat_id, html, &regular_opts).await {
+            Ok(msg) => msg,
+            Err(err) => {
+                // Match `v6:TelegramRichCard.ts:490-509`: fall back to plain text if HTML parsing fails.
+                let plain = Self::strip_html_to_plain(html);
+                if plain.is_empty() {
+                    return Err(err);
+                }
+                match self.send_plain_message(chat_id, &plain, &regular_opts).await {
+                    Ok(msg) => msg,
+                    Err(_) => return Err(err),
+                }
+            }
+        };
         if let Some(old_mid) = regular_edit_id {
             let _ = self.delete_message(chat_id, old_mid).await;
         }
@@ -1404,6 +1457,27 @@ impl TelegramClient {
             ephemeral: false,
         })
     }
+
+/// Strips HTML tags and decodes common HTML entities for plain-text fallback when Telegram rejects HTML markup.
+fn strip_html_to_plain(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .trim()
+        .to_string()
+}
 
     /// Rich-first Bot UI card delivery matching `origin/v6:src/util/TelegramRichCard.ts`.
     /// Tries `sendRichMessage` / `editMessageText({ rich_message })`, transparently falling back

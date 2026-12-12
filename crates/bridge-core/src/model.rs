@@ -616,6 +616,71 @@ pub enum TelegramDeliveryPayload {
     },
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeliveryStreakMeta {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sender_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    #[serde(default)]
+    pub collapsible: bool,
+    #[serde(default)]
+    pub resets: bool,
+    #[serde(default)]
+    pub has_header: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxPayloadEnvelope {
+    #[serde(flatten)]
+    pub payload: TelegramDeliveryPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streak: Option<DeliveryStreakMeta>,
+}
+
+impl OutboxPayloadEnvelope {
+    /// Strips the rendered sender `prefix` from collapsible text/caption payloads at actual
+    /// Telegram delivery time (`v6:TelegramBotClient.ts:6946-6957`).
+    pub fn strip_streak_prefix(&mut self, prefix: &str) {
+        if prefix.is_empty() {
+            return;
+        }
+        match &mut self.payload {
+            TelegramDeliveryPayload::HtmlText { html, .. } => {
+                if let Some(rest) = html.strip_prefix(prefix) {
+                    let stripped = rest.strip_prefix('\n').unwrap_or(rest);
+                    if !stripped.trim().is_empty() {
+                        *html = stripped.to_string();
+                    }
+                }
+            }
+            TelegramDeliveryPayload::Photo { caption_html, .. }
+            | TelegramDeliveryPayload::Voice { caption_html, .. }
+            | TelegramDeliveryPayload::Video { caption_html, .. }
+            | TelegramDeliveryPayload::Animation { caption_html, .. }
+            | TelegramDeliveryPayload::SpoolDocument { caption_html, .. }
+            | TelegramDeliveryPayload::SpoolVideo { caption_html, .. }
+            | TelegramDeliveryPayload::Document { caption_html, .. } => {
+                if let Some(cap) = caption_html.as_mut() {
+                    if cap == prefix {
+                        *caption_html = None;
+                    } else if let Some(rest) = cap.strip_prefix(prefix) {
+                        let stripped = rest.strip_prefix('\n').unwrap_or(rest).to_string();
+                        if stripped.trim().is_empty() {
+                            *caption_html = None;
+                        } else {
+                            *cap = stripped;
+                        }
+                    }
+                }
+            }
+            TelegramDeliveryPayload::RichRecord { .. }
+            | TelegramDeliveryPayload::Sticker { .. }
+            | TelegramDeliveryPayload::Venue { .. } => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InlinePhotoPayload {
     pub id: String,

@@ -100,6 +100,8 @@ pub struct ParsedAppMsg {
     pub tp_auth_key: String,
     pub md5: String,
     pub record_item: String,
+    pub app_id: String,
+    pub overwrite_new_msg_id: String,
 }
 
 pub fn parse_app_msg(xml: &str) -> Option<ParsedAppMsg> {
@@ -116,6 +118,14 @@ pub fn parse_app_msg(xml: &str) -> Option<ParsedAppMsg> {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
                 if name == "appmsg" {
                     saw_appmsg = true;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().eq_ignore_ascii_case(b"appid") {
+                            let val = attr.unescape_value().unwrap_or_default().trim().to_string();
+                            if !val.is_empty() && out.app_id.is_empty() {
+                                out.app_id = val;
+                            }
+                        }
+                    }
                 }
                 stack.push(name);
             }
@@ -172,6 +182,9 @@ fn assign_app_field(stack: &[String], val: &str, out: &mut ParsedAppMsg) {
             }
         }
         p if p.ends_with("appmsg/recorditem") => out.record_item.push_str(val),
+        p if p.ends_with("appmsg/overwrite_newmsgid") && out.overwrite_new_msg_id.is_empty() => {
+            out.overwrite_new_msg_id.push_str(val.trim());
+        }
         _ => {}
     }
 }

@@ -4,7 +4,7 @@ pub mod client;
 pub mod parser;
 pub mod types;
 
-pub use callback::{CallbackEvent, run_callback_server};
+pub use callback::{CallbackEvent, run_callback_server, run_callback_server_with_active};
 pub use client::{
     ContactProfile, DirectoryContactsPage, RedPacketOpenOutcome, SolitaireOutcome,
     TransferSubmitOutcome, WechatPadClient, extract_qr_link,

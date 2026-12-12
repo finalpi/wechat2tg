@@ -15,13 +15,12 @@ fn valid_official_url(input: &str) -> bool {
             && url.password().is_none()
             && url.port().is_none()
             && match url.host_str().map(str::to_ascii_lowercase).as_deref() {
-                Some("weixin.qq.com") => {
+                Some("weixin.qq.com" | "u.wechat.com") => {
                     let path = url.path();
                     path.len() > 3
                         && (path[..3].eq_ignore_ascii_case("/r/")
                             || path[..3].eq_ignore_ascii_case("/q/"))
                 }
-                Some("u.wechat.com") => url.path().len() > 1,
                 _ => false,
             }
     })

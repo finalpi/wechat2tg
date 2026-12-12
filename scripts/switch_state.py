@@ -426,14 +426,21 @@ def refresh(root, expected):
                       SELECT wxid,tg_chat_id,tg_topic_id,'v6 removed' FROM bindings""")
         db.execute("DELETE FROM bindings")
         db.executemany("DELETE FROM retired_bindings WHERE wxid=?", ((key,) for key in expected))
-        db.execute("DELETE FROM app_kv WHERE key LIKE 'forum:%' OR key LIKE 'active-topic:%' OR key='official_forum_chat_id'")
+        if exists(db, "rs_outbox"):
+            db.execute("UPDATE rs_outbox SET status='cancelled', updated_at=unixepoch() WHERE status IN ('pending','sending')")
+        db.execute(
+            "DELETE FROM app_kv WHERE key LIKE 'forum:%' OR key LIKE 'active-topic:%' "
+            "OR key='official_forum_chat_id' OR key LIKE 'rp-state:%' OR key LIKE 'prefer-standalone:%'"
+        )
         if exists(db, "contact", "p"):
             db.execute("DELETE FROM contacts WHERE NOT EXISTS(SELECT 1 FROM p.contact WHERE userName=contacts.wxid)")
             db.execute("DELETE FROM app_settings WHERE name LIKE 'official-menu:%'")
             db.execute("""INSERT OR REPLACE INTO contacts (wxid,nickname,remark,alias,avatar_url,verify_flag,kind,updated_at)
                 SELECT userName,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(alias,''),
                 COALESCE(NULLIF(bigHeadImgUrl,''),smallHeadImgUrl,''),verifyFlag,
-                CASE WHEN userName LIKE '%@openim' THEN 'enterprise' WHEN (verifyFlag & 8)<>0 THEN 'official'
+                CASE WHEN userName LIKE '%@openim' THEN 'enterprise'
+                     WHEN verifyFlag IS NULL THEN 'unknown'
+                     WHEN (verifyFlag & 8)<>0 THEN 'official'
                      ELSE 'personal' END,unixepoch() FROM p.contact WHERE userName<>'' AND userName NOT LIKE '%@chatroom' AND userName NOT LIKE '%@im.chatroom'""")
             if "officialmenu" in cols(db,"contact","p"):
                 db.execute("""INSERT OR REPLACE INTO app_settings SELECT 'official-menu:' || userName,officialMenu
@@ -457,19 +464,23 @@ def refresh(root, expected):
                         continue
                     db.execute("DELETE FROM room_members WHERE chatroom_id=?", (r_id,))
                     for m in parsed_ml:
-                        if not isinstance(m, dict):
+                        if isinstance(m, str):
+                            m_id = m.strip()
+                            m_nick = ""
+                            m_disp = ""
+                        elif isinstance(m, dict):
+                            m_id = str(m.get("UserName") or m.get("userName") or m.get("wxid") or m.get("string") or "").strip()
+                            m_nick = str(m.get("NickName") or m.get("nickName") or "")
+                            m_disp = str(m.get("DisplayName") or m.get("displayName") or "")
+                        else:
                             continue
-                        m_id = str(m.get("UserName") or m.get("userName") or m.get("wxid") or "").strip()
                         if not m_id:
                             continue
+                        if not m_nick:
+                            m_nick = scalar(db, "SELECT COALESCE(NULLIF(remark,''), nickname, '') FROM contacts WHERE wxid=? LIMIT 1", (m_id,)) or ""
                         db.execute(
                             "INSERT OR REPLACE INTO room_members(chatroom_id,wxid,nickname,display_name) VALUES(?,?,?,?)",
-                            (
-                                r_id,
-                                m_id,
-                                str(m.get("NickName") or m.get("nickName") or ""),
-                                str(m.get("DisplayName") or m.get("displayName") or ""),
-                            ),
+                            (r_id, m_id, m_nick, m_disp),
                         )
 
 def put(db, table, keys, values):
@@ -640,10 +651,10 @@ def export_directory(root):
                     fields["nickName"]=name
                 if url:
                     fields["smallHeadImgUrl"]=url
-                members=db.execute("SELECT wxid,nickname,display_name FROM rs.room_members WHERE chatroom_id=?",(room,)).fetchall()
+                members=db.execute("SELECT wxid FROM rs.room_members WHERE chatroom_id=?",(room,)).fetchall()
                 if members:
                     fields["memberList"]=json.dumps(
-                        [{"userName":m_id,"nickName":m_nick,"displayName":m_disp} for m_id,m_nick,m_disp in members],
+                        [m_id for (m_id,) in members if m_id],
                         ensure_ascii=False,
                     )
                 put(db,"room",{"chatroomId":room},fields)
@@ -894,15 +905,14 @@ def export(root, expected, mode):
         db.execute("BEGIN IMMEDIATE")
         overwrite_projection(db,"inbox","rs")
         db.execute("""UPDATE inbox SET telegramStatus=CASE telegramStatus
-                      WHEN 'queued' THEN 'pending' WHEN 'skipped' THEN 'unverified' ELSE telegramStatus END,
+                      WHEN 'pending' THEN 'unknown' WHEN 'queued' THEN 'unknown' WHEN 'syncing' THEN 'unknown'
+                      WHEN 'skipped' THEN 'unverified' ELSE telegramStatus END,
                       status=CASE WHEN status='sent' THEN 'submitted' ELSE status END""")
         export_revoke_info(db)
         for table in ("media","transcript_media","telegram_recalls"):
             if exists(db,table) and exists(db,table,"rs"):
                 overwrite_projection(db,table,"rs")
         validate_export_media(db,root)
-        require(not scalar(db,"SELECT 1 FROM inbox WHERE telegramStatus='pending'"),
-                "pending inbox deliveries cannot be handed back automatically")
 
 
 def switch(storage, target, output=None, mode=None, helper=None):

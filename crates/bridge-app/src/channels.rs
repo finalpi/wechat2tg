@@ -1,5 +1,5 @@
 use crate::bridge::Bridge;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::time::Duration;
 use telegram::{SendOptions, TgCallbackQuery};
 
@@ -174,7 +174,7 @@ impl Bridge {
                                 || a.kind == "video"
                                 || a.kind == "file")
                     })
-                    .take(8)
+                    .take(50)
                     .collect();
                 if !downloadable_atts.is_empty() {
                     let mut inter = interactions.lock().await;
@@ -510,13 +510,139 @@ impl Bridge {
         let app = bridge_core::parse_app_msg(&xml).context("missing record")?;
         let record = bridge_core::parse_chat_record_top_level(&app.record_item);
         let att = record.attachments.get(n).context("missing attachment")?;
-        self.download_record_item(cb, att).await
+        let parent_msg_id = row
+            .source
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| {
+                v.get("MsgId")
+                    .or_else(|| v.get("NewMsgId"))
+                    .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+            })
+            .or_else(|| row.remote_id.as_deref().and_then(|s| s.parse::<i64>().ok()))
+            .unwrap_or(0);
+        self.download_record_item_with_parent(
+            cb,
+            att,
+            Some((row.wxid.as_str(), parent_msg_id, row.remote_id.as_deref().unwrap_or(""))),
+        )
+        .await
     }
 
     pub(crate) async fn download_record_item(
         &self,
         cb: &TgCallbackQuery,
         att: &bridge_core::RecordAttachmentRef,
+    ) -> Result<()> {
+        self.download_record_item_with_parent(cb, att, None).await
+    }
+
+    async fn fallback_record_item_bytes(
+        &self,
+        wxid: &str,
+        att: &bridge_core::RecordAttachmentRef,
+        parent_ctx: Option<(&str, i64, &str)>,
+    ) -> Result<Vec<u8>> {
+        let Some((conv, msg_id, new_msg_id)) = parent_ctx else {
+            bail!("missing parent context for chunk fallback");
+        };
+        if att.kind == "image" && msg_id != 0 {
+            for to_wxid in [conv, wxid] {
+                if to_wxid.is_empty() {
+                    continue;
+                }
+                if let Ok(bytes) = self
+                    .wx
+                    .download_image(wxid, to_wxid, msg_id, att.data_len)
+                    .await
+                    && !bytes.is_empty()
+                {
+                    return Ok(bytes);
+                }
+            }
+        }
+        if att.kind == "file" {
+            let attach_id = if !att.data_id.is_empty() {
+                att.data_id.as_str()
+            } else {
+                att.cdn_url.as_str()
+            };
+            if !attach_id.is_empty() {
+                let mut buf = Vec::new();
+                if self
+                    .wx
+                    .stream_attachment_with_meta(
+                        wxid,
+                        conv,
+                        new_msg_id,
+                        attach_id,
+                        att.data_len,
+                        &mut buf,
+                    )
+                    .await
+                    .is_ok()
+                    && !buf.is_empty()
+                {
+                    return Ok(buf);
+                }
+            }
+        }
+        bail!("record item chunk fallback failed")
+    }
+
+    async fn fallback_record_item_to_file(
+        &self,
+        wxid: &str,
+        att: &bridge_core::RecordAttachmentRef,
+        parent_ctx: Option<(&str, i64, &str)>,
+        dest_path: &std::path::Path,
+    ) -> Result<u64> {
+        let Some((conv, msg_id, new_msg_id)) = parent_ctx else {
+            bail!("missing parent context for chunk fallback");
+        };
+        if att.kind == "file" {
+            let attach_id = if !att.data_id.is_empty() {
+                att.data_id.as_str()
+            } else {
+                att.cdn_url.as_str()
+            };
+            if !attach_id.is_empty() {
+                let mut file = tokio::fs::File::create(dest_path).await?;
+                if self
+                    .wx
+                    .stream_attachment_with_meta(
+                        wxid,
+                        conv,
+                        new_msg_id,
+                        attach_id,
+                        att.data_len,
+                        &mut file,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    let len = tokio::fs::metadata(dest_path).await?.len();
+                    if len > 0 {
+                        return Ok(len);
+                    }
+                }
+            }
+        }
+        if att.kind == "image" && msg_id != 0 {
+            let bytes = self
+                .fallback_record_item_bytes(wxid, att, Some((conv, msg_id, new_msg_id)))
+                .await?;
+            tokio::fs::write(dest_path, &bytes).await?;
+            return Ok(bytes.len() as u64);
+        }
+        bail!("record item file chunk fallback failed")
+    }
+
+    async fn download_record_item_with_parent(
+        &self,
+        cb: &TgCallbackQuery,
+        att: &bridge_core::RecordAttachmentRef,
+        parent_ctx: Option<(&str, i64, &str)>,
     ) -> Result<()> {
         let msg = cb.message.as_ref().context("missing callback")?;
         const BOT_API_LIMIT: u64 = 45 * 1024 * 1024;
@@ -562,9 +688,9 @@ impl Bridge {
                 {
                     Ok(n) if n > 0 => n,
                     _ => {
-                        let bytes = self
+                        match self
                             .wx
-                            .cdn_download_record_item(
+                            .cdn_download_record_item_to_file(
                                 &wxid,
                                 kind,
                                 &att.cdn_key,
@@ -572,16 +698,30 @@ impl Bridge {
                                 &att.data_id,
                                 att.data_len,
                                 &att.full_md5,
+                                &tmp_path,
+                                max_allowed,
                             )
-                            .await?;
-                        tokio::fs::write(&tmp_path, &bytes).await?;
-                        bytes.len() as u64
+                            .await
+                        {
+                            Ok(n) if n > 0 => n,
+                            Err(cdn_err) => {
+                                self.fallback_record_item_to_file(
+                                    &wxid,
+                                    att,
+                                    parent_ctx,
+                                    &tmp_path,
+                                )
+                                .await
+                                .map_err(|_| cdn_err)?
+                            }
+                            Ok(_) => bail!("empty record item"),
+                        }
                     }
                 }
             } else {
-                let bytes = self
+                match self
                     .wx
-                    .cdn_download_record_item(
+                    .cdn_download_record_item_to_file(
                         &wxid,
                         kind,
                         &att.cdn_key,
@@ -589,10 +729,19 @@ impl Bridge {
                         &att.data_id,
                         att.data_len,
                         &att.full_md5,
+                        &tmp_path,
+                        max_allowed,
                     )
-                    .await?;
-                tokio::fs::write(&tmp_path, &bytes).await?;
-                bytes.len() as u64
+                    .await
+                {
+                    Ok(n) if n > 0 => n,
+                    Err(cdn_err) => {
+                        self.fallback_record_item_to_file(&wxid, att, parent_ctx, &tmp_path)
+                            .await
+                            .map_err(|_| cdn_err)?
+                    }
+                    Ok(_) => bail!("empty record item"),
+                }
             };
             ensure!(written > 0 && written <= max_allowed, "invalid length");
             if att.kind == "video" {
@@ -688,7 +837,8 @@ impl Bridge {
             {
                 Ok(b) if !b.is_empty() => b,
                 _ => {
-                    self.wx
+                    match self
+                        .wx
                         .cdn_download_record_item(
                             &wxid,
                             kind,
@@ -698,11 +848,20 @@ impl Bridge {
                             att.data_len,
                             &att.full_md5,
                         )
-                        .await?
+                        .await
+                    {
+                        Ok(b) if !b.is_empty() => b,
+                        Err(cdn_err) => self
+                            .fallback_record_item_bytes(&wxid, att, parent_ctx)
+                            .await
+                            .map_err(|_| cdn_err)?,
+                        Ok(_) => bail!("empty record item"),
+                    }
                 }
             }
         } else {
-            self.wx
+            match self
+                .wx
                 .cdn_download_record_item(
                     &wxid,
                     kind,
@@ -712,7 +871,15 @@ impl Bridge {
                     att.data_len,
                     &att.full_md5,
                 )
-                .await?
+                .await
+            {
+                Ok(b) if !b.is_empty() => b,
+                Err(cdn_err) => self
+                    .fallback_record_item_bytes(&wxid, att, parent_ctx)
+                    .await
+                    .map_err(|_| cdn_err)?,
+                Ok(_) => bail!("empty record item"),
+            }
         };
         ensure!(
             !bytes.is_empty() && (bytes.len() as u64) <= max_allowed,
@@ -1062,9 +1229,27 @@ impl Bridge {
             }
         };
         update_progress("⏳ 正在获取视频号链接…").await;
+        let is_allowed_channels_host = |url: &reqwest::Url| -> bool {
+            let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+            matches!(url.scheme(), "https" | "http")
+                && ["qq.com", "qpic.cn", "qlogo.cn", "wechat.com"]
+                    .iter()
+                    .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+        };
         let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let http_media = reqwest::Client::builder()
+            .read_timeout(Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error("too many redirects")
+                } else if !is_allowed_channels_host(attempt.url()) {
+                    attempt.error("invalid redirect media host")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()?;
         let detail: serde_json::Value = http
             .post(format!(
@@ -1372,14 +1557,7 @@ impl Bridge {
         let selected = select_channels_download_target(media, max as u64)
             .context("missing URL")?;
         let url = reqwest::Url::parse(&selected.url)?;
-        let host = url.host_str().unwrap_or_default();
-        ensure!(
-            matches!(url.scheme(), "https" | "http")
-                && ["qq.com", "qpic.cn", "qlogo.cn", "wechat.com"]
-                    .iter()
-                    .any(|h| host == *h || host.ends_with(&format!(".{h}"))),
-            "invalid media host"
-        );
+        ensure!(is_allowed_channels_host(&url), "invalid media host");
         update_progress("⏳ 正在下载并解密视频…").await;
         // Stream video directly to a temp file to avoid holding 512 MiB in RAM (`v6` parity).
         let tmp_path = std::env::temp_dir().join(format!("wx-channels-{}.mp4", uuid::Uuid::new_v4()));
@@ -1390,7 +1568,7 @@ impl Bridge {
             }
         }
         let _cleanup = TempCleanup(tmp_path.clone());
-        let mut resp = http.get(url).send().await?.error_for_status()?;
+        let mut resp = http_media.get(url).send().await?.error_for_status()?;
         let total_size = resp.content_length().unwrap_or(0) as usize;
         let mut written: usize = 0;
         let mut last_pct: usize = 0;

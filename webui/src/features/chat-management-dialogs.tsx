@@ -300,6 +300,8 @@ export function ChatInfoDialog({
   const isGroup = contact.kind === 'group' && contact.wxId.endsWith('@chatroom')
   const isDeletableFriend = contact.kind === 'contact'
     && !contact.wxId.endsWith('@chatroom')
+    && !contact.wxId.endsWith('@im.chatroom')
+    && !contact.wxId.endsWith('@openim')
     && !contact.wxId.startsWith('gh_')
     && !['official', 'service'].includes(contact.category || '')
     && !['filehelper', 'weixin', 'fmessage', 'medianote', 'floatbottle', 'qmessage', 'qqmail'].includes(contact.wxId)

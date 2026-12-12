@@ -156,21 +156,31 @@ async fn handle_mcp_rpc(
         return StatusCode::ACCEPTED.into_response();
     }
     match req.method.as_str() {
-        "initialize" => Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": "2025-03-26",
-                "serverInfo": {
-                    "name": "wechat2tg",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {
-                    "tools": {}
+        "initialize" => {
+            const SUPPORTED_VERSIONS: &[&str] =
+                &["2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"];
+            let negotiated = req
+                .params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .filter(|v| SUPPORTED_VERSIONS.contains(v))
+                .unwrap_or("2025-03-26");
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "serverInfo": {
+                        "name": "wechat2tg",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": {
+                        "tools": {}
+                    }
                 }
-            }
-        }))
-        .into_response(),
+            }))
+            .into_response()
+        }
         "ping" => Json(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -238,6 +248,14 @@ async fn handle_mcp_rpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if let Err(msg) = validate_tool_arguments(&state, name, &args) {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": msg }
+                }))
+                .into_response();
+            }
             match execute_tool(&state, scope, name, &args).await {
                 Ok(val) => Json(json!({
                     "jsonrpc": "2.0",
@@ -394,6 +412,82 @@ fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
     })
 }
 
+fn validate_tool_arguments(state: &McpState, name: &str, args: &Value) -> Result<(), String> {
+    let Some(obj) = args.as_object() else {
+        return Err("Invalid params: arguments must be an object".to_string());
+    };
+    let tool_spec = if state.center.is_some() {
+        if name == "wechat_status" {
+            Some(json!({"inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}}))
+        } else {
+            compat_tools(McpScope::ReadWrite)
+                .into_iter()
+                .find(|t| t["name"] == name)
+        }
+    } else {
+        match name {
+            "wechat_status" => Some(
+                json!({"inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}}),
+            ),
+            "wechat_list_contacts" | "wechat_list_rooms" | "wechat_list_conversations" => Some(
+                json!({"inputSchema": {"type": "object", "properties": {"query": {}, "limit": {}}, "additionalProperties": false}}),
+            ),
+            "wechat_get_messages" => Some(
+                json!({"inputSchema": {"type": "object", "properties": {"wxid": {}, "limit": {}}, "additionalProperties": false}}),
+            ),
+            _ => None,
+        }
+    };
+    let Some(spec) = tool_spec else {
+        return Ok(());
+    };
+    let schema = &spec["inputSchema"];
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+            for key in obj.keys() {
+                if !props.contains_key(key) {
+                    return Err(format!("Invalid params: unknown argument '{key}'"));
+                }
+            }
+        }
+        // Also enforce strict nested object schemas (e.g. `mentions`).
+        for (key, val) in obj {
+            if let Some(prop_schema) = props.get(key)
+                && prop_schema.get("additionalProperties").and_then(Value::as_bool) == Some(false)
+                && let Some(sub_props) = prop_schema.get("properties").and_then(Value::as_object)
+            {
+                let Some(sub_obj) = val.as_object() else {
+                    if !val.is_null() {
+                        return Err(format!("Invalid params: '{key}' must be an object"));
+                    }
+                    continue;
+                };
+                for sub_key in sub_obj.keys() {
+                    if !sub_props.contains_key(sub_key) {
+                        return Err(format!(
+                            "Invalid params: unknown property '{key}.{sub_key}'"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalized_authority(scheme: &str, auth: &axum::http::uri::Authority) -> String {
+    let host = auth.host().to_ascii_lowercase();
+    let default_port = match scheme {
+        "http" => Some(80u16),
+        "https" => Some(443u16),
+        _ => None,
+    };
+    match auth.port_u16() {
+        Some(p) if Some(p) != default_port => format!("{host}:{p}"),
+        _ => host,
+    }
+}
+
 fn is_safe_host_and_origin(headers: &HeaderMap, endpoint: &str) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
@@ -402,21 +496,39 @@ fn is_safe_host_and_origin(headers: &HeaderMap, endpoint: &str) -> bool {
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !origin.eq_ignore_ascii_case(&format!("https://{host}"))
-        && !origin.eq_ignore_ascii_case(&format!("http://{host}"))
+    let Ok(host_auth) = host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let Ok(origin_uri) = origin.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    let Some(origin_scheme) = origin_uri.scheme_str() else {
+        return false;
+    };
+    if !matches!(origin_scheme, "http" | "https") {
+        return false;
+    }
+    let Some(origin_auth) = origin_uri.authority() else {
+        return false;
+    };
+    if normalized_authority(origin_scheme, origin_auth)
+        != normalized_authority(origin_scheme, &host_auth)
     {
         return false;
     }
-    let Ok(auth) = host.parse::<axum::http::uri::Authority>() else {
-        return false;
-    };
-    if matches!(auth.host(), "localhost" | "127.0.0.1" | "[::1]") {
+    if matches!(host_auth.host(), "localhost" | "127.0.0.1" | "[::1]") {
         return true;
     }
-    endpoint
-        .split_once("://")
-        .map(|(_, tail)| tail.split('/').next().unwrap_or_default())
-        .is_some_and(|v| host.eq_ignore_ascii_case(v))
+    let Ok(ep_uri) = endpoint.trim().parse::<axum::http::Uri>() else {
+        return false;
+    };
+    let Some(ep_scheme) = ep_uri.scheme_str() else {
+        return false;
+    };
+    let Some(ep_auth) = ep_uri.authority() else {
+        return false;
+    };
+    normalized_authority(ep_scheme, ep_auth) == normalized_authority(ep_scheme, &host_auth)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -768,6 +880,34 @@ mod tests {
                 .unwrap()
                 .contains("read_write")
         );
+
+        // Protocol version negotiation
+        let r_init: Value = client
+            .post(&url)
+            .bearer_auth("write-secret-token")
+            .json(&json!({"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(r_init["result"]["protocolVersion"], "2024-11-05");
+
+        // Unknown tool argument rejected with -32602
+        let r_bad: Value = client
+            .post(&url)
+            .bearer_auth("write-secret-token")
+            .json(&json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"wechat_status","arguments":{"unexpected":1}}}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(r_bad["error"]["code"], -32602);
+
+        // Default-port normalization in Origin/Host check
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::HOST, "mcp.example".parse().unwrap());
+        hdrs.insert(header::ORIGIN, "https://mcp.example:443".parse().unwrap());
+        assert!(is_safe_host_and_origin(&hdrs, "https://mcp.example:443/mcp"));
         Ok(())
     }
 }

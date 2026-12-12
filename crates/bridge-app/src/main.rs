@@ -27,7 +27,7 @@ use telegram_mtproto::{BotMtprotoClient, MtprotoConfig, MtprotoEvent, UserMtprot
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
-use wechat_pad::{CallbackEvent, WechatPadClient, run_callback_server};
+use wechat_pad::{CallbackEvent, WechatPadClient, run_callback_server_with_active};
 
 struct AttachedTelegramPort {
     tg: TelegramClient,
@@ -1059,8 +1059,11 @@ async fn run_bridge() -> Result<()> {
     if cfg.wx_receive_mode.eq_ignore_ascii_case("callback") {
         let (tx, mut rx) = mpsc::channel::<CallbackEvent>(256);
         let bind_addr = cfg.wx_callback_bind;
+        let active_handle = bridge.active_wxid_handle();
         tokio::spawn(async move {
-            if let Err(err) = run_callback_server(bind_addr, tx).await {
+            if let Err(err) =
+                run_callback_server_with_active(bind_addr, tx, Some(active_handle)).await
+            {
                 error!(%err, "WeChat callback server stopped");
             }
         });
@@ -1070,20 +1073,21 @@ async fn run_bridge() -> Result<()> {
                 match ev {
                     CallbackEvent::Messages { wxid, msgs } => {
                         let active = cb_bridge.active_wxid().await;
-                        if let Some(ref current) = active
-                            && !current.is_empty()
-                            && current != &wxid
-                        {
+                        if active.as_deref() != Some(wxid.as_str()) {
                             warn!(
                                 callback_wxid = %wxid,
-                                active_wxid = %current,
-                                "ignoring WeChat callback batch for non-active account"
+                                active_wxid = ?active,
+                                "ignoring WeChat callback batch for non-active/logged-out account"
                             );
                             continue;
                         }
                         cb_bridge.handle_raw_wechat_batch(&wxid, msgs).await;
                     }
-                    CallbackEvent::WakeSync { .. } => {
+                    CallbackEvent::WakeSync { wxid } => {
+                        let active = cb_bridge.active_wxid().await;
+                        if active.as_deref() != Some(wxid.as_str()) {
+                            continue;
+                        }
                         cb_bridge.sync_once().await;
                     }
                 }

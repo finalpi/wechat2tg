@@ -139,8 +139,15 @@ impl WechatPadClient {
             .json()
             .await
             .ok()?;
+        if resp.code != 0 || !resp.success {
+            return None;
+        }
         resp.data
-            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
             .filter(|s| !s.is_empty())
     }
 
@@ -858,8 +865,20 @@ impl WechatPadClient {
         chatroom_id: &str,
         announcement: &str,
     ) -> Result<()> {
+        self.set_chatroom_announcement_with_fallback(wxid, chatroom_id, announcement, None)
+            .await
+    }
+
+    pub async fn set_chatroom_announcement_with_fallback(
+        &self,
+        wxid: &str,
+        chatroom_id: &str,
+        announcement: &str,
+        cached_owner: Option<&str>,
+    ) -> Result<()> {
         let announcement = group_management::clearable(announcement, 2000)?;
-        self.require_admin(wxid, chatroom_id).await?;
+        self.require_admin_with_fallback(wxid, chatroom_id, cached_owner)
+            .await?;
         let http_resp = self
             .http
             .post(self.url("/Group/SetChatRoomAnnouncement"))
@@ -1330,6 +1349,93 @@ impl WechatPadClient {
                 "Data",
             ],
         )
+    }
+
+    /// Streams a merged chat-record attachment directly to disk (`Accept: application/octet-stream`,
+    /// 600s total / 180s chunk idle timeout) to match `v6:WechatFileDownload.ts:streamCdnRecordItem`
+    /// without buffering large (`>45 MiB`) JSON+base64 payloads in RAM.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cdn_download_record_item_to_file(
+        &self,
+        wxid: &str,
+        data_type: i32,
+        cdn_key: &str,
+        cdn_url: &str,
+        data_id: &str,
+        data_len: u64,
+        full_md5: &str,
+        dest_path: &std::path::Path,
+        max_bytes: u64,
+    ) -> Result<u64> {
+        use tokio::io::AsyncWriteExt;
+        let mut resp = self
+            .http
+            .post(self.url("/Tools/CdnDownloadRecordItem"))
+            .header(reqwest::header::ACCEPT, "application/octet-stream")
+            .timeout(Duration::from_secs(600))
+            .json(&json!({
+                "Wxid": wxid,
+                "DataType": data_type,
+                "IsThumb": 0,
+                "CdnDataKey": cdn_key,
+                "CdnDataUrl": cdn_url,
+                "DataId": data_id,
+                "DataSize": data_len,
+                "FullMd5": full_md5,
+                "Diagnostic": false
+            }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("CdnDownloadRecordItem HTTP {}", resp.status());
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ct.contains("application/json") {
+            let api_resp: ApiResponse<Value> = resp.json().await?;
+            let bytes = extract_base64_payload(
+                &api_resp,
+                &[
+                    "Image/Image",
+                    "Image",
+                    "data/buffer",
+                    "data/Buffer",
+                    "Data/buffer",
+                    "Data/Buffer",
+                    "FileData",
+                    "buffer",
+                    "Buffer",
+                    "Base64",
+                    "Data",
+                ],
+            )?;
+            anyhow::ensure!(
+                !bytes.is_empty() && (bytes.len() as u64) <= max_bytes,
+                "invalid record item length"
+            );
+            tokio::fs::write(dest_path, &bytes).await?;
+            return Ok(bytes.len() as u64);
+        }
+        let mut file = tokio::fs::File::create(dest_path).await?;
+        let mut written: u64 = 0;
+        while let Some(chunk) =
+            tokio::time::timeout(Duration::from_secs(180), resp.chunk())
+                .await
+                .map_err(|_| anyhow::anyhow!("CdnDownloadRecordItem stream idle timeout"))??
+        {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > max_bytes {
+                bail!("record item exceeds limit");
+            }
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        anyhow::ensure!(written > 0, "empty record item stream");
+        Ok(written)
     }
 
     /// Transcribes a WeChat voice message via WeChat's native `/Tools/VoiceToText` endpoint
@@ -1868,6 +1974,21 @@ impl WechatPadClient {
         total_len: u64,
         writer: &mut W,
     ) -> Result<()> {
+        self.stream_attachment_with_appid(wxid, "", user_name, new_msg_id, attach_id, total_len, writer)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_attachment_with_appid<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        wxid: &str,
+        app_id: &str,
+        user_name: &str,
+        new_msg_id: &str,
+        attach_id: &str,
+        total_len: u64,
+        writer: &mut W,
+    ) -> Result<()> {
         use tokio::io::AsyncWriteExt;
         const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
         if total_len > LIMIT {
@@ -1890,7 +2011,7 @@ impl WechatPadClient {
                 .timeout(Duration::from_secs(60))
                 .json(&json!({
                     "Wxid": wxid,
-                    "AppID": "",
+                    "AppID": app_id,
                     "AttachId": attach_id,
                     "DataLen": actual_total.max(req_len),
                     "NewMsgId": new_msg_num,
@@ -2610,14 +2731,38 @@ impl WechatPadClient {
         }))
     }
 
-    /// Renames a WeChat group (`/Group/SetChatRoomName`).
+    /// Renames a WeChat group (`/Group/SetChatRoomName`) after checking admin permissions.
     pub async fn set_chatroom_name(&self, wxid: &str, chatroom_id: &str, name: &str) -> Result<()> {
+        self.set_chatroom_name_with_fallback(wxid, chatroom_id, name, None)
+            .await
+    }
+
+    pub async fn set_chatroom_name_with_fallback(
+        &self,
+        wxid: &str,
+        chatroom_id: &str,
+        name: &str,
+        cached_owner: Option<&str>,
+    ) -> Result<()> {
+        self.require_admin_with_fallback(wxid, chatroom_id, cached_owner)
+            .await?;
+        self.set_chatroom_name_unchecked(wxid, chatroom_id, name).await
+    }
+
+    /// Renames a WeChat group directly (`/Group/SetChatRoomName`) without an extra live
+    /// `GetChatRoomInfo` admin round-trip — used right after `create_chatroom` where WeChat's
+    /// room metadata may briefly lag (`v6:WechatGroupManageService.ts:380-390`).
+    pub async fn set_chatroom_name_unchecked(
+        &self,
+        wxid: &str,
+        chatroom_id: &str,
+        name: &str,
+    ) -> Result<()> {
         let name = name.trim();
         anyhow::ensure!(
             !name.is_empty() && name.encode_utf16().count() <= 64,
             "群名必须为 1 至 64 字符"
         );
-        self.require_admin(wxid, chatroom_id).await?;
         let http_resp = self
             .http
             .post(self.url("/Group/SetChatRoomName"))

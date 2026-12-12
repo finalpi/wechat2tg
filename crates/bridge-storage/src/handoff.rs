@@ -400,22 +400,47 @@ pub async fn prepare_sqlite_auto_handoff(
     }
 
     let db_cfg = store.get_v6_bot_config().await?;
+    let env_blob: serde_json::Map<String, serde_json::Value> = store
+        .get_app_setting("environment")
+        .await?
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let saved_env_str = |key: &str| -> Option<String> {
+        env_blob
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     let effective_forum_override = match env_forum_override {
         Some(v) if !v.trim().is_empty() => Some(v.to_owned()),
-        _ => store
-            .get_app_setting("FORUM_TOPICS_MODE")
-            .await?
-            .filter(|v| !v.trim().is_empty()),
+        _ => match saved_env_str("FORUM_TOPICS_MODE") {
+            Some(v) => Some(v),
+            None => store
+                .get_app_setting("FORUM_TOPICS_MODE")
+                .await?
+                .filter(|v| !v.trim().is_empty()),
+        },
     };
     let effective_official_topics = match official_topics_env {
         Some(v) => v,
         None => {
-            let saved_flag = match store.get_app_setting("OFFICIAL_ACCOUNT_FORUM_ENABLED").await? {
-                Some(v) if !v.trim().is_empty() => Some(v),
-                _ => store
-                    .get_app_setting("OFFICIAL_ACCOUNT_TOPICS_ENABLED")
+            let saved_flag = saved_env_str("OFFICIAL_ACCOUNT_FORUM_ENABLED")
+                .or_else(|| saved_env_str("OFFICIAL_ACCOUNT_TOPICS_ENABLED"));
+            let saved_flag = match saved_flag {
+                Some(v) => Some(v),
+                None => match store
+                    .get_app_setting("OFFICIAL_ACCOUNT_FORUM_ENABLED")
                     .await?
-                    .filter(|v| !v.trim().is_empty()),
+                {
+                    Some(v) if !v.trim().is_empty() => Some(v),
+                    _ => store
+                        .get_app_setting("OFFICIAL_ACCOUNT_TOPICS_ENABLED")
+                        .await?
+                        .filter(|v| !v.trim().is_empty()),
+                },
             };
             saved_flag.is_some_and(|v| {
                 matches!(

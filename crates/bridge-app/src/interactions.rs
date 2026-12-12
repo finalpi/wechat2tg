@@ -324,6 +324,15 @@ impl Default for BlacklistViewState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct BlacklistCandidateSession {
+    pub query: String,
+    pub note: String,
+    pub candidates: Vec<(String, String, i32)>,
+    pub include_research: bool,
+    pub created: std::time::Instant,
+}
+
 pub type MomentCursor = (bool, u64);
 pub type MomentPageCacheEntry = (
     std::collections::BTreeMap<u64, Value>,
@@ -353,6 +362,8 @@ pub struct InteractionStore {
     pub blacklist_targets: HashMap<String, String>,
     /// Optional note carried by candidate picker tokens (`tok -> note`) for `/blacklist add <kw> | <note>`.
     pub blacklist_pick_notes: HashMap<String, String>,
+    /// Paginated `/blacklist add` candidate sessions (`sess_tok -> session`).
+    pub blacklist_pick_sessions: HashMap<String, BlacklistCandidateSession>,
     /// Extra Telegram message IDs (e.g. compatible-mode photo albums) attached to the latest `/moments` card per scope.
     pub moment_extra_ids: HashMap<(i64, Option<i64>), Vec<i64>>,
     /// Back-stack of `(local, cursor)` visited in `/moments` per scope for `‹ 上一条`.
@@ -565,7 +576,7 @@ impl InteractionStore {
             let rich_btn = json!({
                 "type": "button",
                 "button": {
-                    "text": truncate_chars(label, 48),
+                    "text": truncate_chars(label, 140),
                     "callback_data": cb,
                     "style": "link"
                 }
@@ -581,7 +592,7 @@ impl InteractionStore {
                 arr.push(json!(format!("    {num}. ")));
                 arr.push(rich_btn);
             }
-            item_buttons.push(InlineButton::callback(truncate_chars(label, 36), cb));
+            item_buttons.push(InlineButton::callback(truncate_chars(label, 48), cb));
         }
 
         if visible.is_empty()

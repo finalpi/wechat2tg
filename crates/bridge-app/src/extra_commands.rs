@@ -22,17 +22,30 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn format_member_label(wxid: &str, name: &str, is_dup: bool, max_chars: usize) -> String {
+fn format_member_label(
+    wxid: &str,
+    name: &str,
+    nickname: Option<&str>,
+    is_dup: bool,
+    max_chars: usize,
+) -> String {
     let base = if is_dup {
-        let tail: String = wxid
-            .chars()
-            .rev()
-            .take(6)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        format!("{name} ({tail})")
+        let disambig = nickname
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && *n != name);
+        if let Some(nick) = disambig {
+            format!("{name} ({nick})")
+        } else {
+            let tail: String = wxid
+                .chars()
+                .rev()
+                .take(6)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            format!("{name} ({tail})")
+        }
     } else {
         name.to_string()
     };
@@ -49,6 +62,7 @@ enum Purpose {
 struct Picker {
     purpose: Purpose,
     members: Vec<(String, String)>,
+    nicks: BTreeMap<String, String>,
     selected: BTreeSet<usize>,
     all: bool,
     page: usize,
@@ -204,7 +218,8 @@ impl Picker {
                             ""
                         };
                         let is_dup = self.members.iter().any(|(id, n)| n == name && id != wxid);
-                        let label = format_member_label(wxid, name, is_dup, 20);
+                        let nick = self.nicks.get(wxid).map(String::as_str);
+                        let label = format_member_label(wxid, name, nick, is_dup, 20);
                         button(format!("{mark}{label}"), tok, &idx.to_string())
                     })
                     .collect::<Vec<_>>();
@@ -307,7 +322,8 @@ impl Picker {
                             ""
                         };
                         let is_dup = self.members.iter().any(|(id, n)| n == mname && id != wxid);
-                        let label = format_member_label(wxid, mname, is_dup, 14);
+                        let nick = self.nicks.get(wxid).map(String::as_str);
+                        let label = format_member_label(wxid, mname, nick, is_dup, 14);
                         button(format!("{mark}{label}"), tok, &idx.to_string())
                     })
                     .collect::<Vec<_>>();
@@ -383,7 +399,8 @@ impl Picker {
                             ""
                         };
                         let is_dup = self.members.iter().any(|(id, n)| n == mname && id != wxid);
-                        let label = format_member_label(wxid, mname, is_dup, 14);
+                        let nick = self.nicks.get(wxid).map(String::as_str);
+                        let label = format_member_label(wxid, mname, nick, is_dup, 14);
                         button(format!("{mark}{label}"), tok, &idx.to_string())
                     })
                     .collect::<Vec<_>>();
@@ -805,16 +822,28 @@ impl Bridge {
                         .get_chatroom_meta(&account, room)
                         .await
                         .ok();
+                    if let Some(ref m) = meta
+                        && !m.owner_wxid.trim().is_empty()
+                    {
+                        let _ = self
+                            .store
+                            .set_kv(&format!("room-owner:{room}"), m.owner_wxid.trim())
+                            .await;
+                    }
                     let cached_owner = self
                         .store
                         .get_kv(&format!("room-owner:{room}"))
                         .await
                         .ok()
                         .flatten();
+                    let live_owner_known = meta
+                        .as_ref()
+                        .is_some_and(|m| !m.owner_wxid.trim().is_empty());
                     let is_admin = meta
                         .as_ref()
                         .is_some_and(|m| m.is_admin || m.owner_wxid == account)
-                        || cached_owner.as_deref() == Some(account.as_str());
+                        || (!live_owner_known
+                            && cached_owner.as_deref() == Some(account.as_str()));
                     if !is_admin {
                         bail!("仅群主或群管理员可以修改群公告。");
                     }
@@ -843,8 +872,21 @@ impl Bridge {
                     return Ok(None);
                 }
                 ensure!(!arg.trim().is_empty(), "请输入文字内容");
+                let cached_owner = self
+                    .store
+                    .get_kv(&format!("room-owner:{room}"))
+                    .await
+                    .ok()
+                    .flatten();
                 if cmd == "/rename" {
-                    self.wx.set_chatroom_name(&account, room, arg).await?;
+                    self.wx
+                        .set_chatroom_name_with_fallback(
+                            &account,
+                            room,
+                            arg,
+                            cached_owner.as_deref(),
+                        )
+                        .await?;
                     let mut tg_synced = false;
                     let (target_title, avatar_url) =
                         if let Some(mut info) = self.store.get_room(room).await? {
@@ -889,7 +931,12 @@ impl Bridge {
                     return Ok(Some(done));
                 }
                 self.wx
-                    .set_chatroom_announcement(&account, room, arg)
+                    .set_chatroom_announcement_with_fallback(
+                        &account,
+                        room,
+                        arg,
+                        cached_owner.as_deref(),
+                    )
                     .await?;
                 let done = if arg == "-" || arg.eq_ignore_ascii_case("clear") {
                     "✅ 已清空群公告".to_string()
@@ -1198,30 +1245,35 @@ impl Bridge {
                 let (query, body) = arg_parts(arg);
                 let selected = BTreeSet::new();
                 let mut all = false;
-                let (purpose, members) = if cmd == "/at" {
+                let (purpose, members, nicks) = if cmd == "/at" {
                     let room = binding
                         .as_deref()
                         .filter(|v| v.ends_with("@chatroom"))
                         .context("请在已绑定的微信群聊中使用 /at。")?;
-                    let mut people = self
-                        .store
-                        .list_room_members(room)
-                        .await?
+                    let raw_members = {
+                        let cached = self.store.list_room_members(room).await?;
+                        if !cached.is_empty() {
+                            cached
+                        } else if let Ok(live_members) =
+                            self.wx.get_chatroom_members(&account, room).await
+                            && !live_members.is_empty()
+                        {
+                            let _ = self.store.upsert_room_members(&live_members).await;
+                            live_members
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    let member_nicks: BTreeMap<String, String> = raw_members
+                        .iter()
+                        .filter(|m| !m.nickname.trim().is_empty())
+                        .map(|m| (m.wxid.clone(), m.nickname.trim().to_string()))
+                        .collect();
+                    let mut people = raw_members
                         .into_iter()
                         .filter(|m| m.wxid != account)
                         .map(|m| (m.wxid.clone(), m.best_name().to_owned()))
                         .collect::<Vec<_>>();
-                    if people.is_empty()
-                        && let Ok(live_members) = self.wx.get_chatroom_members(&account, room).await
-                        && !live_members.is_empty()
-                    {
-                        let _ = self.store.upsert_room_members(&live_members).await;
-                        people = live_members
-                            .into_iter()
-                            .filter(|m| m.wxid != account)
-                            .map(|m| (m.wxid.clone(), m.best_name().to_owned()))
-                            .collect();
-                    }
                     let mut content = body.to_string();
                     let mut allow_direct = false;
                     let mut filter_query = String::new();
@@ -1244,12 +1296,17 @@ impl Bridge {
                         );
                         people.retain(|(id, _)| *id == raw_link.wx_sender_id);
                         if people.is_empty() {
-                            people.push((raw_link.wx_sender_id.clone(), raw_link.wx_sender_id));
+                            let resolved_name = self
+                                .resolve_member_mention_name(
+                                    room,
+                                    &raw_link.wx_sender_id,
+                                    Some(&raw_link.wx_msg_id),
+                                )
+                                .await;
+                            people.push((raw_link.wx_sender_id.clone(), resolved_name));
                         }
                         content = arg.into();
                         allow_direct = true;
-                    } else if msg.real_reply().is_some() && query.is_empty() {
-                        bail!("未找到被回复消息对应的微信群成员，请改用 @昵称 或 /at 选人。");
                     } else if !query.is_empty() {
                         let raw_trimmed = arg.trim().trim_start_matches('@');
                         let q = query.trim_start_matches('@');
@@ -1300,6 +1357,22 @@ impl Bridge {
                                 allow_direct = people.len() == 1 && !content.is_empty();
                             }
                         }
+                    }
+                    if !all && people.len() > 1 && !content.is_empty() && !filter_query.is_empty() {
+                        let original_plain = format!("@{filter_query} {content}");
+                        self.open_at_disambiguation(
+                            msg,
+                            &account,
+                            room,
+                            &original_plain,
+                            String::new(),
+                            Vec::new(),
+                            &filter_query,
+                            format!(" {content}"),
+                            people,
+                        )
+                        .await;
+                        return Ok(None);
                     }
                     if !all && people.is_empty() {
                         if !filter_query.is_empty() {
@@ -1399,9 +1472,10 @@ impl Bridge {
                             query: filter_query,
                         },
                         people,
+                        member_nicks,
                     )
                 } else {
-                    let mut people = self
+                    let raw_contacts: Vec<_> = self
                         .store
                         .list_contacts((cmd == "/invite" && !arg.is_empty()).then_some(arg), 50000)
                         .await?
@@ -1416,6 +1490,14 @@ impl Bridge {
                                 && (c.wxid.ends_with("@openim")
                                     || is_official_verify_flag(c.verify_flag) != Some(true))
                         })
+                        .collect();
+                    let contact_nicks: BTreeMap<String, String> = raw_contacts
+                        .iter()
+                        .filter(|c| !c.nickname.trim().is_empty())
+                        .map(|c| (c.wxid.clone(), c.nickname.trim().to_string()))
+                        .collect();
+                    let mut people = raw_contacts
+                        .into_iter()
                         .map(|c| (c.wxid.clone(), c.display_name().to_owned()))
                         .collect::<Vec<_>>();
                     let purpose = if cmd == "/invite" {
@@ -1456,11 +1538,12 @@ impl Bridge {
                             "没有找到可选的好友，请先 /sync 同步"
                         }
                     );
-                    (purpose, people)
+                    (purpose, people, contact_nicks)
                 };
                 Action::Picker(Picker {
                     purpose,
                     members,
+                    nicks,
                     selected,
                     all,
                     page: 0,
@@ -1603,13 +1686,23 @@ impl Bridge {
         candidates: Vec<(String, String)>,
     ) {
         let token = uuid::Uuid::new_v4().simple().to_string();
+        let nick_map: BTreeMap<String, String> = self
+            .store
+            .list_room_members(room_wxid)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| !m.nickname.trim().is_empty())
+            .map(|m| (m.wxid, m.nickname.trim().to_string()))
+            .collect();
         let mut rows = Vec::new();
         let cand_buttons: Vec<InlineButton> = candidates
             .iter()
             .enumerate()
             .map(|(idx, (wxid, name))| {
                 let is_dup = candidates.iter().any(|(id, n)| n == name && id != wxid);
-                let label = format_member_label(wxid, name, is_dup, 20);
+                let nick = nick_map.get(wxid).map(String::as_str);
+                let label = format_member_label(wxid, name, nick, is_dup, 20);
                 button(format!("@{label}"), &token, &idx.to_string())
             })
             .collect();
@@ -2195,6 +2288,15 @@ impl Bridge {
                         }
                         Err(next_err) => {
                             let next_tok = uuid::Uuid::new_v4().simple().to_string();
+                            let nick_map: BTreeMap<String, String> = self
+                                .store
+                                .list_room_members(&room_wxid)
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|m| !m.nickname.trim().is_empty())
+                                .map(|m| (m.wxid, m.nickname.trim().to_string()))
+                                .collect();
                             let mut rows = Vec::new();
                             let cand_buttons: Vec<InlineButton> = next_err
                                 .candidates
@@ -2205,7 +2307,8 @@ impl Bridge {
                                         .candidates
                                         .iter()
                                         .any(|(id, n)| n == cname && id != cid);
-                                    let label = format_member_label(cid, cname, is_dup, 20);
+                                    let nick = nick_map.get(cid).map(String::as_str);
+                                    let label = format_member_label(cid, cname, nick, is_dup, 20);
                                     button(format!("@{label}"), &next_tok, &i.to_string())
                                 })
                                 .collect();
@@ -2280,7 +2383,7 @@ impl Bridge {
                         let renamed = !name.is_empty()
                             && self
                                 .wx
-                                .set_chatroom_name(&account, &id, &name)
+                                .set_chatroom_name_unchecked(&account, &id, &name)
                                 .await
                                 .is_ok();
                         if let Ok((_, rooms)) = self
@@ -2708,6 +2811,18 @@ impl Bridge {
         if let Ok(binds) = self.store.list_bindings().await {
             targets.extend(binds.into_iter().filter(|b| !b.is_room).map(|b| b.wxid));
         }
+        // Include unbound contacts enabled via `/moments <wxid>` (`moments-daily:{account}:{target}`).
+        let daily_prefix = format!("moments-daily:{account}:");
+        if let Ok(kv_rows) = self.store.list_kv_prefix(&daily_prefix).await {
+            for (k, v) in kv_rows {
+                if v == "true"
+                    && let Some(t) = k.strip_prefix(&daily_prefix)
+                    && !t.trim().is_empty()
+                {
+                    targets.insert(t.trim().to_string());
+                }
+            }
+        }
         let now = Utc::now().timestamp();
         let mut due: Vec<(i64, String)> = Vec::new();
         for target in targets {
@@ -3130,6 +3245,7 @@ mod tests {
         let mut p = Picker {
             purpose: Purpose::Create("组 <A>".into()),
             members: (0..45).map(|i| (format!("wx{i}"), i.to_string())).collect(),
+            nicks: BTreeMap::new(),
             selected: BTreeSet::new(),
             all: false,
             page: 0,
@@ -3154,6 +3270,7 @@ mod tests {
                 body: String::new(),
                 query: String::new(),
             },
+            nicks: BTreeMap::new(),
             selected: BTreeSet::new(),
             all: false,
             page: 0,
@@ -3448,15 +3565,26 @@ impl Bridge {
                 (p, more, tip_opt)
             };
             tip_text = tip;
-            let depth = self
-                .interactions
-                .lock()
-                .await
-                .moment_history
-                .get(&scope(m))
-                .map(|h| h.len() + 1)
-                .unwrap_or(1);
-            (posts, more, format!("{depth}"))
+            let (depth, total_cached) = {
+                let inter = self.interactions.lock().await;
+                let d = inter
+                    .moment_history
+                    .get(&scope(m))
+                    .map(|h| h.len() + 1)
+                    .unwrap_or(1);
+                let cached_n = inter
+                    .moment_page_cache
+                    .get(&format!("{account}:{target}"))
+                    .map(|(map, _, _, _)| map.len())
+                    .unwrap_or(posts.len());
+                (d, cached_n.max(d))
+            };
+            let pos_label = if more {
+                format!("{depth}/{total_cached}+")
+            } else {
+                format!("{depth}/{total_cached}")
+            };
+            (posts, more, pos_label)
         };
         posts.sort_by_key(|p| std::cmp::Reverse(p["id"].as_u64()));
         let short_name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(48).collect();
@@ -3538,15 +3666,9 @@ impl Bridge {
             return Ok(String::new());
         };
         let id = post["id"].as_u64().context("无效的朋友圈 ID")?;
-        let daily = self
-            .store
-            .get_kv(&format!("moments-daily:{account}:{target}"))
-            .await?
-            .as_deref()
-            == Some("true");
         let photos = super::moment_photos::preview(account, target, post, local).await;
-        // Auto-archive viewed online posts (metadata + downloaded photos) when daily archiving is enabled (`v6` parity).
-        if !local && daily {
+        // Auto-archive viewed online posts unconditionally so `本地归档` count stays in sync (`v6:MomentsTelegram.ts:450`).
+        if !local {
             let archive_key = format!("moments:{account}:{target}");
             if let Ok(mut archive) = self.read_archive(&archive_key).await
                 && let std::collections::btree_map::Entry::Vacant(e) = archive.entry(id)

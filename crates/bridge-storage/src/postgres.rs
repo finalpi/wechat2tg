@@ -1397,7 +1397,7 @@ impl BridgeStore for PostgresStore {
         }
         let key = bridge_core::v6_red_packet_key(account, send_id);
         let row = sqlx::query(
-            "SELECT state, amount, reason FROM public.red_packets WHERE key = $1 LIMIT 1",
+            "SELECT state, amount, reason, updatedat FROM public.red_packets WHERE key = $1 LIMIT 1",
         )
         .bind(&key)
         .fetch_optional(&self.pool)
@@ -1406,10 +1406,12 @@ impl BridgeStore for PostgresStore {
             let state: String = r.try_get("state").unwrap_or_default();
             let amount: Option<i64> = r.try_get("amount").ok();
             let reason: Option<String> = r.try_get("reason").ok();
+            let updated_at: Option<i64> = r.try_get("updatedat").ok();
             serde_json::json!({
                 "state": state,
                 "amount": amount,
                 "reason": reason,
+                "updatedAt": updated_at,
             })
             .to_string()
         }))
@@ -1426,9 +1428,25 @@ impl BridgeStore for PostgresStore {
         amount_fen: Option<i64>,
         reason: Option<&str>,
     ) -> Result<()> {
-        if !self.table_exists("red_packets").await? {
-            return Ok(());
-        }
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS public.red_packets (
+                key text PRIMARY KEY,
+                token text NOT NULL UNIQUE,
+                account text NOT NULL,
+                owner bigint NOT NULL,
+                conversation text NOT NULL,
+                remoteid text NOT NULL,
+                xml text,
+                state text NOT NULL,
+                amount bigint,
+                reason text,
+                chatid bigint,
+                threadid bigint,
+                updatedat bigint NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
         let key = bridge_core::v6_red_packet_key(account, send_id);
         let token = &key[..32.min(key.len())];
         let now_ms = Utc::now().timestamp_millis();
@@ -1517,6 +1535,18 @@ impl BridgeStore for PostgresStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn list_kv_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let like = format!("{prefix}%");
+        let rows = sqlx::query("SELECT key, value FROM wechat2tg_rs.app_kv WHERE key LIKE $1")
+            .bind(like)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get::<String, _>("key"), r.get::<String, _>("value")))
+            .collect())
     }
 
     async fn get_official_forum_chat_id(&self) -> Result<Option<i64>> {

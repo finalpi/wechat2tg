@@ -8,7 +8,7 @@ use grammers_client::parsers::parse_html_message;
 use grammers_client::update::Update;
 use grammers_mtsender::{SenderPool, UpdatesConfiguration};
 use grammers_session::Session;
-use grammers_session::types::{PeerId, PeerKind, PeerRef};
+use grammers_session::types::{PeerAuth, PeerId, PeerInfo, PeerKind, PeerRef};
 use grammers_tl_types as tl;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -159,9 +159,82 @@ impl BotMtprotoClient {
         {
             return Ok(peer_ref);
         }
-        // For basic chats and ambient bot peers, ambient auth works directly.
+        // Basic groups never require an access_hash.
         if peer_id.kind() == PeerKind::Chat {
             return Ok(peer_id.to_ambient_ref());
+        }
+        // Cache miss on supergroup/channel or user: resolve real `access_hash` over MTProto
+        // (`v6`/GramJS `getInputEntity` parity) so fresh sessions / imported StringSessions /
+        // newly created Forum supergroups never send `access_hash = 0`.
+        match peer_id.kind() {
+            PeerKind::Channel => {
+                let bare = peer_id.bare_id_unchecked();
+                if let Ok(chats) = self
+                    .client
+                    .invoke(&tl::functions::channels::GetChannels {
+                        id: vec![tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                            channel_id: bare,
+                            access_hash: 0,
+                        })],
+                    })
+                    .await
+                {
+                    let chat_list = match chats {
+                        tl::enums::messages::Chats::Chats(c) => c.chats,
+                        tl::enums::messages::Chats::Slice(c) => c.chats,
+                    };
+                    for chat in chat_list {
+                        if let tl::enums::Chat::Channel(ch) = chat
+                            && ch.id == bare
+                            && let Some(hash) = ch.access_hash.filter(|&h| h != 0)
+                        {
+                            let auth = PeerAuth::from_hash(hash);
+                            let _ = self
+                                .session
+                                .cache_peer(PeerInfo::Channel {
+                                    id: ch.id,
+                                    auth: Some(auth),
+                                    kind: None,
+                                })
+                                .await;
+                            return Ok(PeerRef { id: peer_id, auth });
+                        }
+                    }
+                }
+            }
+            PeerKind::User => {
+                let bare = peer_id.bare_id_unchecked();
+                if let Ok(users) = self
+                    .client
+                    .invoke(&tl::functions::users::GetUsers {
+                        id: vec![tl::enums::InputUser::User(tl::types::InputUser {
+                            user_id: bare,
+                            access_hash: 0,
+                        })],
+                    })
+                    .await
+                {
+                    for user in users {
+                        if let tl::enums::User::User(u) = user
+                            && u.id == bare
+                            && let Some(hash) = u.access_hash.filter(|&h| h != 0)
+                        {
+                            let auth = PeerAuth::from_hash(hash);
+                            let _ = self
+                                .session
+                                .cache_peer(PeerInfo::User {
+                                    id: u.id,
+                                    auth: Some(auth),
+                                    bot: Some(u.bot),
+                                    is_self: Some(u.is_self),
+                                })
+                                .await;
+                            return Ok(PeerRef { id: peer_id, auth });
+                        }
+                    }
+                }
+            }
+            PeerKind::Chat => {}
         }
         Ok(peer_id.to_ambient_ref())
     }
