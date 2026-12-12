@@ -8,6 +8,8 @@ use bridge_core::InboxMessage;
 use bridge_storage::SendReservation;
 use sha2::{Digest, Sha256};
 
+mod binary;
+mod covers;
 mod integrations;
 pub(crate) use integrations::{Center, legacy_send};
 use integrations::{open_accounts, open_auth, open_messages, open_send};
@@ -31,7 +33,7 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         .route("/auth/logout", post(handle_auth_logout))
         .route(
             "/telegram/emoji-capability",
-            get(handle_emoji_capability).post(handle_emoji_capability),
+            get(handle_emoji_capability).post(handle_emoji_probe),
         )
         .route("/messages/status", get(handle_messages_status))
         .route("/messages/events", get(crate::handle_sse_events))
@@ -85,6 +87,7 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
                 .post(handle_media_upload)
                 .layer(axum::extract::DefaultBodyLimit::max(52 * 1024 * 1024)),
         )
+        .route("/media/article/{id}/{index}", get(covers::article))
         .route("/media/message/{id}", get(handle_media_message))
         .route("/media/transcript/{id}", get(handle_media_transcript))
         .route("/media/red-packet/{id}", get(handle_media_red_packet))
@@ -157,9 +160,25 @@ async fn handle_auth_telegram(
         )
             .into_response();
     };
+    if !std::env::var("WEBUI_MINI_APP_URL").is_ok_and(|v| v.trim().starts_with("https://"))
+        && !crate::v6_setting(state.store.as_ref(), "WEBUI_MINI_APP_URL")
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.trim().starts_with("https://"))
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "miniAppUnavailable");
+    }
+    let owner = port.mini_app_owner_id();
+    if !owner.is_some_and(|id| id > 0) {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "miniAppUnavailable");
+    }
     let init_data = body.init_data.unwrap_or_default();
     match port.verify_mini_app_init_data(&init_data).await {
         Ok(true) => {
+            if owner != port.mini_app_owner_id() {
+                return error(StatusCode::FORBIDDEN, "miniAppForbidden");
+            }
             let (token, expires_at) = state.issue_mini_app_session();
             Json(json!({
                 "ok": true,
@@ -197,6 +216,54 @@ async fn handle_auth_logout(
     Json(json!({ "ok": true }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeBody {
+    confirm: bool,
+}
+async fn handle_emoji_probe(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<ProbeBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    if !body.confirm {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let Some(tg) = state.telegram.as_ref() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "telegramOffline");
+    };
+    {
+        let Ok(mut slot) = state.emoji_probe.try_lock() else {
+            return error(StatusCode::TOO_MANY_REQUESTS, "emojiProbeRateLimited");
+        };
+        let now = Utc::now().timestamp_millis();
+        if slot.is_some_and(|(time, _)| now.saturating_sub(time) < 60_000) {
+            return error(StatusCode::TOO_MANY_REQUESTS, "emojiProbeRateLimited");
+        }
+        *slot = Some((now, None));
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(20), tg.probe_custom_emoji()).await;
+        if let Ok(Ok(supported)) = result {
+            *slot = Some((now, Some(supported)));
+            let key = if supported {
+                "telegram-emoji-confirmed-at"
+            } else {
+                "telegram-emoji-unsupported-at"
+            };
+            if let Err(e) = state.store.set_app_setting(key, &now.to_string()).await {
+                return internal_err(e);
+            }
+        } else {
+            return error(StatusCode::BAD_GATEWAY, "emojiProbeFailed");
+        }
+    }
+    handle_emoji_capability(State(state), headers, Query(auth)).await
+}
+
 async fn handle_emoji_capability(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
@@ -206,8 +273,10 @@ async fn handle_emoji_capability(
         return resp;
     }
     let tg_on = state.telegram.is_some();
-    let custom_emoji_on = std::env::var("WECHAT_CUSTOM_EMOJI_ENABLED")
+    let custom_emoji_on = crate::v6_setting(state.store.as_ref(), "WECHAT_CUSTOM_EMOJI_ENABLED")
+        .await
         .ok()
+        .flatten()
         .map(|v| {
             !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
@@ -225,19 +294,49 @@ async fn handle_emoji_capability(
         .flatten()
         .and_then(|v| v.parse::<i64>().ok())
         .filter(|ts| (0..3_600_000).contains(&(now_ms - *ts)));
-    let effective = tg_on && custom_emoji_on && verified.is_some();
+    let unsupported = state
+        .store
+        .get_app_setting("telegram-emoji-unsupported-at")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|ts| (0..3_600_000).contains(&(now_ms - *ts)));
+    let checked = verified.max(unsupported);
+    let supported = verified.is_some() && verified > unsupported;
+    let policy = load_display_policy(state.store.as_ref()).await;
+    let mode = state
+        .telegram
+        .as_ref()
+        .and_then(|tg| tg.mini_app_owner_id())
+        .and_then(|id| policy.chats.get(&id.to_string()).cloned())
+        .or(
+            crate::v6_setting(state.store.as_ref(), "TELEGRAM_DISPLAY_MODE")
+                .await
+                .ok()
+                .flatten(),
+        )
+        .unwrap_or(policy.global);
+    let effective = tg_on && custom_emoji_on && supported && mode != "compatible";
+    let (probing, failed, retry) = match state.emoji_probe.try_lock() {
+        Ok(probe) => match *probe {
+            Some((ts, v)) => (false, v.is_none(), (60_000 - (now_ms - ts)).max(0)),
+            None => (false, false, 0),
+        },
+        Err(_) => (true, false, 0),
+    };
     Json(json!({
         "available": tg_on,
         "enabled": custom_emoji_on,
-        "mode": if effective { "enhanced" } else { "compatible" },
+        "mode":mode,
         "effective": effective,
-        "state": if effective { "supported" } else { "unknown" },
-        "reason": if effective { "confirmed" } else { "notChecked" },
-        "checkedAt": verified,
-        "expiresAt": verified.map(|ts|ts+3_600_000),
-        "probing": false,
-        "retryAfter": 0,
-        "lastProbeFailed": false,
+        "state":if supported{"supported"}else if unsupported.is_some(){"unsupported"}else{"unknown"},
+        "reason":if supported{"confirmed"}else if unsupported.is_some(){"rejected"}else{"notChecked"},
+        "checkedAt": checked,
+        "expiresAt": checked.map(|ts|ts+3_600_000),
+        "probing": probing,
+        "retryAfter": retry,
+        "lastProbeFailed": failed,
     }))
     .into_response()
 }
@@ -256,14 +355,21 @@ async fn handle_messages_status(
         Some(p) => Some(p.status().await),
         None => None,
     };
-    let tg_online = tg.as_ref().is_some_and(|t| t.enabled);
+    let health = state
+        .telegram
+        .as_ref()
+        .map(|p| p.polling_health())
+        .unwrap_or(Value::Null);
+    let tg_enabled = tg.as_ref().is_some_and(|t| t.enabled);
+    let tg_online = tg_enabled && health["healthy"].as_bool().unwrap_or(true);
     Json(json!({
         "available": true,
         "wechatOnline": session.is_some(),
         "telegramOnline": tg_online,
         "directoryAvailable": true,
         "mode": state.mode(),
-        "telegramEnabled": tg_online,
+        "telegramEnabled": tg_enabled,
+        "telegramPolling":health,
         "wechat": {
             "online": session.is_some(),
             "wxid": session.as_ref().map(|s| &s.wxid),
@@ -303,6 +409,26 @@ pub(crate) async fn handle_v6_contacts(
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
     let kind_filter = q.kind.as_deref().unwrap_or("all");
+    if offset > 10000
+        || kw.as_deref().is_some_and(|v| v.chars().count() > 100)
+        || !matches!(
+            kind_filter,
+            "all"
+                | "recent"
+                | "group"
+                | "groups"
+                | "contact"
+                | "contacts"
+                | "person"
+                | "official"
+                | "service"
+                | "enterprise"
+                | "unknown"
+        )
+        || q.order.as_deref().is_some_and(|v| v != "letter")
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
 
     let mut name_map: HashMap<String, (String, String)> = HashMap::new();
     let mut verify_flag_map: HashMap<String, Option<i32>> = HashMap::new();
@@ -716,7 +842,43 @@ fn transcript_json(
     }))
 }
 
-fn inbox_to_chat_message(m: InboxMessage) -> Value {
+/// Both v6 JSON source fields and the earlier Rust details metadata are
+/// common in upgraded databases. Keep the two readers on the same rules.
+fn revoke_receipt(msg: &InboxMessage) -> (i64, i64, i64) {
+    fn positive(v: &Value) -> Option<i64> {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            .filter(|n| *n > 0)
+    }
+    let src = msg
+        .source
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or_default();
+    let detail = msg
+        .details
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or_default();
+    let client = positive(&src["ClientMsgId"])
+        .or_else(|| positive(&src["MsgId"]))
+        .or_else(|| positive(&detail["clientMsgId"]))
+        .unwrap_or(0);
+    let ts = positive(&src["CreateTime"])
+        .or_else(|| positive(&detail["createTime"]))
+        .unwrap_or(msg.timestamp);
+    let ts = if ts > 100_000_000_000 { ts / 1000 } else { ts };
+    let app = positive(&src["AppType"]);
+    let file = app == Some(6)
+        || (app.is_none()
+            && matches!(msg.msg_type.as_deref(), Some("file" | "audio"))
+            && matches!(positive(&src["MsgType"]), Some(49) | None));
+    (client, ts, if file { 10800 } else { 120 })
+}
+
+pub(crate) fn inbox_to_chat_message(m: InboxMessage) -> Value {
+    let (client_id, created_at, window) = revoke_receipt(&m);
+    let article_revoked = m.revoke_status.as_deref() == Some("revoked");
     let mut details = m
         .details
         .as_deref()
@@ -791,6 +953,7 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
                             json!({
                                 "title": a.title,
                                 "description": a.digest,
+                                "coverUrl": a.cover_url,
                                 "url": a.url,
                             })
                         })
@@ -912,18 +1075,21 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
         && m.remote_id
             .as_deref()
             .is_some_and(|s| !s.is_empty() && s != "0")
-        && m.details
-            .as_deref()
-            .and_then(|d| serde_json::from_str::<Value>(d).ok())
-            .is_some_and(|d| d["clientMsgId"].as_i64().is_some_and(|n| n != 0))
-        && revoke_status == "none"
-        && now_sec.saturating_sub(ts_sec) < 120;
-    let revoke_deadline = if can_revoke { Some(ts_sec + 120) } else { None };
+        && client_id > 0
+        && matches!(m.status.as_str(), "sent" | "submitted")
+        && matches!(revoke_status.as_str(), "none" | "unknown" | "failed")
+        && created_at > 0
+        && created_at <= now_sec + 5
+        && now_sec.saturating_sub(created_at) < window;
+    let revoke_deadline = can_revoke.then(|| created_at + window);
     let status = if m.direction == "outgoing" && m.status == "sent" {
         "submitted".to_string()
     } else {
         m.status
     };
+    if matches!(msg_type.as_str(), "link" | "official_account" | "article") {
+        covers::enrich(&mut details, m.source.as_deref(), m.id, article_revoked);
+    }
     let mut out = json!({
         "id": m.id,
         "requestId": m.request_id,
@@ -941,10 +1107,10 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
         "timestamp": ts_sec,
         "attachmentId": m.attachment_id,
         "telegramStatus": m.telegram_status.as_deref().unwrap_or("skipped"),
-        "telegramTracked": matches!(m.telegram_status.as_deref(), Some("pending"|"queued"|"failed"|"unknown"|"syncing")),
+        "telegramTracked": matches!(m.telegram_status.as_deref(), Some("pending"|"queued"|"failed"|"unknown"|"unverified"|"syncing")),
         "revokeStatus": revoke_status,
         "revokeTelegramStatus": m.revoke_telegram_status.as_deref().unwrap_or("none"),
-        "revokeWindowSeconds": 120,
+        "revokeWindowSeconds": window,
         "canRevoke": can_revoke,
         "revokeDeadline": revoke_deadline,
         "details": details,
@@ -970,24 +1136,19 @@ async fn handle_v6_messages_get(
     let server_time = Utc::now().timestamp();
 
     if let Some(wxid) = q.wx_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let query = q.q.as_deref().unwrap_or("").trim();
+        if query.chars().count() > 100 || wxid.chars().count() > 256 {
+            return error(StatusCode::BAD_REQUEST, "invalidRequest");
+        }
         match state
             .store
-            .list_inbox_messages(wxid, before, limit + 1)
+            .search_inbox(wxid, query, before, limit + 1)
             .await
         {
             Ok(mut rows) => {
                 let has_more = rows.len() > limit as usize;
                 if has_more {
                     rows.remove(0);
-                }
-                if let Some(needle) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let lower = needle.to_ascii_lowercase();
-                    rows.retain(|m| {
-                        m.body.to_ascii_lowercase().contains(&lower)
-                            || m.sender_name
-                                .as_deref()
-                                .is_some_and(|s| s.to_ascii_lowercase().contains(&lower))
-                    });
                 }
                 // Enrich group sender names from cached room_members so raw wxids / "undefined" never leak.
                 if wxid.ends_with("@chatroom")
@@ -1041,6 +1202,7 @@ struct V6UpdatesQuery {
     #[serde(rename = "wxId", alias = "wxid")]
     wx_id: Option<String>,
     ids: Option<String>,
+    q: Option<String>,
     token: Option<String>,
 }
 
@@ -1053,43 +1215,50 @@ async fn handle_messages_updates(
         return resp;
     }
     let server_time = Utc::now().timestamp();
-    let Some(wxid) = q.wx_id.as_deref().filter(|s| !s.trim().is_empty()) else {
-        return Json(json!({ "messages": [], "serverTime": server_time })).into_response();
+    let Some(wxid) = q
+        .wx_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
     };
-    let wanted: std::collections::HashSet<i64> = q
+    let filter = q.q.as_deref().unwrap_or("").trim().to_lowercase();
+    let ids = q
         .ids
         .as_deref()
         .unwrap_or("")
         .split(',')
-        .filter_map(|s| s.trim().parse::<i64>().ok())
-        .collect();
-    let rows = if wanted.is_empty() {
-        state
-            .store
-            .list_inbox_messages(wxid, None, 100)
-            .await
-            .unwrap_or_default()
-    } else {
-        if wanted.len() > 200 {
-            return error(StatusCode::BAD_REQUEST, "tooManyIds");
-        }
-        let mut rows = Vec::new();
-        for id in &wanted {
-            if let Ok(Some(m)) = state.store.get_inbox_message(*id).await
-                && m.hidden == 0
-                && m.wxid == wxid
-            {
-                rows.push(m);
+        .collect::<Vec<_>>();
+    if ids.len() > 100 || filter.chars().count() > 100 {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let mut messages = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in ids {
+        let Some(id) = raw
+            .parse::<i64>()
+            .ok()
+            .filter(|v| *v > 0 && *v <= 9007199254740991)
+        else {
+            return error(StatusCode::BAD_REQUEST, "invalidRequest");
+        };
+        if seen.insert(id)
+            && let Some(row) = match state.store.get_inbox_message(id).await {
+                Ok(v) => v,
+                Err(e) => return internal_err(e),
             }
+            && row.hidden == 0
+            && row.wxid == wxid
+            && (filter.is_empty()
+                || row.body.to_lowercase().contains(&filter)
+                || row
+                    .sender_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(&filter)))
+        {
+            messages.push(inbox_to_chat_message(row));
         }
-        rows.sort_by_key(|m| m.id);
-        rows
-    };
-    let messages: Vec<Value> = rows
-        .into_iter()
-        .filter(|m| wanted.is_empty() || wanted.contains(&m.id))
-        .map(inbox_to_chat_message)
-        .collect();
+    }
     Json(json!({ "messages": messages, "serverTime": server_time })).into_response()
 }
 
@@ -1114,28 +1283,10 @@ async fn handle_messages_locate(
     let target = if let Some(id) = q.id.filter(|id| *id > 0) {
         state.store.get_inbox_message(id).await.ok().flatten()
     } else if let Some(remote) = q.remote_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        let mut first = None;
-        let mut before = None;
-        // Legacy message ids are sparse across rooms. Read until the actual
-        // conversation boundary instead of searching the most recent 200 only.
-        loop {
-            let page = match state.store.list_inbox_messages(&q.wx_id, before, 200).await {
-                Ok(rows) => rows,
-                Err(e) => return internal_err(e),
-            };
-            if let Some(found) = page.iter().find(|m| m.remote_id.as_deref() == Some(remote)) {
-                first = Some(found.clone());
-                break;
-            }
-            let Some(next) = page.first().map(|m| m.id) else {
-                break;
-            };
-            if page.len() < 200 || before.is_some_and(|v| v <= next) {
-                break;
-            }
-            before = Some(next);
+        match state.store.get_inbox_by_remote(&q.wx_id, remote).await {
+            Ok(v) => v,
+            Err(e) => return internal_err(e),
         }
-        first
     } else {
         None
     };
@@ -1236,7 +1387,17 @@ async fn handle_v6_messages_post(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    submit(&state, req).await
+    if req.wx_id.trim().is_empty()
+        || req.wx_id.chars().count() > 256
+        || req.request_id.as_ref().is_none_or(|s| s.trim().is_empty())
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let mut response = submit(&state, req).await;
+    if response.status().is_success() {
+        *response.status_mut() = StatusCode::ACCEPTED;
+    }
+    response
 }
 
 fn error(code: StatusCode, message: &str) -> Response {
@@ -1512,14 +1673,26 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
     } else {
         Utc::now().timestamp()
     };
-    let details_json = receipt.client_msg_id.map(|cid| {
-        json!({
-            "clientMsgId": cid,
-            "createTime": ts_sec,
-        })
-        .to_string()
-    });
-
+    let client_id = receipt
+        .client_msg_id
+        .filter(|id| *id > 0)
+        .or_else(|| (receipt.msg_id > 0).then_some(receipt.msg_id));
+    let mut details = json!({"origin":"webui","clientMsgId":client_id,"createTime":ts_sec});
+    if let Some(parent) = req.reply_to_id {
+        details["replyTo"] =
+            json!({"id":parent,"remoteId":quote_msg_id,"name":quote_name,"preview":quote_content});
+    }
+    let wire_type = match sent_msg_type.as_str() {
+        "voice" => 34,
+        "video" => 43,
+        "image" => 3,
+        "file" | "audio" => 49,
+        _ if quoting => 49,
+        _ => 1,
+    };
+    let source = json!({"MsgType":wire_type,"AppType":if quoting{57}else if wire_type==49{6}else{0},
+        "ClientMsgId":client_id.map(|n|n.to_string()),"MsgId":receipt.msg_id.to_string(),"CreateTime":ts_sec,
+        "FromUserName":session.wxid,"ToUserName":req.wx_id,"NewMsgId":receipt.new_msg_id});
     let mut msg = InboxMessage {
         id: 0,
         request_id: req.request_id,
@@ -1533,13 +1706,13 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
         status: if confirmed { "submitted" } else { "unknown" }.into(),
         timestamp: ts_sec,
         attachment_id,
-        telegram_status: Some(if state.telegram.is_some() {
-            "skipped".into()
+        telegram_status: Some(if confirmed && state.telegram.is_some() {
+            "pending".into()
         } else {
             "excluded".into()
         }),
-        source: Some("webui".into()),
-        details: details_json,
+        source: Some(source.to_string()),
+        details: Some(details.to_string()),
         body_format: None,
         hidden: 0,
         revoke_status: None,
@@ -1557,6 +1730,34 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
             {
                 tracing::warn!(%err,"Could not finalize send receipt; reservation remains blocked");
             }
+            if confirmed && state.telegram.is_some() {
+                // Persist first, then mirror the original receipt. This is also
+                // the automatic-send path for the v6 MCP message center.
+                let result = sync_message(state, id, false).await;
+                if let Ok(Some(current)) = state.store.get_inbox_message(id).await {
+                    msg = current;
+                    if !result.status().is_success()
+                        && msg.telegram_status.as_deref() == Some("pending")
+                    {
+                        let problem = axum::body::to_bytes(result.into_body(), 4096)
+                            .await
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                        let status = match problem.as_ref().and_then(|v| v["error"].as_str()) {
+                            // A competing Pad callback has already queued this delivery.
+                            // Its atomic outbox transition is authoritative.
+                            Some("telegramQueued") => None,
+                            Some("messageExcluded" | "syncUnavailable") => Some("excluded"),
+                            Some("syncUncertain") => Some("unknown"),
+                            _ => Some("failed"),
+                        };
+                        if let Some(status) = status {
+                            msg.telegram_status = Some(status.into());
+                            let _ = state.store.insert_inbox_message(&msg).await;
+                        }
+                    }
+                }
+            }
             state.publish_event(WebUiEvent::Message {
                 message: Box::new(msg.clone()),
             });
@@ -1566,14 +1767,27 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokeBody {
+    request_id: String,
+    confirm: bool,
+    #[serde(default)]
+    confirm_uncertain: bool,
+}
+
 async fn handle_message_revoke(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<i64>,
     Query(auth): Query<TokenOnly>,
+    Json(request): Json<RevokeBody>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
+    }
+    if !request.confirm || request.request_id.trim().is_empty() || request.request_id.len() > 128 {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
     }
     let Ok(Some(session)) = state.store.get_session().await else {
         return (
@@ -1611,28 +1825,25 @@ async fn handle_message_revoke(
         }))
         .into_response();
     };
-    let parsed_details = msg
-        .details
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let client_msg_id = parsed_details
-        .as_ref()
-        .and_then(|d| d.get("clientMsgId").and_then(Value::as_i64))
-        .unwrap_or(0);
-    let fallback_ts = if msg.timestamp > 100_000_000_000 {
-        msg.timestamp / 1000
-    } else {
-        msg.timestamp
-    };
-    let create_time = parsed_details
-        .as_ref()
-        .and_then(|d| d.get("createTime").and_then(Value::as_i64))
-        .unwrap_or(fallback_ts);
-
-    if client_msg_id == 0 || Utc::now().timestamp().saturating_sub(create_time) >= 120 {
+    let (client_msg_id, create_time, window) = revoke_receipt(&msg);
+    let now = Utc::now().timestamp();
+    if client_msg_id == 0
+        || !matches!(msg.status.as_str(), "sent" | "submitted")
+        || create_time <= 0
+        || create_time > now + 5
+        || now.saturating_sub(create_time) >= window
+    {
         return error(StatusCode::CONFLICT, "revokeUnavailable");
     }
-    let revoke_key = format!("revoke:{}:{}", session.wxid, id);
+    if msg.revoke_status.as_deref() == Some("unknown") && !request.confirm_uncertain {
+        return error(StatusCode::CONFLICT, "revokeUncertain");
+    }
+    let retry = msg.revoke_status.as_deref() == Some("unknown") && request.confirm_uncertain;
+    let revoke_key = if retry {
+        format!("revoke:{}:{id}:{}", session.wxid, request.request_id)
+    } else {
+        format!("revoke:{}:{id}", session.wxid)
+    };
     match state
         .store
         .reserve_send(&revoke_key, &fingerprint(&json!([msg.wxid, remote_id])))
@@ -1654,6 +1865,14 @@ async fn handle_message_revoke(
         .await
     {
         Ok(()) => {
+            // Never forward an already revoked message from a delayed queue.
+            if let Err(err) = state
+                .store
+                .cancel_pending_message(&msg.wxid, &remote_id)
+                .await
+            {
+                tracing::warn!(%err,"could not cancel pending message after revocation");
+            }
             let now = Utc::now().timestamp();
             msg.revoke_status = Some("revoked".into());
             msg.revoked_at = Some(now);
@@ -1687,16 +1906,29 @@ async fn handle_message_revoke(
                 .into_response()
         }
         Err(err) => {
-            tracing::warn!(%err, id, "WebUI revoke result uncertain");
+            tracing::warn!(%err,id,"WebUI revoke result uncertain");
+            msg.revoke_status = Some("unknown".into());
+            if let Err(e) = state.store.insert_inbox_message(&msg).await {
+                return internal_err(e);
+            }
+            state.publish_event(WebUiEvent::Message {
+                message: Box::new(msg),
+            });
             Json(json!({
                 "id": id,
                 "revokeStatus": "unknown",
                 "revokeTelegramStatus": "skipped",
-                "error": err.to_string(),
+                "error": "revokeUncertain",
             }))
             .into_response()
         }
     }
+}
+
+#[derive(Deserialize, Default)]
+struct SyncRequest {
+    #[serde(default, alias = "confirmUncertain")]
+    confirm: bool,
 }
 
 async fn handle_message_sync(
@@ -1704,10 +1936,19 @@ async fn handle_message_sync(
     headers: HeaderMap,
     AxumPath(id): AxumPath<i64>,
     Query(auth): Query<TokenOnly>,
+    Json(req): Json<SyncRequest>,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
+    let mut result = sync_message(&state, id, req.confirm).await;
+    if result.status().is_success() {
+        *result.status_mut() = StatusCode::ACCEPTED;
+    }
+    result
+}
+
+async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
     if state.telegram.is_none() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1722,6 +1963,55 @@ async fn handle_message_sync(
         )
             .into_response();
     };
+    if msg.hidden != 0 {
+        return error(StatusCode::CONFLICT, "messageExcluded");
+    }
+    if !matches!(msg.status.as_str(), "submitted" | "received" | "sent")
+        || msg
+            .remote_id
+            .as_deref()
+            .is_none_or(|r| r.is_empty() || r == "0")
+    {
+        return error(StatusCode::CONFLICT, "messageNotSubmitted");
+    }
+    let revoked = msg.revoke_status.as_deref() == Some("revoked");
+    let status = if revoked {
+        msg.revoke_telegram_status.as_deref()
+    } else {
+        msg.telegram_status.as_deref()
+    };
+    if !revoked
+        && (matches!(status, Some("synced" | "sent"))
+            || msg.source.as_deref() == Some("telegram")
+            || msg
+                .details
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .is_some_and(|d| d["origin"] == "telegram"))
+    {
+        return Json(json!({"id":id,"telegramStatus":"synced"})).into_response();
+    }
+    match status {
+        Some("excluded" | "cancelled") => return error(StatusCode::CONFLICT, "messageExcluded"),
+        Some("syncing" | "queued" | "sending") => {
+            return error(StatusCode::CONFLICT, "telegramQueued");
+        }
+        Some("unknown" | "unverified") if !confirm => {
+            return error(StatusCode::CONFLICT, "syncUncertain");
+        }
+        _ => {}
+    }
+    match state.store.list_blacklist().await {
+        Ok(list)
+            if list.iter().any(|item| {
+                item.wxid == msg.wxid || msg.sender_id.as_deref() == Some(item.wxid.as_str())
+            }) =>
+        {
+            return error(StatusCode::CONFLICT, "messageExcluded");
+        }
+        Err(e) => return internal_err(e),
+        _ => {}
+    }
     let Ok(Some(binding)) = state.store.get_binding_by_wxid(&msg.wxid).await else {
         return (
             StatusCode::NOT_FOUND,
@@ -1759,13 +2049,14 @@ async fn handle_message_sync(
             .into_response();
     }
     if msg.hidden != 0 || msg.revoke_status.as_deref() == Some("revoked") || !binding.enabled {
-        return error(StatusCode::CONFLICT, "syncUnavailable");
+        return error(StatusCode::CONFLICT, "messageExcluded");
     }
-    if matches!(
-        msg.telegram_status.as_deref(),
-        Some("synced" | "sent" | "syncing" | "queued" | "pending")
-    ) {
-        return Json(json!({"id":id,"telegramStatus":msg.telegram_status})).into_response();
+    if let Some(remote) = msg.remote_id.as_deref()
+        && let Ok(Some(link)) = state.store.find_link_by_wx_msg_id(remote).await
+        && link.wx_conversation_id == msg.wxid
+        && link.tg_message_id > 0
+    {
+        return Json(json!({"id":id,"telegramStatus":"synced"})).into_response();
     }
     let sender = msg
         .sender_name
@@ -1851,8 +2142,9 @@ async fn handle_message_sync(
     };
     let outbox = bridge_storage::NewOutboxItem {
         dedup_key: format!(
-            "webui_sync_{}_{}_{:?}",
-            msg.id, binding.tg_chat_id, binding.tg_topic_id
+            "wx2tg:{}:{}",
+            binding.tg_chat_id,
+            msg.remote_id.as_deref().unwrap_or_default()
         ),
         wx_msg_id: msg
             .remote_id
@@ -1864,8 +2156,9 @@ async fn handle_message_sync(
         reply_to_tg_msg_id: None,
         payload_json,
     };
-    match state.store.enqueue_outbox(&outbox).await {
-        Ok(_) => Json(json!({ "id": id, "telegramStatus": "queued" })).into_response(),
+    match state.store.enqueue_manual_outbox(&outbox, confirm).await {
+        Ok(Some(_)) => Json(json!({"id":id,"telegramStatus":"syncing"})).into_response(),
+        Ok(None) => error(StatusCode::CONFLICT, "telegramQueued"),
         Err(e) => internal_err(e),
     }
 }
@@ -2006,7 +2299,7 @@ async fn handle_group_info(
         "name": name,
         "ownerWxId": meta.owner_wxid,
         "isOwner": is_owner,
-        "isAdmin": is_owner,
+        "isAdmin": is_owner || meta.is_admin,
         "memberCount": member_count,
         "announcement": meta.announcement,
         "announcementEditor": meta.announcement_editor,
@@ -2032,6 +2325,13 @@ async fn handle_group_members(
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
+    }
+    if !q.wx_id.ends_with("@chatroom")
+        || q.wx_id.len() > 256
+        || q.offset.is_some_and(|v| v > 10000)
+        || q.q.as_deref().is_some_and(|v| v.chars().count() > 100)
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
     }
     let offset = q.offset.unwrap_or(0);
     let mut members = if q.refresh.unwrap_or(false) {
@@ -2859,6 +3159,15 @@ async fn handle_media_upload(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
+    if q.name
+        .as_ref()
+        .is_some_and(|name| name.chars().count() > 240)
+        || q.kind
+            .as_deref()
+            .is_some_and(|k| !matches!(k, "auto" | "voice"))
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
     if body.len() > 50 * 1024 * 1024 {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "mediaTooLarge");
     }
@@ -2902,7 +3211,7 @@ async fn handle_media_upload(
     )
     .await
     {
-        Ok(meta) => Json(meta).into_response(),
+        Ok(meta) => (StatusCode::CREATED, Json(meta)).into_response(),
         Err(e) => {
             let _ = tokio::fs::remove_file(dir.join(&att_id)).await;
             internal_err(e)
@@ -3108,6 +3417,9 @@ async fn handle_media_message(
         )
             .into_response();
     };
+    if msg.hidden != 0 || msg.revoke_status.as_deref() == Some("revoked") {
+        return error(StatusCode::NOT_FOUND, "mediaMissing");
+    }
     let kind = match msg.msg_type.as_deref().unwrap_or("file") {
         "sticker" => "emoji",
         other => other,
@@ -3181,28 +3493,7 @@ async fn handle_media_by_id(
         )
             .into_response();
     };
-    match tokio::fs::read(&candidate).await {
-        Ok(bytes) => {
-            let meta = read_media_meta(&state, &id).await;
-            let hint = meta
-                .as_ref()
-                .and_then(|m| m.get("name").and_then(Value::as_str));
-            let (mime, _) = detect_mime_and_ext(&bytes, hint);
-            let mut resp = bytes.into_response();
-            resp.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-            resp.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=86400"),
-            );
-            resp
-        }
-        Err(_) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "mediaMissing" })),
-        )
-            .into_response(),
-    }
+    binary::file_response(&state, &headers, &id, candidate).await
 }
 
 async fn handle_media_thumbnail(
@@ -3289,6 +3580,9 @@ async fn handle_media_transcript(
         )
             .into_response();
     };
+    if msg.hidden != 0 || msg.revoke_status.as_deref() == Some("revoked") {
+        return error(StatusCode::NOT_FOUND, "mediaMissing");
+    }
     let Some(xml) = extract_source_xml(msg.source.as_deref()) else {
         return (
             StatusCode::NOT_FOUND,
@@ -3404,6 +3698,9 @@ async fn handle_media_red_packet(
         )
             .into_response();
     };
+    if msg.hidden != 0 || msg.revoke_status.as_deref() == Some("revoked") {
+        return error(StatusCode::NOT_FOUND, "mediaMissing");
+    }
     let Some(xml) = extract_source_xml(msg.source.as_deref()) else {
         return (
             StatusCode::NOT_FOUND,
@@ -3622,6 +3919,9 @@ async fn handle_group_create(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
+    if body.name.chars().count() > 64 {
+        return error(StatusCode::BAD_REQUEST, "tooLong");
+    }
     if body.member_wx_ids.len() < 2 {
         return (
             StatusCode::BAD_REQUEST,
@@ -3677,7 +3977,7 @@ async fn handle_group_invite(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    if body.wx_id.trim().is_empty() || body.member_wx_ids.is_empty() {
+    if !body.wx_id.ends_with("@chatroom") || body.member_wx_ids.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalidRequest" })),
@@ -3734,7 +4034,7 @@ async fn handle_group_quit(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    if !body.confirm || body.wx_id.trim().is_empty() {
+    if !body.confirm || !body.wx_id.ends_with("@chatroom") {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "confirmationRequired" })),
@@ -3763,7 +4063,11 @@ async fn handle_contact_delete(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    if !body.confirm || body.wx_id.trim().is_empty() {
+    if !body.confirm
+        || body.wx_id.trim().is_empty()
+        || body.wx_id.ends_with("@chatroom")
+        || body.wx_id.ends_with("@openim")
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "confirmationRequired" })),
@@ -3777,6 +4081,18 @@ async fn handle_contact_delete(
         )
             .into_response();
     };
+    if body.wx_id == session.wxid
+        || state
+            .store
+            .get_contact(&body.wx_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
+            != Some(false)
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidFriend");
+    }
     match state.wx.delete_friend(&session.wxid, &body.wx_id).await {
         Ok(()) => Json(json!({ "wxId": body.wx_id })).into_response(),
         Err(e) => internal_err(e),

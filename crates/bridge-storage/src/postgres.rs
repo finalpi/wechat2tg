@@ -929,7 +929,62 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn enqueue_outbox(&self, item: &NewOutboxItem) -> Result<Option<i64>> {
-        durable::enqueue(&self.pool, item).await
+        durable::enqueue(&self.pool, item, false, false).await
+    }
+
+    async fn enqueue_manual_outbox(
+        &self,
+        item: &NewOutboxItem,
+        confirm_unknown: bool,
+    ) -> Result<Option<i64>> {
+        durable::enqueue(&self.pool, item, true, confirm_unknown).await
+    }
+
+    async fn cancel_pending_message(&self, wxid: &str, remote_id: &str) -> Result<bool> {
+        durable::cancel_pending_message(&self.pool, wxid, remote_id).await
+    }
+
+    async fn is_outbox_sending(&self, id: i64) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM wechat2tg_rs.rs_outbox WHERE id=$1 AND status='sending')",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn mark_outbox_unknown(&self, id: i64, reason: &str) -> Result<()> {
+        durable::finish(&self.pool, id, Some(reason), true).await
+    }
+
+    async fn search_inbox(
+        &self,
+        wxid: &str,
+        query: &str,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<InboxMessage>> {
+        let pattern = format!("%{}%", escape_like(query));
+        let rows=sqlx::query(r#"SELECT * FROM inbox WHERE wxid=$1 AND COALESCE(hidden,0)=0 AND id<$2
+            AND (LOWER(body) LIKE LOWER($3) ESCAPE '\' OR LOWER(COALESCE(sendername,'')) LIKE LOWER($3) ESCAPE '\')
+            ORDER BY id DESC LIMIT $4"#)
+            .bind(wxid).bind(before.unwrap_or(i64::MAX)).bind(pattern).bind(limit.clamp(1,1000)).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().rev().map(map_inbox).collect())
+    }
+
+    async fn get_inbox_by_remote(
+        &self,
+        wxid: &str,
+        remote_id: &str,
+    ) -> Result<Option<InboxMessage>> {
+        Ok(sqlx::query(
+            "SELECT * FROM inbox WHERE wxid=$1 AND remoteid=$2 AND COALESCE(hidden,0)=0",
+        )
+        .bind(wxid)
+        .bind(remote_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(map_inbox))
     }
 
     async fn reset_inflight_outbox(&self) -> Result<u64> {
@@ -976,13 +1031,13 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn mark_outbox_sent(&self, id: i64) -> Result<()> {
-        durable::finish(&self.pool, id, None).await
+        durable::finish(&self.pool, id, None, false).await
     }
 
     async fn mark_outbox_retry(&self, id: i64, next_retry_at: i64, error: &str) -> Result<()> {
         let now = Utc::now().timestamp();
         sqlx::query(
-            "UPDATE wechat2tg_rs.rs_outbox SET status = 'pending', next_retry_at = $1, last_error = $2, updated_at = $3 WHERE id = $4",
+            "UPDATE wechat2tg_rs.rs_outbox SET status = 'pending', next_retry_at = $1, last_error = $2, updated_at = $3 WHERE id = $4 AND status='sending'",
         )
         .bind(next_retry_at)
         .bind(error)
@@ -994,7 +1049,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn mark_outbox_failed(&self, id: i64, error: &str) -> Result<()> {
-        durable::finish(&self.pool, id, Some(error)).await
+        durable::finish(&self.pool, id, Some(error), false).await
     }
 
     async fn load_mtproto_session(&self, role: &str) -> Result<Option<String>> {
@@ -1185,7 +1240,7 @@ impl BridgeStore for PostgresStore {
             sqlx::query(
                 "WITH ranked AS (
                     SELECT id, wxid, body, type, sendername, direction, timestamp,
-                           ROW_NUMBER() OVER (PARTITION BY wxid ORDER BY timestamp DESC, id DESC) AS rn,
+                           ROW_NUMBER() OVER (PARTITION BY wxid ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC) AS rn,
                            COUNT(*) OVER (PARTITION BY wxid) AS msg_count
                     FROM inbox
                     WHERE COALESCE(hidden, 0) = 0
@@ -1193,7 +1248,7 @@ impl BridgeStore for PostgresStore {
                  SELECT id, wxid, body, type, sendername, direction, timestamp, msg_count
                  FROM ranked
                  WHERE rn = 1 AND (wxid ILIKE $1 ESCAPE '\\' OR body ILIKE $1 ESCAPE '\\' OR COALESCE(sendername, '') ILIKE $1 ESCAPE '\\')
-                 ORDER BY timestamp DESC, id DESC
+                 ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC
                  LIMIT $2",
             )
             .bind(&pat)
@@ -1204,7 +1259,7 @@ impl BridgeStore for PostgresStore {
             sqlx::query(
                 "WITH ranked AS (
                     SELECT id, wxid, body, type, sendername, direction, timestamp,
-                           ROW_NUMBER() OVER (PARTITION BY wxid ORDER BY timestamp DESC, id DESC) AS rn,
+                           ROW_NUMBER() OVER (PARTITION BY wxid ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC) AS rn,
                            COUNT(*) OVER (PARTITION BY wxid) AS msg_count
                     FROM inbox
                     WHERE COALESCE(hidden, 0) = 0
@@ -1212,7 +1267,7 @@ impl BridgeStore for PostgresStore {
                  SELECT id, wxid, body, type, sendername, direction, timestamp, msg_count
                  FROM ranked
                  WHERE rn = 1
-                 ORDER BY timestamp DESC, id DESC
+                 ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC
                  LIMIT $1",
             )
             .bind(limit)
@@ -1228,7 +1283,7 @@ impl BridgeStore for PostgresStore {
                 last_type: r.get("type"),
                 last_sender_name: r.get("sendername"),
                 last_direction: r.get("direction"),
-                last_timestamp: r.get("timestamp"),
+                last_timestamp: durable::seconds(r.get("timestamp")),
                 message_count: r.get("msg_count"),
             })
             .collect())
@@ -1273,7 +1328,7 @@ impl BridgeStore for PostgresStore {
         Ok(msgs)
     }
 
-    async fn find_inbox_id(&self,wxid:&str,remote:&str)->Result<Option<i64>>{
+    async fn find_inbox_id(&self, wxid: &str, remote: &str) -> Result<Option<i64>> {
         Ok(sqlx::query_scalar("SELECT id FROM inbox WHERE wxid=$1 AND remoteid=$2 AND COALESCE(hidden,0)=0 ORDER BY id DESC LIMIT 1")
             .bind(wxid).bind(remote).fetch_optional(&self.pool).await?)
     }
@@ -1457,7 +1512,7 @@ fn map_v6_message_link(r: sqlx::postgres::PgRow) -> MessageLink {
         tg_chat_id,
         tg_topic_id,
         tg_message_id,
-        created_at,
+        created_at: durable::seconds(created_at),
     }
 }
 
@@ -1473,7 +1528,7 @@ fn map_inbox(r: sqlx::postgres::PgRow) -> InboxMessage {
         direction: r.get("direction"),
         msg_type: r.get("type"),
         status: r.get("status"),
-        timestamp: r.get("timestamp"),
+        timestamp: durable::seconds(r.get("timestamp")),
         attachment_id: r.get("attachmentid"),
         telegram_status: r.get("telegramstatus"),
         source: r.get("source"),
@@ -1509,7 +1564,7 @@ fn map_link(r: sqlx::postgres::PgRow) -> MessageLink {
         tg_chat_id: r.get("tg_chat_id"),
         tg_topic_id: r.get("tg_topic_id"),
         tg_message_id: r.get("tg_message_id"),
-        created_at: r.get("created_at"),
+        created_at: durable::seconds(r.get("created_at")),
     }
 }
 

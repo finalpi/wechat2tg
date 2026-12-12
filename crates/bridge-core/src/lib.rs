@@ -18,3 +18,5 @@ pub use xml::{
     ParsedAppMsg, ParsedQuote, ParsedRevoke, parse_app_msg, parse_chat_record, parse_quote,
     parse_revoke, split_group_sender,
 };
+
+pub use wechat_emoji::{restore_wechat_aliases,may_have_pack_emoji};

@@ -53,7 +53,7 @@ const StableMessageComposer = memo(MessageComposer, (prev, next) =>
   && prev.onAuthError === next.onAuthError,
 )
 const sendLabels: Record<string, string> = {received: '已接收', sending: '发送中', submitted: '已提交微信', unknown: '结果未知', failed: '发送失败'}
-const syncLabels: Record<string, string> = {pending: '待同步', syncing: '同步中', synced: '已同步', failed: '同步失败', unknown: '同步未知', unverified: '待核实', excluded: '不参与同步'}
+const syncLabels: Record<string, string> = {queued: '已排队', pending: '待同步', syncing: '同步中', synced: '已同步', failed: '同步失败', unknown: '同步未知', unverified: '待核实', excluded: '不参与同步'}
 const revokeLabels: Record<string, string> = {revoking: '撤回中', revoked: '已撤回', failed: '撤回失败', unknown: '撤回结果未知'}
 const time = formatClock
 
@@ -325,7 +325,7 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
 
   const action = async (row: ChatMessage, kind: 'sync' | 'revoke') => {
     if (actionIds.current.has(row.id)) return
-    const uncertain = ['unknown', 'unverified'].includes(row.telegramStatus)
+    const uncertain = ['unknown', 'unverified'].includes(row.revokeStatus === 'revoked' ? (row.revokeTelegramStatus || 'none') : row.telegramStatus)
     const uncertainRecall = row.revokeStatus === 'unknown'
     if (kind === 'revoke' && !window.confirm(uncertainRecall ? '上次撤回结果未知，确认再次尝试撤回？' : '撤回这条微信消息？')) return
     if (kind === 'sync' && uncertain && !window.confirm('上次同步结果未知，重试可能产生重复消息。继续？')) return
@@ -418,9 +418,12 @@ function Conversation({token, contact, online, demo, draft, events, connection, 
                     <div className="flex justify-center py-0.5">
                       <span data-message-card className="max-w-[85%] rounded-full border border-border/70 bg-card/75 px-3 py-0.5 text-center text-xs leading-snug text-muted-foreground">
                         {first.revokeStatus === 'revoked'
-                          ? (first.body || (groupOutgoing ? '你撤回了一条消息' : '对方撤回了一条消息'))
+                          ? (groupOutgoing ? '你撤回了一条消息' : '对方撤回了一条消息')
                           : (first.body || `[${first.type}]`)}
                       </span>
+                      {first.revokeStatus === 'revoked' && ['failed', 'unknown'].includes(first.revokeTelegramStatus || '') && (
+                        <Button variant="ghost" size="sm" className="h-6 text-xs" disabled={busyIds.has(first.id)} onClick={() => void action(first,'sync')}>重新同步撤回</Button>
+                      )}
                     </div>
                   </MessageScrollerItem>
                 </MessageScrollerItem>

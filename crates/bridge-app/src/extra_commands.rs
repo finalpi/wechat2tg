@@ -14,7 +14,7 @@ const PAGE: usize = 20;
 #[derive(Clone, Debug)]
 enum Purpose {
     Mention(String),
-    Create,
+    Create(String),
     Invite,
 }
 #[derive(Clone, Debug)]
@@ -45,6 +45,7 @@ pub(crate) struct CommandCard {
 #[derive(Debug, Clone)]
 pub(crate) struct CommandPrompt {
     command: String,
+    subject: Option<String>,
     account: String,
     binding: Option<String>,
     created: Instant,
@@ -99,7 +100,7 @@ impl Picker {
                 )]);
                 "选择要 @ 的成员"
             }
-            Purpose::Create => "选择至少两位好友，创建微信群",
+            Purpose::Create(_) => "选择至少两位好友，创建微信群",
             Purpose::Invite => "选择邀请加入微信群的好友",
         };
         let buttons = self
@@ -135,9 +136,9 @@ impl Picker {
             rows.push(nav);
         }
         let mut actions = vec![button("取消", tok, "cancel")];
-        if self.all || !self.selected.is_empty() {
+        if self.ready() {
             let label = match &self.purpose {
-                Purpose::Create => "确认建群",
+                Purpose::Create(_) => "确认建群",
                 Purpose::Invite => "确认邀请",
                 Purpose::Mention(body) if !body.is_empty() => "确认发送",
                 _ => "下一步",
@@ -156,6 +157,11 @@ impl Picker {
                 .join("、")
         };
         let mut text = format!("<b>{title}</b> · {}/{}", self.page + 1, pages);
+        if let Purpose::Create(name) = &self.purpose
+            && !name.is_empty()
+        {
+            text += &format!("\n群名：<b>{}</b>", escape_html(name));
+        }
         if !chosen.is_empty() {
             text += &format!(
                 "\n已选 {}",
@@ -171,6 +177,13 @@ impl Picker {
             );
         }
         (text, InlineKeyboardMarkup { rows })
+    }
+    fn ready(&self) -> bool {
+        match self.purpose {
+            Purpose::Create(_) => (2..=40).contains(&self.selected.len()),
+            Purpose::Invite => (1..=40).contains(&self.selected.len()),
+            Purpose::Mention(_) => self.all || (1..=20).contains(&self.selected.len()),
+        }
     }
     fn toggle(&mut self, op: &str) -> Result<()> {
         match op {
@@ -188,6 +201,12 @@ impl Picker {
                     .context("选项已失效")?;
                 self.all = false;
                 if !self.selected.remove(&idx) {
+                    let limit = if matches!(self.purpose, Purpose::Mention(_)) {
+                        20
+                    } else {
+                        40
+                    };
+                    ensure!(self.selected.len() < limit, "单次最多选择 {limit} 人");
                     self.selected.insert(idx);
                 }
             }
@@ -253,10 +272,14 @@ impl Bridge {
             .map(|b| b.wxid))
     }
     async fn prompt_for(&self, msg: &TgMessage, cmd: &str, account: &str, target: Option<String>) {
-        self.interactions.lock().await.command_prompts.insert(
+        let mut state = self.interactions.lock().await;
+        state.pending_prompts.remove(&scope(msg));
+        state.pending_mentions.remove(&scope(msg));
+        state.command_prompts.insert(
             scope(msg),
             CommandPrompt {
                 command: cmd.into(),
+                subject: None,
                 account: account.into(),
                 binding: target,
                 created: Instant::now(),
@@ -300,7 +323,9 @@ impl Bridge {
             return true;
         }
         let text = msg.text.as_deref().unwrap_or("").trim();
-        self.run_extra(msg, &p.command, text, true).await;
+        let input = p.subject.map(|id| format!("{id} {text}"));
+        self.run_extra(msg, &p.command, input.as_deref().unwrap_or(text), true)
+            .await;
         true
     }
     pub(crate) async fn run_extra(&self, msg: &TgMessage, cmd: &str, arg: &str, prompted: bool) {
@@ -329,6 +354,55 @@ impl Bridge {
         let binding = self.current_target(msg).await?;
         let mut heading = String::new();
         let action = match cmd {
+            "/rename" | "/announce" => {
+                let room = binding
+                    .as_deref()
+                    .filter(|v| v.ends_with("@chatroom"))
+                    .context("请在绑定微信群的会话中操作")?;
+                if arg.is_empty() && !prompted {
+                    self.prompt_for(msg, cmd, &account, binding).await;
+                    return Ok(Some(
+                        if cmd == "/rename" {
+                            "请直接输入新群名，发送 /cancel 取消。"
+                        } else {
+                            "请直接输入群公告，发送 - 清空，/cancel 取消。"
+                        }
+                        .into(),
+                    ));
+                }
+                ensure!(!arg.trim().is_empty(), "请输入文字内容");
+                if cmd == "/rename" {
+                    self.wx.set_chatroom_name(&account, room, arg).await?;
+                    if let Some(mut info) = self.store.get_room(room).await? {
+                        info.name = arg.trim().into();
+                        let _ = self.store.upsert_room(&info).await;
+                        if let Some(b) = self.store.get_binding_by_wxid(room).await? {
+                            self.sync_telegram_binding_metadata(
+                                &b,
+                                info.display_name(),
+                                &info.avatar_url,
+                                false,
+                            )
+                            .await;
+                        }
+                    }
+                    return Ok(Some(format!(
+                        "已修改群实际名称为 <b>{}</b>。",
+                        escape_html(arg)
+                    )));
+                }
+                self.wx
+                    .set_chatroom_announcement(&account, room, arg)
+                    .await?;
+                return Ok(Some(
+                    if arg == "-" || arg.eq_ignore_ascii_case("clear") {
+                        "已清空群公告。"
+                    } else {
+                        "已发布群公告。"
+                    }
+                    .into(),
+                ));
+            }
             "/nick" | "/remark" => {
                 let target = if msg.chat.id > 0 && !arg.is_empty() {
                     Some(arg_parts(arg).0.to_string())
@@ -341,8 +415,18 @@ impl Bridge {
                 } else {
                     arg
                 };
-                if input.is_empty() && !prompted && msg.chat.id < 0 {
+                if input.is_empty() && !prompted {
                     self.prompt_for(msg, cmd, &account, binding).await;
+                    if msg.chat.id > 0
+                        && let Some(p) = self
+                            .interactions
+                            .lock()
+                            .await
+                            .command_prompts
+                            .get_mut(&scope(msg))
+                    {
+                        p.subject = Some(target.clone());
+                    }
                     return Ok(Some(
                         "请输入新值，发送 - 或 clear 清空，/cancel 取消。".into(),
                     ));
@@ -466,12 +550,23 @@ impl Bridge {
                 } else {
                     let mut people = self
                         .store
-                        .list_contacts((!arg.is_empty()).then_some(arg), 50000)
+                        .list_contacts((cmd == "/invite" && !arg.is_empty()).then_some(arg), 50000)
                         .await?
                         .into_iter()
                         .filter(|c| {
                             c.wxid != account
                                 && !c.wxid.contains('@')
+                                && !c.wxid.starts_with("gh_")
+                                && !matches!(
+                                    c.wxid.as_str(),
+                                    "filehelper"
+                                        | "weixin"
+                                        | "fmessage"
+                                        | "medianote"
+                                        | "floatbottle"
+                                        | "qmessage"
+                                        | "qqmail"
+                                )
                                 && !c.wxid.contains(',')
                                 && is_official_verify_flag(c.verify_flag) == Some(false)
                         })
@@ -492,7 +587,12 @@ impl Bridge {
                         people.retain(|(id, _)| !known.contains(id));
                         Purpose::Invite
                     } else {
-                        Purpose::Create
+                        ensure!(arg.encode_utf16().count() <= 64, "群名不能超过 64 个字符");
+                        ensure!(
+                            people.len() >= 2,
+                            "至少需要两位可邀请的好友，请先 /sync 同步"
+                        );
+                        Purpose::Create(arg.trim().to_owned())
                     };
                     ensure!(!people.is_empty(), "没有找到可选的好友，请先 /sync 同步");
                     (purpose, people)
@@ -646,7 +746,13 @@ impl Bridge {
                 let Action::Picker(ref mut picker) = card.action else {
                     bail!("无效操作")
                 };
-                picker.toggle(op)?;
+                if let Err(error) = picker.toggle(op) {
+                    let (html, kb) = picker.render(token);
+                    return Ok((
+                        format!("{html}\n{}", escape_html(&error.to_string())),
+                        Some(kb),
+                    ));
+                }
                 let (html, kb) = picker.render(token);
                 return Ok((html, Some(kb)));
             }
@@ -670,16 +776,39 @@ impl Bridge {
                 }
             }
             Action::Picker(p) => {
+                ensure!(p.ready(), "请选择足够的成员后再确认");
                 let choices = p.choices();
                 ensure!(!choices.is_empty(), "未选择任何成员");
                 let (ids, labels): (Vec<_>, Vec<_>) = choices.iter().cloned().unzip();
                 match p.purpose {
-                    Purpose::Create => {
-                        ensure!(ids.len() >= 2, "至少需要两位好友，请重新选择");
+                    Purpose::Create(name) => {
+                        ensure!((2..=40).contains(&ids.len()), "请选择 2 至 40 位好友");
                         let id = self.wx.create_chatroom(&account, &ids).await?;
+                        let renamed = !name.is_empty()
+                            && self
+                                .wx
+                                .set_chatroom_name(&account, &id, &name)
+                                .await
+                                .is_ok();
+                        if let Ok((_, rooms)) = self
+                            .wx
+                            .get_contact_details(&account, std::slice::from_ref(&id))
+                            .await
+                            && let Some(r) = rooms.into_iter().find(|r| r.chatroom_id == id)
+                        {
+                            let _ = self.store.upsert_room(&r).await;
+                        }
+                        let label = if renamed {
+                            format!("群名 <b>{}</b>", escape_html(&name))
+                        } else if !name.is_empty() {
+                            "群已创建，改名未确认。请在微信检查，勿重复建群。".to_owned()
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "已创建微信群 <code>{}</code>，请用 /sync 同步群资料。",
-                            escape_html(&id)
+                            "已创建微信群 <code>{}</code>，已选 {} 位好友。{label}",
+                            escape_html(&id),
+                            ids.len()
                         )
                     }
                     Purpose::Invite => {
@@ -1188,6 +1317,26 @@ mod tests {
         assert!(parse_ai("context 101", 23).is_err());
     }
     #[test]
+    fn named_group_needs_two_members_and_caps_selection() {
+        let mut p = Picker {
+            purpose: Purpose::Create("组 <A>".into()),
+            members: (0..45).map(|i| (format!("wx{i}"), i.to_string())).collect(),
+            selected: BTreeSet::new(),
+            all: false,
+            page: 0,
+        };
+        assert!(p.render("t").0.contains("&lt;A&gt;"));
+        p.toggle("0").unwrap();
+        assert!(!p.ready());
+        p.toggle("1").unwrap();
+        assert!(p.ready());
+        for n in 2..40 {
+            p.toggle(&n.to_string()).unwrap();
+        }
+        assert!(p.toggle("40").is_err());
+        assert_eq!(p.choices().len(), 40);
+    }
+    #[test]
     fn picker_preserves_indices_across_pages() {
         let mut p = Picker {
             purpose: Purpose::Mention(String::new()),
@@ -1411,19 +1560,20 @@ impl Bridge {
         self.tg
             .send_message(m.chat.id, &format!("{title}\n{content}\n{details}"), &opts)
             .await?;
-        for p in photos {
-            self.tg
-                .send_photo(
-                    m.chat.id,
-                    &p.file_name,
-                    p.bytes,
-                    None,
-                    &SendOptions {
-                        topic_id: m.message_thread_id,
-                        ..Default::default()
-                    },
-                )
-                .await?;
+        if !photos.is_empty() {
+            let images = photos.into_iter().map(|p| p.bytes).collect();
+            let opts = SendOptions {
+                topic_id: m.message_thread_id,
+                ..Default::default()
+            };
+            if self
+                .tg
+                .send_photo_album(m.chat.id, images, &opts)
+                .await
+                .is_err()
+            {
+                return Ok("图片发送结果未确认，请检查当前会话，未自动重发。".into());
+            }
         }
         Ok(String::new())
     }

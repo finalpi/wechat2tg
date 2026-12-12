@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let (mcp_write, mcp_read) = bridge_webui::resolve_mcp_tokens(store.as_ref()).await;
-    let wx = Arc::new(WechatPadClient::new(&wx_server_url, None)?);
+    let wx = Arc::new(WechatPadClient::new(&wx_server_url, None)?.with_send_settings(&saved));
 
     // Zero-rescan WeChat session attach (discovers existing session or legacy v6 wxid
     // and verifies it via HeartBeat + GetCacheInfo against wx2tg-server).

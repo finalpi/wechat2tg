@@ -124,39 +124,33 @@ impl Bridge {
         msg: &TgMessage,
     ) -> Result<String> {
         let folder = dir(account, target);
-        let mut count = 0;
+        let mut images = vec![];
         for idx in 0..9 {
-            let file = format!("{id}-{idx}.jpg");
-            let Ok(bytes) = tokio::fs::read(folder.join(&file)).await else {
-                continue;
-            };
-            ensure!(
-                self.active_wxid().await.as_deref() == Some(account),
-                "账号已改变"
-            );
-            if msg.chat.id < 0 {
-                let b = self
-                    .store
-                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
-                    .await?;
-                ensure!(b.is_some_and(|b| b.wxid == target), "绑定已改变");
+            if let Ok(bytes) = tokio::fs::read(folder.join(format!("{id}-{idx}.jpg"))).await {
+                images.push(bytes);
             }
-            self.tg
-                .send_photo(
-                    msg.chat.id,
-                    &file,
-                    bytes,
-                    None,
-                    &SendOptions {
-                        topic_id: msg.message_thread_id,
-                        reply_to_message_id: Some(msg.message_id),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            count += 1;
         }
-        ensure!(count > 0, "没有已保存的照片，请先 /savemoments 归档");
+        ensure!(
+            !images.is_empty(),
+            "没有已保存的照片，请先 /savemoments 归档"
+        );
+        ensure!(
+            self.active_wxid().await.as_deref() == Some(account),
+            "账号已改变"
+        );
+        if msg.chat.id < 0 {
+            ensure!(self.bound_target(msg, target).await, "绑定已改变");
+        }
+        let opts = SendOptions {
+            topic_id: msg.message_thread_id,
+            reply_to_message_id: Some(msg.message_id),
+            ..Default::default()
+        };
+        let count = self
+            .tg
+            .send_photo_album(msg.chat.id, images, &opts)
+            .await?
+            .len();
         Ok(format!("已取出 {count} 张本地照片。"))
     }
 }

@@ -4,6 +4,8 @@ import base64
 import hashlib
 import json
 import os
+import re
+import uuid
 from pathlib import Path
 import secrets
 import shutil
@@ -11,7 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 MAIN = "db/wx2tg.db"
 WEB = "db/webui-messages.db"
@@ -135,6 +137,149 @@ def active_routes(db):
         "SELECT wxid,tg_chat_id,tg_topic_id,enabled,forward_others FROM bindings")}
 
 
+
+def seconds(stamp):
+    """The v6 wire format needs integer seconds for revoke/reply timestamps."""
+    stamp=int(stamp or 0)
+    return stamp//1000 if stamp>100_000_000_000 else stamp
+
+
+@contextmanager
+def idle_consumer(root):
+    """Hold the shared side of Rust's per-database OS lock while copying."""
+    lock=root/(RS+".consumer.lock")
+    if not lock.exists():
+        yield
+        return
+    require(lock.is_file() and not lock.is_symlink(), "invalid consumer lock path")
+    with lock.open("rb") as stream:
+        if os.name=="nt":
+            import ctypes
+            from ctypes import wintypes
+            import msvcrt
+            kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+            acquire=kernel.LockFileEx
+            acquire.argtypes=(wintypes.HANDLE,wintypes.DWORD,wintypes.DWORD,wintypes.DWORD,wintypes.DWORD,wintypes.LPVOID)
+            acquire.restype=wintypes.BOOL
+            overlapped=ctypes.create_string_buffer(64)
+            held=acquire(msvcrt.get_osfhandle(stream.fileno()),1,0,0xffffffff,0xffffffff,overlapped)
+            require(held, "stop the SQLite consumer before switching")
+        else:
+            import fcntl
+            try:
+                fcntl.flock(stream,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise Refuse("stop the SQLite consumer before switching") from error
+        yield
+
+
+def fingerprint(files):
+    """An input retry is successful only if the exact previous output is untouched."""
+    return hashlib.sha256(json.dumps(sorted((k,v) for k,v in files.items() if k!=LEDGER),
+                                     separators=(",",":")).encode()).hexdigest()
+
+
+def check_messages(root, report):
+    if not (root/JOBS).exists():
+        return
+    with closing(ro(root/JOBS)) as jobs:
+        if not {"conversation","remoteid","state"} <= cols(jobs,"outbox"):
+            return
+        report["legacy_uncertain_messages"]=scalar(jobs, """
+            SELECT COUNT(*) FROM (SELECT DISTINCT conversation,remoteId FROM outbox
+            WHERE state='unknown' AND remoteId NOT IN ('','0'))""")
+
+
+def sync_legacy_uncertain(root):
+    """Translate unknown outcomes, including old v6 rows missing inbox tracking."""
+    with closing(sqlite3.connect(root/RS,uri=True)) as db,db:
+        if not (root/JOBS).exists():
+            return
+        snapshot(db,root/JOBS,"jobs")
+        if not {"conversation","remoteid","state"} <= cols(db,"outbox","jobs"):
+            return
+        db.execute("""UPDATE inbox SET telegramstatus='unknown',telegramtracked=1
+            WHERE (wxid,remoteid) IN (SELECT conversation,remoteId FROM jobs.outbox
+            WHERE state='unknown' AND remoteId NOT IN ('','0')) AND COALESCE(revokestatus,'none')<>'revoked'
+            AND COALESCE(telegramstatus,'none') NOT IN ('synced','excluded')
+            AND NOT EXISTS (SELECT 1 FROM rs_outbox o WHERE o.wx_conversation_id=inbox.wxid
+                            AND o.wx_msg_id=inbox.remoteid AND o.status IN ('sent','cancelled'))""")
+
+
+def validate_attachments(root,report):
+    """Database rows without cached files may be downloadable from Pad later."""
+    with closing(ro(root/(WEB if report["from"]=="v6" else RS))) as db:
+        ids={r[0] for r in db.execute("SELECT DISTINCT attachmentid FROM inbox WHERE attachmentid<>''")}
+        report["attachments"]=len(ids)
+        report["unavailable_attachments"]=sum(
+            not safe_id(key) or not (root/"webui-media"/key).is_file() for key in ids)
+
+
+def safe_id(key):
+    return isinstance(key,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,160}",key) and ".." not in key and key!="."
+
+
+def validate_export_media(db, root):
+    """Build the SQL metadata v6 requires, including old files without sidecars."""
+    directory=root/"webui-media"
+    db.execute("""CREATE TABLE IF NOT EXISTS media(
+                 id TEXT PRIMARY KEY,name TEXT,kind TEXT,mime TEXT,size INTEGER,digest TEXT)""")
+    rows=db.execute("""SELECT attachmentId,type,details FROM inbox
+                       WHERE attachmentId IS NOT NULL AND attachmentId<>'' ORDER BY id""").fetchall()
+    ids={r[0]:(r[1],r[2]) for r in rows}
+    ids.update({p.name[:-10]:(None,None) for p in directory.glob("*.meta.json") if p.name[:-10] not in ids})
+    for media_id,(msg_kind,details) in ids.items():
+        require(safe_id(media_id),"invalid attachment key")
+        file=directory/media_id
+        if not file.is_file():
+            continue
+        meta=directory/(media_id+".meta.json")
+        values=json.loads(meta.read_text(encoding="utf-8")) if meta.is_file() else {}
+        existing=db.execute("SELECT name,kind,mime,size,digest FROM media WHERE id=?",(media_id,)).fetchone()
+        size=file.stat().st_size
+        checksum=digest(file)
+        if existing:
+            name,kind,mime,length,old_digest=existing
+            require(length in (None,0,size) and old_digest in (None,"",checksum),"attachment size or hash mismatch")
+        else:
+            name=kind=mime=None
+        if not name:
+            try:
+                info=json.loads(details or "{}")
+            except (TypeError,ValueError):
+                info={}
+            name=values.get("name") or (info.get("title") if isinstance(info,dict) else None)
+        with file.open("rb") as handle:
+            header=handle.read(16)
+        if header.startswith(b"\xff\xd8\xff"):
+            inferred=("image","image/jpeg",".jpg")
+        elif header.startswith(b"\x89PNG"):
+            inferred=("image","image/png",".png")
+        elif header.startswith(b"GIF8"):
+            inferred=("image","image/gif",".gif")
+        elif header.startswith(b"OggS"):
+            inferred=("voice" if msg_kind=="voice" else "audio","audio/ogg",".ogg")
+        elif header[4:8]==b"ftyp":
+            inferred=("video","video/mp4",".mp4")
+        else:
+            inferred=("file","application/octet-stream",".bin")
+        kind=kind or values.get("kind") or inferred[0]
+        mime=mime or values.get("mime") or inferred[1]
+        name=str(name or f"{kind}-{media_id}{inferred[2]}").replace("\\","/").split("/")[-1]
+        if not re.fullmatch(r"[a-f0-9-]{36}",media_id):
+            # Old local attachment IDs cannot be addressed by v6. Keep the old bytes
+            # and use a deterministic UUID alias in the exported history and cache.
+            replacement=str(uuid.uuid5(uuid.NAMESPACE_OID,media_id+":"+checksum))
+            dst=directory/replacement
+            require(not dst.exists() or digest(dst)==checksum,"attachment alias collision")
+            if not dst.exists():
+                shutil.copy2(file,dst)
+            db.execute("UPDATE inbox SET attachmentId=? WHERE attachmentId=?",(replacement,media_id))
+            if exists(db,"transcript_media"):
+                db.execute("UPDATE transcript_media SET attachmentId=? WHERE attachmentId=?",(replacement,media_id))
+            media_id=replacement
+        put(db,"media",{"id":media_id},{"name":name,"kind":kind,"mime":mime,"size":size,"digest":checksum})
+
 def inspect(root, target, override):
     require(root.is_dir() and (root/MAIN).is_file() and (root/WEB).is_file(), "expected v6 storage/db snapshot")
     files = inventory(root)
@@ -191,6 +336,8 @@ def inspect(root, target, override):
         report["cursor"] = scalar(db, "SELECT COALESCE(MAX(id),0) FROM inbox")
         require(not scalar(db, "SELECT EXISTS(SELECT 1 FROM inbox WHERE status='sending' OR revokeStatus='revoking')"),
                 "unresolved send/revoke still in progress")
+    check_messages(root,report)
+    validate_attachments(root,report)
     return report, files, who, old if previous == "v6" else new
 
 
@@ -227,13 +374,21 @@ def refresh(root, expected):
             db.execute("CREATE INDEX main.idx_v6_wx ON message(wxMsgId)")
             db.execute("CREATE INDEX main.idx_v6_tg ON message(chatId,tgBotMsgId)")
         overwrite_projection(db, "inbox", "w")
+        for alias,filename,table in (("jobs",JOBS,"outbox"),("packets","db/red-packets.db","red_packets"),
+                                     ("transfers_db","db/transfers.db","transfers")):
+            if (root/filename).is_file():
+                snapshot(db,root/filename,alias)
+                if exists(db,table,alias):
+                    db.execute(f'DROP TABLE IF EXISTS main."{table}"')
+                    db.execute(f'CREATE TABLE main."{table}" AS SELECT * FROM {alias}."{table}"')
         if (root/"db/moments.db").is_file():
             snapshot(db,root/"db/moments.db","m")
             for table in ("moments_contacts","moments_daily","moments_posts"):
                 if exists(db,table,"m"):
                     db.execute(f'DROP TABLE IF EXISTS main."{table}"')
                     db.execute(f'CREATE TABLE main."{table}" AS SELECT * FROM m."{table}"')
-            db.execute("DELETE FROM app_kv WHERE key LIKE 'moments-daily:%' OR key LIKE 'moments:%'")
+            db.execute("""DELETE FROM app_kv WHERE key LIKE 'moments-daily:%' OR key LIKE 'moments:%'
+                       OR key LIKE 'moments-imported:%' OR key LIKE 'moments-cursor:%' OR key LIKE 'moments-daily-cursor:%'""")
         # Retire every previously active route that vanished, including explicit
         # v6 deletions. Explicit reactivation by the current source clears its tombstone.
         db.execute("""INSERT OR REPLACE INTO retired_bindings (wxid,tg_chat_id,tg_topic_id,reason)
@@ -242,6 +397,8 @@ def refresh(root, expected):
         db.executemany("DELETE FROM retired_bindings WHERE wxid=?", ((key,) for key in expected))
         db.execute("DELETE FROM app_kv WHERE key LIKE 'forum:%' OR key LIKE 'active-topic:%' OR key='official_forum_chat_id'")
         if exists(db, "contact", "p"):
+            db.execute("DELETE FROM contacts WHERE NOT EXISTS(SELECT 1 FROM p.contact WHERE userName=contacts.wxid)")
+            db.execute("DELETE FROM app_settings WHERE name LIKE 'official-menu:%'")
             db.execute("""INSERT OR REPLACE INTO contacts (wxid,nickname,remark,alias,avatar_url,verify_flag,kind,updated_at)
                 SELECT userName,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(alias,''),
                 COALESCE(NULLIF(bigHeadImgUrl,''),smallHeadImgUrl,''),verifyFlag,
@@ -251,6 +408,8 @@ def refresh(root, expected):
                 db.execute("""INSERT OR REPLACE INTO app_settings SELECT 'official-menu:' || userName,officialMenu
                     FROM p.contact WHERE officialMenu<>''""")
         if exists(db,"room","p"):
+            db.execute("DELETE FROM rooms WHERE NOT EXISTS(SELECT 1 FROM p.room WHERE chatroomId=rooms.chatroom_id)")
+            db.execute("DELETE FROM room_members WHERE chatroom_id NOT IN (SELECT chatroom_id FROM rooms)")
             db.execute("""INSERT OR REPLACE INTO rooms (chatroom_id,name,remark,avatar_url,updated_at)
                 SELECT chatroomId,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(smallHeadImgUrl,''),unixepoch() FROM p.room""")
 
@@ -283,14 +442,17 @@ def export_routes(db, expected, mode):
         title,room,avatar=row
         common={"name":title,"type":room,"isReceive":enabled,"isForwardOthers":forward}
         if not topic:
+            prior=db.execute("SELECT name,alias FROM bind_group WHERE wxId=?",(wx,)).fetchone()
+            if prior and prior[1]:
+                # Rust titles resolve to the alias. Keep the original WeChat name.
+                common["name"]=prior[0]
+                common["alias"]=title
             require(not scalar(db,"SELECT 1 FROM bind_group WHERE chatId=? AND wxId<>?", (chat,wx)),
                     "inactive standalone destination is owned by another contact")
             if old.get(wx, ())[:2] != (chat,None):
                 common["preferStandalone"]=1
             if len(avatar or "") == 16:
                 common["avatarDHash"]=avatar
-            if scalar(db,"SELECT alias FROM bind_group WHERE wxId=?",(wx,)):
-                common["alias"]=title
             put(db,"bind_group",{"wxId":wx},{**common,"chatId":chat})
             continue
         require(mode!="off" and topic>1,"v6 mode cannot represent a Rust topic; reconcile /fold or /popout first")
@@ -325,10 +487,17 @@ def export_routes(db, expected, mode):
 def export_moments(root):
     target_db=root/"db/moments.db"
     if not target_db.is_file():
-        return
+        with closing(ro(root/RS)) as db:
+            if not scalar(db,"SELECT 1 FROM app_kv WHERE key LIKE 'moments:%' OR key LIKE 'moments-daily:%'"):
+                return
+        with closing(sqlite3.connect(target_db)) as db,db:
+            db.executescript("""
+                CREATE TABLE moments_contacts(scope TEXT NOT NULL,target TEXT NOT NULL,name TEXT NOT NULL,enabled INTEGER NOT NULL,PRIMARY KEY(scope,target));
+                CREATE TABLE moments_posts(scope TEXT NOT NULL,target TEXT NOT NULL,id TEXT NOT NULL,published INTEGER NOT NULL,post TEXT NOT NULL,images TEXT NOT NULL,bytes INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,target,id));
+                CREATE TABLE moments_daily(scope TEXT NOT NULL,target TEXT NOT NULL,last_attempt INTEGER NOT NULL,PRIMARY KEY(scope,target));
+            """)
     with closing(ro(root/RS)) as src, closing(sqlite3.connect(target_db)) as dst,dst:
-        if not exists(dst,"moments_contacts") or not exists(dst,"moments_posts"):
-            return
+        require(exists(dst,"moments_contacts") and exists(dst,"moments_posts"),"unexpected v6 Moments schema")
         account=scalar(src,"SELECT value FROM app_kv WHERE key='account-owner'") or scalar(src,"SELECT value FROM app_kv WHERE key='v6-wxid'")
         owner=scalar(src,"SELECT chatId FROM configuration ORDER BY id LIMIT 1")
         scope=json.dumps([owner,account],ensure_ascii=False,separators=(",",":"))
@@ -354,7 +523,100 @@ def export_moments(root):
                     VALUES(?,?,?,?,?,?,?)""",(scope,target,mid,int(post["time"]),record,data,len(data)+len(record.encode())))
 
 
+
+def export_directory(root):
+    """Preserve v6-only columns. Never replace complete SDK records for a name change."""
+    with closing(sqlite3.connect(root/PUPPET,uri=True)) as db,db:
+        snapshot(db,root/RS,"rs")
+        db.execute("BEGIN IMMEDIATE")
+        if exists(db,"contact"):
+            for wx,nick,remark,alias,url,flag in db.execute(
+                    "SELECT wxid,nickname,remark,alias,avatar_url,verify_flag FROM rs.contacts WHERE wxid<>''"):
+                if wx.endswith("@chatroom"):
+                    continue
+                fields={"remark":remark}
+                if nick:
+                    fields["nickName"]=nick
+                if alias:
+                    fields["alias"]=alias
+                if flag is not None:
+                    fields["verifyFlag"]=flag
+                if url and not scalar(db,"SELECT bigHeadImgUrl FROM contact WHERE userName=?",(wx,)):
+                    fields["bigHeadImgUrl"]=url
+                menu=scalar(db,"SELECT value FROM rs.app_settings WHERE name=?",("official-menu:"+wx,))
+                if menu:
+                    fields["officialMenu"]=menu
+                put(db,"contact",{"userName":wx},fields)
+        if exists(db,"room"):
+            for room,name,remark,url in db.execute("SELECT chatroom_id,name,remark,avatar_url FROM rs.rooms"):
+                fields={"remark":remark}
+                if name:
+                    fields["nickName"]=name
+                if url:
+                    fields["smallHeadImgUrl"]=url
+                put(db,"room",{"chatroomId":room},fields)
+
+
+def export_receipts(db):
+    """Restore v6 references with the original wire type and content when available."""
+    for mid,wx,sender,cid,chat,thread,tid,ts in db.execute("""SELECT wx_msg_id,wx_conversation_id,
+            wx_sender_id,wx_client_msg_id,tg_chat_id,tg_topic_id,tg_message_id,created_at
+            FROM rs.message_links WHERE tg_message_id>0 AND wx_msg_id NOT IN ('','0')"""):
+        found=db.execute("SELECT conversationWxId,wxMsgId,threadId FROM message WHERE chatId=? AND tgBotMsgId=?",
+                         (chat,tid)).fetchall()
+        if found:
+            require(all(row==(wx,mid,thread) for row in found),"conflicting v6 Telegram receipt")
+            continue
+        row=db.execute("""SELECT body,sendername,type,source,timestamp FROM rs.inbox
+                           WHERE wxid=? AND remoteid=?""",(wx,mid)).fetchone()
+        body,name,kind,source,stamp=row or ("","","text",None,None)
+        try:
+            data=json.loads(source or "{}")
+        except (ValueError,TypeError):
+            data={}
+        if not isinstance(data,dict):
+            data={}
+        raw=data.get("Content") or data.get("xml") or body
+        if isinstance(raw,dict):
+            raw=raw.get("string") or body
+        code=data.get("MsgType") or {"text":1,"image":3,"voice":34,"video":43,
+                    "emoji":47,"location":48,"contact":42,"file":49,"link":49}.get(kind,1)
+        put(db,"message",{"chatId":chat,"tgBotMsgId":tid},
+            {"conversationWxId":wx,"wxMsgId":mid,"wxSenderId":sender,"msgId":str(cid) if cid else None,
+             "threadId":thread,"createTime":seconds(stamp or ts),"type":int(kind not in ("text","system")),
+             "content":body,"sender":name or sender,"toWxid":data.get("ToUserName") if isinstance(
+                 data.get("ToUserName"),str) else None,"source_type":str(code),"source_text":str(raw)})
+
+
+def export_revoke_info(db):
+    """v6 reads native receipt fields from source JSON. Rust also stores them in details."""
+    db.execute("""UPDATE inbox SET timestamp=CAST(timestamp/1000 AS INTEGER)
+        WHERE timestamp>100000000000""")
+    rows=db.execute("""SELECT i.id,i.timestamp,i.source,i.details,l.wx_client_msg_id
+        FROM inbox i LEFT JOIN rs.message_links l ON i.wxid=l.wx_conversation_id AND i.remoteid=l.wx_msg_id
+        WHERE i.direction='outgoing' AND i.status='submitted' AND i.remoteId NOT IN ('','0')""")
+    for ident,stamp,source,details,cid in rows:
+        try:
+            receipt=json.loads(details or "{}")
+        except (TypeError,ValueError):
+            receipt={}
+        try:
+            origin=json.loads(source or "{}")
+        except (TypeError,ValueError):
+            origin={"origin":source}
+        if not isinstance(origin,dict):
+            origin={"origin":origin}
+        if not isinstance(receipt,dict):
+            receipt={}
+        native=origin.get("ClientMsgId") or origin.get("MsgId") or receipt.get("clientMsgId") or cid
+        if not native or not str(native).isdigit() or int(native)<=0:
+            continue
+        origin["ClientMsgId"]=str(native)
+        origin["CreateTime"]=seconds(origin.get("CreateTime") or receipt.get("createTime") or stamp)
+        db.execute("UPDATE inbox SET source=? WHERE id=?",(json.dumps(origin,ensure_ascii=False),ident))
+
 def export(root, expected, mode):
+    export_directory(root)
     export_moments(root)
     with closing(sqlite3.connect(root/MAIN,uri=True)) as db,db:
         snapshot(db,root/RS,"rs")
@@ -364,17 +626,9 @@ def export(root, expected, mode):
                 overwrite_projection(db,table,"rs")
         export_routes(db,expected,mode)
         if exists(db,"message"):
-            for mid,wx,sender,cid,chat,thread,tid,ts in db.execute("""SELECT wx_msg_id,wx_conversation_id,
-                    wx_sender_id,wx_client_msg_id,tg_chat_id,tg_topic_id,tg_message_id,created_at
-                    FROM rs.message_links WHERE tg_message_id>0 AND wx_msg_id NOT IN ('','0')"""):
-                found=db.execute("SELECT conversationWxId,wxMsgId FROM message WHERE chatId=? AND tgBotMsgId=?",
-                                 (chat,tid)).fetchone()
-                if found:
-                    require(found==(wx,mid),"conflicting v6 Telegram receipt")
-                    continue
-                put(db,"message",{"chatId":chat,"tgBotMsgId":tid},
-                    {"conversationWxId":wx,"wxMsgId":mid,"wxSenderId":sender,"msgId":str(cid) if cid else None,
-                     "threadId":thread,"createTime":ts,"type":0})
+            export_receipts(db)
+        else:
+            require(not scalar(db,"SELECT 1 FROM rs.message_links WHERE tg_message_id>0"),"missing v6 message table")
     with closing(sqlite3.connect(root/WEB,uri=True)) as db,db:
         snapshot(db,root/RS,"rs")
         db.execute("BEGIN IMMEDIATE")
@@ -382,27 +636,33 @@ def export(root, expected, mode):
         db.execute("""UPDATE inbox SET telegramStatus=CASE telegramStatus
                       WHEN 'queued' THEN 'pending' WHEN 'skipped' THEN 'unverified' ELSE telegramStatus END,
                       status=CASE WHEN status='sent' THEN 'submitted' ELSE status END""")
-        if exists(db,"media") and exists(db,"media","rs"):
-            overwrite_projection(db,"media","rs")
-        if exists(db,"media"):
-            for meta in (root/"webui-media").glob("*.meta.json"):
-                media_id=meta.name[:-10]
-                file=meta.parent/media_id
-                if file.is_file() and not scalar(db,"SELECT 1 FROM media WHERE id=?",(media_id,)):
-                    values=json.loads(meta.read_text(encoding="utf-8"))
-                    put(db,"media",{"id":media_id},{"name":values.get("name",media_id),
-                        "kind":values.get("kind","file"),"mime":values.get("mime","application/octet-stream"),
-                        "size":file.stat().st_size,"digest":digest(file)})
+        export_revoke_info(db)
+        for table in ("media","transcript_media","telegram_recalls"):
+            if exists(db,table) and exists(db,table,"rs"):
+                overwrite_projection(db,table,"rs")
+        validate_export_media(db,root)
         require(not scalar(db,"SELECT 1 FROM inbox WHERE telegramStatus='pending'"),
                 "pending inbox deliveries cannot be handed back automatically")
 
 
 def switch(storage, target, output=None, mode=None, helper=None):
     source=Path(storage).resolve()
+    with idle_consumer(source):
+        return _switch(source,target,output,mode,helper)
+
+
+def _switch(source,target,output,mode,helper):
     report,files,who,expected=inspect(source,target,mode)
     if output is None:
         return report
     destination=Path(output).resolve()
+    if destination.is_dir() and (destination/LEDGER).is_file():
+        state=json.loads((destination/LEDGER).read_text(encoding="utf-8"))
+        require(state.get("source")==fingerprint(files) and state["active"]==target
+                and state["generation"]==report["generation"] and state.get("mode")==report["mode"]
+                and state.get("published")==fingerprint(inventory(destination)),
+                "output diverged; choose a fresh output directory")
+        return {**report, "published":True,"unchanged":True}
     require(not destination.exists() and source not in destination.parents and destination.parent.is_dir(),
             "use an unused sibling output directory")
     if target=="rs":
@@ -422,6 +682,7 @@ def switch(storage, target, output=None, mode=None, helper=None):
                 refresh(dst,expected)
             subprocess.run([helper,report["mode"]],cwd=dst,env=env,check=True,timeout=600,
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            sync_legacy_uncertain(dst)
             with closing(ro(dst/RS)) as db:
                 require(active_routes(db)==expected,"Rust active route validation failed")
         else:
@@ -434,8 +695,9 @@ def switch(storage, target, output=None, mode=None, helper=None):
         for path in [MAIN,WEB,RS]:
             with closing(ro(dst/path)) as db:
                 require(scalar(db,"PRAGMA quick_check")=="ok","output database failed quick_check")
-        manifest={"version":1,"active":target,"identity":who,"generation":report["generation"],
-                  "inactive":inactive(inventory(dst),target)}
+        current=inventory(dst)
+        manifest={"mode":report["mode"],"published":fingerprint(current),"source":fingerprint(files),"version":1,"active":target,"identity":who,"generation":report["generation"],
+                  "inactive":inactive(current,target)}
         (dst/LEDGER).write_text(json.dumps(manifest,sort_keys=True),encoding="utf-8")
         require(inventory(source)==files,"source changed while switching")
         require(not destination.exists(),"target appeared while switching")
@@ -444,16 +706,32 @@ def switch(storage, target, output=None, mode=None, helper=None):
     return report
 
 
+def rehearse(storage, target, mode, helper):
+    """Exercise both directions in a disposable directory, with no consumers."""
+    with tempfile.TemporaryDirectory(prefix="rs-rehearsal-") as tmp:
+        first=Path(tmp)/"first"
+        second=Path(tmp)/"second"
+        forward=switch(storage,target,first,mode,helper)
+        reverse=switch(first,"v6" if target=="rs" else "rs",second,mode,helper)
+        require(forward["identity"]==reverse["identity"] and forward["inbox"]==reverse["inbox"],
+                "roundtrip verification failed")
+        return {"rehearsed":True,"forward":forward,"reverse":reverse}
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--storage",required=True)
     parser.add_argument("--to",choices=("v6","rs"),required=True)
-    parser.add_argument("--output",help="fresh sibling storage directory; omit for a read-only preview")
+    operation=parser.add_mutually_exclusive_group()
+    operation.add_argument("--rehearse",action="store_true",help="test both directions with no published output")
+    operation.add_argument("--output",help="fresh sibling storage directory; omit for a read-only preview")
     parser.add_argument("--mode",choices=MODES,help="effective mode when overridden outside the database")
     parser.add_argument("--prepare-state",help="path to the matching Rust prepare-state binary")
     args=parser.parse_args()
     try:
-        print(json.dumps(switch(args.storage,args.to,args.output,args.mode,args.prepare_state),sort_keys=True))
+        report=(rehearse(args.storage,args.to,args.mode,args.prepare_state) if args.rehearse
+                else switch(args.storage,args.to,args.output,args.mode,args.prepare_state))
+        print(json.dumps(report,sort_keys=True))
     except Refuse as err:
         sys.exit(f"Stopped: {err}")
     except (OSError,sqlite3.Error,subprocess.SubprocessError,ValueError,KeyError,TypeError) as err:

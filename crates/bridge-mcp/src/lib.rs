@@ -166,6 +166,10 @@ async fn handle_mcp_rpc(
                     }
                 }))
                 .into_response(),
+                Err(msg) if state.center.is_some() && compat_tools(scope).iter().any(|t|t["name"]==name) => Json(json!({
+                    "jsonrpc":"2.0","id":id,
+                    "result":{"isError":true,"content":[{"type":"text","text":json!({"error":msg}).to_string()}]}
+                })).into_response(),
                 Err(msg) => Json(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -288,7 +292,7 @@ fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
     })
 }
 
-fn is_safe_host_and_origin(headers: &HeaderMap) -> bool {
+fn is_safe_host_and_origin(headers: &HeaderMap, endpoint: &str) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
     };
@@ -296,14 +300,21 @@ fn is_safe_host_and_origin(headers: &HeaderMap) -> bool {
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let origin_host = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-        .unwrap_or(origin)
-        .split('/')
-        .next()
-        .unwrap_or("");
-    !host.is_empty() && origin_host.eq_ignore_ascii_case(host)
+    if !origin.eq_ignore_ascii_case(&format!("https://{host}"))
+        && !origin.eq_ignore_ascii_case(&format!("http://{host}"))
+    {
+        return false;
+    }
+    let Ok(auth) = host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    if matches!(auth.host(), "localhost" | "127.0.0.1" | "[::1]") {
+        return true;
+    }
+    endpoint
+        .split_once("://")
+        .map(|(_, tail)| tail.split('/').next().unwrap_or_default())
+        .is_some_and(|v| host.eq_ignore_ascii_case(v))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -334,6 +345,17 @@ async fn upload(
         Ok(McpScope::ReadWrite) => {}
         Ok(McpScope::ReadOnly) => return StatusCode::FORBIDDEN.into_response(),
         Err(resp) => return resp,
+    }
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|s| s != "application/octet-stream")
+    {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({"error":"binaryRequired"})),
+        )
+            .into_response();
     }
     let Some(center) = state.center.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
@@ -392,7 +414,7 @@ async fn authenticate(
             .into_response());
     }
     // 1. DNS-rebinding Origin/Host guard (matching v6 audit fix)
-    if !is_safe_host_and_origin(headers) {
+    if !is_safe_host_and_origin(headers, &cfg.endpoint) {
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "forbidden origin or host" })),

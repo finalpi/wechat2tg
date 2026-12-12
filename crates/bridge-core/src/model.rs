@@ -389,6 +389,8 @@ pub enum OutboxStatus {
     Sending,
     Sent,
     Failed,
+    Unknown,
+    Cancelled,
 }
 
 impl OutboxStatus {
@@ -398,6 +400,8 @@ impl OutboxStatus {
             Self::Sending => "sending",
             Self::Sent => "sent",
             Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -406,7 +410,9 @@ impl OutboxStatus {
             "sending" => Self::Sending,
             "sent" => Self::Sent,
             "failed" => Self::Failed,
-            _ => Self::Pending,
+            "pending" => Self::Pending,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Unknown,
         }
     }
 }

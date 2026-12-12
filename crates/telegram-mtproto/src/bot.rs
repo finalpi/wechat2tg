@@ -167,6 +167,54 @@ impl BotMtprotoClient {
     }
 
     /// Downloads media attached to `(chat_id, message_id)` directly over MTProto (bypasses 20 MiB Bot API cap).
+    /// Recover entities only when the fetched message still matches the
+    /// authorized update. Never infer a custom document from plain Unicode.
+    pub async fn custom_spans(
+        &self,
+        chat: i64,
+        mid: i32,
+        sender: i64,
+        expected: &str,
+    ) -> Result<Vec<(usize, usize, String)>> {
+        let peer = self.resolve_peer_ref(chat).await?;
+        let m = self
+            .client
+            .get_messages_by_id(peer, &[mid])
+            .await?
+            .into_iter()
+            .flatten()
+            .next()
+            .context("message absent")?;
+        if m.id() != mid
+            || m.peer_id().bot_api_dialog_id() != Some(chat)
+            || m.sender().and_then(|p| p.id().bare_id()) != Some(sender)
+            || m.text() != expected
+        {
+            return Ok(vec![]);
+        }
+        let tl::enums::Message::Message(raw) = &m.raw else {
+            return Ok(vec![]);
+        };
+        if raw.noforwards {
+            return Ok(vec![]);
+        }
+        Ok(raw
+            .entities
+            .iter()
+            .flatten()
+            .filter_map(|e| match e {
+                tl::enums::MessageEntity::CustomEmoji(v) if v.offset >= 0 && v.length > 0 => {
+                    Some((
+                        v.offset as usize,
+                        v.length as usize,
+                        v.document_id.to_string(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
     pub async fn download_message_media(&self, chat_id: i64, message_id: i32) -> Result<Vec<u8>> {
         Ok(self
             .fetch_message_media_with_meta(chat_id, message_id)
@@ -194,7 +242,8 @@ impl BotMtprotoClient {
         match &msg.raw {
             tl::enums::Message::Message(raw)
                 if !raw.noforwards
-                    && matches!(&raw.media,Some(tl::enums::MessageMedia::Document(d)) if d.ttl_seconds.is_none()) => {}
+                    && matches!(&raw.media,Some(tl::enums::MessageMedia::Document(d)) if d.ttl_seconds.is_none()) =>
+                {}
             _ => bail!("protected or unavailable file"),
         }
         let media = msg.media().context("missing document")?;

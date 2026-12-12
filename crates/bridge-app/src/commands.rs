@@ -3,6 +3,8 @@ use crate::bridge::Bridge;
 pub(crate) mod extra;
 #[path = "collection.rs"]
 mod collection;
+#[path = "group_sessions.rs"]
+pub(crate) mod group_sessions;
 #[path = "command_guard.rs"]
 pub(crate) mod guard;
 #[path = "welcome.rs"]
@@ -823,23 +825,19 @@ impl Bridge {
     /// Exact `origin/v6` `/forum` interactive mode card (`renderForumModeCard`).
     pub(crate) async fn render_forum_mode_card(&self) -> (String, String, InlineKeyboardMarkup) {
         let rt = self.runtime_cfg.read().await.clone();
-        let env_locked = std::env::var("FORUM_TOPICS_MODE")
-            .ok()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        let effective_mode = if rt.forum_topics_mode != "off" {
-            rt.forum_topics_mode.as_str()
-        } else if self.cfg.official_account_forum_enabled {
-            "official_only"
-        } else {
-            "off"
-        };
-
+        let env_locked = self.cfg.forum_override.is_some();
+        let effective = self.cfg.forum_mode(&rt.forum_topics_mode);
+        let effective_mode = effective.as_str();
         let bindings = self.store.list_bindings().await.unwrap_or_default();
         let topic_count = bindings.iter().filter(|b| b.tg_topic_id.is_some()).count();
         let legacy_count = bindings.iter().filter(|b| b.tg_topic_id.is_none()).count();
-        let forum_chat_id = self.store.get_official_forum_chat_id().await.ok().flatten();
-        let forum_count = usize::from(forum_chat_id.is_some());
+        let mut forum_ids=bindings.iter().filter_map(|b|b.tg_topic_id.map(|_|b.tg_chat_id)).collect::<std::collections::BTreeSet<_>>();
+        if let Ok(Some(id))=self.store.get_official_forum_chat_id().await {forum_ids.insert(id);}
+        for key in ["contact","room","official","unified"]{
+            if let Ok(Some(raw))=self.store.get_kv(&format!("forum:{key}")).await && let Ok(id)=raw.parse::<i64>() {forum_ids.insert(id);}
+        }
+        let forum_count=forum_ids.len();
+        let forum_labels=if forum_count==0 {"未创建".into()}else{forum_ids.into_iter().map(|v|v.to_string()).collect::<Vec<_>>().join(", ")};
 
         let mode_label = match effective_mode {
             "official_only" => "仅公众号/服务号话题（好友与群聊保持独立群）",
@@ -870,16 +868,14 @@ impl Bridge {
                 "Forum 群 ID",
                 format!(
                     "<code>{}</code>",
-                    forum_chat_id
-                        .map(|id| id.to_string())
-                        .unwrap_or_else(|| "未创建".into())
+                    forum_labels
                 ),
             ),
         ];
         let footer = if env_locked {
             "当前模式由环境变量 FORUM_TOPICS_MODE 锁定；如需在 Bot 内切换请清空该环境变量。"
         } else {
-            "点击下方按钮实时切换模式，无需重启。"
+            "切换后新会话按新模式创建。已有会话可在主人私聊中预览迁移。"
         };
         let rich_html = build_rich_table_card_html(
             &rows,
@@ -937,10 +933,33 @@ impl Bridge {
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             return;
         }
-        if action == "preview" {
+        if action=="preview" || action.starts_with("apply:") {
             let _=self.tg.answer_callback_query(&cb.id,None,false).await;
-            let text=self.migrate_routes(m,"migrate").await.unwrap_or_else(|e|escape_html(&e.to_string()));
-            let _=self.tg.send_message(m.chat.id,&text,&SendOptions{topic_id:m.message_thread_id,..Default::default()}).await;
+            let operation=match action.split_once(':'){
+                None=>"migrate".to_string(),
+                Some((_,rest))=>match rest.split_once(':'){
+                    Some(("sync",token))=>format!("migrate confirm sync#{token}"),
+                    Some(("move",token))=>format!("migrate confirm#{token}"),
+                    _=>return
+                }
+            };
+            let result=self.migrate_routes(m,&operation).await;
+            let mut opts=SendOptions {topic_id:m.message_thread_id,..Default::default()};
+            if result.is_ok() && action=="preview" && let Some((token,_,_))=&self.interactions.lock().await.forum_preview{
+                opts.reply_markup=Some(InlineKeyboardMarkup{rows:vec![vec![
+                    InlineButton::callback("确认仅迁移",format!("fm:apply:move:{token}")),
+                    InlineButton::callback("确认迁移并同步历史",format!("fm:apply:sync:{token}"))],
+                    vec![InlineButton::callback("取消","fm:cancel")]
+                ]});
+            }
+            let text=result.unwrap_or_else(|err|escape_html(&err.to_string()));
+            let _=self.tg.send_message(m.chat.id,&text,&opts).await;
+            return;
+        }
+        if action=="cancel"{
+            self.interactions.lock().await.forum_preview=None;
+            let _=self.tg.answer_callback_query(&cb.id,Some("已取消"),false).await;
+            let _=self.tg.delete_message(m.chat.id,m.message_id).await;
             return;
         }
         if action == "refresh" {
@@ -969,12 +988,9 @@ impl Bridge {
                 let _ = self.tg.answer_callback_query(&cb.id, Some("无效模式"), false).await;
                 return;
             }
-            {
-                let mut rt = self.runtime_cfg.write().await;
-                rt.forum_topics_mode = next_mode.to_string();
-                let snapshot = rt.clone();
-                drop(rt);
-                let _ = self.store.save_v6_bot_config(&snapshot).await;
+            if let Err(e)=self.change_forum_mode(next_mode).await{
+                let _=self.tg.answer_callback_query(&cb.id,Some(&e.to_string()),true).await;
+                return;
             }
             let (html, rich_html, kb) = self.render_forum_mode_card().await;
             let _ = self
@@ -1023,6 +1039,11 @@ impl Bridge {
             return;
         };
 
+        let Some(self_wxid)=self.active_wxid().await else {
+            let _=self.tg.send_message(chat_id,"请先登录微信。",&SendOptions{topic_id,..Default::default()}).await;
+            return;
+        };
+        let menu=self.open_group_session(&self_wxid,&b).await;
         if b.is_room {
             let room = self.store.get_room(&b.wxid).await.ok().flatten();
             let members = self
@@ -1030,16 +1051,15 @@ impl Bridge {
                 .list_room_members(&b.wxid)
                 .await
                 .unwrap_or_default();
-            let self_wxid = self.active_wxid().await.unwrap_or_default();
+            let live=self.wx.get_chatroom_meta(&self_wxid,&b.wxid).await.ok();
             let my_nick = members
                 .iter()
                 .find(|m| m.wxid == self_wxid)
                 .map(|m| m.display_name.trim())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("默认微信昵称");
-            let actual_name = room
-                .as_ref()
-                .map(|r| r.name.trim())
+            let actual_name = live.as_ref().map(|m|m.name.trim()).filter(|s|!s.is_empty())
+                .or_else(||room.as_ref().map(|r|r.name.trim()))
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&b.title);
             let remark = room
@@ -1072,32 +1092,31 @@ impl Bridge {
                 ]
                 .join("\n"),
             );
+            if let Some(meta)=&live{
+                let role=if meta.owner_wxid==self_wxid{"群主"}else if meta.is_admin{"群管理员"}else{"群成员"};
+                let announcement=meta.announcement.chars().take(360).collect::<String>();
+                sections.push(format!("我的身份：<b>{role}</b>\n当前群公告：{}",if announcement.is_empty(){"暂无".to_owned()}else{escape_html(&announcement)}));
+            }else{
+                sections.push("未能读取最新群权限，请刷新后再试。".into());
+            }
             sections.push(
                 "<i>改群名和群公告仅限群主或群管理员操作；你可随时 @ 成员、改群备注/群昵称或刷新群信息。</i>".into(),
             );
             let html = sections.join("\n\n");
             let rich_html = html_to_rich_html(&html);
-            let kb = InlineKeyboardMarkup {
-                rows: vec![
-                    vec![
-                        InlineButton::callback("👥 点选 @ 群成员", format!("gm:at:{}", b.wxid)),
-                        InlineButton::callback("🔄 刷新信息", format!("gm:refresh:{}", b.wxid)),
-                    ],
-                    vec![
-                        InlineButton::callback("✏️ 改群备注", format!("gm:remark:{}", b.wxid)),
-                        InlineButton::callback("🪪 改我的群昵称", format!("gm:nick:{}", b.wxid)),
-                    ],
-                    vec![
-                        InlineButton::callback("🏷 改群实际名称", format!("gm:rename:{}", b.wxid)),
-                        InlineButton::callback("📢 改群公告", format!("gm:announce:{}", b.wxid)),
-                    ],
-                    vec![
-                        InlineButton::callback("邀请好友", format!("gm:invite:{}", b.wxid)),
-                        InlineButton::callback("🚪 退出群聊", format!("gm:quit:{}", b.wxid))
-                            .with_style("danger"),
-                    ],
-                ],
-            };
+            let mut rows=vec![
+                vec![InlineButton::callback("👥 点选 @ 群成员",format!("gm:at:{menu}")),
+                     InlineButton::callback("🔄 刷新信息",format!("gm:refresh:{menu}"))],
+                vec![InlineButton::callback("✏️ 改群备注",format!("gm:remark:{menu}")),
+                     InlineButton::callback("🪪 改我的群昵称",format!("gm:nick:{menu}"))],
+            ];
+            if live.as_ref().is_some_and(|info|info.is_admin){
+                rows.push(vec![InlineButton::callback("🏷 改群实际名称",format!("gm:rename:{menu}")),
+                               InlineButton::callback("📢 改群公告",format!("gm:announce:{menu}"))]);
+            }
+            rows.push(vec![InlineButton::callback("邀请好友",format!("gm:invite:{menu}")),
+                           InlineButton::callback("🚪 退出群聊",format!("gm:quit:{menu}")).with_style("danger")]);
+            let kb=InlineKeyboardMarkup{rows};
             let _ = self
                 .tg
                 .deliver_rich_card(
@@ -1116,6 +1135,10 @@ impl Bridge {
                 .await;
         } else {
             let contact = self.store.get_contact(&b.wxid).await.ok().flatten();
+            if contact.as_ref().is_none_or(|v|v.wxid.contains('@') || is_official_verify_flag(v.verify_flag)!=Some(false)){
+                self.show_contact_detail_card(chat_id,topic_id,&b.wxid,Some(&b.title),None,None,edit_msg_id).await;
+                return;
+            }
             let display_name = contact
                 .as_ref()
                 .map(|c| c.display_name().to_string())
@@ -1136,15 +1159,9 @@ impl Bridge {
             ]
             .join("\n\n");
             let rich_html = html_to_rich_html(&html);
-            let del_tok = self.interactions.lock().await.register_callback(
-                PendingCallbackAction::DeleteFriendConfirm {
-                    wxid: b.wxid.clone(),
-                    display_name: display_name.clone(),
-                },
-            );
             let kb = InlineKeyboardMarkup::single_row(vec![
-                InlineButton::callback("✏️ 修改好友备注", format!("gm:fremark:{}", b.wxid)),
-                InlineButton::callback("🗑 删除好友", format!("df:{del_tok}")).with_style("danger"),
+                InlineButton::callback("✏️ 修改好友备注", format!("gm:fremark:{menu}")),
+                InlineButton::callback("🗑 删除好友", format!("df:{menu}")).with_style("danger"),
             ]);
             let _ = self
                 .tg
@@ -1937,13 +1954,27 @@ impl Bridge {
             }
             return true;
         }
-        if let Some(tok) = data.strip_prefix("df:") {
-            let action = self.interactions.lock().await.callbacks.get(tok).cloned();
-            if let Some(PendingCallbackAction::DeleteFriendConfirm {
-                wxid,
-                display_name,
-            }) = action
-            {
+        if let Some(menu) = data.strip_prefix("df:") {
+            let _route_guard=self.group_create_lock.read().await;
+            let binding=self.resolve_group_session(menu,m).await;
+            if let Some(binding) = binding.filter(|b|!b.is_room && !b.wxid.contains('@')) {
+                let wxid=binding.wxid;
+                let Ok(Some(friend))=self.store.get_contact(&wxid).await else{
+                    let _=self.tg.answer_callback_query(&cb.id,Some("未找到好友，请先 /sync"),true).await;
+                    return true;
+                };
+                if is_official_verify_flag(friend.verify_flag)!=Some(false) {
+                    let _=self.tg.answer_callback_query(&cb.id,Some("请先确认是普通好友"),true).await;
+                    return true;
+                }
+                let display_name=friend.display_name().to_string();
+                let tok={
+                    let mut state=self.interactions.lock().await;
+                    if state.group_sessions.remove(menu).is_none(){return true;}
+                    state.register_callback(PendingCallbackAction::DeleteFriendConfirm {
+                        wxid:wxid.clone(), display_name:display_name.clone(),
+                    })
+                };
                 let kb = InlineKeyboardMarkup::single_row(vec![
                     InlineButton::callback("⚠️ 确认删除好友", format!("dfc:{tok}"))
                         .with_style("danger"),

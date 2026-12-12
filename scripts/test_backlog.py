@@ -89,6 +89,12 @@ def exercise(binary, mock, root, db):
         row=db.execute("SELECT type,attachmentid,body FROM inbox WHERE remoteid='122'").fetchone()
         assert row and row[0]=="image" and row[1] and not row[2],row
         print("PASS backlog, zero delivery ID, per-chat ordering, attachment and caption deduplication")
+        update(6,-42,text="🙂🙂",entities=[
+            {"type":"custom_emoji","offset":2,"length":2,"custom_emoji_id":"5461028200781979412"}])
+        update(7,-42,text="\\/hello")
+        await_result("mapped and escaped", lambda: "/hello" in texts())
+        assert texts()[-2:]==["🙂[微笑]","/hello"],texts()
+        print("PASS UTF-16 custom emoji offsets, unchanged ordinary Unicode and escaped slash")
 
 
 if __name__=="__main__":

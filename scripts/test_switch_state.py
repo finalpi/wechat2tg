@@ -145,5 +145,125 @@ class SwitchTest(unittest.TestCase):
         self.assertFalse(self.rs.exists())
 
 
+
+    def test_legacy_constraints_media_contacts_receipts_and_retry(self):
+        # v6 stores attachment metadata in SQL, but older Rust copies can have
+        # just a file and an inbox reference. Verify both directions.
+        import hashlib
+        import json
+        create(self.v6/tool.PUPPET,"""
+            CREATE TABLE contact(userName TEXT PRIMARY KEY,nickName TEXT,remark TEXT,alias TEXT,verifyFlag INTEGER,
+                smallHeadImgUrl TEXT,bigHeadImgUrl TEXT,officialMenu TEXT,signature TEXT);
+            INSERT INTO contact VALUES('friend','Name','Old','alias',0,'small','big',NULL,'keep');
+            CREATE TABLE room(chatroomId TEXT PRIMARY KEY,nickName TEXT,remark TEXT,smallHeadImgUrl TEXT,memberList TEXT);
+            INSERT INTO room VALUES('abc@chatroom','Name','Old','image','[1,2]');
+        """)
+        create(self.v6/tool.MAIN,"""
+            UPDATE bind_group SET alias='my alias' WHERE wxId='both';
+            ALTER TABLE message ADD COLUMN content TEXT NOT NULL DEFAULT '';
+            ALTER TABLE message ADD COLUMN source_text TEXT NOT NULL DEFAULT '';
+            ALTER TABLE message ADD COLUMN source_type TEXT;
+            ALTER TABLE message ADD COLUMN type INTEGER DEFAULT 0;
+            ALTER TABLE message ADD COLUMN sender TEXT;
+            CREATE UNIQUE INDEX idx_bind_group_chat_id_mock ON bind_group(chatId);
+        """)
+        create(self.v6/tool.WEB,"CREATE UNIQUE INDEX inbox_revoke_request ON inbox(revokeRequestId);")
+        self.switch(self.v6,"rs",self.rs)
+        repeated=self.switch(self.v6,"rs",self.rs)
+        self.assertTrue(repeated["unchanged"])
+        media=self.rs/"webui-media"
+        media.mkdir()
+        image=b"\x89PNG\r\n\x1a\n"+"sample".encode()
+        (media/"historical-image").write_bytes(image)
+        create(self.rs/tool.RS,"""
+            UPDATE contacts SET remark='New' WHERE wxid='friend';
+            UPDATE rooms SET remark='Updated' WHERE chatroom_id='abc@chatroom';
+            UPDATE inbox SET attachmentid='historical-image',type='image' WHERE id=1;
+            INSERT INTO inbox(id,wxid,remoteid,senderid,sendername,body,direction,status,type,timestamp,telegramtracked,
+                telegramstatus,details,source) VALUES(2,'both','18446744073709551610','test_account','me','out',
+                'outgoing','submitted','text',1700000000123,0,'synced','{"clientMsgId":123,"createTime":1700000000123}','webui');
+            INSERT INTO message_links VALUES ('18446744073709551610','both','test_account',123,-42,NULL,29,1700000000123);
+            INSERT INTO app_kv VALUES ('moments:test_account:friend','{"77":{"id":77,"time":123,"photos":[]}}',123);
+            INSERT INTO app_kv VALUES ('moments-imported:10:test_account:friend','true',123);
+        """)
+        with self.assertRaisesRegex(tool.Refuse,"diverged"):
+            self.switch(self.v6,"rs",self.rs)
+        self.switch(self.rs,"v6",self.back)
+        self.assertEqual(read(self.back/tool.PUPPET,"SELECT remark,signature FROM contact"),[('New','keep')])
+        self.assertEqual(read(self.back/tool.PUPPET,"SELECT remark,memberList FROM room"),[('Updated','[1,2]')])
+        self.assertEqual(read(self.back/tool.MAIN,"SELECT name,alias FROM bind_group WHERE wxId='both'"),[('dual','my alias')])
+        self.assertEqual(read(self.back/tool.MAIN,"SELECT content,source_type,createTime FROM message WHERE tgBotMsgId=29"),
+                         [('out','1',1700000000)])
+        att,digest=read(self.back/tool.WEB,"SELECT i.attachmentId,m.digest FROM inbox i JOIN media m ON i.attachmentId=m.id")[0]
+        self.assertRegex(att,r"^[a-f0-9-]{36}$")
+        self.assertEqual((self.back/"webui-media"/att).read_bytes(),image)
+        self.assertEqual(digest,hashlib.sha256(image).hexdigest())
+        source=json.loads(read(self.back/tool.WEB,"SELECT source FROM inbox WHERE id=2")[0][0])
+        self.assertEqual((source["ClientMsgId"],source["CreateTime"]),("123",1700000000))
+        self.assertEqual(read(self.back/"db/moments.db","SELECT id FROM moments_posts"),[('77',)])
+        create(self.back/tool.PUPPET,"DELETE FROM contact;DELETE FROM room;")
+        self.switch(self.back,"rs",self.next)
+        self.assertEqual(read(self.next/tool.RS,"SELECT * FROM contacts"),[])
+        self.assertEqual(read(self.next/tool.RS,"SELECT * FROM rooms"),[])
+        self.assertEqual(read(self.next/tool.RS,"SELECT id FROM moments_posts"),[('77',)])
+        self.assertEqual(read(self.next/tool.RS,"SELECT key FROM app_kv WHERE key LIKE 'moments-imported:%'"),[])
+
+    def test_quarantine_unknown_and_rehearsal(self):
+        create(self.v6/tool.JOBS,"""
+            ALTER TABLE outbox ADD COLUMN conversation TEXT;
+            ALTER TABLE outbox ADD COLUMN remoteId TEXT;
+            UPDATE outbox SET conversation='both',remoteId='r1' WHERE state='unknown';
+        """)
+        before=tool.inventory(self.v6)
+        result=tool.rehearse(self.v6,"rs",None,self.binary)
+        self.assertTrue(result["rehearsed"])
+        self.assertEqual(tool.inventory(self.v6),before)
+        self.switch(self.v6,"rs",self.rs)
+        self.assertEqual(read(self.rs/tool.RS,"SELECT telegramStatus FROM inbox WHERE remoteId='r1'"),[("unknown",)])
+        self.switch(self.rs,"v6",self.back)
+        self.assertEqual(read(self.back/tool.WEB,"SELECT telegramStatus FROM inbox WHERE remoteId='r1'"),[("unknown",)])
+
+    def test_attachment_checksum_refuses_publication(self):
+        self.switch(self.v6,"rs",self.rs)
+        (self.rs/"webui-media").mkdir()
+        (self.rs/"webui-media"/"cached").write_bytes(b"changed")
+        create(self.rs/tool.RS,"""
+            UPDATE inbox SET attachmentid='cached' WHERE id=1;
+            INSERT INTO media VALUES ('cached','1.png','image','image/png',7,'bad');
+        """)
+        with self.assertRaisesRegex(tool.Refuse,"attachment"):
+            self.switch(self.rs,"v6",self.back)
+        self.assertFalse(self.back.exists())
+
+    def test_lease_guard_and_ledger(self):
+        # Same kernel mechanism as Rust std::fs::File::try_lock.
+        self.switch(self.v6,"rs",self.rs)
+        lock=self.rs/(tool.RS+".consumer.lock")
+        with lock.open("w+b") as held:
+            if os.name=="nt":
+                import msvcrt
+                msvcrt.locking(held.fileno(),msvcrt.LK_NBLCK,1)
+            else:
+                import fcntl
+                fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            with self.assertRaisesRegex(tool.Refuse,"consumer"):
+                self.switch(self.rs,"v6",self.back)
+        self.assertFalse(self.back.exists())
+        self.switch(self.rs,"v6",self.back)
+        self.assertTrue((self.back/tool.LEDGER).exists())
+
+    def test_mixed_identity_or_wal_refuses(self):
+        self.switch(self.v6,"rs",self.rs)
+        journal=self.rs/(tool.RS+"-wal")
+        journal.write_bytes(b"simulated")
+        with self.assertRaisesRegex(tool.Refuse,"checkpoint"):
+            self.switch(self.rs,"v6",self.back)
+        journal.unlink()
+        create(self.rs/tool.RS,"UPDATE configuration SET botId=999")
+        with self.assertRaisesRegex(tool.Refuse,"identity"):
+            self.switch(self.rs,"v6",self.back)
+        self.assertFalse(self.back.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,12 +18,31 @@ fn category(mode: &str, official: bool, room: bool, legacy: bool) -> Option<&'st
 
 impl Bridge {
     pub(crate) fn forum_for(&self, official: bool, room: bool, mode: &str) -> Option<&'static str> {
-        category(
-            mode,
-            official,
-            room,
-            self.cfg.official_account_forum_enabled,
-        )
+        category(&self.cfg.forum_mode(mode), official, room, false)
+    }
+
+    pub(crate) async fn change_forum_mode(&self, next: &str) -> Result<()> {
+        ensure!(
+            matches!(next, "off" | "official_only" | "categorized" | "unified"),
+            "无效模式"
+        );
+        ensure!(
+            self.cfg.forum_override.is_none(),
+            "话题模式已由 FORUM_TOPICS_MODE 指定。"
+        );
+        ensure!(
+            self.cfg.forum_mode(next) == next,
+            "公众号话题已由环境配置开启。"
+        );
+        let mut locked = self.runtime_cfg.write().await;
+        let mut config = locked.clone();
+        config.forum_topics_mode = next.to_string();
+        self.store
+            .save_v6_bot_config(&config)
+            .await
+            .context("保存话题模式失败")?;
+        *locked = config;
+        Ok(())
     }
 
     pub(crate) async fn compatible_display(&self, chat: i64) -> bool {
@@ -227,7 +246,9 @@ impl Bridge {
     }
 
     async fn move_route(&self, old: Binding, fold: bool) -> Result<Binding> {
-        let mode = self.runtime_cfg.read().await.forum_topics_mode.clone();
+        let mode = self
+            .cfg
+            .forum_mode(&self.runtime_cfg.read().await.forum_topics_mode);
         let official = self
             .store
             .get_contact(&old.wxid)
@@ -337,7 +358,12 @@ impl Bridge {
             msg.chat.kind == "private" && msg.chat.id == self.cfg.tg_owner_id,
             "请在主人私聊中执行批量迁移"
         );
-        let mode = self.runtime_cfg.read().await.forum_topics_mode.clone();
+        let mode = self
+            .cfg
+            .forum_mode(&self.runtime_cfg.read().await.forum_topics_mode);
+        let (arg, approval) = arg
+            .split_once('#')
+            .map_or((arg, None), |(a, b)| (a, Some(b)));
         let (apply, sync) = match arg {
             "migrate" => (false, false),
             "migrate confirm" => (true, false),
@@ -357,10 +383,7 @@ impl Bridge {
                     .await?
                     .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
             };
-            if flag.is_none()
-                && mode != "unified"
-                && (mode != "off" || self.cfg.official_account_forum_enabled)
-            {
+            if flag.is_none() && mode != "unified" && mode != "off" {
                 unknown += 1;
                 continue;
             }
@@ -390,7 +413,29 @@ impl Bridge {
                 changes.push((b, to.is_some()));
             }
         }
+        let mut ids = changes
+            .iter()
+            .map(|(b, fold)| (b.wxid.clone(), b.tg_chat_id, b.tg_topic_id, *fold))
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        use sha2::{Digest, Sha256};
+        let mark = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(&account, msg.chat.id, &mode, ids))?)
+        );
+        if let Some(key) = approval {
+            let context = self.interactions.lock().await.forum_preview.take();
+            ensure!(
+                context.is_some_and(|(token, checksum, when)| token == key
+                    && checksum == mark
+                    && when.elapsed() < std::time::Duration::from_secs(900)),
+                "迁移预览已过期或绑定已变化，请重新预览。"
+            );
+        }
         if !apply {
+            let token = uuid::Uuid::new_v4().simple().to_string();
+            self.interactions.lock().await.forum_preview =
+                Some((token, mark, std::time::Instant::now()));
             return Ok(format!(
                 "按当前模式 <code>{}</code> 预计调整 {} 条绑定，跳过未分类 {} 条。将收起原群并保留记录。仅切换请发 <code>/forum migrate confirm</code>，同时迁移可用历史请发 <code>/forum migrate confirm sync</code>。",
                 escape_html(&mode),
@@ -405,7 +450,10 @@ impl Bridge {
             let _guard = self.group_create_lock.write().await;
             ensure!(
                 self.active_wxid().await.as_deref() == Some(&account)
-                    && self.runtime_cfg.read().await.forum_topics_mode == mode,
+                    && self
+                        .cfg
+                        .forum_mode(&self.runtime_cfg.read().await.forum_topics_mode)
+                        == mode,
                 "登录或模式已改变，已中止"
             );
             if !self.bound_id_matches(&b).await {

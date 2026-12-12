@@ -113,6 +113,7 @@ pub struct QrLoginInfo {
 
 #[derive(Debug, Clone, Default)]
 pub struct ChatRoomMeta {
+    pub is_admin: bool,
     pub name: String,
     pub owner_wxid: String,
     pub avatar_url: String,

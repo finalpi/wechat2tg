@@ -117,6 +117,26 @@ pub trait BridgeStore: Send + Sync {
 
     /// Inserts a new outbox entry unless `dedup_key` already exists; returns `Some(id)` if inserted.
     async fn enqueue_outbox(&self, item: &NewOutboxItem) -> Result<Option<i64>>;
+    async fn enqueue_manual_outbox(
+        &self,
+        item: &NewOutboxItem,
+        confirm_unknown: bool,
+    ) -> Result<Option<i64>>;
+    async fn cancel_pending_message(&self, wxid: &str, remote_id: &str) -> Result<bool>;
+    async fn is_outbox_sending(&self, id: i64) -> Result<bool>;
+    async fn mark_outbox_unknown(&self, id: i64, reason: &str) -> Result<()>;
+    async fn search_inbox(
+        &self,
+        wxid: &str,
+        query: &str,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<InboxMessage>>;
+    async fn get_inbox_by_remote(
+        &self,
+        wxid: &str,
+        remote_id: &str,
+    ) -> Result<Option<InboxMessage>>;
     /// Quarantines interrupted sends on exclusive startup. Their delivery is unknown.
     async fn reset_inflight_outbox(&self) -> Result<u64>;
     /// Atomically claims due pending entries ready for delivery.
@@ -182,7 +202,7 @@ pub trait BridgeStore: Send + Sync {
         before_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<InboxMessage>>;
-    async fn find_inbox_id(&self,wxid:&str,remote:&str)->Result<Option<i64>>;
+    async fn find_inbox_id(&self, wxid: &str, remote: &str) -> Result<Option<i64>>;
     async fn get_inbox_message(&self, id: i64) -> Result<Option<InboxMessage>>;
     async fn insert_inbox_message(&self, msg: &InboxMessage) -> Result<i64>;
 

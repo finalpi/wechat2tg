@@ -1,3 +1,11 @@
+\set ON_ERROR_STOP on
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname IN ('public','wechat2tg_rs') AND c.relkind IN ('r','p','m')) THEN
+    RAISE EXCEPTION 'use a disposable empty test database';
+  END IF;
+END $$;
 CREATE SCHEMA wechat2tg_rs;
 CREATE TABLE public.configuration (id serial PRIMARY KEY, "chatId" bigint, "botId" bigint, "forumTopicsMode" text);
 INSERT INTO configuration VALUES (1,88,99,'off');
@@ -7,11 +15,16 @@ INSERT INTO bind_group("wxId","chatId",name,type,"isReceive","isForwardOthers","
 CREATE TABLE chat_topic("wxId" text PRIMARY KEY,"chatId" bigint,"threadId" integer,category text,name text,alias text,type integer,"isReceive" boolean,"isForwardOthers" boolean,status text,"randomId" text);
 CREATE TABLE official_account_topic("wxId" text PRIMARY KEY,"chatId" bigint,"threadId" integer,name text,"isReceive" boolean,"isForwardOthers" boolean,status text);
 INSERT INTO official_account_topic VALUES ('dual',-77,13,'o',true,false,'ready');
-CREATE TABLE chat_forum("chatId" bigint,category text,"creationStatus" text);
+CREATE TABLE chat_forum("chatId" bigint,category text PRIMARY KEY,title text NOT NULL,"creationStatus" text);
 CREATE TABLE official_account_forum("chatId" bigint);
-CREATE TABLE message("wxMsgId" text,"wxSenderId" text,"conversationWxId" text,"msgId" text,"chatId" bigint,"threadId" integer,"tgBotMsgId" integer,"createTime" bigint);
-CREATE TABLE inbox(id BIGSERIAL PRIMARY KEY, senderid text,direction text,status text,revokestatus text,telegramstatus text);
-CREATE TABLE outbox(state text);
+CREATE TABLE message("wxMsgId" text,"wxSenderId" text,"conversationWxId" text,"msgId" text,"chatId" bigint,"threadId" integer,"tgBotMsgId" integer,"createTime" bigint, content text NOT NULL, sender text, type integer DEFAULT 0, source_type text, source_text text);
+CREATE TABLE inbox(id BIGSERIAL PRIMARY KEY, senderid text,direction text,status text,revokestatus text,telegramstatus text,
+    wxid text NOT NULL, remoteid text, telegramtracked integer DEFAULT 0, timestamp bigint NOT NULL,
+    body text NOT NULL,sendername text,type text,UNIQUE(wxid,remoteid));
+CREATE TABLE outbox(state text,conversation text,remoteid text);
+INSERT INTO outbox VALUES ('unknown','dual','uncertain');
+INSERT INTO inbox(wxid,remoteid,timestamp,body,type,telegramstatus) VALUES
+    ('dual','uncertain',1700000000,'unconfirmed','text','pending');
 CREATE TABLE wechat2tg_rs.bindings (wxid text PRIMARY KEY,tg_chat_id bigint,tg_topic_id bigint,title text,is_room boolean,enabled boolean,forward_others boolean,updated_at bigint);
 CREATE TABLE wechat2tg_rs.retired_bindings(wxid text PRIMARY KEY,tg_chat_id bigint,tg_topic_id bigint,reason text);
 CREATE TABLE wechat2tg_rs.message_links(wx_msg_id text,wx_sender_id text,wx_conversation_id text,wx_client_msg_id bigint,tg_chat_id bigint,tg_topic_id bigint,tg_message_id bigint,created_at bigint);
@@ -25,7 +38,11 @@ INSERT INTO wechat2tg_rs.account_session VALUES (1,'account');
 \set apply true
 \ir switch_postgres.sql
 DO $$ BEGIN IF (SELECT tg_chat_id FROM wechat2tg_rs.bindings WHERE wxid='dual') IS DISTINCT FROM -42 THEN RAISE EXCEPTION 'unexpected initial route'; END IF; END $$;
-UPDATE wechat2tg_rs.bindings SET wxid='b' WHERE wxid='a';
+DO $$ BEGIN IF (SELECT telegramstatus FROM public.inbox WHERE remoteid='uncertain') IS DISTINCT FROM 'unknown' THEN RAISE EXCEPTION 'uncertain result not protected'; END IF; END $$;
+INSERT INTO public.inbox(wxid,remoteid,timestamp,body,type,telegramstatus) VALUES
+  ('b','m1',1700000000123,'sample','image','synced');
+INSERT INTO wechat2tg_rs.message_links VALUES ('m1','sender','b',123,-43,NULL,7788,1700000000456);
+UPDATE wechat2tg_rs.bindings SET wxid='b'  WHERE wxid='a';
 INSERT INTO wechat2tg_rs.retired_bindings VALUES('a',-43,NULL,'displaced');
 \set target v6
 \ir switch_postgres.sql
@@ -34,3 +51,9 @@ UPDATE bind_group SET "wxId"='latest' WHERE "wxId"='b';
 \set target rs
 \ir switch_postgres.sql
 DO $$ BEGIN IF (SELECT wxid FROM wechat2tg_rs.bindings WHERE tg_chat_id=-43) IS DISTINCT FROM 'latest' THEN RAISE EXCEPTION 'failed refresh'; END IF; END $$;
+
+DO $$ BEGIN
+ IF (SELECT count(*) FROM public.message WHERE "tgBotMsgId"=7788 AND "createTime"=1700000000 AND content='sample' AND source_type='3') <> 1 THEN
+   RAISE EXCEPTION 'receipt metadata lost';
+ END IF;
+END $$;

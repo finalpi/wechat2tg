@@ -8,14 +8,9 @@ use telegram::{SendOptions, TgMessage};
 impl PendingTextPrompt {
     pub(crate) fn applies_to(&self, binding: &Binding) -> bool {
         match self {
-            Self::RenameGroup { room_wxid }
-            | Self::RemarkGroup { room_wxid }
-            | Self::MyGroupNickname { room_wxid }
-            | Self::AnnounceGroup { room_wxid } => binding.is_room && &binding.wxid == room_wxid,
             Self::SolitaireJoinCustom { to_wxid, .. } => {
                 binding.is_room && &binding.wxid == to_wxid
             }
-            Self::RemarkFriend { target_wxid } => !binding.is_room && &binding.wxid == target_wxid,
             Self::BlacklistAdd | Self::BlacklistSearch => true,
         }
     }
@@ -25,6 +20,7 @@ impl InteractionStore {
     fn invalidate_binding(&mut self, b: &Binding) {
         let scope = (b.tg_chat_id, b.tg_topic_id);
         self.pending_mentions.remove(&scope);
+        self.group_sessions.retain(|_, s| !s.matches_route(scope));
         self.pending_prompts.remove(&scope);
         self.latest_solitaire.remove(&scope);
         self.command_prompts.remove(&scope);

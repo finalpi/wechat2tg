@@ -1,4 +1,4 @@
-pub use v6_api::{cache_telegram_media,extract_source_xml,select_transcript};
+pub use v6_api::{cache_telegram_media, extract_source_xml, select_transcript};
 mod compat;
 pub use compat::{display_policy, save_display_policy, v6_environment, v6_setting};
 mod v6_api;
@@ -45,6 +45,15 @@ pub struct TelegramBridgeStatus {
 #[async_trait]
 pub trait TelegramBridgePort: Send + Sync {
     async fn status(&self) -> TelegramBridgeStatus;
+    fn mini_app_owner_id(&self) -> Option<i64> {
+        None
+    }
+    fn polling_health(&self) -> Value {
+        Value::Null
+    }
+    async fn probe_custom_emoji(&self) -> Result<bool> {
+        anyhow::bail!("emoji probe unavailable")
+    }
 
     async fn mark_revoked(&self, _chat_id: i64, _message_id: i64) -> Result<bool> {
         Ok(false)
@@ -82,8 +91,9 @@ pub struct WebUiState {
     pub avatar_urls: RwLock<HashMap<String, String>>,
     pub avatar_bytes: RwLock<HashMap<String, (Vec<u8>, String)>>,
     pub red_packet_confirmations: RwLock<HashMap<i64, (String, i64)>>,
-    /// Ephemeral Telegram Mini App session tokens (`miniapp_<64hex> -> expires_at_ms`, 1h TTL, max 128).
-    pub mini_app_sessions: std::sync::RwLock<HashMap<String, i64>>,
+    /// Mini App sessions expire after one hour and are bound to the issuing owner.
+    pub mini_app_sessions: std::sync::RwLock<HashMap<String, (i64, Option<i64>)>>,
+    pub(crate) emoji_probe: tokio::sync::Mutex<Option<(i64, Option<bool>)>>,
 }
 
 impl WebUiState {
@@ -139,6 +149,7 @@ impl WebUiState {
             avatar_bytes: RwLock::new(HashMap::new()),
             red_packet_confirmations: RwLock::new(HashMap::new()),
             mini_app_sessions: std::sync::RwLock::new(HashMap::new()),
+            emoji_probe: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -151,15 +162,16 @@ impl WebUiState {
             uuid::Uuid::new_v4().simple()
         );
         if let Ok(mut map) = self.mini_app_sessions.write() {
-            map.retain(|_, &mut exp| exp > now_ms);
+            let owner = self.telegram.as_ref().and_then(|tg| tg.mini_app_owner_id());
+            map.retain(|_, (exp, id)| *exp > now_ms && *id == owner);
             while map.len() >= 128 {
-                if let Some(oldest) = map.keys().next().cloned() {
+                if let Some(oldest) = map.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| k.clone()) {
                     map.remove(&oldest);
                 } else {
                     break;
                 }
             }
-            map.insert(token.clone(), expires_at);
+            map.insert(token.clone(), (expires_at, owner));
         }
         (token, expires_at)
     }
@@ -170,9 +182,10 @@ impl WebUiState {
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         if let Ok(map) = self.mini_app_sessions.read()
-            && let Some(&exp) = map.get(token)
+            && let Some(&(exp, owner)) = map.get(token)
         {
-            return exp > now_ms;
+            return exp > now_ms
+                && owner == self.telegram.as_ref().and_then(|tg| tg.mini_app_owner_id());
         }
         false
     }

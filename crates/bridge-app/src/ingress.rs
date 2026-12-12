@@ -122,7 +122,7 @@ pub(crate) async fn run(b: Arc<Bridge>) -> Result<()> {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                client.get_updates(offset, 30).await
+                client.get_updates(offset, 50).await
             });
         }
         tokio::select! {
@@ -145,7 +145,7 @@ pub(crate) async fn run(b: Arc<Bridge>) -> Result<()> {
                     }
                 }
                 Err(err)=>{
-                    delay=Duration::from_secs(3);
+                    delay=Duration::from_secs(match &err{telegram::TelegramError::RateLimited{retry_after_sec,..}=>*retry_after_sec.max(&1),_=>3});
                     warn!(%err,"Telegram long poll failed; retrying");
                 }
             },

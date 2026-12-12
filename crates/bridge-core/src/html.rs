@@ -41,9 +41,7 @@ pub fn strip_blockquote_tags(html: &str) -> String {
         if let Some(end) = after.find('>') {
             let tag = &after[1..end];
             let lower = tag.trim().to_ascii_lowercase();
-            if lower.starts_with("blockquote")
-                || lower.starts_with("/blockquote")
-            {
+            if lower.starts_with("blockquote") || lower.starts_with("/blockquote") {
                 rest = &after[end + 1..];
                 continue;
             }
@@ -58,56 +56,105 @@ pub fn strip_blockquote_tags(html: &str) -> String {
     out
 }
 
-/// Splits long HTML messages cleanly on newline boundaries without cutting HTML entities.
+/// Count the displayed UTF-16 units. Close/reopen formatting across message
+/// boundaries, never break a scalar, a quoted href, or an HTML entity.
 pub fn split_telegram_html(html: &str, max_chars: usize) -> Vec<String> {
-    if html.chars().count() <= max_chars {
-        return vec![html.to_string()];
-    }
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    let mut current_len = 0usize;
-
-    for line in html.split('\n') {
-        let line_len = line.chars().count();
-        let sep_len = usize::from(!current.is_empty());
-        if current_len + sep_len + line_len <= max_chars {
-            if !current.is_empty() {
-                current.push('\n');
-                current_len += 1;
-            }
-            current.push_str(line);
-            current_len += line_len;
-        } else {
-            if !current.is_empty() {
-                chunks.push(std::mem::take(&mut current));
-                current_len = 0;
-            }
-            if line_len <= max_chars {
-                current.push_str(line);
-                current_len = line_len;
-            } else {
-                // Hard wrap a single giant line safely on char boundaries.
-                let mut slice = String::new();
-                let mut count = 0usize;
-                for ch in line.chars() {
-                    if count >= max_chars {
-                        chunks.push(std::mem::take(&mut slice));
-                        count = 0;
+    let mut result = Vec::new();
+    let mut piece = String::new();
+    let mut tags: Vec<(&str, &str)> = Vec::new();
+    let mut used = 0;
+    let mut rest = html;
+    while !rest.is_empty() {
+        if rest.starts_with('<') {
+            let mut quote = None;
+            let end = rest.char_indices().find_map(|(i, c)| {
+                if quote == Some(c) {
+                    quote = None;
+                } else if quote.is_none() {
+                    if matches!(c, '\'' | '"') {
+                        quote = Some(c);
+                    } else if c == '>' {
+                        return Some(i);
                     }
-                    slice.push(ch);
-                    count += 1;
                 }
-                if !slice.is_empty() {
-                    current = slice;
-                    current_len = count;
+                None
+            });
+            if let Some(end) = end {
+                let tag = &rest[..=end];
+                let label = rest[1..end].trim();
+                let name = label
+                    .trim_start_matches('/')
+                    .split_ascii_whitespace()
+                    .next()
+                    .unwrap_or_default();
+                if label.starts_with('/') {
+                    if tags.last().is_some_and(|(open, _)| *open == name) {
+                        tags.pop();
+                    }
+                } else if !label.ends_with('/') && !name.is_empty() {
+                    tags.push((name, tag));
                 }
+                piece.push_str(tag);
+                rest = &rest[end + 1..];
+                continue;
             }
         }
+        let ch = rest.chars().next().unwrap();
+        let (mut len, mut visible) = (ch.len_utf8(), ch.len_utf16());
+        if ch == '&'
+            && let Some(idx) = rest.bytes().take(16).position(|c| c == b';')
+        {
+            let entity = &rest[1..idx];
+            let decoded = if let Some(hex) = entity.strip_prefix("#x") {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse().ok().and_then(char::from_u32)
+            } else if matches!(entity, "amp" | "gt" | "lt" | "quot" | "apos") {
+                Some(' ')
+            } else {
+                None
+            };
+            if let Some(value) = decoded {
+                len = idx + 1;
+                visible = value.len_utf16();
+            }
+        }
+        if used > 0 && used + visible > max_chars {
+            for (name, _) in tags.iter().rev() {
+                piece.push_str("</");
+                piece.push_str(name);
+                piece.push('>');
+            }
+            result.push(std::mem::take(&mut piece));
+            for (_, tag) in &tags {
+                piece.push_str(tag);
+            }
+            used = 0;
+        }
+        piece.push_str(&rest[..len]);
+        used += visible;
+        rest = &rest[len..];
     }
-    if !current.is_empty() {
-        chunks.push(current);
+    if used > 0 {
+        result.push(piece);
     }
-    chunks
+    result
+}
+
+#[test]
+fn split_utf16_and_nested_markup() {
+    let text = "<a href=\"https://a.example/?q=1&amp;r=2\"><b>甲&amp;👋乙</b></a>";
+    let parts = split_telegram_html(text, 3);
+    assert_eq!(
+        parts,
+        vec![text.replace("👋乙", ""), text.replace("甲&amp;", "")]
+    );
+    assert_eq!(split_telegram_html("123\n456", 4), vec!["123\n", "456"]);
+    assert_eq!(
+        split_telegram_html("&#x1f600;&#10;a", 2),
+        vec!["&#x1f600;", "&#10;a"]
+    );
+    assert!(split_telegram_html("", 10).is_empty());
 }
 
 #[derive(Debug, Clone)]
@@ -577,13 +624,7 @@ mod tests {
     use super::*;
     use crate::model::RecordEntry;
 
-    fn sample_entry(
-        index: usize,
-        sender: &str,
-        day: &str,
-        time: &str,
-        body: &str,
-    ) -> RecordEntry {
+    fn sample_entry(index: usize, sender: &str, day: &str, time: &str, body: &str) -> RecordEntry {
         RecordEntry {
             index,
             sender_key: sender.to_string(),
@@ -639,7 +680,10 @@ mod tests {
         };
         let html = render_record_rich_html(&record, &HashSet::new(), None);
         assert!(html.contains("<details><summary>展开全部 14 条消息</summary>"));
-        assert!(!html.contains("🔵"), "single-speaker records omit color dots");
+        assert!(
+            !html.contains("🔵"),
+            "single-speaker records omit color dots"
+        );
     }
 
     #[test]
@@ -655,6 +699,8 @@ mod tests {
         };
         let compat = render_record_compat_html(&record);
         assert!(compat.starts_with("<blockquote expandable><b>[聊天记录] 测试群</b>"));
-        assert!(compat.contains("<b>A</b>  <code>09:10</code>\n第一句\n第二句\n\n<b>B</b>  <code>09:11</code>\n收到"));
+        assert!(compat.contains(
+            "<b>A</b>  <code>09:10</code>\n第一句\n第二句\n\n<b>B</b>  <code>09:11</code>\n收到"
+        ));
     }
 }

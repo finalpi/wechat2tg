@@ -55,6 +55,7 @@ export interface ChatMessage {
   timestamp: number
   attachmentId?: string
   telegramStatus: string
+  revokeTelegramStatus?: string
   telegramTracked?: boolean
   revokeStatus?: string
   canRevoke?: boolean
@@ -208,6 +209,7 @@ const errors: Record<string, string> = {
   requestAlreadyProcessed: '这条请求已经处理过，请在聊天记录中确认结果。',
   invalidMessageCombination: '请分开发送文字和附件，引用消息不能同时带附件或艾特。',
   invalidMentions: '请重新选择群成员。不能同时艾特所有人和个别成员。',
+  revokeUncertain: '上次撤回结果尚未确认，请先核对微信。',
   revokeAlreadyAttempted: '这条消息已尝试撤回，请先在微信里确认结果。',
   revokeUnavailable: '缺少微信回执或已超过可撤回时间。',
   syncUnavailable: '当前消息或会话不支持同步。',

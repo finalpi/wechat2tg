@@ -61,11 +61,6 @@ pub struct PendingMentionSend {
 
 #[derive(Debug, Clone)]
 pub enum PendingTextPrompt {
-    RenameGroup { room_wxid: String },
-    RemarkGroup { room_wxid: String },
-    MyGroupNickname { room_wxid: String },
-    AnnounceGroup { room_wxid: String },
-    RemarkFriend { target_wxid: String },
     BlacklistAdd,
     BlacklistSearch,
     SolitaireJoinCustom {
@@ -211,6 +206,9 @@ impl Default for BlacklistViewState {
 
 #[derive(Default)]
 pub struct InteractionStore {
+    pub forum_preview: Option<(String,String,std::time::Instant)>,
+    pub group_sessions: HashMap<String,crate::commands::group_sessions::GroupSession>,
+    callback_expiry: HashMap<String,std::time::Instant>,
     pub command_prompts: HashMap<(i64, Option<i64>), crate::commands::extra::CommandPrompt>,
     pub command_cards: HashMap<String, crate::commands::extra::CommandCard>,
     pub callbacks: HashMap<String, PendingCallbackAction>,
@@ -225,11 +223,27 @@ pub struct InteractionStore {
 }
 
 impl InteractionStore {
+    pub fn prune_callbacks(&mut self) {
+        let now=std::time::Instant::now();
+        self.callback_expiry.retain(|_,deadline|*deadline>now);
+        self.callbacks.retain(|token,_|self.callback_expiry.contains_key(token));
+        self.callback_expiry.retain(|token,_|self.callbacks.contains_key(token));
+    }
+
     pub fn register_callback(&mut self, action: PendingCallbackAction) -> String {
-        if self.callbacks.len() > 2048 {
-            self.callbacks.clear();
+        if self.callbacks.len()>=2048 || self.callback_expiry.len()>=2048 {
+            self.prune_callbacks();
+            if self.callbacks.len()>=2048 && let Some(oldest)=self.callback_expiry.iter().min_by_key(|(_,t)|**t).map(|(key,_)|key.clone()){
+                self.callbacks.remove(&oldest);
+                self.callback_expiry.remove(&oldest);
+            }
         }
         let token = uuid::Uuid::new_v4().simple().to_string()[..10].to_string();
+        let ttl = match &action {
+            PendingCallbackAction::DeleteFriendConfirm{..}|PendingCallbackAction::QuitGroupConfirm{..}=>900,
+            _=>86400,
+        };
+        self.callback_expiry.insert(token.clone(),std::time::Instant::now()+std::time::Duration::from_secs(ttl));
         self.callbacks.insert(token.clone(), action);
         token
     }
@@ -669,14 +683,6 @@ pub fn apply_settings_toggle(cfg: &mut BotRuntimeConfig, key: &str) -> Option<&'
             cfg.auto_archive = !cfg.auto_archive;
             Some("7 天无消息自动归档")
         }
-        "forum_topics_mode" => {
-            cfg.forum_topics_mode = if cfg.forum_topics_mode == "off" {
-                "official_only".into()
-            } else {
-                "off".into()
-            };
-            Some("公众号 Topics 模式")
-        }
         _ => None,
     }
 }
@@ -733,4 +739,20 @@ pub fn render_forward_status_card(
     )
     .with_style(if is_forward_others { "danger" } else { "primary" });
     (html, rich_html, InlineKeyboardMarkup::single_row(vec![btn]))
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+    #[test]
+    fn expired_confirmation_is_removed_without_clearing_other_menus() {
+        let mut state=InteractionStore::default();
+        let action=PendingCallbackAction::DeleteFriendConfirm{wxid:"id".into(),display_name:"test".into()};
+        let expired=state.register_callback(action.clone());
+        let valid=state.register_callback(action);
+        state.callback_expiry.insert(expired.clone(),std::time::Instant::now());
+        state.prune_callbacks();
+        assert!(!state.callbacks.contains_key(&expired));
+        assert!(state.callbacks.contains_key(&valid));
+    }
 }

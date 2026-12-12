@@ -25,7 +25,7 @@ END $guard$;
 LOCK TABLE public.configuration,public.bind_group,public.chat_topic,public.official_account_topic,
     public.chat_forum,public.official_account_forum,public.message,public.inbox,public.outbox,
     wechat2tg_rs.bindings,wechat2tg_rs.retired_bindings,wechat2tg_rs.message_links,
-    wechat2tg_rs.rs_outbox,wechat2tg_rs.app_kv IN ACCESS EXCLUSIVE MODE;
+    wechat2tg_rs.rs_outbox,wechat2tg_rs.app_kv,wechat2tg_rs.account_session IN ACCESS EXCLUSIVE MODE;
 CREATE TABLE IF NOT EXISTS wechat2tg_rs.switch_ledger (
    singleton integer PRIMARY KEY CHECK(singleton=1),active text NOT NULL,
    generation bigint NOT NULL, identity_hash text NOT NULL, inactive_hash text NOT NULL
@@ -56,9 +56,9 @@ BEGIN
   END IF;
   IF EXISTS (SELECT 1 FROM wechat2tg_rs.app_kv WHERE
     (key='account-owner' AND value<>s.wx) OR (key IN ('wx-signed-out','tg-user-signed-out') AND value='1')
-    OR (key LIKE 'telegram-inflight-v1:%' AND trim(value)<>'{}'))
+    OR (key LIKE 'telegram-inflight-v1:%' AND value::text IS DISTINCT FROM '{}'))
     OR EXISTS(SELECT 1 FROM public.outbox WHERE state NOT IN ('sent','failed','unknown','cancelled','skipped'))
-    OR EXISTS(SELECT 1 FROM wechat2tg_rs.rs_outbox WHERE status IN ('pending','sending'))
+    OR EXISTS(SELECT 1 FROM wechat2tg_rs.rs_outbox WHERE status NOT IN ('sent','failed','unknown','cancelled'))
     OR EXISTS(SELECT 1 FROM public.inbox WHERE status='sending' OR revokestatus='revoking')
     THEN RAISE EXCEPTION 'account mismatch, signed out session or in-flight work'; END IF;
   SELECT * INTO prev FROM wechat2tg_rs.switch_ledger WHERE singleton=1;
@@ -103,6 +103,11 @@ BEGIN
     OR EXISTS(SELECT 1 FROM wechat2tg_rs.retired_bindings WHERE reason IN ('ambiguous','legacy conflict'))
     THEN RAISE EXCEPTION 'ambiguous destinations'; END IF;
   IF s.target='rs' THEN
+    UPDATE public.inbox i SET telegramstatus='unknown',telegramtracked=1
+      WHERE COALESCE(i.telegramstatus,'none') NOT IN ('synced','excluded')
+        AND COALESCE(i.revokestatus,'none')<>'revoked'
+        AND EXISTS(SELECT 1 FROM public.outbox j WHERE j.state='unknown'
+          AND j.remoteid=i.remoteid AND j.conversation=i.wxid AND j.remoteid NOT IN ('0',''));
     INSERT INTO wechat2tg_rs.retired_bindings(wxid,tg_chat_id,tg_topic_id,reason)
       SELECT wxid,tg_chat_id,tg_topic_id,'v6 removed' FROM wechat2tg_rs.bindings
       WHERE wxid NOT IN (SELECT wxid FROM chosen) ON CONFLICT(wxid) DO NOTHING;
@@ -125,20 +130,48 @@ BEGIN
     INSERT INTO public.bind_group("wxId","chatId",name,type,"isReceive","isForwardOthers","preferStandalone")
       SELECT wxid,tg_chat_id,title,is_room::integer,enabled,forward_others,true FROM wechat2tg_rs.bindings
         WHERE tg_topic_id IS NULL AND wxid IN (SELECT wxid FROM moving);
+    -- Adopt only forum ids that Rust already recorded. A different existing
+    -- category destination must fail validation instead of being reassigned.
+    INSERT INTO public.chat_forum(category,"chatId",title,"creationStatus")
+      SELECT substring(k.key from 7),k.value::bigint,'WeChat','ready' FROM wechat2tg_rs.app_kv k
+      WHERE k.key IN ('forum:room','forum:contact','forum:unified','forum:official')
+        AND k.value ~ '^-[1-9][0-9]+$' AND EXISTS (SELECT 1 FROM wechat2tg_rs.bindings b
+            WHERE b.tg_chat_id::text=k.value AND b.tg_topic_id>1)
+        AND NOT EXISTS (SELECT 1 FROM public.chat_forum f WHERE f."chatId"::text=k.value)
+      ON CONFLICT(category) DO NOTHING;
     INSERT INTO public.chat_topic("wxId","chatId","threadId",category,name,type,"isReceive","isForwardOthers",status,"randomId")
       SELECT r.wxid,r.tg_chat_id,r.tg_topic_id,f.category,r.title,r.is_room::integer,r.enabled,r.forward_others,
         'ready',('x'||substr(md5(r.wxid||':'||r.tg_topic_id),1,16))::bit(64)::bigint::text
       FROM wechat2tg_rs.bindings r JOIN public.chat_forum f ON f."chatId"=r.tg_chat_id
       WHERE r.tg_topic_id>1 AND r.wxid IN (SELECT wxid FROM moving) AND f."creationStatus"='ready';
-    UPDATE public.bind_group b SET "isReceive"=r.enabled,"isForwardOthers"=r.forward_others
+    UPDATE public.bind_group b SET
+        name=CASE WHEN COALESCE(b.alias,'')='' THEN r.title ELSE b.name END,
+        alias=CASE WHEN COALESCE(b.alias,'')<>'' THEN r.title ELSE b.alias END,
+        "isReceive"=r.enabled,"isForwardOthers"=r.forward_others
       FROM wechat2tg_rs.bindings r WHERE b."wxId"=r.wxid AND r.tg_topic_id IS NULL;
     UPDATE public.chat_topic t SET "isReceive"=r.enabled,"isForwardOthers"=r.forward_others
       FROM wechat2tg_rs.bindings r WHERE t."wxId"=r.wxid AND t."chatId"=r.tg_chat_id AND t."threadId"=r.tg_topic_id;
     UPDATE public.official_account_topic t SET "isReceive"=r.enabled,"isForwardOthers"=r.forward_others
       FROM wechat2tg_rs.bindings r WHERE t."wxId"=r.wxid AND t."chatId"=r.tg_chat_id AND t."threadId"=r.tg_topic_id;
-    INSERT INTO public.message("wxMsgId","wxSenderId","conversationWxId","msgId","chatId","threadId","tgBotMsgId","createTime")
-      SELECT l.wx_msg_id,l.wx_sender_id,l.wx_conversation_id,l.wx_client_msg_id::text,l.tg_chat_id,l.tg_topic_id,l.tg_message_id,l.created_at
-      FROM wechat2tg_rs.message_links l WHERE l.tg_message_id>0 AND NOT EXISTS
+    IF EXISTS (SELECT 1 FROM wechat2tg_rs.message_links l JOIN public.message m
+           ON m."chatId"=l.tg_chat_id AND m."tgBotMsgId"=l.tg_message_id
+           WHERE l.tg_message_id>0 AND (m."wxMsgId" IS DISTINCT FROM l.wx_msg_id
+           OR m."conversationWxId" IS DISTINCT FROM l.wx_conversation_id
+           OR m."threadId" IS DISTINCT FROM l.tg_topic_id)) THEN
+      RAISE EXCEPTION 'conflicting historical Telegram receipt';
+    END IF;
+    INSERT INTO public.message("wxMsgId","wxSenderId","conversationWxId","msgId","chatId","threadId",
+          "tgBotMsgId","createTime",content,sender,type,source_type,source_text)
+      SELECT l.wx_msg_id,l.wx_sender_id,l.wx_conversation_id,l.wx_client_msg_id::text,l.tg_chat_id,l.tg_topic_id,
+          l.tg_message_id,CASE WHEN COALESCE(i.timestamp,l.created_at)>100000000000
+            THEN COALESCE(i.timestamp,l.created_at)/1000 ELSE COALESCE(i.timestamp,l.created_at) END,
+          COALESCE(i.body,''),COALESCE(i.sendername,l.wx_sender_id),CASE WHEN i.type IN ('text','system') OR i.type IS NULL THEN 0 ELSE 1 END,
+          CASE i.type WHEN 'image' THEN '3' WHEN 'voice' THEN '34' WHEN 'video' THEN '43'
+            WHEN 'emoji' THEN '47' WHEN 'location' THEN '48' WHEN 'contact' THEN '42'
+            WHEN 'file' THEN '49' WHEN 'link' THEN '49' ELSE '1' END,COALESCE(i.body,'')
+      FROM wechat2tg_rs.message_links l LEFT JOIN public.inbox i
+         ON i.wxid=l.wx_conversation_id AND i.remoteid=l.wx_msg_id
+      WHERE l.tg_message_id>0 AND l.wx_msg_id NOT IN ('','0') AND NOT EXISTS
       (SELECT 1 FROM public.message m WHERE m."chatId"=l.tg_chat_id AND m."tgBotMsgId"=l.tg_message_id);
     UPDATE public.inbox SET telegramstatus='unverified' WHERE telegramstatus='skipped';
   END IF;

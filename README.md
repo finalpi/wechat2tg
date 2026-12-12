@@ -53,6 +53,20 @@ Keep existing service names, storage mounts, and port mappings. The supplied Com
 * `/moments` and `/savemoments` support text, photo archives and one-post navigation in a bound conversation. Daily sync is opt-in per contact and observes a persistent 24-hour interval. Videos and full historical reconstruction are not guaranteed. Large documents need Bot MTProto and writable space under `STORAGE_DIR/transfer`. Unrenderable stickers fall back to files.
 * Transcription uses the native WeChat service. MQTT and history expiration are opt-in.
 
+## Delivery and recovery
+
+A Telegram connection failure before sending, or a 429 rate limit, keeps the
+delivery queued. Multi-part text resumes at the first unconfirmed part. A 5xx,
+a connection reset after writing, or a missing receipt leaves delivery status
+unknown. Check the destination before explicitly requesting another send. A
+WeChat recall cancels a queued original. WeChat JSON send retries are limited
+to connection establishment and never repeat a write after a read timeout.
+
+The WebUI polling status records the last attempt, successful response,
+failures and request duration. It does not infer delivery from a working HTTP
+listener. An explicit emoji check uses the owner's private chat and attempts
+to remove the control message afterward.
+
 ## Regression checks
 
 Run from the repository root with Rust, a C toolchain and libclang available.
@@ -62,6 +76,7 @@ cargo build --workspace --locked
 cargo test --workspace --locked
 python3 scripts/test_bridge.py target/debug/wechat2tg-rs
 python3 scripts/test_backlog.py target/debug/wechat2tg-rs
+python3 scripts/test_delivery.py target/debug/wechat2tg-rs
 PREPARE_STATE="$PWD/target/debug/prepare-state" python3 scripts/test_switch_state.py
 (cd webui && npm install && npm run build)
 ```

@@ -284,12 +284,16 @@ pub(crate) fn add_fields(
                 "TELEGRAM_DISPLAY_MODE" | "VOICE_TRANSCRIPT_PROVIDER" => "auto",
                 "CALLBACK_PORT" => "8056",
                 "MESSAGE_RETENTION_DAYS" => "7",
+                "SEND_TO_TG_RETRY_DELAY" => "5000",
+                "SEND_TO_WX_TIMEOUT" => "30000",
+                "SEND_TO_TG_MAX_RETRIES" | "SEND_TO_WX_MAX_RETRIES" => "3",
                 "LOG_LEVEL" => "info",
                 _ => "",
             });
         let mut f = json!({"group":group,"key":key,"label":label,"type":kind,"source":"environment",
         "description":match key{
-            "CALLBACK_API"|"FILE_API"|"TELEGRAM_EMOJI_FALLBACK"|"MESSAGE_BUFFER_EXPIRE_TIME"|"DEBUG_MODE"=>"保留 v6 设置。切回旧版时沿用。",
+            "SEND_TO_WX_MAX_RETRIES"|"SEND_TO_WX_TIMEOUT"=>"仅在确认尚未建立连接时重试。保存后重启应用生效。",
+                "CALLBACK_API"|"FILE_API"|"TELEGRAM_EMOJI_FALLBACK"|"MESSAGE_BUFFER_EXPIRE_TIME"|"DEBUG_MODE"=>"保留 v6 设置。切回旧版时沿用。",
             _=>"保存后重启应用，环境变量优先。"
         }});
         values[key] = match kind {

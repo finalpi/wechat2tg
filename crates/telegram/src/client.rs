@@ -1,4 +1,6 @@
 use crate::bot_ui_emoji::{is_bot_ui_emoji_enabled, strip_bot_ui_emojis};
+#[path = "album.rs"]
+mod album;
 #[path = "sticker_collection.rs"]
 mod sticker_collection;
 use crate::types::{
@@ -27,15 +29,34 @@ pub enum TelegramError {
     Api { code: i64, description: String },
     #[error("Telegram rich message unsupported ({code}): {description}")]
     RichUnsupported { code: i64, description: String },
+    #[error("Telegram connection not established: {0}")]
+    NotConnected(String),
+    #[error("Local preparation failed: {0}")]
+    Preparation(String),
     #[error("Telegram network error: {0}")]
     Transport(String),
 }
 
 impl TelegramError {
+    /// Sending is not idempotent. A timeout or 5xx after a write may already
+    /// have created a message, even if a retry is fine for a read operation.
+    pub fn delivery_uncertain(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(_)
+                | Self::Api {
+                    code: 408 | 500..=599,
+                    ..
+                }
+        )
+    }
+
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
             Self::RateLimited { .. }
+                | Self::NotConnected(_)
+                | Self::Preparation(_)
                 | Self::Transport(_)
                 | Self::Api {
                     code: 500..=599,
@@ -82,8 +103,11 @@ struct ChatPaceState {
     group_window: VecDeque<Instant>,
 }
 
+#[path = "poll.rs"]
+mod poll;
 #[derive(Clone)]
 pub struct TelegramClient {
+    health: Arc<std::sync::Mutex<poll::PollHealth>>,
     token: String,
     api_base: String,
     http: Client,
@@ -117,6 +141,7 @@ impl TelegramClient {
 
         Ok(Self {
             token: token.into(),
+            health: Default::default(),
             api_base: base,
             http,
             chat_pace: Arc::new(Mutex::new(HashMap::new())),
@@ -207,7 +232,7 @@ impl TelegramClient {
             .json(body)
             .send()
             .await
-            .map_err(|e| TelegramError::Transport(self.redact(&e.to_string())))?;
+            .map_err(|e| self.request_error(e))?;
         self.parse_response(method, resp).await
     }
 
@@ -222,8 +247,17 @@ impl TelegramClient {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| TelegramError::Transport(self.redact(&e.to_string())))?;
+            .map_err(|e| self.request_error(e))?;
         self.parse_response(method, resp).await
+    }
+
+    fn request_error(&self, e: reqwest::Error) -> TelegramError {
+        let message = self.redact(&e.to_string());
+        if e.is_connect() {
+            TelegramError::NotConnected(message)
+        } else {
+            TelegramError::Transport(message)
+        }
     }
 
     async fn parse_response<T: DeserializeOwned>(
@@ -236,13 +270,30 @@ impl TelegramClient {
             .bytes()
             .await
             .map_err(|e| TelegramError::Transport(self.redact(&e.to_string())))?;
+        if status >= 500 || status == 408 {
+            return Err(TelegramError::Api {
+                code: status,
+                description: format!("{method} unavailable"),
+            });
+        }
         let parsed: TgResponse<T> = serde_json::from_slice(&bytes).map_err(|e| {
+            if status == 429 {
+                return TelegramError::RateLimited {
+                    retry_after_sec: 5,
+                    description: "rate limit".into(),
+                };
+            }
             TelegramError::Transport(format!("invalid JSON from {method} (HTTP {status}): {e}"))
         })?;
         if parsed.ok
             && let Some(result) = parsed.result
         {
             return Ok(result);
+        }
+        if parsed.ok || (parsed.error_code.is_none() && status < 400) {
+            return Err(TelegramError::Transport(format!(
+                "missing {method} receipt"
+            )));
         }
         let code = parsed.error_code.unwrap_or(status);
         let desc = self.redact(parsed.description.as_deref().unwrap_or("unknown error"));
@@ -252,7 +303,11 @@ impl TelegramClient {
                 description: desc,
             });
         }
-        if method == "sendRichMessage" && is_rich_unsupported(code, &desc) {
+        if method == "sendRichMessage"
+            && (400..500).contains(&code)
+            && code != 408
+            && is_rich_unsupported(code, &desc)
+        {
             return Err(TelegramError::RichUnsupported {
                 code,
                 description: desc,
@@ -272,15 +327,11 @@ impl TelegramClient {
         self.post_json("getMe", &json!({})).await
     }
 
-    pub async fn get_updates(
-        &self,
-        offset: i64,
-        timeout_sec: u64,
-    ) -> Result<Vec<TgUpdate>, TelegramError> {
+    async fn poll(&self, offset: i64, timeout_sec: u64) -> Result<Vec<TgUpdate>, TelegramError> {
         let resp = self
             .http
             .post(self.method_url("getUpdates"))
-            .timeout(Duration::from_secs(timeout_sec + 15))
+            .timeout(Duration::from_secs(85))
             .json(&json!({
                 "offset": offset,
                 "timeout": timeout_sec,
@@ -293,13 +344,23 @@ impl TelegramClient {
     }
 
     /// Copy just the previously linked message. Never enumerate other chats or topics.
-    pub async fn copy_history_message(&self, source_chat:i64, source_id:i64, target_chat:i64, topic:Option<i64>) -> Result<i64,TelegramError> {
+    pub async fn copy_history_message(
+        &self,
+        source_chat: i64,
+        source_id: i64,
+        target_chat: i64,
+        topic: Option<i64>,
+    ) -> Result<i64, TelegramError> {
         self.pace_chat(target_chat).await;
         let mut body = json!({"from_chat_id":source_chat, "message_id":source_id, "chat_id":target_chat, "disable_notification":true});
-        if let Some(id) = topic { body["message_thread_id"] = json!(id); }
+        if let Some(id) = topic {
+            body["message_thread_id"] = json!(id);
+        }
         let result: Value = self.post_json("copyMessage", &body).await?;
-        result["message_id"].as_i64().filter(|v|*v>0)
-            .ok_or_else(||TelegramError::Transport("missing copyMessage receipt".to_owned()))
+        result["message_id"]
+            .as_i64()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| TelegramError::Transport("missing copyMessage receipt".to_owned()))
     }
 
     pub async fn send_message(
@@ -1036,6 +1097,26 @@ mod tests {
         let safe = client.redact(leaked);
         assert!(!safe.contains("SUPER_SECRET_TOKEN"));
         assert!(safe.contains("[REDACTED_TOKEN]"));
+    }
+
+    #[test]
+    fn uncertain_sends_are_not_replayable() {
+        assert!(TelegramError::Transport("reset".into()).delivery_uncertain());
+        assert!(
+            TelegramError::Api {
+                code: 503,
+                description: "busy".into()
+            }
+            .delivery_uncertain()
+        );
+        assert!(!TelegramError::NotConnected("dns".into()).delivery_uncertain());
+        assert!(
+            !TelegramError::RateLimited {
+                retry_after_sec: 7,
+                description: String::new()
+            }
+            .delivery_uncertain()
+        );
     }
 
     #[test]

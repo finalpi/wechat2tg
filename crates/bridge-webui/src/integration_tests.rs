@@ -539,3 +539,196 @@ async fn telegram_display_reads_scoped_v6_document_and_updates_it() -> Result<()
     assert_eq!(display_policy(store).await?["global"], "auto");
     Ok(())
 }
+
+fn incoming(text: &str, remote: u64, delivery: &str) -> InboxMessage {
+    InboxMessage {
+        id: 0,
+        request_id: None,
+        wxid: "target".into(),
+        remote_id: Some(remote.to_string()),
+        sender_id: Some("sender".into()),
+        sender_name: Some("Alice".into()),
+        body: text.into(),
+        direction: "incoming".into(),
+        msg_type: Some("text".into()),
+        status: "received".into(),
+        timestamp: remote as i64,
+        attachment_id: None,
+        telegram_status: Some(delivery.into()),
+        source: None,
+        details: None,
+        body_format: None,
+        hidden: 0,
+        revoke_status: None,
+        revoked_at: None,
+        revoke_telegram_status: None,
+    }
+}
+
+#[tokio::test]
+async fn search_paginates_matches_and_updates_respect_the_filter() -> Result<()> {
+    let (s, _, client) = setup().await?;
+    let db = &s.store;
+    let first = db
+        .insert_inbox_message(&incoming("needle A", 101, "failed"))
+        .await?;
+    let second = db
+        .insert_inbox_message(&incoming("needle B", 102, "failed"))
+        .await?;
+    let latest = db
+        .insert_inbox_message(&incoming("other", 103, "failed"))
+        .await?;
+    let url = listen(build_router(s)).await?;
+    let read = async |q: &str| -> Result<Value> {
+        Ok(client
+            .get(format!("{url}/api/messages{q}"))
+            .bearer_auth("web-test-session-token")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    let page = read("?wxId=target&q=needle&limit=1").await?;
+    assert_eq!(page["messages"][0]["id"], second);
+    assert_eq!(page["hasMore"], true);
+    let older = read(&format!("?wxId=target&q=needle&limit=1&before={second}")).await?;
+    assert_eq!(older["messages"][0]["id"], first);
+    let updates = read(&format!(
+        "/updates?wxId=target&q=needle&ids={first},{latest}"
+    ))
+    .await?;
+    assert_eq!(updates["messages"].as_array().unwrap().len(), 1);
+    let around = read("/locate?wxId=target&remoteId=102").await?;
+    assert_eq!(around["targetId"], second);
+    assert_eq!(around["messages"].as_array().unwrap().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_sync_requires_explicit_confirmation_and_keeps_one_outbox_item() -> Result<()> {
+    let (s, _, client) = setup().await?;
+    let db = s.store.clone();
+    db.upsert_binding(&bridge_core::Binding {
+        wxid: "target".into(),
+        tg_chat_id: -901,
+        tg_topic_id: None,
+        title: "chat".into(),
+        is_room: false,
+        enabled: true,
+        forward_others: false,
+        avatar_hash: String::new(),
+        updated_at: 0,
+    })
+    .await?;
+    let state = WebUiState::new(
+        db.clone(),
+        s.wx.clone(),
+        s.auth_token.clone(),
+        None,
+        Some(Arc::new(super::tests::MockTgPort)),
+    );
+    let id = db
+        .insert_inbox_message(&incoming("pending", 9999, "unknown"))
+        .await?;
+    let url = listen(build_router(state)).await?;
+    let post = |confirmed: bool| {
+        client
+            .post(format!("{url}/api/messages/{id}/sync"))
+            .bearer_auth("web-test-session-token")
+            .json(&json!({"confirm":confirmed}))
+            .send()
+    };
+    let rejected = post(false).await?;
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert_eq!(rejected.json::<Value>().await?["error"], "syncUncertain");
+    assert!(
+        db.claim_due_outbox(Utc::now().timestamp(), 10)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(post(true).await?.status(), StatusCode::ACCEPTED);
+    assert_eq!(post(true).await?.status(), StatusCode::CONFLICT);
+    let deliveries = db.claim_due_outbox(Utc::now().timestamp() + 5, 10).await?;
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].wx_msg_id, "9999");
+    Ok(())
+}
+
+struct SwitchingPort(std::sync::atomic::AtomicI64);
+#[async_trait]
+impl TelegramBridgePort for SwitchingPort {
+    async fn status(&self) -> TelegramBridgeStatus {
+        super::tests::MockTgPort.status().await
+    }
+    fn mini_app_owner_id(&self) -> Option<i64> {
+        Some(self.0.load(Ordering::SeqCst))
+    }
+    async fn probe_custom_emoji(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn polling_health(&self) -> Value {
+        json!({"state":"retrying","healthy":false,"consecutiveFailures":3})
+    }
+}
+#[tokio::test]
+async fn mini_app_rejects_previous_owner_and_probe_requires_confirmation() -> Result<()> {
+    let (s, _, client) = setup().await?;
+    let port = Arc::new(SwitchingPort(std::sync::atomic::AtomicI64::new(100)));
+    let state = WebUiState::new(
+        s.store.clone(),
+        s.wx.clone(),
+        s.auth_token.clone(),
+        None,
+        Some(port.clone()),
+    );
+    let (session, _) = state.issue_mini_app_session();
+    assert!(state.verify_mini_app_session(&session));
+    port.0.store(200, Ordering::SeqCst);
+    assert!(!state.verify_mini_app_session(&session));
+    let url = listen(build_router(state)).await?;
+    let auth = "web-test-session-token";
+    let status = client
+        .get(format!("{url}/api/messages/status"))
+        .bearer_auth(auth)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(status["telegramOnline"], false);
+    assert_eq!(status["telegramPolling"]["consecutiveFailures"], 3);
+    let probe = |flag: bool| {
+        client
+            .post(format!("{url}/api/telegram/emoji-capability"))
+            .bearer_auth(auth)
+            .json(&json!({"confirm":flag}))
+            .send()
+    };
+    assert_eq!(probe(false).await?.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        probe(true).await?.json::<Value>().await?["state"],
+        "supported"
+    );
+    assert_eq!(probe(true).await?.status(), StatusCode::TOO_MANY_REQUESTS);
+    Ok(())
+}
+
+#[test]
+fn legacy_file_receipts_use_original_window_and_hide_expired_actions() {
+    let mut row = incoming("old file", 2023, "synced");
+    row.direction = "outgoing".into();
+    row.status = "submitted".into();
+    row.msg_type = Some("file".into());
+    row.timestamp = Utc::now().timestamp() - 600;
+    row.source = Some(
+        json!({"MsgType":49,"AppType":6,"CreateTime":row.timestamp,"ClientMsgId":"12345"})
+            .to_string(),
+    );
+    let file = super::v6_api::inbox_to_chat_message(row.clone());
+    assert_eq!(file["revokeWindowSeconds"], 10800);
+    assert_eq!(file["canRevoke"], true);
+    row.source =
+        Some(json!({"MsgType":1,"CreateTime":row.timestamp,"ClientMsgId":12345}).to_string());
+    let text = super::v6_api::inbox_to_chat_message(row);
+    assert_eq!(text["canRevoke"], false);
+}

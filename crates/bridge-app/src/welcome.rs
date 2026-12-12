@@ -183,6 +183,14 @@ impl Bridge {
                 }
             }
             "off" | "official_only" | "categorized" | "unified" => {
+                if self.cfg.forum_override.is_some() || self.cfg.forum_mode(key) != key {
+                    drop(lock);
+                    let _ = self
+                        .tg
+                        .answer_callback_query(&cb.id, Some("当前话题模式由配置指定。"), true)
+                        .await;
+                    return;
+                }
                 cfg.forum_topics_mode = key.into()
             }
             "done" => cfg.onboarding_completed = true,

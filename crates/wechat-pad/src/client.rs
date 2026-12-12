@@ -1,6 +1,8 @@
 use crate::types::{ApiResponse, ChatRoomMeta, ProxyInfo, QrLoginInfo, SendReceipt, SyncData};
 #[path = "friends.rs"]
 mod friends;
+#[path = "group_management.rs"]
+mod group_management;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -24,6 +26,8 @@ pub struct WechatPadClient {
     base_url: String,
     http: Client,
     proxy: Option<ProxyInfo>,
+    send_timeout: Duration,
+    connect_retries: u32,
 }
 
 impl WechatPadClient {
@@ -37,7 +41,52 @@ impl WechatPadClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http,
             proxy: proxy.filter(ProxyInfo::is_configured),
+            send_timeout: Duration::from_secs(30),
+            connect_retries: 3,
         })
+    }
+
+    pub fn with_send_settings(
+        mut self,
+        saved: &std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        let value = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| saved.get(k).cloned())
+        };
+        if let Some(ms) = value("SEND_TO_WX_TIMEOUT").and_then(|n| n.trim().parse::<u64>().ok()) {
+            self.send_timeout = Duration::from_millis(ms.clamp(1000, 3600000));
+        }
+        if let Some(n) = value("SEND_TO_WX_MAX_RETRIES").and_then(|n| n.trim().parse().ok()) {
+            self.connect_retries = n;
+        }
+        self
+    }
+
+    // Replay JSON only on pre-connect failures. An error after writing or
+    // receiving any HTTP response is not proof that WeChat rejected the send.
+    async fn submit_message(&self, request: reqwest::RequestBuilder) -> Result<ApiResponse<Value>> {
+        let mut request = request.build()?;
+        let mut failures = 0u32;
+        loop {
+            let retry = request.try_clone();
+            match self.http.execute(request).await {
+                Ok(resp) => return Ok(resp.error_for_status()?.json().await?),
+                Err(err)
+                    if err.is_connect()
+                        && (self.connect_retries == 0 || failures < self.connect_retries)
+                        && retry.is_some() =>
+                {
+                    request = retry.expect("clonable JSON request");
+                    let seconds = (1u64 << failures.min(6)).min(60);
+                    failures = failures.saturating_add(1);
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
     }
 
     fn url(&self, path: &str) -> String {
@@ -537,85 +586,14 @@ impl WechatPadClient {
         Ok((members, avatars))
     }
 
-    /// Fetches live group metadata (name, owner, avatar, announcement) from
-    /// `/Group/GetChatRoomInfo` and `/Group/GetChatRoomInfoDetail`.
-    pub async fn get_chatroom_meta(&self, wxid: &str, chatroom_id: &str) -> Result<ChatRoomMeta> {
-        let mut meta = ChatRoomMeta::default();
-        if let Ok(resp) = self
-            .http
-            .post(self.url("/Group/GetChatRoomInfo"))
-            .timeout(Duration::from_secs(12))
-            .json(&json!({ "Wxid": wxid, "QID": chatroom_id }))
-            .send()
-            .await
-            && let Ok(parsed) = resp.json::<ApiResponse<Value>>().await
-            && parsed.code == 0
-            && let Some(item) = parsed
-                .data
-                .as_ref()
-                .and_then(|d| d.get("ContactList"))
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-        {
-            meta.name = item
-                .pointer("/NickName/string")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            meta.owner_wxid = item
-                .get("ChatRoomOwner")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            meta.avatar_url = item
-                .get("SmallHeadImgUrl")
-                .or_else(|| item.get("BigHeadImgUrl"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            meta.member_count = item
-                .pointer("/NewChatroomData/MemberCount")
-                .and_then(Value::as_i64)
-                .unwrap_or(0) as usize;
-        }
-        if let Ok(resp) = self
-            .http
-            .post(self.url("/Group/GetChatRoomInfoDetail"))
-            .timeout(Duration::from_secs(12))
-            .json(&json!({ "Wxid": wxid, "QID": chatroom_id }))
-            .send()
-            .await
-            && let Ok(parsed) = resp.json::<ApiResponse<Value>>().await
-            && parsed.code == 0
-            && let Some(data) = parsed.data
-        {
-            meta.announcement = data
-                .get("Announcement")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            meta.announcement_editor = data
-                .get("AnnouncementEditor")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            meta.announcement_publish_time = data
-                .get("AnnouncementPublishTime")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-        }
-        Ok(meta)
-    }
-
     pub async fn set_chatroom_announcement(
         &self,
         wxid: &str,
         chatroom_id: &str,
         announcement: &str,
     ) -> Result<()> {
+        let announcement = group_management::clearable(announcement, 2000)?;
+        self.require_admin(wxid, chatroom_id).await?;
         let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Group/SetChatRoomAnnouncement"))
@@ -629,7 +607,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if resp.code != 0 {
+        if !group_management::accepted(&resp) {
             bail!(
                 "SetChatRoomAnnouncement failed ({}): {}",
                 resp.code,
@@ -646,19 +624,19 @@ impl WechatPadClient {
         content: &str,
         at_wxids: &str,
     ) -> Result<SendReceipt> {
-        let resp: ApiResponse<Value> = self
-            .http
-            .post(self.url("/Msg/SendTxt"))
-            .json(&json!({
-                "Wxid": wxid,
-                "ToWxid": to_wxid,
-                "Content": content,
-                "Type": 1,
-                "At": at_wxids
-            }))
-            .send()
-            .await?
-            .json()
+        let resp = self
+            .submit_message(
+                self.http
+                    .post(self.url("/Msg/SendTxt"))
+                    .timeout(self.send_timeout)
+                    .json(&json!({
+                        "Wxid": wxid,
+                        "ToWxid": to_wxid,
+                        "Content": content,
+                        "Type": 1,
+                        "At": at_wxids
+                    })),
+            )
             .await?;
         if resp.code != 0 {
             bail!("SendTxt failed ({}): {}", resp.code, resp.message);
@@ -672,18 +650,17 @@ impl WechatPadClient {
         to_wxid: &str,
         image_bytes: &[u8],
     ) -> Result<SendReceipt> {
-        let resp: ApiResponse<Value> = self
-            .http
-            .post(self.url("/Msg/UploadImg"))
-            .timeout(Duration::from_secs(180))
-            .json(&json!({
-                "Wxid": wxid,
-                "ToWxid": to_wxid,
-                "Base64": B64.encode(image_bytes)
-            }))
-            .send()
-            .await?
-            .json()
+        let resp = self
+            .submit_message(
+                self.http
+                    .post(self.url("/Msg/UploadImg"))
+                    .timeout(Duration::from_secs(180))
+                    .json(&json!({
+                        "Wxid": wxid,
+                        "ToWxid": to_wxid,
+                        "Base64": B64.encode(image_bytes)
+                    })),
+            )
             .await?;
         if resp.code != 0 {
             bail!("UploadImg failed ({}): {}", resp.code, resp.message);
@@ -699,19 +676,19 @@ impl WechatPadClient {
         duration_ms: u32,
         voice_type: i32,
     ) -> Result<SendReceipt> {
-        let resp: ApiResponse<Value> = self
-            .http
-            .post(self.url("/Msg/SendVoice"))
-            .json(&json!({
-                "Wxid": wxid,
-                "ToWxid": to_wxid,
-                "Base64": B64.encode(silk_bytes),
-                "VoiceTime": duration_ms,
-                "Type": voice_type
-            }))
-            .send()
-            .await?
-            .json()
+        let resp = self
+            .submit_message(
+                self.http
+                    .post(self.url("/Msg/SendVoice"))
+                    .timeout(self.send_timeout)
+                    .json(&json!({
+                        "Wxid": wxid,
+                        "ToWxid": to_wxid,
+                        "Base64": B64.encode(silk_bytes),
+                        "VoiceTime": duration_ms,
+                        "Type": voice_type
+                    })),
+            )
             .await?;
         if resp.code != 0 {
             bail!("SendVoice failed ({}): {}", resp.code, resp.message);
@@ -785,18 +762,18 @@ impl WechatPadClient {
         let xml = format!(
             "<appmsg appid='wxeb7ec651dd0aefa9' sdkver=''><title>{escaped_title}</title><des></des><action></action><type>6</type><content></content><url></url><lowurl></lowurl><appattach><totallen>{total_len}</totallen><attachid>{media_id}</attachid><fileext>{ext}</fileext></appattach><extinfo></extinfo></appmsg>"
         );
-        let send_resp: ApiResponse<Value> = self
-            .http
-            .post(self.url("/Msg/SendApp"))
-            .json(&json!({
-                "Wxid": wxid,
-                "ToWxid": to_wxid,
-                "Type": 6,
-                "Xml": xml
-            }))
-            .send()
-            .await?
-            .json()
+        let send_resp = self
+            .submit_message(
+                self.http
+                    .post(self.url("/Msg/SendApp"))
+                    .timeout(self.send_timeout)
+                    .json(&json!({
+                        "Wxid": wxid,
+                        "ToWxid": to_wxid,
+                        "Type": 6,
+                        "Xml": xml
+                    })),
+            )
             .await?;
         if send_resp.code != 0 {
             bail!(
@@ -1150,18 +1127,18 @@ impl WechatPadClient {
         xml: &str,
         app_type: i32,
     ) -> Result<SendReceipt> {
-        let resp: ApiResponse<Value> = self
-            .http
-            .post(self.url("/Msg/SendApp"))
-            .json(&json!({
-                "Wxid": wxid,
-                "ToWxid": to_wxid,
-                "Xml": xml,
-                "Type": app_type
-            }))
-            .send()
-            .await?
-            .json()
+        let resp = self
+            .submit_message(
+                self.http
+                    .post(self.url("/Msg/SendApp"))
+                    .timeout(self.send_timeout)
+                    .json(&json!({
+                        "Wxid": wxid,
+                        "ToWxid": to_wxid,
+                        "Xml": xml,
+                        "Type": app_type
+                    })),
+            )
             .await?;
         if resp.code != 0 || !resp.success {
             bail!("SendApp failed ({}): {}", resp.code, resp.message);
@@ -1202,20 +1179,19 @@ impl WechatPadClient {
         thumb_jpeg: &[u8],
         play_length_sec: u32,
     ) -> Result<SendReceipt> {
-        let resp: ApiResponse<Value> = self
-            .http
-            .post(self.url("/Msg/SendVideo"))
-            .timeout(Duration::from_secs(120))
-            .json(&json!({
-                "Wxid": wxid,
-                "ToWxid": to_wxid,
-                "Base64": B64.encode(video_bytes),
-                "ImageBase64": B64.encode(thumb_jpeg),
-                "PlayLength": play_length_sec.max(1)
-            }))
-            .send()
-            .await?
-            .json()
+        let resp = self
+            .submit_message(
+                self.http
+                    .post(self.url("/Msg/SendVideo"))
+                    .timeout(Duration::from_secs(120))
+                    .json(&json!({
+                        "Wxid": wxid,
+                        "ToWxid": to_wxid,
+                        "Base64": B64.encode(video_bytes),
+                        "ImageBase64": B64.encode(thumb_jpeg),
+                        "PlayLength": play_length_sec.max(1)
+                    })),
+            )
             .await?;
         if resp.code != 0 || !resp.success {
             bail!("SendVideo failed ({}): {}", resp.code, resp.message);
@@ -1231,18 +1207,18 @@ impl WechatPadClient {
         md5: &str,
         total_len: usize,
     ) -> Result<SendReceipt> {
-        let resp: ApiResponse<Value> = self
-            .http
-            .post(self.url("/Msg/SendEmoji"))
-            .json(&json!({
-                "Wxid": wxid,
-                "ToWxid": to_wxid,
-                "Md5": md5,
-                "TotalLen": total_len
-            }))
-            .send()
-            .await?
-            .json()
+        let resp = self
+            .submit_message(
+                self.http
+                    .post(self.url("/Msg/SendEmoji"))
+                    .timeout(self.send_timeout)
+                    .json(&json!({
+                        "Wxid": wxid,
+                        "ToWxid": to_wxid,
+                        "Md5": md5,
+                        "TotalLen": total_len
+                    })),
+            )
             .await?;
         if resp.code != 0 || !resp.success {
             bail!("SendEmoji failed ({}): {}", resp.code, resp.message);
@@ -1261,22 +1237,22 @@ impl WechatPadClient {
         address: &str,
     ) -> Result<SendReceipt> {
         let (gcj_lat, gcj_lon) = bridge_core::wgs84_to_gcj02(latitude, longitude);
-        let resp: ApiResponse<Value> = self
-            .http
-            .post(self.url("/Msg/ShareLocation"))
-            .json(&json!({
-                "Wxid": wxid,
-                "ToWxid": to_wxid,
-                "Latitude": gcj_lat,
-                "Longitude": gcj_lon,
-                "Title": title,
-                "Address": address,
-                "Label": address,
-                "Poiname": title
-            }))
-            .send()
-            .await?
-            .json()
+        let resp = self
+            .submit_message(
+                self.http
+                    .post(self.url("/Msg/ShareLocation"))
+                    .timeout(self.send_timeout)
+                    .json(&json!({
+                        "Wxid": wxid,
+                        "ToWxid": to_wxid,
+                        "Latitude": gcj_lat,
+                        "Longitude": gcj_lon,
+                        "Title": title,
+                        "Address": address,
+                        "Label": address,
+                        "Poiname": title
+                    })),
+            )
             .await?;
         if resp.code != 0 || !resp.success {
             bail!("ShareLocation failed ({}): {}", resp.code, resp.message);
@@ -1591,6 +1567,12 @@ impl WechatPadClient {
 
     /// Renames a WeChat group (`/Group/SetChatRoomName`).
     pub async fn set_chatroom_name(&self, wxid: &str, chatroom_id: &str, name: &str) -> Result<()> {
+        let name = name.trim();
+        anyhow::ensure!(
+            !name.is_empty() && name.encode_utf16().count() <= 64,
+            "群名必须为 1 至 64 字符"
+        );
+        self.require_admin(wxid, chatroom_id).await?;
         let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Group/SetChatRoomName"))
@@ -1603,7 +1585,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if resp.code != 0 || !resp.success {
+        if !group_management::accepted(&resp) {
             bail!("SetChatRoomName failed ({}): {}", resp.code, resp.message);
         }
         Ok(())
@@ -1616,6 +1598,8 @@ impl WechatPadClient {
         chatroom_id: &str,
         remark: &str,
     ) -> Result<()> {
+        anyhow::ensure!(group_management::valid_room(chatroom_id), "不支持的群聊");
+        let remark = group_management::clearable(remark, 100)?;
         let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Group/SetChatRoomRemarks"))
@@ -1628,7 +1612,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if resp.code != 0 || !resp.success {
+        if !group_management::accepted(&resp) {
             bail!(
                 "SetChatRoomRemarks failed ({}): {}",
                 resp.code,
@@ -1645,6 +1629,8 @@ impl WechatPadClient {
         chatroom_id: &str,
         nickname: &str,
     ) -> Result<()> {
+        anyhow::ensure!(group_management::valid_room(chatroom_id), "不支持的群聊");
+        let nickname = group_management::clearable(nickname, 64)?;
         let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Group/SetNickname"))
@@ -1657,7 +1643,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if resp.code != 0 || !resp.success {
+        if !group_management::accepted(&resp) {
             bail!("SetNickname failed ({}): {}", resp.code, resp.message);
         }
         Ok(())
@@ -1814,7 +1800,7 @@ impl WechatPadClient {
 
     /// Creates a new WeChat group (`/Group/CreateChatRoom`) and returns the new `@chatroom` wxid.
     pub async fn create_chatroom(&self, wxid: &str, member_wxids: &[String]) -> Result<String> {
-        let to_wxids = member_wxids.join(",");
+        let to_wxids = group_management::members_csv(wxid, member_wxids, 2)?;
         let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Group/CreateChatRoom"))
@@ -1827,7 +1813,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if resp.code != 0 || !resp.success {
+        if !group_management::accepted(&resp) {
             bail!("CreateChatRoom failed ({}): {}", resp.code, resp.message);
         }
         let data = resp.data.unwrap_or_default();
@@ -1839,47 +1825,15 @@ impl WechatPadClient {
             .unwrap_or("")
             .trim()
             .to_string();
-        if room_id.is_empty() {
+        if !group_management::valid_room(&room_id) {
             bail!("CreateChatRoom returned empty room ID");
         }
         Ok(room_id)
     }
 
-    /// Adds or invites members to a WeChat group (`/Group/AddChatRoomMember` if <=40 else `/Group/InviteChatRoomMember`).
-    pub async fn invite_chatroom_members(
-        &self,
-        wxid: &str,
-        chatroom_id: &str,
-        member_wxids: &[String],
-        current_member_count: usize,
-    ) -> Result<&'static str> {
-        let to_wxids = member_wxids.join(",");
-        let (path, mode) = if current_member_count + member_wxids.len() <= 40 {
-            ("/Group/AddChatRoomMember", "added")
-        } else {
-            ("/Group/InviteChatRoomMember", "invited")
-        };
-        let resp: ApiResponse<Value> = self
-            .http
-            .post(self.url(path))
-            .timeout(Duration::from_secs(20))
-            .json(&json!({
-                "Wxid": wxid,
-                "ChatRoomName": chatroom_id,
-                "ToWxids": to_wxids,
-            }))
-            .send()
-            .await?
-            .json()
-            .await?;
-        if resp.code != 0 || !resp.success {
-            bail!("{path} failed ({}): {}", resp.code, resp.message);
-        }
-        Ok(mode)
-    }
-
     /// Quits a WeChat group (`/Group/QuitChatRoom`).
     pub async fn quit_chatroom(&self, wxid: &str, chatroom_id: &str) -> Result<()> {
+        anyhow::ensure!(group_management::valid_room(chatroom_id), "不支持的群聊");
         let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Group/QuitChatRoom"))
@@ -1892,7 +1846,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if resp.code != 0 || !resp.success {
+        if !group_management::accepted(&resp) {
             bail!("QuitChatRoom failed ({}): {}", resp.code, resp.message);
         }
         Ok(())
@@ -1912,7 +1866,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if resp.code != 0 || !resp.success {
+        if !group_management::accepted(&resp) {
             bail!("DeleteFriend failed ({}): {}", resp.code, resp.message);
         }
         Ok(())

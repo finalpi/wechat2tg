@@ -229,7 +229,21 @@ impl bridge_mcp::MessageCenter for Center {
             }
             "wechat_revoke_message" if args["confirm"] == true => {
                 req_id()?;
-                as_json(handle_message_revoke(st(), h, AxumPath(msg_id()?), auth()).await).await
+                as_json(
+                    handle_message_revoke(
+                        st(),
+                        h,
+                        AxumPath(msg_id()?),
+                        auth(),
+                        Json(RevokeBody {
+                            request_id: req_id()?.into(),
+                            confirm: true,
+                            confirm_uncertain: args["confirmUncertain"].as_bool().unwrap_or(false),
+                        }),
+                    )
+                    .await,
+                )
+                .await
             }
 
             "wechat_download_attachment" => {

@@ -3,6 +3,7 @@ mod channels;
 mod commands;
 mod config;
 mod consumer;
+mod delivery;
 mod ingress;
 mod interactions;
 mod journal;
@@ -60,6 +61,41 @@ impl TelegramBridgePort for AttachedTelegramPort {
             bot_mtproto_ready: self.bot_mtproto.is_some(),
             bound_count,
         }
+    }
+
+    fn mini_app_owner_id(&self) -> Option<i64> {
+        (self.tg_owner_id > 0).then_some(self.tg_owner_id)
+    }
+
+    fn polling_health(&self) -> serde_json::Value {
+        self.tg.polling_health()
+    }
+
+    async fn probe_custom_emoji(&self) -> Result<bool> {
+        let owner = self
+            .mini_app_owner_id()
+            .ok_or_else(|| anyhow::anyhow!("owner unavailable"))?;
+        let text = bridge_core::render_wechat_custom_emoji_html("[微笑]", true);
+        let m = self
+            .tg
+            .send_message(
+                owner,
+                &text,
+                &telegram::SendOptions {
+                    raw_wechat_content: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let supported = m
+            .entities
+            .iter()
+            .flatten()
+            .any(|e| e.custom_emoji_id.as_deref() == Some("5461028200781979412"));
+        if m.chat.id == owner && m.message_id > 0 {
+            let _ = self.tg.delete_message(owner, m.message_id).await;
+        }
+        Ok(supported)
     }
 
     async fn verify_mini_app_init_data(&self, init_data: &str) -> Result<bool> {
@@ -240,16 +276,26 @@ fn verify_telegram_webapp_init_data(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let _ = dotenvy::dotenv();
     let database_url = config::database_url();
     let store = bridge_storage::connect(&database_url).await?;
     let saved = bridge_webui::v6_environment(store.as_ref()).await?;
+    let level = std::env::var("LOG_LEVEL")
+        .ok()
+        .or_else(|| saved.get("LOG_LEVEL").cloned())
+        .unwrap_or_else(|| "info".into());
+    let level = match level.to_ascii_lowercase().as_str() {
+        "fatal" | "error" => "error",
+        "warn" => "warn",
+        "debug" => "debug",
+        "trace" => "trace",
+        _ => "info",
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level)),
+        )
+        .init();
     let mut cfg = AppConfig::from_settings(&saved)?;
     info!(mode=%cfg.wx_receive_mode,"starting wechat2tg-rs");
     if std::env::args().any(|arg| arg == "--webui-token") {
@@ -308,7 +354,8 @@ async fn main() -> Result<()> {
     }
 
     notify::init();
-    let wx = WechatPadClient::new(cfg.wx_server_url.clone(), cfg.wx_proxy.clone())?;
+    let wx = WechatPadClient::new(cfg.wx_server_url.clone(), cfg.wx_proxy.clone())?
+        .with_send_settings(&saved);
 
     // Standalone WebUI mode when TG_ENABLED=false (or BOT_TOKEN omitted)
     if !cfg.tg_enabled {
@@ -601,9 +648,17 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
         loop {
-            if std::env::var("AUTO_DELETE_OLD_MESSAGES").as_deref() == Ok("true") {
-                let days = std::env::var("MESSAGE_RETENTION_DAYS")
+            if bridge_webui::v6_setting(daily.store.as_ref(), "AUTO_DELETE_OLD_MESSAGES")
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("true")
+            {
+                let days = bridge_webui::v6_setting(daily.store.as_ref(), "MESSAGE_RETENTION_DAYS")
+                    .await
                     .ok()
+                    .flatten()
                     .and_then(|v| v.parse::<i64>().ok())
                     .unwrap_or(7);
                 if (1..=36500).contains(&days)

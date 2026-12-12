@@ -36,6 +36,8 @@ pub struct AppConfig {
     pub forum_override: Option<String>,
     pub forward_self_messages: bool,
     pub rich_messages_enabled: bool,
+    pub tg_retries: i32,
+    pub tg_retry_delay_ms: u64,
     pub auto_create_group: bool,
     pub auto_sync_group_meta: bool,
     pub auto_organize_folder: bool,
@@ -257,6 +259,15 @@ impl AppConfig {
             wx_proxy,
             forum_override,
             forward_self_messages: vars.boolean(&["FORWARD_SELF_MESSAGES"], false),
+            tg_retries: vars
+                .get(&["SEND_TO_TG_MAX_RETRIES"])
+                .and_then(|s| s.parse().ok())
+                .filter(|v| *v >= 0)
+                .unwrap_or(3),
+            tg_retry_delay_ms: vars
+                .get(&["SEND_TO_TG_RETRY_DELAY"])
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(5000),
             rich_messages_enabled: vars.boolean(&["RICH_MESSAGES_ENABLED"], true),
             auto_create_group: vars.boolean(&["AUTO_CREATE_GROUP", "AUTO_CREATE_GROUPS"], true),
             auto_sync_group_meta: vars.boolean(&["AUTO_SYNC_GROUP_META"], true),

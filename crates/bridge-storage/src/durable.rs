@@ -7,6 +7,12 @@ use bridge_core::{Binding, InboxMessage, V6ImportSummary};
 use chrono::Utc;
 use sqlx::{Pool, Row, Transaction};
 
+// Legacy imports can mix milliseconds and seconds. Keep the stored values
+// intact, but comparisons and protocol timestamps must always use seconds.
+pub(super) fn seconds(ts: i64) -> i64 {
+    if ts > 100_000_000_000 { ts / 1000 } else { ts }
+}
+
 type Tx<'a> = Transaction<'a, DB>;
 
 /// Only the compile-time schema name is interpolated. All values are bound.
@@ -51,6 +57,9 @@ pub(super) async fn migrate(pool: &Pool<DB>) -> Result<()> {
              GROUP BY tg_chat_id,COALESCE(tg_topic_id,0) HAVING COUNT(*) > 1)
            ON CONFLICT (wxid) DO NOTHING",
         "DELETE FROM rs.bindings WHERE wxid IN (SELECT wxid FROM rs.retired_bindings)",
+        "CREATE TABLE IF NOT EXISTS rs.legacy_unknown_receipts (
+           wxid TEXT NOT NULL, remote_id TEXT NOT NULL, PRIMARY KEY(wxid,remote_id))",
+        "CREATE INDEX IF NOT EXISTS idx_rs_message_state ON rs.rs_outbox(wx_conversation_id,wx_msg_id,status)",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_rs_destination ON rs.bindings (tg_chat_id,COALESCE(tg_topic_id,0))",
         "UPDATE rs.rs_outbox SET payload_json = '' WHERE status = 'sent' AND payload_json <> ''",
     ] {
@@ -151,11 +160,37 @@ pub(super) async fn import(store: &Store, mode: &str) -> Result<V6ImportSummary>
     let official = mode != "off" && store.table_exists("official_account_topic").await?;
     let forum = store.table_exists("chat_forum").await?;
     let oa_forum = store.table_exists("official_account_forum").await?;
-    if !groups && !topics && !official && !forum && !oa_forum {
+    let jobs = store.table_exists("outbox").await?
+        && store.has_field("outbox", "conversation").await?
+        && store.has_field("outbox", "remoteid").await?
+        && store.has_field("outbox", "state").await?;
+    if !groups && !topics && !official && !forum && !oa_forum && !jobs {
         return Ok(V6ImportSummary::default());
     }
     let prefer_standalone = groups && store.has_standalone_flag().await?;
     let mut tx = write_transaction(&store.pool).await?;
+    if jobs {
+        // Old v6 jobs can be retained beyond inbox expiry. A later callback
+        // with the same message ID must not turn an unknown outcome into a retry.
+        sqlx::query(&sql(
+            "INSERT INTO rs.legacy_unknown_receipts(wxid,remote_id)
+            SELECT DISTINCT conversation,remoteid FROM outbox WHERE state='unknown'
+            AND conversation<>'' AND remoteid NOT IN ('','0')
+            ON CONFLICT(wxid,remote_id) DO NOTHING",
+        ))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&sql(
+            "UPDATE inbox SET telegramstatus='unknown',telegramtracked=1
+            WHERE (wxid,remoteid) IN (SELECT wxid,remote_id FROM rs.legacy_unknown_receipts)
+            AND COALESCE(telegramstatus,'') NOT IN ('synced','excluded','unknown')
+            AND COALESCE(revokestatus,'')<>'revoked' AND NOT EXISTS (
+                SELECT 1 FROM rs.rs_outbox o WHERE o.wx_conversation_id=inbox.wxid
+                AND o.wx_msg_id=inbox.remoteid)",
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
     if forum {
         sqlx::query(&sql(r#"INSERT INTO rs.app_kv (key,value,updated_at)
             SELECT 'forum:' || category,CAST("chatId" AS TEXT),$1 FROM chat_forum
@@ -370,7 +405,7 @@ pub(super) async fn prune(pool: &Pool<DB>, before_ts: i64) -> Result<u64> {
         "DELETE FROM rs.message_links WHERE created_at < $1",
         "DELETE FROM inbox WHERE timestamp>0
           AND (CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END)<$1
-          AND status NOT IN ('sending','unknown') AND COALESCE(telegramstatus,'') NOT IN ('queued','pending','syncing')",
+          AND status NOT IN ('sending','unknown') AND COALESCE(telegramstatus,'') NOT IN ('queued','pending','syncing','unknown','failed')",
         "DELETE FROM rs.send_reservations WHERE response IS NOT NULL AND created_at < $1",
     ] {
         count+=sqlx::query(&sql(stmt)).bind(before_ts).execute(&mut *tx).await?.rows_affected();
@@ -389,8 +424,112 @@ async fn sync_status(tx: &mut Tx<'_>, id: i64, status: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn enqueue(pool: &Pool<DB>, item: &NewOutboxItem) -> Result<Option<i64>> {
+pub(super) async fn cancel_pending_message(
+    pool: &Pool<DB>,
+    wxid: &str,
+    remote_id: &str,
+) -> Result<bool> {
+    if wxid.trim().is_empty() || remote_id.trim().is_empty() || remote_id == "0" {
+        return Ok(false);
+    }
     let mut tx = pool.begin().await?;
+    let now = Utc::now().timestamp();
+    let affected = sqlx::query(&sql(
+        "UPDATE rs.rs_outbox SET status='cancelled',payload_json='',updated_at=$1
+        WHERE wx_conversation_id=$2 AND wx_msg_id=$3 AND status IN ('pending','sending')",
+    ))
+    .bind(now)
+    .bind(wxid)
+    .bind(remote_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if affected > 0 {
+        sqlx::query(
+            "UPDATE inbox SET telegramstatus='excluded',revokestatus='revoked',
+          revokedat=COALESCE(revokedat,$1),revoketelegramstatus='skipped'
+          WHERE wxid=$2 AND remoteid=$3",
+        )
+        .bind(now)
+        .bind(wxid)
+        .bind(remote_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(affected > 0)
+}
+
+pub(super) async fn enqueue(
+    pool: &Pool<DB>,
+    item: &NewOutboxItem,
+    manual: bool,
+    confirm_unknown: bool,
+) -> Result<Option<i64>> {
+    // Serialise the lookup and insert across automatic and WebUI retries.
+    // A retry with a fresh key cannot supersede a cancelled or uncertain send.
+    let mut tx = write_transaction(pool).await?;
+    let blocked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM inbox WHERE wxid=$1 AND remoteid=$2 AND (
+         revokestatus='revoked' OR telegramstatus='synced' OR
+         (telegramstatus='unknown' AND NOT $3)))",
+    )
+    .bind(&item.wx_conversation_id)
+    .bind(&item.wx_msg_id)
+    .bind(manual && confirm_unknown)
+    .fetch_one(&mut *tx)
+    .await?;
+    if blocked {
+        return Ok(None);
+    }
+    let previous=sqlx::query(&sql("SELECT id,status,tg_chat_id,tg_topic_id FROM rs.rs_outbox
+        WHERE wx_conversation_id=$1 AND wx_msg_id=$2 AND status IN ('sent','cancelled','pending','sending','unknown')
+        ORDER BY CASE WHEN status='unknown' THEN 1 ELSE 0 END,id DESC LIMIT 1"))
+        .bind(&item.wx_conversation_id).bind(&item.wx_msg_id).fetch_optional(&mut *tx).await?;
+    if let Some(row) = previous {
+        if row.get::<String, _>("status") != "unknown"
+            || !manual
+            || !confirm_unknown
+            || row.get::<i64, _>("tg_chat_id") != item.tg_chat_id
+            || row.get::<Option<i64>, _>("tg_topic_id") != item.tg_topic_id
+        {
+            return Ok(None);
+        }
+        let id: i64 = row.get("id");
+        let changed = sqlx::query(&sql("UPDATE rs.rs_outbox SET status='pending',attempts=0,
+            next_retry_at=0,last_error=NULL,updated_at=$1 WHERE id=$2 AND status='unknown'"))
+        .bind(Utc::now().timestamp())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed == 0 {
+            return Ok(None);
+        }
+        sync_status(&mut tx, id, "pending").await?;
+        tx.commit().await?;
+        return Ok(Some(id));
+    }
+    if !(manual && confirm_unknown) {
+        let uncertain: bool = sqlx::query_scalar(&sql("SELECT EXISTS(
+            SELECT 1 FROM rs.legacy_unknown_receipts WHERE wxid=$1 AND remote_id=$2)"))
+        .bind(&item.wx_conversation_id)
+        .bind(&item.wx_msg_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if uncertain {
+            sqlx::query(
+                "UPDATE inbox SET telegramstatus='unknown',telegramtracked=1
+                WHERE wxid=$1 AND remoteid=$2 AND COALESCE(telegramstatus,'')<>'excluded'",
+            )
+            .bind(&item.wx_conversation_id)
+            .bind(&item.wx_msg_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+    }
     let id=sqlx::query_scalar(&sql("INSERT INTO rs.rs_outbox
         (dedup_key,wx_msg_id,wx_conversation_id,tg_chat_id,tg_topic_id,reply_to_tg_msg_id,payload_json,
             status,attempts,next_retry_at,created_at,updated_at)
@@ -414,16 +553,23 @@ pub(super) async fn enqueue(pool: &Pool<DB>, item: &NewOutboxItem) -> Result<Opt
     Ok(id)
 }
 
-pub(super) async fn finish(pool: &Pool<DB>, id: i64, error: Option<&str>) -> Result<()> {
+pub(super) async fn finish(
+    pool: &Pool<DB>,
+    id: i64,
+    error: Option<&str>,
+    unknown: bool,
+) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let (state, status) = if error.is_some() {
+    let (state, status) = if unknown {
+        ("unknown", "unknown")
+    } else if error.is_some() {
         ("failed", "failed")
     } else {
         ("sent", "synced")
     };
-    sqlx::query(&sql(
+    let updated=sqlx::query(&sql(
         "UPDATE rs.rs_outbox SET status=$1,last_error=$2,updated_at=$3,
-        payload_json=CASE WHEN $1='sent' THEN '' ELSE payload_json END WHERE id=$4",
+        payload_json=CASE WHEN $1='sent' THEN '' ELSE payload_json END WHERE id=$4 AND status IN ('pending','sending')",
     ))
     .bind(state)
     .bind(error)
@@ -431,7 +577,9 @@ pub(super) async fn finish(pool: &Pool<DB>, id: i64, error: Option<&str>) -> Res
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    sync_status(&mut tx, id, status).await?;
+    if updated.rows_affected() > 0 {
+        sync_status(&mut tx, id, status).await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -536,8 +684,11 @@ pub(super) async fn save_inbox(pool: &Pool<DB>, msg: &InboxMessage) -> Result<i6
     if msg.id > 0 {
         let res = sqlx::query(
             "UPDATE inbox SET status=$1,attachmentid=COALESCE($2,attachmentid),
-            details=COALESCE($3,details),telegramstatus=COALESCE($4,telegramstatus),
-            revokestatus=COALESCE($5,revokestatus),revokedat=COALESCE($6,revokedat),
+            details=COALESCE($3,details),telegramstatus=CASE
+                WHEN revokestatus='revoked' OR (telegramstatus IN ('unknown','synced','failed') AND
+                    COALESCE($4,'') IN ('pending','queued','skipped','unverified')) THEN telegramstatus
+                ELSE COALESCE($4,telegramstatus) END,
+            revokestatus=CASE WHEN revokestatus='revoked' THEN revokestatus ELSE COALESCE($5,revokestatus) END,revokedat=COALESCE($6,revokedat),
             remoteid=COALESCE($7,remoteid),revoketelegramstatus=COALESCE($8,revoketelegramstatus)
             WHERE id=$9 AND wxid=$10",
         )
@@ -762,6 +913,70 @@ pub(super) mod tests {
         assert_eq!(store.enqueue_outbox(&item).await?, None);
         assert!(store.get_unsynced_counts().await?.is_empty());
         assert_eq!(store.list_inbox_after(first, 1).await?.len(), 1);
+        // A deleted upstream message cannot be resurrected by the worker
+        // finishing or scheduling a retry after cancellation.
+        let sending = store.claim_due_outbox(Utc::now().timestamp(), 4).await?;
+        assert_eq!(sending.len(), 1);
+        assert!(store.is_outbox_sending(id).await?);
+        assert!(!store.cancel_pending_message("unrelated", "9002").await?);
+        assert!(!store.cancel_pending_message("b", "0").await?);
+        assert!(store.cancel_pending_message("b", "9002").await?);
+        assert!(!store.cancel_pending_message("b", "9002").await?);
+        assert!(!store.is_outbox_sending(id).await?);
+        store.mark_outbox_retry(id, 1, "retry").await?;
+        store.mark_outbox_failed(id, "failure").await?;
+        store.mark_outbox_unknown(id, "timeout").await?;
+        store.mark_outbox_sent(id).await?;
+        let cancelled = store.get_inbox_by_remote("b", "9002").await?.unwrap();
+        assert_eq!(cancelled.revoke_status.as_deref(), Some("revoked"));
+        assert_eq!(cancelled.telegram_status.as_deref(), Some("excluded"));
+        assert!(store.enqueue_manual_outbox(&item, true).await?.is_none());
+        assert!(
+            store
+                .claim_due_outbox(Utc::now().timestamp(), 4)
+                .await?
+                .is_empty()
+        );
+        // Unknown deliveries require a deliberate retry. Preserve original
+        // ids so any completed chunk checkpoints survive that confirmation.
+        item.wx_msg_id = "9003".into();
+        item.dedup_key = "automatic-9003".into();
+        let uncertain = store.enqueue_outbox(&item).await?.unwrap();
+        store.claim_due_outbox(Utc::now().timestamp(), 1).await?;
+        store
+            .mark_outbox_unknown(uncertain, "response lost")
+            .await?;
+        store.mark_outbox_retry(uncertain, 0, "stale retry").await?;
+        assert_eq!(
+            store
+                .get_inbox_by_remote("b", "9003")
+                .await?
+                .unwrap()
+                .telegram_status
+                .as_deref(),
+            Some("unknown")
+        );
+        assert_eq!(
+            store.get_unsynced_counts().await?,
+            vec![("b".to_string(), 1)]
+        );
+        item.dedup_key = "webui-9003".into();
+        assert!(store.enqueue_outbox(&item).await?.is_none());
+        assert!(store.enqueue_manual_outbox(&item, false).await?.is_none());
+        assert_eq!(
+            store.enqueue_manual_outbox(&item, true).await?,
+            Some(uncertain)
+        );
+        assert!(store.enqueue_manual_outbox(&item, true).await?.is_none());
+        assert_eq!(store.search_inbox("b", "HI", None, 50).await?.len(), 3);
+        assert!(store.search_inbox("b", "%", None, 50).await?.is_empty());
+        assert_eq!(
+            store
+                .search_inbox("b", "HI", Some(first + 1), 5)
+                .await?
+                .len(),
+            1
+        );
         store.prune_history(120).await?;
         assert!(store.get_inbox_message(first).await?.is_none());
         Ok(())
