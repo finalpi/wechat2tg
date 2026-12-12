@@ -206,3 +206,59 @@ pub(crate) async fn import_images(
     }
     Ok(())
 }
+
+pub(crate) async fn preview(
+    account: &str,
+    target: &str,
+    post: &Value,
+    local: bool,
+) -> Vec<telegram::RichMediaAttachment> {
+    let Some(id) = post["id"].as_u64() else {
+        return Vec::new();
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return vec![];
+    };
+    let mut jobs = tokio::task::JoinSet::new();
+    for (i, p) in post["photos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(9)
+        .enumerate()
+    {
+        let file = dir(account, target).join(format!("{id}-{i}.jpg"));
+        let photo = p.clone();
+        let c = client.clone();
+        jobs.spawn(async move {
+            let mut bytes = tokio::fs::read(&file).await.ok();
+            if bytes.is_none() && !local {
+                for key in ["url", "thumb"] {
+                    if let Some(u) = photo[key].as_str().and_then(photo_url)
+                        && let Ok(b) = fetch(&c, u).await
+                    {
+                        bytes = Some(b);
+                        break;
+                    }
+                }
+            }
+            Some(telegram::RichMediaAttachment {
+                id: i.to_string(),
+                file_name: format!("photo-{i}.jpg"),
+                bytes: bytes?,
+            })
+        });
+    }
+    let mut list = Vec::new();
+    while let Some(job) = jobs.join_next().await {
+        if let Ok(Some(p)) = job {
+            list.push(p);
+        }
+    }
+    list.sort_by(|a, b| a.id.cmp(&b.id));
+    list
+}

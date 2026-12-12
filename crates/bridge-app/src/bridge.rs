@@ -4258,6 +4258,10 @@ impl Bridge {
             return;
         }
         let data = cb.data.as_deref().unwrap_or("");
+        if let Some(op) = data.strip_prefix("mom:") {
+            self.moment_action(&cb, op).await;
+            return;
+        }
         let msg = cb.message.as_ref();
         if data == "message"
             || data == "forward"
@@ -6175,10 +6179,14 @@ impl Bridge {
                     }
                 }
             }
-            "/moments" | "/savemoments" => self
-                .moments_command(msg, cmd, arg)
-                .await
-                .unwrap_or_else(|err| escape_html(&err.to_string())),
+            "/moments" | "/savemoments" => {
+                let _guard = self.group_create_lock.read().await;
+                match self.moments_command(msg, cmd, arg).await {
+                    Ok(value) if value.is_empty() => return,
+                    Ok(value) => value,
+                    Err(e) => escape_html(&e.to_string()),
+                }
+            }
             "/qrcode" | "/getqr" => {
                 let Some(wxid) = self.active_wxid().await else {
                     let _ = self

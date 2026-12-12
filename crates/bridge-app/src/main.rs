@@ -589,6 +589,14 @@ async fn main() -> Result<()> {
             notices::retry(&reminders).await;
         }
     });
+    let moments = Arc::clone(&bridge);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            moments.sync_saved_moments().await;
+            tokio::time::sleep(Duration::from_secs(900)).await;
+        }
+    });
     let daily = Arc::clone(&bridge);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -607,7 +615,7 @@ async fn main() -> Result<()> {
                     warn!(%e,"history retention failed");
                 }
             }
-            daily.sync_saved_moments().await;
+
             tokio::time::sleep(Duration::from_secs(86400)).await;
         }
     });

@@ -65,6 +65,12 @@ class MockApi(BaseHTTPRequestHandler):
                        "ClientMsgId": ident, "CreateTime": int(time.time())}
             response = {"Code": 0, "Success": True, "Message": "ok",
                         "Data": {"List": [receipt]} if method == "SendTxt" else {}}
+        if method == "GetDetail":
+            cursor = int(payload["Maxid"])
+            num = 18000000000000000000 if not cursor else cursor - 1
+            xml = (f"<TimelineObject><id>{num}</id><username>friend</username>"
+                   f"<createTime>1680000000</createTime><contentDesc>post-{num}</contentDesc></TimelineObject>")
+            response["Data"] = {"ObjectList":[{"Username":"friend","Id":num,"ObjectDesc":{"buffer":xml}}]}
         body = json.dumps(response).encode()
         try:
             self.send_response(200)
@@ -252,6 +258,36 @@ def run(binary, root, mock, db):
         assert not bindings(), bindings()
         assert not bindings(-43), bindings(-43)
         print("PASS old bindings stay removed across restart")
+
+        db.execute("INSERT INTO contacts(wxid,nickname,verify_flag,updated_at) VALUES('friend','Friend',0,1)")
+        db.commit()
+        update(42, "/bind friend")
+        await_result("bind Moments friend", lambda: bindings() == [("friend",)])
+        update(43, "/moments")
+
+        def pages():
+            return [body for method, body in mock.calls
+                    if method == "sendRichMessage" and "post-" in str(body)]
+
+        await_result("first Moments page", pages)
+        next_button = next(btn for row in pages()[0]["reply_markup"]["inline_keyboard"] for btn in row
+                           if ":online:" in btn["callback_data"])
+
+        def click(key):
+            mock.updates.put({"update_id": next(sequence), "callback_query": {
+                "from": OWNER, "id": key, "data": next_button["callback_data"],
+                "message": {"message_id": 44, "chat": CHAT, "from": BOT, "date": int(time.time())}}})
+
+        click("next")
+        await_result("next Moments page", lambda: len(pages()) == 2)
+        assert "post-17999999999999999999" in str(pages()[-1])
+        update(45, "/bind " + NEW)
+        await_result("rebind away from friend", lambda: bindings() == [(NEW,)])
+        click("obsolete")
+        await_result("obsolete card", lambda: any(method == "answerCallbackQuery"
+                     and body.get("callback_query_id") == "obsolete" for method, body in mock.calls))
+        assert len(pages()) == 2 and sum(method == "GetDetail" for method, _ in mock.calls) == 2
+        print("PASS Moments pagination, exact uint64 cursor and stale card rejection")
 
 
 if __name__ == "__main__":

@@ -830,7 +830,12 @@ impl Bridge {
         Ok(())
     }
 
-    async fn archive_moments(&self, account: &str, target: &str) -> Result<(usize, bool, usize)> {
+    async fn archive_moments(
+        &self,
+        account: &str,
+        target: &str,
+        daily: bool,
+    ) -> Result<(usize, bool, usize)> {
         static ARCHIVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _guard = ARCHIVING.lock().await;
         let key = format!("moments:{account}:{target}");
@@ -839,11 +844,17 @@ impl Bridge {
         let mut md5 = String::new();
         let mut complete = false;
         let deadline = Instant::now() + Duration::from_secs(15 * 60);
-        let checkpoint = format!("moments-cursor:{account}:{target}");
+        let checkpoint = if daily {
+            format!("moments-daily-cursor:{account}:{target}")
+        } else {
+            format!("moments-cursor:{account}:{target}")
+        };
+        let mut pages = 0;
         if let Some(v) = self.store.get_kv(&checkpoint).await? {
             cursor = v.parse().unwrap_or_default();
         }
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && pages < 200 {
+            pages += 1;
             ensure!(
                 self.active_wxid().await.as_deref() == Some(account),
                 "账号已切换"
@@ -852,6 +863,12 @@ impl Bridge {
                 .wx
                 .moments_for_contact(account, target, cursor, &md5)
                 .await?;
+            let already_seen = daily
+                && !page.is_empty()
+                && page
+                    .iter()
+                    .all(|p| p["id"].as_u64().is_some_and(|id| posts.contains_key(&id)));
+            let next = if already_seen { 0 } else { next };
             for p in page {
                 if let Some(id) = p["id"].as_u64() {
                     posts.insert(id, p);
@@ -912,7 +929,29 @@ impl Bridge {
                 }
                 _ => false,
             };
-            if enabled && self.archive_moments(&account, &target).await.is_err() {
+            if !enabled {
+                continue;
+            }
+            let last_key = format!("moments-daily-run:{account}:{target}");
+            let Ok(last) = self.store.get_kv(&last_key).await else {
+                continue;
+            };
+            let now = Utc::now().timestamp();
+            if last
+                .and_then(|s| s.parse::<i64>().ok())
+                .is_some_and(|s| now.saturating_sub(s) < 86400)
+            {
+                continue;
+            }
+            if self
+                .store
+                .set_kv(&last_key, &now.to_string())
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            if self.archive_moments(&account, &target, true).await.is_err() {
                 tracing::warn!("daily Moments sync failed");
             }
         }
@@ -952,6 +991,30 @@ impl Bridge {
             "请指定普通好友"
         );
         self.import_moments(&account, &target).await?;
+        if msg.chat.id < 0 && cmd == "/moments" && !arg.starts_with("photo ") {
+            let (local, cursor) = if arg == "local" {
+                (true, "")
+            } else if let Some(c) = arg.strip_prefix("local ") {
+                (true, c)
+            } else {
+                (false, arg)
+            };
+            let cursor = if cursor.is_empty() {
+                0
+            } else {
+                cursor.parse().context("请用 /moments 或 /moments local")?
+            };
+            return self
+                .show_moment(
+                    msg,
+                    &account,
+                    &target,
+                    contact.display_name(),
+                    local,
+                    cursor,
+                )
+                .await;
+        }
         if cmd == "/savemoments" {
             if matches!(arg, "on" | "off") {
                 ensure!(
@@ -979,7 +1042,7 @@ impl Bridge {
             let chat = msg.chat.id;
             let topic = msg.message_thread_id;
             tokio::spawn(async move {
-                let result = bridge.archive_moments(&account, &target).await;
+                let result = bridge.archive_moments(&account, &target, false).await;
                 if bridge.active_wxid().await.as_deref() != Some(&account)
                     || (chat < 0
                         && !matches!(bridge.store.get_binding_by_tg(chat,topic).await,Ok(Some(b)) if b.wxid==target))
@@ -1216,5 +1279,190 @@ mod archive_tests {
         assert_eq!(legacy_scope(42, "wx_a"), "[42,\"wx_a\"]");
         assert_eq!(legacy_post(&row, "test").unwrap().0, u64::MAX);
         assert!(legacy_post(&row, "other").is_none());
+    }
+}
+
+impl Bridge {
+    async fn show_moment(
+        &self,
+        m: &TgMessage,
+        account: &str,
+        target: &str,
+        name: &str,
+        local: bool,
+        cursor: u64,
+    ) -> Result<String> {
+        let binding = self
+            .store
+            .get_binding_by_tg(m.chat.id, m.message_thread_id)
+            .await?
+            .context("会话未绑定")?;
+        ensure!(binding.wxid == target && !binding.is_room, "会话绑定已更改");
+        let (mut posts, more) = if local {
+            let posts = self
+                .read_archive(&format!("moments:{account}:{target}"))
+                .await?
+                .into_iter()
+                .rev()
+                .filter(|(id, _)| cursor == 0 || *id < cursor)
+                .take(2)
+                .map(|(_, v)| v)
+                .collect::<Vec<_>>();
+            let more = posts.len() > 1;
+            (posts, more)
+        } else {
+            let (posts, next, _) = self
+                .wx
+                .moments_for_contact(account, target, cursor, "")
+                .await?;
+            let more = next > 0 || posts.len() > 1;
+            (posts, more)
+        };
+        posts.sort_by_key(|p| std::cmp::Reverse(p["id"].as_u64()));
+        let Some(post) = posts.first() else {
+            return Ok(if local {
+                "没有更多本地动态。"
+            } else {
+                "没有更多可见动态。"
+            }
+            .into());
+        };
+        let id = post["id"].as_u64().context("无效的朋友圈 ID")?;
+        let photos = super::moment_photos::preview(account, target, post, local).await;
+        ensure!(
+            self.active_wxid().await.as_deref() == Some(account)
+                && self.bound_target(m, target).await,
+            "账号或绑定已改变"
+        );
+        let daily = self
+            .store
+            .get_kv(&format!("moments-daily:{account}:{target}"))
+            .await?
+            .as_deref()
+            == Some("true");
+        let code = super::guard::toggle_key(&binding);
+        let button =
+            |label: &str, op: &str| InlineButton::callback(label, format!("mom:{code}:{op}"));
+        let mut nav = vec![if local {
+            button("查看微信", "online")
+        } else {
+            button("本地归档", "local")
+        }];
+        if more {
+            nav.push(button(
+                "下一条",
+                &format!("{}:{id}", if local { "local" } else { "online" }),
+            ));
+        }
+        let opts = SendOptions {
+            topic_id: m.message_thread_id,
+            reply_markup: Some(InlineKeyboardMarkup {
+                rows: vec![
+                    nav,
+                    vec![
+                        button("保存当前可见动态", "save"),
+                        if daily {
+                            button("关闭每日同步", "off")
+                        } else {
+                            button("开启每日同步", "on")
+                        },
+                    ],
+                ],
+            }),
+            raw_wechat_content: true,
+            ..Default::default()
+        };
+        let text = post["text"].as_str().unwrap_or_default();
+        let time = chrono::DateTime::from_timestamp(post["time"].as_i64().unwrap_or_default(), 0)
+            .unwrap_or_default()
+            .format("%Y-%m-%d %H:%M UTC")
+            .to_string();
+        let title = format!(
+            "<b>{}</b> · {}{}",
+            &escape_html(&name.chars().take(96).collect::<String>()),
+            time,
+            if local { " · 本地" } else { "" }
+        );
+        let details = format!(
+            "👍 {}   💬 {}",
+            post["likes"].as_u64().unwrap_or(0),
+            post["comments"].as_u64().unwrap_or(0)
+        );
+        let content = escape_html(&text.chars().take(3000).collect::<String>());
+        if self.cfg.rich_messages_enabled && !self.compatible_display(m.chat.id).await {
+            let mut rich = format!("<p>{title}</p><p>{content}</p>");
+            for p in &photos {
+                rich.push_str(&format!("<img src=\"tg://photo?id=img_{}\"/>", p.id));
+            }
+            rich.push_str(&format!("<footer>{details}</footer>"));
+            match self
+                .tg
+                .send_rich_message(m.chat.id, &rich, &photos, &opts)
+                .await
+            {
+                Ok(_) => return Ok(String::new()),
+                Err(
+                    telegram::TelegramError::RichUnsupported { .. }
+                    | telegram::TelegramError::Api { code: 400, .. },
+                ) => {}
+                Err(_) => return Ok("动态发送结果未确认，请核对当前会话。".into()),
+            }
+        }
+        self.tg
+            .send_message(m.chat.id, &format!("{title}\n{content}\n{details}"), &opts)
+            .await?;
+        for p in photos {
+            self.tg
+                .send_photo(
+                    m.chat.id,
+                    &p.file_name,
+                    p.bytes,
+                    None,
+                    &SendOptions {
+                        topic_id: m.message_thread_id,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        Ok(String::new())
+    }
+
+    pub(crate) async fn moment_action(self: &Arc<Self>, cb: &TgCallbackQuery, data: &str) {
+        let Some(m) = cb.message.as_ref() else {
+            return;
+        };
+        let lock = self.group_create_lock.read().await;
+        let Some((code, operation)) = data.split_once(':') else {
+            return;
+        };
+        if !matches!(self.store.get_binding_by_tg(m.chat.id,m.message_thread_id).await,Ok(Some(ref b)) if super::guard::toggle_key(b)==code && !b.is_room)
+        {
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("原绑定已更改，请重新发送 /moments"), true)
+                .await;
+            return;
+        }
+        let (action, cursor) = operation.split_once(':').unwrap_or((operation, ""));
+        let (cmd, arg) = match action {
+            "on" | "off" => ("/savemoments", action.to_string()),
+            "save" => ("/savemoments", String::new()),
+            "local" => ("/moments", format!("local {cursor}").trim().to_owned()),
+            "online" => ("/moments", cursor.into()),
+            _ => return,
+        };
+        let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+        let reply = self
+            .moments_command(m, cmd, &arg)
+            .await
+            .unwrap_or_else(|e| escape_html(&e.to_string()));
+        if !reply.is_empty() {
+            let _ = self
+                .tg
+                .send_message(m.chat.id, &reply, &reply_opts(m))
+                .await;
+        }
+        drop(lock);
     }
 }
