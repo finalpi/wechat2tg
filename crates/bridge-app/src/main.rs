@@ -1,7 +1,11 @@
 mod bridge;
+mod channels;
 mod commands;
 mod config;
 mod interactions;
+mod notify;
+mod routing;
+mod templates;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -20,6 +24,7 @@ use tracing_subscriber::EnvFilter;
 use wechat_pad::{CallbackEvent, WechatPadClient, run_callback_server};
 
 struct AttachedTelegramPort {
+    tg: TelegramClient,
     store: Arc<dyn BridgeStore>,
     bot_token: String,
     tg_owner_id: i64,
@@ -75,6 +80,10 @@ impl TelegramBridgePort for AttachedTelegramPort {
             owner_id,
             now_secs,
         ))
+    }
+
+    async fn mark_revoked(&self, chat_id: i64, message_id: i64) -> Result<bool> {
+        Ok(self.tg.mark_revoked(chat_id, message_id).await)
     }
 
     async fn on_bot_config_updated(&self, cfg: &bridge_core::BotRuntimeConfig) {
@@ -170,7 +179,8 @@ fn verify_telegram_webapp_init_data(
         let Some((raw_k, raw_v)) = part.split_once('=') else {
             return false;
         };
-        let (Some(k), Some(v)) = (percent_decode_strict(raw_k), percent_decode_strict(raw_v)) else {
+        let (Some(k), Some(v)) = (percent_decode_strict(raw_k), percent_decode_strict(raw_v))
+        else {
             return false;
         };
         if k.is_empty() || fields.contains_key(&k) {
@@ -240,16 +250,32 @@ async fn main() -> Result<()> {
     );
 
     let store = bridge_storage::connect(&cfg.database_url).await?;
+    if std::env::args().any(|arg| arg == "--webui-token") {
+        let token = bridge_webui::resolve_auth_token(cfg.webui_token.clone(), store.as_ref())
+            .await
+            .ok_or_else(|| anyhow::anyhow!("WebUI token unavailable"))?;
+        println!("{token}");
+        return Ok(());
+    }
     if cfg.tg_owner_id == 0
         && let Ok(Some(v6_cfg)) = store.get_v6_bot_config().await
         && v6_cfg.chat_id != 0
     {
         cfg.tg_owner_id = v6_cfg.chat_id;
-        info!(tg_owner_id = v6_cfg.chat_id, "resolved TG_OWNER_ID from legacy v6 configuration.chatId");
+        info!(
+            tg_owner_id = v6_cfg.chat_id,
+            "resolved TG_OWNER_ID from legacy v6 configuration.chatId"
+        );
+    }
+    if cfg.tg_enabled && cfg.tg_owner_id <= 0 {
+        anyhow::bail!("Set a positive TG_OWNER_ID for the bot owner before enabling Telegram");
     }
     let reset_count = store.reset_inflight_outbox().await?;
     if reset_count > 0 {
-        info!(reset_count, "reset stale in-flight outbox entries to pending");
+        info!(
+            reset_count,
+            "reset stale in-flight outbox entries to pending"
+        );
     }
     match store.sync_legacy_v6_bindings().await {
         Ok(s) if s.bind_group_imported + s.chat_topic_imported + s.official_topic_imported > 0 => {
@@ -264,6 +290,7 @@ async fn main() -> Result<()> {
         Err(err) => warn!(%err, "legacy v6 bindings sync skipped"),
     }
 
+    notify::init();
     let wx = WechatPadClient::new(cfg.wx_server_url.clone(), cfg.wx_proxy.clone())?;
 
     // Standalone WebUI mode when TG_ENABLED=false (or BOT_TOKEN omitted)
@@ -297,53 +324,51 @@ async fn main() -> Result<()> {
 
     // Initialize Telegram MTProto (User + Bot) when TG_API_ID & TG_API_HASH are configured.
     let (mtp_tx, mut mtp_rx) = mpsc::channel::<MtprotoEvent>(256);
-    let (bot_mtproto, user_mtproto) = match (cfg.tg_api_id, cfg.tg_api_hash.as_ref()) {
-        (Some(api_id), Some(api_hash)) => {
-            let mtp_cfg = MtprotoConfig {
-                api_id,
-                api_hash: api_hash.clone(),
-                proxy_url: cfg.tg_proxy.clone(),
-                device_model: "wechat2tg-rs".to_string(),
-                app_version: env!("CARGO_PKG_VERSION").to_string(),
-                legacy_user_session_dir: cfg.tg_legacy_user_session_dir.clone(),
-                legacy_bot_session_dir: cfg.tg_legacy_bot_session_dir.clone(),
-                legacy_user_string_session: cfg.tg_user_string_session.clone(),
-                legacy_bot_string_session: cfg.tg_bot_string_session.clone(),
-            };
-            let bot_mtp = match BotMtprotoClient::connect_and_start(
-                &mtp_cfg,
-                &cfg.bot_token,
-                Arc::clone(&store),
-                mtp_tx.clone(),
-            )
-            .await
-            {
-                Ok(c) => Some(c),
-                Err(err) => {
-                    warn!(%err, "Bot MTProto startup failed (falling back to Bot API only)");
-                    None
-                }
-            };
-            let user_mtp = match UserMtprotoClient::connect(
-                &mtp_cfg,
-                Arc::clone(&store),
-                mtp_tx.clone(),
-            )
-            .await
-            {
-                Ok(c) => Some(c),
-                Err(err) => {
-                    warn!(%err, "User MTProto startup failed");
-                    None
-                }
-            };
-            (bot_mtp, user_mtp)
-        }
-        _ => {
-            info!("TG_API_ID / TG_API_HASH not configured; running in Bot API only mode");
-            (None, None)
-        }
-    };
+    let (bot_mtproto, user_mtproto) =
+        match (cfg.tg_api_id, cfg.tg_api_hash.as_ref()) {
+            (Some(api_id), Some(api_hash)) => {
+                let mtp_cfg = MtprotoConfig {
+                    api_id,
+                    api_hash: api_hash.clone(),
+                    proxy_url: cfg.tg_proxy.clone(),
+                    device_model: "wechat2tg-rs".to_string(),
+                    app_version: env!("CARGO_PKG_VERSION").to_string(),
+                    legacy_user_session_dir: cfg.tg_legacy_user_session_dir.clone(),
+                    legacy_bot_session_dir: cfg.tg_legacy_bot_session_dir.clone(),
+                    legacy_user_string_session: cfg.tg_user_string_session.clone(),
+                    legacy_bot_string_session: cfg.tg_bot_string_session.clone(),
+                };
+                let bot_mtp = match BotMtprotoClient::connect_and_start(
+                    &mtp_cfg,
+                    &cfg.bot_token,
+                    Arc::clone(&store),
+                    mtp_tx.clone(),
+                )
+                .await
+                {
+                    Ok(c) => Some(c),
+                    Err(err) => {
+                        warn!(%err, "Bot MTProto startup failed (falling back to Bot API only)");
+                        None
+                    }
+                };
+                let user_mtp =
+                    match UserMtprotoClient::connect(&mtp_cfg, Arc::clone(&store), mtp_tx.clone())
+                        .await
+                    {
+                        Ok(c) => Some(c),
+                        Err(err) => {
+                            warn!(%err, "User MTProto startup failed");
+                            None
+                        }
+                    };
+                (bot_mtp, user_mtp)
+            }
+            _ => {
+                info!("TG_API_ID / TG_API_HASH not configured; running in Bot API only mode");
+                (None, None)
+            }
+        };
 
     // Shared live runtime config so WebUI PATCH /api/config updates Bridge immediately.
     let shared_runtime_cfg = Arc::new(tokio::sync::RwLock::new(bridge_core::BotRuntimeConfig {
@@ -361,7 +386,9 @@ async fn main() -> Result<()> {
             .set_chat_menu_button_webapp(cfg.tg_owner_id, "控制台", mini_url)
             .await
         {
-            Ok(_) => info!(owner = cfg.tg_owner_id, url = %mini_url, "installed Telegram Mini App menu button"),
+            Ok(_) => {
+                info!(owner = cfg.tg_owner_id, url = %mini_url, "installed Telegram Mini App menu button")
+            }
             Err(err) => warn!(%err, "failed to set Telegram Mini App menu button"),
         }
     }
@@ -380,8 +407,9 @@ async fn main() -> Result<()> {
     }
 
     // Coexist mode: mount decoupled WebUI HTTP server alongside Telegram bridge.
-    let webui_state = if cfg.webui_enabled {
+    let webui_state = {
         let tg_port: Arc<dyn TelegramBridgePort> = Arc::new(AttachedTelegramPort {
+            tg: tg.clone(),
             store: Arc::clone(&store),
             bot_token: cfg.bot_token.clone(),
             tg_owner_id: cfg.tg_owner_id,
@@ -403,16 +431,16 @@ async fn main() -> Result<()> {
             cfg.webui_static_dir.clone(),
             Some(tg_port),
         );
-        let bind_addr = cfg.webui_bind;
-        let state_bg = Arc::clone(&state);
-        tokio::spawn(async move {
-            if let Err(err) = bridge_webui::serve(bind_addr, state_bg).await {
-                error!(%err, "WebUI HTTP server exited");
-            }
-        });
+        if cfg.webui_enabled {
+            let bind_addr = cfg.webui_bind;
+            let state_bg = Arc::clone(&state);
+            tokio::spawn(async move {
+                if let Err(err) = bridge_webui::serve(bind_addr, state_bg).await {
+                    error!(%err, "WebUI HTTP server exited");
+                }
+            });
+        }
         Some(state)
-    } else {
-        None
     };
 
     let media = MediaConverter::new(
@@ -498,26 +526,22 @@ async fn main() -> Result<()> {
         loop {
             match tg_bridge.tg.get_updates(offset, 30).await {
                 Ok(updates) => {
+                    // Advance getUpdates only after processing. In particular, a /bind or
+                    // /unbind must take effect before dispatching the next message.
                     for u in updates {
-                        offset = u.update_id + 1;
                         if let Some(msg) = u.message {
-                            let b = Arc::clone(&tg_bridge);
-                            tokio::spawn(async move {
-                                b.handle_telegram_message(msg).await;
-                            });
+                            tg_bridge.handle_telegram_message(msg).await;
                         }
                         if let Some(cb) = u.callback_query {
-                            let b = Arc::clone(&tg_bridge);
-                            tokio::spawn(async move {
-                                b.handle_callback_query(cb).await;
-                            });
+                            tg_bridge.handle_callback_query(cb).await;
                         }
                         if let Some(iq) = u.inline_query {
-                            let b = Arc::clone(&tg_bridge);
-                            tokio::spawn(async move {
-                                b.handle_inline_query(iq).await;
-                            });
+                            tg_bridge.handle_inline_query(iq).await;
                         }
+                        if let Some(reaction) = u.message_reaction {
+                            tg_bridge.handle_sticker_reaction(reaction).await;
+                        }
+                        offset = u.update_id + 1;
                     }
                 }
                 Err(err) => {
@@ -525,6 +549,29 @@ async fn main() -> Result<()> {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
             }
+        }
+    });
+
+    let daily = Arc::clone(&bridge);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            if std::env::var("AUTO_DELETE_OLD_MESSAGES").as_deref() == Ok("true") {
+                let days = std::env::var("MESSAGE_RETENTION_DAYS")
+                    .ok()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(7);
+                if (1..=36500).contains(&days)
+                    && let Err(e) = daily
+                        .store
+                        .prune_history(chrono::Utc::now().timestamp() - days * 86400)
+                        .await
+                {
+                    warn!(%e,"history retention failed");
+                }
+            }
+            daily.sync_saved_moments().await;
+            tokio::time::sleep(Duration::from_secs(86400)).await;
         }
     });
 
@@ -563,15 +610,43 @@ mod tests {
         let encoded_user = "%7B%22id%22%3A817471673%2C%22first_name%22%3A%22Leat%22%7D";
         let init_data = format!("query_id=AAEAA&user={encoded_user}&auth_date={now}&hash={sig}");
 
-        assert!(verify_telegram_webapp_init_data(&init_data, bot_token, owner_id, now + 10));
+        assert!(verify_telegram_webapp_init_data(
+            &init_data,
+            bot_token,
+            owner_id,
+            now + 10
+        ));
         // Wrong owner rejected
-        assert!(!verify_telegram_webapp_init_data(&init_data, bot_token, 999_999, now + 10));
+        assert!(!verify_telegram_webapp_init_data(
+            &init_data,
+            bot_token,
+            999_999,
+            now + 10
+        ));
         // Expired (>5 min) rejected
-        assert!(!verify_telegram_webapp_init_data(&init_data, bot_token, owner_id, now + 301));
+        assert!(!verify_telegram_webapp_init_data(
+            &init_data,
+            bot_token,
+            owner_id,
+            now + 301
+        ));
         // Wrong bot token rejected
-        assert!(!verify_telegram_webapp_init_data(&init_data, "999:wrong", owner_id, now + 10));
+        assert!(!verify_telegram_webapp_init_data(
+            &init_data,
+            "999:wrong",
+            owner_id,
+            now + 10
+        ));
         // Tampered hash rejected
-        let bad = format!("query_id=AAEAA&user={encoded_user}&auth_date={now}&hash={}", "0".repeat(64));
-        assert!(!verify_telegram_webapp_init_data(&bad, bot_token, owner_id, now + 10));
+        let bad = format!(
+            "query_id=AAEAA&user={encoded_user}&auth_date={now}&hash={}",
+            "0".repeat(64)
+        );
+        assert!(!verify_telegram_webapp_init_data(
+            &bad,
+            bot_token,
+            owner_id,
+            now + 10
+        ));
     }
 }

@@ -204,6 +204,14 @@ export const messagesApi = {
 
 const errors: Record<string, string> = {
   networkError: '无法连接服务，请检查网络。',
+  requestPending: '上一条请求正在提交或等待回执。请先查看聊天记录，避免重复发送。',
+  requestAlreadyProcessed: '这条请求已经处理过，请在聊天记录中确认结果。',
+  invalidMessageCombination: '请分开发送文字和附件，引用消息不能同时带附件或艾特。',
+  invalidMentions: '请重新选择群成员。不能同时艾特所有人和个别成员。',
+  revokeAlreadyAttempted: '这条消息已尝试撤回，请先在微信里确认结果。',
+  revokeUnavailable: '缺少微信回执或已超过可撤回时间。',
+  syncUnavailable: '当前消息或会话不支持同步。',
+  syncMediaTooLarge: '附件超过手动同步的 45 MiB 限制，请使用原消息的文件转发。',
   redPacketUnavailable:'红包已失效、原始数据不足或不属于当前微信账号，请在微信查看。',
   redPacketConfirmationExpired:'确认已过期，请重新查看红包后确认。',
   demoReadOnly: '演示模式不支持上传附件或修改服务配置；可以预览示例附件、模拟发送文字。', demoLimit: '本次演示消息已达上限，请重启 dev:webui 重置。',

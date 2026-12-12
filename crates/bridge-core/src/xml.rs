@@ -222,6 +222,7 @@ struct RawRecordItem {
     hash_username: String,
     source_time: String,
     src_create_time: String,
+    nested: String,
     data_desc: String,
     data_title: String,
     link: String,
@@ -234,12 +235,26 @@ struct RawRecordItem {
 
 /// Parses a WeChat `<recordinfo>` XML payload into a clean `ChatRecord`.
 pub fn parse_chat_record(record_xml: &str) -> ChatRecord {
+    let mut items = Vec::new();
+    let mut title = String::new();
+    collect_record(record_xml, &mut items, &mut title, 0);
+    render_items(items, title)
+}
+
+fn collect_record(
+    record_xml: &str,
+    items: &mut Vec<RawRecordItem>,
+    title: &mut String,
+    depth: usize,
+) {
+    if depth > 6 || items.len() >= 1000 {
+        return;
+    }
     let mut reader = Reader::from_str(record_xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut stack: Vec<String> = Vec::new();
-    let mut title = String::new();
-    let mut items: Vec<RawRecordItem> = Vec::new();
+    let mut parents = Vec::new();
     let mut current: Option<RawRecordItem> = None;
 
     loop {
@@ -257,6 +272,9 @@ pub fn parse_chat_record(record_xml: &str) -> ChatRecord {
                             _ => {}
                         }
                     }
+                    if let Some(parent) = current.take() {
+                        parents.push(parent);
+                    }
                     current = Some(item);
                 }
                 stack.push(name);
@@ -266,17 +284,29 @@ pub fn parse_chat_record(record_xml: &str) -> ChatRecord {
                 if name == "dataitem"
                     && let Some(item) = current.take()
                 {
+                    let nested = if item.data_type == 17 {
+                        Some(item.nested.clone())
+                    } else {
+                        None
+                    };
                     items.push(item);
+                    if let Some(inner) = nested.filter(|s| s.contains("<dataitem")) {
+                        collect_record(&inner, items, &mut String::new(), depth + 1);
+                    }
+                    current = parents.pop();
+                    if items.len() >= 1000 {
+                        break;
+                    }
                 }
                 stack.pop();
             }
             Ok(Event::Text(t)) => {
                 let val = t.unescape().unwrap_or_default().into_owned();
-                assign_record_field(&stack, &val, &mut title, current.as_mut());
+                assign_record_field(&stack, &val, title, current.as_mut());
             }
             Ok(Event::CData(c)) => {
                 let val = String::from_utf8_lossy(c.as_ref()).into_owned();
-                assign_record_field(&stack, &val, &mut title, current.as_mut());
+                assign_record_field(&stack, &val, title, current.as_mut());
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
@@ -284,7 +314,9 @@ pub fn parse_chat_record(record_xml: &str) -> ChatRecord {
         }
         buf.clear();
     }
+}
 
+fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
     let mut entries = Vec::with_capacity(items.len());
     let mut attachments = Vec::new();
 
@@ -445,6 +477,7 @@ fn assign_record_field(
             Some("hashusername") => item.hash_username.push_str(val.trim()),
             Some("sourcetime") => item.source_time.push_str(val.trim()),
             Some("srcmsgcreatetime") => item.src_create_time.push_str(val.trim()),
+            Some("recordxml" | "recorditem" | "recordinfo") => item.nested.push_str(val),
             Some("datadesc") => item.data_desc.push_str(val),
             Some("datatitle") => item.data_title.push_str(val),
             Some("link") => item.link.push_str(val.trim()),
@@ -578,4 +611,13 @@ mod tests {
         assert_eq!(rec.attachments.len(), 1);
         assert_eq!(rec.attachments[0].file_name, "2.jpg");
     }
+}
+
+#[test]
+fn nested_records_keep_inner_attachments() {
+    let r = parse_chat_record(
+        r#"<recordinfo><dataitem datatype="17"><recordxml><![CDATA[<recordinfo><dataitem datatype="8"><datatitle>a.pdf</datatitle><cdndataurl>url</cdndataurl><cdndatakey>key</cdndatakey></dataitem></recordinfo>]]></recordxml></dataitem></recordinfo>"#,
+    );
+    assert_eq!(r.entries.len(), 2);
+    assert_eq!(r.attachments.len(), 1);
 }

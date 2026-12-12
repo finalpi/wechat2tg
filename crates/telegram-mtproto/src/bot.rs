@@ -105,9 +105,9 @@ impl BotMtprotoClient {
             loop {
                 match stream.next().await {
                     Ok(Update::MessageDeleted(del)) => {
-                        let chat_id = del
-                            .channel_id()
-                            .and_then(|cid| PeerId::channel(cid).and_then(|p| p.bot_api_dialog_id()));
+                        let chat_id = del.channel_id().and_then(|cid| {
+                            PeerId::channel(cid).and_then(|p| p.bot_api_dialog_id())
+                        });
                         let ids = del.into_messages();
                         if !ids.is_empty() {
                             let _ = event_tx
@@ -174,6 +174,50 @@ impl BotMtprotoClient {
             .bytes)
     }
 
+    pub async fn download_doc_to(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        path: &std::path::Path,
+        expected: u64,
+    ) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let peer = self.resolve_peer_ref(chat_id).await?;
+        let msg = self
+            .client
+            .get_messages_by_id(peer, &[message_id])
+            .await?
+            .into_iter()
+            .flatten()
+            .next()
+            .context("missing Telegram document")?;
+        match &msg.raw {
+            tl::enums::Message::Message(raw)
+                if !raw.noforwards
+                    && matches!(&raw.media,Some(tl::enums::MessageMedia::Document(d)) if d.ttl_seconds.is_none()) =>
+            {
+                ()
+            }
+            _ => bail!("protected or unavailable file"),
+        }
+        let media = msg.media().context("missing document")?;
+        let mut file = tokio::fs::File::create_new(path).await?;
+        let mut chunks = self.client.iter_download(&media);
+        let mut len = 0;
+        while let Some(chunk) = chunks.next().await? {
+            len += chunk.len() as u64;
+            if len > expected || len > 1024 * 1024 * 1024 {
+                bail!("invalid file length");
+            }
+            file.write_all(&chunk).await?;
+        }
+        if len != expected {
+            bail!("truncated Telegram file");
+        }
+        file.flush().await?;
+        Ok(())
+    }
+
     /// Downloads media + metadata (`mime_type`, `file_name`, `is_photo`, `is_animated`)
     /// from `(chat_id, message_id)` via Bot MTProto, respecting `noforwards` and TTL guards.
     pub async fn fetch_message_media_with_meta(
@@ -181,6 +225,27 @@ impl BotMtprotoClient {
         chat_id: i64,
         message_id: i32,
     ) -> Result<DownloadedMtprotoMedia> {
+        Ok(self.fetch_checked_media(chat_id, message_id, None).await?.0)
+    }
+
+    pub async fn historical_sticker(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        owner: i64,
+    ) -> Result<(Vec<u8>, Option<i64>)> {
+        let (media, topic) = self
+            .fetch_checked_media(chat_id, message_id, Some(owner))
+            .await?;
+        Ok((media.bytes, topic))
+    }
+
+    async fn fetch_checked_media(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        sticker_owner: Option<i64>,
+    ) -> Result<(DownloadedMtprotoMedia, Option<i64>)> {
         let peer = self.resolve_peer_ref(chat_id).await?;
         let msgs = self
             .client
@@ -193,6 +258,25 @@ impl BotMtprotoClient {
             .next()
             .with_context(|| format!("MTProto message {chat_id}/{message_id} not found"))?;
 
+        let mut topic = None;
+        if let Some(owner) = sticker_owner {
+            if owner <= 0
+                || msg.id() != message_id
+                || msg.peer_id().bot_api_dialog_id() != Some(chat_id)
+                || !msg
+                    .sender_id()
+                    .and_then(|id| id.bot_api_dialog_id())
+                    .is_some_and(|id| id == owner || id == self.bot_id)
+            {
+                bail!("untrusted historical media");
+            }
+            if let tl::enums::Message::Message(raw) = &msg.raw
+                && let Some(tl::enums::MessageReplyHeader::Header(hdr)) = &raw.reply_to
+                && hdr.forum_topic
+            {
+                topic = hdr.reply_to_top_id.or(hdr.reply_to_msg_id).map(i64::from);
+            }
+        }
         let (is_photo, is_animated, mime_type, file_name) = match &msg.raw {
             tl::enums::Message::Message(raw) => {
                 if raw.noforwards {
@@ -234,6 +318,16 @@ impl BotMtprotoClient {
             _ => (false, false, None, None),
         };
 
+        if sticker_owner.is_some()
+            && !is_photo
+            && !is_animated
+            && !matches!(
+                mime_type.as_deref(),
+                Some("image/jpeg" | "image/png" | "image/webp" | "image/gif" | "video/webm")
+            )
+        {
+            bail!("not a sticker");
+        }
         let media = msg
             .media()
             .with_context(|| format!("MTProto message {chat_id}/{message_id} has no media"))?;
@@ -245,16 +339,27 @@ impl BotMtprotoClient {
             .await
             .map_err(|e| anyhow!("MTProto download chunk failed: {e}"))?
         {
+            if sticker_owner.is_some() && bytes.len() + chunk.len() > 20 * 1024 * 1024 {
+                bail!("sticker too large");
+            }
             bytes.extend_from_slice(&chunk);
         }
-        debug!(chat_id, message_id, size = bytes.len(), "downloaded media via Bot MTProto");
-        Ok(DownloadedMtprotoMedia {
-            bytes,
-            file_name,
-            mime_type,
-            is_photo,
-            is_animated,
-        })
+        debug!(
+            chat_id,
+            message_id,
+            size = bytes.len(),
+            "downloaded media via Bot MTProto"
+        );
+        Ok((
+            DownloadedMtprotoMedia {
+                bytes,
+                file_name,
+                mime_type,
+                is_photo,
+                is_animated,
+            },
+            topic,
+        ))
     }
 
     /// Uploads and sends a large file (up to 2 GiB) via Bot MTProto, supporting Forum topics and reply threads.
@@ -269,8 +374,33 @@ impl BotMtprotoClient {
         caption_html: Option<&str>,
         as_photo: bool,
     ) -> Result<i32> {
-        let peer = self.resolve_peer_ref(chat_id).await?;
         let size = bytes.len();
+        self.send_large_stream(
+            chat_id,
+            topic_id,
+            reply_to_msg_id,
+            file_name,
+            Cursor::new(bytes),
+            size,
+            caption_html,
+            as_photo,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_large_stream<S: tokio::io::AsyncRead + Unpin>(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i32>,
+        reply_to_msg_id: Option<i32>,
+        file_name: &str,
+        mut cursor: S,
+        size: usize,
+        caption_html: Option<&str>,
+        as_photo: bool,
+    ) -> Result<i32> {
+        let peer = self.resolve_peer_ref(chat_id).await?;
         let safe_name = file_name
             .rsplit(['/', '\\'])
             .next()
@@ -278,7 +408,6 @@ impl BotMtprotoClient {
             .unwrap_or("file.bin")
             .to_string();
 
-        let mut cursor = Cursor::new(bytes);
         let uploaded = self
             .client
             .upload_stream(&mut cursor, size, safe_name.clone())

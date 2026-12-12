@@ -1,0 +1,260 @@
+use crate::bridge::Bridge;
+use anyhow::{Context, Result, ensure};
+use std::time::Duration;
+use telegram::{SendOptions, TgCallbackQuery};
+
+// Pad's Finder protocol uses ISAAC-64 with the first seed word set and
+// consumes the result block backwards, in big-endian order.
+fn decode_prefix(bytes: &mut [u8], key: u64) {
+    if key == 0 {
+        return;
+    }
+    fn mix(state: &mut [u64; 8]) {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        a = a.wrapping_sub(e);
+        f ^= h >> 9;
+        h = h.wrapping_add(a);
+        b = b.wrapping_sub(f);
+        g ^= a << 9;
+        a = a.wrapping_add(b);
+        c = c.wrapping_sub(g);
+        h ^= b >> 23;
+        b = b.wrapping_add(c);
+        d = d.wrapping_sub(h);
+        a ^= c << 15;
+        c = c.wrapping_add(d);
+        e = e.wrapping_sub(a);
+        b ^= d >> 14;
+        d = d.wrapping_add(e);
+        f = f.wrapping_sub(b);
+        c ^= e << 20;
+        e = e.wrapping_add(f);
+        g = g.wrapping_sub(c);
+        d ^= f >> 17;
+        f = f.wrapping_add(g);
+        h = h.wrapping_sub(d);
+        e ^= g << 14;
+        g = g.wrapping_add(h);
+        *state = [a, b, c, d, e, f, g, h];
+    }
+    let mut m = [0u64; 256];
+    m[0] = key;
+    let mut state = [0x9e3779b97f4a7c13u64; 8];
+    for _ in 0..4 {
+        mix(&mut state);
+    }
+    for _ in 0..2 {
+        for row in m.chunks_exact_mut(8) {
+            for (s, value) in state.iter_mut().zip(row.iter()) {
+                *s = s.wrapping_add(*value);
+            }
+            mix(&mut state);
+            row.copy_from_slice(&state);
+        }
+    }
+    let (mut a, mut b) = (0u64, 0u64);
+    for (index, block) in bytes.chunks_mut(2048).take(64).enumerate() {
+        b = b.wrapping_add(index as u64 + 1);
+        let mut result = [0u64; 256];
+        for i in 0..256 {
+            a = match i % 4 {
+                0 => !(a ^ (a << 21)),
+                1 => a ^ (a >> 5),
+                2 => a ^ (a << 12),
+                _ => a ^ (a >> 33),
+            };
+            a = a.wrapping_add(m[(i + 128) & 255]);
+            let x = m[i];
+            let y = m[((x >> 3) & 255) as usize].wrapping_add(a).wrapping_add(b);
+            m[i] = y;
+            b = m[((y >> 11) & 255) as usize].wrapping_add(x);
+            result[i] = b;
+        }
+        for (slice, word) in block.chunks_mut(8).zip(result.iter().rev()) {
+            for (byte, mask) in slice.iter_mut().zip(word.to_be_bytes()) {
+                *byte ^= mask;
+            }
+        }
+    }
+}
+
+impl Bridge {
+    pub(crate) async fn record_attachment(
+        &self,
+        cb: &TgCallbackQuery,
+        row_id: i64,
+        n: usize,
+    ) -> Result<()> {
+        let msg = cb.message.as_ref().context("missing callback")?;
+        let row = self
+            .store
+            .get_inbox_message(row_id)
+            .await?
+            .context("missing message")?;
+        let binding = self
+            .store
+            .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+            .await?
+            .context("unbound")?;
+        ensure!(binding.enabled && binding.wxid == row.wxid, "stale binding");
+        let source: serde_json::Value =
+            serde_json::from_str(row.source.as_deref().context("missing source")?)?;
+        let app = bridge_core::parse_app_msg(source["xml"].as_str().unwrap_or_default())
+            .context("missing record")?;
+        let record = bridge_core::parse_chat_record(&app.record_item);
+        let att = record.attachments.get(n).context("missing attachment")?;
+        ensure!(att.data_len <= 45 * 1024 * 1024, "attachment too large");
+        let wxid = self.active_wxid().await.context("offline")?;
+        let _ = self
+            .tg
+            .answer_callback_query(&cb.id, Some("正在下载附件…"), false)
+            .await;
+        let kind = match att.kind.as_str() {
+            "image" => 2,
+            "video" => 4,
+            _ => 8,
+        };
+        let bytes = self
+            .wx
+            .cdn_download_record_item(
+                &wxid,
+                kind,
+                &att.cdn_key,
+                &att.cdn_url,
+                &att.data_id,
+                att.data_len,
+                &att.full_md5,
+            )
+            .await?;
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= 45 * 1024 * 1024,
+            "invalid length"
+        );
+        self.tg
+            .send_document(
+                msg.chat.id,
+                &att.file_name,
+                bytes,
+                None,
+                &SendOptions {
+                    topic_id: msg.message_thread_id,
+                    reply_to_message_id: Some(msg.message_id),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(())
+    }
+    pub(crate) async fn channel_download(&self, cb: &TgCallbackQuery, row_id: i64) -> Result<()> {
+        let msg = cb.message.as_ref().context("missing callback chat")?;
+        let row = self
+            .store
+            .get_inbox_message(row_id)
+            .await?
+            .context("missing channel")?;
+        let binding = self
+            .store
+            .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+            .await?
+            .context("unbound")?;
+        ensure!(binding.enabled && binding.wxid == row.wxid, "stale binding");
+        let data: serde_json::Value =
+            serde_json::from_str(row.source.as_deref().context("missing source")?)?;
+        let feed = bridge_core::parse_channels_xml(data["xml"].as_str().unwrap_or_default())
+            .context("missing XML")?;
+        ensure!(!feed.object_id.is_empty(), "missing object");
+        let wxid = self.active_wxid().await.context("offline")?;
+        let _ = self
+            .tg
+            .answer_callback_query(&cb.id, Some("正在解析视频号…"), false)
+            .await;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        let detail:serde_json::Value=http.post(format!("{}/Finder/GetCommentDetail",self.cfg.wx_server_url.trim_end_matches('/')))
+            .json(&serde_json::json!({"Wxid":wxid,"ObjectId":feed.object_id,"ObjectNonceId":feed.object_nonce_id}))
+            .send().await?.error_for_status()?.json().await?;
+        let media = &detail["Data"]["media"][0];
+        let mut link = media["url"].as_str().context("missing URL")?.to_owned();
+        if let Some(token) = media["urlToken"]
+            .as_str()
+            .filter(|v| !v.is_empty() && !link.contains(*v))
+        {
+            link.push(if link.contains('?') { '&' } else { '?' });
+            link.push_str(token.trim_start_matches(['?', '&']));
+        }
+        let url = reqwest::Url::parse(&link)?;
+        let host = url.host_str().unwrap_or_default();
+        ensure!(
+            matches!(url.scheme(), "https" | "http")
+                && ["qq.com", "qpic.cn", "qlogo.cn", "wechat.com"]
+                    .iter()
+                    .any(|h| host == *h || host.ends_with(&format!(".{h}"))),
+            "invalid media host"
+        );
+        let mut resp = http.get(url).send().await?.error_for_status()?;
+        let mut bytes = Vec::new();
+        let max = if self.bot_mtproto.is_some() { 512 } else { 45 } * 1024 * 1024;
+        while let Some(chunk) = resp.chunk().await? {
+            ensure!(bytes.len() + chunk.len() <= max, "video too large");
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.get(4..8) != Some(b"ftyp") {
+            let key = media["decodeKey"]
+                .as_u64()
+                .or_else(|| media["decodeKey"].as_str()?.parse().ok())
+                .context("missing decode key")?;
+            decode_prefix(&mut bytes, key);
+        }
+        ensure!(bytes.get(4..8) == Some(b"ftyp"), "invalid MP4");
+        let opts = SendOptions {
+            topic_id: msg.message_thread_id,
+            reply_to_message_id: Some(msg.message_id),
+            ..Default::default()
+        };
+        if bytes.len() > 45 * 1024 * 1024 {
+            self.bot_mtproto
+                .as_ref()
+                .context("MTProto offline")?
+                .send_large_file(
+                    msg.chat.id,
+                    msg.message_thread_id.map(|id| id as i32),
+                    Some(msg.message_id as i32),
+                    "channels.mp4",
+                    bytes,
+                    None,
+                    false,
+                )
+                .await?;
+        } else {
+            self.tg
+                .send_video(
+                    msg.chat.id,
+                    "channels.mp4",
+                    bytes,
+                    media["videoPlayLen"].as_u64().map(|n| n as u32),
+                    None,
+                    &opts,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn matches_v6_finder_vector() {
+        let mut bytes = vec![0; 131073];
+        bytes[..16].copy_from_slice(&0x65acb03a52ca15150d24905212201af4u128.to_be_bytes());
+        decode_prefix(&mut bytes, 1274370112);
+        assert_eq!(
+            &bytes[..16],
+            &0x000000206674797069736f6d00000200u128.to_be_bytes()
+        );
+        assert_eq!(bytes[131072], 0);
+    }
+}

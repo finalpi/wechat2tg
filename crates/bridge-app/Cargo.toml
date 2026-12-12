@@ -19,6 +19,10 @@ bridge-storage = { path = "../bridge-storage" }
 bridge-webui = { path = "../bridge-webui" }
 chrono.workspace = true
 dotenvy.workspace = true
+image.workspace = true
+rqrr = "0.10"
+rumqttc = { version = "0.25.1", default-features = false, features = ["use-rustls-no-provider"] }
+rustls-native-certs = "0.8"
 reqwest.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

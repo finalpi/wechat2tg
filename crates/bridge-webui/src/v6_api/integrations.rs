@@ -1,0 +1,485 @@
+use super::*;
+use crate::constant_time_eq;
+
+async fn as_json(resp: Response) -> Result<Value, String> {
+    let ok = resp.status().is_success();
+    let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
+        .await
+        .map_err(|_| "responseTooLarge")?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "invalidResponse")?;
+    if ok {
+        Ok(v)
+    } else {
+        Err(v["error"].as_str().unwrap_or("operationFailed").to_string())
+    }
+}
+
+pub(crate) async fn legacy_send(
+    state: &WebUiState,
+    wx_id: String,
+    text: String,
+    at: String,
+    request_id: Option<String>,
+) -> Response {
+    let result = submit(
+        state,
+        V6SendMessageBody {
+            wx_id,
+            text: Some(text),
+            at,
+            request_id,
+            ..Default::default()
+        },
+    )
+    .await;
+    if !result.status().is_success() {
+        return result;
+    }
+    match as_json(result).await {
+        Ok(v) => {
+            let Some(id) = v["id"].as_i64() else {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "invalidResult");
+            };
+            match state.store.get_inbox_message(id).await {
+                Ok(Some(m)) => {
+                    Json(json!({"ok":v["status"]=="submitted","message":m})).into_response()
+                }
+                _ => error(StatusCode::INTERNAL_SERVER_ERROR, "messageMissing"),
+            }
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "invalidResult"),
+    }
+}
+
+pub(crate) struct Center(pub(crate) Arc<WebUiState>);
+#[async_trait::async_trait]
+impl bridge_mcp::MessageCenter for Center {
+    async fn invoke(&self, name: &str, args: &Value) -> Result<Value, String> {
+        let s = &self.0;
+        let wx = args
+            .get("wxId")
+            .or_else(|| args.get("wxid"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let query = args["query"].as_str().map(str::to_owned);
+        let offset = args["offset"].as_u64().unwrap_or(0).min(10000) as usize;
+        let limit = args["limit"].as_i64().unwrap_or(50).clamp(1, 100);
+        let msg_id = || {
+            args["messageId"]
+                .as_i64()
+                .filter(|id| *id > 0)
+                .ok_or("invalidMessageId")
+        };
+        let req_id = || {
+            args["requestId"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty() && id.len() <= 128)
+                .ok_or("invalidRequestId")
+        };
+        // The MCP transport has already authenticated this call and checked tool scope.
+        // Pass only the server's credential into the existing typed endpoint handlers.
+        let auth = || {
+            Query(TokenOnly {
+                token: s.auth_token.clone(),
+            })
+        };
+        let st = || State(s.clone());
+        let h = HeaderMap::new();
+        match name {
+            "wechat_status" => {
+                let mut v = as_json(handle_messages_status(st(), h, auth()).await).await?;
+                v["logged_in"] = v["wechatOnline"].clone();
+                v["wxid"] = v["wechat"]["wxid"].clone();
+                v["nickname"] = v["wechat"]["nickname"].clone();
+                Ok(v)
+            }
+            "wechat_search_contacts" | "wechat_list_conversations" => {
+                let recent = name == "wechat_list_conversations";
+                let kind = if recent {
+                    Some("recent".into())
+                } else {
+                    args["kind"].as_str().map(str::to_owned)
+                };
+                let mut page = as_json(
+                    handle_v6_contacts(
+                        st(),
+                        h,
+                        Query(V6ContactsQuery {
+                            q: query,
+                            kind,
+                            offset: Some(offset),
+                            limit: Some(limit as usize),
+                            token: s.auth_token.clone(),
+                        }),
+                    )
+                    .await,
+                )
+                .await?;
+                page["offset"] =
+                    json!(offset + page["contacts"].as_array().map(Vec::len).unwrap_or(0));
+                if recent {
+                    page["conversations"] = page["contacts"].take();
+                }
+                Ok(page)
+            }
+            "wechat_get_group_members" if wx.ends_with("@chatroom") => {
+                let mut page = as_json(
+                    handle_group_members(
+                        st(),
+                        h,
+                        Query(MembersQuery {
+                            wx_id: wx.into(),
+                            q: query,
+                            offset: Some(offset),
+                            refresh: args["refresh"].as_bool(),
+                            token: s.auth_token.clone(),
+                        }),
+                    )
+                    .await,
+                )
+                .await?;
+                page["offset"] =
+                    json!(offset + page["members"].as_array().map(Vec::len).unwrap_or(0));
+                Ok(page)
+            }
+            "wechat_read_messages" if !wx.is_empty() => {
+                as_json(
+                    handle_v6_messages_get(
+                        st(),
+                        h,
+                        Query(V6MessagesQuery {
+                            wx_id: Some(wx.into()),
+                            before: args["before"].as_i64(),
+                            limit: Some(limit),
+                            q: query,
+                            token: s.auth_token.clone(),
+                        }),
+                    )
+                    .await,
+                )
+                .await
+            }
+            "wechat_get_new_messages" => {
+                let max = s.store.latest_inbox_id().await.map_err(|_| "readFailed")?;
+                let mut cursor = match args.get("cursor") {
+                    None => max,
+                    Some(n) => n
+                        .as_i64()
+                        .filter(|n| *n >= 0 && *n <= max)
+                        .ok_or("invalidCursor")?,
+                };
+                let mut messages = Vec::new();
+                let mut next = max;
+                'pages: while cursor < max {
+                    let rows = s
+                        .store
+                        .list_inbox_after(cursor, 200)
+                        .await
+                        .map_err(|_| "readFailed")?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    for m in rows {
+                        if m.id > max {
+                            break 'pages;
+                        }
+                        cursor = m.id;
+                        if m.direction != "incoming" || (!wx.is_empty() && m.wxid != wx) {
+                            continue;
+                        }
+                        if messages.len() == limit as usize {
+                            next = cursor - 1;
+                            break 'pages;
+                        }
+                        messages.push(inbox_to_chat_message(m));
+                    }
+                }
+                Ok(json!({"messages":messages,"cursor":next,"hasMore":next<max}))
+            }
+            "wechat_get_send_status" => {
+                let row = s
+                    .store
+                    .find_inbox_by_request(req_id()?)
+                    .await
+                    .map_err(|_| "readFailed")?
+                    .filter(|m| m.hidden == 0)
+                    .ok_or("messageMissing")?;
+                Ok(inbox_to_chat_message(row))
+            }
+            "wechat_send_text" | "wechat_send_media" => {
+                let mut req: V6SendMessageBody =
+                    serde_json::from_value(args.clone()).map_err(|_| "invalidRequest")?;
+                if name == "wechat_send_media" && req.attachment_id.is_none()
+                    || name == "wechat_send_text" && req.attachment_id.is_some()
+                {
+                    return Err("invalidRequest".into());
+                }
+                // v6 clients always provide requestId. Older Rust clients used
+                // lowercase wxid and had no request ID field.
+                if args.get("wxid").is_none() || req.request_id.is_some() {
+                    req.request_id = Some(req_id()?.into());
+                }
+                let mut v = as_json(submit(s, req).await).await?;
+                v["ok"] = json!(v["status"] == "submitted");
+                v["wxid"] = json!(wx);
+                v["new_msg_id"] = v["remoteId"].clone();
+                Ok(v)
+            }
+            "wechat_revoke_message" if args["confirm"] == true => {
+                req_id()?;
+                as_json(handle_message_revoke(st(), h, AxumPath(msg_id()?), auth()).await).await
+            }
+
+            "wechat_download_attachment" => {
+                let id = AxumPath(msg_id()?);
+                let mut value = match (args["path"].as_str(), args["itemId"].as_str()) {
+                    (None, None) => {
+                        as_json(handle_media_message(st(), h, id, auth()).await).await?
+                    }
+                    (Some(path), Some(item)) if path == "root" => {
+                        as_json(
+                            handle_media_transcript(
+                                st(),
+                                h,
+                                id,
+                                Query(TranscriptMediaQuery {
+                                    path: Some(path.into()),
+                                    id: item.into(),
+                                    token: s.auth_token.clone(),
+                                }),
+                            )
+                            .await,
+                        )
+                        .await?
+                    }
+                    _ => return Err("invalidTranscriptReference".into()),
+                };
+                value["downloadPath"] = json!(format!(
+                    "/mcp/media/{}",
+                    value["id"].as_str().ok_or("mediaMissing")?
+                ));
+                Ok(value)
+            }
+            _ => Err("invalidRequest".into()),
+        }
+    }
+    async fn upload(
+        &self,
+        name: Option<String>,
+        kind: Option<String>,
+        body: axum::body::Bytes,
+    ) -> Response {
+        handle_media_upload(
+            State(self.0.clone()),
+            HeaderMap::new(),
+            Query(UploadMediaQuery {
+                name,
+                kind,
+                token: self.0.auth_token.clone(),
+            }),
+            body,
+        )
+        .await
+    }
+    async fn media(&self, id: String) -> Response {
+        if uuid::Uuid::parse_str(&id).is_err()
+            && !(id.starts_with("tr-")
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        handle_media_by_id(
+            State(self.0.clone()),
+            HeaderMap::new(),
+            AxumPath(id),
+            Query(TokenOnly {
+                token: self.0.auth_token.clone(),
+            }),
+        )
+        .await
+    }
+}
+
+pub(super) async fn open_auth(s: &WebUiState, h: &HeaderMap) -> Result<(), Response> {
+    let key = h
+        .get("x-api-key")
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| {
+            h.get(header::AUTHORIZATION)
+                .and_then(|h| h.to_str().ok()?.strip_prefix("Bearer "))
+        })
+        .unwrap_or("")
+        .trim();
+    let expected = std::env::var("OPEN_API_KEY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or(s.store.get_app_setting("open-api-key").await.ok().flatten());
+    if key.len() >= 16
+        && [expected.as_deref(), s.auth_token.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|k| constant_time_eq(k.as_bytes(), key.as_bytes()))
+    {
+        Ok(())
+    } else {
+        Err(error(StatusCode::UNAUTHORIZED, "unauthorized"))
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Official {
+    q: String,
+    username: String,
+    name: String,
+    limit: Option<i64>,
+    after_id: i64,
+    since: i64,
+    direction: String,
+    message: String,
+    request_id: Option<String>,
+    wait_reply_ms: u64,
+}
+fn is_official(c: &bridge_core::Contact) -> bool {
+    !c.wxid.ends_with("@openim")
+        && bridge_core::is_official_verify_flag(c.verify_flag) == Some(true)
+}
+async fn resolve(s: &WebUiState, q: &Official) -> Result<bridge_core::Contact, Response> {
+    if !q.username.trim().is_empty() {
+        return s
+            .store
+            .get_contact(q.username.trim())
+            .await
+            .map_err(internal_err)?
+            .filter(is_official)
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "officialNotFound"));
+    }
+    let name = q.name.trim();
+    if name.is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "invalidRequest"));
+    }
+    let mut matches = s
+        .store
+        .list_contacts(Some(name), 10001)
+        .await
+        .map_err(internal_err)?
+        .into_iter()
+        .filter(|c| is_official(c) && (c.nickname == name || c.display_name() == name));
+    let c = matches
+        .next()
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "officialNotFound"))?;
+    if matches.next().is_some() {
+        return Err(error(StatusCode::CONFLICT, "ambiguousAccount"));
+    }
+    Ok(c)
+}
+pub(super) async fn open_accounts(
+    State(s): State<Arc<WebUiState>>,
+    h: HeaderMap,
+    Query(q): Query<Official>,
+) -> Result<Json<Value>, Response> {
+    open_auth(&s, &h).await?;
+    let limit = q.limit.unwrap_or(20);
+    if q.q.chars().count() > 100 || !(1..=100).contains(&limit) {
+        return Err(error(StatusCode::BAD_REQUEST, "invalidRequest"));
+    }
+    let accounts=s.store.list_contacts(Some(q.q.trim()),10000).await.map_err(internal_err)?.into_iter().filter(is_official)
+        .take(limit as usize).map(|c|json!({"username":c.wxid,"name":c.display_name(),"nickname":c.nickname,"alias":c.alias})).collect::<Vec<_>>();
+    Ok(Json(
+        json!({"ok":true,"total":accounts.len(),"accounts":accounts}),
+    ))
+}
+async fn messages(s: &WebUiState, wx: &str, q: &Official) -> Result<Vec<Value>, Response> {
+    let dir = match q.direction.as_str() {
+        "" | "all" => None,
+        "in" | "incoming" => Some("in"),
+        "out" | "outgoing" => Some("out"),
+        _ => return Err(error(StatusCode::BAD_REQUEST, "invalidRequest")),
+    };
+    if q.since < 0 || q.after_id < 0 {
+        return Err(error(StatusCode::BAD_REQUEST, "invalidRequest"));
+    }
+    let mut rows = vec![];
+    for m in s
+        .store
+        .list_inbox_messages(wx, None, 200)
+        .await
+        .map_err(internal_err)?
+    {
+        let d = if m.direction == "incoming" {
+            "in"
+        } else {
+            "out"
+        };
+        if m.id > q.after_id && m.timestamp >= q.since && dir.is_none_or(|v| v == d) {
+            rows.push(json!({"direction":d,"id":m.id,"type":m.msg_type,"text":m.body,"timestamp":m.timestamp,"newMsgId":m.remote_id}));
+        }
+    }
+    rows.drain(
+        ..rows
+            .len()
+            .saturating_sub(q.limit.unwrap_or(20).clamp(1, 50) as usize),
+    );
+    Ok(rows)
+}
+pub(super) async fn open_messages(
+    State(s): State<Arc<WebUiState>>,
+    h: HeaderMap,
+    Query(q): Query<Official>,
+) -> Result<Json<Value>, Response> {
+    open_auth(&s, &h).await?;
+    let c = resolve(&s, &q).await?;
+    let rows = messages(&s, &c.wxid, &q).await?;
+    Ok(Json(
+        json!({"ok":true,"username":c.wxid,"name":c.display_name(),"messages":rows}),
+    ))
+}
+pub(super) async fn open_send(
+    State(s): State<Arc<WebUiState>>,
+    h: HeaderMap,
+    Json(q): Json<Official>,
+) -> Result<Json<Value>, Response> {
+    open_auth(&s, &h).await?;
+    let c = resolve(&s, &q).await?;
+    let after_id = s.store.latest_inbox_id().await.map_err(internal_err)?;
+    let resp = submit(
+        &s,
+        V6SendMessageBody {
+            wx_id: c.wxid.clone(),
+            request_id: q.request_id,
+            text: Some(q.message.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    if !resp.status().is_success() {
+        return Err(resp);
+    }
+    let result = as_json(resp)
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "invalidResult"))?;
+    let confirmed = result["status"] == "submitted";
+    let mut replies = vec![];
+    let end =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(q.wait_reply_ms.min(30000));
+    while confirmed && replies.is_empty() && tokio::time::Instant::now() < end {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        replies = messages(
+            &s,
+            &c.wxid,
+            &Official {
+                after_id,
+                direction: "in".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+    }
+    Ok(Json(
+        json!({"ok":confirmed,"username":c.wxid,"name":c.display_name(),"message":q.message,"requestId":result["requestId"],"status":result["status"],"sent":confirmed,"newMsgId":result["remoteId"],"replies":replies}),
+    ))
+}

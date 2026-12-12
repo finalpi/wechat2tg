@@ -11,3 +11,5 @@ qrcode.workspace = true
 silk-codec.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+rasterlottie = { version = "0.3", default-features = false }
+flate2 = "1"

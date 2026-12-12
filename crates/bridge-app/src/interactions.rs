@@ -2,7 +2,7 @@ use bridge_core::{
     BotRuntimeConfig, build_rich_status_card_html, escape_html,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use telegram::{BotCommand, InlineButton, InlineKeyboardMarkup};
 
 #[derive(Debug, Clone)]
@@ -50,19 +50,11 @@ pub enum PendingCallbackAction {
         scene: i32,
         nickname: String,
     },
-    MentionSelect {
-        chat_id: i64,
-        topic_id: Option<i64>,
-        #[allow(dead_code)]
-        wx_room_id: String,
-        members: Vec<(String, String)>, // (wxid, display_name)
-        selected: HashSet<usize>,
-        notify_all: bool,
-    },
 }
 
 #[derive(Debug, Clone)]
 pub struct PendingMentionSend {
+    pub room_wxid: String,
     pub at_wxids: Vec<String>,
     pub at_labels: Vec<String>,
 }
@@ -219,6 +211,8 @@ impl Default for BlacklistViewState {
 
 #[derive(Default)]
 pub struct InteractionStore {
+    pub command_prompts: HashMap<(i64, Option<i64>), crate::commands::extra::CommandPrompt>,
+    pub command_cards: HashMap<String, crate::commands::extra::CommandCard>,
     pub callbacks: HashMap<String, PendingCallbackAction>,
     pub pending_mentions: HashMap<(i64, Option<i64>), PendingMentionSend>,
     pub pending_prompts: HashMap<(i64, Option<i64>), PendingTextPrompt>,
@@ -479,6 +473,7 @@ const V6_COMMAND_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("forward", "设置是否将其他 Telegram 群成员的消息转发到微信"),
             ("revoke", "撤回消息"),
             ("location", "回复旧位置卡片，恢复可转发的地点"),
+            ("collect", "回复图片或表情，收藏到 Telegram 贴纸包"),
         ],
     ),
     (
@@ -588,23 +583,25 @@ pub fn render_settings_card(cfg: &BotRuntimeConfig) -> (String, String, InlineKe
 
     let enabled = entries.iter().filter(|(_, _, on)| *on).count();
     let total = entries.len();
-    let summary = format!("已开启 {enabled} / {total} 项 · 点击开关即时生效");
+    let en = cfg.language.starts_with("en");
+    let summary = if en { format!("{enabled} / {total} enabled · Tap to change") } else { format!("已开启 {enabled} / {total} 项 · 点击开关即时生效") };
 
     let mut cells: Vec<InlineButton> = entries
         .iter()
         .map(|(key, short_label, on)| {
             let mark = if *on { "✓ " } else { "○ " };
-            InlineButton::callback(format!("{mark}{short_label}"), format!("st:{key}"))
+            let label = if en { crate::commands::welcome::english(key) } else { *short_label };
+            InlineButton::callback(format!("{mark}{label}"), format!("st:{key}"))
         })
         .collect();
 
     let lang_label = if cfg.language.starts_with("en") {
-        "语言 · English"
+        "Language · English"
     } else {
         "语言 · 中文"
     };
     let lang_btn = InlineButton::callback(lang_label, "lang:switch");
-    let done_btn = InlineButton::callback("完成", "st:close").with_style("primary");
+    let done_btn = InlineButton::callback(if en { "Done" } else { "完成" }, "st:close").with_style("primary");
 
     let mut rows: Vec<Vec<InlineButton>> = Vec::new();
     if cells.len().is_multiple_of(2) {
@@ -620,8 +617,9 @@ pub fn render_settings_card(cfg: &BotRuntimeConfig) -> (String, String, InlineKe
         rows.push(vec![done_btn]);
     }
 
-    let html = format!("<b>程序设置</b>\n{}", escape_html(&summary));
-    let rich_html = format!("<h4><b>程序设置</b></h4>\n<footer>{}</footer>", escape_html(&summary));
+    let title = if en { "Settings" } else { "程序设置" };
+    let html = format!("<b>{title}</b>\n{}", escape_html(&summary));
+    let rich_html = format!("<h4><b>{title}</b></h4>\n<footer>{}</footer>", escape_html(&summary));
     (html, rich_html, InlineKeyboardMarkup { rows })
 }
 
@@ -734,61 +732,4 @@ pub fn render_forward_status_card(
     )
     .with_style(if is_forward_others { "danger" } else { "primary" });
     (html, rich_html, InlineKeyboardMarkup::single_row(vec![btn]))
-}
-
-pub fn render_mention_keyboard(
-    token: &str,
-    members: &[(String, String)],
-    selected: &HashSet<usize>,
-    notify_all: bool,
-) -> (String, InlineKeyboardMarkup) {
-    let mut rows: Vec<Vec<InlineButton>> = Vec::new();
-    let all_label = if notify_all { "✓ 所有人" } else { "所有人" };
-    rows.push(vec![InlineButton::callback(
-        all_label,
-        format!("ata:{token}"),
-    )]);
-
-    let mut row = Vec::new();
-    for (idx, (_, name)) in members.iter().take(24).enumerate() {
-        let label = if selected.contains(&idx) {
-            format!("✓ {name}")
-        } else {
-            name.clone()
-        };
-        row.push(InlineButton::callback(label, format!("atm:{token}:{idx}")));
-        if row.len() == 2 {
-            rows.push(std::mem::take(&mut row));
-        }
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-
-    let count = if notify_all { 1 } else { selected.len() };
-    let mut footer = Vec::new();
-    if count > 0 {
-        footer.push(
-            InlineButton::callback(
-                format!("➡️ 下一步（已选 {count} 人）"),
-                format!("atg:{token}"),
-            )
-            .with_style("primary"),
-        );
-    }
-    footer.push(InlineButton::callback("❌ 取消", format!("atx:{token}")).with_style("danger"));
-    rows.push(footer);
-
-    let summary = if notify_all {
-        "已选择：<b>@所有人</b>".to_string()
-    } else if selected.is_empty() {
-        "请点击选择要 @ 的群成员：".to_string()
-    } else {
-        let names: Vec<String> = selected
-            .iter()
-            .filter_map(|&i| members.get(i).map(|(_, n)| format!("@{}", escape_html(n))))
-            .collect();
-        format!("已选择：<b>{}</b>", names.join(" "))
-    };
-    (summary, InlineKeyboardMarkup { rows })
 }

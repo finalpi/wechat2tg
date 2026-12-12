@@ -20,6 +20,16 @@ pub struct NewOutboxItem {
     pub payload_json: String,
 }
 
+/// A reservation survives restarts. Pending requests must not be retried blindly:
+/// the remote service may have accepted a message before the process stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendReservation {
+    Fresh,
+    Conflict,
+    Pending,
+    Completed(String),
+}
+
 #[async_trait]
 pub trait BridgeStore: Send + Sync {
     async fn get_session(&self) -> Result<Option<AccountSession>>;
@@ -39,6 +49,9 @@ pub trait BridgeStore: Send + Sync {
     async fn list_room_members(&self, chatroom_id: &str) -> Result<Vec<RoomMember>>;
 
     async fn upsert_binding(&self, binding: &Binding) -> Result<()>;
+    /// Metadata changes must never recreate a displaced binding.
+    async fn update_binding(&self, b: &Binding) -> Result<()>;
+    async fn is_binding_retired(&self, wxid: &str) -> Result<bool>;
     async fn get_binding_by_wxid(&self, wxid: &str) -> Result<Option<Binding>>;
     async fn get_binding_by_tg(
         &self,
@@ -138,6 +151,16 @@ pub trait BridgeStore: Send + Sync {
     async fn get_inbox_message(&self, id: i64) -> Result<Option<InboxMessage>>;
     async fn insert_inbox_message(&self, msg: &InboxMessage) -> Result<i64>;
 
+    async fn reserve_send(&self, request_id: &str, fingerprint: &str) -> Result<SendReservation>;
+    async fn complete_send(&self, request_id: &str, response: &str) -> Result<()>;
+    async fn list_inbox_after(&self, id: i64, limit: i64) -> Result<Vec<InboxMessage>>;
+    async fn latest_inbox_id(&self) -> Result<i64>;
+    async fn find_inbox_by_request(&self, request_id: &str) -> Result<Option<InboxMessage>>;
+    async fn prune_history(&self, before_ts: i64) -> Result<u64>;
+
+    async fn get_unsynced_counts(&self) -> Result<Vec<(String, i64)>>;
+
+    async fn get_or_create_app_setting(&self, name: &str, value: &str) -> Result<String>;
     async fn get_app_setting(&self, name: &str) -> Result<Option<String>>;
     async fn set_app_setting(&self, name: &str, value: &str) -> Result<()>;
     async fn list_app_settings(&self) -> Result<Vec<(String, String)>>;

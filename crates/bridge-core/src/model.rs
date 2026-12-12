@@ -456,6 +456,8 @@ pub enum TelegramDeliveryPayload {
         raw_wechat_content: bool,
     },
     RichRecord {
+        #[serde(default)]
+        buttons:Vec<Vec<OutboxButton>>,
         rich_html: String,
         compat_html: String,
         /// Optional inline photos encoded as base64 JPEG (id -> base64)
@@ -503,6 +505,11 @@ pub enum TelegramDeliveryPayload {
         address: String,
         #[serde(default)]
         buttons: Vec<Vec<OutboxButton>>,
+    },
+    SpoolDocument {
+        caption_html: Option<String>,
+        file_name: String,
+        spool_id: String,
     },
     Document {
         caption_html: Option<String>,

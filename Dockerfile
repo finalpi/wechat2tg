@@ -44,7 +44,10 @@ RUN rm -rf target/release/.fingerprint/bridge-* target/release/.fingerprint/tele
     cp /build/target/release/wechat-webui /usr/local/bin/wechat-webui
 
 FROM alpine:3.21 AS runtime
-RUN apk add --no-cache ca-certificates tzdata ffmpeg libgcc
+# TGS is rasterized in Rust, so no glibc Lottie executable is needed on musl.
+RUN apk add --no-cache ca-certificates tzdata ffmpeg libgcc \
+    && ffmpeg -hide_banner -filters 2>/dev/null | grep -q palettegen \
+    && ffmpeg -hide_banner -decoders 2>/dev/null | grep -q libvpx-vp9
 ENV TZ=Asia/Shanghai \
     RUST_LOG=info \
     WEBUI_STATIC_DIR=/app/webui/dist \

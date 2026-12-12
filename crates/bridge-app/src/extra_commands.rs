@@ -1,0 +1,1116 @@
+use super::*;
+use crate::interactions::PendingMentionSend;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+type Scope = (i64, Option<i64>);
+fn scope(m: &TgMessage) -> Scope {
+    (m.chat.id, m.message_thread_id)
+}
+const PAGE: usize = 20;
+
+#[derive(Clone, Debug)]
+enum Purpose {
+    Mention(String),
+    Create,
+    Invite,
+}
+#[derive(Clone, Debug)]
+struct Picker {
+    purpose: Purpose,
+    members: Vec<(String, String)>,
+    selected: BTreeSet<usize>,
+    all: bool,
+    page: usize,
+}
+#[derive(Clone, Debug)]
+enum Action {
+    Picker(Picker),
+    Friend {
+        official: bool,
+        v1: String,
+        v2: String,
+    },
+}
+#[derive(Clone, Debug)]
+pub(crate) struct CommandCard {
+    scope: Scope,
+    account: String,
+    binding: Option<String>,
+    created: Instant,
+    action: Action,
+}
+#[derive(Debug, Clone)]
+pub(crate) struct CommandPrompt {
+    command: String,
+    account: String,
+    binding: Option<String>,
+    created: Instant,
+}
+fn button(title: impl Into<String>, token: &str, op: &str) -> InlineButton {
+    InlineButton::callback(title, format!("op:{token}:{op}"))
+}
+fn reply_opts(msg: &TgMessage) -> SendOptions {
+    SendOptions {
+        topic_id: msg.message_thread_id,
+        reply_to_message_id: Some(msg.message_id),
+        ..Default::default()
+    }
+}
+fn arg_parts(input: &str) -> (&str, &str) {
+    input
+        .trim()
+        .split_once(char::is_whitespace)
+        .map(|(a, b)| (a, b.trim()))
+        .unwrap_or((input.trim(), ""))
+}
+fn parse_ai(arg: &str, default: i32) -> Result<(i64, &str, bool)> {
+    let (mode, rest) = arg_parts(arg);
+    if mode != "context" && mode != "-n" {
+        return Ok((default.clamp(1, 100) as i64, arg, false));
+    }
+    let (raw, prompt) = arg_parts(rest);
+    let count = raw
+        .parse::<i64>()
+        .ok()
+        .filter(|n| (1..=100).contains(n))
+        .context("请使用 /ai context 1-100 或 /ai -n 1-100 问题")?;
+    ensure!(
+        mode != "context" || prompt.is_empty(),
+        "请使用 /ai context 1-100"
+    );
+    Ok((count, prompt, mode == "context"))
+}
+impl Picker {
+    fn render(&self, tok: &str) -> (String, InlineKeyboardMarkup) {
+        let mut rows = vec![];
+        let title = match &self.purpose {
+            Purpose::Mention(_) => {
+                rows.push(vec![button(
+                    if self.all {
+                        "✓ 所有人"
+                    } else {
+                        "所有人"
+                    },
+                    tok,
+                    "all",
+                )]);
+                "选择要 @ 的成员"
+            }
+            Purpose::Create => "选择至少两位好友，创建微信群",
+            Purpose::Invite => "选择邀请加入微信群的好友",
+        };
+        let buttons = self
+            .members
+            .iter()
+            .enumerate()
+            .skip(self.page * PAGE)
+            .take(PAGE)
+            .map(|(idx, (wxid, name))| {
+                let mark = if self.selected.contains(&idx) {
+                    "✓ "
+                } else {
+                    ""
+                };
+                let label = if self.members.iter().any(|(id, n)| n == name && id != wxid) {
+                    format!("{name} · {wxid}")
+                } else {
+                    name.clone()
+                };
+                button(format!("{mark}{label}"), tok, &idx.to_string())
+            })
+            .collect::<Vec<_>>();
+        rows.extend(buttons.chunks(2).map(|v| v.to_vec()));
+        let pages = self.members.len().div_ceil(PAGE).max(1);
+        let mut nav = vec![];
+        if self.page > 0 {
+            nav.push(button("上一页", tok, "prev"));
+        }
+        if self.page + 1 < pages {
+            nav.push(button("下一页", tok, "next"));
+        }
+        if !nav.is_empty() {
+            rows.push(nav);
+        }
+        let mut actions = vec![button("取消", tok, "cancel")];
+        if self.all || !self.selected.is_empty() {
+            let label = match &self.purpose {
+                Purpose::Create => "确认建群",
+                Purpose::Invite => "确认邀请",
+                Purpose::Mention(body) if !body.is_empty() => "确认发送",
+                _ => "下一步",
+            };
+            actions.push(button(label, tok, "go").with_style("primary"));
+        }
+        rows.push(actions);
+        let chosen = if self.all {
+            "所有人".to_string()
+        } else {
+            self.selected
+                .iter()
+                .filter_map(|idx| self.members.get(*idx))
+                .map(|(_, label)| label.as_str())
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        let mut text = format!("<b>{title}</b> · {}/{}", self.page + 1, pages);
+        if !chosen.is_empty() {
+            text += &format!(
+                "\n已选 {}",
+                escape_html(&chosen.chars().take(520).collect::<String>())
+            );
+        }
+        if let Purpose::Mention(body) = &self.purpose
+            && !body.is_empty()
+        {
+            text += &format!(
+                "\n内容：{}",
+                escape_html(&body.chars().take(460).collect::<String>())
+            );
+        }
+        (text, InlineKeyboardMarkup { rows })
+    }
+    fn toggle(&mut self, op: &str) -> Result<()> {
+        match op {
+            "next" if (self.page + 1) * PAGE < self.members.len() => self.page += 1,
+            "prev" if self.page > 0 => self.page -= 1,
+            "all" if matches!(self.purpose, Purpose::Mention(_)) => {
+                self.selected.clear();
+                self.all = !self.all;
+            }
+            _ => {
+                let idx = op
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|i| *i < self.members.len())
+                    .context("选项已失效")?;
+                self.all = false;
+                if !self.selected.remove(&idx) {
+                    self.selected.insert(idx);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn choices(&self) -> Vec<(String, String)> {
+        if self.all {
+            vec![("notify@all".into(), "所有人".into())]
+        } else {
+            self.selected
+                .iter()
+                .filter_map(|&i| self.members.get(i).cloned())
+                .collect()
+        }
+    }
+}
+
+fn decode_qr(bytes: Vec<u8>) -> Result<String> {
+    ensure!(bytes.len() <= 10 * 1024 * 1024, "二维码图片过大");
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()?;
+    let (w, h) = reader.into_dimensions()?;
+    ensure!(
+        u64::from(w) * u64::from(h) <= 25_000_000,
+        "二维码图片分辨率过高"
+    );
+    let img = image::load_from_memory(&bytes)?
+        .thumbnail(2048, 2048)
+        .into_luma8();
+    let mut prepared = rqrr::PreparedImage::prepare(img);
+    let mut decoded = prepared
+        .detect_grids()
+        .into_iter()
+        .filter_map(|g| g.decode().ok().map(|(_, s)| s));
+    let url = decoded
+        .next()
+        .context("无法识别二维码，请发送清晰截图或链接")?;
+    ensure!(decoded.next().is_none(), "请一次只提供一个二维码");
+    Ok(url)
+}
+impl Bridge {
+    pub(crate) async fn ai_args<'a>(&self, arg: &'a str) -> Result<(i64, &'a str)> {
+        let (n, prompt, save) = parse_ai(arg, self.runtime_cfg.read().await.ai_context_limit)?;
+        if save {
+            let mut cfg = self.runtime_cfg.write().await;
+            let mut next = cfg.clone();
+            next.ai_context_limit = n as i32;
+            self.store
+                .save_v6_bot_config(&next)
+                .await
+                .context("上下文设置保存失败")?;
+            *cfg = next;
+            // the caller displays this confirmation without making a model request
+            return Ok((0, arg_parts(arg).1));
+        }
+        Ok((n, prompt))
+    }
+    async fn current_target(&self, msg: &TgMessage) -> Result<Option<String>> {
+        Ok(self
+            .store
+            .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+            .await?
+            .map(|b| b.wxid))
+    }
+    async fn prompt_for(&self, msg: &TgMessage, cmd: &str, account: &str, target: Option<String>) {
+        self.interactions.lock().await.command_prompts.insert(
+            scope(msg),
+            CommandPrompt {
+                command: cmd.into(),
+                account: account.into(),
+                binding: target,
+                created: Instant::now(),
+            },
+        );
+    }
+    pub(crate) async fn handle_pending_command(&self, msg: &TgMessage) -> bool {
+        if msg.reply_to_message.is_some() && msg.text.as_deref().is_some_and(|t| t.trim() == "收藏")
+        {
+            let reply = self
+                .collect_reply(msg)
+                .await
+                .unwrap_or_else(|e| escape_html(&e.to_string()));
+            let _ = self
+                .tg
+                .send_message(msg.chat.id, &reply, &reply_opts(msg))
+                .await;
+            return true;
+        }
+        let Some(p) = self
+            .interactions
+            .lock()
+            .await
+            .command_prompts
+            .remove(&scope(msg))
+        else {
+            return false;
+        };
+        if p.created.elapsed() > Duration::from_secs(600)
+            || self.active_wxid().await.as_deref() != Some(&p.account)
+            || !matches!(self.current_target(msg).await,Ok(t) if t==p.binding)
+        {
+            let _ = self
+                .tg
+                .send_message(
+                    msg.chat.id,
+                    "操作已过期或绑定已改变，消息未发送。",
+                    &reply_opts(msg),
+                )
+                .await;
+            return true;
+        }
+        let text = msg.text.as_deref().unwrap_or("").trim();
+        self.run_extra(msg, &p.command, text, true).await;
+        true
+    }
+    pub(crate) async fn run_extra(&self, msg: &TgMessage, cmd: &str, arg: &str, prompted: bool) {
+        let reply = match self.extra_action(msg, cmd, arg, prompted).await {
+            Ok(Some(s)) => s,
+            Ok(None) => return,
+            Err(e) => escape_html(&e.to_string()),
+        };
+        let _ = self
+            .tg
+            .send_message(msg.chat.id, &reply, &reply_opts(msg))
+            .await;
+    }
+    async fn extra_action(
+        &self,
+        msg: &TgMessage,
+        cmd: &str,
+        arg: &str,
+        prompted: bool,
+    ) -> Result<Option<String>> {
+        if cmd == "/location" {
+            self.restore_location(msg).await?;
+            return Ok(None);
+        }
+        let account = self.active_wxid().await.context("请先登录微信")?;
+        let binding = self.current_target(msg).await?;
+        let mut heading = String::new();
+        let action = match cmd {
+            "/nick" | "/remark" => {
+                let target = if msg.chat.id > 0 && !arg.is_empty() {
+                    Some(arg_parts(arg).0.to_string())
+                } else {
+                    binding.clone()
+                };
+                let target = target.context("请在绑定会话中使用，或在私聊中指定微信 ID")?;
+                let input = if msg.chat.id > 0 {
+                    arg_parts(arg).1
+                } else {
+                    arg
+                };
+                if input.is_empty() && !prompted && msg.chat.id < 0 {
+                    self.prompt_for(msg, cmd, &account, binding).await;
+                    return Ok(Some(
+                        "请输入新值，发送 - 或 clear 清空，/cancel 取消。".into(),
+                    ));
+                }
+                ensure!(!input.is_empty(), "请指定微信 ID 和要修改的内容");
+                let value = if input == "-" || input.eq_ignore_ascii_case("clear") {
+                    ""
+                } else {
+                    input
+                };
+                self.edit_name(&account, &target, cmd, value).await?;
+                return Ok(Some("微信已确认修改。".into()));
+            }
+            "/follow" | "/add" => {
+                let official = cmd == "/follow";
+                let qr = if prompted {
+                    Some(msg)
+                } else {
+                    msg.reply_to_message.as_deref()
+                };
+                let input = if arg.is_empty() && official {
+                    if let Some(qr) = qr {
+                        if let Some(text) = qr.text.as_deref() {
+                            text.trim().to_owned()
+                        } else {
+                            let file = qr
+                                .photo
+                                .as_ref()
+                                .and_then(|a| a.last().map(|p| &p.file_id))
+                                .or_else(|| qr.document.as_ref().map(|d| &d.file_id))
+                                .context("请发送二维码图片或链接")?;
+                            let bytes = self.tg.download_file_bytes(file).await?.1;
+                            tokio::task::spawn_blocking(move || decode_qr(bytes)).await??
+                        }
+                    } else {
+                        self.prompt_for(msg, cmd, &account, binding).await;
+                        return Ok(Some("请发送公众号二维码图片或链接，/cancel 取消。".into()));
+                    }
+                } else {
+                    arg.to_string()
+                };
+                ensure!(!input.is_empty(), "请使用 /add 手机号或微信号");
+                let (v1, v2, name) = self.wx.lookup_friend(&account, &input, official).await?;
+                heading = format!(
+                    "确认{} <b>{}</b>？",
+                    if official {
+                        "关注公众号"
+                    } else {
+                        "添加好友"
+                    },
+                    escape_html(if name.is_empty() { &input } else { &name })
+                );
+                Action::Friend { official, v1, v2 }
+            }
+            "/creategroup" | "/invite" | "/at" => {
+                let (query, body) = arg_parts(arg);
+                let mut selected = BTreeSet::new();
+                let mut all = false;
+                let (purpose, members) = if cmd == "/at" {
+                    let room = binding
+                        .as_deref()
+                        .filter(|v| v.ends_with("@chatroom"))
+                        .context("请在绑定的微信群中使用")?;
+                    let mut people = self
+                        .store
+                        .list_room_members(room)
+                        .await?
+                        .into_iter()
+                        .filter(|m| m.wxid != account)
+                        .map(|m| (m.wxid.clone(), m.best_name().to_owned()))
+                        .collect::<Vec<_>>();
+                    let mut content = body.to_string();
+                    let mut allow_direct = false;
+                    if let Some(reply) = msg.reply_to_message.as_deref() {
+                        let link = self
+                            .store
+                            .find_link_by_tg(msg.chat.id, reply.message_id)
+                            .await?
+                            .filter(|l| {
+                                l.wx_conversation_id == room
+                                    && l.tg_topic_id == msg.message_thread_id
+                                    && !l.wx_sender_id.is_empty()
+                                    && l.wx_sender_id != account
+                            })
+                            .context("无法确认原消息的发件人")?;
+                        people.retain(|(id, _)| *id == link.wx_sender_id);
+                        if people.is_empty() {
+                            people.push((link.wx_sender_id.clone(), link.wx_sender_id));
+                        }
+                        content = arg.into();
+                        allow_direct = true;
+                    } else if !query.is_empty() {
+                        let q = query.trim_start_matches('@');
+                        if q == "所有人" || q.eq_ignore_ascii_case("all") {
+                            all = true;
+                            allow_direct = true;
+                        } else {
+                            people.retain(|(id, n)| {
+                                id == q || n.to_lowercase().contains(&q.to_lowercase())
+                            });
+                            allow_direct = people.len() == 1;
+                        }
+                    }
+                    ensure!(all || !people.is_empty(), "没有找到成员，请先 /sync 同步");
+                    if allow_direct {
+                        if !all {
+                            selected.insert(0);
+                        }
+                        if !content.is_empty() {
+                            let who = if all {
+                                vec![("notify@all".to_owned(), "所有人".to_owned())]
+                            } else {
+                                people
+                            };
+                            self.send_mention(msg, &account, room, &who, &content)
+                                .await?;
+                            return Ok(None);
+                        }
+                    }
+                    (Purpose::Mention(content), people)
+                } else {
+                    let mut people = self
+                        .store
+                        .list_contacts((!arg.is_empty()).then_some(arg), 50000)
+                        .await?
+                        .into_iter()
+                        .filter(|c| {
+                            c.wxid != account
+                                && !c.wxid.contains('@')
+                                && !c.wxid.contains(',')
+                                && is_official_verify_flag(c.verify_flag) == Some(false)
+                        })
+                        .map(|c| (c.wxid.clone(), c.display_name().to_owned()))
+                        .collect::<Vec<_>>();
+                    let purpose = if cmd == "/invite" {
+                        let room = binding
+                            .as_deref()
+                            .filter(|v| v.ends_with("@chatroom"))
+                            .context("请在绑定的微信群中邀请好友")?;
+                        let known = self
+                            .store
+                            .list_room_members(room)
+                            .await?
+                            .into_iter()
+                            .map(|m| m.wxid)
+                            .collect::<BTreeSet<_>>();
+                        people.retain(|(id, _)| !known.contains(id));
+                        Purpose::Invite
+                    } else {
+                        Purpose::Create
+                    };
+                    ensure!(!people.is_empty(), "没有找到可选的好友，请先 /sync 同步");
+                    (purpose, people)
+                };
+                Action::Picker(Picker {
+                    purpose,
+                    members,
+                    selected,
+                    all,
+                    page: 0,
+                })
+            }
+            _ => bail!("无法识别操作"),
+        };
+        let card = CommandCard {
+            scope: scope(msg),
+            account,
+            binding,
+            created: Instant::now(),
+            action,
+        };
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let (html, kb) = match &card.action {
+            Action::Picker(p) => p.render(&token),
+            Action::Friend { .. } => (
+                heading,
+                InlineKeyboardMarkup::single_row(vec![
+                    button("确认", &token, "go"),
+                    button("取消", &token, "cancel"),
+                ]),
+            ),
+        };
+        {
+            let mut store = self.interactions.lock().await;
+            store
+                .command_cards
+                .retain(|_, c| c.created.elapsed() < Duration::from_secs(600));
+            ensure!(store.command_cards.len() < 64, "请先关闭其他选择面板");
+            store.command_cards.insert(token.clone(), card);
+        }
+        if self
+            .tg
+            .send_message(
+                msg.chat.id,
+                &html,
+                &SendOptions {
+                    reply_markup: Some(kb),
+                    ..reply_opts(msg)
+                },
+            )
+            .await
+            .is_err()
+        {
+            self.interactions.lock().await.command_cards.remove(&token);
+            bail!("无法打开操作面板");
+        }
+        Ok(None)
+    }
+
+    async fn send_mention(
+        &self,
+        msg: &TgMessage,
+        account: &str,
+        room: &str,
+        who: &[(String, String)],
+        body: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.current_target(msg).await?.as_deref() == Some(room),
+            "群绑定已改变，消息未发送"
+        );
+        let prefix = who
+            .iter()
+            .map(|(_, n)| format!("@{n}\u{2005}"))
+            .collect::<String>();
+        let csv = who
+            .iter()
+            .map(|(w, _)| w.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let receipt = self
+            .wx
+            .send_text(account, room, &format!("{prefix}{body}"), &csv)
+            .await?;
+        ensure!(
+            !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0",
+            "未收到微信回执，请先核对，避免重复发送"
+        );
+        let _ = self
+            .store
+            .save_message_link(&bridge_core::MessageLink {
+                wx_msg_id: receipt.new_msg_id,
+                wx_conversation_id: room.into(),
+                wx_sender_id: account.into(),
+                wx_client_msg_id: receipt.client_msg_id,
+                tg_chat_id: msg.chat.id,
+                tg_topic_id: msg.message_thread_id,
+                tg_message_id: msg.message_id,
+                created_at: Utc::now().timestamp(),
+            })
+            .await;
+        let _ = self
+            .tg
+            .set_message_reaction(msg.chat.id, msg.message_id, "👌")
+            .await;
+        Ok(())
+    }
+    pub(crate) async fn handle_card(&self, cb: &TgCallbackQuery, data: &str) {
+        let Some(msg) = cb.message.as_ref() else {
+            return;
+        };
+        let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+        let result = self.card_action(msg, data).await;
+        let (text, opts) = match result {
+            Ok((text, markup)) => (
+                text,
+                SendOptions {
+                    reply_markup: markup,
+                    ..Default::default()
+                },
+            ),
+            Err(e) => (escape_html(&e.to_string()), SendOptions::default()),
+        };
+        let _ = self
+            .tg
+            .edit_message_text(msg.chat.id, msg.message_id, &text, &opts)
+            .await;
+    }
+    async fn card_action(
+        &self,
+        msg: &TgMessage,
+        data: &str,
+    ) -> Result<(String, Option<InlineKeyboardMarkup>)> {
+        let (token, op) = data.split_once(':').context("无效操作")?;
+        let account = self.active_wxid().await.context("请先登录微信")?;
+        let current = self.current_target(msg).await?;
+        let action = {
+            let mut store = self.interactions.lock().await;
+            let card = store
+                .command_cards
+                .get_mut(token)
+                .context("操作已过期，请重新发送命令")?;
+            ensure!(
+                card.scope == scope(msg)
+                    && card.account == account
+                    && card.binding == current
+                    && card.created.elapsed() < Duration::from_secs(600),
+                "操作已过期或绑定有变，请重新发送命令"
+            );
+            if op != "go" && op != "cancel" {
+                let Action::Picker(ref mut picker) = card.action else {
+                    bail!("无效操作")
+                };
+                picker.toggle(op)?;
+                let (html, kb) = picker.render(token);
+                return Ok((html, Some(kb)));
+            }
+            store
+                .command_cards
+                .remove(token)
+                .context("操作已过期")?
+                .action
+        };
+        if op == "cancel" {
+            return Ok(("已取消。".into(), None));
+        }
+        let text = match action {
+            Action::Friend { official, v1, v2 } => {
+                if official {
+                    self.wx.follow_official(&account, &v1, &v2).await?;
+                    "已关注公众号。".into()
+                } else {
+                    self.wx.add_lookup_friend(&account, &v1, &v2).await?;
+                    "已发送好友申请。".into()
+                }
+            }
+            Action::Picker(p) => {
+                let choices = p.choices();
+                ensure!(!choices.is_empty(), "未选择任何成员");
+                let (ids, labels): (Vec<_>, Vec<_>) = choices.iter().cloned().unzip();
+                match p.purpose {
+                    Purpose::Create => {
+                        ensure!(ids.len() >= 2, "至少需要两位好友，请重新选择");
+                        let id = self.wx.create_chatroom(&account, &ids).await?;
+                        format!(
+                            "已创建微信群 <code>{}</code>，请用 /sync 同步群资料。",
+                            escape_html(&id)
+                        )
+                    }
+                    Purpose::Invite => {
+                        let room = current.context("未绑定微信群")?;
+                        let members = self.wx.get_chatroom_members(&account, &room).await?;
+                        let ids = ids
+                            .into_iter()
+                            .filter(|id| !members.iter().any(|m| m.wxid == *id))
+                            .collect::<Vec<_>>();
+                        ensure!(!ids.is_empty(), "所选成员已在群内");
+                        let mode = self
+                            .wx
+                            .invite_chatroom_members(&account, &room, &ids, members.len())
+                            .await?;
+                        if mode == "added" {
+                            "已添加成员。".into()
+                        } else {
+                            "已发送群邀请。".into()
+                        }
+                    }
+                    Purpose::Mention(body) => {
+                        let room = current.context("未绑定微信群")?;
+                        if body.is_empty() {
+                            self.interactions.lock().await.pending_mentions.insert(
+                                scope(msg),
+                                PendingMentionSend {
+                                    room_wxid: room,
+                                    at_wxids: ids,
+                                    at_labels: labels.clone(),
+                                },
+                            );
+                            format!(
+                                "已选择 {}，请直接发送消息内容，/cancel 取消。",
+                                escape_html(&labels.join("、"))
+                            )
+                        } else {
+                            self.send_mention(msg, &account, &room, &choices, &body)
+                                .await?;
+                            "微信已确认发送。".into()
+                        }
+                    }
+                }
+            }
+        };
+        Ok((text, None))
+    }
+    async fn edit_name(&self, account: &str, target: &str, cmd: &str, value: &str) -> Result<()> {
+        let room = target.ends_with("@chatroom");
+        if cmd == "/nick" {
+            ensure!(room, "该操作仅适用于微信群");
+            self.wx
+                .set_chatroom_nickname(account, target, value)
+                .await?;
+            return Ok(());
+        }
+        let (name, photo) = if room {
+            self.wx.set_chatroom_remarks(account, target, value).await?;
+            let Some(mut r) = self.store.get_room(target).await? else {
+                return Ok(());
+            };
+            r.remark = value.into();
+            self.store.upsert_room(&r).await?;
+            (r.display_name().to_owned(), r.avatar_url)
+        } else {
+            let mut contact = self
+                .store
+                .get_contact(target)
+                .await?
+                .context("联系人不存在，请先 /sync")?;
+            ensure!(
+                !target.contains('@')
+                    && is_official_verify_flag(contact.verify_flag) == Some(false),
+                "只支持修改普通好友的备注"
+            );
+            self.wx.set_friend_remark(account, target, value).await?;
+            contact.remark = value.into();
+            self.store.upsert_contact(&contact).await?;
+            (contact.display_name().to_owned(), contact.avatar_url)
+        };
+        if let Some(b) = self.store.get_binding_by_wxid(target).await? {
+            self.sync_telegram_binding_metadata(&b, &name, &photo, false)
+                .await;
+        }
+        Ok(())
+    }
+    async fn restore_location(&self, msg: &TgMessage) -> Result<()> {
+        let reply = msg
+            .reply_to_message
+            .as_deref()
+            .filter(|r| {
+                r.chat.id == msg.chat.id && r.from.as_ref().is_some_and(|s| s.id == self.bot_id)
+            })
+            .context("请回复机器人发出的位置卡片")?;
+        let (lat, lon, mut title, mut address) = if let Some(v) = &reply.venue {
+            (
+                v.location.latitude,
+                v.location.longitude,
+                v.title.clone(),
+                v.address.clone(),
+            )
+        } else if let Some(v) = &reply.location {
+            (v.latitude, v.longitude, String::new(), String::new())
+        } else {
+            bail!("回复的消息不是位置卡片")
+        };
+        let link = self
+            .store
+            .find_link_by_tg(msg.chat.id, reply.message_id)
+            .await?;
+        ensure!(
+            link.as_ref()
+                .map(|l| l.tg_topic_id)
+                .unwrap_or(reply.message_thread_id)
+                == msg.message_thread_id,
+            "请在原话题回复"
+        );
+        if title.is_empty()
+            && let Some(link) = link
+            && self.current_target(msg).await?.as_deref() == Some(&link.wx_conversation_id)
+        {
+            let history = self
+                .store
+                .list_inbox_messages(&link.wx_conversation_id, None, 1000)
+                .await?;
+            if let Some(row) = history
+                .iter()
+                .find(|r| r.remote_id.as_ref() == Some(&link.wx_msg_id))
+            {
+                title = row.body.clone();
+                if let Some(details) = row
+                    .details
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                {
+                    address = details["description"].as_str().unwrap_or("").to_string();
+                }
+            }
+        }
+        ensure!(
+            !title.trim().is_empty(),
+            "已找不到原位置的名称，请重新分享地点"
+        );
+        if address.is_empty() {
+            address = title.clone();
+        }
+        self.tg
+            .send_venue(msg.chat.id, lat, lon, &title, &address, &reply_opts(msg))
+            .await?;
+        Ok(())
+    }
+
+    async fn archive_moments(&self, account: &str, target: &str) -> Result<(usize, bool, usize)> {
+        static ARCHIVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ARCHIVING.lock().await;
+        let key = format!("moments:{account}:{target}");
+        let mut posts = self.read_archive(&key).await?;
+        let mut cursor = 0;
+        let mut md5 = String::new();
+        let mut complete = false;
+        for _ in 0..50 {
+            ensure!(
+                self.active_wxid().await.as_deref() == Some(account),
+                "账号已切换"
+            );
+            let (page, next, hash) = self
+                .wx
+                .moments_for_contact(account, target, cursor, &md5)
+                .await?;
+            for p in page {
+                if let Some(id) = p["id"].as_u64() {
+                    posts.insert(id, p);
+                }
+            }
+            if next == 0 {
+                complete = true;
+                break;
+            }
+            cursor = next;
+            md5 = hash;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        self.store
+            .set_kv(&key, &serde_json::to_string(&posts)?)
+            .await?;
+        let skipped = self.save_post_photos(account, target, &posts).await?;
+        Ok((posts.len(), complete, skipped))
+    }
+    async fn read_archive(&self, key: &str) -> Result<BTreeMap<u64, Value>> {
+        Ok(match self.store.get_kv(key).await? {
+            Some(raw) => serde_json::from_str(&raw)?,
+            None => BTreeMap::new(),
+        })
+    }
+    pub(crate) async fn sync_saved_moments(&self) {
+        let Some(account) = self.active_wxid().await else {
+            return;
+        };
+        let Ok(binds) = self.store.list_bindings().await else {
+            return;
+        };
+        for b in binds.into_iter().filter(|b| !b.is_room) {
+            let key = format!("moments-daily:{account}:{}", b.wxid);
+            if self.store.get_kv(&key).await.ok().flatten().as_deref() == Some("true")
+                && self.archive_moments(&account, &b.wxid).await.is_err()
+            {
+                tracing::warn!("daily Moments sync failed");
+            }
+        }
+    }
+    pub(crate) async fn moments_command(
+        self: &Arc<Self>,
+        msg: &TgMessage,
+        cmd: &str,
+        arg: &str,
+    ) -> Result<String> {
+        let account = self.active_wxid().await.context("微信未登录")?;
+        let (target, arg) = if msg.chat.id > 0 {
+            let (id, extra) = arg_parts(arg);
+            (id.to_string(), extra)
+        } else {
+            (
+                self.current_target(msg)
+                    .await?
+                    .context("请在绑定好友的会话中操作")?,
+                arg,
+            )
+        };
+        ensure!(
+            !target.is_empty()
+                && target
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "请在好友会话中使用，或在私聊中指定微信 ID"
+        );
+        let contact = self
+            .store
+            .get_contact(&target)
+            .await?
+            .context("未找到该好友，请先 /sync")?;
+        ensure!(
+            is_official_verify_flag(contact.verify_flag) == Some(false),
+            "请指定普通好友"
+        );
+        if cmd == "/savemoments" {
+            if matches!(arg, "on" | "off") {
+                ensure!(
+                    msg.chat.id < 0 || self.store.get_binding_by_wxid(&target).await?.is_some(),
+                    "请先绑定该好友"
+                );
+                self.store
+                    .set_kv(
+                        &format!("moments-daily:{account}:{target}"),
+                        if arg == "on" { "true" } else { "false" },
+                    )
+                    .await?;
+                return Ok(if arg == "on" {
+                    "已开启该好友的每日图文归档。"
+                } else {
+                    "已关闭每日图文归档。"
+                }
+                .to_string());
+            }
+            ensure!(
+                arg.is_empty(),
+                "使用 /savemoments 保存，追加 on 或 off 切换每日图文归档"
+            );
+            let bridge = self.clone();
+            let chat = msg.chat.id;
+            let topic = msg.message_thread_id;
+            tokio::spawn(async move {
+                let result = bridge.archive_moments(&account, &target).await;
+                if bridge.active_wxid().await.as_deref() != Some(&account)
+                    || (chat < 0
+                        && !matches!(bridge.store.get_binding_by_tg(chat,topic).await,Ok(Some(b)) if b.wxid==target))
+                {
+                    return;
+                }
+                let text = match result {
+                    Ok((n, complete, skipped)) => {
+                        let suffix = if complete {
+                            ""
+                        } else {
+                            "已达到单次 50 页上限。"
+                        };
+                        let who = if chat > 0 {
+                            format!("{target} ")
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "本地已保存 {n} 条朋友圈，{skipped} 张图片未能保存。{suffix}使用 /moments {who}local 查看。"
+                        )
+                    }
+                    Err(_) => "归档未完成，请检查登录状态和本地空间。".to_string(),
+                };
+                let _ = bridge
+                    .tg
+                    .send_message(
+                        chat,
+                        &text,
+                        &SendOptions {
+                            topic_id: topic,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            });
+            return Ok("开始归档可见的朋友圈图文，完成后会提示。".to_string());
+        }
+        let (kind, offset) = arg_parts(arg);
+        if kind == "photo" {
+            let id = offset
+                .parse::<u64>()
+                .context("请从 /moments local 复制照片命令")?;
+            return self.send_post_photos(&account, &target, id, msg).await;
+        }
+        let local = kind == "local";
+        let raw = if local { offset } else { arg };
+        let cursor = if raw.is_empty() {
+            0
+        } else {
+            raw.parse::<u64>()
+                .context("请使用 /moments 或 /moments local")?
+        };
+        let mut posts = if local {
+            self.read_archive(&format!("moments:{account}:{target}"))
+                .await?
+                .into_iter()
+                .rev()
+                .filter(|(id, _)| cursor == 0 || *id < cursor)
+                .take(6)
+                .map(|(_, p)| p)
+                .collect::<Vec<_>>()
+        } else {
+            self.wx
+                .moments_for_contact(&account, &target, cursor, "")
+                .await?
+                .0
+        };
+        if posts.is_empty() {
+            return Ok("当前没有可见的朋友圈内容。".into());
+        }
+        posts.sort_by_key(|p| std::cmp::Reverse(p["id"].as_u64()));
+        let mut html = format!("<b>{} 的朋友圈</b>", escape_html(contact.display_name()));
+        let mut last = 0;
+        for post in posts.iter().take(5) {
+            let text = post["text"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("[非文字动态]");
+            let ts = chrono::DateTime::from_timestamp(post["time"].as_i64().unwrap_or(0), 0)
+                .unwrap_or_default()
+                .with_timezone(&chrono::Local);
+            html += &format!(
+                "\n\n<b>{}</b>  👍 {}  💬 {}\n{}",
+                ts.format("%Y-%m-%d %H:%M"),
+                post["likes"].as_u64().unwrap_or(0),
+                post["comments"].as_u64().unwrap_or(0),
+                escape_html(&text.chars().take(520).collect::<String>())
+            );
+            last = post["id"].as_u64().unwrap_or(0);
+            if let Some(photos) = post["photos"].as_array().filter(|v| !v.is_empty()) {
+                let who = if msg.chat.id > 0 {
+                    format!("{target} ")
+                } else {
+                    String::new()
+                };
+                if local {
+                    html += &format!(
+                        "\n📷 {} 张 · <code>/moments {who}photo {last}</code>",
+                        photos.len()
+                    );
+                } else {
+                    html += &format!("\n📷 {} 张，可先 /savemoments 归档", photos.len());
+                }
+            }
+        }
+        if !local || posts.len() > 5 {
+            let who = if msg.chat.id > 0 {
+                format!("{target} ")
+            } else {
+                String::new()
+            };
+            html += &format!(
+                "\n\n下一页 <code>/moments {who}{}{last}</code>",
+                if local { "local " } else { "" }
+            );
+        }
+        Ok(html)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn context_modes() {
+        assert_eq!(parse_ai("context 29", 15).unwrap(), (29, "", true));
+        assert_eq!(
+            parse_ai("-n 16 hello there", 15).unwrap(),
+            (16, "hello there", false)
+        );
+        assert_eq!(parse_ai("hello", 23).unwrap(), (23, "hello", false));
+        assert!(parse_ai("-n 0", 23).is_err());
+        assert!(parse_ai("context 101", 23).is_err());
+    }
+    #[test]
+    fn picker_preserves_indices_across_pages() {
+        let mut p = Picker {
+            purpose: Purpose::Mention(String::new()),
+            selected: BTreeSet::new(),
+            all: false,
+            page: 0,
+            members: (0..50)
+                .map(|n| (n.to_string(), format!("name{n}")))
+                .collect(),
+        };
+        p.toggle("1").unwrap();
+        p.toggle("next").unwrap();
+        p.toggle("24").unwrap();
+        assert_eq!(p.choices()[1].0, "24");
+        let json = p.render("tok").1.to_telegram_json().unwrap().to_string();
+        assert!(json.contains("op:tok:24"));
+        p.toggle("all").unwrap();
+        assert_eq!(p.choices()[0].0, "notify@all");
+        assert!(p.toggle("9999").is_err());
+    }
+}
+
+impl CommandCard {
+    pub(crate) fn belongs_to(&self, msg: &TgMessage) -> bool {
+        self.scope == scope(msg)
+    }
+}

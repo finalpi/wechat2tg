@@ -997,6 +997,21 @@ impl UserMtprotoClient {
         }
     }
 
+    /// Snapshot (Bot API id, archived) for dialogs where Telegram returns a folder.
+    pub async fn dialog_folders(&self) -> Result<Vec<(i64, bool)>> {
+        let mut stream = self.client.iter_dialogs();
+        let mut result = Vec::new();
+        while let Some(dialog) = stream.next().await.map_err(|e| anyhow!("{e}"))? {
+            if let Some(id) = dialog.peer_id().bot_api_dialog_id()
+                && id < 0
+                && let tl::enums::Dialog::Dialog(d) = &dialog.raw
+            {
+                result.push((id, d.folder_id == Some(1)));
+            }
+        }
+        Ok(result)
+    }
+
     /// Lists member user IDs of a basic Telegram group (`messages.getFullChat`).
     pub async fn get_basic_chat_member_ids(&self, chat_id: i64) -> Result<Vec<i64>> {
         let peer_id = PeerId::from_bot_api_dialog_id(chat_id)

@@ -5,6 +5,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use bridge_core::InboxMessage;
+use bridge_storage::SendReservation;
+use sha2::{Digest, Sha256};
+
+mod integrations;
+pub(crate) use integrations::{Center, legacy_send};
+use integrations::{open_accounts, open_auth, open_messages, open_send};
+
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,10 +23,16 @@ use std::sync::Arc;
 /// while remaining 100% Telegram-independent in standalone mode (`state.telegram.is_none()`).
 pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
     Router::new()
+        .route("/open/official/accounts", get(open_accounts))
+        .route("/open/official/messages", get(open_messages))
+        .route("/open/official/send", post(open_send))
         .route("/open/capabilities", get(handle_capabilities))
         .route("/auth/telegram", post(handle_auth_telegram))
         .route("/auth/logout", post(handle_auth_logout))
-        .route("/telegram/emoji-capability", get(handle_emoji_capability).post(handle_emoji_capability))
+        .route(
+            "/telegram/emoji-capability",
+            get(handle_emoji_capability).post(handle_emoji_capability),
+        )
         .route("/messages/status", get(handle_messages_status))
         .route("/messages/events", get(crate::handle_sse_events))
         .route("/messages/updates", get(handle_messages_updates))
@@ -41,13 +54,22 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         .route("/groups/create", post(handle_group_create))
         .route("/groups/invite", post(handle_group_invite))
         .route("/groups/quit", post(handle_group_quit))
-        .route("/groups/name", patch(handle_group_name).post(handle_group_name))
+        .route(
+            "/groups/name",
+            patch(handle_group_name).post(handle_group_name),
+        )
         .route(
             "/groups/announcement",
             patch(handle_group_announcement).post(handle_group_announcement),
         )
-        .route("/groups/remark", patch(handle_group_remark).post(handle_group_remark))
-        .route("/groups/nickname", patch(handle_group_nickname).post(handle_group_nickname))
+        .route(
+            "/groups/remark",
+            patch(handle_group_remark).post(handle_group_remark),
+        )
+        .route(
+            "/groups/nickname",
+            patch(handle_group_nickname).post(handle_group_nickname),
+        )
         .route(
             "/config",
             get(handle_v6_config_get).patch(handle_v6_config_patch),
@@ -93,8 +115,13 @@ struct TokenOnly {
     token: Option<String>,
 }
 
-async fn handle_capabilities(State(state): State<Arc<WebUiState>>) -> Json<Value> {
-    Json(json!({
+async fn handle_capabilities(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Response> {
+    open_auth(&state, &headers).await?;
+    Ok(Json(json!({
+        "capabilities":["official.accounts","official.messages","official.send"],
         "ok": true,
         "runtime": "rust",
         "mode": state.mode(),
@@ -107,7 +134,7 @@ async fn handle_capabilities(State(state): State<Arc<WebUiState>>) -> Json<Value
             "aiReply": true,
             "telegramMiniAppAuth": state.telegram.is_some(),
         }
-    }))
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,7 +185,10 @@ async fn handle_auth_logout(
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
         .or_else(|| headers.get("x-webui-token").and_then(|v| v.to_str().ok()))
         .or(auth.token.as_deref());
     if let Some(tok) = supplied {
@@ -178,19 +208,33 @@ async fn handle_emoji_capability(
     let tg_on = state.telegram.is_some();
     let custom_emoji_on = std::env::var("WECHAT_CUSTOM_EMOJI_ENABLED")
         .ok()
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
         .unwrap_or(true);
     let now_ms = Utc::now().timestamp_millis();
-    let effective = tg_on && custom_emoji_on;
+    // An enabled switch does not prove Telegram supports custom emoji.
+    let verified = state
+        .store
+        .get_app_setting("telegram-emoji-confirmed-at")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|ts| (0..3_600_000).contains(&(now_ms - *ts)));
+    let effective = tg_on && custom_emoji_on && verified.is_some();
     Json(json!({
         "available": tg_on,
         "enabled": custom_emoji_on,
         "mode": if effective { "enhanced" } else { "compatible" },
         "effective": effective,
-        "state": if effective { "supported" } else if tg_on { "unsupported" } else { "unknown" },
+        "state": if effective { "supported" } else { "unknown" },
         "reason": if effective { "confirmed" } else { "notChecked" },
-        "checkedAt": if tg_on { json!(now_ms) } else { Value::Null },
-        "expiresAt": if tg_on { json!(now_ms + 3_600_000) } else { Value::Null },
+        "checkedAt": verified,
+        "expiresAt": verified.map(|ts|ts+3_600_000),
         "probing": false,
         "retryAfter": 0,
         "lastProbeFailed": false,
@@ -252,12 +296,11 @@ pub(crate) async fn handle_v6_contacts(
     }
     let offset = q.offset.unwrap_or(0);
     let limit = q.limit.unwrap_or(80).clamp(1, 300);
-    let kw = q
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+    let kw =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
     let kind_filter = q.kind.as_deref().unwrap_or("all");
 
     let mut name_map: HashMap<String, (String, String)> = HashMap::new();
@@ -269,7 +312,7 @@ pub(crate) async fn handle_v6_contacts(
             }
         }
     }
-    if let Ok(contacts) = state.store.list_contacts(None, 2000).await {
+    if let Ok(contacts) = state.store.list_contacts(None, 10000).await {
         for c in contacts {
             verify_flag_map.insert(c.wxid.clone(), c.verify_flag);
             name_map.insert(
@@ -278,7 +321,7 @@ pub(crate) async fn handle_v6_contacts(
             );
         }
     }
-    if let Ok(rooms) = state.store.list_rooms(None, 1000).await {
+    if let Ok(rooms) = state.store.list_rooms(None, 10000).await {
         for r in rooms {
             name_map.insert(
                 r.chatroom_id.clone(),
@@ -287,12 +330,45 @@ pub(crate) async fn handle_v6_contacts(
         }
     }
 
-    let convs = state
+    let mut convs = state
         .store
-        .list_inbox_conversations(None, 500)
+        .list_inbox_conversations(None, 10000)
         .await
         .unwrap_or_default();
 
+    let mut cached = Vec::new();
+    if kind_filter != "recent" {
+        let active = convs
+            .iter()
+            .map(|c| &c.wxid)
+            .collect::<std::collections::HashSet<_>>();
+        for id in name_map.keys().filter(|wxid| !active.contains(wxid)) {
+            cached.push(bridge_core::ConversationSummary {
+                wxid: id.clone(),
+                last_message_id: 0,
+                last_body: String::new(),
+                last_type: None,
+                last_sender_name: None,
+                last_direction: String::new(),
+                last_timestamp: 0,
+                message_count: 0,
+            });
+        }
+        cached.sort_by(|a, b| {
+            name_map[&a.wxid]
+                .0
+                .cmp(&name_map[&b.wxid].0)
+                .then(a.wxid.cmp(&b.wxid))
+        });
+    }
+    convs.extend(cached);
+    let unsynced: HashMap<_, _> = state
+        .store
+        .get_unsynced_counts()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let mut all: Vec<Value> = Vec::with_capacity(convs.len());
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
 
@@ -310,17 +386,14 @@ pub(crate) async fn handle_v6_contacts(
                 None => "unknown",
             }
         };
-        let (name, nickname) = name_map
-            .get(&c.wxid)
-            .cloned()
-            .unwrap_or_else(|| {
-                let fallback = c
-                    .last_sender_name
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty() && !is_group)
-                    .unwrap_or(&c.wxid);
-                (fallback.to_string(), fallback.to_string())
-            });
+        let (name, nickname) = name_map.get(&c.wxid).cloned().unwrap_or_else(|| {
+            let fallback = c
+                .last_sender_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty() && !is_group)
+                .unwrap_or(&c.wxid);
+            (fallback.to_string(), fallback.to_string())
+        });
 
         if let Some(ref needle) = kw {
             let matches = name.to_ascii_lowercase().contains(needle)
@@ -335,7 +408,7 @@ pub(crate) async fn handle_v6_contacts(
         *counts.entry(category).or_insert(0) += 1;
 
         let kind_ok = match kind_filter {
-            "all" | "" => true,
+            "all" | "" | "recent" => true,
             "group" | "groups" => is_group,
             "contact" | "contacts" | "person" => category == "person",
             "official" => category == "official",
@@ -357,7 +430,7 @@ pub(crate) async fn handle_v6_contacts(
             "lastSequence": c.last_message_id,
             "lastBody": c.last_body,
             "lastType": c.last_type.unwrap_or_else(|| "text".into()),
-            "unsyncedCount": 0,
+            "unsyncedCount": unsynced.get(&c.wxid).copied().unwrap_or_default(),
         }));
     }
 
@@ -499,7 +572,13 @@ fn build_transcript_json(xml: &str) -> Option<Value> {
     let content = rec
         .entries
         .iter()
-        .map(|e| format!("{}: {}", e.sender_name, strip_simple_html_tags(&e.body_html)))
+        .map(|e| {
+            format!(
+                "{}: {}",
+                e.sender_name,
+                strip_simple_html_tags(&e.body_html)
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -550,7 +629,9 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
     // Mark unrecoverable legacy rows (no cached attachmentId and no XML source) as unavailable
     // so WebUI displays a clean notice instead of firing doomed 404 requests.
     if is_media_type
-        && m.attachment_id.as_deref().is_none_or(|s| s.trim().is_empty())
+        && m.attachment_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
         && source_xml.is_none()
     {
         let mut obj = details
@@ -634,10 +715,7 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
             }
             "red_packet" => {
                 let parsed_rp = bridge_core::parse_red_packet_xml(xml);
-                let has_rp = details
-                    .as_ref()
-                    .and_then(|d| d.get("redPacket"))
-                    .is_some();
+                let has_rp = details.as_ref().and_then(|d| d.get("redPacket")).is_some();
                 if let Some(rp) = parsed_rp {
                     let rp_title = if !rp.wishing.trim().is_empty() {
                         rp.wishing.trim().to_string()
@@ -648,8 +726,7 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
                     } else {
                         "微信红包".into()
                     };
-                    let can_open =
-                        !rp.native_url.trim().is_empty() && rp.scene_id.trim() != "1005";
+                    let can_open = !rp.native_url.trim().is_empty() && rp.scene_id.trim() != "1005";
                     let mut rp_obj = json!({
                         "title": rp_title,
                         "canOpen": can_open,
@@ -681,10 +758,7 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
             _ => {}
         }
     } else if msg_type == "red_packet" {
-        let has_rp = details
-            .as_ref()
-            .and_then(|d| d.get("redPacket"))
-            .is_some();
+        let has_rp = details.as_ref().and_then(|d| d.get("redPacket")).is_some();
         if !has_rp {
             let mut obj = details
                 .and_then(|v| v.as_object().cloned())
@@ -712,7 +786,13 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "none".into());
     let can_revoke = m.direction == "outgoing"
-        && m.remote_id.as_deref().is_some_and(|s| !s.is_empty())
+        && m.remote_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && s != "0")
+        && m.details
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<Value>(d).ok())
+            .is_some_and(|d| d["clientMsgId"].as_i64().is_some_and(|n| n != 0))
         && revoke_status == "none"
         && now_sec.saturating_sub(ts_sec) < 120;
     let revoke_deadline = if can_revoke { Some(ts_sec + 120) } else { None };
@@ -737,8 +817,8 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
         "status": status,
         "timestamp": ts_sec,
         "attachmentId": m.attachment_id,
-        "telegramStatus": m.telegram_status.unwrap_or_else(|| "skipped".into()),
-        "telegramTracked": false,
+        "telegramStatus": m.telegram_status.as_deref().unwrap_or("skipped"),
+        "telegramTracked": matches!(m.telegram_status.as_deref(), Some("pending"|"queued"|"failed"|"unknown"|"syncing")),
         "revokeStatus": revoke_status,
         "revokeTelegramStatus": "none",
         "revokeWindowSeconds": 120,
@@ -767,7 +847,11 @@ async fn handle_v6_messages_get(
     let server_time = Utc::now().timestamp();
 
     if let Some(wxid) = q.wx_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        match state.store.list_inbox_messages(wxid, before, limit + 1).await {
+        match state
+            .store
+            .list_inbox_messages(wxid, before, limit + 1)
+            .await
+        {
             Ok(mut rows) => {
                 let has_more = rows.len() > limit as usize;
                 if has_more {
@@ -814,7 +898,11 @@ async fn handle_v6_messages_get(
             Err(e) => internal_err(e),
         }
     } else {
-        match state.store.list_inbox_conversations(q.q.as_deref(), limit).await {
+        match state
+            .store
+            .list_inbox_conversations(q.q.as_deref(), limit)
+            .await
+        {
             Ok(conversations) => Json(json!({
                 "conversations": conversations,
                 "serverTime": server_time,
@@ -852,11 +940,28 @@ async fn handle_messages_updates(
         .split(',')
         .filter_map(|s| s.trim().parse::<i64>().ok())
         .collect();
-    let rows = state
-        .store
-        .list_inbox_messages(wxid, None, 100)
-        .await
-        .unwrap_or_default();
+    let rows = if wanted.is_empty() {
+        state
+            .store
+            .list_inbox_messages(wxid, None, 100)
+            .await
+            .unwrap_or_default()
+    } else {
+        if wanted.len() > 200 {
+            return error(StatusCode::BAD_REQUEST, "tooManyIds");
+        }
+        let mut rows = Vec::new();
+        for id in &wanted {
+            if let Ok(Some(m)) = state.store.get_inbox_message(*id).await
+                && m.hidden == 0
+                && m.wxid == wxid
+            {
+                rows.push(m);
+            }
+        }
+        rows.sort_by_key(|m| m.id);
+        rows
+    };
     let messages: Vec<Value> = rows
         .into_iter()
         .filter(|m| wanted.is_empty() || wanted.contains(&m.id))
@@ -885,17 +990,18 @@ async fn handle_messages_locate(
     }
     let mut target_id = q.id.filter(|&v| v > 0);
     if target_id.is_none()
-        && let Some(rid) = q.remote_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(rid) = q
+            .remote_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         let recent = state
             .store
             .list_inbox_messages(&q.wx_id, None, 200)
             .await
             .unwrap_or_default();
-        if let Some(found) = recent
-            .iter()
-            .find(|m| m.remote_id.as_deref() == Some(rid))
-        {
+        if let Some(found) = recent.iter().find(|m| m.remote_id.as_deref() == Some(rid)) {
             target_id = Some(found.id);
         }
     }
@@ -961,15 +1067,17 @@ async fn handle_messages_locate(
     .into_response()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize, Default)]
 struct V6SendMentions {
     #[serde(rename = "memberIds", default)]
     member_ids: Vec<String>,
     #[serde(default)]
     all: bool,
+    #[serde(default)]
+    inline: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize, Default)]
 struct V6SendMessageBody {
     #[serde(rename = "wxId", alias = "wxid")]
     wx_id: String,
@@ -1000,6 +1108,34 @@ async fn handle_v6_messages_post(
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
+    }
+    submit(&state, req).await
+}
+
+fn error(code: StatusCode, message: &str) -> Response {
+    (code, Json(json!({"error":message}))).into_response()
+}
+
+fn fingerprint(value: &Value) -> String {
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+}
+
+// Reserve before invoking Pad: a crash between Pad and SQLite/PG must not
+// cause a subsequent retry to send again. Store only the resulting row ID.
+async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
+    req.wx_id = req.wx_id.trim().to_owned();
+    req.text = req
+        .text
+        .take()
+        .or_else(|| req.body.take())
+        .map(|s| s.trim().to_owned());
+    req.body = None;
+    let request_id = req
+        .request_id
+        .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+        .clone();
+    if request_id.trim().is_empty() || request_id.len() > 128 || request_id.starts_with("revoke:") {
+        return error(StatusCode::BAD_REQUEST, "invalidRequestId");
     }
     let text = req
         .text
@@ -1044,24 +1180,101 @@ async fn handle_v6_messages_post(
         String::new()
     };
 
-    let mut quote_msg_id = req.quote_msg_id.clone().filter(|s| !s.is_empty());
-    let mut quote_sender = req.quote_sender.clone();
-    let mut quote_content = req.quote_content.clone();
-    if quote_msg_id.is_none()
-        && let Some(rid) = req.reply_to_id
-        && let Ok(Some(target)) = state.store.get_inbox_message(rid).await
-        && let Some(remote) = target.remote_id.filter(|s| !s.is_empty())
+    let quoting = req.reply_to_id.is_some() || req.quote_msg_id.is_some();
+    if text.chars().count() > 4000
+        || (attachment_id.is_some() && (!text.is_empty() || quoting || !at_csv.is_empty()))
     {
-        quote_msg_id = Some(remote);
-        quote_sender = target.sender_name.or(target.sender_id);
-        quote_content = Some(target.body);
+        return error(StatusCode::BAD_REQUEST, "invalidMessageCombination");
+    }
+    if !at_csv.is_empty()
+        && (quoting
+            || !req.wx_id.ends_with("@chatroom")
+            || req.mentions.as_ref().is_some_and(|m| {
+                (m.all && !m.member_ids.is_empty())
+                    || m.member_ids.len() > 20
+                    || m.member_ids
+                        .iter()
+                        .any(|id| id.is_empty() || id.contains(',') || id == "notify@all")
+            }))
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidMentions");
     }
 
+    let mut quote_msg_id = req.quote_msg_id.clone().filter(|s| !s.is_empty());
+    let mut quote_sender = req.quote_sender.clone();
+    let mut quote_name = req.quote_sender.clone();
+    let mut quote_content = req.quote_content.clone();
+    if let Some(rid) = req.reply_to_id {
+        let Ok(Some(target)) = state.store.get_inbox_message(rid).await else {
+            return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
+        };
+        if target.wxid != req.wx_id
+            || target.hidden != 0
+            || target.revoke_status.as_deref() == Some("revoked")
+        {
+            return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
+        }
+        quote_msg_id = target.remote_id;
+        quote_name = target.sender_name;
+        quote_sender = target.sender_id;
+        quote_content = Some(target.body);
+    }
+    if quoting
+        && quote_msg_id
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+            == 0
+    {
+        return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
+    }
+    let mut rendered = String::new();
+    if let Some(mentions) = &req.mentions {
+        if mentions.all && !mentions.inline {
+            rendered.push_str("@所有人\u{2005}");
+        }
+        for id in &mentions.member_ids {
+            let Ok(Some(member)) = state.store.get_room_member(&req.wx_id, id).await else {
+                return error(StatusCode::BAD_REQUEST, "invalidMentions");
+            };
+            if !mentions.inline {
+                rendered.push_str(&format!("@{}\u{2005}", member.best_name()));
+            }
+        }
+    }
+    rendered.push_str(text);
+    let text = rendered.as_str();
+    if let Some(id) = attachment_id.as_deref()
+        && resolve_media_file(id).is_none()
+    {
+        return error(StatusCode::NOT_FOUND, "mediaMissing");
+    }
+    let signature = fingerprint(&json!([session.wxid, &req]));
+    match state.store.reserve_send(&request_id, &signature).await {
+        Err(e) => return internal_err(e),
+        Ok(SendReservation::Conflict) => return error(StatusCode::CONFLICT, "requestConflict"),
+        Ok(SendReservation::Pending) => return error(StatusCode::CONFLICT, "requestPending"),
+        Ok(SendReservation::Completed(saved)) => {
+            if let Ok(id) = saved.parse::<i64>()
+                && let Ok(Some(row)) = state.store.get_inbox_message(id).await
+                && row.request_id.as_deref() == Some(request_id.as_str())
+                && row.hidden == 0
+            {
+                return Json(inbox_to_chat_message(row)).into_response();
+            }
+            return error(StatusCode::CONFLICT, "requestAlreadyProcessed");
+        }
+        Ok(SendReservation::Fresh) => {}
+    }
     let mut sent_msg_type = "text".to_string();
     let mut sent_body = text.to_string();
     let receipt = if let Some(ref att_id) = attachment_id {
         let Some(file_path) = resolve_media_file(att_id) else {
-            return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "mediaMissing" })),
+            )
+                .into_response();
         };
         let bytes = match tokio::fs::read(&file_path).await {
             Ok(b) => b,
@@ -1095,36 +1308,21 @@ async fn handle_v6_messages_post(
             if sent_body.is_empty() {
                 sent_body = String::new();
             }
-            state.wx.send_image(&session.wxid, req.wx_id.trim(), &bytes).await
+            state
+                .wx
+                .send_image(&session.wxid, req.wx_id.trim(), &bytes)
+                .await
         } else if meta_kind == "video" || mime.starts_with("video/") {
             let thumb = state
                 .media
                 .extract_video_thumbnail_jpeg(&bytes)
                 .await
                 .unwrap_or_default();
-            match state
+            sent_msg_type = "video".into();
+            state
                 .wx
                 .send_video(&session.wxid, req.wx_id.trim(), &bytes, &thumb, 5)
                 .await
-            {
-                Ok(r) => {
-                    sent_msg_type = "video".into();
-                    if sent_body.is_empty() {
-                        sent_body = String::new();
-                    }
-                    Ok(r)
-                }
-                Err(_) => {
-                    sent_msg_type = "file".into();
-                    if sent_body.is_empty() {
-                        sent_body = orig_name.clone();
-                    }
-                    state
-                        .wx
-                        .send_file(&session.wxid, req.wx_id.trim(), &orig_name, bytes)
-                        .await
-                }
-            }
         } else {
             sent_msg_type = "file".into();
             if sent_body.is_empty() {
@@ -1144,7 +1342,7 @@ async fn handle_v6_messages_post(
                 text,
                 qid,
                 quote_sender.as_deref().unwrap_or(req.wx_id.trim()),
-                quote_sender.as_deref().unwrap_or(""),
+                quote_name.as_deref().unwrap_or(""),
                 quote_content.as_deref().unwrap_or(""),
             )
             .await
@@ -1157,8 +1355,12 @@ async fn handle_v6_messages_post(
 
     let receipt = match receipt {
         Ok(r) => r,
-        Err(e) => return internal_err(e),
+        Err(_) => {
+            tracing::warn!("Pad submission returned no confirmed receipt, leaving status unknown");
+            wechat_pad::types::SendReceipt::default()
+        }
     };
+    let confirmed = receipt.new_msg_id.parse::<u64>().is_ok_and(|n| n != 0);
 
     let self_name = if !session.nickname.trim().is_empty() {
         session.nickname.clone()
@@ -1195,13 +1397,13 @@ async fn handle_v6_messages_post(
         id: 0,
         request_id: req.request_id,
         wxid: req.wx_id.trim().to_string(),
-        remote_id: (!receipt.new_msg_id.is_empty()).then_some(receipt.new_msg_id),
+        remote_id: confirmed.then_some(receipt.new_msg_id),
         sender_id: Some(session.wxid.clone()),
         sender_name: Some(self_name),
         body: sent_body,
         direction: "outgoing".into(),
         msg_type: Some(sent_msg_type),
-        status: "sent".into(),
+        status: if confirmed { "submitted" } else { "unknown" }.into(),
         timestamp: ts_sec,
         attachment_id,
         telegram_status: Some(if state.telegram.is_some() {
@@ -1220,6 +1422,13 @@ async fn handle_v6_messages_post(
     match state.store.insert_inbox_message(&msg).await {
         Ok(id) => {
             msg.id = id;
+            if let Err(err) = state
+                .store
+                .complete_send(&request_id, &id.to_string())
+                .await
+            {
+                tracing::warn!(%err,"Could not finalize send receipt; reservation remains blocked");
+            }
             state.publish_event(WebUiEvent::Message {
                 message: Box::new(msg.clone()),
             });
@@ -1252,7 +1461,21 @@ async fn handle_message_revoke(
         )
             .into_response();
     };
-    let Some(remote_id) = msg.remote_id.clone().filter(|s| !s.is_empty()) else {
+    if msg.direction != "outgoing"
+        || msg.sender_id.as_deref() != Some(session.wxid.as_str())
+        || msg.hidden != 0
+    {
+        return error(StatusCode::FORBIDDEN, "notOwned");
+    }
+    if msg.revoke_status.as_deref() == Some("revoked") {
+        return Json(json!({"id":id,"revokeStatus":"revoked","revokeTelegramStatus":"skipped"}))
+            .into_response();
+    }
+    let Some(remote_id) = msg
+        .remote_id
+        .clone()
+        .filter(|s| s.parse::<u64>().is_ok_and(|n| n != 0))
+    else {
         return Json(json!({
             "id": id,
             "revokeStatus": "unavailable",
@@ -1278,31 +1501,64 @@ async fn handle_message_revoke(
         .and_then(|d| d.get("createTime").and_then(Value::as_i64))
         .unwrap_or(fallback_ts);
 
+    if client_msg_id == 0 || Utc::now().timestamp().saturating_sub(create_time) >= 120 {
+        return error(StatusCode::CONFLICT, "revokeUnavailable");
+    }
+    let revoke_key = format!("revoke:{}:{}", session.wxid, id);
+    match state
+        .store
+        .reserve_send(&revoke_key, &fingerprint(&json!([msg.wxid, remote_id])))
+        .await
+    {
+        Ok(SendReservation::Fresh) => {}
+        Ok(_) => return error(StatusCode::CONFLICT, "revokeAlreadyAttempted"),
+        Err(e) => return internal_err(e),
+    }
     match state
         .wx
-        .revoke_msg(&session.wxid, &msg.wxid, &remote_id, client_msg_id, create_time)
+        .revoke_msg(
+            &session.wxid,
+            &msg.wxid,
+            &remote_id,
+            client_msg_id,
+            create_time,
+        )
         .await
     {
         Ok(()) => {
             let now = Utc::now().timestamp();
             msg.revoke_status = Some("revoked".into());
             msg.revoked_at = Some(now);
-            let _ = state.store.insert_inbox_message(&msg).await;
+            if let Err(e) = state.store.insert_inbox_message(&msg).await {
+                return internal_err(e);
+            }
+            let telegram_result = if let Some(port) = &state.telegram
+                && let Ok(Some(link)) = state.store.find_link_by_wx_msg_id(&remote_id).await
+                && link.wx_conversation_id == msg.wxid
+            {
+                match port.mark_revoked(link.tg_chat_id, link.tg_message_id).await {
+                    Ok(true) => "synced",
+                    Ok(false) => "skipped",
+                    Err(_) => "failed",
+                }
+            } else {
+                "skipped"
+            };
+            let _ = state
+                .store
+                .complete_send(&revoke_key, telegram_result)
+                .await;
             state.publish_event(WebUiEvent::Message {
                 message: Box::new(msg),
             });
-            Json(json!({
-                "id": id,
-                "revokeStatus": "revoked",
-                "revokeTelegramStatus": "skipped",
-            }))
-            .into_response()
+            Json(json!({"id":id,"revokeStatus":"revoked","revokeTelegramStatus":telegram_result}))
+                .into_response()
         }
         Err(err) => {
-            tracing::warn!(%err, id, "WebUI revoke_message failed");
+            tracing::warn!(%err, id, "WebUI revoke result uncertain");
             Json(json!({
                 "id": id,
-                "revokeStatus": "failed",
+                "revokeStatus": "unknown",
                 "revokeTelegramStatus": "skipped",
                 "error": err.to_string(),
             }))
@@ -1341,6 +1597,15 @@ async fn handle_message_sync(
         )
             .into_response();
     };
+    if msg.hidden != 0 || msg.revoke_status.as_deref() == Some("revoked") || !binding.enabled {
+        return error(StatusCode::CONFLICT, "syncUnavailable");
+    }
+    if matches!(
+        msg.telegram_status.as_deref(),
+        Some("synced" | "sent" | "syncing" | "queued" | "pending")
+    ) {
+        return Json(json!({"id":id,"telegramStatus":msg.telegram_status})).into_response();
+    }
     let sender = msg
         .sender_name
         .as_deref()
@@ -1356,18 +1621,78 @@ async fn handle_message_sync(
         bridge_core::escape_html(sender),
         bridge_core::escape_html(&body_text)
     );
-    let payload = bridge_core::TelegramDeliveryPayload::HtmlText {
-        html,
-        buttons: Vec::new(),
-        enable_link_preview: false,
-        raw_wechat_content: true,
+    use bridge_core::TelegramDeliveryPayload as Payload;
+    let payload = if let Some(att) = msg.attachment_id.as_deref() {
+        use base64::Engine;
+        let Some(path) = resolve_media_file(att) else {
+            return error(StatusCode::NOT_FOUND, "mediaMissing");
+        };
+        if tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|m| m.len() > 45 * 1024 * 1024)
+        {
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "syncMediaTooLarge");
+        }
+        let bytes = match tokio::fs::read(path).await {
+            Ok(data) => data,
+            Err(e) => return internal_err(e.into()),
+        };
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let file_name = read_media_meta(att)
+            .await
+            .and_then(|v| v["name"].as_str().map(str::to_string))
+            .unwrap_or_else(|| att.to_owned());
+        let caption_html = Some(html);
+        match msg.msg_type.as_deref() {
+            Some("image") => Payload::Photo {
+                caption_html,
+                file_name,
+                data_b64,
+                buttons: Vec::new(),
+            },
+            Some("video") => Payload::Video {
+                caption_html,
+                file_name,
+                data_b64,
+                duration_sec: None,
+            },
+            Some("voice") => Payload::Voice {
+                caption_html,
+                file_name,
+                data_b64,
+                duration_sec: None,
+                buttons: Vec::new(),
+                auto_transcript_talker: None,
+                auto_transcript_inbox_id: None,
+            },
+            _ => Payload::Document {
+                caption_html,
+                file_name,
+                data_b64,
+            },
+        }
+    } else if matches!(
+        msg.msg_type.as_deref(),
+        Some("image" | "voice" | "video" | "file" | "audio" | "sticker" | "emoji")
+    ) {
+        return error(StatusCode::NOT_FOUND, "mediaMissing");
+    } else {
+        Payload::HtmlText {
+            html,
+            buttons: Vec::new(),
+            enable_link_preview: false,
+            raw_wechat_content: true,
+        }
     };
     let payload_json = match serde_json::to_string(&payload) {
         Ok(s) => s,
         Err(e) => return internal_err(e.into()),
     };
     let outbox = bridge_storage::NewOutboxItem {
-        dedup_key: format!("webui_sync_{}_{}", msg.id, Utc::now().timestamp_millis()),
+        dedup_key: format!(
+            "webui_sync_{}_{}_{:?}",
+            msg.id, binding.tg_chat_id, binding.tg_topic_id
+        ),
         wx_msg_id: msg
             .remote_id
             .clone()
@@ -1624,14 +1949,20 @@ async fn handle_group_name(
         return resp;
     }
     let Ok(Some(session)) = state.store.get_session().await else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "wechatOffline" }))).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
     };
     match state
         .wx
         .set_chatroom_name(&session.wxid, &body.wx_id, body.value.trim())
         .await
     {
-        Ok(()) => Json(json!({ "roomWxId": body.wx_id, "name": body.value.trim() })).into_response(),
+        Ok(()) => {
+            Json(json!({ "roomWxId": body.wx_id, "name": body.value.trim() })).into_response()
+        }
         Err(e) => internal_err(e),
     }
 }
@@ -1646,7 +1977,11 @@ async fn handle_group_remark(
         return resp;
     }
     let Ok(Some(session)) = state.store.get_session().await else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "wechatOffline" }))).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
     };
     match state
         .wx
@@ -1668,7 +2003,11 @@ async fn handle_group_nickname(
         return resp;
     }
     let Ok(Some(session)) = state.store.get_session().await else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "wechatOffline" }))).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
     };
     match state
         .wx
@@ -1681,6 +2020,44 @@ async fn handle_group_nickname(
 }
 
 /// Exact `ConfigSnapshot` contract expected by `webui/src/lib/api.ts` & `app.tsx`.
+const TEMPLATES: [(&str, &str, &str); 6] = [
+    ("CONTACT_MESSAGE_GROUP", "私聊消息前缀", ""),
+    (
+        "ROOM_MESSAGE_GROUP",
+        "群聊消息前缀",
+        r#"<a href="https://wx.invalid">#[wechat_name]</a>"#,
+    ),
+    (
+        "OFFICIAL_MESSAGE_GROUP",
+        "公众号消息前缀",
+        r#"<a href="https://wx.invalid">#[name]</a>"#,
+    ),
+    ("MESSAGE_DISPLAY", "正文格式", "#[identity]#[br]#[body]"),
+    ("CREATE_ROOM_NAME", "微信群对应的群名称", "#[alias_first]"),
+    (
+        "CREATE_CONTACT_NAME",
+        "联系人对应的群名称",
+        "#[alias]#[[name]]",
+    ),
+];
+
+fn config_revision(
+    cfg: &bridge_core::BotRuntimeConfig,
+    settings: &BTreeMap<String, String>,
+) -> String {
+    let templates = TEMPLATES
+        .iter()
+        .map(|(key, _, _)| settings.get(*key))
+        .collect::<Vec<_>>();
+    fingerprint(&json!([
+        cfg,
+        settings.get("ai-api-key"),
+        settings.get("ai-api-url"),
+        settings.get("ai-model"),
+        settings.get("open-api-key"),
+        templates
+    ]))
+}
 async fn handle_v6_config_get(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
@@ -1689,24 +2066,23 @@ async fn handle_v6_config_get(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let cfg = state
-        .store
-        .get_v6_bot_config()
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let settings: BTreeMap<String, String> = state
-        .store
-        .list_app_settings()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let _guard = state.config_write.lock().await;
+    config_snapshot(&state).await
+}
 
-    let (ai_url, ai_key_set, ai_model, env_overridden) = resolve_ai_config_meta(&state, &settings);
+async fn config_snapshot(state: &WebUiState) -> Response {
+    let cfg = match state.store.get_v6_bot_config().await {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => return internal_err(e),
+    };
+    let settings = match state.store.list_app_settings().await {
+        Ok(items) => items.into_iter().collect(),
+        Err(e) => return internal_err(e),
+    };
+    let (ai_url, ai_key_set, ai_model, mut env_overridden) =
+        resolve_ai_config_meta(state, &settings);
 
-    let values = json!({
+    let mut values = json!({
         "selfMessage": cfg.self_message,
         "receivePublicAccount": cfg.receive_public_account,
         "onlyReceiveOfficialNotify": cfg.only_receive_official_notify,
@@ -1723,15 +2099,17 @@ async fn handle_v6_config_get(
         "forumTopicsMode": cfg.forum_topics_mode,
         "AI_API_URL": ai_url,
         "AI_API_KEY": "",
+        "OPEN_API_KEY": "",
         "AI_MODEL": ai_model,
     });
 
     let groups = json!([
         { "id": "runtime", "label": "运行开关", "caption": "动态生效的转发与显示设置", "icon": "sliders" },
         { "id": "forward", "label": "Telegram 显示与转发", "caption": "Emoji 能力与单会话显示覆写", "icon": "send" },
+        { "id":"templates","label":"消息样式","caption":"消息前缀、正文与群名","icon":"type" },
         { "id": "ai", "label": "AI 与语音", "caption": "OpenAI 兼容接口、模型选择与连接测试", "icon": "spark" }
     ]);
-    let fields = json!([
+    let mut fields = json!([
         { "key": "selfMessage", "label": "转发自己在微信发送的消息", "description": "同步自己在微信端发出的消息", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "receivePublicAccount", "label": "接收公众号消息", "description": "转发微信公众号推送", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "onlyReceiveOfficialNotify", "label": "公众号仅接收通知消息", "description": "过滤非通知类公众号推文", "group": "runtime", "type": "boolean", "source": "runtime" },
@@ -1745,15 +2123,42 @@ async fn handle_v6_config_get(
         { "key": "autoArchive", "label": "微信端自动归档同步", "description": "同步归档长期不活跃的对话", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "forumTopicsMode", "label": "公众号 / 会话 Topics 模式", "description": "控制是否将公众号收敛至 Forum 话题群（off / official_only / categorized / unified），实时生效", "group": "forward", "type": "select", "options": ["off", "official_only", "categorized", "unified"], "source": "runtime" },
         { "key": "AI_API_URL", "label": "AI API 地址", "description": "OpenAI 兼容 Base URL（例如 https://api.openai.com/v1），保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
+        { "key":"OPEN_API_KEY","label":"开放接口密钥","description":"用于公众号开放接口，至少 16 个字符。留空保留。", "group":"runtime","type":"password","source":"runtime" },
         { "key": "AI_API_KEY", "label": "AI API 密钥", "description": "留空则保留当前已保存的密钥，保存后立即生效", "group": "ai", "type": "password", "source": "runtime" },
         { "key": "AI_MODEL", "label": "AI 模型名称", "description": "用于回复建议、/ai 命令与自动化脚本草稿生成，保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
         { "key": "aiContextLimit", "label": "AI 上下文消息条数", "description": "调用 /ai 建议回复时读取的最近聊天记录条数（1-100），实时生效", "group": "ai", "type": "number", "source": "runtime" },
     ]);
 
+    let mut defaults = json!({});
+    for (key, label, default) in TEMPLATES {
+        let mut value = settings
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or(default)
+            .to_owned();
+        if let Ok(overridden) = std::env::var(key) {
+            env_overridden.push(key.into());
+            value = overridden;
+        }
+        defaults[key] = json!(default);
+        values[key] = json!(value);
+        let description = match key {
+            "MESSAGE_DISPLAY" => "用 #[identity]、#[br] 和 #[body] 组合前缀、换行与正文。",
+            "CREATE_ROOM_NAME" | "CREATE_CONTACT_NAME" => {
+                "创建群聊时使用。可用 #[alias_first]、#[alias]、#[name] 或 #[topic]。"
+            }
+            _ => "支持 HTML 和 #[wechat_name]、#[name] 等占位符。留空时隐藏前缀。",
+        };
+        fields.as_array_mut().unwrap().push(json!({"key":key,"label":label,"description":description,"group":"templates","type":"textarea","source":"environment"}));
+    }
+    if std::env::var("OPEN_API_KEY").is_ok_and(|v| !v.is_empty()) {
+        env_overridden.push("OPEN_API_KEY".into());
+    }
     Json(json!({
-        "revision": Utc::now().timestamp().to_string(),
+        "templateDefaults":defaults,
+        "revision": config_revision(&cfg,&settings),
         "values": values,
-        "secrets": { "AI_API_KEY": ai_key_set },
+        "secrets": { "AI_API_KEY": ai_key_set, "OPEN_API_KEY": settings.get("open-api-key").is_some_and(|s|!s.is_empty())||std::env::var("OPEN_API_KEY").is_ok_and(|s|!s.is_empty()) },
         "envOverridden": env_overridden,
         "restartRequired": false,
         "runtimeAvailable": true,
@@ -1762,7 +2167,7 @@ async fn handle_v6_config_get(
         "groups": groups,
         "mode": state.mode(),
         "telegramEnabled": state.telegram.is_some(),
-        "settings": settings,
+
     }))
     .into_response()
 }
@@ -1781,22 +2186,79 @@ async fn handle_v6_config_patch(
         .and_then(Value::as_object)
         .or_else(|| body.as_object());
 
-    let mut cfg = state
-        .store
-        .get_v6_bot_config()
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-
+    let _guard = state.config_write.lock().await;
+    let mut cfg = match state.store.get_v6_bot_config().await {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => return internal_err(e),
+    };
+    if let Some(revision) = body.get("revision") {
+        let settings = match state.store.list_app_settings().await {
+            Ok(items) => items.into_iter().collect(),
+            Err(e) => return internal_err(e),
+        };
+        if revision != &config_revision(&cfg, &settings) {
+            return error(StatusCode::CONFLICT, "conflict");
+        }
+    }
     if let Some(map) = values_obj {
+        let mut templates = Vec::new();
+        for (key, _, default) in TEMPLATES {
+            if let Some(value) = map.get(key) {
+                let Some(text) = value.as_str().filter(|s| s.chars().count() <= 4000) else {
+                    return error(StatusCode::BAD_REQUEST, "invalidTemplate");
+                };
+                if std::env::var(key).is_ok() {
+                    return error(StatusCode::CONFLICT, "envOverridden");
+                }
+                let effective = if text.trim().is_empty() && !key.ends_with("_GROUP") {
+                    default
+                } else {
+                    text
+                };
+                if key == "MESSAGE_DISPLAY" && !effective.contains("#[body]") {
+                    return error(StatusCode::BAD_REQUEST, "missingMessageBody");
+                }
+                templates.push((key, effective));
+            }
+        }
+        if map
+            .get("aiContextLimit")
+            .is_some_and(|v| !v.as_i64().is_some_and(|n| (1..=100).contains(&n)))
+        {
+            return error(StatusCode::BAD_REQUEST, "invalidContextLimit");
+        }
+        if map
+            .get("OPEN_API_KEY")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty() && v.trim().len() < 16)
+        {
+            return error(StatusCode::BAD_REQUEST, "weakOpenApiKey");
+        }
+        for (k, v) in templates {
+            if let Err(e) = state.store.set_app_setting(k, v).await {
+                return internal_err(e);
+            }
+        }
+        if let Some(key) = map
+            .get("OPEN_API_KEY")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            if let Err(e) = state.store.set_app_setting("open-api-key", key).await {
+                return internal_err(e);
+            }
+        }
         if let Some(v) = map.get("selfMessage").and_then(Value::as_bool) {
             cfg.self_message = v;
         }
         if let Some(v) = map.get("receivePublicAccount").and_then(Value::as_bool) {
             cfg.receive_public_account = v;
         }
-        if let Some(v) = map.get("onlyReceiveOfficialNotify").and_then(Value::as_bool) {
+        if let Some(v) = map
+            .get("onlyReceiveOfficialNotify")
+            .and_then(Value::as_bool)
+        {
             cfg.only_receive_official_notify = v;
         }
         if let Some(v) = map.get("emojiPicture").and_then(Value::as_bool) {
@@ -1810,7 +2272,10 @@ async fn handle_v6_config_patch(
         if let Some(v) = map.get("botUiEmoji").and_then(Value::as_bool) {
             cfg.bot_ui_emoji = v;
         }
-        if let Some(v) = map.get("collapseConsecutiveSender").and_then(Value::as_bool) {
+        if let Some(v) = map
+            .get("collapseConsecutiveSender")
+            .and_then(Value::as_bool)
+        {
             cfg.collapse_consecutive_sender = v;
         }
         if let Some(v) = map.get("syncWechat").and_then(Value::as_bool) {
@@ -1837,15 +2302,21 @@ async fn handle_v6_config_patch(
             cfg.forum_topics_mode = mode.to_string();
         }
         if let Some(url) = map.get("AI_API_URL").and_then(Value::as_str) {
-            let _ = state.store.set_app_setting("ai-api-url", url.trim()).await;
+            if let Err(e) = state.store.set_app_setting("ai-api-url", url.trim()).await {
+                return internal_err(e);
+            }
         }
         if let Some(key) = map.get("AI_API_KEY").and_then(Value::as_str)
             && !key.trim().is_empty()
         {
-            let _ = state.store.set_app_setting("ai-api-key", key.trim()).await;
+            if let Err(e) = state.store.set_app_setting("ai-api-key", key.trim()).await {
+                return internal_err(e);
+            }
         }
         if let Some(model) = map.get("AI_MODEL").and_then(Value::as_str) {
-            let _ = state.store.set_app_setting("ai-model", model.trim()).await;
+            if let Err(e) = state.store.set_app_setting("ai-model", model.trim()).await {
+                return internal_err(e);
+            }
         }
     }
 
@@ -1856,41 +2327,7 @@ async fn handle_v6_config_patch(
         port.on_bot_config_updated(&cfg).await;
     }
 
-    let settings: BTreeMap<String, String> = state
-        .store
-        .list_app_settings()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    let (ai_url, ai_key_set, ai_model, env_overridden) = resolve_ai_config_meta(&state, &settings);
-
-    Json(json!({
-        "revision": Utc::now().timestamp().to_string(),
-        "values": {
-            "selfMessage": cfg.self_message,
-            "receivePublicAccount": cfg.receive_public_account,
-            "onlyReceiveOfficialNotify": cfg.only_receive_official_notify,
-            "botUiEmoji": cfg.bot_ui_emoji,
-            "collapseConsecutiveSender": cfg.collapse_consecutive_sender,
-            "syncWechat": cfg.sync_wechat,
-            "deleteAvatarNotices": cfg.delete_avatar_notices,
-            "deleteTitleNotices": cfg.delete_title_notices,
-            "autoTranscript": cfg.auto_transcript,
-            "autoArchive": cfg.auto_archive,
-            "language": cfg.language,
-            "forumTopicsMode": cfg.forum_topics_mode,
-            "AI_API_URL": ai_url,
-            "AI_API_KEY": "",
-            "AI_MODEL": ai_model,
-        },
-        "secrets": { "AI_API_KEY": ai_key_set },
-        "envOverridden": env_overridden,
-        "restartRequired": false,
-        "runtimeAvailable": true,
-        "startedAt": Utc::now().to_rfc3339(),
-    }))
-    .into_response()
+    config_snapshot(&state).await
 }
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
@@ -1917,7 +2354,9 @@ impl Default for TelegramDisplayPolicyStore {
     }
 }
 
-async fn load_display_policy(store: &dyn bridge_storage::BridgeStore) -> TelegramDisplayPolicyStore {
+async fn load_display_policy(
+    store: &dyn bridge_storage::BridgeStore,
+) -> TelegramDisplayPolicyStore {
     store
         .get_app_setting("telegram-display-policy")
         .await
@@ -1981,7 +2420,15 @@ async fn handle_telegram_display_patch(
         )
             .into_response();
     }
+    let _guard = state.config_write.lock().await;
     let mut policy = load_display_policy(state.store.as_ref()).await;
+    if patch
+        .revision
+        .as_ref()
+        .is_some_and(|r| *r != policy.revision)
+    {
+        return error(StatusCode::CONFLICT, "conflict");
+    }
     if let Some(cid) = patch.chat_id {
         if mode == "inherit" {
             policy.chats.remove(&cid.to_string());
@@ -1995,12 +2442,15 @@ async fn handle_telegram_display_patch(
             mode.to_string()
         };
     }
-    policy.revision = Utc::now().timestamp_millis().to_string();
+    policy.revision = uuid::Uuid::new_v4().to_string();
     if let Ok(serialized) = serde_json::to_string(&policy) {
-        let _ = state
+        if let Err(e) = state
             .store
             .set_app_setting("telegram-display-policy", &serialized)
-            .await;
+            .await
+        {
+            return internal_err(e);
+        }
     }
     let env_overridden = std::env::var("TELEGRAM_DISPLAY_MODE")
         .ok()
@@ -2136,7 +2586,11 @@ async fn handle_avatar(
         }
         return resp;
     }
-    (StatusCode::NOT_FOUND, Json(json!({ "error": "avatarMissing" }))).into_response()
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "avatarMissing" })),
+    )
+        .into_response()
 }
 
 fn webui_media_dir() -> PathBuf {
@@ -2188,7 +2642,9 @@ fn detect_mime_and_ext(bytes: &[u8], hint_name: Option<&str>) -> (&'static str, 
     if bytes.starts_with(b"OggS") {
         return ("audio/ogg", "ogg");
     }
-    if bytes.starts_with(b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
         return ("audio/mpeg", "mp3");
     }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
@@ -2250,8 +2706,15 @@ async fn handle_media_upload(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
+    if body.len() > 50 * 1024 * 1024 {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "mediaTooLarge");
+    }
     if body.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "emptyFile" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "emptyFile" })),
+        )
+            .into_response();
     }
     let dir = webui_media_dir();
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
@@ -2299,7 +2762,10 @@ async fn try_download_inbox_media_on_demand(
     let xml = extract_source_xml(Some(src_str))?;
     let raw_msg_id = src
         .get("MsgId")
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
         .unwrap_or(0);
     let kind = msg.msg_type.as_deref().unwrap_or("file");
 
@@ -2339,7 +2805,11 @@ async fn try_download_inbox_media_on_demand(
                 .map(|p| p.cdn_url.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| extract_xml_attr(&xml, "cdnurl"));
-            let bytes = state.wx.download_emoji(&session.wxid, &md5, &cdn_url).await.ok()?;
+            let bytes = state
+                .wx
+                .download_emoji(&session.wxid, &md5, &cdn_url)
+                .await
+                .ok()?;
             (bytes, format!("emoji-{}.gif", msg.id))
         }
         "voice" => {
@@ -2441,8 +2911,7 @@ fn extract_xml_attr(xml: &str, attr: &str) -> String {
     while let Some(rel) = lower_xml[search_from..].find(&lower_attr) {
         let pos = search_from + rel;
         let prev_ok = pos == 0
-            || !xml.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                && xml.as_bytes()[pos - 1] != b'_';
+            || !xml.as_bytes()[pos - 1].is_ascii_alphanumeric() && xml.as_bytes()[pos - 1] != b'_';
         let after_name = &xml[pos + lower_attr.len()..];
         let trimmed = after_name.trim_start();
         if prev_ok && let Some(after_eq) = trimmed.strip_prefix('=') {
@@ -2471,13 +2940,20 @@ async fn handle_media_message(
         return resp;
     }
     let Ok(Some(msg)) = state.store.get_inbox_message(id).await else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     };
     let kind = match msg.msg_type.as_deref().unwrap_or("file") {
         "sticker" => "emoji",
         other => other,
     };
-    if let Some(att_id) = msg.attachment_id.as_deref().filter(|s| !s.trim().is_empty())
+    if let Some(att_id) = msg
+        .attachment_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
         && let Some(candidate) = resolve_media_file(att_id)
         && let Ok(bytes) = tokio::fs::read(&candidate).await
     {
@@ -2491,7 +2967,10 @@ async fn handle_media_message(
             .as_ref()
             .and_then(|m| m.get("name").and_then(Value::as_str).map(String::from))
             .or(details_title)
-            .or_else(|| (!msg.body.trim().is_empty() && !msg.body.starts_with('[')).then(|| msg.body.clone()));
+            .or_else(|| {
+                (!msg.body.trim().is_empty() && !msg.body.starts_with('['))
+                    .then(|| msg.body.clone())
+            });
         let (mime, ext) = detect_mime_and_ext(&bytes, hint_name.as_deref());
         let name = hint_name.unwrap_or_else(|| format!("{kind}-{id}.{ext}"));
         return Json(json!({
@@ -2517,7 +2996,11 @@ async fn handle_media_message(
         .into_response();
     }
 
-    (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response()
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "mediaMissing" })),
+    )
+        .into_response()
 }
 
 async fn handle_media_by_id(
@@ -2530,7 +3013,11 @@ async fn handle_media_by_id(
         return resp;
     }
     let Some(candidate) = resolve_media_file(&id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     };
     match tokio::fs::read(&candidate).await {
         Ok(bytes) => {
@@ -2548,7 +3035,11 @@ async fn handle_media_by_id(
             );
             resp
         }
-        Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response(),
     }
 }
 
@@ -2562,7 +3053,10 @@ async fn handle_media_thumbnail(
         return resp;
     }
     let Some(candidate) = resolve_media_file(&id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "thumbnailUnavailable" })))
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "thumbnailUnavailable" })),
+        )
             .into_response();
     };
     let thumb_path = webui_media_dir().join(format!("{id}.thumb.jpg"));
@@ -2575,7 +3069,10 @@ async fn handle_media_thumbnail(
             .is_err()
         {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            return (StatusCode::NOT_FOUND, Json(json!({ "error": "thumbnailUnavailable" })))
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "thumbnailUnavailable" })),
+            )
                 .into_response();
         }
         let _ = tokio::fs::rename(&tmp_path, &thumb_path).await;
@@ -2591,7 +3088,10 @@ async fn handle_media_thumbnail(
             );
             resp
         }
-        _ => (StatusCode::NOT_FOUND, Json(json!({ "error": "thumbnailUnavailable" })))
+        _ => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "thumbnailUnavailable" })),
+        )
             .into_response(),
     }
 }
@@ -2621,13 +3121,25 @@ async fn handle_media_transcript(
             .into_response();
     };
     let Ok(Some(msg)) = state.store.get_inbox_message(msg_id).await else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     };
     let Some(xml) = extract_source_xml(msg.source.as_deref()) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     };
     let Some(app) = bridge_core::parse_app_msg(&xml) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     };
     let rec = bridge_core::parse_chat_record(&app.record_item);
     let Some(att) = rec
@@ -2635,7 +3147,11 @@ async fn handle_media_transcript(
         .iter()
         .find(|a| a.id == q.id || a.data_id == q.id)
     else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     };
 
     let safe_key: String = format!("tr-{msg_id}-{}", att.id)
@@ -2675,10 +3191,18 @@ async fn handle_media_transcript(
         )
         .await
     else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     };
     if bytes.is_empty() {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     }
     let dir = webui_media_dir();
     let _ = tokio::fs::create_dir_all(&dir).await;
@@ -2705,16 +3229,32 @@ async fn handle_media_red_packet(
         return resp;
     }
     let Ok(Some(msg)) = state.store.get_inbox_message(id).await else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     };
     let Some(xml) = extract_source_xml(msg.source.as_deref()) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     };
     let Some(rp) = bridge_core::parse_red_packet_xml(&xml) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     };
     let Some(cover_url) = rp.cover_url else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response();
     };
     match state.wx.fetch_url_bytes(&cover_url).await {
         Ok((bytes, ct)) if !bytes.is_empty() => {
@@ -2728,7 +3268,11 @@ async fn handle_media_red_packet(
             );
             resp
         }
-        _ => (StatusCode::NOT_FOUND, Json(json!({ "error": "mediaMissing" }))).into_response(),
+        _ => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mediaMissing" })),
+        )
+            .into_response(),
     }
 }
 
@@ -2856,7 +3400,11 @@ async fn handle_red_packet_open(
         }))
         .into_response();
     };
-    match state
+    let key=format!("packet:{}:{}", session.wxid,rp.send_id);
+    if rp.send_id.is_empty() || !matches!(state.store.reserve_send(&key,&msg.wxid).await,Ok(bridge_storage::SendReservation::Fresh)){
+        return Json(json!({"state":"unknown","canOpen":false})).into_response();
+    }
+    let result = match state
         .wx
         .open_hong_bao(&session.wxid, &xml, &msg.wxid, &rp.send_id, &rp.scene_id)
         .await
@@ -2878,7 +3426,9 @@ async fn handle_red_packet_open(
             "canOpen": false,
         }))
         .into_response(),
-    }
+    };
+    let _=state.store.complete_send(&key,"processed").await;
+    result
 }
 
 #[derive(Debug, Deserialize)]
@@ -2912,7 +3462,11 @@ async fn handle_group_create(
         )
             .into_response();
     };
-    match state.wx.create_chatroom(&session.wxid, &body.member_wx_ids).await {
+    match state
+        .wx
+        .create_chatroom(&session.wxid, &body.member_wx_ids)
+        .await
+    {
         Ok(room_id) => {
             let desired_name = body.name.trim();
             if !desired_name.is_empty() {
@@ -2971,7 +3525,12 @@ async fn handle_group_invite(
         .unwrap_or(0);
     match state
         .wx
-        .invite_chatroom_members(&session.wxid, &body.wx_id, &body.member_wx_ids, current_count)
+        .invite_chatroom_members(
+            &session.wxid,
+            &body.wx_id,
+            &body.member_wx_ids,
+            current_count,
+        )
         .await
     {
         Ok(mode) => Json(json!({
@@ -3129,9 +3688,17 @@ async fn handle_moments_list(
         return resp;
     }
     let Ok(Some(session)) = state.store.get_session().await else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "wechatOffline" }))).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
     };
-    match state.wx.get_moments_list(&session.wxid, &q.md5, q.max_id).await {
+    match state
+        .wx
+        .get_moments_list(&session.wxid, &q.md5, q.max_id)
+        .await
+    {
         Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
         Err(e) => internal_err(e),
     }
@@ -3160,7 +3727,11 @@ async fn handle_moments_comment(
         return resp;
     }
     let Ok(Some(session)) = state.store.get_session().await else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "wechatOffline" }))).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
     };
     match state
         .wx
@@ -3196,9 +3767,15 @@ fn resolve_ai_config_meta(
         .get("ai-model")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let env_url = std::env::var("AI_API_URL").ok().filter(|s| !s.trim().is_empty());
-    let env_key = std::env::var("AI_API_KEY").ok().filter(|s| !s.trim().is_empty());
-    let env_model = std::env::var("AI_MODEL").ok().filter(|s| !s.trim().is_empty());
+    let env_url = std::env::var("AI_API_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_key = std::env::var("AI_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_model = std::env::var("AI_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let url = db_url.or(env_url).unwrap_or_default();
     let key_set = db_key.is_some() || env_key.is_some();
     let model = db_model
@@ -3241,19 +3818,35 @@ async fn resolve_ai_credentials(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or(db_url)
-        .or_else(|| std::env::var("AI_API_URL").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("AI_API_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_default();
     let key = db_key
-        .or_else(|| std::env::var("AI_API_KEY").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("AI_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_default();
     let model = override_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or(db_model)
-        .or_else(|| std::env::var("AI_MODEL").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("AI_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_else(|| "gpt-4o-mini".into());
-    (url.trim().to_string(), key.trim().to_string(), model.trim().to_string())
+    (
+        url.trim().to_string(),
+        key.trim().to_string(),
+        model.trim().to_string(),
+    )
 }
 
 async fn handle_ai_reply(
@@ -3273,9 +3866,18 @@ async fn handle_ai_reply(
         )
             .into_response();
     }
+    let limit = state
+        .store
+        .get_v6_bot_config()
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .ai_context_limit
+        .clamp(1, 100);
     let recent = state
         .store
-        .list_inbox_messages(&req.wx_id, None, 15)
+        .list_inbox_messages(&req.wx_id, None, i64::from(limit))
         .await
         .unwrap_or_default();
     let history: String = recent
@@ -3349,10 +3951,13 @@ async fn handle_ai_models(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let (api_url, api_key, _) =
-        resolve_ai_credentials(&state, req.url.as_deref(), None).await;
+    let (api_url, api_key, _) = resolve_ai_credentials(&state, req.url.as_deref(), None).await;
     if !(api_url.starts_with("http://") || api_url.starts_with("https://")) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "aiInvalidURL" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "aiInvalidURL" })),
+        )
+            .into_response();
     }
     let started = std::time::Instant::now();
     let client = match reqwest::Client::builder()
@@ -3385,22 +3990,46 @@ async fn handle_ai_models(
     };
     let code = resp.status().as_u16();
     if code == 401 || code == 403 {
-        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiUnauthorized" }))).into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "aiUnauthorized" })),
+        )
+            .into_response();
     }
     if code == 404 {
-        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiEndpointMissing" }))).into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "aiEndpointMissing" })),
+        )
+            .into_response();
     }
     if code == 429 {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "aiRateLimited" }))).into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "aiRateLimited" })),
+        )
+            .into_response();
     }
     if !resp.status().is_success() {
-        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiRequestRejected" }))).into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "aiRequestRejected" })),
+        )
+            .into_response();
     }
     let Ok(body) = resp.json::<Value>().await else {
-        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiInvalidModels" }))).into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "aiInvalidModels" })),
+        )
+            .into_response();
     };
     let Some(arr) = body.get("data").and_then(Value::as_array) else {
-        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiInvalidModels" }))).into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "aiInvalidModels" })),
+        )
+            .into_response();
     };
     let mut models: Vec<String> = arr
         .iter()
@@ -3427,10 +4056,18 @@ async fn handle_ai_test(
     let (api_url, api_key, model) =
         resolve_ai_credentials(&state, req.url.as_deref(), req.model.as_deref()).await;
     if !(api_url.starts_with("http://") || api_url.starts_with("https://")) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "aiInvalidURL" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "aiInvalidURL" })),
+        )
+            .into_response();
     }
     if model.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "aiModelRequired" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "aiModelRequired" })),
+        )
+            .into_response();
     }
     let started = std::time::Instant::now();
     let client = match reqwest::Client::builder()
@@ -3469,16 +4106,32 @@ async fn handle_ai_test(
     };
     let code = resp.status().as_u16();
     if code == 401 || code == 403 {
-        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiUnauthorized" }))).into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "aiUnauthorized" })),
+        )
+            .into_response();
     }
     if code == 404 {
-        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiEndpointMissing" }))).into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "aiEndpointMissing" })),
+        )
+            .into_response();
     }
     if code == 429 {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "aiRateLimited" }))).into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "aiRateLimited" })),
+        )
+            .into_response();
     }
     if !resp.status().is_success() {
-        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "aiRequestRejected" }))).into_response();
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "aiRequestRejected" })),
+        )
+            .into_response();
     }
     let reply = resp
         .json::<Value>()
@@ -3505,7 +4158,11 @@ async fn build_automation_metadata(state: &WebUiState) -> Value {
     let snap = state.automation.snapshot();
     let session = state.store.get_session().await.ok().flatten();
     let account_id = session.as_ref().map(|s| s.wxid.as_str()).unwrap_or("");
-    let rooms = state.store.list_rooms(None, 200).await.unwrap_or_default();
+    let rooms = state
+        .store
+        .list_rooms(None, 10000)
+        .await
+        .unwrap_or_default();
     let mut scopes: Vec<Value> = Vec::new();
     if !account_id.is_empty() {
         for r in &rooms {
@@ -3517,6 +4174,18 @@ async fn build_automation_metadata(state: &WebUiState) -> Value {
             }));
         }
     }
+    if let Some(tg) = state.telegram.as_ref()
+        && let Some(bot_id) = tg.status().await.bot_id
+        && let Ok(bindings) = state.store.list_bindings().await
+    {
+        for b in bindings.into_iter().filter(|b| b.tg_chat_id < 0) {
+            let mut scope = json!({"source":"telegram","accountId":bot_id.to_string(),"groupId":b.tg_chat_id.to_string(),"name":b.title});
+            if let Some(topic) = b.tg_topic_id {
+                scope["topicId"] = json!(topic.to_string());
+            }
+            scopes.push(scope);
+        }
+    }
     let mut samples: Vec<Value> = snap
         .samples
         .iter()
@@ -3524,7 +4193,11 @@ async fn build_automation_metadata(state: &WebUiState) -> Value {
         .collect();
     if samples.is_empty() && !account_id.is_empty() {
         for r in rooms.iter().take(5) {
-            if let Ok(msgs) = state.store.list_inbox_messages(&r.chatroom_id, None, 2).await {
+            if let Ok(msgs) = state
+                .store
+                .list_inbox_messages(&r.chatroom_id, None, 2)
+                .await
+            {
                 for m in msgs {
                     if !m.body.trim().is_empty() {
                         samples.push(json!({
@@ -3647,7 +4320,11 @@ async fn handle_automation_generate(
     }
     let requirement = req.requirement.trim();
     if requirement.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "requirementRequired" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "requirementRequired" })),
+        )
+            .into_response();
     }
     let (api_url, api_key, model) = resolve_ai_credentials(&state, None, None).await;
     if api_url.is_empty() || api_key.is_empty() {
@@ -3736,9 +4413,15 @@ async fn handle_automation_put(
 
 async fn build_mcp_metadata(state: &WebUiState) -> Value {
     let mut env_overridden = Vec::<String>::new();
-    let env_enabled = std::env::var("MCP_ENABLED").ok().filter(|s| !s.trim().is_empty());
-    let env_write = std::env::var("MCP_TOKEN").ok().filter(|s| !s.trim().is_empty());
-    let env_read = std::env::var("MCP_READ_TOKEN").ok().filter(|s| !s.trim().is_empty());
+    let env_enabled = std::env::var("MCP_ENABLED")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_write = std::env::var("MCP_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_read = std::env::var("MCP_READ_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     if env_enabled.is_some() {
         env_overridden.push("MCP_ENABLED".into());
     }
@@ -3756,7 +4439,12 @@ async fn build_mcp_metadata(state: &WebUiState) -> Value {
         .flatten();
     let enabled = env_enabled
         .or(db_enabled)
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
         .unwrap_or(true);
     let endpoint = state
         .store
@@ -3878,10 +4566,17 @@ async fn handle_mcp_token(
         "write" => ("mcp-token", "MCP_TOKEN", "write"),
         "read" => ("mcp-read-token", "MCP_READ_TOKEN", "read"),
         _ => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalidRole" }))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalidRole" })),
+            )
+                .into_response();
         }
     };
-    if std::env::var(env_name).ok().is_some_and(|s| !s.trim().is_empty()) {
+    if std::env::var(env_name)
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "error": "tokenEnvOverridden" })),
@@ -3924,7 +4619,11 @@ async fn handle_mcp_token(
             fresh
         }
         _ => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalidAction" }))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalidAction" })),
+            )
+                .into_response();
         }
     };
     let rev = Utc::now().timestamp_millis().to_string();

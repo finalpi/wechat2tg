@@ -124,13 +124,13 @@ pub struct ChatRoomMeta {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SendReceipt {
-    #[serde(rename = "MsgId", alias = "msgid", default)]
+    #[serde(rename = "MsgId", alias = "msgid", alias = "msgId", default)]
     pub msg_id: i64,
-    #[serde(rename = "NewMsgId", alias = "newmsgid", default, deserialize_with = "de_string_or_u64")]
+    #[serde(rename = "NewMsgId", alias = "newmsgid", alias = "newMsgId", default, deserialize_with = "de_string_or_u64")]
     pub new_msg_id: String,
-    #[serde(rename = "ClientMsgId", alias = "ClientMsgid", alias = "clientmsgid", default)]
+    #[serde(rename = "ClientMsgId", alias = "ClientMsgid", alias = "clientmsgid", alias = "clientMsgId", default)]
     pub client_msg_id: Option<i64>,
-    #[serde(rename = "CreateTime", alias = "Createtime", alias = "createtime", default)]
+    #[serde(rename = "CreateTime", alias = "Createtime", alias = "createtime", alias = "createTime", default)]
     pub create_time: i64,
 }
 

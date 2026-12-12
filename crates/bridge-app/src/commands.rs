@@ -1,7 +1,15 @@
 use crate::bridge::Bridge;
+#[path = "extra_commands.rs"]
+pub(crate) mod extra;
+#[path = "collection.rs"]
+mod collection;
+#[path = "welcome.rs"]
+pub(crate) mod welcome;
+#[path = "moment_photos.rs"]
+mod moment_photos;
 use crate::interactions::{
     DirectoryItem, DirectoryKind, DirectoryResolution, DirectoryScope, PendingCallbackAction,
-    PendingTextPrompt, render_forward_status_card, render_mention_keyboard,
+    PendingTextPrompt, render_forward_status_card,
     render_receive_status_card, render_settings_card,
 };
 use bridge_core::{
@@ -10,7 +18,6 @@ use bridge_core::{
 };
 use bridge_media::{large_wechat_avatar_url, prepare_group_avatar_jpeg};
 use chrono::Utc;
-use std::collections::HashSet;
 use std::sync::Arc;
 use telegram::{
     InlineButton, InlineKeyboardMarkup, RichMediaAttachment, SendOptions, TgCallbackQuery,
@@ -111,7 +118,7 @@ impl Bridge {
             DirectoryKind::Ro | DirectoryKind::Gr => {
                 let rooms = self
                     .store
-                    .list_rooms((!q.is_empty()).then_some(q), 500)
+                    .list_rooms((!q.is_empty()).then_some(q), 50000)
                     .await
                     .unwrap_or_default();
                 rooms
@@ -126,7 +133,7 @@ impl Bridge {
             DirectoryKind::Us | DirectoryKind::Of | DirectoryKind::Ct => {
                 let all = self
                     .store
-                    .list_contacts((!q.is_empty()).then_some(q), 1500)
+                    .list_contacts((!q.is_empty()).then_some(q), 50000)
                     .await
                     .unwrap_or_default();
                 let mut unknown_count = 0usize;
@@ -567,6 +574,7 @@ impl Bridge {
                 }
                 DirectoryKind::Us | DirectoryKind::Of | DirectoryKind::Ro => {
                     let is_room = state.kind == DirectoryKind::Ro;
+                    let _route_guard = self.group_create_lock.lock().await;
                     let back_kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
                         "‹ 返回列表",
                         format!("dl:{}:b", state.token),
@@ -658,48 +666,30 @@ impl Bridge {
                             return;
                         }
                         let rt_cfg = self.runtime_cfg.read().await.clone();
-                        let topics_on = self.official_topics_enabled(&rt_cfg);
-                        if state.kind == DirectoryKind::Of && topics_on {
-                            let res = if let Some(u) = &self.user_mtproto
-                                && u.is_authorized().await
-                            {
-                                match self.ensure_official_forum_chat_id(u).await {
-                                    Ok(fid) => u
-                                        .create_forum_topic(fid, &item.remark)
-                                        .await
-                                        .map(|tid| (fid, i64::from(tid))),
-                                    Err(e) => Err(e),
-                                }
-                            } else if let Ok(Some(fid)) = self.store.get_official_forum_chat_id().await {
-                                self.tg
-                                    .create_forum_topic(fid, &item.remark)
-                                    .await
-                                    .map(|t| (fid, t.message_thread_id))
-                                    .map_err(|e| anyhow::anyhow!("{e}"))
-                            } else {
-                                Err(anyhow::anyhow!("未找到公众号 Forum 群，请先使用 /tglogin 登录个人账号"))
-                            };
+                        if let Some(category) = self.forum_for(
+                            state.kind == DirectoryKind::Of, is_room, &rt_cfg.forum_topics_mode,
+                        ) {
+                            let res = self.new_topic(category, &item.remark).await;
                             let mut kb_rows = Vec::new();
                             let html = match res {
                                 Ok((fid, tid)) => {
-                                    let _ = self
-                                        .store
-                                        .upsert_binding(&Binding {
-                                            wxid: item.action.clone(),
-                                            tg_chat_id: fid,
-                                            tg_topic_id: Some(tid),
-                                            title: item.remark.clone(),
-                                            is_room: false,
-                                            enabled: true,
-                                            forward_others: false,
-                                            avatar_hash: String::new(),
-                                            updated_at: Utc::now().timestamp(),
-                                        })
-                                        .await;
-                                    let _ = self
-                                        .store
-                                        .upsert_official_topic(&item.action, fid, tid, &item.remark)
-                                        .await;
+                                    if self.store.upsert_binding(&Binding {
+                                        wxid: item.action.clone(),
+                                        tg_chat_id: fid,
+                                        tg_topic_id: Some(tid),
+                                        title: item.remark.clone(),
+                                        is_room,
+                                        enabled: true,
+                                        forward_others: false,
+                                        avatar_hash: String::new(),
+                                        updated_at: Utc::now().timestamp(),
+                                    }).await.is_err() {
+                                        let _ = self.tg.send_message(m.chat.id, "话题已创建，但保存绑定失败，请先核对绑定。", &reply_opts).await;
+                                        return;
+                                    }
+                                    if state.kind == DirectoryKind::Of {
+                                        let _ = self.store.upsert_official_topic(&item.action, fid, tid, &item.remark).await;
+                                    }
                                     if let Some(url) = self.build_chat_jump_url(fid, Some(tid)).await {
                                         kb_rows.push(vec![
                                             InlineButton::url("🚀 打开群组", url).with_style("primary"),
@@ -758,7 +748,10 @@ impl Bridge {
                                             avatar_hash: String::new(),
                                             updated_at: Utc::now().timestamp(),
                                         };
-                                        let _ = self.store.upsert_binding(&binding).await;
+                                        if self.store.upsert_binding(&binding).await.is_err() {
+                                            let _ = self.tg.send_message(m.chat.id, "群组已创建，但保存绑定失败，请先核对绑定。", &reply_opts).await;
+                                            return;
+                                        }
                                         // Place into WeChat folder immediately (matching origin/v6 TelegramGroupOperateService).
                                         if self.cfg.auto_organize_folder {
                                             let _ = u.add_chat_to_folder(chat_id).await;
@@ -1082,6 +1075,7 @@ impl Bridge {
                         InlineButton::callback("📢 改群公告", format!("gm:announce:{}", b.wxid)),
                     ],
                     vec![
+                        InlineButton::callback("邀请好友", format!("gm:invite:{}", b.wxid)),
                         InlineButton::callback("🚪 退出群聊", format!("gm:quit:{}", b.wxid))
                             .with_style("danger"),
                     ],
@@ -1746,6 +1740,10 @@ impl Bridge {
         let Some(m) = cb.message.as_ref() else {
             return false;
         };
+        if let Some(key) = data.strip_prefix("intro:") {
+            self.welcome_action(cb,key).await;
+            return true;
+        }
         if data == "st:close" {
             let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
@@ -1779,6 +1777,7 @@ impl Bridge {
                     false,
                 )
                 .await;
+            let _ = self.tg.set_my_commands(&welcome::commands_for(&snapshot.language)).await;
             let toast = if snapshot.language.starts_with("en") {
                 "Language switched to English"
             } else {
@@ -1826,7 +1825,10 @@ impl Bridge {
             {
                 b.enabled = !b.enabled;
                 b.updated_at = Utc::now().timestamp();
-                let _ = self.store.upsert_binding(&b).await;
+                if self.store.update_binding(&b).await.is_err() {
+                    let _ = self.tg.answer_callback_query(&cb.id, Some("绑定已改变或保存失败，请重新检查"), true).await;
+                    return true;
+                }
                 let (html, rich_html, kb) = render_receive_status_card(b.enabled);
                 let _ = self
                     .tg
@@ -1868,7 +1870,10 @@ impl Bridge {
             {
                 b.forward_others = !b.forward_others;
                 b.updated_at = Utc::now().timestamp();
-                let _ = self.store.upsert_binding(&b).await;
+                if self.store.update_binding(&b).await.is_err() {
+                    let _ = self.tg.answer_callback_query(&cb.id, Some("绑定已改变或保存失败，请重新检查"), true).await;
+                    return true;
+                }
                 let (html, rich_html, kb) = render_forward_status_card(b.forward_others);
                 let _ = self
                     .tg
@@ -1959,6 +1964,11 @@ impl Bridge {
                         .await;
                     return true;
                 };
+                let _guard = self.group_create_lock.lock().await;
+                if !matches!(self.store.get_binding_by_tg(m.chat.id, m.message_thread_id).await, Ok(Some(b)) if !b.is_room && b.wxid == wxid) {
+                    let _ = self.tg.answer_callback_query(&cb.id, Some("好友绑定已改变，请重新操作"), true).await;
+                    return true;
+                }
                 let res = self.wx.delete_friend(&self_wxid, &wxid).await;
                 let text = match res {
                     Ok(()) => {
@@ -1993,65 +2003,5 @@ impl Bridge {
             return true;
         }
         false
-    }
-
-    /// Opens the `@` multi-select picker from `gm:at:<room_wxid>` button inside `/group`.
-    pub(crate) async fn open_at_picker_for_room(
-        &self,
-        chat_id: i64,
-        topic_id: Option<i64>,
-        room_wxid: &str,
-    ) {
-        let members = self
-            .store
-            .list_room_members(room_wxid)
-            .await
-            .unwrap_or_default();
-        let self_wxid = self.active_wxid().await.unwrap_or_default();
-        let member_pairs: Vec<(String, String)> = members
-            .into_iter()
-            .filter(|m| m.wxid != self_wxid)
-            .map(|m| {
-                let name = m.best_name().to_string();
-                (m.wxid, name)
-            })
-            .collect();
-        if member_pairs.is_empty() {
-            let _ = self
-                .tg
-                .send_message(
-                    chat_id,
-                    "暂未缓存群成员列表，请先发送 /sync 同步群成员。",
-                    &SendOptions {
-                        topic_id,
-                        ..Default::default()
-                    },
-                )
-                .await;
-            return;
-        }
-        let token = self.interactions.lock().await.register_callback(
-            PendingCallbackAction::MentionSelect {
-                chat_id,
-                topic_id,
-                wx_room_id: room_wxid.to_string(),
-                members: member_pairs.clone(),
-                selected: HashSet::new(),
-                notify_all: false,
-            },
-        );
-        let (summary, kb) = render_mention_keyboard(&token, &member_pairs, &HashSet::new(), false);
-        let _ = self
-            .tg
-            .send_message(
-                chat_id,
-                &summary,
-                &SendOptions {
-                    topic_id,
-                    reply_markup: Some(kb),
-                    ..Default::default()
-                },
-            )
-            .await;
     }
 }

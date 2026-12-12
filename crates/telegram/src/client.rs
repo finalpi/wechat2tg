@@ -1,4 +1,6 @@
 use crate::bot_ui_emoji::{is_bot_ui_emoji_enabled, strip_bot_ui_emojis};
+#[path = "sticker_collection.rs"]
+mod sticker_collection;
 use crate::types::{
     BotCommand, InlineKeyboardMarkup, InlineQueryResultArticle, TgFile, TgForumTopic, TgMessage,
     TgResponse, TgUpdate, TgUser,
@@ -33,13 +35,20 @@ impl TelegramError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::RateLimited { .. } | Self::Transport(_) | Self::Api { code: 500..=599, .. }
+            Self::RateLimited { .. }
+                | Self::Transport(_)
+                | Self::Api {
+                    code: 500..=599,
+                    ..
+                }
         )
     }
 
     pub fn retry_delay_secs(&self, attempt: i32) -> u64 {
         match self {
-            Self::RateLimited { retry_after_sec, .. } => (*retry_after_sec).max(1),
+            Self::RateLimited {
+                retry_after_sec, ..
+            } => (*retry_after_sec).max(1),
             _ => (2u64.saturating_pow(attempt.clamp(0, 6) as u32)).min(60),
         }
     }
@@ -275,7 +284,7 @@ impl TelegramClient {
             .json(&json!({
                 "offset": offset,
                 "timeout": timeout_sec,
-                "allowed_updates": ["message", "callback_query", "inline_query"]
+                "allowed_updates": ["message", "callback_query", "inline_query", "message_reaction"]
             }))
             .send()
             .await
@@ -474,7 +483,9 @@ impl TelegramClient {
                     match self.edit_rich_payload(chat_id, mid, &rv, opts).await {
                         Ok(_) => return Ok(mid),
                         Err(TelegramError::Api { description, .. })
-                            if description.to_ascii_lowercase().contains("message is not modified") =>
+                            if description
+                                .to_ascii_lowercase()
+                                .contains("message is not modified") =>
                         {
                             return Ok(mid);
                         }
@@ -491,7 +502,9 @@ impl TelegramClient {
             match self.edit_message_text(chat_id, mid, html, opts).await {
                 Ok(_) => return Ok(mid),
                 Err(TelegramError::Api { description, .. })
-                    if description.to_ascii_lowercase().contains("message is not modified") =>
+                    if description
+                        .to_ascii_lowercase()
+                        .contains("message is not modified") =>
                 {
                     return Ok(mid);
                 }
@@ -719,7 +732,39 @@ impl TelegramClient {
         self.post_json("editMessageReplyMarkup", &body).await
     }
 
-    pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<bool, TelegramError> {
+    pub async fn mark_revoked(&self, chat: i64, message: i64) -> bool {
+        let opts = SendOptions::default();
+        if self
+            .edit_message_text(chat, message, "[消息已撤回]", &opts)
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        self.edit_message_caption(chat, message, "[消息已撤回]", &opts)
+            .await
+            .is_ok()
+    }
+
+    pub async fn set_message_reaction(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        emoji: &str,
+    ) -> Result<bool, TelegramError> {
+        self.post_json(
+            "setMessageReaction",
+            &json!({"chat_id":chat_id, "message_id":message_id,
+            "reaction":[{"type":"emoji","emoji":emoji}]}),
+        )
+        .await
+    }
+
+    pub async fn delete_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+    ) -> Result<bool, TelegramError> {
         self.post_json(
             "deleteMessage",
             &json!({ "chat_id": chat_id, "message_id": message_id }),
@@ -836,12 +881,16 @@ impl TelegramClient {
     }
 
     pub async fn get_file(&self, file_id: &str) -> Result<TgFile, TelegramError> {
-        self.post_json("getFile", &json!({ "file_id": file_id })).await
+        self.post_json("getFile", &json!({ "file_id": file_id }))
+            .await
     }
 
     /// Downloads a Telegram file with bounded backoff retry on transient network drops (e.g. ECONNRESET)
     /// and guarantees the Bot Token is never leaked in logs or error messages.
-    pub async fn download_file_bytes(&self, file_id: &str) -> Result<(String, Vec<u8>), TelegramError> {
+    pub async fn download_file_bytes(
+        &self,
+        file_id: &str,
+    ) -> Result<(String, Vec<u8>), TelegramError> {
         let file = self.get_file(file_id).await?;
         let path = file.file_path.ok_or_else(|| TelegramError::Api {
             code: 400,
@@ -870,7 +919,10 @@ impl TelegramClient {
                 Ok(resp) => {
                     let status = resp.status().as_u16() as i64;
                     if status >= 500 && attempt < delays.len() {
-                        warn!(attempt = attempt + 1, status, "Telegram file server error, retrying");
+                        warn!(
+                            attempt = attempt + 1,
+                            status, "Telegram file server error, retrying"
+                        );
                         tokio::time::sleep(delays[attempt]).await;
                         continue;
                     }
@@ -979,7 +1031,10 @@ mod tests {
     #[test]
     fn rich_unsupported_detection_and_retry_classification() {
         assert!(is_rich_unsupported(404, "Not Found"));
-        assert!(is_rich_unsupported(400, "Bad Request: sendRichMessage is unsupported"));
+        assert!(is_rich_unsupported(
+            400,
+            "Bad Request: sendRichMessage is unsupported"
+        ));
         assert!(!is_rich_unsupported(400, "Bad Request: chat not found"));
 
         let rate_err = TelegramError::RateLimited {

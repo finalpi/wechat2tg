@@ -118,6 +118,8 @@ pub struct TgMessageEntity {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TgMessage {
+    #[serde(default)]
+    pub has_protected_content: bool,
     pub message_id: i64,
     pub message_thread_id: Option<i64>,
     pub from: Option<TgUser>,
@@ -158,6 +160,7 @@ pub struct TgInlineQuery {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TgUpdate {
+    pub message_reaction: Option<TgMessageReaction>,
     pub update_id: i64,
     pub message: Option<TgMessage>,
     pub callback_query: Option<TgCallbackQuery>,
@@ -169,6 +172,27 @@ pub struct TgFile {
     pub file_id: String,
     pub file_size: Option<u64>,
     pub file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgMessageReaction {
+    pub chat: TgChat,
+    pub message_id: i64,
+    pub date: i64,
+    pub user: Option<TgUser>,
+    pub actor_chat: Option<serde_json::Value>,
+    pub old_reaction: Vec<serde_json::Value>,
+    pub new_reaction: Vec<serde_json::Value>,
+}
+
+impl TgMessageReaction {
+    pub fn new_owner_thumb(&self, owner: i64, since: i64) -> bool {
+        let thumbs = |v: &serde_json::Value| v["type"] == "emoji" && v["emoji"] == "👍";
+        owner > 0 && self.date >= since && self.actor_chat.is_none()
+            && self.user.as_ref().is_some_and(|u| u.id == owner)
+            && self.new_reaction.iter().any(thumbs)
+            && !self.old_reaction.iter().any(thumbs)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

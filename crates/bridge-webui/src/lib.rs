@@ -43,6 +43,10 @@ pub struct TelegramBridgeStatus {
 pub trait TelegramBridgePort: Send + Sync {
     async fn status(&self) -> TelegramBridgeStatus;
 
+    async fn mark_revoked(&self, _chat_id: i64, _message_id: i64) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Verifies Telegram Mini App `initData` HMAC-SHA256 using `BOT_TOKEN` (coexist mode only).
     async fn verify_mini_app_init_data(&self, _init_data: &str) -> Result<bool> {
         Ok(false)
@@ -71,6 +75,7 @@ pub struct WebUiState {
     pub telegram: Option<Arc<dyn TelegramBridgePort>>,
     pub automation: Arc<AutomationEngine>,
     pub media: MediaConverter,
+    config_write: tokio::sync::Mutex<()>,
     pub avatar_urls: RwLock<HashMap<String, String>>,
     pub avatar_bytes: RwLock<HashMap<String, (Vec<u8>, String)>>,
     pub red_packet_confirmations: RwLock<HashMap<i64, (String, i64)>>,
@@ -126,6 +131,7 @@ impl WebUiState {
                 "silk_v3_decoder".into(),
                 "silk_v3_encoder".into(),
             ),
+            config_write: tokio::sync::Mutex::new(()),
             avatar_urls: RwLock::new(HashMap::new()),
             avatar_bytes: RwLock::new(HashMap::new()),
             red_packet_confirmations: RwLock::new(HashMap::new()),
@@ -252,21 +258,33 @@ pub async fn resolve_auth_token(
     explicit: Option<String>,
     store: &dyn BridgeStore,
 ) -> Option<String> {
-    if let Some(tok) = explicit.filter(|s| !s.trim().is_empty()) {
-        return Some(tok);
+    let candidate = match explicit.filter(|s| !s.trim().is_empty()) {
+        Some(token) => token,
+        None => {
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            match store.get_or_create_app_setting("webui-token", &nonce).await {
+                Ok(token) => token,
+                Err(err) => {
+                    warn!(%err, "WebUI token unavailable; protected routes disabled");
+                    return None;
+                }
+            }
+        }
+    };
+    if candidate.trim().len() < 16 {
+        warn!("WEBUI_TOKEN must contain at least 16 characters; protected routes disabled");
+        return None;
     }
-    store
-        .get_app_setting("webui-token")
-        .await
-        .ok()
-        .flatten()
-        .filter(|s| !s.trim().is_empty())
+    Some(candidate)
 }
 
 /// Resolves MCP `(write_token, read_token)` from env vars, falling back to `app_settings`
 /// (`mcp-token` and `mcp-read-token`) so legacy `v6` MCP clients keep working seamlessly.
 pub async fn resolve_mcp_tokens(store: &dyn BridgeStore) -> (Option<String>, Option<String>) {
-    let write = match std::env::var("MCP_TOKEN").ok().filter(|s| !s.trim().is_empty()) {
+    let write = match std::env::var("MCP_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
         Some(t) => Some(t),
         None => store
             .get_app_setting("mcp-token")
@@ -275,7 +293,10 @@ pub async fn resolve_mcp_tokens(store: &dyn BridgeStore) -> (Option<String>, Opt
             .flatten()
             .filter(|s| !s.trim().is_empty()),
     };
-    let read = match std::env::var("MCP_READ_TOKEN").ok().filter(|s| !s.trim().is_empty()) {
+    let read = match std::env::var("MCP_READ_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
         Some(t) => Some(t),
         None => store
             .get_app_setting("mcp-read-token")
@@ -301,18 +322,25 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
         .route("/rooms/{wxid}/members", get(handle_list_room_members))
         .route("/settings", get(handle_list_settings))
         .route("/settings/{name}", put(handle_set_setting))
-        .route("/bot-config", get(handle_get_bot_config).put(handle_put_bot_config))
-        .route("/blacklist", get(handle_list_blacklist).post(handle_upsert_blacklist))
+        .route(
+            "/bot-config",
+            get(handle_get_bot_config).put(handle_put_bot_config),
+        )
+        .route(
+            "/blacklist",
+            get(handle_list_blacklist).post(handle_upsert_blacklist),
+        )
         .route("/blacklist/{wxid}", delete(handle_delete_blacklist))
         .route("/bindings", get(handle_list_bindings))
         .route("/events", get(handle_sse_events))
         .merge(v6_api::v6_compat_routes());
 
-    let mcp_state = McpState::new(
+    let mcp_state = McpState::with_center(
         Arc::clone(&state.store),
         Arc::clone(&state.wx),
         state.mcp_write_token.clone(),
         state.mcp_read_token.clone(),
+        Some(Arc::new(v6_api::Center(state.clone()))),
     );
 
     let mini_app_enabled = std::env::var("WEBUI_MINI_APP_URL")
@@ -325,21 +353,21 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
         .fallback(get(handle_static_fallback))
         .with_state(state)
         .merge(build_mcp_router(mcp_state))
-        .layer(axum::middleware::from_fn(move |req, next: axum::middleware::Next| async move {
-            let mut resp = next.run(req).await;
-            let frame_ancestors = if mini_app_enabled {
-                "frame-ancestors https://web.telegram.org https://*.web.telegram.org"
-            } else {
-                "frame-ancestors 'none'"
-            };
-            if let Ok(val) = axum::http::HeaderValue::from_str(frame_ancestors) {
-                resp.headers_mut().insert(
-                    axum::http::header::CONTENT_SECURITY_POLICY,
-                    val,
-                );
-            }
-            resp
-        }))
+        .layer(axum::middleware::from_fn(
+            move |req, next: axum::middleware::Next| async move {
+                let mut resp = next.run(req).await;
+                let frame_ancestors = if mini_app_enabled {
+                    "frame-ancestors https://web.telegram.org https://*.web.telegram.org"
+                } else {
+                    "frame-ancestors 'none'"
+                };
+                if let Ok(val) = axum::http::HeaderValue::from_str(frame_ancestors) {
+                    resp.headers_mut()
+                        .insert(axum::http::header::CONTENT_SECURITY_POLICY, val);
+                }
+                resp
+            },
+        ))
 }
 
 /// Binds and serves the WebUI HTTP server until shutdown.
@@ -368,12 +396,19 @@ pub(crate) fn check_auth(
     query_token: Option<&str>,
 ) -> Result<(), Response> {
     let Some(expected) = state.auth_token.as_deref() else {
-        return Ok(());
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"authUnavailable"})),
+        )
+            .into_response());
     };
     let candidate = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
         .or_else(|| headers.get("x-webui-token").and_then(|v| v.to_str().ok()))
         .or(query_token);
 
@@ -484,7 +519,11 @@ async fn handle_list_conversations(
         return resp;
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    match state.store.list_inbox_conversations(q.q.as_deref(), limit).await {
+    match state
+        .store
+        .list_inbox_conversations(q.q.as_deref(), limit)
+        .await
+    {
         Ok(items) => Json(json!({ "conversations": items })).into_response(),
         Err(e) => internal_err(e),
     }
@@ -507,7 +546,11 @@ async fn handle_list_messages(
         return resp;
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    match state.store.list_inbox_messages(&wxid, q.before_id, limit).await {
+    match state
+        .store
+        .list_inbox_messages(&wxid, q.before_id, limit)
+        .await
+    {
         Ok(messages) => Json(json!({ "wxid": wxid, "messages": messages })).into_response(),
         Err(e) => internal_err(e),
     }
@@ -518,6 +561,8 @@ struct SendMessageRequest {
     text: String,
     #[serde(default)]
     at_wxids: String,
+    #[serde(rename = "requestId", alias = "request_id")]
+    request_id: Option<String>,
 }
 
 async fn handle_send_message(
@@ -530,71 +575,7 @@ async fn handle_send_message(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let content = body.text.trim();
-    if content.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "text must not be empty" })),
-        )
-            .into_response();
-    }
-    let session = match state.store.get_session().await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "WeChat account is not logged in" })),
-            )
-                .into_response();
-        }
-        Err(e) => return internal_err(e),
-    };
-
-    let receipt = match state
-        .wx
-        .send_text(&session.wxid, &wxid, content, &body.at_wxids)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return internal_err(e),
-    };
-
-    let mut msg = InboxMessage {
-        id: 0,
-        request_id: None,
-        wxid: wxid.clone(),
-        remote_id: (!receipt.new_msg_id.is_empty()).then_some(receipt.new_msg_id),
-        sender_id: Some(session.wxid.clone()),
-        sender_name: Some(if session.nickname.is_empty() {
-            session.wxid.clone()
-        } else {
-            session.nickname.clone()
-        }),
-        body: content.to_string(),
-        direction: "outgoing".to_string(),
-        msg_type: Some("text".to_string()),
-        status: "sent".to_string(),
-        timestamp: Utc::now().timestamp(),
-        attachment_id: None,
-        telegram_status: state.telegram.as_ref().map(|_| "skipped".to_string()),
-        source: Some("webui".to_string()),
-        details: None,
-        body_format: None,
-        hidden: 0,
-        revoke_status: None,
-        revoked_at: None,
-    };
-
-    match state.store.insert_inbox_message(&msg).await {
-        Ok(id) => {
-            msg.id = id;
-            state.publish_event(WebUiEvent::Message {
-                message: Box::new(msg.clone()),
-            });
-            Json(json!({ "ok": true, "message": msg })).into_response()
-        }
-        Err(e) => internal_err(e),
-    }
+    v6_api::legacy_send(&state, wxid, body.text, body.at_wxids, body.request_id).await
 }
 
 async fn handle_list_rooms(
@@ -637,7 +618,8 @@ async fn handle_list_settings(
     }
     match state.store.list_app_settings().await {
         Ok(pairs) => {
-            let map: BTreeMap<String, String> = pairs.into_iter().collect();
+            let map: BTreeMap<String, String> =
+                pairs.into_iter().filter(|(k, _)| !is_secret(k)).collect();
             Json(json!({ "settings": map })).into_response()
         }
         Err(e) => internal_err(e),
@@ -649,6 +631,20 @@ struct SetSettingRequest {
     value: Value,
 }
 
+fn is_secret(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "token",
+        "api-key",
+        "api_key",
+        "secret",
+        "password",
+        "credential",
+    ]
+    .iter()
+    .any(|k| key.contains(k))
+}
+
 async fn handle_set_setting(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
@@ -658,6 +654,9 @@ async fn handle_set_setting(
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
+    }
+    if is_secret(&name) {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let val_str = match body.value {
         Value::String(s) => s,
@@ -697,7 +696,12 @@ async fn handle_put_bot_config(
         return resp;
     }
     match state.store.save_v6_bot_config(&cfg).await {
-        Ok(()) => Json(json!({ "ok": true, "config": cfg })).into_response(),
+        Ok(()) => {
+            if let Some(tg) = &state.telegram {
+                tg.on_bot_config_updated(&cfg).await;
+            }
+            Json(json!({ "ok": true, "config": cfg })).into_response()
+        }
         Err(e) => internal_err(e),
     }
 }
@@ -850,11 +854,7 @@ async fn handle_static_fallback(
 ) -> Response {
     // NEVER return index.html for unknown /api/* routes (prevents HTML-as-JSON / HTML-as-image errors).
     if uri.path().starts_with("/api/") || uri.path() == "/api" {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "notFound" })),
-        )
-            .into_response();
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "notFound" }))).into_response();
     }
     let Some(root) = state.static_dir.as_deref() else {
         return (
@@ -929,7 +929,7 @@ mod tests {
     use super::*;
     use bridge_storage::sqlite::SqliteStore;
 
-    struct MockTgPort;
+    pub(super) struct MockTgPort;
 
     #[async_trait]
     impl TelegramBridgePort for MockTgPort {
@@ -1001,7 +1001,13 @@ mod tests {
     async fn coexist_webui_reports_attached_telegram_bridge_status() -> Result<()> {
         let store: Arc<dyn BridgeStore> = Arc::new(SqliteStore::connect("sqlite::memory:").await?);
         let wx = Arc::new(WechatPadClient::new("http://127.0.0.1:18058/api", None)?);
-        let state = WebUiState::new(store, wx, None, None, Some(Arc::new(MockTgPort)));
+        let state = WebUiState::new(
+            store,
+            wx,
+            Some("test-coexist-token".into()),
+            None,
+            Some(Arc::new(MockTgPort)),
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -1012,6 +1018,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build()?;
         let status: Value = client
             .get(format!("http://{addr}/api/status"))
+            .bearer_auth("test-coexist-token")
             .send()
             .await?
             .json()
@@ -1023,3 +1030,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod integration_tests;

@@ -1,4 +1,10 @@
-use crate::{BridgeStore, NewOutboxItem};
+use crate::{BridgeStore, NewOutboxItem, SendReservation};
+
+#[path = "durable.rs"]
+mod durable;
+type DB = sqlx::Postgres;
+type Store = PostgresStore;
+const PREFIX: &str = "wechat2tg_rs.";
 use anyhow::Result;
 use async_trait::async_trait;
 use bridge_core::{
@@ -154,6 +160,11 @@ pub struct PostgresStore {
 }
 
 impl PostgresStore {
+    async fn has_standalone_flag(&self) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='bind_group' AND column_name='preferStandalone')")
+            .fetch_one(&self.pool).await?)
+    }
+
     pub async fn connect(url: &str) -> Result<Self> {
         let max_conns: u32 = std::env::var("PG_MAX_CONNECTIONS")
             .ok()
@@ -171,6 +182,38 @@ impl PostgresStore {
                 sqlx::query(trimmed).execute(&pool).await?;
             }
         }
+        // Rust originally created inbox.id BIGINT without a default. Use the
+        // v6 sequence when present and upgrade unnumbered legacy columns once.
+        let mut tx = pool.begin().await?;
+        sqlx::query("LOCK TABLE inbox IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let mut sequence: Option<String> =
+            sqlx::query_scalar("SELECT pg_get_serial_sequence('inbox', 'id')")
+                .fetch_one(&mut *tx)
+                .await?;
+        if sequence.is_none() {
+            sqlx::query(
+                "CREATE SEQUENCE IF NOT EXISTS public.rs_inbox_id_seq OWNED BY public.inbox.id",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("ALTER TABLE public.inbox ALTER COLUMN id SET DEFAULT nextval('public.rs_inbox_id_seq')")
+                .execute(&mut *tx).await?;
+            sequence = Some("public.rs_inbox_id_seq".into());
+        }
+        // Never lower a shared sequence. Rows written with explicit ids by older
+        // versions may be ahead of it.
+        sqlx::query(
+            "SELECT setval($1::text::regclass, high, true) FROM
+            (SELECT MAX(id) AS high FROM inbox) m
+            WHERE high > 0 AND high >= COALESCE(pg_sequence_last_value($1::text::regclass),0)",
+        )
+        .bind(sequence)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        durable::migrate(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -450,31 +493,20 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn upsert_binding(&self, b: &Binding) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO wechat2tg_rs.bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (wxid) DO UPDATE SET
-                tg_chat_id = EXCLUDED.tg_chat_id,
-                tg_topic_id = EXCLUDED.tg_topic_id,
-                title = EXCLUDED.title,
-                is_room = EXCLUDED.is_room,
-                enabled = EXCLUDED.enabled,
-                forward_others = EXCLUDED.forward_others,
-                avatar_hash = CASE WHEN EXCLUDED.avatar_hash <> '' THEN EXCLUDED.avatar_hash ELSE bindings.avatar_hash END,
-                updated_at = EXCLUDED.updated_at",
+        durable::upsert_binding(&self.pool, b).await
+    }
+
+    async fn update_binding(&self, b: &Binding) -> Result<()> {
+        durable::update_binding(&self.pool, b).await
+    }
+
+    async fn is_binding_retired(&self, wxid: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM wechat2tg_rs.retired_bindings WHERE wxid=$1)",
         )
-        .bind(&b.wxid)
-        .bind(b.tg_chat_id)
-        .bind(b.tg_topic_id)
-        .bind(&b.title)
-        .bind(b.is_room)
-        .bind(b.enabled)
-        .bind(b.forward_others)
-        .bind(&b.avatar_hash)
-        .bind(b.updated_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .bind(wxid)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     async fn get_binding_by_wxid(&self, wxid: &str) -> Result<Option<Binding>> {
@@ -517,11 +549,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn delete_binding(&self, wxid: &str) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM wechat2tg_rs.bindings WHERE wxid = $1")
-            .bind(wxid)
-            .execute(&self.pool)
-            .await?;
-        Ok(res.rows_affected() > 0)
+        durable::delete_binding(&self.pool, wxid).await
     }
 
     async fn list_bindings(&self) -> Result<Vec<Binding>> {
@@ -535,138 +563,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn sync_legacy_v6_bindings(&self) -> Result<V6ImportSummary> {
-        let now = Utc::now().timestamp();
-        let mut summary = V6ImportSummary::default();
-
-        if self.table_exists("bind_group").await? {
-            let rows = sqlx::query(
-                "SELECT \"wxId\", \"chatId\", name, alias, \"avatarHash\", type, \"isReceive\", \"isForwardOthers\"
-                 FROM bind_group WHERE \"wxId\" IS NOT NULL AND \"wxId\" <> '' AND \"chatId\" <> 0",
-            )
-            .fetch_all(&self.pool)
-            .await?;
-            for r in rows {
-                let wxid: String = r.get("wxId");
-                let chat_id: i64 = r.get("chatId");
-                let name: String = r.get("name");
-                let alias: Option<String> = r.get("alias");
-                let avatar_hash: Option<String> = r.get("avatarHash");
-                let kind: i32 = r.get("type");
-                let is_receive: bool = r.get("isReceive");
-                let is_forward_others: bool = r.get("isForwardOthers");
-                let title = alias
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(name);
-                let is_room = wxid.ends_with("@chatroom") || kind == 1;
-                let res = sqlx::query(
-                    "INSERT INTO wechat2tg_rs.bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
-                     VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8)
-                     ON CONFLICT (wxid) DO NOTHING",
-                )
-                .bind(&wxid)
-                .bind(chat_id)
-                .bind(&title)
-                .bind(is_room)
-                .bind(is_receive)
-                .bind(is_forward_others)
-                .bind(avatar_hash.unwrap_or_default())
-                .bind(now)
-                .execute(&self.pool)
-                .await?;
-                if res.rows_affected() > 0 {
-                    summary.bind_group_imported += 1;
-                }
-            }
-        }
-
-        if self.table_exists("chat_topic").await? {
-            let rows = sqlx::query(
-                "SELECT \"wxId\", \"chatId\", \"threadId\", name, alias, type, \"isReceive\", \"isForwardOthers\"
-                 FROM chat_topic WHERE \"wxId\" IS NOT NULL AND \"wxId\" <> '' AND \"chatId\" <> 0 AND \"threadId\" IS NOT NULL",
-            )
-            .fetch_all(&self.pool)
-            .await?;
-            for r in rows {
-                let wxid: String = r.get("wxId");
-                let chat_id: i64 = r.get("chatId");
-                let thread_id: Option<i32> = r.get("threadId");
-                let name: String = r.get("name");
-                let alias: Option<String> = r.get("alias");
-                let kind: i32 = r.get("type");
-                let is_receive: bool = r.get("isReceive");
-                let is_forward_others: bool = r.get("isForwardOthers");
-                let title = alias
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(name);
-                let is_room = wxid.ends_with("@chatroom") || kind == 1;
-                let res = sqlx::query(
-                    "INSERT INTO wechat2tg_rs.bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8)
-                     ON CONFLICT (wxid) DO UPDATE SET
-                       tg_chat_id = EXCLUDED.tg_chat_id,
-                       tg_topic_id = EXCLUDED.tg_topic_id,
-                       title = EXCLUDED.title,
-                       enabled = EXCLUDED.enabled,
-                       forward_others = EXCLUDED.forward_others,
-                       updated_at = EXCLUDED.updated_at",
-                )
-                .bind(&wxid)
-                .bind(chat_id)
-                .bind(thread_id.map(i64::from))
-                .bind(&title)
-                .bind(is_room)
-                .bind(is_receive)
-                .bind(is_forward_others)
-                .bind(now)
-                .execute(&self.pool)
-                .await?;
-                if res.rows_affected() > 0 {
-                    summary.chat_topic_imported += 1;
-                }
-            }
-        }
-
-        if self.table_exists("official_account_topic").await? {
-            let rows = sqlx::query(
-                "SELECT \"wxId\", \"chatId\", \"threadId\", name, \"isReceive\", \"isForwardOthers\"
-                 FROM official_account_topic WHERE \"wxId\" IS NOT NULL AND \"wxId\" <> '' AND \"chatId\" <> 0 AND \"threadId\" IS NOT NULL",
-            )
-            .fetch_all(&self.pool)
-            .await?;
-            for r in rows {
-                let wxid: String = r.get("wxId");
-                let chat_id: i64 = r.get("chatId");
-                let thread_id: Option<i32> = r.get("threadId");
-                let name: String = r.get("name");
-                let is_receive: bool = r.get("isReceive");
-                let is_forward_others: bool = r.get("isForwardOthers");
-                let res = sqlx::query(
-                    "INSERT INTO wechat2tg_rs.bindings (wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at)
-                     VALUES ($1, $2, $3, $4, FALSE, $5, $6, '', $7)
-                     ON CONFLICT (wxid) DO UPDATE SET
-                       tg_chat_id = EXCLUDED.tg_chat_id,
-                       tg_topic_id = EXCLUDED.tg_topic_id,
-                       title = EXCLUDED.title,
-                       enabled = EXCLUDED.enabled,
-                       forward_others = EXCLUDED.forward_others,
-                       updated_at = EXCLUDED.updated_at",
-                )
-                .bind(&wxid)
-                .bind(chat_id)
-                .bind(thread_id.map(i64::from))
-                .bind(&name)
-                .bind(is_receive)
-                .bind(is_forward_others)
-                .bind(now)
-                .execute(&self.pool)
-                .await?;
-                if res.rows_affected() > 0 {
-                    summary.official_topic_imported += 1;
-                }
-            }
-        }
-
-        Ok(summary)
+        durable::import(self).await
     }
 
     async fn discover_legacy_v6_wxid(&self) -> Result<Option<String>> {
@@ -730,7 +627,9 @@ impl BridgeStore for PostgresStore {
             bot_ui_emoji: r.try_get("botUiEmoji").unwrap_or(true),
             collapse_consecutive_sender: r.try_get("collapseConsecutiveSender").unwrap_or(true),
             auto_archive: r.try_get("autoArchive").unwrap_or(false),
-            forum_topics_mode: r.try_get("forumTopicsMode").unwrap_or_else(|_| "off".into()),
+            forum_topics_mode: r
+                .try_get("forumTopicsMode")
+                .unwrap_or_else(|_| "off".into()),
             onboarding_completed: r.try_get("onboardingCompleted").unwrap_or(false),
         }))
     }
@@ -837,6 +736,19 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn save_message_link(&self, link: &MessageLink) -> Result<()> {
+        let sender = if link.wx_sender_id.is_empty() {
+            sqlx::query_scalar(
+                "SELECT senderid FROM inbox WHERE wxid=$1 AND remoteid=$2
+                AND senderid IS NOT NULL AND senderid<>'' ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&link.wx_conversation_id)
+            .bind(&link.wx_msg_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .unwrap_or_default()
+        } else {
+            link.wx_sender_id.clone()
+        };
         sqlx::query(
             "INSERT INTO wechat2tg_rs.message_links (wx_msg_id, wx_conversation_id, wx_sender_id, wx_client_msg_id, tg_chat_id, tg_topic_id, tg_message_id, created_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -849,7 +761,7 @@ impl BridgeStore for PostgresStore {
         )
         .bind(&link.wx_msg_id)
         .bind(&link.wx_conversation_id)
-        .bind(&link.wx_sender_id)
+        .bind(&sender)
         .bind(link.wx_client_msg_id)
         .bind(link.tg_chat_id)
         .bind(link.tg_topic_id)
@@ -921,25 +833,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn enqueue_outbox(&self, item: &NewOutboxItem) -> Result<Option<i64>> {
-        let now = Utc::now().timestamp();
-        let row = sqlx::query(
-            "INSERT INTO wechat2tg_rs.rs_outbox
-             (dedup_key, wx_msg_id, wx_conversation_id, tg_chat_id, tg_topic_id, reply_to_tg_msg_id, payload_json, status, attempts, next_retry_at, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', 0, 0, $8, $8)
-             ON CONFLICT (dedup_key) DO NOTHING
-             RETURNING id",
-        )
-        .bind(&item.dedup_key)
-        .bind(&item.wx_msg_id)
-        .bind(&item.wx_conversation_id)
-        .bind(item.tg_chat_id)
-        .bind(item.tg_topic_id)
-        .bind(item.reply_to_tg_msg_id)
-        .bind(&item.payload_json)
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|r| r.get("id")))
+        durable::enqueue(&self.pool, item).await
     }
 
     async fn reset_inflight_outbox(&self) -> Result<u64> {
@@ -988,15 +882,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn mark_outbox_sent(&self, id: i64) -> Result<()> {
-        let now = Utc::now().timestamp();
-        sqlx::query(
-            "UPDATE wechat2tg_rs.rs_outbox SET status = 'sent', last_error = NULL, updated_at = $1 WHERE id = $2",
-        )
-        .bind(now)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        durable::finish(&self.pool, id, None).await
     }
 
     async fn mark_outbox_retry(&self, id: i64, next_retry_at: i64, error: &str) -> Result<()> {
@@ -1014,23 +900,16 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn mark_outbox_failed(&self, id: i64, error: &str) -> Result<()> {
-        let now = Utc::now().timestamp();
-        sqlx::query(
-            "UPDATE wechat2tg_rs.rs_outbox SET status = 'failed', last_error = $1, updated_at = $2 WHERE id = $3",
-        )
-        .bind(error)
-        .bind(now)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        durable::finish(&self.pool, id, Some(error)).await
     }
 
     async fn load_mtproto_session(&self, role: &str) -> Result<Option<String>> {
-        let row = sqlx::query("SELECT session_json FROM wechat2tg_rs.tg_mtproto_sessions WHERE role = $1")
-            .bind(role)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT session_json FROM wechat2tg_rs.tg_mtproto_sessions WHERE role = $1",
+        )
+        .bind(role)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.map(|r| r.get("session_json")))
     }
 
@@ -1088,7 +967,7 @@ impl BridgeStore for PostgresStore {
         if self.table_exists("official_account_forum").await?
             && let Some(cid) = sqlx::query_scalar::<_, i64>(
                 "SELECT \"chatId\" FROM public.official_account_forum
-                 WHERE \"chatId\" <> 0 ORDER BY id ASC LIMIT 1",
+                 WHERE \"creationStatus\"='ready' AND \"chatId\" < 0 ORDER BY id ASC LIMIT 1",
             )
             .fetch_optional(&self.pool)
             .await?
@@ -1098,7 +977,7 @@ impl BridgeStore for PostgresStore {
         if self.table_exists("chat_forum").await?
             && let Some(cid) = sqlx::query_scalar::<_, i64>(
                 "SELECT \"chatId\" FROM public.chat_forum
-                 WHERE category IN ('official', 'unified') AND \"chatId\" <> 0 LIMIT 1",
+                 WHERE category='official' AND \"creationStatus\"='ready' AND \"chatId\" < 0 LIMIT 1",
             )
             .fetch_optional(&self.pool)
             .await?
@@ -1192,36 +1071,13 @@ impl BridgeStore for PostgresStore {
         if !self.table_exists("official_account_topic").await? {
             return Ok(());
         }
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT \"wxId\" FROM public.official_account_topic WHERE \"wxId\" = $1 LIMIT 1",
-        )
-        .bind(wxid)
-        .fetch_optional(&self.pool)
-        .await?;
-        if existing.is_some() {
-            let _ = sqlx::query(
-                "UPDATE public.official_account_topic
-                 SET \"chatId\" = $1, \"threadId\" = $2, name = $3, status = 'ready'
-                 WHERE \"wxId\" = $4",
-            )
-            .bind(chat_id)
-            .bind(thread_id as i32)
-            .bind(name)
-            .bind(wxid)
-            .execute(&self.pool)
-            .await;
-        } else {
-            let _ = sqlx::query(
-                "INSERT INTO public.official_account_topic (\"wxId\", \"chatId\", \"threadId\", name, \"isReceive\", \"isForwardOthers\", status)
-                 VALUES ($1, $2, $3, $4, TRUE, FALSE, 'ready')",
-            )
-            .bind(wxid)
-            .bind(chat_id)
-            .bind(thread_id as i32)
-            .bind(name)
-            .execute(&self.pool)
-            .await;
-        }
+        sqlx::query(r#"INSERT INTO public.official_account_topic
+            ("wxId","chatId","threadId",name,"isReceive","isForwardOthers",status,"randomId")
+            VALUES ($1,$2,$3,$4,TRUE,FALSE,'ready',('x'||substr(md5($1 || ':' || $2::bigint::text || ':' || $3::integer::text),1,16))::bit(64)::bigint::text)
+            ON CONFLICT ("wxId") DO UPDATE SET "chatId"=excluded."chatId",
+                "threadId"=excluded."threadId",name=excluded.name,status='ready'"#)
+            .bind(wxid).bind(chat_id).bind(i32::try_from(thread_id)?).bind(name)
+            .execute(&self.pool).await?;
         Ok(())
     }
 
@@ -1337,28 +1193,31 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn insert_inbox_message(&self, msg: &InboxMessage) -> Result<i64> {
-        let id = if msg.id > 0 {
-            msg.id
-        } else {
-            sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(id), 0) + 1 FROM inbox")
-                .fetch_one(&self.pool)
-                .await?
-        };
-        sqlx::query(
-            "INSERT INTO inbox (
-                id, requestid, wxid, remoteid, senderid, sendername, body, direction, type, status,
-                timestamp, attachmentid, telegramstatus, source, details, bodyformat, hidden,
-                revokestatus, revokedat
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-             ON CONFLICT (id) DO UPDATE SET
-                status = EXCLUDED.status,
-                attachmentid = COALESCE(EXCLUDED.attachmentid, inbox.attachmentid),
-                details = COALESCE(EXCLUDED.details, inbox.details),
-                telegramstatus = COALESCE(EXCLUDED.telegramstatus, inbox.telegramstatus),
-                revokestatus = COALESCE(EXCLUDED.revokestatus, inbox.revokestatus),
-                revokedat = COALESCE(EXCLUDED.revokedat, inbox.revokedat)",
-        )
-        .bind(id)
+        if msg.id > 0 {
+            let res = sqlx::query(
+                "UPDATE inbox SET status=$1,attachmentid=COALESCE($2,attachmentid),
+                details=COALESCE($3,details),telegramstatus=COALESCE($4,telegramstatus),
+                revokestatus=COALESCE($5,revokestatus),revokedat=COALESCE($6,revokedat),
+                remoteid=COALESCE($7,remoteid) WHERE id=$8 AND wxid=$9",
+            )
+            .bind(&msg.status)
+            .bind(&msg.attachment_id)
+            .bind(&msg.details)
+            .bind(&msg.telegram_status)
+            .bind(&msg.revoke_status)
+            .bind(msg.revoked_at)
+            .bind(&msg.remote_id)
+            .bind(msg.id)
+            .bind(&msg.wxid)
+            .execute(&self.pool)
+            .await?;
+            anyhow::ensure!(res.rows_affected() == 1, "inbox row no longer exists");
+            return Ok(msg.id);
+        }
+        let id=sqlx::query_scalar("INSERT INTO inbox (requestid,wxid,remoteid,senderid,sendername,body,direction,type,status,
+                timestamp,attachmentid,telegramstatus,source,details,bodyformat,hidden,revokestatus,revokedat)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+            RETURNING id")
         .bind(&msg.request_id)
         .bind(&msg.wxid)
         .bind(&msg.remote_id)
@@ -1377,9 +1236,47 @@ impl BridgeStore for PostgresStore {
         .bind(msg.hidden)
         .bind(&msg.revoke_status)
         .bind(msg.revoked_at)
-        .execute(&self.pool)
-        .await?;
+        .fetch_one(&self.pool).await?;
         Ok(id)
+    }
+
+    async fn reserve_send(&self, request_id: &str, fingerprint: &str) -> Result<SendReservation> {
+        durable::reserve(&self.pool, request_id, fingerprint).await
+    }
+
+    async fn complete_send(&self, request_id: &str, response: &str) -> Result<()> {
+        durable::complete(&self.pool, request_id, response).await
+    }
+
+    async fn latest_inbox_id(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COALESCE(MAX(id),0) FROM inbox")
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    async fn list_inbox_after(&self, id: i64, limit: i64) -> Result<Vec<InboxMessage>> {
+        durable::inbox_after(&self.pool, id, limit).await
+    }
+
+    async fn find_inbox_by_request(&self, request_id: &str) -> Result<Option<InboxMessage>> {
+        durable::by_request(&self.pool, request_id).await
+    }
+
+    async fn prune_history(&self, before_ts: i64) -> Result<u64> {
+        durable::prune(&self.pool, before_ts).await
+    }
+
+    async fn get_unsynced_counts(&self) -> Result<Vec<(String, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT wxid,COUNT(*) FROM inbox WHERE COALESCE(hidden,0)=0
+            AND telegramstatus IN ('failed','unknown') GROUP BY wxid",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn get_or_create_app_setting(&self, name: &str, value: &str) -> Result<String> {
+        durable::setting(&self.pool, name, value).await
     }
 
     async fn get_app_setting(&self, name: &str) -> Result<Option<String>> {
@@ -1482,9 +1379,21 @@ fn map_v6_message_link(r: sqlx::postgres::PgRow) -> MessageLink {
         .flatten()
         .and_then(|s| s.trim().parse::<i64>().ok());
     let tg_chat_id: i64 = r.get("chatId");
-    let tg_topic_id: Option<i64> = r.try_get::<Option<i32>, _>("threadId").ok().flatten().map(i64::from);
-    let tg_message_id: i64 = r.try_get::<Option<i32>, _>("tgBotMsgId").ok().flatten().unwrap_or(0) as i64;
-    let created_at: i64 = r.try_get::<Option<i64>, _>("createTime").ok().flatten().unwrap_or(0);
+    let tg_topic_id: Option<i64> = r
+        .try_get::<Option<i32>, _>("threadId")
+        .ok()
+        .flatten()
+        .map(i64::from);
+    let tg_message_id: i64 = r
+        .try_get::<Option<i32>, _>("tgBotMsgId")
+        .ok()
+        .flatten()
+        .unwrap_or(0) as i64;
+    let created_at: i64 = r
+        .try_get::<Option<i64>, _>("createTime")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
     MessageLink {
         wx_msg_id,
         wx_conversation_id: conv.unwrap_or_default(),
@@ -1565,4 +1474,56 @@ fn map_outbox(r: sqlx::postgres::PgRow) -> OutboxItem {
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires a disposable, empty local bridge_storage_test database"]
+async fn postgres_delivery_regression() -> Result<()> {
+    let url = std::env::var("BRIDGE_TEST_EMPTY_PG_URL")?;
+    anyhow::ensure!(url.ends_with("/bridge_storage_test") && url.contains("@127.0.0.1:"));
+    let pool = PgPool::connect(&url).await?;
+    sqlx::query(r#"CREATE TABLE public.official_account_topic ("wxId" TEXT PRIMARY KEY, "chatId" BIGINT, "threadId" INTEGER, name TEXT NOT NULL, "randomId" TEXT NOT NULL, "isReceive" BOOLEAN, "isForwardOthers" BOOLEAN, status TEXT)"#).execute(&pool).await?;
+    sqlx::query(r#"CREATE TABLE public.chat_forum(category TEXT PRIMARY KEY, "chatId" BIGINT, "creationStatus" TEXT)"#)
+        .execute(&pool).await?;
+    sqlx::query(
+        "INSERT INTO public.chat_forum VALUES ('room',-400,'ready'),('contact',-401,'creating')",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(r#"CREATE TABLE public.chat_topic(
+        "wxId" TEXT PRIMARY KEY, category TEXT, "chatId" BIGINT, "threadId" INTEGER,
+        type INTEGER, name TEXT, alias TEXT, "isReceive" BOOLEAN, "isForwardOthers" BOOLEAN, status TEXT)"#)
+        .execute(&pool).await?;
+    sqlx::query("INSERT INTO public.chat_topic VALUES ('wx_room','room',-400,35,1,'room',NULL,true,false,'ready')")
+        .execute(&pool).await?;
+    let store = PostgresStore::connect(&url).await?;
+    store
+        .upsert_official_topic("channel", -1000, 55, "channel")
+        .await?;
+    assert_eq!(
+        store
+            .sync_legacy_v6_bindings()
+            .await?
+            .official_topic_imported,
+        1
+    );
+    assert_eq!(store.get_kv("forum:room").await?.as_deref(), Some("-400"));
+    assert!(store.get_kv("forum:contact").await?.is_none());
+    assert_eq!(
+        store.get_kv("active-topic:wx_room").await?.as_deref(),
+        Some("room")
+    );
+    assert_eq!(
+        store.sync_legacy_v6_bindings().await?.chat_topic_imported,
+        0
+    );
+    durable::tests::regression_cases(&store).await?;
+    sqlx::query("INSERT INTO inbox (id,wxid,body,direction,status,timestamp) VALUES (1000,'x','old','incoming','received',123)")
+        .execute(&pool).await?;
+    let restarted = PostgresStore::connect(&url).await?;
+    let mut msg = restarted.get_inbox_message(1000).await?.unwrap();
+    msg.id = 0;
+    assert!(restarted.insert_inbox_message(&msg).await? > 1000);
+    Ok(())
 }

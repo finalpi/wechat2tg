@@ -1,4 +1,6 @@
 use crate::types::{ApiResponse, ChatRoomMeta, ProxyInfo, QrLoginInfo, SendReceipt, SyncData};
+#[path = "friends.rs"]
+mod friends;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -504,7 +506,11 @@ impl WechatPadClient {
                 {
                     avatars.insert(member_wxid.clone(), url.to_string());
                 }
-                let raw_nick = m.get("NickName").and_then(Value::as_str).unwrap_or("").trim();
+                let raw_nick = m
+                    .get("NickName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 let nickname = if raw_nick.eq_ignore_ascii_case("undefined") {
                     String::new()
                 } else {
@@ -533,11 +539,7 @@ impl WechatPadClient {
 
     /// Fetches live group metadata (name, owner, avatar, announcement) from
     /// `/Group/GetChatRoomInfo` and `/Group/GetChatRoomInfoDetail`.
-    pub async fn get_chatroom_meta(
-        &self,
-        wxid: &str,
-        chatroom_id: &str,
-    ) -> Result<ChatRoomMeta> {
+    pub async fn get_chatroom_meta(&self, wxid: &str, chatroom_id: &str) -> Result<ChatRoomMeta> {
         let mut meta = ChatRoomMeta::default();
         if let Ok(resp) = self
             .http
@@ -661,17 +663,7 @@ impl WechatPadClient {
         if resp.code != 0 {
             bail!("SendTxt failed ({}): {}", resp.code, resp.message);
         }
-        if let Some(first) = resp
-            .data
-            .as_ref()
-            .and_then(|d| d.get("List"))
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            && let Ok(receipt) = serde_json::from_value::<SendReceipt>(first.clone())
-        {
-            return Ok(receipt);
-        }
-        Ok(SendReceipt::default())
+        Ok(parse_receipt(resp.data))
     }
 
     pub async fn send_image(
@@ -680,7 +672,7 @@ impl WechatPadClient {
         to_wxid: &str,
         image_bytes: &[u8],
     ) -> Result<SendReceipt> {
-        let resp: ApiResponse<SendReceipt> = self
+        let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Msg/UploadImg"))
             .timeout(Duration::from_secs(180))
@@ -696,7 +688,7 @@ impl WechatPadClient {
         if resp.code != 0 {
             bail!("UploadImg failed ({}): {}", resp.code, resp.message);
         }
-        Ok(resp.data.unwrap_or_default())
+        Ok(parse_receipt(resp.data))
     }
 
     pub async fn send_voice(
@@ -707,7 +699,7 @@ impl WechatPadClient {
         duration_ms: u32,
         voice_type: i32,
     ) -> Result<SendReceipt> {
-        let resp: ApiResponse<SendReceipt> = self
+        let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Msg/SendVoice"))
             .json(&json!({
@@ -724,7 +716,7 @@ impl WechatPadClient {
         if resp.code != 0 {
             bail!("SendVoice failed ({}): {}", resp.code, resp.message);
         }
-        Ok(resp.data.unwrap_or_default())
+        Ok(parse_receipt(resp.data))
     }
 
     pub async fn send_file(
@@ -737,6 +729,30 @@ impl WechatPadClient {
         let part = Part::bytes(bytes)
             .file_name(file_name.to_string())
             .mime_str("application/octet-stream")?;
+        self.send_file_part(wxid, to_wxid, file_name, part).await
+    }
+
+    pub async fn send_file_path(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        file_name: &str,
+        path: &std::path::Path,
+    ) -> Result<SendReceipt> {
+        let part = Part::file(path)
+            .await?
+            .file_name(file_name.to_string())
+            .mime_str("application/octet-stream")?;
+        self.send_file_part(wxid, to_wxid, file_name, part).await
+    }
+
+    async fn send_file_part(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        file_name: &str,
+        part: Part,
+    ) -> Result<SendReceipt> {
         let form = Form::new()
             .text("wxid", wxid.to_string())
             .part("file", part);
@@ -769,7 +785,7 @@ impl WechatPadClient {
         let xml = format!(
             "<appmsg appid='wxeb7ec651dd0aefa9' sdkver=''><title>{escaped_title}</title><des></des><action></action><type>6</type><content></content><url></url><lowurl></lowurl><appattach><totallen>{total_len}</totallen><attachid>{media_id}</attachid><fileext>{ext}</fileext></appattach><extinfo></extinfo></appmsg>"
         );
-        let send_resp: ApiResponse<SendReceipt> = self
+        let send_resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Msg/SendApp"))
             .json(&json!({
@@ -783,9 +799,13 @@ impl WechatPadClient {
             .json()
             .await?;
         if send_resp.code != 0 {
-            bail!("SendApp file failed ({}): {}", send_resp.code, send_resp.message);
+            bail!(
+                "SendApp file failed ({}): {}",
+                send_resp.code,
+                send_resp.message
+            );
         }
-        Ok(send_resp.data.unwrap_or_default())
+        Ok(parse_receipt(send_resp.data))
     }
 
     /// Downloads a WeChat image via chunked `/Tools/DownloadImg` (matching `v6` `FileChunkHelper`
@@ -1146,16 +1166,9 @@ impl WechatPadClient {
         if resp.code != 0 || !resp.success {
             bail!("SendApp failed ({}): {}", resp.code, resp.message);
         }
-        if let Some(d) = resp.data
-            && let Ok(receipt) = serde_json::from_value::<SendReceipt>(d)
-        {
-            return Ok(receipt);
-        }
-        Ok(SendReceipt::default())
+        Ok(parse_receipt(resp.data))
     }
 
-    /// Sends a WeChat native quote/reply (`type=57` AppMsg XML).
-    #[allow(clippy::too_many_arguments)]
     pub async fn send_quote_reply(
         &self,
         wxid: &str,
@@ -1206,7 +1219,7 @@ impl WechatPadClient {
         if resp.code != 0 || !resp.success {
             bail!("SendVideo failed ({}): {}", resp.code, resp.message);
         }
-        Ok(SendReceipt::default())
+        Ok(parse_receipt(resp.data))
     }
 
     /// Sends an animated GIF/sticker emoji (`/Msg/SendEmoji`).
@@ -1233,7 +1246,7 @@ impl WechatPadClient {
         if resp.code != 0 || !resp.success {
             bail!("SendEmoji failed ({}): {}", resp.code, resp.message);
         }
-        Ok(SendReceipt::default())
+        Ok(parse_receipt(resp.data))
     }
 
     /// Sends a location message (`/Msg/ShareLocation`).
@@ -1267,7 +1280,7 @@ impl WechatPadClient {
         if resp.code != 0 || !resp.success {
             bail!("ShareLocation failed ({}): {}", resp.code, resp.message);
         }
-        Ok(SendReceipt::default())
+        Ok(parse_receipt(resp.data))
     }
 
     /// Downloads a WeChat video message via chunked `/Tools/DownloadVideo`.
@@ -1355,11 +1368,29 @@ impl WechatPadClient {
         attach_id: &str,
         total_len: u64,
     ) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.stream_attachment(wxid, attach_id, total_len, &mut bytes)
+            .await?;
+        Ok(bytes)
+    }
+
+    pub async fn stream_attachment<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        wxid: &str,
+        attach_id: &str,
+        total_len: u64,
+        writer: &mut W,
+    ) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+        if total_len > LIMIT {
+            bail!("file exceeds 2 GiB");
+        }
         const CHUNK: u64 = 65536;
-        let mut out = Vec::with_capacity(total_len.min(32 * 1024 * 1024) as usize);
+
         let mut start_pos: u64 = 0;
         let mut actual_total = total_len;
-        for _ in 0..1024 {
+        for _ in 0..=(LIMIT / CHUNK) {
             let req_len = if actual_total > 0 {
                 (actual_total.saturating_sub(start_pos)).clamp(1, CHUNK)
             } else {
@@ -1408,7 +1439,13 @@ impl WechatPadClient {
                 break;
             }
             start_pos += chunk.len() as u64;
-            out.extend_from_slice(&chunk);
+            if start_pos > LIMIT
+                || actual_total > LIMIT
+                || (actual_total > 0 && start_pos > actual_total)
+            {
+                bail!("invalid attachment length");
+            }
+            writer.write_all(&chunk).await?;
             if actual_total > 0 && start_pos >= actual_total {
                 break;
             }
@@ -1416,19 +1453,15 @@ impl WechatPadClient {
                 break;
             }
         }
-        if out.is_empty() {
-            bail!("DownloadFileMessage returned empty buffer");
+        if start_pos == 0 || (actual_total > 0 && start_pos != actual_total) {
+            bail!("DownloadFileMessage incomplete");
         }
-        Ok(out)
+        writer.flush().await?;
+        Ok(())
     }
 
     /// Downloads a WeChat sticker/emoji via `/Tools/EmojiDownload` or CDN URL fallback.
-    pub async fn download_emoji(
-        &self,
-        wxid: &str,
-        md5: &str,
-        cdn_url: &str,
-    ) -> Result<Vec<u8>> {
+    pub async fn download_emoji(&self, wxid: &str, md5: &str, cdn_url: &str) -> Result<Vec<u8>> {
         if !cdn_url.trim().is_empty()
             && let Ok(bytes) = self.download_url_bytes(cdn_url).await
             && !bytes.is_empty()
@@ -1556,12 +1589,7 @@ impl WechatPadClient {
     }
 
     /// Renames a WeChat group (`/Group/SetChatRoomName`).
-    pub async fn set_chatroom_name(
-        &self,
-        wxid: &str,
-        chatroom_id: &str,
-        name: &str,
-    ) -> Result<()> {
+    pub async fn set_chatroom_name(&self, wxid: &str, chatroom_id: &str, name: &str) -> Result<()> {
         let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Group/SetChatRoomName"))
@@ -1600,7 +1628,11 @@ impl WechatPadClient {
             .json()
             .await?;
         if resp.code != 0 || !resp.success {
-            bail!("SetChatRoomRemarks failed ({}): {}", resp.code, resp.message);
+            bail!(
+                "SetChatRoomRemarks failed ({}): {}",
+                resp.code,
+                resp.message
+            );
         }
         Ok(())
     }
@@ -1739,7 +1771,11 @@ impl WechatPadClient {
             .json()
             .await?;
         if resp.code != 0 || !resp.success {
-            bail!("FriendCircle/GetList failed ({}): {}", resp.code, resp.message);
+            bail!(
+                "FriendCircle/GetList failed ({}): {}",
+                resp.code,
+                resp.message
+            );
         }
         Ok(resp.data.unwrap_or_else(|| json!({})))
     }
@@ -1766,7 +1802,11 @@ impl WechatPadClient {
             .json()
             .await?;
         if resp.code != 0 || !resp.success {
-            bail!("FriendCircle/Comment failed ({}): {}", resp.code, resp.message);
+            bail!(
+                "FriendCircle/Comment failed ({}): {}",
+                resp.code,
+                resp.message
+            );
         }
         Ok(())
     }
@@ -1906,7 +1946,11 @@ impl WechatPadClient {
                 reason: "invalid solitaire NewMsgID".into(),
             };
         };
-        if numeric_id == 0 || wxid.trim().is_empty() || to_wxid.trim().is_empty() || content.trim().is_empty() {
+        if numeric_id == 0
+            || wxid.trim().is_empty()
+            || to_wxid.trim().is_empty()
+            || content.trim().is_empty()
+        {
             return SolitaireOutcome::Rejected {
                 reason: "invalid solitaire parameters".into(),
             };
@@ -1939,8 +1983,14 @@ impl WechatPadClient {
             };
         }
         let mut fields = vec![
-            format!("\"Wxid\":{}", serde_json::to_string(wxid.trim()).unwrap_or_default()),
-            format!("\"ToWxid\":{}", serde_json::to_string(to_wxid.trim()).unwrap_or_default()),
+            format!(
+                "\"Wxid\":{}",
+                serde_json::to_string(wxid.trim()).unwrap_or_default()
+            ),
+            format!(
+                "\"ToWxid\":{}",
+                serde_json::to_string(to_wxid.trim()).unwrap_or_default()
+            ),
             format!(
                 "\"Title\":{}",
                 serde_json::to_string(title.replace("\r\n", "\n").trim()).unwrap_or_default()
@@ -1956,7 +2006,8 @@ impl WechatPadClient {
                 serde_json::to_string(t).unwrap_or_default()
             ));
         }
-        self.post_solitaire_raw(format!("{{{}}}", fields.join(","))).await
+        self.post_solitaire_raw(format!("{{{}}}", fields.join(",")))
+            .await
     }
 
     async fn post_solitaire_raw(&self, body: String) -> SolitaireOutcome {
@@ -2110,7 +2161,11 @@ fn classify_red_packet_response(body: &Value, send_id: &str) -> RedPacketOpenOut
                 if let Some(term) = classify_terminal_rp_obj(&ret) {
                     return term;
                 }
-                if ret.get("retcode").and_then(Value::as_i64).is_some_and(|r| r != 0) {
+                if ret
+                    .get("retcode")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|r| r != 0)
+                {
                     return RedPacketOpenOutcome::Unavailable {
                         reason: "wechatRejected",
                     };
@@ -2293,4 +2348,16 @@ mod tests {
             Some("#接龙\n今日用餐\n\n1. 张三")
         );
     }
+}
+
+fn parse_receipt(data: Option<Value>) -> SendReceipt {
+    let Some(data) = data else {
+        return SendReceipt::default();
+    };
+    let entry = data
+        .get("List")
+        .or_else(|| data.get("list"))
+        .unwrap_or(&data);
+    let row = entry.as_array().and_then(|v| v.first()).unwrap_or(entry);
+    serde_json::from_value(row.clone()).unwrap_or_default()
 }

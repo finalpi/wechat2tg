@@ -6,6 +6,7 @@ license.workspace = true
 
 # Telegram-independent MCP JSON-RPC 2.0 server (works in both standalone WebUI and full bridge).
 [dependencies]
+async-trait.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 bridge-core = { path = "../bridge-core" }

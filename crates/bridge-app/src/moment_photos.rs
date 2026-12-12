@@ -1,0 +1,179 @@
+use crate::bridge::Bridge;
+use anyhow::{Result, ensure};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::time::Duration;
+use telegram::{SendOptions, TgMessage};
+
+fn photo_url(raw: &str) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(raw).ok()?;
+    let domain = url.host_str()?.strip_suffix(".qpic.cn")?;
+    let valid_domain = (domain == "mmbiz" || domain.ends_with("mmsns"))
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let mut path = url.path_segments()?;
+    let root = path.next()?;
+    let id = path.next()?;
+    let size = path.next()?;
+    if !valid_domain
+        || root != "mmsns"
+        || !(1..=512).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || !(1..=5).contains(&size.len())
+        || !size.bytes().all(|b| b.is_ascii_digit())
+        || path.next().is_some()
+        || !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    url.set_scheme("https").ok()?;
+    Some(url)
+}
+
+fn dir(account: &str, target: &str) -> PathBuf {
+    let hash = Sha256::digest(format!("{account}:{target}").as_bytes());
+    PathBuf::from(std::env::var_os("STORAGE_DIR").unwrap_or_else(|| "storage".into()))
+        .join("moments")
+        .join(format!("{hash:x}"))
+}
+fn resize(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()?
+        .into_dimensions()?;
+    ensure!(u64::from(w) * u64::from(h) <= 20_000_000, "图片过大");
+    let img = image::load_from_memory(&bytes)?
+        .thumbnail(1400, 1400)
+        .to_rgb8();
+    let mut out = vec![];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&img)?;
+    Ok(out)
+}
+async fn fetch(client: &reqwest::Client, url: reqwest::Url) -> Result<Vec<u8>> {
+    let mut r = client.get(url).send().await?.error_for_status()?;
+    let mut bytes = vec![];
+    while let Some(chunk) = r.chunk().await? {
+        ensure!(bytes.len() + chunk.len() <= 4 * 1024 * 1024, "图片过大");
+        bytes.extend_from_slice(&chunk);
+    }
+    tokio::task::spawn_blocking(move || resize(bytes)).await?
+}
+
+impl Bridge {
+    pub(crate) async fn save_post_photos(
+        &self,
+        account: &str,
+        target: &str,
+        posts: &std::collections::BTreeMap<u64, Value>,
+    ) -> Result<usize> {
+        let folder = dir(account, target);
+        tokio::fs::create_dir_all(&folder).await?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let mut skipped = 0;
+        for (id, post) in posts.iter().rev() {
+            for (idx, photo) in post["photos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(9)
+                .enumerate()
+            {
+                let dest = folder.join(format!("{id}-{idx}.jpg"));
+                if tokio::fs::try_exists(&dest).await? {
+                    continue;
+                }
+                ensure!(
+                    self.active_wxid().await.as_deref() == Some(account),
+                    "账号已改变"
+                );
+                let mut saved = false;
+                for key in ["url", "thumb"] {
+                    if let Some(url) = photo[key].as_str().and_then(photo_url)
+                        && let Ok(bytes) = fetch(&client, url).await
+                    {
+                        let tmp = dest.with_extension("tmp");
+                        tokio::fs::write(&tmp, bytes).await?;
+                        tokio::fs::rename(&tmp, &dest).await?;
+                        saved = true;
+                        break;
+                    }
+                }
+                if !saved {
+                    skipped += 1;
+                }
+            }
+        }
+        Ok(skipped)
+    }
+    pub(crate) async fn send_post_photos(
+        &self,
+        account: &str,
+        target: &str,
+        id: u64,
+        msg: &TgMessage,
+    ) -> Result<String> {
+        let folder = dir(account, target);
+        let mut count = 0;
+        for idx in 0..9 {
+            let file = format!("{id}-{idx}.jpg");
+            let Ok(bytes) = tokio::fs::read(folder.join(&file)).await else {
+                continue;
+            };
+            ensure!(
+                self.active_wxid().await.as_deref() == Some(account),
+                "账号已改变"
+            );
+            if msg.chat.id < 0 {
+                let b = self
+                    .store
+                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                    .await?;
+                ensure!(b.is_some_and(|b| b.wxid == target), "绑定已改变");
+            }
+            self.tg
+                .send_photo(
+                    msg.chat.id,
+                    &file,
+                    bytes,
+                    None,
+                    &SendOptions {
+                        topic_id: msg.message_thread_id,
+                        reply_to_message_id: Some(msg.message_id),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            count += 1;
+        }
+        ensure!(count > 0, "没有已保存的照片，请先 /savemoments 归档");
+        Ok(format!("已取出 {count} 张本地照片。"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restrict_photo_origins() {
+        assert_eq!(
+            photo_url("http://mmsns.qpic.cn/mmsns/id/0")
+                .unwrap()
+                .scheme(),
+            "https"
+        );
+        assert!(photo_url("https://other.qpic.cn/mmsns/id/0").is_none());
+        assert!(photo_url("https://mmsns.qpic.cn/mmsns/id/0?foo").is_none());
+        assert!(photo_url("https://mmsns.qpic.cn/not-media/id/0").is_none());
+    }
+}

@@ -259,11 +259,18 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onLogout()
       const isConflict = e instanceof ApiError && e.code === 'conflict'
+      const fieldErrors: Record<string, string> = {
+        weakOpenApiKey: '开放接口密钥至少需要 16 个字符。',
+        invalidTemplate: '模板最长 4000 个字符。',
+        missingMessageBody: '正文格式中需要保留 #[body]，否则消息正文会丢失。',
+        envOverridden: '该设置已被环境变量覆盖。',
+        invalidContextLimit: 'AI 上下文条数应为 1 到 100 之间的整数。',
+      }
       setConflict(isConflict)
       if (savedParts) setToast('部分配置已保存，其余输入已保留。')
       setError(isConflict
         ? '配置已更新，请重新加载配置后核对并保存。未保存的输入已保留。'
-        : e instanceof ApiError ? `保存失败（${e.message}），未保存的输入已保留。` : '保存失败，未保存的输入已保留，请重试。')
+        : e instanceof ApiError ? `保存失败（${fieldErrors[e.code] ?? e.message}），未保存的输入已保留。` : '保存失败，未保存的输入已保留，请重试。')
     } finally {
       setBusy(false)
     }

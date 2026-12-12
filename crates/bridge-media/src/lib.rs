@@ -1,3 +1,4 @@
+mod stickers;
 use anyhow::{Context, Result, bail};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -352,46 +353,7 @@ impl MediaConverter {
         Ok(())
     }
 
-    /// Converts animated `.webm`, `.webp`, or `.mp4` stickers into a ≤1 MiB GIF suitable for WeChat.
-    pub async fn sticker_to_gif(&self, raw: &[u8], ext: &str) -> Result<Vec<u8>> {
-        let dir = temp_job_dir()?;
-        let clean_ext = ext.trim_start_matches('.').to_ascii_lowercase();
-        let input = dir.join(format!("in.{clean_ext}"));
-        let output = dir.join("out.gif");
-        tokio::fs::write(&input, raw).await?;
-
-        let status = tokio::time::timeout(
-            Duration::from_secs(45),
-            Command::new(&self.ffmpeg_bin)
-                .args([
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                ])
-                .arg(&input)
-                .args([
-                    "-vf",
-                    "fps=12,scale=240:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse",
-                    "-loop",
-                    "0",
-                ])
-                .arg(&output)
-                .status(),
-        )
-        .await
-        .context("ffmpeg sticker->gif timed out")??;
-
-        let res = if status.success() {
-            Ok(tokio::fs::read(&output).await?)
-        } else {
-            Err(anyhow::anyhow!("ffmpeg sticker->gif failed with {status}"))
-        };
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        res
-    }
-
-    /// Extracts a first-frame JPEG thumbnail from a video buffer (required by WeChat `/Msg/SendVideo`).
+    /// Extracts a first-frame JPEG thumbnail from a video buffer.
     pub async fn extract_video_thumbnail_jpeg(&self, video_bytes: &[u8]) -> Result<Vec<u8>> {
         let dir = temp_job_dir()?;
         let input = dir.join("in.mp4");
