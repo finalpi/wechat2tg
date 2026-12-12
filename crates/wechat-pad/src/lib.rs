@@ -1,7 +1,6 @@
 pub mod callback;
 pub mod client;
 pub mod parser;
-pub mod speech;
 pub mod types;
 
 pub use callback::{CallbackEvent, run_callback_server};

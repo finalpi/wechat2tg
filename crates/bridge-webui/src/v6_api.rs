@@ -2244,10 +2244,9 @@ async fn handle_v6_config_patch(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|k| !k.is_empty())
+            && let Err(e) = state.store.set_app_setting("open-api-key", key).await
         {
-            if let Err(e) = state.store.set_app_setting("open-api-key", key).await {
-                return internal_err(e);
-            }
+            return internal_err(e);
         }
         if let Some(v) = map.get("selfMessage").and_then(Value::as_bool) {
             cfg.self_message = v;
@@ -2301,22 +2300,21 @@ async fn handle_v6_config_patch(
         {
             cfg.forum_topics_mode = mode.to_string();
         }
-        if let Some(url) = map.get("AI_API_URL").and_then(Value::as_str) {
-            if let Err(e) = state.store.set_app_setting("ai-api-url", url.trim()).await {
-                return internal_err(e);
-            }
+        if let Some(url) = map.get("AI_API_URL").and_then(Value::as_str)
+            && let Err(e) = state.store.set_app_setting("ai-api-url", url.trim()).await
+        {
+            return internal_err(e);
         }
         if let Some(key) = map.get("AI_API_KEY").and_then(Value::as_str)
             && !key.trim().is_empty()
+            && let Err(e) = state.store.set_app_setting("ai-api-key", key.trim()).await
         {
-            if let Err(e) = state.store.set_app_setting("ai-api-key", key.trim()).await {
-                return internal_err(e);
-            }
+            return internal_err(e);
         }
-        if let Some(model) = map.get("AI_MODEL").and_then(Value::as_str) {
-            if let Err(e) = state.store.set_app_setting("ai-model", model.trim()).await {
-                return internal_err(e);
-            }
+        if let Some(model) = map.get("AI_MODEL").and_then(Value::as_str)
+            && let Err(e) = state.store.set_app_setting("ai-model", model.trim()).await
+        {
+            return internal_err(e);
         }
     }
 
@@ -2443,14 +2441,13 @@ async fn handle_telegram_display_patch(
         };
     }
     policy.revision = uuid::Uuid::new_v4().to_string();
-    if let Ok(serialized) = serde_json::to_string(&policy) {
-        if let Err(e) = state
+    if let Ok(serialized) = serde_json::to_string(&policy)
+        && let Err(e) = state
             .store
             .set_app_setting("telegram-display-policy", &serialized)
             .await
-        {
-            return internal_err(e);
-        }
+    {
+        return internal_err(e);
     }
     let env_overridden = std::env::var("TELEGRAM_DISPLAY_MODE")
         .ok()

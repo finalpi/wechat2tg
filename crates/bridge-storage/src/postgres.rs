@@ -1,5 +1,6 @@
 use crate::{BridgeStore, NewOutboxItem, SendReservation};
 
+#[allow(clippy::duplicate_mod)]
 #[path = "durable.rs"]
 mod durable;
 type DB = sqlx::Postgres;

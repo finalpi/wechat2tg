@@ -56,7 +56,7 @@ fn render_tgs(raw: &[u8], path: &Path) -> Result<(u32, u32)> {
             config,
         )?;
         size = (frame.width, frame.height);
-        visible |= frame.pixels.chunks_exact(4).any(|p| p[3] > 0);
+        visible |= frame.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0);
         file.write_all(&frame.pixels)?;
     }
     if !visible {

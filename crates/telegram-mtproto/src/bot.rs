@@ -194,10 +194,7 @@ impl BotMtprotoClient {
         match &msg.raw {
             tl::enums::Message::Message(raw)
                 if !raw.noforwards
-                    && matches!(&raw.media,Some(tl::enums::MessageMedia::Document(d)) if d.ttl_seconds.is_none()) =>
-            {
-                ()
-            }
+                    && matches!(&raw.media,Some(tl::enums::MessageMedia::Document(d)) if d.ttl_seconds.is_none()) => {}
             _ => bail!("protected or unavailable file"),
         }
         let media = msg.media().context("missing document")?;

@@ -1169,6 +1169,7 @@ impl WechatPadClient {
         Ok(parse_receipt(resp.data))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_quote_reply(
         &self,
         wxid: &str,
@@ -2295,6 +2296,18 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn parse_receipt(data: Option<Value>) -> SendReceipt {
+    let Some(data) = data else {
+        return SendReceipt::default();
+    };
+    let entry = data
+        .get("List")
+        .or_else(|| data.get("list"))
+        .unwrap_or(&data);
+    let row = entry.as_array().and_then(|v| v.first()).unwrap_or(entry);
+    serde_json::from_value(row.clone()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2348,16 +2361,4 @@ mod tests {
             Some("#接龙\n今日用餐\n\n1. 张三")
         );
     }
-}
-
-fn parse_receipt(data: Option<Value>) -> SendReceipt {
-    let Some(data) = data else {
-        return SendReceipt::default();
-    };
-    let entry = data
-        .get("List")
-        .or_else(|| data.get("list"))
-        .unwrap_or(&data);
-    let row = entry.as_array().and_then(|v| v.first()).unwrap_or(entry);
-    serde_json::from_value(row.clone()).unwrap_or_default()
 }

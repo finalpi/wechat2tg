@@ -44,7 +44,7 @@ fn decode_prefix(bytes: &mut [u8], key: u64) {
         mix(&mut state);
     }
     for _ in 0..2 {
-        for row in m.chunks_exact_mut(8) {
+        for row in m.as_chunks_mut::<8>().0 {
             for (s, value) in state.iter_mut().zip(row.iter()) {
                 *s = s.wrapping_add(*value);
             }

@@ -1072,6 +1072,12 @@ impl Bridge {
     }
 }
 
+impl CommandCard {
+    pub(crate) fn belongs_to(&self, msg: &TgMessage) -> bool {
+        self.scope == scope(msg)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1106,11 +1112,5 @@ mod tests {
         p.toggle("all").unwrap();
         assert_eq!(p.choices()[0].0, "notify@all");
         assert!(p.toggle("9999").is_err());
-    }
-}
-
-impl CommandCard {
-    pub(crate) fn belongs_to(&self, msg: &TgMessage) -> bool {
-        self.scope == scope(msg)
     }
 }

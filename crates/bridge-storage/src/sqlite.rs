@@ -1,5 +1,6 @@
 use crate::{BridgeStore, NewOutboxItem, SendReservation};
 
+#[allow(clippy::duplicate_mod)]
 #[path = "durable.rs"]
 mod durable;
 #[path = "split.rs"]

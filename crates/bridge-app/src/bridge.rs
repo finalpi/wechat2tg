@@ -2878,27 +2878,10 @@ impl Bridge {
                     let new_msg_id = item.wx_msg_id.clone();
                     let chat_id = item.tg_chat_id;
                     let topic_id = item.tg_topic_id;
-                    let media = self.media.clone();
                     let voice_msg_id = sent_voice.message_id;
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(1500)).await;
-                        let provider = std::env::var("VOICE_TRANSCRIPT_PROVIDER")
-                            .unwrap_or_else(|_| "wechat".into());
-                        let tencent = if matches!(provider.as_str(), "tencent" | "auto")
-                            && wechat_pad::speech::configured()
-                        {
-                            match media.ogg_to_mp3(&bytes).await {
-                                Ok(mp3) => wechat_pad::speech::tencent_asr(&mp3).await,
-                                Err(e) => Err(e),
-                            }
-                        } else {
-                            Err(anyhow::anyhow!("Tencent ASR unavailable"))
-                        };
-                        let result = if tencent.is_ok() || provider == "tencent" {
-                            tencent
-                        } else {
-                            wx.voice_to_text(&self_wxid, &talker, &new_msg_id).await
-                        };
+                        let result = wx.voice_to_text(&self_wxid, &talker, &new_msg_id).await;
                         match result {
                             Ok(text) if !text.trim().is_empty() => {
                                 let reply_opts = SendOptions {
