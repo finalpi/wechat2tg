@@ -39,6 +39,8 @@ pub struct SkBuiltinString {
 pub struct SkBuiltinBuffer {
     #[serde(default, rename = "iLen", alias = "ILen")]
     pub i_len: u32,
+    #[serde(default, alias = "Buffer")]
+    pub buffer: Option<String>,
 }
 
 /// Deserializes either a JSON integer (`u64`) or string into a lossless `String` ID.

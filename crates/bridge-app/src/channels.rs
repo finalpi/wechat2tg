@@ -191,22 +191,43 @@ impl Bridge {
             .answer_callback_query(&cb.id, Some("正在下载附件…"), false)
             .await;
         let kind = match att.kind.as_str() {
-            "image" => 2,
+            "image" | "emoji" => 2,
             "video" => 4,
             _ => 8,
         };
-        let bytes = self
-            .wx
-            .cdn_download_record_item(
-                &wxid,
-                kind,
-                &att.cdn_key,
-                &att.cdn_url,
-                &att.data_id,
-                att.data_len,
-                &att.full_md5,
-            )
-            .await?;
+        let bytes = if att.kind == "emoji" {
+            match self
+                .wx
+                .cdn_download_record_item(
+                    &wxid,
+                    kind,
+                    &att.cdn_key,
+                    &att.cdn_url,
+                    &att.data_id,
+                    att.data_len,
+                    &att.full_md5,
+                )
+                .await
+            {
+                Ok(b) if !b.is_empty() => b,
+                _ => self
+                    .wx
+                    .download_emoji_full(&wxid, &att.full_md5, &att.cdn_url, "", &att.cdn_key, "", "")
+                    .await?,
+            }
+        } else {
+            self.wx
+                .cdn_download_record_item(
+                    &wxid,
+                    kind,
+                    &att.cdn_key,
+                    &att.cdn_url,
+                    &att.data_id,
+                    att.data_len,
+                    &att.full_md5,
+                )
+                .await?
+        };
         ensure!(
             !bytes.is_empty() && bytes.len() <= 45 * 1024 * 1024,
             "invalid length"
@@ -217,6 +238,31 @@ impl Bridge {
             ..Default::default()
         };
         match att.kind.as_str() {
+            "emoji" => {
+                if let Some(png) = bridge_media::prepare_static_sticker_png(&bytes) {
+                    self.tg
+                        .send_photo(msg.chat.id, "emoji.png", png, None, &reply_opts)
+                        .await?;
+                } else if bytes.starts_with(b"GIF8") {
+                    self.tg
+                        .send_animation(msg.chat.id, "emoji.gif", bytes, None, &reply_opts)
+                        .await?;
+                } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                    if let Ok(gif) = self.media.animated_webp_to_gif(&bytes).await && !gif.is_empty() {
+                        self.tg
+                            .send_animation(msg.chat.id, "emoji.gif", gif, None, &reply_opts)
+                            .await?;
+                    } else {
+                        self.tg
+                            .send_sticker(msg.chat.id, "emoji.webp", bytes, &reply_opts)
+                            .await?;
+                    }
+                } else {
+                    self.tg
+                        .send_photo(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
+                        .await?;
+                }
+            }
             "image" => {
                 if bytes.starts_with(b"GIF8") {
                     self.tg
@@ -267,20 +313,44 @@ impl Bridge {
             .answer_callback_query(&cb.id, Some("正在解析视频号…"), false)
             .await;
         let is_photo_card = msg.photo.is_some();
-        // Rebuild formatted HTML caption from stored XML so progress & final editMessageMedia
-        // never strip <b>author</b> · <code>duration</code> or <blockquote expandable> (v6 parity).
-        let base_caption_html = {
+        let sender_header_html = if binding.is_room {
+            row.sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    format!(
+                        "<a href=\"{}\">{}</a>",
+                        bridge_core::SENDER_LINK_URL,
+                        bridge_core::escape_html(s)
+                    )
+                })
+        } else {
+            None
+        };
+        let build_channels_caption = |include_dur: bool| -> String {
             let mut lines = Vec::new();
+            if let Some(ref sh) = sender_header_html {
+                lines.push(sh.clone());
+            }
             let author = feed.nickname.trim();
-            let dur_badge = if feed.duration_sec > 0 {
-                let m = feed.duration_sec / 60;
+            let dur_badge = if include_dur && feed.duration_sec > 0 {
+                let h = feed.duration_sec / 3600;
+                let m = (feed.duration_sec % 3600) / 60;
                 let s = feed.duration_sec % 60;
-                format!("<code>{m}:{s:02}</code>")
+                if h > 0 {
+                    format!("<code>{h}:{m:02}:{s:02}</code>")
+                } else {
+                    format!("<code>{m}:{s:02}</code>")
+                }
             } else {
                 String::new()
             };
             if !author.is_empty() && !dur_badge.is_empty() {
-                lines.push(format!("<b>{}</b> · {dur_badge}", bridge_core::escape_html(author)));
+                lines.push(format!(
+                    "<b>{}</b> · {dur_badge}",
+                    bridge_core::escape_html(author)
+                ));
             } else if !author.is_empty() {
                 lines.push(format!("<b>{}</b>", bridge_core::escape_html(author)));
             } else if !dur_badge.is_empty() {
@@ -288,16 +358,19 @@ impl Bridge {
             }
             let desc = feed.description.trim();
             if !desc.is_empty() {
-                if desc.chars().count() > 140 {
+                let clipped: String = desc.chars().take(650).collect();
+                let line_count = clipped.lines().count();
+                if clipped.chars().count() > 140 || line_count > 3 {
                     lines.push(format!(
                         "<blockquote expandable>{}</blockquote>",
-                        bridge_core::escape_html(desc)
+                        bridge_core::escape_html(&clipped)
                     ));
                 } else {
-                    lines.push(bridge_core::escape_html(desc));
+                    lines.push(bridge_core::escape_html(&clipped));
                 }
             }
-            if lines.is_empty() {
+            let joined = lines.join("\n");
+            if joined.is_empty() {
                 bridge_core::escape_html(
                     msg.caption
                         .as_deref()
@@ -305,9 +378,11 @@ impl Bridge {
                         .unwrap_or(""),
                 )
             } else {
-                lines.join("\n")
+                joined
             }
         };
+        let base_caption_html = build_channels_caption(true);
+        let resolved_caption_html = build_channels_caption(false);
         let update_progress = |stage: &str| {
             let tg = self.tg.clone();
             let chat_id = msg.chat.id;
@@ -331,7 +406,7 @@ impl Bridge {
         };
         update_progress("⏳ 正在获取视频号链接…").await;
         let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::limited(5))
             .timeout(Duration::from_secs(120))
             .build()?;
         let detail: serde_json::Value = http
@@ -349,6 +424,10 @@ impl Bridge {
             .error_for_status()?
             .json()
             .await?;
+        ensure!(
+            detail.get("Code").and_then(|v| v.as_i64()).unwrap_or(0) == 0,
+            "Finder/GetCommentDetail rejected"
+        );
         let media = &detail["Data"]["media"][0];
         let mut link = media["url"].as_str().context("missing URL")?.to_owned();
         if let Some(token) = media["urlToken"]
@@ -357,6 +436,31 @@ impl Bridge {
         {
             link.push(if link.contains('?') { '&' } else { '?' });
             link.push_str(token.trim_start_matches(['?', '&']));
+        }
+        let max = if self.bot_mtproto.is_some() { 512 } else { 45 } * 1024 * 1024;
+        // Prefer an H.264 spec fitting the Telegram upload limit (matching `v6:WechatChannels.ts`).
+        if let Some(specs) = media.get("spec").and_then(|v| v.as_array()) {
+            let best_flag = specs
+                .iter()
+                .filter_map(|s| {
+                    let flag = s.get("fileFormat").and_then(|v| v.as_str())?;
+                    let size = s.get("fileSize").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let bitrate = s.get("videoBitrate").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let is_h264 = flag.to_ascii_lowercase().contains("h264")
+                        || s.get("codingFormat")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|c| c.to_ascii_lowercase().contains("h264"));
+                    (size == 0 || (size as usize) <= max).then_some((is_h264, bitrate, flag))
+                })
+                .max_by_key(|(h264, br, _)| (*h264, *br))
+                .map(|(_, _, f)| f);
+            if let Some(flag) = best_flag
+                && !link.contains("X-snsvideoflag=")
+            {
+                link.push(if link.contains('?') { '&' } else { '?' });
+                link.push_str("X-snsvideoflag=");
+                link.push_str(flag);
+            }
         }
         let url = reqwest::Url::parse(&link)?;
         let host = url.host_str().unwrap_or_default();
@@ -369,11 +473,28 @@ impl Bridge {
         );
         update_progress("⏳ 正在下载并解密视频…").await;
         let mut resp = http.get(url).send().await?.error_for_status()?;
+        let total_size = resp.content_length().unwrap_or(0) as usize;
         let mut bytes = Vec::new();
-        let max = if self.bot_mtproto.is_some() { 512 } else { 45 } * 1024 * 1024;
+        let mut last_pct: usize = 0;
+        let mut last_tick = std::time::Instant::now();
         while let Some(chunk) = resp.chunk().await? {
             ensure!(bytes.len() + chunk.len() <= max, "video too large");
             bytes.extend_from_slice(&chunk);
+            if total_size > 0 && last_tick.elapsed() >= Duration::from_secs(2) {
+                let pct = ((bytes.len() * 100) / total_size).min(99);
+                if pct >= last_pct + 15 {
+                    last_pct = pct;
+                    last_tick = std::time::Instant::now();
+                    let filled = (pct / 10).min(10);
+                    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+                    let mb_done = bytes.len() as f64 / (1024.0 * 1024.0);
+                    let mb_all = total_size as f64 / (1024.0 * 1024.0);
+                    update_progress(&format!(
+                        "⏳ 下载中 <code>[{bar}] {pct}% ({mb_done:.1} / {mb_all:.1} MB)</code>"
+                    ))
+                    .await;
+                }
+            }
         }
         if bytes.get(4..8) != Some(b"ftyp") {
             let key = media["decodeKey"]
@@ -385,7 +506,8 @@ impl Bridge {
         ensure!(bytes.get(4..8) == Some(b"ftyp"), "invalid MP4");
         update_progress("⏳ 正在上传到 Telegram…").await;
         let duration = media["videoPlayLen"].as_u64().map(|n| n as u32);
-        let final_caption = (!base_caption_html.is_empty()).then_some(base_caption_html.clone());
+        let final_caption =
+            (!resolved_caption_html.is_empty()).then_some(resolved_caption_html.clone());
         let opts = SendOptions {
             topic_id: msg.message_thread_id,
             reply_to_message_id: Some(msg.message_id),

@@ -143,17 +143,20 @@ pub(crate) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
             if !exists(&mut tx, schema, table).await? {
                 continue;
             }
+            if table == "inbox" {
+                overwrite_projection(&mut tx, "inbox", "history")
+                    .await
+                    .context("copy v6 inbox")?;
+                sqlx::query("UPDATE main.inbox SET hidden = COALESCE(hidden, 0)")
+                    .execute(&mut *tx)
+                    .await?;
+                continue;
+            }
             // Only constants from the allowlist above may be SQL identifiers.
             let statement=match table {
                 "app_settings"=>"INSERT INTO main.app_settings (name,value) SELECT name,value FROM legacy.app_settings".into(),
                 "blacklist"=>"INSERT INTO main.blacklist (id,wxId,name,type,note,source,createdAt,updatedAt)
                      SELECT id,wxId,name,type,note,source,createdAt,updatedAt FROM legacy.blacklist".into(),
-                "inbox"=>"INSERT INTO main.inbox (id,requestid,wxid,remoteid,senderid,sendername,body,direction,type,
-                    status,timestamp,attachmentid,telegramstatus,source,details,telegramtracked,bodyformat,hidden,revokestatus,
-                    revokerequestid,revokedat,revoketelegramstatus)
-                    SELECT id,requestid,wxid,remoteid,senderid,sendername,body,direction,type,
-                    status,timestamp,attachmentid,telegramstatus,source,details,telegramtracked,bodyformat,COALESCE(hidden,0),
-                    revokestatus,revokerequestid,revokedat,revoketelegramstatus FROM history.inbox".into(),
                 _=>format!("CREATE TABLE main.{table} AS SELECT * FROM {schema}.{table}"),
             };
             sqlx::query(&statement)
@@ -163,12 +166,7 @@ pub(crate) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
         }
         if schema == "puppet" {
             if exists(&mut tx, schema, "config").await? {
-                sqlx::query(
-                    "INSERT INTO main.app_kv (key,value,updated_at)
-                    SELECT 'v6-wxid',wxid,unixepoch() FROM puppet.config WHERE wxid<>'' LIMIT 1",
-                )
-                .execute(&mut *tx)
-                .await?;
+                import_puppet_config_kv(&mut tx).await?;
             }
             if exists(&mut tx, schema, "contact").await? {
                 sqlx::query("INSERT INTO main.contacts (wxid,nickname,remark,alias,avatar_url,verify_flag,kind,updated_at)
@@ -176,7 +174,7 @@ pub(crate) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
                     COALESCE(NULLIF(bigHeadImgUrl,''),smallHeadImgUrl,''),verifyFlag,
                     CASE WHEN userName LIKE '%@openim' THEN 'enterprise'
                         WHEN (verifyFlag & 8) <> 0 THEN 'official' ELSE 'personal' END,unixepoch()
-                    FROM puppet.contact WHERE userName<>'' AND userName NOT LIKE '%@chatroom'")
+                    FROM puppet.contact WHERE userName<>'' AND userName NOT LIKE '%@chatroom' AND userName NOT LIKE '%@im.chatroom'")
                     .execute(&mut *tx).await?;
             }
             if exists(&mut tx,schema,"contact").await? && sqlx::query_scalar::<_,bool>(
@@ -188,6 +186,7 @@ pub(crate) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
                 sqlx::query("INSERT INTO main.rooms (chatroom_id,name,remark,avatar_url,updated_at)
                     SELECT chatroomId,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(smallHeadImgUrl,''),unixepoch()
                     FROM puppet.room WHERE chatroomId<>''").execute(&mut *tx).await?;
+                import_puppet_room_members(&mut tx).await?;
             }
         }
     }
@@ -420,16 +419,10 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
     .execute(&mut *tx)
     .await?;
 
-    // 5. Refresh directory and wxid from puppet.db
+    // 5. Refresh directory and wxid/device fingerprint from puppet.db
     if attached.contains(&"puppet") {
         if exists(&mut tx, "puppet", "config").await? {
-            sqlx::query(
-                "INSERT INTO main.app_kv (key,value,updated_at)
-                 SELECT 'v6-wxid',wxid,unixepoch() FROM puppet.config WHERE wxid<>'' LIMIT 1
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-            )
-            .execute(&mut *tx)
-            .await?;
+            import_puppet_config_kv(&mut tx).await?;
         }
         if exists(&mut tx, "puppet", "contact").await? {
             sqlx::query(
@@ -446,7 +439,7 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
                  COALESCE(NULLIF(bigHeadImgUrl,''),smallHeadImgUrl,''),verifyFlag,
                  CASE WHEN userName LIKE '%@openim' THEN 'enterprise'
                       WHEN (verifyFlag & 8) <> 0 THEN 'official' ELSE 'personal' END,unixepoch()
-                 FROM puppet.contact WHERE userName<>'' AND userName NOT LIKE '%@chatroom'",
+                 FROM puppet.contact WHERE userName<>'' AND userName NOT LIKE '%@chatroom' AND userName NOT LIKE '%@im.chatroom'",
             )
             .execute(&mut *tx)
             .await?;
@@ -483,6 +476,7 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
             )
             .execute(&mut *tx)
             .await?;
+            import_puppet_room_members(&mut tx).await?;
         }
     }
 
@@ -493,5 +487,91 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+async fn import_puppet_config_kv(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    for (col, key) in [
+        ("wxid", "v6-wxid"),
+        ("deviceId", "v6-device-id"),
+        ("DeviceName", "v6-device-name"),
+        ("DeviceType", "v6-device-type"),
+    ] {
+        let has_col: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('config','puppet') WHERE name=?)",
+        )
+        .bind(col)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !has_col {
+            continue;
+        }
+        sqlx::query(&format!(
+            "INSERT INTO main.app_kv (key,value,updated_at)
+             SELECT ?,TRIM(\"{col}\"),unixepoch() FROM puppet.config
+             WHERE \"{col}\" IS NOT NULL AND TRIM(\"{col}\")<>'' LIMIT 1
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+        ))
+        .bind(key)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn import_puppet_room_members(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    let has_col: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('room','puppet') WHERE name='memberList')",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if !has_col {
+        return Ok(());
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT chatroomId, memberList FROM puppet.room WHERE chatroomId<>'' AND memberList IS NOT NULL AND memberList<>''",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    for (room_id, raw_json) in rows {
+        let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(&raw_json)
+        else {
+            continue;
+        };
+        for item in list {
+            let member_wxid = item
+                .get("UserName")
+                .or_else(|| item.get("userName"))
+                .or_else(|| item.get("wxid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if member_wxid.is_empty() {
+                continue;
+            }
+            let nick = item
+                .get("NickName")
+                .or_else(|| item.get("nickName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let display = item
+                .get("DisplayName")
+                .or_else(|| item.get("displayName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            sqlx::query(
+                "INSERT OR REPLACE INTO main.room_members (chatroom_id, member_wxid, nickname, display_name, updated_at)
+                 VALUES (?, ?, ?, ?, unixepoch())",
+            )
+            .bind(&room_id)
+            .bind(member_wxid)
+            .bind(nick)
+            .bind(display)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
     Ok(())
 }

@@ -1,5 +1,5 @@
 use crate::html::escape_html;
-use crate::model::{ChatRecord, RecordAttachmentRef, RecordEntry};
+use crate::model::{ChatRecord, NestedChatRecord, RecordAttachmentRef, RecordEntry};
 use chrono::{DateTime, FixedOffset};
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -95,6 +95,9 @@ pub struct ParsedAppMsg {
     pub total_len: u64,
     pub aes_key: String,
     pub cdn_attach_url: String,
+    pub tp_url: String,
+    pub tp_auth_key: String,
+    pub md5: String,
     pub record_item: String,
 }
 
@@ -156,6 +159,13 @@ fn assign_app_field(stack: &[String], val: &str, out: &mut ParsedAppMsg) {
         }
         p if p.ends_with("appattach/aeskey") => out.aes_key.push_str(val.trim()),
         p if p.ends_with("appattach/cdnattachurl") => out.cdn_attach_url.push_str(val.trim()),
+        p if p.ends_with("appattach/tpurl") => out.tp_url.push_str(val.trim()),
+        p if p.ends_with("appattach/tpauthkey") => out.tp_auth_key.push_str(val.trim()),
+        p if p.ends_with("appattach/filemd5") || p.ends_with("appattach/md5") => {
+            if out.md5.is_empty() {
+                out.md5.push_str(val.trim());
+            }
+        }
         p if p.ends_with("appmsg/recorditem") => out.record_item.push_str(val),
         _ => {}
     }
@@ -231,6 +241,8 @@ struct RawRecordItem {
     data_size: u64,
     data_fmt: String,
     full_md5: String,
+    emoji_cdn_url: String,
+    emoji_md5: String,
 }
 
 /// Parses a WeChat `<recordinfo>` XML payload into a clean `ChatRecord`.
@@ -319,6 +331,7 @@ fn collect_record(
 fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
     let mut entries = Vec::with_capacity(items.len());
     let mut attachments = Vec::new();
+    let mut nested_records = Vec::new();
 
     for (idx, item) in items.into_iter().enumerate() {
         let id = (idx + 1).to_string();
@@ -425,6 +438,17 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                 }
             }
             17 => {
+                if !item.nested.trim().is_empty() {
+                    nested_records.push(NestedChatRecord {
+                        id: id.clone(),
+                        title: if item.data_title.is_empty() {
+                            "聊天记录".into()
+                        } else {
+                            item.data_title.clone()
+                        },
+                        raw_xml: item.nested.clone(),
+                    });
+                }
                 if item.data_title.is_empty() {
                     "[聊天记录]".to_string()
                 } else {
@@ -437,6 +461,38 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                 } else {
                     format!("[小程序] {}", escape_html(&item.data_title))
                 }
+            }
+            37 => {
+                let cdn = if !item.emoji_cdn_url.is_empty() {
+                    item.emoji_cdn_url.clone()
+                } else {
+                    item.cdn_url.clone()
+                };
+                if !cdn.is_empty() {
+                    let md5 = if !item.emoji_md5.is_empty() {
+                        item.emoji_md5.clone()
+                    } else {
+                        item.full_md5.clone()
+                    };
+                    attachments.push(RecordAttachmentRef {
+                        id: id.clone(),
+                        kind: "emoji".into(),
+                        title: "表情".into(),
+                        file_name: format!("emoji-{id}.gif"),
+                        data_id: if item.data_id.is_empty() {
+                            id.clone()
+                        } else {
+                            item.data_id.clone()
+                        },
+                        cdn_url: cdn,
+                        cdn_key: item.cdn_key.clone(),
+                        data_len: item.data_size,
+                        full_md5: md5,
+                    });
+                    image_id = Some(id.clone());
+                    is_image_only = true;
+                }
+                "[表情]".to_string()
             }
             _ => "[未知类型]".to_string(),
         };
@@ -461,6 +517,7 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
         },
         entries,
         attachments,
+        nested_records,
     }
 }
 
@@ -490,6 +547,12 @@ fn assign_record_field(
             }
             Some("datafmt") => item.data_fmt.push_str(val.trim()),
             Some("fullmd5") => item.full_md5.push_str(val.trim()),
+            Some("cdnurl") | Some("externurl") | Some("thumburl")
+                if item.emoji_cdn_url.is_empty() =>
+            {
+                item.emoji_cdn_url.push_str(val.trim());
+            }
+            Some("md5") if item.emoji_md5.is_empty() => item.emoji_md5.push_str(val.trim()),
             _ => {}
         }
     } else if path.ends_with("recordinfo/title") {

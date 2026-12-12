@@ -142,7 +142,7 @@ pub async fn display_policy(store: &dyn BridgeStore) -> Result<Value> {
                     doc["chats"] = json!({});
                 }
                 if !doc["global"].is_string() {
-                    doc["global"] = json!("auto");
+                    doc["global"] = json!("inherit");
                 }
                 doc["revision"] = json!(crate::v6_api::fingerprint(&json!([
                     bot,
@@ -157,7 +157,7 @@ pub async fn display_policy(store: &dyn BridgeStore) -> Result<Value> {
     match store.get_app_setting("telegram-display-policy").await? {
         Some(raw) => Ok(serde_json::from_str(&raw)
             .unwrap_or_else(|_| json!({"global":"compatible","chats":{}}))),
-        None => Ok(json!({"global":"auto","chats":{},"revision":"1"})),
+        None => Ok(json!({"global":"inherit","chats":{},"revision":"1"})),
     }
 }
 
@@ -223,6 +223,9 @@ const FIELDS: &[(&str, &str, &str, &str)] = &[
     ("proxy", "WX_PROXY_USERNAME", "微信代理用户名", "text"),
     ("proxy", "WX_PROXY_PASSWORD", "微信代理密码", "password"),
     ("ai", "AI_CONTEXT_LIMIT", "默认上下文条数", "number"),
+    ("ai", "VOICE_TRANSCRIPT_PROVIDER", "语音转文字引擎", "select"),
+    ("ai", "TENCENT_SECRET_ID", "腾讯云 ASR SecretId", "password"),
+    ("ai", "TENCENT_SECRET_KEY", "腾讯云 ASR SecretKey", "password"),
     (
         "advanced",
         "OFFICIAL_ACCOUNT_FORUM_CHAT_ID",
@@ -287,6 +290,7 @@ fn options(key: &str) -> &'static [&'static str] {
         "TELEGRAM_DISPLAY_MODE" => &["auto", "compatible", "enhanced"],
         "TELEGRAM_EMOJI_FALLBACK" => &["links", "text"],
         "PROXY_PROTOCOL" => &["", "http", "https", "socks5"],
+        "VOICE_TRANSCRIPT_PROVIDER" => &["auto", "tencent", "wechat"],
         "LOG_LEVEL" => &["trace", "debug", "info", "warn", "error", "fatal"],
         _ => &[],
     }
@@ -341,6 +345,7 @@ pub(crate) fn add_fields(
                 "MODE" => "polling",
                 "DEVICE_TYPE" => "ipad",
                 "TELEGRAM_DISPLAY_MODE" => "auto",
+                "VOICE_TRANSCRIPT_PROVIDER" => "auto",
                 "CALLBACK_PORT" => "8056",
                 "MESSAGE_RETENTION_DAYS" => "7",
                 "SEND_TO_TG_RETRY_DELAY" => "5000",
@@ -419,6 +424,10 @@ pub(crate) fn patch_environment(
         if value.is_empty() && kind == "password" {
             continue;
         }
+        if value.is_empty() && matches!(key, "BOT_TOKEN" | "API_ID" | "API_HASH" | "CALLBACK_PORT")
+        {
+            return Err("invalidSetting");
+        }
         if read_env(key).is_some() {
             return Err("envOverridden");
         }
@@ -426,6 +435,24 @@ pub(crate) fn patch_environment(
             return Err("invalidSetting");
         }
         if !value.is_empty() {
+            if key == "OFFICIAL_ACCOUNT_FORUM_CHAT_ID" {
+                let valid_forum = value.starts_with("-100")
+                    && value.len() > 4
+                    && value.as_bytes()[4] != b'0'
+                    && value[4..].bytes().all(|b| b.is_ascii_digit());
+                if !valid_forum {
+                    return Err("invalidSetting");
+                }
+            }
+            if key == "OPEN_API_KEY"
+                && (value.len() < 16
+                    || value.len() > 256
+                    || !value
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'~' | b'-')))
+            {
+                return Err("weakOpenApiKey");
+            }
             match kind {
                 "select" if !options(key).contains(&value.as_str()) => {
                     return Err("invalidSetting");
@@ -461,12 +488,39 @@ pub(crate) fn patch_environment(
         }
         if !matches!(
             key,
-            "AI_API_KEY" | "AI_API_URL" | "AI_MODEL" | "OPEN_API_KEY"
+            "AI_API_KEY"
+                | "AI_API_URL"
+                | "AI_MODEL"
+                | "OPEN_API_KEY"
+                | "VOICE_TRANSCRIPT_PROVIDER"
+                | "TENCENT_SECRET_ID"
+                | "TENCENT_SECRET_KEY"
         ) && !group.is_empty()
         {
             restart = true;
         }
         env.insert(key.into(), value);
+    }
+    // Cross-field validation: proxy completeness and CALLBACK_PORT != WEBUI_PORT.
+    let eff = |k: &str| {
+        read_env(k)
+            .or_else(|| env.get(k).cloned())
+            .unwrap_or_default()
+    };
+    let p_proto = eff("PROXY_PROTOCOL");
+    let p_host = eff("PROXY_HOST");
+    let p_port = eff("PROXY_PORT");
+    let proxy_any = !p_proto.is_empty() || !p_host.is_empty() || !p_port.is_empty();
+    if proxy_any && (p_proto.is_empty() || p_host.is_empty() || p_port.is_empty()) {
+        return Err("proxyIncomplete");
+    }
+    let cb_port = eff("CALLBACK_PORT").parse::<u16>().unwrap_or(8056);
+    let webui_port = std::env::var("WEBUI_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(17863);
+    if patch.contains_key("CALLBACK_PORT") && cb_port == webui_port {
+        return Err("portConflict");
     }
     Ok(restart)
 }

@@ -208,10 +208,19 @@ pub struct RecordEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NestedChatRecord {
+    pub id: String,
+    pub title: String,
+    pub raw_xml: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRecord {
     pub title: Option<String>,
     pub entries: Vec<RecordEntry>,
     pub attachments: Vec<RecordAttachmentRef>,
+    #[serde(default)]
+    pub nested_records: Vec<NestedChatRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +237,14 @@ pub enum MessageContent {
         cdn_url: String,
         #[serde(default)]
         length: u64,
+        #[serde(default)]
+        hd_url: String,
+        #[serde(default)]
+        hd_length: u64,
+        #[serde(default)]
+        tp_url: String,
+        #[serde(default)]
+        tp_auth_key: String,
     },
     Voice {
         xml: String,
@@ -243,6 +260,16 @@ pub enum MessageContent {
         aes_key: String,
         #[serde(default)]
         cdn_url: String,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+        #[serde(default)]
+        thumb_b64: String,
+        #[serde(default)]
+        tp_url: String,
+        #[serde(default)]
+        tp_auth_key: String,
     },
     File {
         title: String,
@@ -252,6 +279,10 @@ pub enum MessageContent {
         aes_key: String,
         cdn_url: String,
         xml: String,
+        #[serde(default)]
+        tp_url: String,
+        #[serde(default)]
+        tp_auth_key: String,
     },
     Quote {
         text: String,
@@ -295,6 +326,10 @@ pub enum MessageContent {
         width: u32,
         height: u32,
         xml: String,
+        #[serde(default)]
+        tp_url: String,
+        #[serde(default)]
+        tp_auth_key: String,
     },
     Channels {
         nickname: String,
@@ -317,6 +352,8 @@ pub enum MessageContent {
         scene_id: String,
         cover_url: Option<String>,
         xml: String,
+        #[serde(default)]
+        is_wecom: bool,
     },
     Transfer {
         transfer_id: String,
@@ -469,7 +506,9 @@ pub enum TelegramDeliveryPayload {
     },
     RichRecord {
         #[serde(default)]
-        buttons:Vec<Vec<OutboxButton>>,
+        buttons: Vec<Vec<OutboxButton>>,
+        #[serde(default)]
+        fallback_buttons: Vec<Vec<OutboxButton>>,
         rich_html: String,
         compat_html: String,
         /// Optional inline photos encoded as base64 JPEG (id -> base64)
@@ -500,6 +539,14 @@ pub enum TelegramDeliveryPayload {
         file_name: String,
         duration_sec: Option<u32>,
         data_b64: String,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        thumb_b64: Option<String>,
+        #[serde(default)]
+        cover_b64: Option<String>,
     },
     Animation {
         caption_html: Option<String>,
@@ -566,15 +613,15 @@ impl Default for BotRuntimeConfig {
         Self {
             chat_id: 0,
             bot_id: 0,
-            compression: false,
-            use_file_helper: false,
-            receive_public_account: false,
+            compression: true,
+            use_file_helper: true,
+            receive_public_account: true,
             emoji_picture: false,
             self_message: true,
             sync_wechat: true,
             delete_avatar_notices: false,
             delete_title_notices: false,
-            auto_transcript: false,
+            auto_transcript: true,
             only_receive_official_notify: false,
             language: "zh-CN".to_string(),
             ai_context_limit: 20,
@@ -603,6 +650,7 @@ pub struct InboxMessage {
     pub timestamp: i64,
     pub attachment_id: Option<String>,
     pub telegram_status: Option<String>,
+    #[serde(skip_serializing)]
     pub source: Option<String>,
     pub details: Option<String>,
     pub body_format: Option<String>,

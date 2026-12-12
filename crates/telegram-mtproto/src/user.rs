@@ -160,6 +160,15 @@ impl UserMtprotoClient {
         self.session.peer_count()
     }
 
+    /// Returns whether the logged-in Telegram owner account has Telegram Premium (`Some(bool)`).
+    pub async fn is_self_premium(&self) -> Option<bool> {
+        let me = self.client.get_me().await.ok()?;
+        let tl::enums::User::User(raw) = &me.raw else {
+            return None;
+        };
+        Some(raw.premium)
+    }
+
     pub async fn self_user_id(&self) -> Option<i64> {
         if let Some(id) = *self.self_user_id.lock().await {
             return Some(id);
@@ -719,8 +728,18 @@ impl UserMtprotoClient {
                     }
                 }
                 tl::enums::DialogFilter::Chatlist(cl) => {
+                    let title = dialog_filter_title(&cl.title);
                     used_ids.insert(cl.id);
-                    used_titles.insert(dialog_filter_title(&cl.title));
+                    used_titles.insert(title.clone());
+                    if wechat_folder_ordinal(&title).is_some()
+                        && cl
+                            .include_peers
+                            .iter()
+                            .chain(cl.pinned_peers.iter())
+                            .any(|p| input_peer_key(p) == peer_key)
+                    {
+                        return Ok(());
+                    }
                 }
                 tl::enums::DialogFilter::Default => {}
             }

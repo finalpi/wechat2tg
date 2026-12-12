@@ -421,6 +421,42 @@ pub struct ParsedRedPacket {
     pub scene_id: String,
     pub cover_url: Option<String>,
     pub pay_sub_type: i32,
+    #[serde(default)]
+    pub ver: String,
+    #[serde(default)]
+    pub send_username: String,
+}
+
+impl ParsedRedPacket {
+    /// Matches `v6:src/util/WechatRedPacket.ts:92`: WeCom red packets have `sceneId == "1005"`
+    /// OR `(ver == "2" && send_username.is_empty())`.
+    pub fn is_wecom(&self) -> bool {
+        self.scene_id == "1005" || (self.ver == "2" && self.send_username.trim().is_empty())
+    }
+}
+
+/// Parses `<sysmsg type="paymsg"><PayMsgType>14</PayMsgType>` (self-sent / WeCom red packet),
+/// URL-decoding `<appmsgcontent>` and returning `(optional_target_tousername, decoded_xml)`.
+/// Matches `v6:src/util/WechatRedPacket.ts:15-44`.
+pub fn parse_paymsg_red_packet(xml: &str) -> Option<(Option<String>, String)> {
+    if !(xml.contains("type=\"paymsg\"") || xml.contains("type='paymsg'")) {
+        return None;
+    }
+    let mut pay_msg_type = String::new();
+    let mut to_username = String::new();
+    let mut app_msg_content = String::new();
+    walk_xml_text(xml, |path, val| match path {
+        p if p.ends_with("paymsg/paymsgtype") => pay_msg_type.push_str(val.trim()),
+        p if p.ends_with("paymsg/tousername") => to_username.push_str(val.trim()),
+        p if p.ends_with("paymsg/appmsgcontent") => app_msg_content.push_str(val),
+        _ => {}
+    });
+    if pay_msg_type.trim() != "14" || app_msg_content.trim().is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(app_msg_content.trim());
+    let target = (!to_username.trim().is_empty()).then(|| to_username.trim().to_string());
+    Some((target, decoded))
 }
 
 pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
@@ -448,6 +484,8 @@ pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
         p if p.ends_with("wcpayinfo/paysubtype") => {
             out.pay_sub_type = val.trim().parse().unwrap_or(0)
         }
+        p if p.ends_with("wcpayinfo/ver") => out.ver.push_str(val.trim()),
+        p if p.ends_with("wcpayinfo/sendusername") => out.send_username.push_str(val.trim()),
         p if p.ends_with("wcpayinfo/recshowsourceurl")
             || p.ends_with("wcpayinfo/iconurl")
             || p.ends_with("appmsg/thumburl")
@@ -826,7 +864,7 @@ pub fn parse_sticker_xml(xml: &str) -> Option<ParsedSticker> {
                             "encrypturl" => out.encrypt_url = v,
                             "aeskey" => out.aes_key = v,
                             "tpurl" => out.tp_url = v,
-                            "authkey" => out.auth_key = v,
+                            "tpauthkey" | "authkey" if out.auth_key.is_empty() => out.auth_key = v,
                             "width" => out.width = v.trim().parse().unwrap_or(0),
                             "height" => out.height = v.trim().parse().unwrap_or(0),
                             "type" => out.emoji_type = v.trim().parse().unwrap_or(0),

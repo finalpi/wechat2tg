@@ -876,6 +876,23 @@ impl BridgeStore for SqliteStore {
         if !self.table_exists("configuration").await? {
             return Ok(None);
         }
+        for (col, ddl) in [
+            ("aiContextLimit", "INTEGER NOT NULL DEFAULT 20"),
+            ("botUiEmoji", "INTEGER NOT NULL DEFAULT 1"),
+            ("collapseConsecutiveSender", "INTEGER NOT NULL DEFAULT 1"),
+            ("autoArchive", "INTEGER NOT NULL DEFAULT 0"),
+            ("forumTopicsMode", "TEXT NOT NULL DEFAULT 'off'"),
+            ("onboardingCompleted", "INTEGER NOT NULL DEFAULT 0"),
+            ("deleteAvatarNotices", "INTEGER NOT NULL DEFAULT 0"),
+            ("deleteTitleNotices", "INTEGER NOT NULL DEFAULT 0"),
+            ("onlyReceiveOfficialNotify", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let _ = sqlx::query(&format!(
+                "ALTER TABLE configuration ADD COLUMN \"{col}\" {ddl}"
+            ))
+            .execute(&self.pool)
+            .await;
+        }
         let row = sqlx::query(
             "SELECT \"chatId\", \"botId\", compression, \"useFileHelper\", \"receivePublicAccount\",
                     \"emojiPicture\", \"selfMessage\", \"syncWechat\", \"deleteAvatarNotices\",
@@ -892,17 +909,17 @@ impl BridgeStore for SqliteStore {
         Ok(row.map(|r| BotRuntimeConfig {
             chat_id: r.try_get("chatId").unwrap_or(0),
             bot_id: r.try_get("botId").unwrap_or(0),
-            compression: get_bool(&r, "compression", false),
-            use_file_helper: get_bool(&r, "useFileHelper", false),
-            receive_public_account: get_bool(&r, "receivePublicAccount", false),
+            compression: get_bool(&r, "compression", true),
+            use_file_helper: get_bool(&r, "useFileHelper", true),
+            receive_public_account: get_bool(&r, "receivePublicAccount", true),
             emoji_picture: get_bool(&r, "emojiPicture", false),
             self_message: get_bool(&r, "selfMessage", true),
             sync_wechat: get_bool(&r, "syncWechat", true),
             delete_avatar_notices: get_bool(&r, "deleteAvatarNotices", false),
             delete_title_notices: get_bool(&r, "deleteTitleNotices", false),
-            auto_transcript: get_bool(&r, "autoTranscript", false),
+            auto_transcript: get_bool(&r, "autoTranscript", true),
             only_receive_official_notify: get_bool(&r, "onlyReceiveOfficialNotify", false),
-            language: r.try_get("language").unwrap_or_else(|_| "zh".into()),
+            language: r.try_get("language").unwrap_or_else(|_| "zh-CN".into()),
             ai_context_limit: r.try_get("aiContextLimit").unwrap_or(20),
             bot_ui_emoji: get_bool(&r, "botUiEmoji", true),
             collapse_consecutive_sender: get_bool(&r, "collapseConsecutiveSender", true),
@@ -921,17 +938,17 @@ impl BridgeStore for SqliteStore {
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     \"chatId\" INTEGER NOT NULL DEFAULT 0,
                     \"botId\" INTEGER NOT NULL DEFAULT 0,
-                    compression INTEGER NOT NULL DEFAULT 0,
-                    \"useFileHelper\" INTEGER NOT NULL DEFAULT 0,
-                    \"receivePublicAccount\" INTEGER NOT NULL DEFAULT 0,
+                    compression INTEGER NOT NULL DEFAULT 1,
+                    \"useFileHelper\" INTEGER NOT NULL DEFAULT 1,
+                    \"receivePublicAccount\" INTEGER NOT NULL DEFAULT 1,
                     \"emojiPicture\" INTEGER NOT NULL DEFAULT 0,
                     \"selfMessage\" INTEGER NOT NULL DEFAULT 1,
                     \"syncWechat\" INTEGER NOT NULL DEFAULT 1,
                     \"deleteAvatarNotices\" INTEGER NOT NULL DEFAULT 0,
                     \"deleteTitleNotices\" INTEGER NOT NULL DEFAULT 0,
-                    \"autoTranscript\" INTEGER NOT NULL DEFAULT 0,
+                    \"autoTranscript\" INTEGER NOT NULL DEFAULT 1,
                     \"onlyReceiveOfficialNotify\" INTEGER NOT NULL DEFAULT 0,
-                    language TEXT NOT NULL DEFAULT 'zh',
+                    language TEXT NOT NULL DEFAULT 'zh-CN',
                     \"aiContextLimit\" INTEGER NOT NULL DEFAULT 20,
                     \"botUiEmoji\" INTEGER NOT NULL DEFAULT 1,
                     \"collapseConsecutiveSender\" INTEGER NOT NULL DEFAULT 1,

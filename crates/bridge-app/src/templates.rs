@@ -263,6 +263,29 @@ impl Bridge {
             &escape_html(sender_id),
         )
     }
+
+    pub(crate) async fn format_quote_display(
+        &self,
+        quoted_sender: &str,
+        quoted_content: &str,
+        reply_body: &str,
+    ) -> Option<String> {
+        let tpl = bridge_webui::v6_setting(self.store.as_ref(), "QUOTE_DISPLAY")
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())?;
+        let rendered = expand(
+            &tpl,
+            &[
+                ("title", &escape_html(quoted_sender)),
+                ("content", &escape_html(quoted_content)),
+                ("body", reply_body),
+                ("br", "\n"),
+            ],
+        );
+        (!rendered.trim().is_empty()).then_some(rendered)
+    }
 }
 
 #[cfg(test)]

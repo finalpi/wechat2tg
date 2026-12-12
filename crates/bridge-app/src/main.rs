@@ -11,6 +11,7 @@ mod notices;
 mod notify;
 mod routing;
 mod templates;
+mod tencent_asr;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -376,7 +377,7 @@ async fn run_standalone_webui() -> Result<()> {
         .or_else(|| option("WX_SERVER_DEFAULT_URL"))
         .unwrap_or_else(|| "http://127.0.0.1:8058/api".into());
 
-    let host = option("WEBUI_HOST").unwrap_or_else(|| "0.0.0.0".into());
+    let host = option("WEBUI_HOST").unwrap_or_else(|| "127.0.0.1".into());
     let port: u16 = option("WEBUI_PORT")
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(17863);
@@ -424,9 +425,7 @@ async fn run_standalone_webui() -> Result<()> {
         },
     };
     if let Some(wxid) = candidate_wxid
-        && let Ok(resp) = wx.heartbeat(&wxid).await
-        && resp.code == 0
-        && resp.success
+        && wx.heartbeat_alive(&wxid).await.unwrap_or(false)
     {
         let (dev_id, dev_name) = wx
             .get_cache_info(&wxid)
@@ -994,6 +993,26 @@ async fn run_bridge() -> Result<()> {
                 _ = tokio::time::sleep(Duration::from_secs(6 * 3600)) => {}
                 _ = archive_wake.notified() => {}
             }
+        }
+    });
+
+    // 6. Periodic WeChat heartbeat watchdog (every 60s, triggers auto-recovery & offline alert on loss)
+    let hb_bridge = Arc::clone(&bridge);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            hb_bridge.wechat_heartbeat_tick().await;
+        }
+    });
+
+    // 7. Periodic directory refresh every 6 hours (contacts & rooms stay up to date)
+    let dir_bridge = Arc::clone(&bridge);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            dir_bridge.periodic_directory_sync().await;
         }
     });
 

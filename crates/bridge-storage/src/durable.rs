@@ -168,6 +168,7 @@ pub(super) async fn import(store: &Store, mode: &str) -> Result<V6ImportSummary>
         return Ok(V6ImportSummary::default());
     }
     let prefer_standalone = groups && store.has_standalone_flag().await?;
+    let has_avatar_dhash = groups && store.has_field("bind_group", "avatarDHash").await?;
     let mut tx = write_transaction(&store.pool).await?;
     if jobs {
         // Old v6 jobs can be retained beyond inbox expiry. A later callback
@@ -223,11 +224,16 @@ pub(super) async fn import(store: &Store, mode: &str) -> Result<V6ImportSummary>
         } else {
             "1"
         };
+        let avatar_expr = if has_avatar_dhash {
+            r#"COALESCE(NULLIF(TRIM("avatarDHash"),''),"avatarHash",'')"#
+        } else {
+            r#"COALESCE("avatarHash",'')"#
+        };
         sqlx::query(&format!(
             r#"INSERT INTO rs_import_candidates
             SELECT "wxId","chatId",NULL,COALESCE(NULLIF(TRIM(alias),''),name,''),
-            (type=1 OR "wxId" LIKE '%@chatroom'),"isReceive","isForwardOthers",
-            COALESCE("avatarHash",''),'group',{priority}
+            (type=1 OR "wxId" LIKE '%@chatroom' OR "wxId" LIKE '%@im.chatroom'),"isReceive","isForwardOthers",
+            {avatar_expr},'group',{priority}
             FROM bind_group WHERE "wxId"<>'' AND "chatId"<>0"#
         ))
         .execute(&mut *tx)
@@ -466,6 +472,18 @@ pub(super) async fn cancel_pending_message(
             "UPDATE inbox SET telegramstatus='excluded',revokestatus='revoked',
           revokedat=COALESCE(revokedat,$1),revoketelegramstatus='skipped'
           WHERE wxid=$2 AND remoteid=$3",
+        )
+        .bind(now)
+        .bind(wxid)
+        .bind(remote_id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        // Message was already delivered to Telegram (or not in pending outbox); still mark
+        // `inbox.revokestatus='revoked'` so WebUI and media/channel revoke guards reflect it.
+        sqlx::query(
+            "UPDATE inbox SET revokestatus='revoked',revokedat=COALESCE(revokedat,$1)
+          WHERE wxid=$2 AND remoteid=$3 AND COALESCE(revokestatus,'')<>'revoked'",
         )
         .bind(now)
         .bind(wxid)

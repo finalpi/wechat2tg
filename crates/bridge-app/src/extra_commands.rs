@@ -60,7 +60,10 @@ enum Action {
     MentionDisambig {
         room_wxid: String,
         original_text: String,
+        resolved_prefix: String,
+        resolved_ids: Vec<String>,
         token: String,
+        remaining: String,
         candidates: Vec<(String, String)>,
         source_msg_id: i64,
     },
@@ -116,30 +119,54 @@ fn arg_parts(input: &str) -> (&str, &str) {
         .map(|(a, b)| (a, b.trim()))
         .unwrap_or((input.trim(), ""))
 }
-fn parse_ai(arg: &str, default: i32) -> Result<(i64, &str, bool)> {
-    let (mode, rest) = arg_parts(arg);
-    if let Some(raw_eq) = mode.strip_prefix("--context=") {
-        let count = raw_eq
+fn parse_ai(arg: &str, default: i32) -> Result<(i64, String, bool)> {
+    let trimmed = arg.trim();
+    let (mode, rest) = arg_parts(trimmed);
+    if mode == "context" {
+        let (raw, prompt) = arg_parts(rest);
+        let count = raw
             .parse::<i64>()
             .ok()
             .filter(|n| (1..=200).contains(n))
-            .context("请使用 /ai context 1-200 或 /ai --context 1-200 问题")?;
-        return Ok((count, rest, false));
+            .context("请使用 /ai context 1-200")?;
+        ensure!(prompt.is_empty(), "请使用 /ai context 1-200");
+        return Ok((count, String::new(), true));
     }
-    if mode != "context" && mode != "-n" && mode != "--context" {
-        return Ok((default.clamp(1, 200) as i64, arg, false));
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut count: Option<i64> = None;
+    let mut prompt_parts: Vec<&str> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if let Some(raw_eq) = tok.strip_prefix("--context=") {
+            let n = raw_eq
+                .parse::<i64>()
+                .ok()
+                .filter(|n| (1..=200).contains(n))
+                .context("请使用 /ai context 1-200 或 /ai --context 1-200 问题")?;
+            count = Some(n);
+            i += 1;
+        } else if tok == "-n" || tok == "--context" {
+            let raw = tokens.get(i + 1).copied().unwrap_or("");
+            let n = raw
+                .parse::<i64>()
+                .ok()
+                .filter(|n| (1..=200).contains(n))
+                .context("请使用 /ai context 1-200 或 /ai -n 1-200 问题")?;
+            count = Some(n);
+            i += 2;
+        } else {
+            prompt_parts.push(tok);
+            i += 1;
+        }
     }
-    let (raw, prompt) = arg_parts(rest);
-    let count = raw
-        .parse::<i64>()
-        .ok()
-        .filter(|n| (1..=200).contains(n))
-        .context("请使用 /ai context 1-200 或 /ai -n 1-200 问题")?;
-    ensure!(
-        mode != "context" || prompt.is_empty(),
-        "请使用 /ai context 1-200"
-    );
-    Ok((count, prompt, mode == "context"))
+    let final_count = count.unwrap_or_else(|| default.clamp(1, 200) as i64);
+    let final_prompt = if count.is_some() {
+        prompt_parts.join(" ")
+    } else {
+        trimmed.to_string()
+    };
+    Ok((final_count, final_prompt, false))
 }
 impl Picker {
     fn render(&self, tok: &str) -> (String, Option<String>, InlineKeyboardMarkup) {
@@ -476,7 +503,7 @@ fn decode_qr(bytes: Vec<u8>) -> Result<String> {
     Ok(url)
 }
 impl Bridge {
-    pub(crate) async fn ai_args<'a>(&self, arg: &'a str) -> Result<(i64, &'a str)> {
+    pub(crate) async fn ai_args(&self, arg: &str) -> Result<(i64, String)> {
         let (n, prompt, save) = parse_ai(arg, self.runtime_cfg.read().await.ai_context_limit)?;
         if save {
             let mut cfg = self.runtime_cfg.write().await;
@@ -488,7 +515,7 @@ impl Bridge {
                 .context("上下文设置保存失败")?;
             *cfg = next;
             // the caller displays this confirmation without making a model request
-            return Ok((0, arg_parts(arg).1));
+            return Ok((0, n.to_string()));
         }
         Ok((n, prompt))
     }
@@ -546,9 +573,11 @@ impl Bridge {
             return false;
         };
         let _route_guard = self.group_create_lock.read().await;
+        let binding_ok = (p.command == "/remark" && p.subject.is_some())
+            || matches!(self.current_target(msg).await, Ok(t) if t == p.binding);
         if p.created.elapsed() > Duration::from_secs(600)
             || self.active_wxid().await.as_deref() != Some(&p.account)
-            || !matches!(self.current_target(msg).await,Ok(t) if t==p.binding)
+            || !binding_ok
         {
             let _ = self
                 .tg
@@ -561,10 +590,12 @@ impl Bridge {
             return true;
         }
         let text = msg.text.as_deref().unwrap_or("").trim();
-        let input = p.subject.map(|id| format!("{id} {text}"));
-        let arg_val = input.as_deref().unwrap_or(text);
+        let override_target = p.subject.as_deref();
         if let Some(panel_ref) = p.panel_ref {
-            match self.extra_action(msg, &p.command, arg_val, true).await {
+            match self
+                .extra_action_with_target(msg, &p.command, text, true, None, override_target)
+                .await
+            {
                 Ok(Some(banner)) => {
                     self.show_group_panel_card_ref(
                         msg.chat.id,
@@ -588,7 +619,18 @@ impl Bridge {
             }
             return true;
         }
-        self.run_extra(msg, &p.command, arg_val, true).await;
+        let reply = match self
+            .extra_action_with_target(msg, &p.command, text, true, None, override_target)
+            .await
+        {
+            Ok(Some(s)) => s,
+            Ok(None) => return true,
+            Err(e) => escape_html(&e.to_string()),
+        };
+        let _ = self
+            .tg
+            .send_message(msg.chat.id, &reply, &reply_opts(msg))
+            .await;
         true
     }
     pub(crate) async fn run_extra(&self, msg: &TgMessage, cmd: &str, arg: &str, prompted: bool) {
@@ -617,17 +659,6 @@ impl Bridge {
             .await;
     }
 
-    async fn extra_action(
-        &self,
-        msg: &TgMessage,
-        cmd: &str,
-        arg: &str,
-        prompted: bool,
-    ) -> Result<Option<String>> {
-        self.extra_action_with_ref(msg, cmd, arg, prompted, None)
-            .await
-    }
-
     async fn extra_action_with_ref(
         &self,
         msg: &TgMessage,
@@ -635,6 +666,19 @@ impl Bridge {
         arg: &str,
         prompted: bool,
         edit_ref: Option<&telegram::CardMessageRef>,
+    ) -> Result<Option<String>> {
+        self.extra_action_with_target(msg, cmd, arg, prompted, edit_ref, None)
+            .await
+    }
+
+    async fn extra_action_with_target(
+        &self,
+        msg: &TgMessage,
+        cmd: &str,
+        arg: &str,
+        prompted: bool,
+        edit_ref: Option<&telegram::CardMessageRef>,
+        override_target: Option<&str>,
     ) -> Result<Option<String>> {
         if cmd == "/location" {
             self.restore_location(msg).await?;
@@ -749,7 +793,9 @@ impl Bridge {
                 return Ok(Some(done));
             }
             "/nick" | "/remark" => {
-                let target = if msg.chat.id > 0 && !arg.is_empty() {
+                let target = if let Some(explicit) = override_target {
+                    Some(explicit.to_string())
+                } else if msg.chat.id > 0 && !arg.is_empty() {
                     Some(arg_parts(arg).0.to_string())
                 } else {
                     binding.clone()
@@ -762,7 +808,9 @@ impl Bridge {
                 if cmd == "/nick" && !target.ends_with("@chatroom") {
                     bail!("仅支持在微信群聊对应的 Telegram 群组/话题中修改自己在群内的昵称。");
                 }
-                let input = if msg.chat.id > 0 {
+                let input = if override_target.is_some() {
+                    arg
+                } else if msg.chat.id > 0 {
                     arg_parts(arg).1
                 } else {
                     arg
@@ -998,7 +1046,7 @@ impl Bridge {
                             people.retain(|(id, n)| {
                                 id == q || n.to_lowercase().contains(&q.to_lowercase())
                             });
-                            allow_direct = people.len() == 1;
+                            allow_direct = people.len() == 1 && !content.is_empty();
                         }
                     }
                     if !all && people.is_empty() {
@@ -1284,13 +1332,17 @@ impl Bridge {
 
     /// Opens an ephemeral Bot API 10.2 disambiguation card matching `origin/v6:openAtDisambiguation`
     /// when a direct `@name` in a bound WeChat group matches multiple members.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_at_disambiguation(
         &self,
         msg: &TgMessage,
         account: &str,
         room_wxid: &str,
         original_text: &str,
+        resolved_prefix: String,
+        resolved_ids: Vec<String>,
         mention_token: &str,
+        remaining: String,
         candidates: Vec<(String, String)>,
     ) {
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -1328,7 +1380,10 @@ impl Bridge {
                     action: Action::MentionDisambig {
                         room_wxid: room_wxid.to_string(),
                         original_text: original_text.to_string(),
+                        resolved_prefix,
+                        resolved_ids,
                         token: mention_token.to_string(),
+                        remaining,
                         candidates,
                         source_msg_id: msg.message_id,
                     },
@@ -1739,7 +1794,10 @@ impl Bridge {
             Action::MentionDisambig {
                 room_wxid,
                 original_text,
-                token: mention_token,
+                mut resolved_prefix,
+                mut resolved_ids,
+                token: _mention_token,
+                remaining,
                 candidates,
                 source_msg_id,
             } => {
@@ -1770,39 +1828,105 @@ impl Bridge {
                         .ok()
                         .filter(|&i| i < candidates.len())
                         .context("成员不存在")?;
-                    let (wxid, name) = &candidates[idx];
-                    let pattern = format!("@{mention_token}");
-                    let replaced = if let Some(pos) = original_text.find(&pattern) {
-                        let before = &original_text[..pos];
-                        let after = original_text[pos + pattern.len()..].trim_start();
-                        format!("{before}@{name}\u{2005}{after}")
-                    } else {
-                        format!("@{name}\u{2005}{original_text}")
-                    };
-                    let receipt = self
-                        .wx
-                        .send_text(&account, &room_wxid, &replaced, wxid)
-                        .await?;
-                    if !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0" {
-                        let _ = self
-                            .store
-                            .save_message_link(&bridge_core::MessageLink {
-                                wx_msg_id: receipt.new_msg_id,
-                                wx_conversation_id: room_wxid,
-                                wx_sender_id: account,
-                                wx_client_msg_id: receipt.client_msg_id,
-                                tg_chat_id: msg.chat.id,
-                                tg_topic_id: msg.message_thread_id,
-                                tg_message_id: source_msg_id,
-                                created_at: Utc::now().timestamp(),
-                            })
-                            .await;
-                        let _ = self
-                            .tg
-                            .set_message_reaction(msg.chat.id, source_msg_id, "👌")
-                            .await;
+                    let (wxid, name) = candidates[idx].clone();
+                    resolved_prefix.push('@');
+                    resolved_prefix.push_str(&name);
+                    resolved_prefix.push('\u{2005}');
+                    if !resolved_ids.contains(&wxid) {
+                        resolved_ids.push(wxid);
                     }
-                    format!("✅ 已发送并 @ <b>@{}</b>", escape_html(name))
+                    let members = self
+                        .store
+                        .list_room_members(&room_wxid)
+                        .await
+                        .unwrap_or_default();
+                    match crate::bridge::resolve_direct_room_mentions_from(
+                        resolved_prefix,
+                        resolved_ids,
+                        &remaining,
+                        &members,
+                        &account,
+                    ) {
+                        Ok((final_text, final_at_csv)) => {
+                            let receipt = self
+                                .wx
+                                .send_text(&account, &room_wxid, &final_text, &final_at_csv)
+                                .await?;
+                            if !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0" {
+                                let _ = self
+                                    .store
+                                    .save_message_link(&bridge_core::MessageLink {
+                                        wx_msg_id: receipt.new_msg_id,
+                                        wx_conversation_id: room_wxid,
+                                        wx_sender_id: account,
+                                        wx_client_msg_id: receipt.client_msg_id,
+                                        tg_chat_id: msg.chat.id,
+                                        tg_topic_id: msg.message_thread_id,
+                                        tg_message_id: source_msg_id,
+                                        created_at: Utc::now().timestamp(),
+                                    })
+                                    .await;
+                                let _ = self
+                                    .tg
+                                    .set_message_reaction(msg.chat.id, source_msg_id, "👌")
+                                    .await;
+                            }
+                            format!("✅ 已发送并 @ <b>@{}</b>", escape_html(&name))
+                        }
+                        Err(next_err) => {
+                            let next_tok = uuid::Uuid::new_v4().simple().to_string();
+                            let mut rows = Vec::new();
+                            let cand_buttons: Vec<InlineButton> = next_err
+                                .candidates
+                                .iter()
+                                .enumerate()
+                                .map(|(i, (cid, cname))| {
+                                    let is_dup = next_err
+                                        .candidates
+                                        .iter()
+                                        .any(|(id, n)| n == cname && id != cid);
+                                    let label = format_member_label(cid, cname, is_dup, 20);
+                                    button(format!("@{label}"), &next_tok, &i.to_string())
+                                })
+                                .collect();
+                            rows.extend(cand_buttons.chunks(2).map(|c| c.to_vec()));
+                            rows.push(vec![
+                                button("📝 按原文本直接发送", &next_tok, "raw")
+                                    .with_style("primary"),
+                                button("❌ 取消", &next_tok, "cancel").with_style("danger"),
+                            ]);
+                            let html = format!(
+                                "已选 <b>@{}</b>，消息中还有多位匹配 <b>@{}</b> 的群成员，请继续选择：",
+                                escape_html(&name),
+                                escape_html(&next_err.token)
+                            );
+                            self.interactions.lock().await.command_cards.insert(
+                                next_tok,
+                                CommandCard {
+                                    scope: scope(msg),
+                                    account,
+                                    binding: Some(room_wxid.clone()),
+                                    created: Instant::now(),
+                                    action: Action::MentionDisambig {
+                                        room_wxid,
+                                        original_text,
+                                        resolved_prefix: next_err.resolved_prefix,
+                                        resolved_ids: next_err.resolved_ids,
+                                        token: next_err.token,
+                                        remaining: next_err.remaining,
+                                        candidates: next_err.candidates,
+                                        source_msg_id,
+                                    },
+                                },
+                            );
+                            return Ok(CardOutcome::Edit {
+                                html,
+                                rich_html: None,
+                                markup: Some(InlineKeyboardMarkup { rows }),
+                                toast: Some(format!("已选择 @{name}，请继续确认下一位")),
+                            });
+                        }
+                    }
                 }
             }
             Action::Friend {
@@ -1973,6 +2097,7 @@ impl Bridge {
                 r.chat.id == msg.chat.id && r.from.as_ref().is_some_and(|s| s.id == self.bot_id)
             })
             .context(reply_hint)?;
+        ensure!(!reply.has_protected_content, "{unavailable_hint}");
         let (lat, lon, mut title, mut address) = if let Some(v) = &reply.venue {
             (
                 v.location.latitude,
@@ -2441,19 +2566,26 @@ mod tests {
     use super::*;
     #[test]
     fn context_modes() {
-        assert_eq!(parse_ai("context 29", 15).unwrap(), (29, "", true));
+        assert_eq!(parse_ai("context 29", 15).unwrap(), (29, String::new(), true));
         assert_eq!(
             parse_ai("-n 16 hello there", 15).unwrap(),
-            (16, "hello there", false)
+            (16, "hello there".to_string(), false)
         );
-        assert_eq!(parse_ai("hello", 23).unwrap(), (23, "hello", false));
+        assert_eq!(
+            parse_ai("hello -n 16 there", 15).unwrap(),
+            (16, "hello there".to_string(), false)
+        );
+        assert_eq!(
+            parse_ai("hello", 23).unwrap(),
+            (23, "hello".to_string(), false)
+        );
         assert_eq!(
             parse_ai("--context 25 hello", 15).unwrap(),
-            (25, "hello", false)
+            (25, "hello".to_string(), false)
         );
         assert_eq!(
-            parse_ai("--context=30 hi", 15).unwrap(),
-            (30, "hi", false)
+            parse_ai("hello --context=30", 15).unwrap(),
+            (30, "hello".to_string(), false)
         );
         assert!(parse_ai("-n 0", 23).is_err());
         assert!(parse_ai("context 201", 23).is_err());
@@ -2602,25 +2734,40 @@ impl Bridge {
             .await?
             .context("会话未绑定")?;
         ensure!(binding.wxid == target && !binding.is_room, "会话绑定已更改");
-        let (mut posts, more) = if local {
-            let posts = self
+        let (mut posts, more, position_label) = if local {
+            let archive = self
                 .read_archive(&format!("moments:{account}:{target}"))
-                .await?
+                .await?;
+            let all_desc: Vec<(u64, Value)> = archive.into_iter().rev().collect();
+            let total = all_desc.len();
+            let filtered: Vec<(usize, Value)> = all_desc
                 .into_iter()
-                .rev()
-                .filter(|(id, _)| cursor == 0 || *id < cursor)
+                .enumerate()
+                .filter(|(_, (id, _))| cursor == 0 || *id < cursor)
                 .take(2)
-                .map(|(_, v)| v)
-                .collect::<Vec<_>>();
-            let more = posts.len() > 1;
-            (posts, more)
+                .map(|(idx, (_, v))| (idx + 1, v))
+                .collect();
+            let more = filtered.len() > 1;
+            let pos = filtered
+                .first()
+                .map(|(n, _)| format!("{n}/{total}"))
+                .unwrap_or_default();
+            (filtered.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), more, pos)
         } else {
             let (posts, next, _) = self
                 .wx
                 .moments_for_contact(account, target, cursor, "")
                 .await?;
             let more = next > 0 || posts.len() > 1;
-            (posts, more)
+            let depth = self
+                .interactions
+                .lock()
+                .await
+                .moment_history
+                .get(&scope(m))
+                .map(|h| h.len() + 1)
+                .unwrap_or(1);
+            (posts, more, format!("第 {depth} 条"))
         };
         posts.sort_by_key(|p| std::cmp::Reverse(p["id"].as_u64()));
         let Some(post) = posts.first() else {
@@ -2632,6 +2779,17 @@ impl Bridge {
             .into());
         };
         let id = post["id"].as_u64().context("无效的朋友圈 ID")?;
+        if !local {
+            let archive_key = format!("moments:{account}:{target}");
+            if let Ok(mut archive) = self.read_archive(&archive_key).await
+                && let std::collections::btree_map::Entry::Vacant(e) = archive.entry(id)
+            {
+                e.insert(post.clone());
+                if let Ok(raw) = serde_json::to_string(&archive) {
+                    let _ = self.store.set_kv(&archive_key, &raw).await;
+                }
+            }
+        }
         let photos = super::moment_photos::preview(account, target, post, local).await;
         ensure!(
             self.active_wxid().await.as_deref() == Some(account)
@@ -2647,11 +2805,23 @@ impl Bridge {
         let code = super::guard::toggle_key(&binding);
         let button =
             |label: &str, op: &str| InlineButton::callback(label, format!("mom:{code}:{op}"));
-        let mut nav = vec![if local {
+        let has_prev = {
+            let mut inter = self.interactions.lock().await;
+            inter.moment_current.insert(scope(m), (local, cursor));
+            inter
+                .moment_history
+                .get(&scope(m))
+                .is_some_and(|h| !h.is_empty())
+        };
+        let mut nav = Vec::new();
+        if has_prev {
+            nav.push(button("‹ 上一条", "prev"));
+        }
+        nav.push(if local {
             button("🌐 线上朋友圈", "online")
         } else {
             button("📦 本地归档", "local")
-        }];
+        });
         if more {
             nav.push(
                 button(
@@ -2692,11 +2862,19 @@ impl Bridge {
         } else {
             local_time
         };
-        let post_title = format!(
-            "{} · {}",
-            name.chars().take(96).collect::<String>(),
-            if local { "本地归档" } else { "朋友圈" }
-        );
+        let post_title = if position_label.is_empty() {
+            format!(
+                "{} · {}",
+                name.chars().take(96).collect::<String>(),
+                if local { "本地归档" } else { "朋友圈" }
+            )
+        } else {
+            format!(
+                "{} · {} ({position_label})",
+                name.chars().take(96).collect::<String>(),
+                if local { "本地归档" } else { "朋友圈" }
+            )
+        };
         let expected_photos = post["photos"]
             .as_array()
             .map(Vec::len)
@@ -2769,13 +2947,25 @@ impl Bridge {
                 protect_content: true,
                 ..Default::default()
             };
-            if self
+            match self
                 .tg
                 .send_photo_album(m.chat.id, images, &photo_opts)
                 .await
-                .is_err()
             {
-                return Ok("图片发送结果未确认，请检查当前会话，未自动重发。".into());
+                Ok(sent_msgs) => {
+                    if !sent_msgs.is_empty() {
+                        let sent_ids: Vec<i64> =
+                            sent_msgs.into_iter().map(|x| x.message_id).collect();
+                        self.interactions
+                            .lock()
+                            .await
+                            .moment_extra_ids
+                            .insert(scope(m), sent_ids);
+                    }
+                }
+                Err(_) => {
+                    return Ok("图片发送结果未确认，请检查当前会话，未自动重发。".into());
+                }
             }
         }
         Ok(String::new())
@@ -2825,6 +3015,11 @@ impl Bridge {
                     .store
                     .set_kv(&format!("moments:{account}:{target}"), "{}")
                     .await;
+                let _ = self
+                    .store
+                    .set_kv(&format!("moments-cursor:{account}:{target}"), "0")
+                    .await;
+                super::moment_photos::clear_images(&account, &target).await;
                 let _ = self
                     .tg
                     .answer_callback_query(&cb.id, Some("已清空本地朋友圈归档"), false)
@@ -2892,18 +3087,31 @@ impl Bridge {
                 "<b>⚙️ 朋友圈保存设置</b>\n\n本地已归档：<b>{archived_cnt}</b> 条\n每日自动同步：<b>{}</b>",
                 if daily { "已开启" } else { "未开启" }
             );
-            let kb = InlineKeyboardMarkup {
-                rows: vec![
-                    vec![btn("💾 立即保存当前可见的全部动态", "save").with_style("primary")],
-                    vec![if daily {
-                        btn("⏹ 停止每日同步", "off").with_style("danger")
-                    } else {
-                        btn("▶️ 开启每日同步", "on").with_style("primary")
-                    }],
-                    vec![btn("🗑 清空此人归档…", "clearask").with_style("danger")],
-                    vec![btn("‹ 返回朋友圈", "online")],
-                ],
-            };
+            let has_checkpoint = self
+                .store
+                .get_kv(&format!("moments-cursor:{account}:{target}"))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|c| c > 0);
+            let mut cfg_rows = vec![vec![btn(
+                if has_checkpoint {
+                    "▶️ 继续上次未完成的保存"
+                } else {
+                    "💾 立即保存当前可见的全部动态"
+                },
+                "save",
+            )
+            .with_style("primary")]];
+            cfg_rows.push(vec![if daily {
+                btn("⏹ 停止每日同步", "off").with_style("danger")
+            } else {
+                btn("▶️ 开启每日同步", "on").with_style("primary")
+            }]);
+            cfg_rows.push(vec![btn("🗑 清空此人归档…", "clearask").with_style("danger")]);
+            cfg_rows.push(vec![btn("‹ 返回朋友圈", "online")]);
+            let kb = InlineKeyboardMarkup { rows: cfg_rows };
             let _ = self
                 .tg
                 .deliver_rich_card_ref(
@@ -2925,18 +3133,81 @@ impl Bridge {
         let (cmd, arg) = match action {
             "on" | "off" => ("/savemoments", action.to_string()),
             "save" => ("/savemoments", String::new()),
-            "local" => ("/moments", format!("local {cursor}").trim().to_owned()),
-            "online" => ("/moments", cursor.into()),
+            "prev" => {
+                let prev = self
+                    .interactions
+                    .lock()
+                    .await
+                    .moment_history
+                    .get_mut(&scope(m))
+                    .and_then(|h| h.pop());
+                let Some((was_local, prev_cursor)) = prev else {
+                    let _ = self
+                        .tg
+                        .answer_callback_query(&cb.id, Some("已经是第一条了"), false)
+                        .await;
+                    return;
+                };
+                let arg = if was_local {
+                    if prev_cursor == 0 {
+                        "local".to_string()
+                    } else {
+                        format!("local {prev_cursor}")
+                    }
+                } else if prev_cursor == 0 {
+                    String::new()
+                } else {
+                    prev_cursor.to_string()
+                };
+                ("/moments", arg)
+            }
+            "local" => {
+                let mut inter = self.interactions.lock().await;
+                if cursor.is_empty() {
+                    inter.moment_history.remove(&scope(m));
+                } else if let Some(prev_state) = inter.moment_current.get(&scope(m)).copied() {
+                    let entry = inter.moment_history.entry(scope(m)).or_default();
+                    if entry.len() < 100 {
+                        entry.push(prev_state);
+                    }
+                }
+                ("/moments", format!("local {cursor}").trim().to_owned())
+            }
+            "online" => {
+                let mut inter = self.interactions.lock().await;
+                if cursor.is_empty() {
+                    inter.moment_history.remove(&scope(m));
+                } else if let Some(prev_state) = inter.moment_current.get(&scope(m)).copied() {
+                    let entry = inter.moment_history.entry(scope(m)).or_default();
+                    if entry.len() < 100 {
+                        entry.push(prev_state);
+                    }
+                }
+                ("/moments", cursor.into())
+            }
             _ => return,
+        };
+        let prev_extras = if matches!(action, "local" | "online" | "prev") {
+            self.interactions
+                .lock()
+                .await
+                .moment_extra_ids
+                .remove(&scope(m))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
         let reply = self
             .moments_command(m, cmd, &arg)
             .await
             .unwrap_or_else(|e| escape_html(&e.to_string()));
-        if matches!(action, "local" | "online") && reply.is_empty() {
-            // Delete the previous card message so paging doesn't spam the chat while keeping rich photo rendering intact.
+        if matches!(action, "local" | "online" | "prev") && reply.is_empty() {
+            // Delete the previous card message and any compatible-mode photo album so paging doesn't spam the chat.
             let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
+            for extra_id in prev_extras {
+                let _ = self.tg.delete_message(m.chat.id, extra_id).await;
+            }
         }
         if !reply.is_empty() {
             let _ = self

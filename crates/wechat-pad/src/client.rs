@@ -34,6 +34,19 @@ pub struct ContactProfile {
     pub avatar_url: String,
 }
 
+/// Outcome of calling `/TenPay/Collectmoney`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferSubmitOutcome {
+    /// Outer HTTP 200 / Code 0 returned; receipt still needs WeChat native `paySubType=3` confirmation.
+    SubmittedPendingReceipt,
+    /// Pad server returned 404/405.
+    Unavailable(String),
+    /// Server/TenPay explicitly rejected the transfer acceptance.
+    Failed(String),
+    /// Network timeout or ambiguous response; do not retry blindly.
+    Unknown,
+}
+
 #[derive(Clone)]
 pub struct WechatPadClient {
     base_url: String,
@@ -106,18 +119,45 @@ impl WechatPadClient {
         format!("{}{}", self.base_url, path)
     }
 
+    /// Queries `/Tools/Version` to detect protocol generation (`"857"` vs newer).
+    pub async fn server_version(&self) -> Option<String> {
+        let resp: ApiResponse<Value> = self
+            .http
+            .get(self.url("/Tools/Version"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        resp.data
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+    }
+
     pub async fn get_qr(
         &self,
         device_type: &str,
         device_id: &str,
         device_name: &str,
     ) -> Result<QrLoginInfo> {
-        let endpoint = match device_type.to_ascii_lowercase().as_str() {
+        let lower = device_type.to_ascii_lowercase();
+        let endpoint = match lower.as_str() {
             "mac" => "/Login/LoginGetQRMac",
             "win" => "/Login/LoginGetQRWin",
+            "winunified" => "/Login/LoginGetQRWinUnified",
+            "winuwp" => "/Login/LoginGetQRWinUwp",
             "car" => "/Login/LoginGetQRCar",
             "pad" => "/Login/LoginGetQRPad",
-            "ipadx" => "/Login/LoginGetQRx",
+            "padx" => "/Login/LoginGetQRPadx",
+            "ipadx" => {
+                if self.server_version().await.is_some_and(|v| v != "857") {
+                    "/Login/LoginGetQRNotCodePush"
+                } else {
+                    "/Login/LoginGetQRx"
+                }
+            }
             _ => "/Login/LoginGetQR",
         };
         let proxy = self.proxy.clone().unwrap_or_default();
@@ -229,6 +269,24 @@ impl WechatPadClient {
         Ok(resp)
     }
 
+    /// Verifies BOTH outer `Code == 0 && Success == true` AND inner `Data.BaseResponse.ret == 0`
+    /// (matching `v6:wx2tg-puppet/dist/index.js:702-732`).
+    pub async fn heartbeat_alive(&self, wxid: &str) -> Result<bool> {
+        let resp = self.heartbeat(wxid).await?;
+        if resp.code != 0 || !resp.success {
+            return Ok(false);
+        }
+        if let Some(base_ret) = resp.data.as_ref().and_then(|d| {
+            d.pointer("/BaseResponse/ret")
+                .or_else(|| d.pointer("/BaseResponse/Ret"))
+                .or_else(|| d.pointer("/baseResponse/ret"))
+                .and_then(Value::as_i64)
+        }) {
+            return Ok(base_ret == 0);
+        }
+        Ok(true)
+    }
+
     pub async fn enable_auto_heartbeat(&self, wxid: &str) -> Result<ApiResponse<Value>> {
         let resp: ApiResponse<Value> = self
             .http
@@ -252,7 +310,7 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if resp.code != 0 && !resp.success {
+        if resp.code != 0 || !resp.success {
             bail!("LogOut failed ({}): {}", resp.code, resp.message);
         }
         Ok(())
@@ -838,9 +896,16 @@ impl WechatPadClient {
         file_name: &str,
         bytes: Vec<u8>,
     ) -> Result<SendReceipt> {
+        const LARGE_FILE_THRESHOLD: usize = 25 * 1024 * 1024 - 16;
+        let is_large = bytes.len() >= LARGE_FILE_THRESHOLD;
         let part = Part::bytes(bytes)
             .file_name(file_name.to_string())
             .mime_str("application/octet-stream")?;
+        if is_large {
+            return self
+                .send_large_file_part(wxid, to_wxid, file_name, part)
+                .await;
+        }
         self.send_file_part(wxid, to_wxid, file_name, part).await
     }
 
@@ -851,11 +916,49 @@ impl WechatPadClient {
         file_name: &str,
         path: &std::path::Path,
     ) -> Result<SendReceipt> {
+        const LARGE_FILE_THRESHOLD: u64 = 25 * 1024 * 1024 - 16;
+        let size = tokio::fs::metadata(path).await?.len();
         let part = Part::file(path)
             .await?
             .file_name(file_name.to_string())
             .mime_str("application/octet-stream")?;
+        if size >= LARGE_FILE_THRESHOLD {
+            return self
+                .send_large_file_part(wxid, to_wxid, file_name, part)
+                .await;
+        }
         self.send_file_part(wxid, to_wxid, file_name, part).await
+    }
+
+    /// Streams files >= 25 MiB - 16 via `/Msg/SendLargeFileBinary` (matching `v6:WechatLargeFile.ts`).
+    async fn send_large_file_part(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        file_name: &str,
+        part: Part,
+    ) -> Result<SendReceipt> {
+        let form = Form::new()
+            .text("wxid", wxid.to_string())
+            .text("toWxid", to_wxid.to_string())
+            .text("fileName", file_name.to_string())
+            .part("file", part);
+        let resp = self
+            .submit_message(
+                self.http
+                    .post(self.url("/Msg/SendLargeFileBinary"))
+                    .timeout(Duration::from_secs(600))
+                    .multipart(form),
+            )
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!(
+                "SendLargeFileBinary failed ({}): {}",
+                resp.code,
+                resp.message
+            );
+        }
+        Ok(parse_receipt(resp.data))
     }
 
     async fn send_file_part(
@@ -920,6 +1023,43 @@ impl WechatPadClient {
         Ok(parse_receipt(send_resp.data))
     }
 
+    /// Downloads an image via `/Tools/CdnDownloadImage` (primary `v6` image path before chunked DownloadImg).
+    pub async fn cdn_download_image(
+        &self,
+        wxid: &str,
+        aes_key: &str,
+        file_no: &str,
+    ) -> Result<Vec<u8>> {
+        if aes_key.trim().is_empty() || file_no.trim().is_empty() {
+            bail!("cdn_download_image requires non-empty FileAesKey and FileNo");
+        }
+        let resp: ApiResponse<Value> = self
+            .http
+            .post(self.url("/Tools/CdnDownloadImage"))
+            .timeout(Duration::from_secs(45))
+            .json(&json!({
+                "Wxid": wxid,
+                "FileAesKey": aes_key,
+                "FileNo": file_no,
+            }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        extract_base64_payload(
+            &resp,
+            &[
+                "Image/Image",
+                "Image",
+                "data/buffer",
+                "Data/buffer",
+                "Buffer",
+                "buffer",
+                "Base64",
+            ],
+        )
+    }
+
     /// Downloads a WeChat image via chunked `/Tools/DownloadImg` (matching `v6` `FileChunkHelper`
     /// 64 KiB section loop and `Data.data.buffer` response shape).
     pub async fn download_image(
@@ -937,7 +1077,7 @@ impl WechatPadClient {
         let mut out = Vec::with_capacity(target_len.min(16 * 1024 * 1024) as usize);
         let mut start_pos: u64 = 0;
         let mut actual_total = total_len;
-        for _ in 0..512 {
+        for _ in 0..2048 {
             let req_len = if actual_total > 0 {
                 (actual_total.saturating_sub(start_pos)).clamp(1, CHUNK)
             } else {
@@ -993,13 +1133,13 @@ impl WechatPadClient {
                 break;
             }
         }
-        if out.is_empty() {
-            bail!("DownloadImg returned empty buffer");
+        if out.is_empty() || (actual_total > 0 && start_pos < actual_total) {
+            bail!("DownloadImg incomplete ({start_pos}/{actual_total})");
         }
         Ok(out)
     }
 
-    /// Downloads WeChat CDN media via `/Tools/CdnDownloadRecordItem` (`data_type`: 2=image, 4=video, 5=file).
+    /// Downloads WeChat CDN media via `/Tools/CdnDownloadRecordItem` (`data_type`: 2=image, 4=video, 8=file).
     pub async fn cdn_download_media(
         &self,
         wxid: &str,
@@ -1218,7 +1358,12 @@ impl WechatPadClient {
         client_msg_id: i64,
         create_time: i64,
     ) -> Result<()> {
-        let new_msg_id_num = new_msg_id.parse::<u64>().unwrap_or(0);
+        let new_msg_id_num = new_msg_id
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .context("Revoke requires positive numeric NewMsgId")?;
         let resp: ApiResponse<Value> = self
             .http
             .post(self.url("/Msg/Revoke"))
@@ -1236,6 +1381,15 @@ impl WechatPadClient {
             .await?;
         if resp.code != 0 || !resp.success {
             bail!("Revoke failed ({}): {}", resp.code, resp.message);
+        }
+        if let Some(ret) = resp.data.as_ref().and_then(|d| {
+            d.pointer("/BaseResponse/ret")
+                .or_else(|| d.pointer("/BaseResponse/Ret"))
+                .or_else(|| d.pointer("/baseResponse/ret"))
+                .and_then(Value::as_i64)
+        }) && ret != 0
+        {
+            bail!("Revoke rejected by BaseResponse.ret={ret}");
         }
         Ok(())
     }
@@ -1292,20 +1446,46 @@ impl WechatPadClient {
         refer_display_name: &str,
         refer_content: &str,
     ) -> Result<SendReceipt> {
+        self.send_quote_reply_typed(
+            wxid,
+            to_wxid,
+            text,
+            1,
+            refer_svrid,
+            refer_from_usr,
+            refer_display_name,
+            refer_content,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_quote_reply_typed(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        text: &str,
+        refer_type: i32,
+        refer_svrid: &str,
+        refer_from_usr: &str,
+        refer_display_name: &str,
+        refer_content: &str,
+    ) -> Result<SendReceipt> {
         let esc = bridge_core::escape_html;
-        let is_room = to_wxid.ends_with("@chatroom") || to_wxid.ends_with("@im.chatroom");
-        let xml_from_usr = if is_room { to_wxid } else { refer_from_usr };
+        let refer_type = if refer_type > 0 { refer_type } else { 1 };
+        let xml_from_usr = to_wxid;
         let xml_chat_usr = refer_from_usr;
         let xml = format!(
-            "<appmsg appid=\"\" sdkver=\"0\"><title>{}</title><type>57</type><refermsg><type>1</type><svrid>{}</svrid><fromusr>{}</fromusr><chatusr>{}</chatusr><displayname>{}</displayname><content>{}</content></refermsg></appmsg>",
+            "<appmsg appid=\"\" sdkver=\"0\"><title>{}</title><type>57</type><refermsg><type>{}</type><svrid>{}</svrid><fromusr>{}</fromusr><chatusr>{}</chatusr><displayname>{}</displayname><content>{}</content></refermsg></appmsg>",
             esc(text),
+            refer_type,
             esc(refer_svrid),
             esc(xml_from_usr),
             esc(xml_chat_usr),
             esc(refer_display_name),
             esc(refer_content),
         );
-        self.send_app_xml(wxid, to_wxid, &xml, 57).await
+        self.send_app_xml(wxid, to_wxid, &xml, 49).await
     }
 
     /// Sends a video message (`/Msg/SendVideo`).
@@ -1390,7 +1570,8 @@ impl WechatPadClient {
         Ok(parse_receipt(resp.data))
     }
 
-    /// Sends a location message (`/Msg/ShareLocation`).
+    /// Sends a location message via `/Msg/SendTxt` with `Type: 48` and `<msg><location .../></msg>` XML
+    /// (matching `v6:src/util/WechatLocation.ts:81-97`; avoids `/Msg/ShareLocation` type-42 bug).
     pub async fn share_location(
         &self,
         wxid: &str,
@@ -1401,25 +1582,39 @@ impl WechatPadClient {
         address: &str,
     ) -> Result<SendReceipt> {
         let (gcj_lat, gcj_lon) = bridge_core::wgs84_to_gcj02(latitude, longitude);
+        let esc = bridge_core::escape_html;
+        let label = if address.trim().is_empty() {
+            title.trim()
+        } else {
+            address.trim()
+        };
+        let poiname = if title.trim().is_empty() {
+            "[位置]"
+        } else {
+            title.trim()
+        };
+        let xml = format!(
+            "<msg><location x=\"{gcj_lat:.6}\" y=\"{gcj_lon:.6}\" scale=\"16\" label=\"{}\" maptype=\"0\" poiname=\"{}\" fromusername=\"{}\" /></msg>",
+            esc(label),
+            esc(poiname),
+            esc(wxid),
+        );
         let resp = self
             .submit_message(
                 self.http
-                    .post(self.url("/Msg/ShareLocation"))
+                    .post(self.url("/Msg/SendTxt"))
                     .timeout(self.send_timeout)
                     .json(&json!({
                         "Wxid": wxid,
                         "ToWxid": to_wxid,
-                        "Latitude": gcj_lat,
-                        "Longitude": gcj_lon,
-                        "Title": title,
-                        "Address": address,
-                        "Label": address,
-                        "Poiname": title
+                        "Content": xml,
+                        "Type": 48,
+                        "At": ""
                     })),
             )
             .await?;
         if resp.code != 0 || !resp.success {
-            bail!("ShareLocation failed ({}): {}", resp.code, resp.message);
+            bail!("SendTxt location failed ({}): {}", resp.code, resp.message);
         }
         Ok(parse_receipt(resp.data))
     }
@@ -1439,7 +1634,7 @@ impl WechatPadClient {
         let mut out = Vec::with_capacity(total_len.min(32 * 1024 * 1024) as usize);
         let mut start_pos: u64 = 0;
         let mut actual_total = total_len;
-        for _ in 0..1024 {
+        for _ in 0..4096 {
             let req_len = if actual_total > 0 {
                 (actual_total.saturating_sub(start_pos)).clamp(1, CHUNK)
             } else {
@@ -1496,13 +1691,86 @@ impl WechatPadClient {
                 break;
             }
         }
-        if out.is_empty() {
-            bail!("DownloadVideo returned empty buffer");
+        if out.is_empty() || (actual_total > 0 && start_pos < actual_total) {
+            bail!("DownloadVideo incomplete ({start_pos}/{actual_total})");
         }
         Ok(out)
     }
 
-    /// Downloads a WeChat file attachment via chunked `/Tools/DownloadFileMessage`.
+    /// Downloads a WeChat file via `v6` one-shot `/Tools/DownloadFileMessage` (with unquoted int64
+    /// `NewMsgID` + binary/JSON auto-detection) and falls back to chunked `/Tools/DownloadFile`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_file_v6(
+        &self,
+        wxid: &str,
+        talker: &str,
+        msg_id: i64,
+        new_msg_id: &str,
+        xml: &str,
+        attach_id: &str,
+        total_len: u64,
+    ) -> Result<Vec<u8>> {
+        if !xml.trim().is_empty()
+            && let Ok(new_msg_num) = new_msg_id.trim().parse::<u64>()
+            && new_msg_num > 0
+        {
+            let body = format!(
+                "{{\"Wxid\":{},\"Talker\":{},\"NewMsgID\":{new_msg_num},\"MsgID\":{msg_id},\"MsgType\":49,\"Xml\":{}}}",
+                serde_json::to_string(wxid)?,
+                serde_json::to_string(talker)?,
+                serde_json::to_string(xml)?,
+            );
+            if let Ok(resp) = self
+                .http
+                .post(self.url("/Tools/DownloadFileMessage"))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .timeout(Duration::from_secs(180))
+                .body(body)
+                .send()
+                .await
+                && resp.status().is_success()
+            {
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ct.contains("octet-stream") || (!ct.contains("json") && !ct.is_empty()) {
+                    if let Ok(b) = resp.bytes().await
+                        && !b.is_empty()
+                    {
+                        return Ok(b.to_vec());
+                    }
+                } else if let Ok(api) = resp.json::<ApiResponse<Value>>().await
+                    && let Ok(b) = extract_base64_payload(
+                        &api,
+                        &[
+                            "data/buffer",
+                            "data/Buffer",
+                            "Data/buffer",
+                            "Data/Buffer",
+                            "FileData",
+                            "fileData",
+                            "buffer",
+                            "Buffer",
+                            "Base64",
+                            "Data",
+                        ],
+                    )
+                    && !b.is_empty()
+                {
+                    return Ok(b);
+                }
+            }
+        }
+        let mut bytes = Vec::new();
+        self.stream_attachment_with_meta(wxid, talker, new_msg_id, attach_id, total_len, &mut bytes)
+            .await?;
+        Ok(bytes)
+    }
+
+    /// Downloads a WeChat file attachment via chunked `/Tools/DownloadFile`.
     pub async fn download_file_message(
         &self,
         wxid: &str,
@@ -1522,12 +1790,26 @@ impl WechatPadClient {
         total_len: u64,
         writer: &mut W,
     ) -> Result<()> {
+        self.stream_attachment_with_meta(wxid, "", "", attach_id, total_len, writer)
+            .await
+    }
+
+    pub async fn stream_attachment_with_meta<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        wxid: &str,
+        user_name: &str,
+        new_msg_id: &str,
+        attach_id: &str,
+        total_len: u64,
+        writer: &mut W,
+    ) -> Result<()> {
         use tokio::io::AsyncWriteExt;
         const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
         if total_len > LIMIT {
             bail!("file exceeds 2 GiB");
         }
         const CHUNK: u64 = 65536;
+        let new_msg_num = new_msg_id.trim().parse::<u64>().unwrap_or(0);
 
         let mut start_pos: u64 = 0;
         let mut actual_total = total_len;
@@ -1537,45 +1819,71 @@ impl WechatPadClient {
             } else {
                 CHUNK
             };
-            let resp: ApiResponse<Value> = self
+            let http_resp = self
                 .http
-                .post(self.url("/Tools/DownloadFileMessage"))
+                .post(self.url("/Tools/DownloadFile"))
                 .timeout(Duration::from_secs(60))
                 .json(&json!({
                     "Wxid": wxid,
+                    "AppID": "",
                     "AttachId": attach_id,
                     "DataLen": actual_total.max(req_len),
+                    "NewMsgId": new_msg_num,
+                    "Type": 6,
+                    "UserName": user_name,
                     "Section": { "DataLen": req_len, "StartPos": start_pos }
                 }))
                 .send()
-                .await?
-                .json()
                 .await?;
-            if actual_total == 0
-                && let Some(t) = resp
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get("TotalLen").or_else(|| d.get("totalLen")))
-                    .and_then(Value::as_u64)
-                && t > 0
-            {
-                actual_total = t;
+            if !http_resp.status().is_success() {
+                bail!("DownloadFile HTTP {}", http_resp.status());
             }
-            let chunk = extract_base64_payload(
-                &resp,
-                &[
-                    "data/buffer",
-                    "data/Buffer",
-                    "Data/buffer",
-                    "Data/Buffer",
-                    "FileData",
-                    "fileData",
-                    "buffer",
-                    "Buffer",
-                    "Base64",
-                    "Data",
-                ],
-            )?;
+            let ct = http_resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let chunk = if ct.contains("octet-stream") {
+                if actual_total == 0
+                    && let Some(cr) = http_resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                    && let Some(t) = cr.rsplit('/').next().and_then(|s| s.parse::<u64>().ok())
+                    && t > 0
+                {
+                    actual_total = t;
+                }
+                http_resp.bytes().await?.to_vec()
+            } else {
+                let resp: ApiResponse<Value> = http_resp.json().await?;
+                if actual_total == 0
+                    && let Some(t) = resp
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("TotalLen").or_else(|| d.get("totalLen")))
+                        .and_then(Value::as_u64)
+                    && t > 0
+                {
+                    actual_total = t;
+                }
+                extract_base64_payload(
+                    &resp,
+                    &[
+                        "data/buffer",
+                        "data/Buffer",
+                        "Data/buffer",
+                        "Data/Buffer",
+                        "FileData",
+                        "fileData",
+                        "buffer",
+                        "Buffer",
+                        "Base64",
+                        "Data",
+                    ],
+                )?
+            };
             if chunk.is_empty() {
                 break;
             }
@@ -1595,10 +1903,96 @@ impl WechatPadClient {
             }
         }
         if start_pos == 0 || (actual_total > 0 && start_pos != actual_total) {
-            bail!("DownloadFileMessage incomplete");
+            bail!("DownloadFile incomplete ({start_pos}/{actual_total})");
         }
         writer.flush().await?;
         Ok(())
+    }
+
+    /// Downloads WeCom (`@openim`) encrypted media (`tpurl` + `tpauthkey`) from `work.weixin.qq.com`
+    /// and decrypts using AES-128-ECB (files/images/videos) or AES-128-CBC (stickers, IV=key).
+    pub async fn download_tp_media(
+        &self,
+        tp_url: &str,
+        tp_auth_key: &str,
+        aes_key: &str,
+        use_cbc: bool,
+    ) -> Result<Vec<u8>> {
+        let trimmed = tp_url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let after = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+            .context("tp_url must be http(s)")?;
+        let host = after
+            .split(['/', ':'])
+            .next()
+            .unwrap_or("");
+        if !(host.ends_with(".work.weixin.qq.com")
+            || host == "work.weixin.qq.com"
+            || host.ends_with(".qpic.cn")
+            || host.ends_with(".wechat.com"))
+        {
+            bail!("tp_url host not allowed: {host}");
+        }
+        let mut req = self
+            .http
+            .get(trimmed)
+            .header(reqwest::header::USER_AGENT, "MicroMessenger Client")
+            .timeout(Duration::from_secs(60));
+        if !tp_auth_key.trim().is_empty() {
+            req = req.header("authkey", tp_auth_key.trim());
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            bail!("tp_media HTTP {}", resp.status());
+        }
+        let raw = resp.bytes().await?.to_vec();
+        if raw.is_empty() {
+            bail!("tp_media empty body");
+        }
+        if aes_key.trim().is_empty() {
+            return Ok(raw);
+        }
+        let key = crate::aes128::parse_aes128_key(aes_key)?;
+        if use_cbc {
+            crate::aes128::decrypt_aes128_cbc_pkcs7(&raw, &key, &key)
+        } else {
+            crate::aes128::decrypt_aes128_ecb_pkcs7(&raw, &key)
+        }
+    }
+
+    /// Full WeChat / WeCom sticker downloader supporting `tpurl`+`tpauthkey` (AES-CBC),
+    /// `encrypturl`+`aeskey` (AES-CBC), plain `cdnurl`, and `/Tools/EmojiDownload` fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_emoji_full(
+        &self,
+        wxid: &str,
+        md5: &str,
+        cdn_url: &str,
+        encrypt_url: &str,
+        aes_key: &str,
+        tp_url: &str,
+        tp_auth_key: &str,
+    ) -> Result<Vec<u8>> {
+        if !tp_url.trim().is_empty()
+            && let Ok(b) = self
+                .download_tp_media(tp_url, tp_auth_key, aes_key, true)
+                .await
+            && !b.is_empty()
+        {
+            return Ok(b);
+        }
+        if !encrypt_url.trim().is_empty()
+            && !aes_key.trim().is_empty()
+            && let Ok(key) = crate::aes128::parse_aes128_key(aes_key)
+            && let Ok(raw) = self.download_url_bytes(encrypt_url).await
+            && let Ok(dec) = crate::aes128::decrypt_aes128_cbc_pkcs7(&raw, &key, &key)
+            && !dec.is_empty()
+        {
+            return Ok(dec);
+        }
+        self.download_emoji(wxid, md5, cdn_url).await
     }
 
     /// Downloads a WeChat sticker/emoji via `/Tools/EmojiDownload` or CDN URL fallback.
@@ -1908,7 +2302,9 @@ impl WechatPadClient {
         send_id: &str,
         scene_id: &str,
     ) -> RedPacketOpenOutcome {
-        if scene_id.trim() == "1005" {
+        if scene_id.trim() == "1005"
+            || (xml.contains("<ver>2</ver>") && !xml.contains("<sendusername>"))
+        {
             return RedPacketOpenOutcome::Unavailable {
                 reason: "wecomGroup",
             };
@@ -1948,7 +2344,9 @@ impl WechatPadClient {
         classify_red_packet_response(&body, send_id)
     }
 
-    /// Accepts an incoming WeChat transfer (`/TenPay/Collectmoney`, matching `v6` `TransferService`).
+    /// Submits transfer acceptance (`/TenPay/Collectmoney`, matching `v6` `TransferService`).
+    /// Note: outer `Code == 0` is NOT proof of receipt; callers must leave state as
+    /// `unknown` until WeChat delivers the native receipt (`pay_sub_type == 3`).
     pub async fn confirm_transfer(
         &self,
         wxid: &str,
@@ -1956,8 +2354,8 @@ impl WechatPadClient {
         transfer_id: &str,
         transaction_id: &str,
         invalid_time: &str,
-    ) -> Result<()> {
-        let resp = self
+    ) -> TransferSubmitOutcome {
+        let resp = match self
             .http
             .post(self.url("/TenPay/Collectmoney"))
             .timeout(Duration::from_secs(15))
@@ -1969,20 +2367,37 @@ impl WechatPadClient {
                 "InvalidTime": invalid_time,
             }))
             .send()
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return TransferSubmitOutcome::Unknown,
+        };
         if matches!(resp.status().as_u16(), 404 | 405) {
-            bail!("当前 wx2tg-server 服务端未提供 /TenPay/Collectmoney 接口");
+            return TransferSubmitOutcome::Unavailable(
+                "当前 wx2tg-server 服务端未提供 /TenPay/Collectmoney 接口".into(),
+            );
         }
-        let parsed: ApiResponse<Value> = resp.json().await?;
+        let Ok(parsed) = resp.json::<ApiResponse<Value>>().await else {
+            return TransferSubmitOutcome::Unknown;
+        };
         if parsed.code != 0 || !parsed.success {
             let msg = if parsed.message.trim().is_empty() {
                 "接收转账失败，请在微信客户端查看".to_string()
             } else {
                 parsed.message.trim().to_string()
             };
-            bail!("{msg}");
+            return TransferSubmitOutcome::Failed(msg);
         }
-        Ok(())
+        // Check inner BaseResponse.ret if present
+        if let Some(ret) = parsed.data.as_ref().and_then(|d| {
+            d.pointer("/BaseResponse/ret")
+                .or_else(|| d.pointer("/BaseResponse/Ret"))
+                .and_then(Value::as_i64)
+        }) && ret != 0
+        {
+            return TransferSubmitOutcome::Failed("接收转账被微信拒绝，请在微信客户端查看".into());
+        }
+        TransferSubmitOutcome::SubmittedPendingReceipt
     }
 
     /// Fetches Moments timeline (`/FriendCircle/GetList`).
@@ -2134,7 +2549,18 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        extract_base64_payload(&resp, &["QrCode/buffer", "buffer", "Base64", "Data"])
+        extract_base64_payload(
+            &resp,
+            &[
+                "qrcode/buffer",
+                "QrCode/buffer",
+                "Qrcode/buffer",
+                "qrcode/Buffer",
+                "buffer",
+                "Base64",
+                "Data",
+            ],
+        )
     }
 
     /// Joins an existing WeChat native solitaire via `/Msg/SendSolitaire`.

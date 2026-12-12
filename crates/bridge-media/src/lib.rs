@@ -390,7 +390,72 @@ impl MediaConverter {
         }
     }
 
-    /// Converts Telegram `.oga`/`.ogg` voice to MP3 (compatible with `wx2tg-server` SendVoice type=2).
+    /// Converts an arbitrary audio buffer (OGG/Opus, MP3, M4A, WAV, AMR, etc.) into
+    /// Tencent-prefixed SILK v3 bytes (`\x02#!SILK_V3...`) plus exact duration in milliseconds,
+    /// matching `v6` (`wx2tg-puppet/dist/action/common.js` -> `SendVoice` `Type: 4`).
+    pub async fn audio_to_silk(&self, input_bytes: &[u8], ext: &str) -> Result<(Vec<u8>, u64)> {
+        if silk_codec::is_silk(input_bytes) || input_bytes.starts_with(b"\x02#!SILK_V3") {
+            let owned = input_bytes.to_vec();
+            let dur = tokio::task::spawn_blocking(move || {
+                silk_codec::decode_silk(&owned, 24_000)
+                    .map(|pcm| ((pcm.len() as u64) * 1000) / (24_000 * 2))
+                    .unwrap_or(1000)
+            })
+            .await
+            .unwrap_or(1000)
+            .max(1000);
+            return Ok((input_bytes.to_vec(), dur));
+        }
+        let dir = temp_job_dir()?;
+        let safe_ext: String = ext
+            .trim_start_matches('.')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .collect();
+        let input = dir.join(format!(
+            "in.{}",
+            if safe_ext.is_empty() { "ogg" } else { &safe_ext }
+        ));
+        let pcm_path = dir.join("out.pcm");
+        tokio::fs::write(&input, input_bytes).await?;
+
+        let status = tokio::time::timeout(
+            Duration::from_secs(30),
+            Command::new(&self.ffmpeg_bin)
+                .kill_on_drop(true)
+                .args(["-y", "-loglevel", "error", "-i"])
+                .arg(&input)
+                .args(["-ac", "1", "-ar", "24000", "-f", "s16le"])
+                .arg(&pcm_path)
+                .status(),
+        )
+        .await
+        .context("ffmpeg audio->pcm timed out")??;
+
+        let res = if status.success() {
+            let pcm = tokio::fs::read(&pcm_path).await?;
+            if pcm.is_empty() {
+                Err(anyhow::anyhow!("ffmpeg produced empty PCM"))
+            } else {
+                let dur_ms = (((pcm.len() as u64) * 1000) / (24_000 * 2)).max(1000);
+                let silk = tokio::task::spawn_blocking(move || {
+                    silk_codec::encode_silk(&pcm, 24_000, 24_000, true)
+                })
+                .await
+                .context("silk encode worker panicked")??;
+                Ok((silk, dur_ms))
+            }
+        } else {
+            Err(anyhow::anyhow!(
+                "ffmpeg audio->pcm failed with status {status}"
+            ))
+        };
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        res
+    }
+
+    /// Converts Telegram `.oga`/`.ogg` voice to MP3 (legacy helper).
     pub async fn ogg_to_mp3(&self, ogg_bytes: &[u8]) -> Result<Vec<u8>> {
         let dir = temp_job_dir()?;
         let input = dir.join("in.ogg");
@@ -615,46 +680,90 @@ impl MediaConverter {
         (total_ms > 0).then_some(total_ms)
     }
 
-    /// Converts an animated WebP WeChat sticker into a Telegram-playable MP4 (or GIF fallback)
-    /// so Telegram `sendAnimation` renders it cleanly WITH the sender header above media
-    /// (`show_caption_above_media: true`, parity with `origin/v6:src/util/TelegramMedia.ts`).
-    pub async fn animated_webp_to_gif(&self, webp_bytes: &[u8]) -> Result<Vec<u8>> {
-        let dir = temp_job_dir()?;
-        let input = dir.join("sticker.webp");
-        let output = dir.join("sticker.gif");
-        tokio::fs::write(&input, webp_bytes).await?;
-
-        let status = tokio::time::timeout(
-            Duration::from_secs(20),
+    /// Probes `(width, height, duration_sec)` of a video buffer via `ffmpeg -i` stderr parsing.
+    pub async fn probe_video_info(&self, bytes: &[u8]) -> Option<(u32, u32, Option<u32>)> {
+        let dir = temp_job_dir().ok()?;
+        let file = dir.join("probe.mp4");
+        if tokio::fs::write(&file, bytes).await.is_err() {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return None;
+        }
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
             Command::new(&self.ffmpeg_bin)
                 .kill_on_drop(true)
-                .args(["-y", "-loglevel", "error", "-i"])
-                .arg(&input)
-                .args([
-                    "-vf",
-                    "fps=15,scale='min(480,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=reserve_transparent=0[p];[s1][p]paletteuse",
-                    "-loop",
-                    "0",
-                ])
-                .arg(&output)
-                .status(),
+                .args(["-hide_banner", "-i"])
+                .arg(&file)
+                .output(),
         )
         .await
-        .context("ffmpeg animated webp conversion timed out")??;
-
-        let res = if status.success() {
-            let bytes = tokio::fs::read(&output).await?;
-            if bytes.is_empty() {
-                Err(anyhow::anyhow!("empty gif output"))
-            } else {
-                Ok(bytes)
-            }
-        } else {
-            Err(anyhow::anyhow!("ffmpeg animated webp failed with {status}"))
-        };
+        .ok()
+        .and_then(|r| r.ok());
         let _ = tokio::fs::remove_dir_all(&dir).await;
-        res
+        let output = output?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let dur_sec = stderr.find("Duration:").and_then(|idx| {
+            let rest = stderr[idx + "Duration:".len()..].trim_start();
+            let token = rest.split([',', ' ', '\r', '\n']).next()?;
+            let mut parts = token.split(':');
+            let h: f64 = parts.next()?.parse().ok()?;
+            let m: f64 = parts.next()?.parse().ok()?;
+            let s: f64 = parts.next()?.parse().ok()?;
+            let total = (h * 3600.0 + m * 60.0 + s).round() as u32;
+            (total > 0).then_some(total)
+        });
+        for line in stderr.lines() {
+            if !line.contains("Video:") {
+                continue;
+            }
+            for token in line.split([',', ' ', '(', ')']) {
+                if let Some((ws, hs)) = token.split_once('x')
+                    && let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>())
+                    && (16..=8192).contains(&w)
+                    && (16..=8192).contains(&h)
+                {
+                    return Some((w, h, dur_sec));
+                }
+            }
+        }
+        None
     }
+
+    /// Converts an animated WebP WeChat sticker into a Telegram-playable GIF while
+    /// decoding frames in pure Rust (`WebPDecoder`) and preserving alpha transparency.
+    pub async fn animated_webp_to_gif(&self, webp_bytes: &[u8]) -> Result<Vec<u8>> {
+        self.sticker_to_gif(webp_bytes, "webp").await
+    }
+}
+
+/// Resizes a cover/thumbnail image into a Telegram-compliant ≤320px RGB JPEG (≤200 KiB).
+pub fn prepare_video_thumb_jpeg(raw: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(raw).ok()?;
+    let resized = if img.width() > 320 || img.height() > 320 {
+        img.resize(320, 320, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = resized.to_rgb8();
+    for quality in [80u8, 65, 50] {
+        let mut out = Cursor::new(Vec::new());
+        let mut enc = JpegEncoder::new_with_quality(&mut out, quality);
+        if enc
+            .encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                ColorType::Rgb8.into(),
+            )
+            .is_ok()
+        {
+            let bytes = out.into_inner();
+            if bytes.len() <= 200 * 1024 {
+                return Some(bytes);
+            }
+        }
+    }
+    None
 }
 
 fn temp_job_dir() -> Result<PathBuf> {

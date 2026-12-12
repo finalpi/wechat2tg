@@ -861,6 +861,23 @@ impl BridgeStore for PostgresStore {
         if !self.table_exists("configuration").await? {
             return Ok(None);
         }
+        for (col, ddl) in [
+            ("aiContextLimit", "INTEGER NOT NULL DEFAULT 20"),
+            ("botUiEmoji", "BOOLEAN NOT NULL DEFAULT TRUE"),
+            ("collapseConsecutiveSender", "BOOLEAN NOT NULL DEFAULT TRUE"),
+            ("autoArchive", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("forumTopicsMode", "TEXT NOT NULL DEFAULT 'off'"),
+            ("onboardingCompleted", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("deleteAvatarNotices", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("deleteTitleNotices", "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ("onlyReceiveOfficialNotify", "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ] {
+            let _ = sqlx::query(&format!(
+                "ALTER TABLE configuration ADD COLUMN IF NOT EXISTS \"{col}\" {ddl}"
+            ))
+            .execute(&self.pool)
+            .await;
+        }
         let row = sqlx::query(
             "SELECT \"chatId\", \"botId\", compression, \"useFileHelper\", \"receivePublicAccount\",
                     \"emojiPicture\", \"selfMessage\", \"syncWechat\", \"deleteAvatarNotices\",
@@ -874,17 +891,17 @@ impl BridgeStore for PostgresStore {
         Ok(row.map(|r| BotRuntimeConfig {
             chat_id: r.try_get("chatId").unwrap_or(0),
             bot_id: r.try_get("botId").unwrap_or(0),
-            compression: r.try_get("compression").unwrap_or(false),
-            use_file_helper: r.try_get("useFileHelper").unwrap_or(false),
-            receive_public_account: r.try_get("receivePublicAccount").unwrap_or(false),
+            compression: r.try_get("compression").unwrap_or(true),
+            use_file_helper: r.try_get("useFileHelper").unwrap_or(true),
+            receive_public_account: r.try_get("receivePublicAccount").unwrap_or(true),
             emoji_picture: r.try_get("emojiPicture").unwrap_or(false),
             self_message: r.try_get("selfMessage").unwrap_or(true),
             sync_wechat: r.try_get("syncWechat").unwrap_or(true),
             delete_avatar_notices: r.try_get("deleteAvatarNotices").unwrap_or(false),
             delete_title_notices: r.try_get("deleteTitleNotices").unwrap_or(false),
-            auto_transcript: r.try_get("autoTranscript").unwrap_or(false),
+            auto_transcript: r.try_get("autoTranscript").unwrap_or(true),
             only_receive_official_notify: r.try_get("onlyReceiveOfficialNotify").unwrap_or(false),
-            language: r.try_get("language").unwrap_or_else(|_| "zh".into()),
+            language: r.try_get("language").unwrap_or_else(|_| "zh-CN".into()),
             ai_context_limit: r.try_get("aiContextLimit").unwrap_or(20),
             bot_ui_emoji: r.try_get("botUiEmoji").unwrap_or(true),
             collapse_consecutive_sender: r.try_get("collapseConsecutiveSender").unwrap_or(true),
@@ -903,17 +920,17 @@ impl BridgeStore for PostgresStore {
                     id SERIAL PRIMARY KEY,
                     \"chatId\" BIGINT NOT NULL DEFAULT 0,
                     \"botId\" BIGINT NOT NULL DEFAULT 0,
-                    compression BOOLEAN NOT NULL DEFAULT FALSE,
-                    \"useFileHelper\" BOOLEAN NOT NULL DEFAULT FALSE,
-                    \"receivePublicAccount\" BOOLEAN NOT NULL DEFAULT FALSE,
+                    compression BOOLEAN NOT NULL DEFAULT TRUE,
+                    \"useFileHelper\" BOOLEAN NOT NULL DEFAULT TRUE,
+                    \"receivePublicAccount\" BOOLEAN NOT NULL DEFAULT TRUE,
                     \"emojiPicture\" BOOLEAN NOT NULL DEFAULT FALSE,
                     \"selfMessage\" BOOLEAN NOT NULL DEFAULT TRUE,
                     \"syncWechat\" BOOLEAN NOT NULL DEFAULT TRUE,
                     \"deleteAvatarNotices\" BOOLEAN NOT NULL DEFAULT FALSE,
                     \"deleteTitleNotices\" BOOLEAN NOT NULL DEFAULT FALSE,
-                    \"autoTranscript\" BOOLEAN NOT NULL DEFAULT FALSE,
+                    \"autoTranscript\" BOOLEAN NOT NULL DEFAULT TRUE,
                     \"onlyReceiveOfficialNotify\" BOOLEAN NOT NULL DEFAULT FALSE,
-                    language VARCHAR NOT NULL DEFAULT 'zh',
+                    language VARCHAR NOT NULL DEFAULT 'zh-CN',
                     \"aiContextLimit\" INTEGER NOT NULL DEFAULT 20,
                     \"botUiEmoji\" BOOLEAN NOT NULL DEFAULT TRUE,
                     \"collapseConsecutiveSender\" BOOLEAN NOT NULL DEFAULT TRUE,

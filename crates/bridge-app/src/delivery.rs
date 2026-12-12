@@ -66,13 +66,15 @@ impl Bridge {
         custom: bool,
     ) -> Result<TgMessage, TelegramError> {
         let key = checkpoint_key(item.id);
+        let emoji_picture = self.runtime_cfg.read().await.emoji_picture;
+        let effective_custom = custom && !self.tg.is_custom_emoji_rejected(item.tg_chat_id);
         let stored = self.store.get_kv(&key).await.map_err(preparation)?;
         let (chunks, mut receipts): (Vec<String>, Vec<i64>) = match stored.filter(|s| !s.is_empty())
         {
             Some(raw) => serde_json::from_str(&raw).map_err(|_| unknown())?,
             None => {
                 let rendered = if opts.raw_wechat_content {
-                    bridge_core::render_wechat_custom_emoji_html(html, custom)
+                    bridge_core::render_wechat_emoji_html(html, effective_custom, emoji_picture)
                 } else {
                     html.to_string()
                 };
@@ -104,12 +106,25 @@ impl Bridge {
             let result = self.tg.send_message(item.tg_chat_id, part, &options).await;
             let sent = match result {
                 Err(TelegramError::Api { code: 400, .. }) if part.contains("<tg-emoji") => {
+                    self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                     let fallback = bridge_core::strip_telegram_custom_emoji(part);
                     self.tg
                         .send_message(item.tg_chat_id, &fallback, &options)
                         .await?
                 }
-                other => other?,
+                Ok(msg) => {
+                    if self.tg.observe_custom_emoji_result(item.tg_chat_id, part, &msg) {
+                        let fallback = bridge_core::strip_telegram_custom_emoji(part);
+                        if fallback != *part {
+                            let _ = self
+                                .tg
+                                .edit_message_text(item.tg_chat_id, msg.message_id, &fallback, &options)
+                                .await;
+                        }
+                    }
+                    msg
+                }
+                Err(err) => return Err(err),
             };
             if sent.message_id <= 0 || sent.chat.id != item.tg_chat_id {
                 return Err(unknown());

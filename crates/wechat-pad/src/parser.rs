@@ -39,7 +39,7 @@ pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
         (raw_from, raw.content.string.as_str())
     };
 
-    let conversation_id = if is_from_room {
+    let mut conversation_id = if is_from_room {
         raw_from.to_string()
     } else if is_to_room || is_self {
         raw_to.to_string()
@@ -47,7 +47,41 @@ pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
         raw_from.to_string()
     };
 
-    let content = parse_content(raw.msg_type, body_str);
+    let thumb_b64 = raw
+        .img_buf
+        .as_ref()
+        .and_then(|b| b.buffer.clone())
+        .unwrap_or_default();
+
+    let mut content = parse_content(raw.msg_type, body_str, &thumb_b64);
+
+    // Self-sent / WeCom `<sysmsg type="paymsg"><PayMsgType>14</PayMsgType>` carries
+    // URL-encoded `<appmsgcontent>` and the real target `<tousername>` (matching `v6`).
+    if matches!(raw.msg_type, 10000 | 10002)
+        && let Some((target_override, decoded_xml)) = bridge_core::parse_paymsg_red_packet(body_str)
+    {
+        if let Some(target) = target_override
+            && (conversation_id == self_wxid || conversation_id.is_empty())
+        {
+            conversation_id = target;
+        }
+        if let Some(rp) = parse_red_packet_xml(&decoded_xml) {
+            content = MessageContent::RedPacket {
+                is_wecom: rp.is_wecom(),
+                send_id: rp.send_id,
+                native_url: rp.native_url,
+                wishing: rp.wishing,
+                title: rp.title,
+                scene_id: rp.scene_id,
+                cover_url: rp.cover_url,
+                xml: decoded_xml,
+            };
+        }
+    }
+
+    let is_room = is_room
+        || conversation_id.ends_with("@chatroom")
+        || conversation_id.ends_with("@im.chatroom");
 
     CanonicalMessage {
         new_msg_id: raw.new_msg_id.clone(),
@@ -63,7 +97,7 @@ pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
     }
 }
 
-fn parse_content(msg_type: i32, body: &str) -> MessageContent {
+fn parse_content(msg_type: i32, body: &str, thumb_b64: &str) -> MessageContent {
     match msg_type {
         1 => {
             if let Some(sol) = parse_solitaire(body) {
@@ -80,12 +114,17 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
             }
         }
         3 => {
-            let (aes_key, cdn_url, length) = parse_img_attrs(body);
+            let (aes_key, cdn_url, length, hd_url, hd_length, tp_url, tp_auth_key) =
+                parse_img_attrs(body);
             MessageContent::Image {
                 xml: body.to_string(),
                 aes_key,
                 cdn_url,
                 length,
+                hd_url,
+                hd_length,
+                tp_url,
+                tp_auth_key,
             }
         }
         34 => {
@@ -139,13 +178,19 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
             }
         }
         43 | 62 => {
-            let (duration_sec, length, aes_key, cdn_url) = parse_video_attrs(body);
+            let (duration_sec, length, aes_key, cdn_url, width, height, tp_url, tp_auth_key) =
+                parse_video_attrs(body);
             MessageContent::Video {
                 xml: body.to_string(),
                 duration_sec,
                 length,
                 aes_key,
                 cdn_url,
+                width,
+                height,
+                thumb_b64: thumb_b64.to_string(),
+                tp_url,
+                tp_auth_key,
             }
         }
         47 => {
@@ -158,6 +203,8 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
                     width: st.width,
                     height: st.height,
                     xml: body.to_string(),
+                    tp_url: st.tp_url,
+                    tp_auth_key: st.auth_key,
                 }
             } else {
                 MessageContent::Unsupported {
@@ -193,6 +240,10 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
                 }
             }),
         },
+        56 => MessageContent::Unsupported {
+            msg_type: 56,
+            label: String::new(),
+        },
         10000 | 10002 => {
             if let Some(rev) = parse_revoke(body) {
                 MessageContent::Revoke {
@@ -202,8 +253,16 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
             } else if let Some(pat) = parse_pat_xml(body) {
                 MessageContent::Pat { text: pat }
             } else if body.contains("type=\"ilinkvoip\"") || body.contains("type='ilinkvoip'") {
-                MessageContent::CallStatus {
-                    text: String::new(),
+                // Silent VoIP signaling (`<cancel>`, `<dismissapns>`) must not emit noise (`v6`).
+                if body.contains("<cancel") || body.contains("<dismissapns") {
+                    MessageContent::Unsupported {
+                        msg_type,
+                        label: String::new(),
+                    }
+                } else {
+                    MessageContent::CallStatus {
+                        text: String::new(),
+                    }
                 }
             } else if (body.contains("type=\"paymsg\"") || body.contains("type='paymsg'"))
                 && body.contains("<PayMsgType>14</PayMsgType>")
@@ -290,10 +349,26 @@ fn parse_app_content(body: &str) -> MessageContent {
                 aes_key: app.aes_key,
                 cdn_url: app.cdn_attach_url,
                 xml: body.to_string(),
+                tp_url: app.tp_url,
+                tp_auth_key: app.tp_auth_key,
             },
-            8 => MessageContent::Unsupported {
-                msg_type: 49,
-                label: "[动画表情]".into(),
+            8 => MessageContent::Sticker {
+                md5: app.md5,
+                cdn_url: app.cdn_attach_url,
+                encrypt_url: String::new(),
+                aes_key: app.aes_key,
+                width: 0,
+                height: 0,
+                xml: body.to_string(),
+                tp_url: app.tp_url,
+                tp_auth_key: app.tp_auth_key,
+            },
+            17 => MessageContent::Pat {
+                text: if app.title.trim().is_empty() {
+                    "📍 发起了实时位置共享".into()
+                } else {
+                    format!("📍 {}", app.title.trim())
+                },
             },
             19 | 24 => {
                 if !app.record_item.trim().is_empty() {
@@ -315,6 +390,13 @@ fn parse_app_content(body: &str) -> MessageContent {
                 }
             }
             5 => {
+                if app.title.trim() == "邀请你加入群聊" {
+                    return MessageContent::Link {
+                        title: app.title,
+                        description: app.des,
+                        url: app.url,
+                    };
+                }
                 let articles = parse_official_articles_xml(body);
                 if articles.len() > 1
                     || (articles.len() == 1 && !articles[0].cover_url.trim().is_empty())
@@ -420,6 +502,7 @@ fn parse_app_content(body: &str) -> MessageContent {
             2001 | 2003 => {
                 if let Some(rp) = parse_red_packet_xml(body) {
                     MessageContent::RedPacket {
+                        is_wecom: rp.is_wecom(),
                         send_id: rp.send_id,
                         native_url: rp.native_url,
                         wishing: rp.wishing,
@@ -439,6 +522,7 @@ fn parse_app_content(body: &str) -> MessageContent {
                 // Self-sent group red packets sometimes have PayMsgType=14 / unusual app_type
                 if let Some(rp) = parse_red_packet_xml(body) {
                     return MessageContent::RedPacket {
+                        is_wecom: rp.is_wecom(),
                         send_id: rp.send_id,
                         native_url: rp.native_url,
                         wishing: rp.wishing,
@@ -558,11 +642,19 @@ fn strip_xml_tags(input: &str) -> String {
     out.trim().to_string()
 }
 
-fn parse_img_attrs(xml: &str) -> (String, String, u64) {
+#[allow(clippy::type_complexity)]
+fn parse_img_attrs(xml: &str) -> (String, String, u64, String, u64, String, String) {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
-    let (mut aes_key, mut cdn_url, mut length, mut hd_length) =
-        (String::new(), String::new(), 0u64, 0u64);
+    let (mut aes_key, mut mid_url, mut hd_url, mut length, mut hd_length, mut tp_url, mut tp_auth) = (
+        String::new(),
+        String::new(),
+        String::new(),
+        0u64,
+        0u64,
+        String::new(),
+        String::new(),
+    );
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
@@ -572,14 +664,18 @@ fn parse_img_attrs(xml: &str) -> (String, String, u64) {
                         let v = attr.unescape_value().unwrap_or_default();
                         match k.as_str() {
                             "aeskey" => aes_key = v.into_owned(),
-                            "cdnmidimgurl" | "cdnbigimgurl" if cdn_url.is_empty() => {
-                                cdn_url = v.into_owned();
-                            }
+                            "cdnmidimgurl" => mid_url = v.into_owned(),
+                            "cdnbigimgurl" => hd_url = v.into_owned(),
                             "length" => {
                                 length = v.trim().parse().unwrap_or(0);
                             }
                             "hdlength" => {
                                 hd_length = v.trim().parse().unwrap_or(0);
+                            }
+                            "tphdurl" => tp_url = v.into_owned(),
+                            "tpurl" if tp_url.is_empty() => tp_url = v.into_owned(),
+                            "tpauthkey" | "authkey" if tp_auth.is_empty() => {
+                                tp_auth = v.into_owned();
                             }
                             _ => {}
                         }
@@ -592,8 +688,21 @@ fn parse_img_attrs(xml: &str) -> (String, String, u64) {
         }
         buf.clear();
     }
-    let final_len = if length > 0 { length } else { hd_length };
-    (aes_key, cdn_url, final_len)
+    let primary_url = if !hd_url.is_empty() {
+        hd_url.clone()
+    } else {
+        mid_url
+    };
+    let final_len = if hd_length > 0 { hd_length } else { length };
+    (
+        aes_key,
+        primary_url,
+        final_len,
+        hd_url,
+        hd_length,
+        tp_url,
+        tp_auth,
+    )
 }
 
 fn parse_voice_attrs(xml: &str) -> (u32, String, u64) {
@@ -625,10 +734,29 @@ fn parse_voice_attrs(xml: &str) -> (u32, String, u64) {
     (dur, buf_id, len)
 }
 
-fn parse_video_attrs(xml: &str) -> (u32, u64, String, String) {
+#[allow(clippy::type_complexity)]
+fn parse_video_attrs(xml: &str) -> (u32, u64, String, String, u32, u32, String, String) {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
-    let (mut dur, mut len, mut aes_key, mut cdn_url) = (0u32, 0u64, String::new(), String::new());
+    let (
+        mut dur,
+        mut len,
+        mut aes_key,
+        mut cdn_url,
+        mut width,
+        mut height,
+        mut tp_url,
+        mut tp_auth,
+    ) = (
+        0u32,
+        0u64,
+        String::new(),
+        String::new(),
+        0u32,
+        0u32,
+        String::new(),
+        String::new(),
+    );
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
@@ -641,6 +769,13 @@ fn parse_video_attrs(xml: &str) -> (u32, u64, String, String) {
                             "length" => len = v.trim().parse().unwrap_or(0),
                             "aeskey" => aes_key = v.into_owned(),
                             "cdnvideourl" => cdn_url = v.into_owned(),
+                            "cdnthumbwidth" => width = v.trim().parse().unwrap_or(0),
+                            "cdnthumbheight" => height = v.trim().parse().unwrap_or(0),
+                            "tpvideourl" => tp_url = v.into_owned(),
+                            "tpurl" if tp_url.is_empty() => tp_url = v.into_owned(),
+                            "tpauthkey" | "authkey" if tp_auth.is_empty() => {
+                                tp_auth = v.into_owned();
+                            }
                             _ => {}
                         }
                     }
@@ -652,7 +787,7 @@ fn parse_video_attrs(xml: &str) -> (u32, u64, String, String) {
         }
         buf.clear();
     }
-    (dur, len, aes_key, cdn_url)
+    (dur, len, aes_key, cdn_url, width, height, tp_url, tp_auth)
 }
 
 #[cfg(test)]

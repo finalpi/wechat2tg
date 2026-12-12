@@ -471,18 +471,35 @@ impl BotMtprotoClient {
             })
         } else {
             let mime = guess_mime(&safe_name);
+            let is_video = mime.starts_with("video/");
+            let mut attrs = vec![tl::enums::DocumentAttribute::Filename(
+                tl::types::DocumentAttributeFilename {
+                    file_name: safe_name,
+                },
+            )];
+            if is_video {
+                attrs.push(tl::enums::DocumentAttribute::Video(
+                    tl::types::DocumentAttributeVideo {
+                        round_message: false,
+                        supports_streaming: true,
+                        nosound: false,
+                        duration: 0.0,
+                        w: 0,
+                        h: 0,
+                        preload_prefix_size: None,
+                        video_start_ts: None,
+                        video_codec: None,
+                    },
+                ));
+            }
             tl::enums::InputMedia::UploadedDocument(tl::types::InputMediaUploadedDocument {
                 nosound_video: false,
-                force_file: !as_photo,
+                force_file: !as_photo && !is_video,
                 spoiler: false,
                 file: uploaded.raw,
                 thumb: None,
                 mime_type: mime.to_string(),
-                attributes: vec![tl::enums::DocumentAttribute::Filename(
-                    tl::types::DocumentAttributeFilename {
-                        file_name: safe_name,
-                    },
-                )],
+                attributes: attrs,
                 stickers: None,
                 ttl_seconds: None,
                 video_cover: None,
@@ -553,7 +570,7 @@ impl BotMtprotoClient {
                 clear_draft: false,
                 noforwards: false,
                 update_stickersets_order: false,
-                invert_media: false,
+                invert_media: !message.is_empty(),
                 allow_paid_floodskip: false,
                 peer: peer.into(),
                 reply_to,

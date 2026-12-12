@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
         .or_else(|| option("WX_SERVER_DEFAULT_URL"))
         .unwrap_or_else(|| "http://127.0.0.1:8058/api".into());
 
-    let host = std::env::var("WEBUI_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+    let host = std::env::var("WEBUI_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port: u16 = std::env::var("WEBUI_PORT")
         .ok()
         .and_then(|s| s.trim().parse().ok())

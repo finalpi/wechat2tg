@@ -83,7 +83,7 @@ impl V6Scope {
 pub struct V6ScriptVersion {
     pub version: i64,
     pub source: String,
-    #[serde(rename = "publishedAt", alias = "time", default)]
+    #[serde(rename = "createdAt", alias = "publishedAt", alias = "time", default)]
     pub published_at: i64,
 }
 
@@ -392,13 +392,17 @@ pub fn run_js_sandbox(
         __logs.push(args.map(v => typeof v === 'string' ? v : JSON.stringify(v)).join(' ').slice(0, 500));
       }}
     }},
-    async reply(text) {{
+    reply(text) {{
       __requirePerm('reply');
       const s = String(text ?? '').trim();
       if (!s || s.length > 4000) throw new Error('invalidReplyText');
       __pushAction({{ kind: 'reply', text: s }});
+      return Promise.resolve();
     }},
-    async send(target, text) {{
+    replyText(text) {{
+      return __api.reply(text);
+    }},
+    send(target, text) {{
       __requirePerm('send');
       const s = String(text ?? '').trim();
       if (!target || typeof target !== 'object' || !s || s.length > 4000) throw new Error('invalidSendArgs');
@@ -408,6 +412,10 @@ pub fn run_js_sandbox(
         groupId: String(target.groupId || ''),
         ...(target.topicId ? {{ topicId: String(target.topicId) }} : {{}}),
       }}, text: s }});
+      return Promise.resolve();
+    }},
+    sendText(target, text) {{
+      return __api.send(target, text);
     }},
     solitaire: Object.freeze({{
       async join(arg) {{
@@ -447,13 +455,13 @@ pub fn run_js_sandbox(
       }},
     }}),
     state: Object.freeze({{
-      async get(key) {{
+      get(key) {{
         __requirePerm('state');
         const k = String(key || '').trim();
         if (!k || __forbidden.has(k)) throw new Error('forbiddenStateKey');
         return __state[k];
       }},
-      async set(key, value) {{
+      set(key, value) {{
         __requirePerm('state');
         const k = String(key || '').trim();
         if (!k || __forbidden.has(k)) throw new Error('forbiddenStateKey');
@@ -527,11 +535,21 @@ pub fn run_js_sandbox(
             .globals()
             .get("__automation_out")
             .context("sandbox returned empty output")?;
+        if out_str.len() > 32 * 1024 {
+            bail!("sandboxOutputTooLarge");
+        }
         Ok(out_str)
     })?;
 
     let parsed: SandboxOutput =
         serde_json::from_str(&out_json).context("invalid sandbox output JSON")?;
+    if serde_json::to_string(&parsed.state)
+        .map(|s| s.len())
+        .unwrap_or(0)
+        > 16 * 1024
+    {
+        bail!("stateTooLarge");
+    }
     Ok(parsed)
 }
 
@@ -664,6 +682,15 @@ impl AutomationEngine {
     /// Applies a WebUI mutation (`saveScript`, `publishScript`, `deleteScript`, `saveRule`, `deleteRule`).
     pub fn apply_webui_operation(&self, body: &Value) -> Result<(), (u16, &'static str)> {
         let op = body.get("operation").and_then(Value::as_str).unwrap_or("");
+        if let Some(expected_rev) = body.get("revision").and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        }) && !expected_rev.is_empty()
+            && expected_rev != self.revision()
+        {
+            return Err((409, "conflict"));
+        }
         let now_ms = Utc::now().timestamp_millis();
         let mut guard = self.state.lock().map_err(|_| (500, "lockPoisoned"))?;
 
@@ -678,6 +705,9 @@ impl AutomationEngine {
                     .unwrap_or("新函数")
                     .trim();
                 let source = script.get("source").and_then(Value::as_str).unwrap_or("");
+                if source.len() > 20 * 1024 {
+                    return Err((400, "scriptTooLarge"));
+                }
                 let id = script
                     .get("id")
                     .and_then(Value::as_str)
@@ -689,6 +719,9 @@ impl AutomationEngine {
                     existing.draft = source.to_string();
                     existing.updated_at = now_ms;
                 } else {
+                    if guard.scripts.len() >= 30 {
+                        return Err((400, "tooManyScripts"));
+                    }
                     guard.scripts.push(V6Script {
                         id,
                         name: name.to_string(),
@@ -701,6 +734,18 @@ impl AutomationEngine {
             }
             "publishScript" => {
                 let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+                let draft = {
+                    let Some(existing) = guard.scripts.iter().find(|s| s.id == id) else {
+                        return Err((404, "scriptRequired"));
+                    };
+                    existing.draft.clone()
+                };
+                if draft.trim().is_empty() || draft.len() > 20 * 1024 {
+                    return Err((400, "scriptInvalid"));
+                }
+                if validate_js_syntax(&draft).is_err() {
+                    return Err((400, "scriptSyntaxError"));
+                }
                 let Some(existing) = guard.scripts.iter_mut().find(|s| s.id == id) else {
                     return Err((404, "scriptRequired"));
                 };
@@ -709,16 +754,21 @@ impl AutomationEngine {
                     .last()
                     .map(|v| v.version + 1)
                     .unwrap_or(1);
-                let draft = existing.draft.clone();
                 existing.versions.push(V6ScriptVersion {
                     version: next_ver,
                     source: draft,
                     published_at: now_ms,
                 });
+                if existing.versions.len() > 5 {
+                    let excess = existing.versions.len() - 5;
+                    existing.versions.drain(..excess);
+                }
                 existing.updated_at = now_ms;
-                // Pause & switch referencing rules back to preview mode (exact v6 safety policy)
+                // Pause, bump version & reset failure count on referencing rules (exact v6 safety policy)
                 for r in &mut guard.rules {
                     if r.script_id == id {
+                        r.version = next_ver;
+                        r.failures = 0;
                         r.enabled = false;
                         r.mode = "preview".into();
                     }
@@ -737,6 +787,13 @@ impl AutomationEngine {
                 };
                 let mut rule: V6Rule = serde_json::from_value(rule_in.clone())
                     .map_err(|_| (400, "automationValidation"))?;
+                if serde_json::to_string(&rule.params)
+                    .map(|s| s.len())
+                    .unwrap_or(0)
+                    > 8 * 1024
+                {
+                    return Err((400, "paramsTooLarge"));
+                }
                 if rule.scopes.is_empty() {
                     return Err((400, "scopeRequired"));
                 }
@@ -773,6 +830,9 @@ impl AutomationEngine {
                     rule.failures = 0;
                     *existing = rule;
                 } else {
+                    if guard.rules.len() >= 100 {
+                        return Err((400, "tooManyRules"));
+                    }
                     rule.failures = 0;
                     guard.rules.push(rule);
                 }
@@ -780,6 +840,7 @@ impl AutomationEngine {
             "deleteRule" => {
                 let id = body.get("id").and_then(Value::as_str).unwrap_or("");
                 guard.rules.retain(|r| r.id != id);
+                guard.values.remove(id);
             }
             _ => return Err((400, "invalidOperation")),
         }
@@ -872,15 +933,63 @@ impl AutomationEngine {
             }));
         }
 
+        let scopes: Vec<V6Scope> = rule_val
+            .get("scopes")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let targets: Vec<V6Scope> = rule_val
+            .get("targets")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if !scopes.is_empty() && !scopes.iter().any(|s| s.key() == event.scope_key()) {
+            return Ok(json!({
+                "ok": true,
+                "dryRun": true,
+                "matched": false,
+                "actions": [],
+                "logs": ["测试事件不在规则配置的监听群范围内。"],
+            }));
+        }
+
         let initial_state = rule_id
             .and_then(|rid| self.snapshot().values.get(rid).cloned())
             .unwrap_or_else(|| json!({}));
         let src = source.to_string();
+        let ev_clone = event.clone();
         let out = tokio::task::spawn_blocking(move || {
-            run_js_sandbox(&src, &event, &params, &permissions, &initial_state)
+            run_js_sandbox(&src, &ev_clone, &params, &permissions, &initial_state)
         })
         .await
         .context("sandbox worker panicked")??;
+
+        for action in &out.actions {
+            match action {
+                PlannedAction::Send { target, .. } => {
+                    if !targets.is_empty() && !targets.iter().any(|t| t.key() == target.key()) {
+                        bail!("targetNotAuthorized");
+                    }
+                }
+                PlannedAction::SolitaireJoin { solitaire_id, .. } => {
+                    if event.source != "wechat" {
+                        bail!("solitaireWechatOnly");
+                    }
+                    let expected = event
+                        .solitaire
+                        .as_ref()
+                        .and_then(|s| s.id.as_deref())
+                        .unwrap_or("");
+                    if expected.is_empty() || solitaire_id != expected {
+                        bail!("stableSolitaireIdRequired");
+                    }
+                }
+                PlannedAction::SolitaireCreate { .. } => {
+                    if event.source != "wechat" {
+                        bail!("solitaireWechatOnly");
+                    }
+                }
+                PlannedAction::Reply { .. } => {}
+            }
+        }
 
         Ok(json!({
             "ok": true,
@@ -906,6 +1015,25 @@ impl AutomationEngine {
     {
         if event.is_self {
             return;
+        }
+        if event
+            .solitaire
+            .as_ref()
+            .and_then(|s| s.joined)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if event.timestamp > 1_000_000_000 {
+            let ts_sec = if event.timestamp > 1_000_000_000_000 {
+                event.timestamp / 1000
+            } else {
+                event.timestamp
+            };
+            let now_sec = Utc::now().timestamp();
+            if ts_sec < now_sec - 300 || ts_sec > now_sec + 60 {
+                return;
+            }
         }
         let ev_scope = event.scope_key();
 
@@ -1331,7 +1459,54 @@ fn prune_old_claims(claims: &mut HashMap<String, ClaimEntry>, now_ms: i64) {
 }
 
 fn redact(raw: &str) -> String {
-    raw.chars().take(500).collect()
+    let mut out = String::with_capacity(raw.len().min(500));
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && out.chars().count() < 500 {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let digits = i - start;
+            if (6..=12).contains(&digits) && i < bytes.len() && bytes[i] == b':' {
+                let after_colon = i + 1;
+                let mut j = after_colon;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+                {
+                    j += 1;
+                }
+                if j - after_colon >= 20 {
+                    out.push_str("[REDACTED_BOT_TOKEN]");
+                    i = j;
+                    continue;
+                }
+            }
+            out.push_str(&raw[start..i]);
+        } else {
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out.chars().take(500).collect()
+}
+
+fn validate_js_syntax(source: &str) -> Result<()> {
+    let runtime = rquickjs::Runtime::new()?;
+    runtime.set_memory_limit(SANDBOX_MEMORY_LIMIT);
+    runtime.set_max_stack_size(SANDBOX_STACK_LIMIT);
+    let context = rquickjs::Context::full(&runtime)?;
+    let handler_code = strip_export_default(source);
+    let probe = format!(
+        "(function() {{\n{handler_code}\nif (typeof __handler !== 'function') throw new Error('missingDefaultExportHandler');\n}})();"
+    );
+    context.with(|ctx| -> Result<()> {
+        ctx.eval::<(), _>(probe.as_bytes())
+            .map_err(|e| anyhow!("syntax error: {e}"))?;
+        Ok(())
+    })
 }
 
 /// Ensures `Map<String, Value>` strips any prototype-pollution keys.

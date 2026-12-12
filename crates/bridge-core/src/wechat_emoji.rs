@@ -319,10 +319,19 @@ fn unicode_fallback_map() -> &'static HashMap<&'static str, &'static str> {
 }
 
 /// Converts WeChat bracket emoji aliases (e.g. `[得意][微笑]`) in Telegram HTML text nodes into
-/// `<tg-emoji emoji-id="...">😎</tg-emoji>` (when `use_custom_emoji = true`) or Unicode fallbacks
-/// (`😎🙂`), skipping HTML tags and protected elements (`<a>`, `<code>`, `<pre>`, `<tg-emoji>`).
+/// `<tg-emoji emoji-id="...">😎</tg-emoji>` (when `use_custom_emoji = true`), or Unicode fallbacks
+/// (`😎🙂`) when `emoji_picture = true`, or preserves raw `[得意]` aliases when both are false
+/// (matching `v6:src/util/EmojiUtils.ts:447-466`).
 pub fn render_wechat_custom_emoji_html(html: &str, use_custom_emoji: bool) -> String {
-    if !html.contains('[') {
+    render_wechat_emoji_html(html, use_custom_emoji, true)
+}
+
+pub fn render_wechat_emoji_html(
+    html: &str,
+    use_custom_emoji: bool,
+    emoji_picture: bool,
+) -> String {
+    if !html.contains('[') || (!use_custom_emoji && !emoji_picture) {
         return html.to_string();
     }
     let map = emoji_map();

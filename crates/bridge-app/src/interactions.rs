@@ -72,6 +72,27 @@ pub enum PendingCallbackAction {
         raw_xml: String,
         prefix_html: String,
     },
+    FileDownload {
+        conversation: String,
+        raw_msg_id: i64,
+        new_msg_id: String,
+        title: String,
+        attach_id: String,
+        total_len: u64,
+        aes_key: String,
+        cdn_url: String,
+        tp_url: String,
+        tp_auth_key: String,
+        xml: String,
+        prefix_html: String,
+    },
+    NestedRecord {
+        title: String,
+        raw_xml: String,
+    },
+    StatusAlert {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -297,6 +318,8 @@ impl Default for BlacklistViewState {
     }
 }
 
+pub type MomentCursor = (bool, u64);
+
 #[derive(Default)]
 pub struct InteractionStore {
     pub forum_preview: Option<(String,String,std::time::Instant)>,
@@ -313,6 +336,14 @@ pub struct InteractionStore {
     pub directories: HashMap<String, DirectoryState>,
     /// Active `/blacklist` view state per `(chat_id, topic_id)`.
     pub blacklist_views: HashMap<(i64, Option<i64>), BlacklistViewState>,
+    /// Short callback tokens (`12-hex`) mapped to full `wxid` so Telegram's 64-byte `callback_data` limit never overflows.
+    pub blacklist_targets: HashMap<String, String>,
+    /// Extra Telegram message IDs (e.g. compatible-mode photo albums) attached to the latest `/moments` card per scope.
+    pub moment_extra_ids: HashMap<(i64, Option<i64>), Vec<i64>>,
+    /// Back-stack of `(local, cursor)` visited in `/moments` per scope for `‹ 上一条`.
+    pub moment_history: HashMap<(i64, Option<i64>), Vec<MomentCursor>>,
+    /// Current `(local, cursor)` rendered in `/moments` per scope.
+    pub moment_current: HashMap<(i64, Option<i64>), MomentCursor>,
     /// Active `/orphans` scan sessions keyed by token (`orp:<action>:<token>`).
     pub orphan_sessions: HashMap<String, OrphanScanSession>,
     /// Active interactive Telegram User MTProto login state in owner DM (`v6` parity).
@@ -343,6 +374,24 @@ impl InteractionStore {
         self.callback_expiry.insert(token.clone(),std::time::Instant::now()+std::time::Duration::from_secs(ttl));
         self.callbacks.insert(token.clone(), action);
         token
+    }
+
+    pub fn register_blacklist_target(&mut self, wxid: &str) -> String {
+        use sha2::{Digest, Sha256};
+        if self.blacklist_targets.len() >= 4096 {
+            self.blacklist_targets.clear();
+        }
+        let digest = Sha256::digest(wxid.as_bytes());
+        let tok: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+        self.blacklist_targets.insert(tok.clone(), wxid.to_string());
+        tok
+    }
+
+    pub fn resolve_blacklist_target(&self, raw_or_tok: &str) -> String {
+        self.blacklist_targets
+            .get(raw_or_tok)
+            .cloned()
+            .unwrap_or_else(|| raw_or_tok.to_string())
     }
 
     #[allow(clippy::too_many_arguments)]

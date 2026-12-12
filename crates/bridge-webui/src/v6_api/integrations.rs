@@ -306,7 +306,7 @@ impl bridge_mcp::MessageCenter for Center {
         {
             return StatusCode::NOT_FOUND.into_response();
         }
-        handle_media_by_id(
+        let mut resp = handle_media_by_id(
             State(self.0.clone()),
             HeaderMap::new(),
             AxumPath(id),
@@ -314,7 +314,23 @@ impl bridge_mcp::MessageCenter for Center {
                 token: self.0.auth_token.clone(),
             }),
         )
-        .await
+        .await;
+        if resp.status().is_success() {
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            if let Some(cd) = resp
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.replacen("inline;", "attachment;", 1))
+                && let Ok(val) = HeaderValue::from_str(&cd)
+            {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+            }
+        }
+        resp
     }
 }
 
@@ -363,15 +379,35 @@ fn is_official(c: &bridge_core::Contact) -> bool {
     !c.wxid.ends_with("@openim")
         && bridge_core::is_official_verify_flag(c.verify_flag) == Some(true)
 }
+fn is_valid_gh_username(u: &str) -> bool {
+    u.starts_with("gh_")
+        && u.len() >= 6
+        && u.len() <= 64
+        && u.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 async fn resolve(s: &WebUiState, q: &Official) -> Result<bridge_core::Contact, Response> {
     if !q.username.trim().is_empty() {
-        return s
-            .store
-            .get_contact(q.username.trim())
-            .await
-            .map_err(internal_err)?
-            .filter(is_official)
-            .ok_or_else(|| error(StatusCode::NOT_FOUND, "officialNotFound"));
+        let u = q.username.trim();
+        if let Some(c) = s.store.get_contact(u).await.map_err(internal_err)? {
+            if is_official(&c) {
+                return Ok(c);
+            }
+            return Err(error(StatusCode::NOT_FOUND, "officialNotFound"));
+        }
+        if is_valid_gh_username(u) {
+            return Ok(bridge_core::Contact {
+                wxid: u.to_string(),
+                nickname: u.to_string(),
+                remark: String::new(),
+                alias: String::new(),
+                avatar_url: String::new(),
+                verify_flag: Some(8),
+                kind: bridge_core::ContactKind::Official,
+                updated_at: Utc::now().timestamp(),
+            });
+        }
+        return Err(error(StatusCode::BAD_REQUEST, "invalidOfficialUsername"));
     }
     let name = q.name.trim();
     if name.is_empty() {

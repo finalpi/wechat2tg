@@ -111,38 +111,59 @@ async fn handle_mcp_rpc(
         }))
         .into_response(),
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "ping" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }))
+        .into_response(),
         "tools/list" => {
-            let mut tools = vec![
-                tool_def(
+            let tools = if state.center.is_some() {
+                let mut status_tool = tool_def(
                     "wechat_status",
                     "Get current WeChat session and bridge status",
                     json!({"type": "object", "properties": {}}),
-                ),
-                tool_def(
-                    "wechat_list_contacts",
-                    "Search cached WeChat contacts",
-                    json!({"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}),
-                ),
-                tool_def(
-                    "wechat_list_rooms",
-                    "Search cached WeChat groups",
-                    json!({"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}),
-                ),
-                tool_def(
-                    "wechat_list_conversations",
-                    "List recent WeChat conversations from inbox",
-                    json!({"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}),
-                ),
-                tool_def(
-                    "wechat_get_messages",
-                    "Read recent messages for a wxid conversation",
-                    json!({"type": "object", "required": ["wxid"], "properties": {"wxid": {"type": "string"}, "limit": {"type": "integer"}}}),
-                ),
-            ];
-            if state.center.is_some() {
-                tools.retain(|entry| entry["name"] != "wechat_list_conversations");
-                tools.extend(compat_tools(scope));
-            }
+                );
+                status_tool["annotations"] = json!({
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "openWorldHint": true,
+                    "idempotentHint": true
+                });
+                let mut list = vec![status_tool];
+                // Match `v6/src/mcp/tools.ts:15-18`: expose all 11 canonical tools; write tools
+                // enforce `readOnlyToken` at invocation time.
+                list.extend(compat_tools(McpScope::ReadWrite));
+                list
+            } else {
+                vec![
+                    tool_def(
+                        "wechat_status",
+                        "Get current WeChat session and bridge status",
+                        json!({"type": "object", "properties": {}}),
+                    ),
+                    tool_def(
+                        "wechat_list_contacts",
+                        "Search cached WeChat contacts",
+                        json!({"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}),
+                    ),
+                    tool_def(
+                        "wechat_list_rooms",
+                        "Search cached WeChat groups",
+                        json!({"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}),
+                    ),
+                    tool_def(
+                        "wechat_list_conversations",
+                        "List recent WeChat conversations from inbox",
+                        json!({"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}),
+                    ),
+                    tool_def(
+                        "wechat_get_messages",
+                        "Read recent messages for a wxid conversation",
+                        json!({"type": "object", "required": ["wxid"], "properties": {"wxid": {"type": "string"}, "limit": {"type": "integer"}}}),
+                    ),
+                ]
+            };
             Json(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -166,10 +187,24 @@ async fn handle_mcp_rpc(
                     }
                 }))
                 .into_response(),
-                Err(msg) if state.center.is_some() && compat_tools(scope).iter().any(|t|t["name"]==name) => Json(json!({
-                    "jsonrpc":"2.0","id":id,
-                    "result":{"isError":true,"content":[{"type":"text","text":json!({"error":msg}).to_string()}]}
-                })).into_response(),
+                Err(msg)
+                    if msg != "readOnlyToken"
+                        && state.center.is_some()
+                        && (name == "wechat_status"
+                            || compat_tools(McpScope::ReadWrite)
+                                .iter()
+                                .any(|t| t["name"] == name)) =>
+                {
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": json!({"error": msg}).to_string() }]
+                        }
+                    }))
+                    .into_response()
+                }
                 Err(msg) => Json(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -203,12 +238,20 @@ async fn execute_tool(
             });
             return Ok(value);
         }
-        if compat_tools(scope)
+        if matches!(
+            name,
+            "wechat_send_text" | "wechat_send_media" | "wechat_revoke_message"
+        ) && scope != McpScope::ReadWrite
+        {
+            return Err("readOnlyToken".to_string());
+        }
+        if compat_tools(McpScope::ReadWrite)
             .iter()
             .any(|entry| entry["name"] == name)
         {
             return center.invoke(name, args).await;
         }
+        return Err(format!("unknown MCP tool: {name}"));
     }
     match name {
         "wechat_status" => {
@@ -388,7 +431,7 @@ async fn authenticate(
     headers: &HeaderMap,
     id: &Option<Value>,
 ) -> Result<McpScope, Response> {
-    let mut cfg = McpSettings::read(state.store.as_ref())
+    let mut cfg = McpSettings::read_or_init(state.store.as_ref(), state.center.is_some())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
     // Only allow constructor-supplied credentials for the isolated adapter.

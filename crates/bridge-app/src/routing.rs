@@ -46,18 +46,24 @@ impl Bridge {
     }
 
     pub(crate) async fn compatible_display(&self, chat: i64) -> bool {
+        let value = bridge_webui::display_policy(self.store.as_ref())
+            .await
+            .unwrap_or_default();
+        // Per-chat override has highest priority over `TELEGRAM_DISPLAY_MODE` env (`v6` parity).
+        if let Some(chat_mode) = value["chats"][chat.to_string()]
+            .as_str()
+            .filter(|v| !v.is_empty() && *v != "inherit")
+        {
+            return chat_mode == "compatible";
+        }
         if let Ok(mode) = std::env::var("TELEGRAM_DISPLAY_MODE")
             && matches!(mode.as_str(), "compatible" | "enhanced")
         {
             return mode == "compatible";
         }
-        let value = bridge_webui::display_policy(self.store.as_ref())
-            .await
-            .unwrap_or_default();
-        value["chats"][chat.to_string()]
+        value["global"]
             .as_str()
-            .filter(|v| *v != "inherit")
-            .or_else(|| value["global"].as_str())
+            .filter(|v| !v.is_empty() && *v != "inherit")
             == Some("compatible")
     }
 
@@ -366,23 +372,19 @@ impl Bridge {
                 .await?;
         }
         next.updated_at = Utc::now().timestamp();
-        let opts = SendOptions {
-            topic_id: next.tg_topic_id,
-            ..Default::default()
-        };
-        self.tg
-            .send_message(
-                next.tg_chat_id,
-                &format!("正在切换会话 <b>{}</b>", escape_html(&next.title)),
-                &opts,
-            )
-            .await?;
         self.bind_route(&next).await?;
         if old.tg_topic_id.is_none()
             && fold
             && let Some(user) = &self.user_mtproto
         {
             let _ = user.archive_chats(&[old.tg_chat_id], true).await;
+        }
+        // Close the old topic cleanly when popping out to a standalone group (`v6` parity).
+        if !fold
+            && let Some(old_tid) = old.tg_topic_id
+            && old_tid > 1
+        {
+            let _ = self.tg.close_forum_topic(old.tg_chat_id, old_tid).await;
         }
         Ok(next)
     }
@@ -535,7 +537,7 @@ impl Bridge {
             "已同步 {n} 条，略过已撤回、未确认或无可用内容的 {skipped} 条。"
         ))
     }
-    async fn copy_history(&self, b: &Binding) -> Result<(usize, usize)> {
+    pub(crate) async fn copy_history(&self, b: &Binding) -> Result<(usize, usize)> {
         static JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _job = JOB.lock().await;
         let account = self.active_wxid().await.context("请先登录微信")?;
@@ -547,89 +549,151 @@ impl Bridge {
             .map(|v| v.parse::<i64>())
             .transpose()?
             .unwrap_or(0);
-        let until = self.store.latest_inbox_id().await?;
+        // Cap to the latest 50 messages (matching `v6` "同步最近50条·带时间" contract).
+        let recent = self.store.list_inbox_messages(&b.wxid, None, 50).await?;
+        let rows: Vec<_> = recent
+            .into_iter()
+            .filter(|m| m.id > last)
+            .collect();
+        if rows.is_empty() {
+            return Ok((0, 0));
+        }
         let opts = SendOptions {
             topic_id: b.tg_topic_id,
+            raw_wechat_content: true,
             ..Default::default()
         };
-        self.store.set_kv(&key, &last.to_string()).await?;
+        let tz = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
         let mut copied = 0;
         let mut skipped = 0;
-        while last < until {
-            let rows = self.store.inbox_next(&b.wxid, last, 100).await?;
-            if rows.is_empty() {
-                break;
-            }
-            for m in rows {
-                if m.id > until {
-                    return Ok((copied, skipped));
-                }
-                ensure!(m.id > last && m.wxid == b.wxid, "历史游标异常");
-                let _guard = self.group_create_lock.read().await;
-                ensure!(
-                    self.active_wxid().await.as_deref() == Some(&account)
-                        && self.bound_id_matches(b).await,
-                    "会话已改变"
-                );
-                let mut sent = false;
-                if m.hidden == 0
-                    && m.revoke_status.as_deref() != Some("revoked")
-                    && !matches!(m.status.as_str(), "failed" | "sending" | "unknown")
+        let mut last_cluster_ts: Option<i64> = None;
+        for m in rows {
+            ensure!(m.id > last && m.wxid == b.wxid, "历史游标异常");
+            let _guard = self.group_create_lock.read().await;
+            ensure!(
+                self.active_wxid().await.as_deref() == Some(&account)
+                    && self.bound_id_matches(b).await,
+                "会话已改变"
+            );
+            let mut sent = false;
+            if m.hidden == 0
+                && m.revoke_status.as_deref() != Some("revoked")
+                && !matches!(m.status.as_str(), "failed" | "sending" | "unknown")
+            {
+                // Insert 30-min time-cluster header (matching `v6` ForumMigrationService).
+                if m.timestamp > 0
+                    && last_cluster_ts.is_none_or(|prev| (m.timestamp - prev).abs() >= 1800)
+                    && let Some(dt) = chrono::DateTime::from_timestamp(m.timestamp, 0)
                 {
-                    let source = match m
-                        .remote_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty() && *s != "0")
-                    {
-                        Some(id) => self
-                            .store
-                            .find_link_by_wx_msg_id(id)
-                            .await?
-                            .filter(|l| l.wx_conversation_id == b.wxid && l.tg_message_id > 0),
-                        None => None,
-                    };
-                    if let Some(ref link) = source {
-                        if link.tg_chat_id != b.tg_chat_id || link.tg_topic_id != b.tg_topic_id {
-                            let receipt = format!("{key}:{}:copy", m.id);
-                            match self.history_part(&receipt, b, Some(link), "", &opts).await {
-                                Ok(ok) => sent = ok,
-                                Err(e) => return Err(e),
+                    let label = format!("🕒 {}", dt.with_timezone(&tz).format("%Y-%m-%d %H:%M"));
+                    let _ = self
+                        .tg
+                        .send_message(b.tg_chat_id, &format!("<i>{label}</i>"), &opts)
+                        .await;
+                    last_cluster_ts = Some(m.timestamp);
+                }
+                let source = match m
+                    .remote_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && *s != "0")
+                {
+                    Some(id) => self
+                        .store
+                        .find_link_by_wx_msg_id(id)
+                        .await?
+                        .filter(|l| l.wx_conversation_id == b.wxid && l.tg_message_id > 0),
+                    None => None,
+                };
+                if let Some(ref link) = source {
+                    if link.tg_chat_id != b.tg_chat_id || link.tg_topic_id != b.tg_topic_id {
+                        let receipt = format!("{key}:{}:copy", m.id);
+                        match self.history_part(&receipt, b, Some(link), "", &opts).await {
+                            Ok(Some(new_tg_id)) => {
+                                sent = true;
+                                if let Some(remote_id) = m.remote_id.as_deref() {
+                                    let _ = self
+                                        .store
+                                        .save_message_link(&bridge_core::MessageLink {
+                                            wx_msg_id: remote_id.to_string(),
+                                            wx_conversation_id: b.wxid.clone(),
+                                            wx_sender_id: link.wx_sender_id.clone(),
+                                            wx_client_msg_id: link.wx_client_msg_id,
+                                            tg_chat_id: b.tg_chat_id,
+                                            tg_topic_id: b.tg_topic_id,
+                                            tg_message_id: new_tg_id,
+                                            created_at: Utc::now().timestamp(),
+                                        })
+                                        .await;
+                                }
                             }
-                        } else {
-                            last = m.id;
-                            self.store.set_kv(&key, &last.to_string()).await?;
-                            continue;
+                            Ok(None) => {}
+                            Err(e) => return Err(e),
                         }
+                    } else {
+                        last = m.id;
+                        self.store.set_kv(&key, &last.to_string()).await?;
+                        continue;
                     }
-                    if !sent && !m.body.trim().is_empty() {
-                        let text = format!(
-                            "{} · {}",
-                            m.sender_name.as_deref().unwrap_or("历史"),
-                            m.body
-                        );
-                        for (idx, part) in text.chars().collect::<Vec<_>>().chunks(1800).enumerate()
-                        {
-                            let receipt = format!("{key}:{}:text:{idx}", m.id);
-                            self.history_part(
+                }
+                if !sent && !m.body.trim().is_empty() {
+                    let ts_str = chrono::DateTime::from_timestamp(m.timestamp, 0)
+                        .map(|d| d.with_timezone(&tz).format("%m-%d %H:%M").to_string())
+                        .unwrap_or_default();
+                    let text = if ts_str.is_empty() {
+                        format!(
+                            "<b>{}</b>\n{}",
+                            escape_html(m.sender_name.as_deref().unwrap_or("历史")),
+                            escape_html(&m.body)
+                        )
+                    } else {
+                        format!(
+                            "<b>{}</b> <code>{ts_str}</code>\n{}",
+                            escape_html(m.sender_name.as_deref().unwrap_or("历史")),
+                            escape_html(&m.body)
+                        )
+                    };
+                    let mut last_new_id = None;
+                    for (idx, part) in text.chars().collect::<Vec<_>>().chunks(1800).enumerate() {
+                        let receipt = format!("{key}:{}:text:{idx}", m.id);
+                        if let Some(new_id) = self
+                            .history_part(
                                 &receipt,
                                 b,
                                 None,
-                                &escape_html(&part.iter().collect::<String>()),
+                                &part.iter().collect::<String>(),
                                 &opts,
                             )
-                            .await?;
+                            .await?
+                        {
+                            last_new_id = Some(new_id);
                         }
-                        sent = true;
                     }
+                    if let (Some(new_tg_id), Some(remote_id)) = (last_new_id, m.remote_id.as_deref())
+                    {
+                        let _ = self
+                            .store
+                            .save_message_link(&bridge_core::MessageLink {
+                                wx_msg_id: remote_id.to_string(),
+                                wx_conversation_id: b.wxid.clone(),
+                                wx_sender_id: m.sender_id.clone().unwrap_or_default(),
+                                wx_client_msg_id: None,
+                                tg_chat_id: b.tg_chat_id,
+                                tg_topic_id: b.tg_topic_id,
+                                tg_message_id: new_tg_id,
+                                created_at: Utc::now().timestamp(),
+                            })
+                            .await;
+                    }
+                    sent = true;
                 }
-                if sent {
-                    copied += 1;
-                } else {
-                    skipped += 1;
-                }
-                last = m.id;
-                self.store.set_kv(&key, &last.to_string()).await?;
             }
+            if sent {
+                copied += 1;
+            } else {
+                skipped += 1;
+            }
+            last = m.id;
+            self.store.set_kv(&key, &last.to_string()).await?;
         }
         Ok((copied, skipped))
     }
@@ -643,12 +707,12 @@ impl Bridge {
         link: Option<&bridge_core::MessageLink>,
         body: &str,
         opts: &SendOptions,
-    ) -> Result<bool> {
+    ) -> Result<Option<i64>> {
         match self.store.get_kv(key).await?.as_deref() {
             Some("unknown") => anyhow::bail!("有上一笔未确认的复制，已停止自动重发"),
-            Some("missing") => return Ok(false),
+            Some("missing") => return Ok(None),
             Some("retry") | None => (),
-            Some(_) => return Ok(true),
+            Some(saved) => return Ok(saved.parse::<i64>().ok()),
         }
         self.store.set_kv(key, "unknown").await?;
         let result = if let Some(src) = link {
@@ -669,14 +733,14 @@ impl Bridge {
         match result {
             Ok(id) => {
                 self.store.set_kv(key, &id.to_string()).await?;
-                Ok(true)
+                Ok(Some(id))
             }
             Err(telegram::TelegramError::Api {
                 code: 400,
                 description,
             }) if link.is_some() && description.to_lowercase().contains("not found") => {
                 self.store.set_kv(key, "missing").await?;
-                Ok(false)
+                Ok(None)
             }
             Err(
                 e @ (telegram::TelegramError::Api {

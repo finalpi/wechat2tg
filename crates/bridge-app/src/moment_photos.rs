@@ -155,6 +155,11 @@ impl Bridge {
     }
 }
 
+pub(crate) async fn clear_images(account: &str, target: &str) {
+    let folder = dir(account, target);
+    let _ = tokio::fs::remove_dir_all(&folder).await;
+}
+
 pub(crate) async fn import_images(
     account: &str,
     target: &str,

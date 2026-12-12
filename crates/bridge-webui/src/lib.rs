@@ -94,6 +94,8 @@ pub struct WebUiState {
     config_write: tokio::sync::Mutex<()>,
     pub started_at: String,
     pub restart_required: std::sync::atomic::AtomicBool,
+    pub sse_active: std::sync::atomic::AtomicUsize,
+    pub auth_failures: std::sync::Mutex<Vec<i64>>,
     pub avatar_urls: RwLock<HashMap<String, String>>,
     pub avatar_bytes: RwLock<HashMap<String, (Vec<u8>, String)>>,
     pub red_packet_confirmations: RwLock<HashMap<i64, (String, i64)>>,
@@ -153,6 +155,8 @@ impl WebUiState {
             config_write: tokio::sync::Mutex::new(()),
             started_at: chrono::Utc::now().to_rfc3339(),
             restart_required: std::sync::atomic::AtomicBool::new(false),
+            sse_active: std::sync::atomic::AtomicUsize::new(0),
+            auth_failures: std::sync::Mutex::new(Vec::new()),
             avatar_urls: RwLock::new(HashMap::new()),
             avatar_bytes: RwLock::new(HashMap::new()),
             red_packet_confirmations: RwLock::new(HashMap::new()),
@@ -169,6 +173,7 @@ impl WebUiState {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
+        let key = hash_token(&token);
         if let Ok(mut map) = self.mini_app_sessions.write() {
             let owner = self.telegram.as_ref().and_then(|tg| tg.mini_app_owner_id());
             map.retain(|_, (exp, id)| *exp > now_ms && *id == owner);
@@ -179,7 +184,7 @@ impl WebUiState {
                     break;
                 }
             }
-            map.insert(token.clone(), (expires_at, owner));
+            map.insert(key, (expires_at, owner));
         }
         (token, expires_at)
     }
@@ -189,8 +194,9 @@ impl WebUiState {
             return false;
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let key = hash_token(token);
         if let Ok(map) = self.mini_app_sessions.read()
-            && let Some(&(exp, owner)) = map.get(token)
+            && let Some(&(exp, owner)) = map.get(&key)
         {
             return exp > now_ms
                 && owner == self.telegram.as_ref().and_then(|tg| tg.mini_app_owner_id());
@@ -199,8 +205,9 @@ impl WebUiState {
     }
 
     pub fn revoke_mini_app_session(&self, token: &str) {
+        let key = hash_token(token);
         if let Ok(mut map) = self.mini_app_sessions.write() {
-            map.remove(token);
+            map.remove(&key);
         }
     }
 
@@ -374,7 +381,10 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
                 } else {
                     "frame-ancestors 'none'"
                 };
-                if let Ok(val) = axum::http::HeaderValue::from_str(frame_ancestors) {
+                let csp = format!(
+                    "default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'; {frame_ancestors}"
+                );
+                if let Ok(val) = axum::http::HeaderValue::from_str(&csp) {
                     resp.headers_mut()
                         .insert(axum::http::header::CONTENT_SECURITY_POLICY, val);
                 }
@@ -429,6 +439,33 @@ pub(crate) fn check_auth(
         )
             .into_response());
     };
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+    {
+        let origin_host = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let allowed_mini_app = origin.starts_with("https://web.telegram.org")
+            || (origin.starts_with("https://") && origin_host.ends_with(".web.telegram.org"));
+        if !origin_host.eq_ignore_ascii_case(host) && !allowed_mini_app {
+            return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response());
+        }
+    }
+    let now_s = chrono::Utc::now().timestamp();
+    if let Ok(mut fails) = state.auth_failures.lock() {
+        fails.retain(|t| *t >= now_s - 60);
+        if fails.len() >= 20 {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "rateLimited" })),
+            )
+                .into_response());
+        }
+    }
     let candidate = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -444,12 +481,27 @@ pub(crate) fn check_auth(
     }) {
         Ok(())
     } else {
+        if let Ok(mut fails) = state.auth_failures.lock() {
+            fails.push(now_s);
+        }
         Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized" })),
         )
             .into_response())
     }
+}
+
+fn hash_token(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+pub(crate) fn automations_mirror_path() -> PathBuf {
+    std::env::var_os("STORAGE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("storage"))
+        .join("automations.json")
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -825,6 +877,19 @@ pub(crate) async fn handle_sse_events(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
+    let prev = state
+        .sse_active
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if prev >= 32 {
+        state
+            .sse_active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "streamLimit" })),
+        )
+            .into_response();
+    }
     let rx = state.events_tx.subscribe();
     let stream = async_stream_from_broadcast(rx, state, headers, auth.token);
     let mut resp = Sse::new(stream)
@@ -855,6 +920,15 @@ fn async_stream_from_broadcast(
     let (tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
     let mut bcast = BroadcastStream { rx };
     tokio::spawn(async move {
+        struct SseDropGuard(Arc<WebUiState>);
+        impl Drop for SseDropGuard {
+            fn drop(&mut self) {
+                self.0
+                    .sse_active
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _guard = SseDropGuard(state.clone());
         // Emit the initial `ready` frame expected by v6 `message-events.ts`.
         if tx
             .send(Ok(Event::default().event("ready").data("{}")))
@@ -998,6 +1072,11 @@ async fn handle_static_fallback(
                 resp.headers_mut().insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+                );
+            } else if rel_path.starts_with("emoji/") {
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
                 );
             }
             resp

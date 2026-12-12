@@ -147,6 +147,17 @@ impl Bridge {
             )
             .await
             else {
+                let _ = self
+                    .tg
+                    .send_message(
+                        chat,
+                        "未能获取该表情的原文件，请直接回复该表情并发送 /collect。",
+                        &SendOptions {
+                            reply_to_message_id: Some(msg),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
                 return;
             };
             data

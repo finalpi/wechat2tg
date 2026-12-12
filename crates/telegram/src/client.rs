@@ -123,9 +123,12 @@ pub struct TelegramClient {
     chat_pace: Arc<Mutex<HashMap<i64, ChatPaceState>>>,
     rich_rejected: Arc<std::sync::Mutex<HashMap<i64, Instant>>>,
     ephemeral_rejected: Arc<std::sync::Mutex<HashMap<i64, Instant>>>,
+    custom_emoji_rejected: Arc<std::sync::Mutex<HashMap<i64, Instant>>>,
+    custom_emoji_confirmed: Arc<std::sync::Mutex<HashMap<i64, Instant>>>,
 }
 
 const CAPABILITY_REJECT_TTL: Duration = Duration::from_secs(6 * 3600);
+const CAPABILITY_CONFIRM_TTL: Duration = Duration::from_secs(24 * 3600);
 
 impl TelegramClient {
     pub fn new(
@@ -160,7 +163,73 @@ impl TelegramClient {
             chat_pace: Arc::new(Mutex::new(HashMap::new())),
             rich_rejected: Arc::new(std::sync::Mutex::new(HashMap::new())),
             ephemeral_rejected: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            custom_emoji_rejected: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            custom_emoji_confirmed: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn is_custom_emoji_rejected(&self, chat_id: i64) -> bool {
+        if let Ok(mut map) = self.custom_emoji_rejected.lock()
+            && let Some(&at) = map.get(&chat_id)
+        {
+            if at.elapsed() < CAPABILITY_REJECT_TTL {
+                return true;
+            }
+            map.remove(&chat_id);
+        }
+        false
+    }
+
+    pub fn is_custom_emoji_confirmed(&self, chat_id: i64) -> bool {
+        if let Ok(mut map) = self.custom_emoji_confirmed.lock()
+            && let Some(&at) = map.get(&chat_id)
+        {
+            if at.elapsed() < CAPABILITY_CONFIRM_TTL {
+                return true;
+            }
+            map.remove(&chat_id);
+        }
+        false
+    }
+
+    pub fn mark_custom_emoji_rejected(&self, chat_id: i64) {
+        if let Ok(mut map) = self.custom_emoji_rejected.lock() {
+            map.insert(chat_id, Instant::now());
+        }
+        if let Ok(mut map) = self.custom_emoji_confirmed.lock() {
+            map.remove(&chat_id);
+        }
+    }
+
+    pub fn mark_custom_emoji_confirmed(&self, chat_id: i64) {
+        if let Ok(mut map) = self.custom_emoji_confirmed.lock() {
+            map.insert(chat_id, Instant::now());
+        }
+        if let Ok(mut map) = self.custom_emoji_rejected.lock() {
+            map.remove(&chat_id);
+        }
+    }
+
+    /// Inspects a returned `TgMessage` after sending HTML containing `<tg-emoji` to detect
+    /// silent Telegram stripping (`missingEntities` in `v6`). Returns `true` if stripped.
+    pub fn observe_custom_emoji_result(&self, chat_id: i64, sent_html: &str, msg: &TgMessage) -> bool {
+        if !sent_html.contains("<tg-emoji") {
+            return false;
+        }
+        let has_entity = msg
+            .entities
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .chain(msg.caption_entities.as_deref().into_iter().flatten())
+            .any(|e| e.kind == "custom_emoji");
+        if has_entity {
+            self.mark_custom_emoji_confirmed(chat_id);
+            false
+        } else {
+            self.mark_custom_emoji_rejected(chat_id);
+            true
+        }
     }
 
     fn method_url(&self, method: &str) -> String {
@@ -488,11 +557,31 @@ impl TelegramClient {
         if opts.protect_content {
             form = form.text("protect_content", "true");
         }
+        if chat_id < 0
+            && let Some(uid) = opts.ephemeral_user_id
+            && uid > 0
+            && self.allows_ephemeral(chat_id)
+        {
+            form = form.text(
+                "ephemeral_message_parameters",
+                json!({ "receiver_user_id": uid }).to_string(),
+            );
+        }
         for a in attachments {
             let field = format!("img_{}", a.id);
+            let mime = if a.bytes.starts_with(b"\x89PNG\r\n\x1A\n") {
+                "image/png"
+            } else if a.bytes.starts_with(b"GIF87a") || a.bytes.starts_with(b"GIF89a") {
+                "image/gif"
+            } else if a.bytes.len() >= 12 && &a.bytes[0..4] == b"RIFF" && &a.bytes[8..12] == b"WEBP"
+            {
+                "image/webp"
+            } else {
+                "image/jpeg"
+            };
             let part = Part::bytes(a.bytes.clone())
                 .file_name(a.file_name.clone())
-                .mime_str("image/jpeg")
+                .mime_str(mime)
                 .map_err(|e| TelegramError::Transport(e.to_string()))?;
             form = form.part(field, part);
         }
@@ -696,6 +785,10 @@ impl TelegramClient {
             return self.edit_card_by_ref(&card_ref, html).await;
         }
         false
+    }
+
+    pub fn is_rich_rejected(&self, chat_id: i64) -> bool {
+        !self.allows_rich(chat_id)
     }
 
     fn allows_rich(&self, chat_id: i64) -> bool {
@@ -945,6 +1038,9 @@ impl TelegramClient {
             }
         }
         let sent = self.send_message(chat_id, html, &regular_opts).await?;
+        if let Some(old_mid) = regular_edit_id {
+            let _ = self.delete_message(chat_id, old_mid).await;
+        }
         Ok(RichCardResult {
             message_id: sent.any_message_id(),
             ephemeral: false,
@@ -1046,6 +1142,35 @@ impl TelegramClient {
         caption_html: Option<&str>,
         opts: &SendOptions,
     ) -> Result<TgMessage, TelegramError> {
+        self.send_video_full(
+            chat_id,
+            file_name,
+            bytes,
+            duration_sec,
+            None,
+            None,
+            None,
+            None,
+            caption_html,
+            opts,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_video_full(
+        &self,
+        chat_id: i64,
+        file_name: &str,
+        bytes: Vec<u8>,
+        duration_sec: Option<u32>,
+        width: Option<u32>,
+        height: Option<u32>,
+        thumbnail: Option<Vec<u8>>,
+        cover: Option<Vec<u8>>,
+        caption_html: Option<&str>,
+        opts: &SendOptions,
+    ) -> Result<TgMessage, TelegramError> {
         self.pace_chat(chat_id).await;
         let part = Part::bytes(bytes).file_name(file_name.to_string());
         let mut form = Form::new()
@@ -1054,6 +1179,26 @@ impl TelegramClient {
             .part("video", part);
         if let Some(dur) = duration_sec {
             form = form.text("duration", dur.to_string());
+        }
+        if let Some(w) = width.filter(|v| *v > 0) {
+            form = form.text("width", w.to_string());
+        }
+        if let Some(h) = height.filter(|v| *v > 0) {
+            form = form.text("height", h.to_string());
+        }
+        if let Some(thumb) = thumbnail.filter(|b| !b.is_empty()) {
+            let tpart = Part::bytes(thumb)
+                .file_name("thumb.jpg".to_string())
+                .mime_str("image/jpeg")
+                .map_err(|e| TelegramError::Transport(e.to_string()))?;
+            form = form.text("thumbnail", "attach://video_thumb").part("video_thumb", tpart);
+        }
+        if let Some(cov) = cover.filter(|b| !b.is_empty()) {
+            let cpart = Part::bytes(cov)
+                .file_name("cover.jpg".to_string())
+                .mime_str("image/jpeg")
+                .map_err(|e| TelegramError::Transport(e.to_string()))?;
+            form = form.text("cover", "attach://video_cover").part("video_cover", cpart);
         }
         form = apply_media_form_opts(form, caption_html, opts, true);
         self.post_multipart("sendVideo", form).await
@@ -1169,6 +1314,7 @@ impl TelegramClient {
             "message_id": message_id,
             "caption": cap,
             "parse_mode": "HTML",
+            "show_caption_above_media": true,
         });
         if let Some(markup) = opts
             .reply_markup
@@ -1241,6 +1387,68 @@ impl TelegramClient {
             form = form.text("reply_markup", json!({ "inline_keyboard": [] }).to_string());
         }
         self.post_multipart("editMessageMedia", form).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn edit_message_media_photo(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        file_name: &str,
+        bytes: Vec<u8>,
+        caption_html: Option<&str>,
+        opts: &SendOptions,
+    ) -> Result<Value, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let mut media = json!({
+            "type": "photo",
+            "media": "attach://photo_file",
+        });
+        if let Some(cap) = caption_html
+            && !cap.is_empty()
+        {
+            media["caption"] = json!(format_outgoing_text(cap, opts.raw_wechat_content));
+            media["parse_mode"] = json!("HTML");
+            media["show_caption_above_media"] = json!(true);
+        }
+        let part = Part::bytes(bytes).file_name(file_name.to_string());
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("message_id", message_id.to_string())
+            .text("media", media.to_string())
+            .part("photo_file", part);
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(InlineKeyboardMarkup::to_telegram_json)
+        {
+            form = form.text("reply_markup", markup.to_string());
+        }
+        self.post_multipart("editMessageMedia", form).await
+    }
+
+    pub async fn reopen_forum_topic(
+        &self,
+        chat_id: i64,
+        message_thread_id: i64,
+    ) -> Result<bool, TelegramError> {
+        self.post_json(
+            "reopenForumTopic",
+            &json!({ "chat_id": chat_id, "message_thread_id": message_thread_id }),
+        )
+        .await
+    }
+
+    pub async fn close_forum_topic(
+        &self,
+        chat_id: i64,
+        message_thread_id: i64,
+    ) -> Result<bool, TelegramError> {
+        self.post_json(
+            "closeForumTopic",
+            &json!({ "chat_id": chat_id, "message_thread_id": message_thread_id }),
+        )
+        .await
     }
 
     pub async fn mark_revoked(&self, chat: i64, message: i64) -> bool {

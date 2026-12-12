@@ -872,7 +872,60 @@ impl Bridge {
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             return;
         }
+        if action == "step:1" {
+            let cfg = self.runtime_cfg.read().await.clone();
+            let (html, rich_html, kb) = render_step2_preferences_card(&cfg);
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(
+                    m.chat.id,
+                    &html,
+                    Some(&rich_html),
+                    None,
+                    Some(&card_ref),
+                    &SendOptions {
+                        reply_markup: Some(kb),
+                        ..Default::default()
+                    },
+                    compat,
+                )
+                .await;
+            let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            return;
+        }
+        if let Some(mode) = action
+            .strip_prefix("mode:")
+            .or_else(|| action.strip_prefix("quickmode:"))
+        {
+            let _ = self.change_forum_mode(mode).await;
+            let cfg = self.runtime_cfg.read().await.clone();
+            let (html, rich_html, kb) = render_step2_preferences_card(&cfg);
+            let _ = self
+                .tg
+                .deliver_rich_card_ref(
+                    m.chat.id,
+                    &html,
+                    Some(&rich_html),
+                    None,
+                    Some(&card_ref),
+                    &SendOptions {
+                        reply_markup: Some(kb),
+                        ..Default::default()
+                    },
+                    compat,
+                )
+                .await;
+            let _ = self.tg.answer_callback_query(&cb.id, Some("已切换模式"), false).await;
+            return;
+        }
         if action == "login:tg" {
+            {
+                let mut cfg = self.runtime_cfg.write().await;
+                if !cfg.onboarding_completed {
+                    cfg.onboarding_completed = true;
+                    let _ = self.store.save_v6_bot_config(&cfg).await;
+                }
+            }
             let en = self.runtime_cfg.read().await.language.starts_with("en");
             let html = if en {
                 "<b>Step 2 / 2 · Signing in to Telegram…</b>\nFollow the prompt below to enter your phone number and verification code. Your WeChat login QR code will appear automatically once Telegram connects."
@@ -907,6 +960,13 @@ impl Bridge {
             return;
         }
         if action == "login:wx" {
+            {
+                let mut cfg = self.runtime_cfg.write().await;
+                if !cfg.onboarding_completed {
+                    cfg.onboarding_completed = true;
+                    let _ = self.store.save_v6_bot_config(&cfg).await;
+                }
+            }
             let en = self.runtime_cfg.read().await.language.starts_with("en");
             let html = if en {
                 "<b>Step 2 / 2 · Fetching WeChat QR Code…</b>\nPlease open WeChat on your phone and scan the QR code that appears below."

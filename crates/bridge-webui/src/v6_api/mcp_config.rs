@@ -61,11 +61,19 @@ async fn load(state: &WebUiState) -> Result<McpSettings, Response> {
     Ok(data)
 }
 async fn save(state: &WebUiState, data: &McpSettings) -> Result<(), Response> {
+    if !data.write.is_empty() && data.write == data.read {
+        return Err(error(StatusCode::BAD_REQUEST, "mcpTokensMustDiffer"));
+    }
     if !data.valid_credentials() || !data.effective().valid_credentials() {
         return Err(error(StatusCode::BAD_REQUEST, "mcpInvalidToken"));
     }
     if !valid_endpoint(&data.endpoint) {
-        return Err(error(StatusCode::BAD_REQUEST, "mcpInvalidEndpoint"));
+        let code = if data.endpoint.starts_with("http://") {
+            "mcpHTTPSRequired"
+        } else {
+            "mcpInvalidEndpoint"
+        };
+        return Err(error(StatusCode::BAD_REQUEST, code));
     }
     let path = &data.script_path;
     if !(path.starts_with('/')

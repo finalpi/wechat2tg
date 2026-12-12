@@ -169,7 +169,52 @@ impl Bridge {
         } else {
             caption.to_string()
         };
-        match self.wx.send_text(account, &binding.wxid, &text, "").await {
+        let send_res = if let Some(reply) = m.real_reply()
+            && let Ok(Some(link)) = self.store.find_link_by_tg(m.chat.id, reply.message_id).await
+            && link.wx_conversation_id == binding.wxid
+            && link.tg_topic_id == m.message_thread_id
+        {
+            let orig_text = reply
+                .text
+                .as_deref()
+                .or(reply.caption.as_deref())
+                .unwrap_or("[消息]");
+            let orig_type = if reply.photo.is_some() {
+                3
+            } else if reply.voice.is_some() {
+                34
+            } else if reply.video.is_some() || reply.video_note.is_some() {
+                43
+            } else if reply.sticker.is_some() {
+                47
+            } else if reply.location.is_some() || reply.venue.is_some() {
+                48
+            } else if reply.document.is_some() {
+                49
+            } else {
+                1
+            };
+            let refer_name = if link.wx_sender_id.is_empty() {
+                binding.title.as_str()
+            } else {
+                link.wx_sender_id.as_str()
+            };
+            self.wx
+                .send_quote_reply_typed(
+                    account,
+                    &binding.wxid,
+                    &text,
+                    orig_type,
+                    &link.wx_msg_id,
+                    &link.wx_sender_id,
+                    refer_name,
+                    orig_text,
+                )
+                .await
+        } else {
+            self.wx.send_text(account, &binding.wxid, &text, "").await
+        };
+        match send_res {
             Ok(receipt) => {
                 self.journal_telegram(
                     binding,

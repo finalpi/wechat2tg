@@ -200,7 +200,10 @@ async fn handle_auth_logout(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
     Query(auth): Query<TokenOnly>,
-) -> Json<Value> {
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -213,7 +216,7 @@ async fn handle_auth_logout(
     if let Some(tok) = supplied {
         state.revoke_mini_app_session(tok);
     }
-    Json(json!({ "ok": true }))
+    Json(json!({ "ok": true })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -432,6 +435,7 @@ pub(crate) async fn handle_v6_contacts(
 
     let mut name_map: HashMap<String, (String, String)> = HashMap::new();
     let mut verify_flag_map: HashMap<String, Option<i32>> = HashMap::new();
+    let mut avatar_set: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Ok(bindings) = state.store.list_bindings().await {
         for b in bindings {
             if !b.title.trim().is_empty() {
@@ -442,6 +446,9 @@ pub(crate) async fn handle_v6_contacts(
     if let Ok(contacts) = state.store.list_contacts(None, 10000).await {
         for c in contacts {
             verify_flag_map.insert(c.wxid.clone(), c.verify_flag);
+            if !c.avatar_url.trim().is_empty() {
+                avatar_set.insert(c.wxid.clone());
+            }
             name_map.insert(
                 c.wxid.clone(),
                 (c.display_name().to_string(), c.nickname.clone()),
@@ -450,6 +457,9 @@ pub(crate) async fn handle_v6_contacts(
     }
     if let Ok(rooms) = state.store.list_rooms(None, 10000).await {
         for r in rooms {
+            if !r.avatar_url.trim().is_empty() {
+                avatar_set.insert(r.chatroom_id.clone());
+            }
             name_map.insert(
                 r.chatroom_id.clone(),
                 (r.display_name().to_string(), r.name.clone()),
@@ -574,7 +584,7 @@ pub(crate) async fn handle_v6_contacts(
             "nickname": nickname,
             "kind": if is_group { "group" } else { "contact" },
             "category": category,
-            "hasAvatar": true,
+            "hasAvatar": avatar_set.contains(&c.wxid),
             "lastActivity": c.last_timestamp,
             "lastSequence": c.last_message_id,
             "lastBody": c.last_body,
@@ -1333,8 +1343,25 @@ async fn handle_messages_locate(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
+    let has_id = q.id.is_some_and(|id| id > 0);
+    let has_remote = q.remote_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if !has_id && !has_remote {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
     let target = if let Some(id) = q.id.filter(|id| *id > 0) {
-        state.store.get_inbox_message(id).await.ok().flatten()
+        state
+            .store
+            .get_inbox_message(id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|m| {
+                q.remote_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|r| m.remote_id.as_deref() == Some(r))
+            })
     } else if let Some(remote) = q.remote_id.as_deref().filter(|s| !s.trim().is_empty()) {
         match state.store.get_inbox_by_remote(&q.wx_id, remote).await {
             Ok(v) => v,
@@ -1368,16 +1395,22 @@ async fn handle_messages_locate(
     rows.push(target);
     rows.extend(newer);
     let before = rows.first().map(|m| m.id).unwrap_or(0);
-    if q.wx_id.ends_with("@chatroom")
-        && let Ok(members) = state.store.list_room_members(&q.wx_id).await
-    {
-        let member_map: HashMap<String, String> = members
-            .into_iter()
-            .filter_map(|mb| {
-                let best = clean_name(Some(mb.best_name()))?;
-                Some((mb.wxid, best))
-            })
-            .collect();
+    if q.wx_id.ends_with("@chatroom") || q.wx_id.ends_with("@im.chatroom") {
+        let mut member_map: HashMap<String, String> = HashMap::new();
+        if let Ok(members) = state.store.list_room_members(&q.wx_id).await {
+            for mb in members {
+                if let Some(best) = clean_name(Some(mb.best_name())) {
+                    member_map.insert(mb.wxid, best);
+                }
+            }
+        }
+        if let Ok(contacts) = state.store.list_contacts(None, 10000).await {
+            for c in contacts {
+                if let Some(remark) = clean_name(Some(&c.remark)) {
+                    member_map.insert(c.wxid, remark);
+                }
+            }
+        }
         for row in &mut rows {
             if let Some(sid) = row.sender_id.as_deref()
                 && let Some(best) = member_map.get(sid)
@@ -1541,6 +1574,7 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
         return error(StatusCode::BAD_REQUEST, "invalidMentions");
     }
 
+    let mut quote_msg_type: i32 = 1;
     let mut quote_msg_id = req.quote_msg_id.clone().filter(|s| !s.is_empty());
     let mut quote_sender = req.quote_sender.clone();
     let mut quote_name = req.quote_sender.clone();
@@ -1555,6 +1589,16 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
         {
             return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
         }
+        quote_msg_type = match target.msg_type.as_deref() {
+            Some("image") => 3,
+            Some("voice") => 34,
+            Some("video") => 43,
+            Some("emoji" | "sticker") => 47,
+            Some("location") => 48,
+            Some("contact") => 42,
+            Some("file" | "audio" | "link" | "quote" | "chat_histroy" | "red_packet" | "transfer" | "solitaire") => 49,
+            _ => 1,
+        };
         quote_msg_id = target.remote_id;
         quote_name = target.sender_name;
         quote_sender = target.sender_id;
@@ -1593,32 +1637,27 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
     }
     rendered.push_str(text);
     let text = rendered.as_str();
+    if text.chars().count() > 4000 {
+        return error(StatusCode::BAD_REQUEST, "mentionTextTooLong");
+    }
     if let Some(id) = attachment_id.as_deref()
         && resolve_media_file(id).is_none()
     {
         return error(StatusCode::NOT_FOUND, "mediaMissing");
     }
-    let signature = fingerprint(&json!([session.wxid, &req]));
-    match state.store.reserve_send(&request_id, &signature).await {
-        Err(e) => return internal_err(e),
-        Ok(SendReservation::Conflict) => return error(StatusCode::CONFLICT, "requestConflict"),
-        Ok(SendReservation::Pending) => return error(StatusCode::CONFLICT, "requestPending"),
-        Ok(SendReservation::Completed(saved)) => {
-            if let Ok(id) = saved.parse::<i64>()
-                && let Ok(Some(row)) = state.store.get_inbox_message(id).await
-                && row.request_id.as_deref() == Some(request_id.as_str())
-                && row.hidden == 0
-            {
-                return Json(inbox_to_chat_message(row)).into_response();
-            }
-            return error(StatusCode::CONFLICT, "requestAlreadyProcessed");
-        }
-        Ok(SendReservation::Fresh) => {}
+    // Pre-read and transcode attachment BEFORE reserving the requestId so local I/O or
+    // ffmpeg failures never leave a requestId permanently stuck as `Pending`.
+    enum PreparedMediaSend {
+        Voice { silk: Vec<u8>, dur_ms: u32 },
+        Emoji { bytes: Vec<u8> },
+        Image { bytes: Vec<u8> },
+        Video { bytes: Vec<u8>, thumb: Vec<u8>, dur_sec: u32 },
+        File { name: String, bytes: Vec<u8> },
     }
     let mut sent_msg_type = "text".to_string();
     let mut sent_body = text.to_string();
     let mut att_detail: Option<(String, usize, String)> = None;
-    let receipt = if let Some(ref att_id) = attachment_id {
+    let prepared_media = if let Some(ref att_id) = attachment_id {
         let Some(file_path) = resolve_media_file(att_id) else {
             return (
                 StatusCode::NOT_FOUND,
@@ -1645,27 +1684,18 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
         if meta_kind == "voice" {
             sent_msg_type = "voice".into();
             sent_body = String::new();
-            let probed_ms = state.media.probe_duration_ms(&bytes, ext).await;
-            let mp3 = match state.media.ogg_to_mp3(&bytes).await {
-                Ok(b) => b,
+            let (silk, probed_ms) = match state.media.audio_to_silk(&bytes, ext).await {
+                Ok(v) => v,
                 Err(e) => return internal_err(e),
             };
-            let dur_ms = probed_ms
-                .unwrap_or_else(|| (mp3.len() as u64 * 8 / 48).max(1000))
-                .clamp(1000, 60_000) as u32;
-            state
-                .wx
-                .send_voice(&session.wxid, req.wx_id.trim(), &mp3, dur_ms, 2)
-                .await
+            let dur_ms = probed_ms.clamp(1000, 60_000) as u32;
+            Some(PreparedMediaSend::Voice { silk, dur_ms })
         } else if mime == "image/gif" || orig_name.to_ascii_lowercase().ends_with(".gif") {
             sent_msg_type = "emoji".into();
             if sent_body.is_empty() {
                 sent_body = String::new();
             }
-            state
-                .wx
-                .send_emoji_bytes(&session.wxid, req.wx_id.trim(), &bytes)
-                .await
+            Some(PreparedMediaSend::Emoji { bytes })
         } else if mime.starts_with("image/") {
             sent_msg_type = "image".into();
             if sent_body.is_empty() {
@@ -1676,10 +1706,7 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
             } else {
                 bridge_media::convert_image_to_png(&bytes).unwrap_or(bytes)
             };
-            state
-                .wx
-                .send_image(&session.wxid, req.wx_id.trim(), &send_bytes)
-                .await
+            Some(PreparedMediaSend::Image { bytes: send_bytes })
         } else if meta_kind == "video" || mime.starts_with("video/") {
             let thumb = state
                 .media
@@ -1693,27 +1720,87 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
                 .map(|ms| ((ms + 500) / 1000).clamp(1, 3600) as u32)
                 .unwrap_or(5);
             sent_msg_type = "video".into();
-            state
-                .wx
-                .send_video(&session.wxid, req.wx_id.trim(), &bytes, &thumb, dur_sec)
-                .await
+            Some(PreparedMediaSend::Video {
+                bytes,
+                thumb,
+                dur_sec,
+            })
         } else {
             sent_msg_type = "file".into();
             if sent_body.is_empty() {
                 sent_body = orig_name.clone();
             }
-            state
-                .wx
-                .send_file(&session.wxid, req.wx_id.trim(), &orig_name, bytes)
-                .await
+            Some(PreparedMediaSend::File {
+                name: orig_name,
+                bytes,
+            })
+        }
+    } else {
+        None
+    };
+
+    let signature = fingerprint(&json!([session.wxid, &req]));
+    match state.store.reserve_send(&request_id, &signature).await {
+        Err(e) => return internal_err(e),
+        Ok(SendReservation::Conflict) => return error(StatusCode::CONFLICT, "requestConflict"),
+        Ok(SendReservation::Pending) => return error(StatusCode::CONFLICT, "requestPending"),
+        Ok(SendReservation::Completed(saved)) => {
+            if let Ok(id) = saved.parse::<i64>()
+                && let Ok(Some(row)) = state.store.get_inbox_message(id).await
+                && row.request_id.as_deref() == Some(request_id.as_str())
+                && row.hidden == 0
+            {
+                return Json(inbox_to_chat_message(row)).into_response();
+            }
+            return error(StatusCode::CONFLICT, "requestAlreadyProcessed");
+        }
+        Ok(SendReservation::Fresh) => {}
+    }
+    let receipt = if let Some(media_send) = prepared_media {
+        match media_send {
+            PreparedMediaSend::Voice { silk, dur_ms } => {
+                state
+                    .wx
+                    .send_voice(&session.wxid, req.wx_id.trim(), &silk, dur_ms, 4)
+                    .await
+            }
+            PreparedMediaSend::Emoji { bytes } => {
+                state
+                    .wx
+                    .send_emoji_bytes(&session.wxid, req.wx_id.trim(), &bytes)
+                    .await
+            }
+            PreparedMediaSend::Image { bytes } => {
+                state
+                    .wx
+                    .send_image(&session.wxid, req.wx_id.trim(), &bytes)
+                    .await
+            }
+            PreparedMediaSend::Video {
+                bytes,
+                thumb,
+                dur_sec,
+            } => {
+                state
+                    .wx
+                    .send_video(&session.wxid, req.wx_id.trim(), &bytes, &thumb, dur_sec)
+                    .await
+            }
+            PreparedMediaSend::File { name, bytes } => {
+                state
+                    .wx
+                    .send_file(&session.wxid, req.wx_id.trim(), &name, bytes)
+                    .await
+            }
         }
     } else if let Some(qid) = quote_msg_id.as_deref() {
         state
             .wx
-            .send_quote_reply(
+            .send_quote_reply_typed(
                 &session.wxid,
                 req.wx_id.trim(),
                 text,
+                quote_msg_type,
                 qid,
                 quote_sender.as_deref().unwrap_or(req.wx_id.trim()),
                 quote_name.as_deref().unwrap_or(""),
@@ -2037,11 +2124,19 @@ async fn handle_message_sync(
     headers: HeaderMap,
     AxumPath(id): AxumPath<i64>,
     Query(auth): Query<TokenOnly>,
-    Json(req): Json<SyncRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
+    let req: SyncRequest = if body.is_empty() {
+        SyncRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "invalidRequest"),
+        }
+    };
     let mut result = sync_message(&state, id, req.confirm).await;
     if result.status().is_success() {
         *result.status_mut() = StatusCode::ACCEPTED;
@@ -2174,8 +2269,18 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
         bridge_core::escape_html(sender),
         bridge_core::escape_html(&body_text)
     );
+    let mut resolved_att = msg.attachment_id.clone();
+    if resolved_att.is_none()
+        && matches!(
+            msg.msg_type.as_deref(),
+            Some("image" | "voice" | "video" | "file" | "audio" | "sticker" | "emoji")
+        )
+        && let Some((fetched, _, _)) = try_download_inbox_media_on_demand(state, &msg).await
+    {
+        resolved_att = Some(fetched);
+    }
     use bridge_core::TelegramDeliveryPayload as Payload;
-    let payload = if let Some(att) = msg.attachment_id.as_deref() {
+    let payload = if let Some(att) = resolved_att.as_deref() {
         use base64::Engine;
         let Some(path) = resolve_media_file(att) else {
             return error(StatusCode::NOT_FOUND, "mediaMissing");
@@ -2208,6 +2313,10 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
                 file_name,
                 data_b64,
                 duration_sec: None,
+                width: None,
+                height: None,
+                thumb_b64: None,
+                cover_b64: None,
             },
             Some("voice") => Payload::Voice {
                 caption_html,
@@ -2516,10 +2625,32 @@ async fn handle_group_members(
         let _ = state.store.upsert_room_members(&fetched).await;
         members = fetched;
     }
+    let remark_map: HashMap<String, (String, bool)> = state
+        .store
+        .list_contacts(None, 10000)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| {
+            (
+                c.wxid,
+                (
+                    clean_name(Some(&c.remark)).unwrap_or_default(),
+                    !c.avatar_url.trim().is_empty(),
+                ),
+            )
+        })
+        .collect();
+    let cached_avatars = state.avatar_urls.read().await;
     if let Some(kw) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let lower = kw.to_ascii_lowercase();
         members.retain(|m| {
+            let remark = remark_map
+                .get(&m.wxid)
+                .map(|(r, _)| r.as_str())
+                .unwrap_or("");
             m.best_name().to_ascii_lowercase().contains(&lower)
+                || remark.to_ascii_lowercase().contains(&lower)
                 || m.wxid.to_ascii_lowercase().contains(&lower)
         });
     }
@@ -2527,23 +2658,31 @@ async fn handle_group_members(
     let page: Vec<Value> = members
         .into_iter()
         .skip(offset)
-        .take(50)
+        .take(100)
         .map(|m| {
             let nick = clean_name(Some(&m.nickname)).unwrap_or_default();
             let disp = clean_name(Some(&m.display_name)).unwrap_or_default();
-            let name = if !disp.is_empty() {
+            let remark = remark_map
+                .get(&m.wxid)
+                .map(|(r, _)| r.as_str())
+                .unwrap_or("");
+            let name = if !remark.is_empty() {
+                remark.to_string()
+            } else if !disp.is_empty() {
                 disp.clone()
             } else if !nick.is_empty() {
                 nick.clone()
             } else {
                 m.wxid.clone()
             };
+            let has_avatar = cached_avatars.contains_key(&m.wxid)
+                || remark_map.get(&m.wxid).is_some_and(|(_, has)| *has);
             json!({
                 "wxId": m.wxid,
                 "name": name,
                 "nickname": nick,
                 "displayName": disp,
-                "hasAvatar": true,
+                "hasAvatar": has_avatar,
             })
         })
         .collect();
@@ -3068,7 +3207,7 @@ async fn handle_telegram_display_patch(
         return resp;
     }
     if state.telegram.is_none() {
-        return Json(json!({ "available": false })).into_response();
+        return error(StatusCode::SERVICE_UNAVAILABLE, "telegramOffline");
     }
     let mode = patch.mode.as_deref().unwrap_or("inherit");
     if !matches!(mode, "inherit" | "auto" | "compatible" | "enhanced") {
@@ -3088,17 +3227,19 @@ async fn handle_telegram_display_patch(
         return error(StatusCode::CONFLICT, "conflict");
     }
     if let Some(cid) = patch.chat_id {
+        if cid == 0 {
+            return error(StatusCode::BAD_REQUEST, "invalidDisplayChatId");
+        }
         if mode == "inherit" {
             policy.chats.remove(&cid.to_string());
         } else {
+            if !policy.chats.contains_key(&cid.to_string()) && policy.chats.len() >= 1000 {
+                return error(StatusCode::BAD_REQUEST, "displayOverridesLimit");
+            }
             policy.chats.insert(cid.to_string(), mode.to_string());
         }
     } else {
-        policy.global = if mode == "inherit" {
-            "auto".into()
-        } else {
-            mode.to_string()
-        };
+        policy.global = mode.to_string();
     }
     policy.revision = uuid::Uuid::new_v4().to_string();
     if let Err(e) = crate::save_display_policy(state.store.as_ref(), &json!(policy)).await {
@@ -3223,7 +3364,7 @@ async fn handle_avatar(
         }
     }
     if let Some(u) = url
-        && let Ok((bytes, ct)) = state.wx.fetch_url_bytes(&u).await
+        && let Ok((bytes, ct)) = fetch_allowed_image_bytes(&u, false).await
         && !bytes.is_empty()
     {
         {
@@ -3231,12 +3372,11 @@ async fn handle_avatar(
             if cache.len() >= 256 {
                 cache.clear();
             }
-            cache.insert(q.wx_id.clone(), (bytes.clone(), ct.clone()));
+            cache.insert(q.wx_id.clone(), (bytes.clone(), ct.to_string()));
         }
         let mut resp = bytes.into_response();
-        if let Ok(hv) = HeaderValue::from_str(&ct) {
-            resp.headers_mut().insert(header::CONTENT_TYPE, hv);
-        }
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
         return resp;
     }
     (
@@ -3453,24 +3593,60 @@ async fn try_download_inbox_media_on_demand(
             let mid_url = extract_xml_attr(&xml, "cdnmidimgurl");
             let hd_len: u64 = extract_xml_attr(&xml, "hdlength").parse().unwrap_or(0);
             let mid_len: u64 = extract_xml_attr(&xml, "length").parse().unwrap_or(0);
+            let tp_url = extract_xml_attr(&xml, "tphdurl");
+            let tp_url = if tp_url.is_empty() {
+                extract_xml_attr(&xml, "tpurl")
+            } else {
+                tp_url
+            };
+            let tp_auth = extract_xml_attr(&xml, "tpauthkey");
             let mut res: anyhow::Result<Vec<u8>> = Err(anyhow::anyhow!("no image source"));
-            if !aes_key.is_empty() && !big_url.is_empty() {
+            if !tp_url.is_empty() {
                 res = state
                     .wx
-                    .cdn_download_media(&session.wxid, 2, &aes_key, &big_url, hd_len.max(mid_len), "")
+                    .download_tp_media(&tp_url, &tp_auth, &aes_key, false)
                     .await;
             }
-            if res.is_err() {
+            if res.is_err() && !aes_key.is_empty() && !big_url.is_empty() {
                 res = state
                     .wx
-                    .download_image(&session.wxid, &msg.wxid, raw_msg_id, hd_len.max(mid_len))
+                    .cdn_download_image(&session.wxid, &aes_key, &big_url)
                     .await;
+                if res.is_err() {
+                    res = state
+                        .wx
+                        .cdn_download_media(&session.wxid, 2, &aes_key, &big_url, hd_len.max(mid_len), "")
+                        .await;
+                }
+            }
+            if res.is_err() {
+                let to_target = if msg.wxid.ends_with("@chatroom") || msg.wxid.ends_with("@im.chatroom") || msg.direction == "outgoing" {
+                    msg.wxid.as_str()
+                } else {
+                    session.wxid.as_str()
+                };
+                res = state
+                    .wx
+                    .download_image(&session.wxid, to_target, raw_msg_id, hd_len.max(mid_len))
+                    .await;
+                if res.is_err() && to_target != msg.wxid.as_str() {
+                    res = state
+                        .wx
+                        .download_image(&session.wxid, &msg.wxid, raw_msg_id, hd_len.max(mid_len))
+                        .await;
+                }
             }
             if res.is_err() && !aes_key.is_empty() && !mid_url.is_empty() {
                 res = state
                     .wx
-                    .cdn_download_media(&session.wxid, 2, &aes_key, &mid_url, mid_len, "")
+                    .cdn_download_image(&session.wxid, &aes_key, &mid_url)
                     .await;
+                if res.is_err() {
+                    res = state
+                        .wx
+                        .cdn_download_media(&session.wxid, 2, &aes_key, &mid_url, mid_len, "")
+                        .await;
+                }
             }
             (res.ok()?, format!("image-{}.jpg", msg.id))
         }
@@ -3486,9 +3662,33 @@ async fn try_download_inbox_media_on_demand(
                 .map(|p| p.cdn_url.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| extract_xml_attr(&xml, "cdnurl"));
+            let encrypt_url = parsed
+                .as_ref()
+                .map(|p| p.encrypt_url.clone())
+                .unwrap_or_default();
+            let aes_key = parsed
+                .as_ref()
+                .map(|p| p.aes_key.clone())
+                .unwrap_or_default();
+            let tp_url = parsed
+                .as_ref()
+                .map(|p| p.tp_url.clone())
+                .unwrap_or_default();
+            let tp_auth = parsed
+                .as_ref()
+                .map(|p| p.auth_key.clone())
+                .unwrap_or_default();
             let bytes = state
                 .wx
-                .download_emoji(&session.wxid, &md5, &cdn_url)
+                .download_emoji_full(
+                    &session.wxid,
+                    &md5,
+                    &cdn_url,
+                    &encrypt_url,
+                    &aes_key,
+                    &tp_url,
+                    &tp_auth,
+                )
                 .await
                 .ok()?;
             (bytes, format!("emoji-{}.gif", msg.id))
@@ -3496,10 +3696,15 @@ async fn try_download_inbox_media_on_demand(
         "voice" => {
             let buf_id = extract_xml_attr(&xml, "bufid");
             let length: u64 = extract_xml_attr(&xml, "length").parse().unwrap_or(0);
-            let from_user = src
-                .get("FromUserName")
-                .and_then(Value::as_str)
+            let from_user = msg
+                .sender_id
+                .as_deref()
                 .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    src.get("FromUserName")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
                 .unwrap_or(&msg.wxid);
             let raw_voice = state
                 .wx
@@ -3513,10 +3718,32 @@ async fn try_download_inbox_media_on_demand(
             let length: u64 = extract_xml_attr(&xml, "length").parse().unwrap_or(0);
             let aes_key = extract_xml_attr(&xml, "aeskey");
             let cdn_url = extract_xml_attr(&xml, "cdnvideourl");
-            let mut res = state
-                .wx
-                .download_video(&session.wxid, &msg.wxid, raw_msg_id, length)
-                .await;
+            let tp_url = extract_xml_attr(&xml, "tpvideourl");
+            let tp_auth = extract_xml_attr(&xml, "tpauthkey");
+            let mut res: anyhow::Result<Vec<u8>> = Err(anyhow::anyhow!("no video source"));
+            if !tp_url.is_empty() {
+                res = state
+                    .wx
+                    .download_tp_media(&tp_url, &tp_auth, &aes_key, false)
+                    .await;
+            }
+            if res.is_err() {
+                let to_target = if msg.wxid.ends_with("@chatroom") || msg.wxid.ends_with("@im.chatroom") || msg.direction == "outgoing" {
+                    msg.wxid.as_str()
+                } else {
+                    session.wxid.as_str()
+                };
+                res = state
+                    .wx
+                    .download_video(&session.wxid, to_target, raw_msg_id, length)
+                    .await;
+                if res.is_err() && to_target != msg.wxid.as_str() {
+                    res = state
+                        .wx
+                        .download_video(&session.wxid, &msg.wxid, raw_msg_id, length)
+                        .await;
+                }
+            }
             if res.is_err() && !aes_key.is_empty() && !cdn_url.is_empty() {
                 res = state
                     .wx
@@ -3530,24 +3757,37 @@ async fn try_download_inbox_media_on_demand(
             if app.total_len > 45 * 1024 * 1024 {
                 return None;
             }
-            let mut res = if !app.attach_id.is_empty() {
-                state
+            let mut res: anyhow::Result<Vec<u8>> = Err(anyhow::anyhow!("no file source"));
+            if !app.tp_url.is_empty() {
+                res = state
                     .wx
-                    .download_file_message(&session.wxid, &app.attach_id, app.total_len)
-                    .await
-            } else {
-                Err(anyhow::anyhow!("missing attach_id"))
-            };
+                    .download_tp_media(&app.tp_url, &app.tp_auth_key, &app.aes_key, false)
+                    .await;
+            }
+            if res.is_err() && (!app.attach_id.is_empty() || msg.remote_id.is_some()) {
+                res = state
+                    .wx
+                    .download_file_v6(
+                        &session.wxid,
+                        &msg.wxid,
+                        raw_msg_id,
+                        msg.remote_id.as_deref().unwrap_or(""),
+                        &xml,
+                        &app.attach_id,
+                        app.total_len,
+                    )
+                    .await;
+            }
             if res.is_err() && !app.aes_key.is_empty() && !app.cdn_attach_url.is_empty() {
                 res = state
                     .wx
                     .cdn_download_media(
                         &session.wxid,
-                        5,
+                        8,
                         &app.aes_key,
                         &app.cdn_attach_url,
                         app.total_len,
-                        "",
+                        &app.md5,
                     )
                     .await;
             }
@@ -3934,12 +4174,11 @@ async fn handle_media_red_packet(
         )
             .into_response();
     };
-    match state.wx.fetch_url_bytes(&cover_url).await {
+    match fetch_allowed_image_bytes(&cover_url, true).await {
         Ok((bytes, ct)) if !bytes.is_empty() => {
             let mut resp = bytes.into_response();
-            if let Ok(hv) = HeaderValue::from_str(&ct) {
-                resp.headers_mut().insert(header::CONTENT_TYPE, hv);
-            }
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
             resp.headers_mut().insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("private, max-age=86400"),
@@ -3971,6 +4210,17 @@ async fn handle_red_packet_info(
         }))
         .into_response();
     };
+    if msg.hidden != 0
+        || msg.revoke_status.as_deref() == Some("revoked")
+        || msg.msg_type.as_deref() != Some("red_packet")
+    {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": "redPacketUnavailable",
+        }))
+        .into_response();
+    }
     let Some(xml) = extract_source_xml(msg.source.as_deref()) else {
         return Json(json!({
             "state": "unavailable",
@@ -3987,15 +4237,32 @@ async fn handle_red_packet_info(
         }))
         .into_response();
     };
-    if rp.native_url.trim().is_empty() || rp.scene_id.trim() == "1005" {
+    let Ok(Some(session)) = state.store.get_session().await else {
         return Json(json!({
             "state": "unavailable",
             "canOpen": false,
-            "reason": "redPacketUnavailable",
+            "reason": "wechatOffline",
+        }))
+        .into_response();
+    };
+    if !rp.send_id.is_empty()
+        && let Ok(Some(saved)) = state
+            .store
+            .get_kv(&format!("rp-state:{}:{}", session.wxid, rp.send_id))
+            .await
+        && let Ok(parsed) = serde_json::from_str::<Value>(&saved)
+    {
+        return Json(parsed).into_response();
+    }
+    if rp.native_url.trim().is_empty() || rp.is_wecom() {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": if rp.is_wecom() { "wecomGroup" } else { "redPacketUnavailable" },
         }))
         .into_response();
     }
-    let token = uuid::Uuid::new_v4().to_string();
+    let token = uuid::Uuid::new_v4().simple().to_string();
     let expires_at = Utc::now().timestamp() + 120;
     state
         .red_packet_confirmations
@@ -4079,6 +4346,13 @@ async fn handle_red_packet_open(
         .into_response();
     };
     let key = format!("packet:{}:{}", session.wxid, rp.send_id);
+    let state_kv_key = format!("rp-state:{}:{}", session.wxid, rp.send_id);
+    if !rp.send_id.is_empty()
+        && let Ok(Some(saved)) = state.store.get_kv(&state_kv_key).await
+        && let Ok(parsed) = serde_json::from_str::<Value>(&saved)
+    {
+        return Json(parsed).into_response();
+    }
     if rp.send_id.is_empty()
         || !matches!(
             state.store.reserve_send(&key, &msg.wxid).await,
@@ -4087,31 +4361,32 @@ async fn handle_red_packet_open(
     {
         return Json(json!({"state":"unknown","canOpen":false})).into_response();
     }
-    let result = match state
+    let payload = match state
         .wx
         .open_hong_bao(&session.wxid, &xml, &msg.wxid, &rp.send_id, &rp.scene_id)
         .await
     {
-        wechat_pad::RedPacketOpenOutcome::Received { amount_fen } => Json(json!({
+        wechat_pad::RedPacketOpenOutcome::Received { amount_fen } => json!({
             "state": "received",
             "canOpen": false,
             "amountFen": amount_fen,
-        }))
-        .into_response(),
-        wechat_pad::RedPacketOpenOutcome::Unavailable { reason } => Json(json!({
+        }),
+        wechat_pad::RedPacketOpenOutcome::Unavailable { reason } => json!({
             "state": "unavailable",
             "canOpen": false,
             "reason": reason,
-        }))
-        .into_response(),
-        wechat_pad::RedPacketOpenOutcome::Unknown => Json(json!({
+        }),
+        wechat_pad::RedPacketOpenOutcome::Unknown => json!({
             "state": "unknown",
             "canOpen": false,
-        }))
-        .into_response(),
+        }),
     };
+    let _ = state
+        .store
+        .set_kv(&state_kv_key, &payload.to_string())
+        .await;
     let _ = state.store.complete_send(&key, "processed").await;
-    result
+    Json(payload).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -4538,30 +4813,136 @@ fn resolve_ai_config_meta(
     (url, key, model, overrides)
 }
 
-async fn resolve_ai_credentials(
+/// Strict SSRF-hardened image fetcher for `/api/avatar` and `/api/media/red-packet/{id}`:
+/// allowlisted Tencent/WeChat hosts only, redirects disabled, 2 MiB size cap, magic-byte MIME detection.
+async fn fetch_allowed_image_bytes(
+    raw_url: &str,
+    red_packet_only: bool,
+) -> Result<(Vec<u8>, &'static str), &'static str> {
+    let parsed = reqwest::Url::parse(raw_url.trim()).map_err(|_| "invalidUrl")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("invalidUrl");
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let allowed = if red_packet_only {
+        host == "wx.gtimg.com"
+            || (host.starts_with("snssvp") && host.ends_with(".video.qq.com"))
+            || host.ends_with(".qpic.cn")
+            || host.ends_with(".gtimg.com")
+    } else {
+        host == "wx.qlogo.cn"
+            || host == "thirdwx.qlogo.cn"
+            || host.ends_with(".qlogo.cn")
+            || host.ends_with(".qpic.cn")
+            || host.ends_with(".weixin.qq.com")
+    };
+    if !allowed {
+        return Err("hostNotAllowed");
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|_| "httpError")?;
+    let resp = client.get(parsed).send().await.map_err(|_| "httpError")?;
+    if !resp.status().is_success() {
+        return Err("httpError");
+    }
+    if resp.content_length().is_some_and(|n| n > 2 * 1024 * 1024) {
+        return Err("tooLarge");
+    }
+    let bytes = resp.bytes().await.map_err(|_| "httpError")?.to_vec();
+    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        return Err("tooLarge");
+    }
+    let ct = if bytes.starts_with(b"\xFF\xD8\xFF") {
+        "image/jpeg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1A\n") {
+        "image/png"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return Err("invalidImage");
+    };
+    Ok((bytes, ct))
+}
+
+fn normalize_ai_endpoints(raw_url: &str) -> Result<(String, String, String), &'static str> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "aiInvalidURL")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("aiInvalidURL");
+    }
+    let origin = parsed.origin().ascii_serialization();
+    let lower = trimmed.to_ascii_lowercase();
+    let (chat_url, models_url) = if lower.ends_with("/chat/completions") {
+        let base = &trimmed[..trimmed.len() - "/chat/completions".len()];
+        (trimmed.to_string(), format!("{base}/models"))
+    } else if lower.ends_with("/models") {
+        let base = &trimmed[..trimmed.len() - "/models".len()];
+        (format!("{base}/chat/completions"), trimmed.to_string())
+    } else {
+        (format!("{trimmed}/chat/completions"), format!("{trimmed}/models"))
+    };
+    Ok((chat_url, models_url, origin))
+}
+
+async fn resolve_ai_credentials_checked(
     state: &WebUiState,
     override_url: Option<&str>,
     override_model: Option<&str>,
-) -> (String, String, String) {
+) -> Result<(String, String, String), (StatusCode, &'static str)> {
     let env = crate::v6_environment(state.store.as_ref())
         .await
         .unwrap_or_default();
     let get = |key: &str| {
         crate::compat::read_env(key).or_else(|| env.get(key).filter(|v| !v.is_empty()).cloned())
     };
-    let url = override_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let saved_url = get("AI_API_URL").unwrap_or_default();
+    let saved_key = get("AI_API_KEY").unwrap_or_default();
+    let requested_override = override_url.map(str::trim).filter(|s| !s.is_empty());
+    let effective_url = requested_override
         .map(String::from)
-        .or_else(|| get("AI_API_URL"))
-        .unwrap_or_default();
+        .unwrap_or_else(|| saved_url.clone());
+    if let Some(ov) = requested_override
+        && !saved_key.is_empty()
+    {
+        let ov_origin = normalize_ai_endpoints(ov)
+            .map(|(_, _, o)| o)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let saved_origin = normalize_ai_endpoints(&saved_url).map(|(_, _, o)| o).ok();
+        if saved_origin.as_deref() != Some(ov_origin.as_str()) {
+            return Err((StatusCode::BAD_REQUEST, "aiKeyForNewProvider"));
+        }
+    }
     let model = override_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| get("AI_MODEL"))
         .unwrap_or_else(|| "gpt-4o-mini".into());
-    (url, get("AI_API_KEY").unwrap_or_default(), model)
+    Ok((effective_url, saved_key, model))
+}
+
+async fn resolve_ai_credentials(
+    state: &WebUiState,
+    override_url: Option<&str>,
+    override_model: Option<&str>,
+) -> (String, String, String) {
+    resolve_ai_credentials_checked(state, override_url, override_model)
+        .await
+        .unwrap_or_default()
 }
 
 async fn handle_ai_reply(
@@ -4589,7 +4970,7 @@ async fn handle_ai_reply(
         .flatten()
         .unwrap_or_default()
         .ai_context_limit
-        .clamp(1, 100);
+        .clamp(1, 200);
     let recent = state
         .store
         .list_inbox_messages(&req.wx_id, None, i64::from(limit))
@@ -4613,9 +4994,12 @@ async fn handle_ai_reply(
         format!("{}\n\n聊天记录：\n{history}", req.prompt.trim())
     };
 
-    let endpoint = format!("{}/chat/completions", api_url.trim_end_matches('/'));
+    let Ok((endpoint, _, _)) = normalize_ai_endpoints(&api_url) else {
+        return error(StatusCode::BAD_REQUEST, "aiInvalidURL");
+    };
     let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(60))
         .build()
     {
         Ok(c) => c,
@@ -4666,16 +5050,21 @@ async fn handle_ai_models(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let (api_url, api_key, _) = resolve_ai_credentials(&state, req.url.as_deref(), None).await;
-    if !(api_url.starts_with("http://") || api_url.starts_with("https://")) {
+    let (api_url, api_key, _) =
+        match resolve_ai_credentials_checked(&state, req.url.as_deref(), None).await {
+            Ok(v) => v,
+            Err((status, code)) => return error(status, code),
+        };
+    let Ok((_, endpoint, _)) = normalize_ai_endpoints(&api_url) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "aiInvalidURL" })),
         )
             .into_response();
-    }
+    };
     let started = std::time::Instant::now();
     let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(20))
         .build()
     {
@@ -4688,7 +5077,6 @@ async fn handle_ai_models(
                 .into_response();
         }
     };
-    let endpoint = format!("{}/models", api_url.trim_end_matches('/'));
     let mut builder = client.get(&endpoint);
     if !api_key.is_empty() {
         builder = builder.bearer_auth(&api_key);
@@ -4739,7 +5127,11 @@ async fn handle_ai_models(
         )
             .into_response();
     };
-    let Some(arr) = body.get("data").and_then(Value::as_array) else {
+    let Some(arr) = body
+        .get("data")
+        .or_else(|| body.get("models"))
+        .and_then(Value::as_array)
+    else {
         return (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": "aiInvalidModels" })),
@@ -4748,7 +5140,13 @@ async fn handle_ai_models(
     };
     let mut models: Vec<String> = arr
         .iter()
-        .filter_map(|item| item.get("id").and_then(Value::as_str).map(String::from))
+        .filter_map(|item| {
+            item.get("id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| item.as_str())
+                .map(String::from)
+        })
         .collect();
     models.sort();
     models.dedup();
@@ -4769,14 +5167,18 @@ async fn handle_ai_test(
         return resp;
     }
     let (api_url, api_key, model) =
-        resolve_ai_credentials(&state, req.url.as_deref(), req.model.as_deref()).await;
-    if !(api_url.starts_with("http://") || api_url.starts_with("https://")) {
+        match resolve_ai_credentials_checked(&state, req.url.as_deref(), req.model.as_deref()).await
+        {
+            Ok(v) => v,
+            Err((status, code)) => return error(status, code),
+        };
+    let Ok((endpoint, _, _)) = normalize_ai_endpoints(&api_url) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "aiInvalidURL" })),
         )
             .into_response();
-    }
+    };
     if model.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -4786,6 +5188,7 @@ async fn handle_ai_test(
     }
     let started = std::time::Instant::now();
     let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(25))
         .build()
     {
@@ -4798,18 +5201,25 @@ async fn handle_ai_test(
                 .into_response();
         }
     };
-    let endpoint = format!("{}/chat/completions", api_url.trim_end_matches('/'));
-    let mut builder = client.post(&endpoint).json(&json!({
-        "model": model,
-        "max_tokens": 16,
-        "messages": [
-            { "role": "user", "content": "Reply with OK." }
-        ]
-    }));
-    if !api_key.is_empty() {
-        builder = builder.bearer_auth(&api_key);
-    }
-    let resp = match builder.send().await {
+    let send_test = |use_completion_tokens: bool| {
+        let mut payload = json!({
+            "model": model,
+            "messages": [
+                { "role": "user", "content": "Reply with OK." }
+            ]
+        });
+        if use_completion_tokens {
+            payload["max_completion_tokens"] = json!(16);
+        } else {
+            payload["max_tokens"] = json!(16);
+        }
+        let mut b = client.post(&endpoint).json(&payload);
+        if !api_key.is_empty() {
+            b = b.bearer_auth(&api_key);
+        }
+        b
+    };
+    let mut resp = match send_test(false).send().await {
         Ok(r) => r,
         Err(_) => {
             return (
@@ -4819,6 +5229,29 @@ async fn handle_ai_test(
                 .into_response();
         }
     };
+    if resp.status().as_u16() == 400 {
+        let body_txt = resp.text().await.unwrap_or_default();
+        if body_txt.to_ascii_lowercase().contains("max_tokens")
+            || body_txt.to_ascii_lowercase().contains("max_completion_tokens")
+        {
+            resp = match send_test(true).send().await {
+                Ok(r) => r,
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": "aiConnectionFailed" })),
+                    )
+                        .into_response();
+                }
+            };
+        } else {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "aiRequestRejected" })),
+            )
+                .into_response();
+        }
+    }
     let code = resp.status().as_u16();
     if code == 401 || code == 403 {
         return (
@@ -4986,9 +5419,8 @@ async fn handle_automation_post(
             if let Err(e) = state.store.set_app_setting("automations", &raw).await {
                 return internal_err(e);
             }
-            state
-                .automation
-                .write_mirror_file(std::path::Path::new("storage/automations.json"));
+            let mirror = crate::automations_mirror_path();
+            state.automation.write_mirror_file(&mirror);
         }
         Err(e) => return internal_err(e),
     }
@@ -5038,7 +5470,7 @@ async fn handle_automation_generate(
         return resp;
     }
     let requirement = req.requirement.trim();
-    if requirement.is_empty() {
+    if requirement.is_empty() || requirement.chars().count() > 4000 {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "requirementRequired" })),
@@ -5053,9 +5485,13 @@ async fn handle_automation_generate(
         )
             .into_response();
     }
-    let endpoint = format!("{}/chat/completions", api_url.trim_end_matches('/'));
+    let Ok((endpoint, _, _)) = normalize_ai_endpoints(&api_url) else {
+        return error(StatusCode::BAD_REQUEST, "aiInvalidURL");
+    };
+    let started = std::time::Instant::now();
     let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(45))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(60))
         .build()
     {
         Ok(c) => c,
@@ -5075,8 +5511,17 @@ async fn handle_automation_generate(
         .await
     {
         Ok(r) => r,
-        Err(e) => return internal_err(e.into()),
+        Err(_) => return error(StatusCode::BAD_GATEWAY, "aiConnectionFailed"),
     };
+    if !resp.status().is_success() {
+        let code = match resp.status().as_u16() {
+            401 | 403 => "aiUnauthorized",
+            404 => "aiEndpointMissing",
+            429 => "aiRateLimited",
+            _ => "aiRequestRejected",
+        };
+        return error(StatusCode::BAD_GATEWAY, code);
+    }
     match resp.json::<Value>().await {
         Ok(v) => {
             let raw = v
@@ -5084,15 +5529,24 @@ async fn handle_automation_generate(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            let stripped = raw
+            let without_open = raw
                 .strip_prefix("```javascript")
                 .or_else(|| raw.strip_prefix("```js"))
                 .or_else(|| raw.strip_prefix("```"))
-                .unwrap_or(raw)
+                .unwrap_or(raw);
+            let stripped = without_open
                 .strip_suffix("```")
-                .unwrap_or(raw)
+                .unwrap_or(without_open)
                 .trim();
-            Json(json!({ "source": stripped })).into_response()
+            if stripped.len() > 20 * 1024 {
+                return error(StatusCode::BAD_GATEWAY, "scriptTooLarge");
+            }
+            Json(json!({
+                "source": stripped,
+                "model": model,
+                "elapsedMs": started.elapsed().as_millis() as u64,
+            }))
+            .into_response()
         }
         Err(e) => internal_err(e.into()),
     }
@@ -5106,6 +5560,15 @@ async fn handle_automation_put(
 ) -> Response {
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
+    }
+    if let Some(rev) = body.get("revision").and_then(|v| {
+        v.as_str()
+            .map(|s| s.trim().to_string())
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+    }) && !rev.is_empty()
+        && rev != state.automation.revision()
+    {
+        return error(StatusCode::CONFLICT, "conflict");
     }
     let raw = match serde_json::to_string(&body) {
         Ok(s) => s,
@@ -5124,9 +5587,8 @@ async fn handle_automation_put(
     if let Err(e) = state.store.set_app_setting("automations", &raw).await {
         return internal_err(e);
     }
-    state
-        .automation
-        .write_mirror_file(std::path::Path::new("storage/automations.json"));
+    let mirror = crate::automations_mirror_path();
+    state.automation.write_mirror_file(&mirror);
     Json(json!({ "ok": true, "count": count })).into_response()
 }
 

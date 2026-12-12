@@ -373,7 +373,17 @@ pub fn render_record_rich_html(
 
     let _multi_speaker = header.speaker_index.len() > 1;
 
+    const MAX_RICH_ROWS: usize = 150;
+    const MAX_RICH_CHARS: usize = 30_000;
+    let mut rendered_chars = 0usize;
+    let mut truncated_rest = 0usize;
+
     for (idx, entry) in record.entries.iter().enumerate() {
+        if idx >= MAX_RICH_ROWS || rendered_chars >= MAX_RICH_CHARS {
+            truncated_rest = record.entries.len().saturating_sub(idx);
+            break;
+        }
+        rendered_chars += entry.body_html.len() + entry.sender_name.len() + 32;
         let same_day = !entry.day.is_empty() && idx > 0 && entry.day == prev_day;
         let same_turn = !entry.sender_key.is_empty()
             && same_day
@@ -439,6 +449,11 @@ pub fn render_record_rich_html(
 
     flush_lines(&mut pending_lines, &mut body_blocks);
     flush_photos(&mut pending_photos, &mut body_blocks);
+    if truncated_rest > 0 {
+        body_blocks.push(format!(
+            "<footer>… 其余 {truncated_rest} 条已省略</footer>"
+        ));
+    }
 
     let total_chars: usize = record.entries.iter().map(|e| e.body_html.len()).sum();
     if record.entries.len() > COLLAPSE_ROW_THRESHOLD || total_chars > COLLAPSE_CHAR_THRESHOLD {
@@ -477,7 +492,17 @@ pub fn render_record_compat_html(record: &ChatRecord) -> String {
     let mut prev_speaker_name = String::new();
     let mut just_inserted_day = false;
 
+    const MAX_RICH_ROWS: usize = 150;
+    const MAX_RICH_CHARS: usize = 30_000;
+    let mut rendered_chars = 0usize;
+    let mut truncated_rest = 0usize;
+
     for (idx, entry) in record.entries.iter().enumerate() {
+        if idx >= MAX_RICH_ROWS || rendered_chars >= MAX_RICH_CHARS {
+            truncated_rest = record.entries.len().saturating_sub(idx);
+            break;
+        }
+        rendered_chars += entry.body_html.len() + entry.sender_name.len() + 32;
         let same_day = !entry.day.is_empty() && idx > 0 && entry.day == prev_day;
         let same_turn = !entry.sender_key.is_empty()
             && same_day
@@ -527,6 +552,10 @@ pub fn render_record_compat_html(record: &ChatRecord) -> String {
         prev_time = entry.time.clone();
         prev_speaker_key = entry.sender_key.clone();
         prev_speaker_name = entry.sender_name.clone();
+    }
+
+    if truncated_rest > 0 {
+        lines.push(format!("<i>… 其余 {truncated_rest} 条已省略</i>"));
     }
 
     let inner = strip_blockquote_tags(&lines.join("\n"));
@@ -731,6 +760,7 @@ mod tests {
                 sample_entry(6, "李四", "2026/12/02", "09:12", "10点见"),
             ],
             attachments: vec![],
+            nested_records: vec![],
         };
 
         let embedded: HashSet<String> = ["3".into(), "4".into()].into_iter().collect();
@@ -751,6 +781,7 @@ mod tests {
             title: None,
             entries,
             attachments: vec![],
+            nested_records: vec![],
         };
         let html = render_record_rich_html(&record, &HashSet::new(), None);
         assert!(html.contains("<h4>聊天记录</h4>"));
@@ -768,6 +799,7 @@ mod tests {
                 sample_entry(3, "B", "2026/12/03", "09:11", "收到"),
             ],
             attachments: vec![],
+            nested_records: vec![],
         };
         let compat = render_record_compat_html(&record);
         assert!(compat.starts_with("<blockquote expandable><b>测试群</b>"));

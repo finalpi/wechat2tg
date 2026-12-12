@@ -266,7 +266,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
         invalidTemplate: '模板最长 4000 个字符。',
         missingMessageBody: '正文格式中需要保留 #[body]，否则消息正文会丢失。',
         envOverridden: '该设置已被环境变量覆盖。',
-        invalidContextLimit: 'AI 上下文条数应为 1 到 100 之间的整数。',
+        invalidContextLimit: 'AI 上下文条数应为 1 到 200 之间的整数。',
       }
       setConflict(isConflict)
       if (savedParts) setToast('部分配置已保存，其余输入已保留。')

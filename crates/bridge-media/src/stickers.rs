@@ -29,16 +29,17 @@ fn render_tgs(raw: &[u8], path: &Path) -> Result<(u32, u32)> {
         bail!("oversize TGS data");
     }
     let anim = Animation::from_json_str(&json)?;
-    let secs = (anim.out_point - anim.in_point) / anim.frame_rate;
+    let raw_secs = (anim.out_point - anim.in_point) / anim.frame_rate;
     if !(1..=1024).contains(&anim.width)
         || !(1..=1024).contains(&anim.height)
         || !(1.0..=120.0).contains(&anim.frame_rate)
-        || !(0.0..=6.0).contains(&secs)
-        || secs <= 0.0
+        || raw_secs <= 0.0
+        || raw_secs > 30.0
         || anim.layers.len() > 512
     {
         bail!("invalid TGS dimensions, duration or layer count");
     }
+    let secs = raw_secs.min(6.0);
     let renderer = Renderer::default();
     let prepared = renderer.prepare(&anim)?;
     let mut config = RenderConfig::default();
@@ -65,7 +66,7 @@ fn render_tgs(raw: &[u8], path: &Path) -> Result<(u32, u32)> {
     Ok(size)
 }
 
-fn render_webp(raw: &[u8], path: &Path) -> Result<(u32, u32)> {
+fn render_webp(raw: &[u8], path: &Path) -> Result<((u32, u32), bool)> {
     use image::{AnimationDecoder, ImageDecoder, codecs::webp::WebPDecoder};
     let decoder = WebPDecoder::new(std::io::Cursor::new(raw))?;
     let (w, h) = decoder.dimensions();
@@ -78,7 +79,7 @@ fn render_webp(raw: &[u8], path: &Path) -> Result<(u32, u32)> {
             .thumbnail(320, 320)
             .into_rgba8();
         output.write_all(img.as_raw())?;
-        return Ok(img.dimensions());
+        return Ok((img.dimensions(), true));
     }
     let mut count = 0;
     let mut elapsed = 0.0_f64;
@@ -105,7 +106,7 @@ fn render_webp(raw: &[u8], path: &Path) -> Result<(u32, u32)> {
     if count == 0 {
         bail!("empty WebP sticker");
     }
-    Ok(size)
+    Ok((size, false))
 }
 
 impl MediaConverter {
@@ -119,24 +120,25 @@ impl MediaConverter {
         let job = Job(temp_job_dir()?);
         let input = job.0.join(format!("sticker.{ext}"));
         let output = job.0.join("result.gif");
-        let size = if matches!(ext.as_str(), "tgs" | "webp") {
+        let (size, is_static) = if matches!(ext.as_str(), "tgs" | "webp") {
             let path = input.clone();
             let data = raw.to_owned();
             let tgs = ext == "tgs";
-            let (w, h) = tokio::task::spawn_blocking(move || {
+            let ((w, h), static_img) = tokio::task::spawn_blocking(move || {
                 if tgs {
-                    render_tgs(&data, &path)
+                    render_tgs(&data, &path).map(|s| (s, false))
                 } else {
                     render_webp(&data, &path)
                 }
             })
             .await??;
-            Some(format!("{w}x{h}"))
+            (Some(format!("{w}x{h}")), static_img)
         } else {
             tokio::fs::write(&input, raw).await?;
-            None
+            (None, false)
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let mut force_vp9 = ext == "webm";
         for (width, fps, colors) in [
             (320, 20, 192),
             (256, 15, 128),
@@ -144,43 +146,53 @@ impl MediaConverter {
             (144, 10, 64),
             (96, 6, 32),
         ] {
-            let mut cmd = Command::new(&self.ffmpeg_bin);
-            cmd.kill_on_drop(true).args([
-                "-nostdin",
-                "-y",
-                "-loglevel",
-                "error",
-                "-threads",
-                "2",
-                "-filter_threads",
-                "1",
-                "-protocol_whitelist",
-                "file",
-            ]);
-            if let Some(size) = &size {
-                cmd.args([
-                    "-f",
-                    "rawvideo",
-                    "-pixel_format",
-                    "rgba",
-                    "-video_size",
-                    size,
-                    "-framerate",
-                    &FRAMERATE.to_string(),
-                ]);
-            } else if ext == "webm" {
-                cmd.args(["-c:v", "libvpx-vp9"]);
-            }
+            let stats_mode = if is_static { "full" } else { "diff" };
             let filter = format!(
-                "fps={fps},scale={width}:{width}:force_original_aspect_ratio=decrease:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors={colors}:stats_mode=diff:reserve_transparent=1:transparency_color=ffffff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle:alpha_threshold=128"
+                "fps={fps},scale={width}:{width}:force_original_aspect_ratio=decrease:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors={colors}:stats_mode={stats_mode}:reserve_transparent=1:transparency_color=ffffff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle:alpha_threshold=128"
             );
-            cmd.args(["-t", "10", "-i"])
-                .arg(&input)
-                .args(["-an", "-vf", &filter, "-loop", "0"])
-                .arg(&output);
-            let status = tokio::time::timeout_at(deadline, cmd.status())
+            let run_pass = |use_vp9: bool| {
+                let mut cmd = Command::new(&self.ffmpeg_bin);
+                cmd.kill_on_drop(true).args([
+                    "-nostdin",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-threads",
+                    "2",
+                    "-filter_threads",
+                    "1",
+                    "-protocol_whitelist",
+                    "file",
+                ]);
+                if let Some(size) = &size {
+                    cmd.args([
+                        "-f",
+                        "rawvideo",
+                        "-pixel_format",
+                        "rgba",
+                        "-video_size",
+                        size,
+                        "-framerate",
+                        &FRAMERATE.to_string(),
+                    ]);
+                } else if use_vp9 {
+                    cmd.args(["-c:v", "libvpx-vp9"]);
+                }
+                cmd.args(["-t", "10", "-i"])
+                    .arg(&input)
+                    .args(["-an", "-vf", &filter, "-loop", "0"])
+                    .arg(&output);
+                cmd
+            };
+            let mut status = tokio::time::timeout_at(deadline, run_pass(force_vp9).status())
                 .await
                 .context("sticker conversion timed out")??;
+            if !status.success() && force_vp9 {
+                force_vp9 = false;
+                status = tokio::time::timeout_at(deadline, run_pass(false).status())
+                    .await
+                    .context("sticker conversion timed out")??;
+            }
             if !status.success() {
                 bail!("ffmpeg sticker conversion failed: {status}");
             }

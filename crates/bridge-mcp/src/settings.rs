@@ -65,6 +65,28 @@ impl McpSettings {
                 .unwrap_or_default(),
         })
     }
+    /// Reads saved MCP settings; when `auto_init` is true (production WebUI/bridge mode) and no
+    /// tokens exist yet on a fresh install, generates and persists distinct 32-hex `write`/`read`
+    /// tokens matching `v6/src/mcp/settings.ts:17-27`.
+    pub async fn read_or_init(store: &dyn BridgeStore, auto_init: bool) -> Result<Self> {
+        let mut settings = Self::read(store).await?;
+        if auto_init && (settings.write.is_empty() || settings.read.is_empty()) {
+            if settings.write.is_empty() {
+                settings.write = generate_hex_token_32();
+            }
+            if settings.read.is_empty() || settings.read == settings.write {
+                settings.read = generate_hex_token_32();
+                while settings.read == settings.write {
+                    settings.read = generate_hex_token_32();
+                }
+            }
+            if let Ok(encoded) = serde_json::to_string(&settings) {
+                let _ = store.set_app_setting("mcp", &encoded).await;
+            }
+        }
+        Ok(settings)
+    }
+
     pub fn effective(&self) -> Self {
         Self {
             enabled: from_env("MCP_ENABLED")
@@ -81,4 +103,24 @@ impl McpSettings {
             && (self.write.is_empty() || valid_token(&self.write))
             && (self.read.is_empty() || self.write != self.read)
     }
+}
+
+fn generate_hex_token_32() -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut bytes).is_ok()
+        {
+            return bytes.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let s1 = RandomState::new().build_hasher().finish().to_le_bytes();
+    let s2 = RandomState::new().build_hasher().finish().to_le_bytes();
+    bytes[..8].copy_from_slice(&s1);
+    bytes[8..].copy_from_slice(&s2);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
