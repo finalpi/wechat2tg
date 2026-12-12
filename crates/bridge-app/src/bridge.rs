@@ -70,7 +70,7 @@ pub struct Bridge {
     pub(crate) interactions: Mutex<InteractionStore>,
     active_wxid: RwLock<Option<String>>,
     recent_ids: Mutex<(HashSet<String>, VecDeque<String>)>,
-    pub(crate) group_create_lock: Mutex<()>,
+    pub(crate) group_create_lock: RwLock<()>,
     classifier_state: Mutex<AccountClassifierState>,
     directory_backfill_lock: Mutex<()>,
     pub(crate) started_at: i64,
@@ -108,7 +108,7 @@ impl Bridge {
             interactions: Mutex::new(InteractionStore::default()),
             active_wxid: RwLock::new(None),
             recent_ids: Mutex::new((HashSet::new(), VecDeque::new())),
-            group_create_lock: Mutex::new(()),
+            group_create_lock: RwLock::new(()),
             classifier_state: Mutex::new(AccountClassifierState::default()),
             directory_backfill_lock: Mutex::new(()),
             started_at: Utc::now().timestamp(),
@@ -1317,11 +1317,54 @@ impl Bridge {
                         }
                     })
                     .collect();
-                TelegramDeliveryPayload::HtmlText {
-                    html: with_prefix(&lines.join("\n")),
-                    buttons: Vec::new(),
-                    enable_link_preview: true,
-                    raw_wechat_content: true,
+                let compat_html = with_prefix(&lines.join("\n"));
+                let mut rich = Vec::new();
+                let mut inline_photos = Vec::new();
+                if self.cfg.rich_messages_enabled
+                    && !self.compatible_display(binding.tg_chat_id).await
+                {
+                    if !prefix.is_empty() {
+                        rich.push(format!("<p>{prefix}</p>"));
+                    }
+                    let mut pending = tokio::task::JoinSet::new();
+                    for (idx, article) in articles.iter().take(6).enumerate() {
+                        let url = article.cover_url.clone();
+                        pending.spawn(async move { (idx, crate::channels::cover(&url).await) });
+                    }
+                    while let Some(result) = pending.join_next().await {
+                        let Ok((idx, Some(bytes))) = result else {
+                            continue;
+                        };
+                        inline_photos.push(InlinePhotoPayload {
+                            id: idx.to_string(),
+                            file_name: format!("cover-{idx}.jpg"),
+                            data_b64: B64.encode(bytes),
+                        });
+                    }
+                    for (idx, (article, line)) in articles.iter().zip(&lines).enumerate() {
+                        if inline_photos.iter().any(|p| p.id == idx.to_string()) {
+                            rich.push(format!(r#"<img src="tg://photo?id=img_{idx}"/>"#));
+                        }
+                        rich.push(format!("<h4>{line}</h4>"));
+                        if !article.digest.is_empty() {
+                            rich.push(format!("<p>{}</p>", escape_html(&article.digest)));
+                        }
+                    }
+                }
+                if !inline_photos.is_empty() {
+                    TelegramDeliveryPayload::RichRecord {
+                        rich_html: rich.join("\n"),
+                        compat_html,
+                        inline_photos,
+                        buttons: Vec::new(),
+                    }
+                } else {
+                    TelegramDeliveryPayload::HtmlText {
+                        html: compat_html,
+                        buttons: Vec::new(),
+                        enable_link_preview: true,
+                        raw_wechat_content: true,
+                    }
                 }
             }
             MessageContent::MiniApp {
@@ -2086,7 +2129,10 @@ impl Bridge {
         official: Option<bool>,
         rt_cfg: &BotRuntimeConfig,
     ) -> Result<Option<Binding>> {
-        let _guard = self.group_create_lock.lock().await;
+        if let Some(b) = self.store.get_binding_by_wxid(&msg.conversation_id).await? {
+            return Ok(Some(b));
+        }
+        let _guard = self.group_create_lock.write().await;
         if let Some(b) = self.store.get_binding_by_wxid(&msg.conversation_id).await? {
             // Existing destinations only move on an explicit /fold or /popout.
             return Ok(Some(b));
@@ -2242,12 +2288,14 @@ impl Bridge {
                     updated.updated_at = Utc::now().timestamp();
                     let _ = self.store.update_binding(&updated).await;
                     if rt_cfg.delete_title_notices {
-                        for nid in notice_ids {
-                            let _ = self
-                                .tg
-                                .delete_message(binding.tg_chat_id, i64::from(nid))
-                                .await;
-                        }
+                        crate::notices::cleanup(
+                            self.store.as_ref(),
+                            &self.tg,
+                            binding,
+                            true,
+                            &notice_ids,
+                        )
+                        .await;
                     }
                 }
                 Err(err) => {
@@ -2301,12 +2349,14 @@ impl Bridge {
                                 let _ = self.store.update_binding(&updated).await;
                             }
                             if binding.is_room || rt_cfg.delete_avatar_notices {
-                                for nid in notice_ids {
-                                    let _ = self
-                                        .tg
-                                        .delete_message(binding.tg_chat_id, i64::from(nid))
-                                        .await;
-                                }
+                                crate::notices::cleanup(
+                                    self.store.as_ref(),
+                                    &self.tg,
+                                    binding,
+                                    false,
+                                    &notice_ids,
+                                )
+                                .await;
                             }
                         }
                         Err(err) => {
@@ -2320,9 +2370,11 @@ impl Bridge {
     }
 
     async fn unarchive_if_needed(&self, b: &Binding) {
-        if b.tg_topic_id.is_none()
-            && self.runtime_cfg.read().await.auto_archive
-            && self.archived.lock().await.remove(&b.tg_chat_id)
+        if b.tg_topic_id.is_some() || !self.runtime_cfg.read().await.auto_archive {
+            return;
+        }
+        let was_archived = self.archived.lock().await.remove(&b.tg_chat_id);
+        if was_archived
             && let Some(user) = &self.user_mtproto
             && user.archive_chats(&[b.tg_chat_id], false).await.is_err()
         {
@@ -2456,9 +2508,8 @@ impl Bridge {
                         let _ = store.update_binding(&binding).await;
                     }
                     if delete_notices {
-                        for nid in notice_ids {
-                            let _ = tg.delete_message(binding.tg_chat_id, i64::from(nid)).await;
-                        }
+                        crate::notices::cleanup(store.as_ref(), &tg, &binding, false, &notice_ids)
+                            .await;
                     }
                 }
                 Err(err) => {
@@ -2529,9 +2580,18 @@ impl Bridge {
     }
 
     /// Processes due outbox items with persistent retry & backoff.
-    pub async fn drain_outbox_once(&self) {
+    pub async fn drain_outbox_once(self: &Arc<Self>, pool: &mut tokio::task::JoinSet<()>) {
+        while let Some(result) = pool.try_join_next() {
+            if let Err(e) = result {
+                error!(%e,"delivery worker failed");
+            }
+        }
+        let available = 8usize.saturating_sub(pool.len());
+        if available == 0 {
+            return;
+        }
         let now = Utc::now().timestamp();
-        let items = match self.store.claim_due_outbox(now, 10).await {
+        let items = match self.store.claim_due_outbox(now, available as i64).await {
             Ok(list) => list,
             Err(err) => {
                 error!(%err, "failed to claim due outbox items");
@@ -2539,36 +2599,41 @@ impl Bridge {
             }
         };
         for item in items {
-            if let Err(err) = self.deliver_outbox_item(&item).await {
-                crate::notify::telegram_delivery(false);
-                let err_msg = err.to_string();
-                if err.is_retryable() && item.attempts < MAX_OUTBOX_ATTEMPTS {
-                    let delay = err.retry_delay_secs(item.attempts) as i64;
-                    warn!(outbox_id = item.id, attempts = item.attempts, delay, err = %err_msg, "retrying outbox delivery");
-                    let _ = self
-                        .store
-                        .mark_outbox_retry(item.id, Utc::now().timestamp() + delay, &err_msg)
-                        .await;
-                } else {
-                    error!(outbox_id = item.id, attempts = item.attempts, err = %err_msg, "outbox delivery permanently failed");
-                    if self
-                        .store
-                        .mark_outbox_failed(item.id, &err_msg)
-                        .await
-                        .is_ok()
-                        && let Ok(TelegramDeliveryPayload::SpoolDocument { spool_id, .. }) =
-                            serde_json::from_str(&item.payload_json)
-                        && let Ok(path) = spool_path(&spool_id)
-                    {
-                        let _ = tokio::fs::remove_file(path).await;
-                    }
+            let bridge = Arc::clone(self);
+            pool.spawn(async move { bridge.send_claimed(item).await });
+        }
+    }
+
+    async fn send_claimed(&self, item: OutboxItem) {
+        if let Err(err) = self.deliver_outbox_item(&item).await {
+            crate::notify::telegram_delivery(false);
+            let err_msg = err.to_string();
+            if err.is_retryable() && item.attempts < MAX_OUTBOX_ATTEMPTS {
+                let delay = err.retry_delay_secs(item.attempts) as i64;
+                warn!(outbox_id = item.id, attempts = item.attempts, delay, err = %err_msg, "retrying outbox delivery");
+                let _ = self
+                    .store
+                    .mark_outbox_retry(item.id, Utc::now().timestamp() + delay, &err_msg)
+                    .await;
+            } else {
+                error!(outbox_id = item.id, attempts = item.attempts, err = %err_msg, "outbox delivery permanently failed");
+                if self
+                    .store
+                    .mark_outbox_failed(item.id, &err_msg)
+                    .await
+                    .is_ok()
+                    && let Ok(TelegramDeliveryPayload::SpoolDocument { spool_id, .. }) =
+                        serde_json::from_str(&item.payload_json)
+                    && let Ok(path) = spool_path(&spool_id)
+                {
+                    let _ = tokio::fs::remove_file(path).await;
                 }
             }
         }
     }
 
     async fn deliver_outbox_item(&self, item: &OutboxItem) -> Result<(), TelegramError> {
-        let _route = self.group_create_lock.lock().await;
+        let _route = self.group_create_lock.read().await;
         let current = self
             .store
             .get_binding_by_tg(item.tg_chat_id, item.tg_topic_id)
@@ -2711,7 +2776,10 @@ impl Bridge {
                         .await
                     {
                         Ok(m) => m,
-                        Err(TelegramError::RichUnsupported { .. }) => {
+                        Err(
+                            TelegramError::RichUnsupported { .. }
+                            | TelegramError::Api { code: 400, .. },
+                        ) => {
                             let mut last = None;
                             for chunk in split_telegram_html(&rendered_compat, 4096) {
                                 let sent = match self
@@ -4601,7 +4669,7 @@ impl Bridge {
                         .await;
                     return;
                 };
-                let _guard = self.group_create_lock.lock().await;
+                let _guard = self.group_create_lock.write().await;
                 let Some(m) = msg else { return };
                 if !matches!(self.store.get_binding_by_tg(m.chat.id,m.message_thread_id).await, Ok(Some(b)) if b.is_room && b.wxid==room_wxid)
                 {
@@ -6104,7 +6172,7 @@ impl Bridge {
                     if arg.is_empty() {
                         "用法：<code>/createtggroup wxid_xxx</code> 或 <code>/createtggroup 123@chatroom</code>".into()
                     } else {
-                        let _guard = self.group_create_lock.lock().await;
+                        let _guard = self.group_create_lock.write().await;
                         if !matches!(self.store.get_binding_by_wxid(arg).await, Ok(None)) {
                             let _ = self
                                 .tg
@@ -6389,7 +6457,7 @@ impl Bridge {
                 return;
             }
             "/bind" => {
-                let _guard = self.group_create_lock.lock().await;
+                let _guard = self.group_create_lock.write().await;
                 if msg.chat.id >= 0
                     || (msg.chat.is_forum == Some(true) && msg.message_thread_id.is_none())
                 {

@@ -114,6 +114,8 @@ CREATE TABLE IF NOT EXISTS rs_outbox (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_rs_pending_route ON rs_outbox(tg_chat_id,COALESCE(tg_topic_id,0),id)
+ WHERE status IN ('pending','sending');
 CREATE INDEX IF NOT EXISTS idx_rs_outbox_due ON rs_outbox (status, next_retry_at, id);
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -868,8 +870,13 @@ impl BridgeStore for SqliteStore {
         let rows = sqlx::query(
             "SELECT id, dedup_key, wx_msg_id, wx_conversation_id, tg_chat_id, tg_topic_id, reply_to_tg_msg_id,
                     payload_json, status, attempts, next_retry_at, last_error, created_at, updated_at
-             FROM rs_outbox
-             WHERE status = 'pending' AND next_retry_at <= ?
+             FROM rs_outbox candidate
+             WHERE status='pending' AND NOT EXISTS (
+               SELECT 1 FROM rs_outbox earlier
+               WHERE earlier.tg_chat_id=candidate.tg_chat_id
+               AND COALESCE(earlier.tg_topic_id,0)=COALESCE(candidate.tg_topic_id,0)
+               AND earlier.status IN ('pending','sending') AND earlier.id<candidate.id
+             ) AND next_retry_at <= ?
              ORDER BY id ASC LIMIT ?",
         )
         .bind(now_ts)
@@ -1466,6 +1473,43 @@ mod tests {
 
         store.mark_outbox_sent(id).await?;
         assert!(store.claim_due_outbox(now + 100, 10).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_topic_delivery_waits_for_retry_but_other_topics_do_not() -> Result<()> {
+        let store = SqliteStore::connect("sqlite::memory:").await?;
+        let mut ids = Vec::new();
+        for (n, topic) in [Some(42), Some(42), Some(43), None, None]
+            .into_iter()
+            .enumerate()
+        {
+            let item = NewOutboxItem {
+                dedup_key: format!("wx:{n}"),
+                wx_msg_id: n.to_string(),
+                wx_conversation_id: format!("{topic:?}"),
+                tg_chat_id: -10,
+                tg_topic_id: topic,
+                reply_to_tg_msg_id: None,
+                payload_json: "{}".into(),
+            };
+            ids.push(store.enqueue_outbox(&item).await?.unwrap());
+        }
+        let now = Utc::now().timestamp();
+        let first = store.claim_due_outbox(now, 8).await?;
+        assert_eq!(
+            first.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![ids[0], ids[2], ids[3]]
+        );
+        store
+            .mark_outbox_retry(ids[0], now + 60, "rate limit")
+            .await?;
+        assert!(store.claim_due_outbox(now + 10, 8).await?.is_empty());
+        store.mark_outbox_sent(ids[3]).await?;
+        assert_eq!(store.claim_due_outbox(now + 10, 8).await?[0].id, ids[4]);
+        assert_eq!(store.claim_due_outbox(now + 60, 8).await?[0].id, ids[0]);
+        store.mark_outbox_failed(ids[0], "permanent").await?;
+        assert_eq!(store.claim_due_outbox(now + 60, 8).await?[0].id, ids[1]);
         Ok(())
     }
 

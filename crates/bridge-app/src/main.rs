@@ -3,6 +3,7 @@ mod channels;
 mod commands;
 mod config;
 mod interactions;
+mod notices;
 mod notify;
 mod routing;
 mod templates;
@@ -478,10 +479,11 @@ async fn main() -> Result<()> {
     // 2. Outbox delivery worker
     let outbox_bridge = Arc::clone(&bridge);
     tokio::spawn(async move {
+        let mut delivery_pool = tokio::task::JoinSet::new();
         let mut tick = tokio::time::interval(Duration::from_millis(400));
         loop {
             tick.tick().await;
-            outbox_bridge.drain_outbox_once().await;
+            outbox_bridge.drain_outbox_once(&mut delivery_pool).await;
         }
     });
 
@@ -552,6 +554,13 @@ async fn main() -> Result<()> {
         }
     });
 
+    let reminders = Arc::clone(&bridge);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            notices::retry(&reminders).await;
+        }
+    });
     let daily = Arc::clone(&bridge);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;

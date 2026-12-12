@@ -574,7 +574,7 @@ impl Bridge {
                 }
                 DirectoryKind::Us | DirectoryKind::Of | DirectoryKind::Ro => {
                     let is_room = state.kind == DirectoryKind::Ro;
-                    let _route_guard = self.group_create_lock.lock().await;
+                    let _route_guard = self.group_create_lock.write().await;
                     let back_kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
                         "‹ 返回列表",
                         format!("dl:{}:b", state.token),
@@ -1964,7 +1964,7 @@ impl Bridge {
                         .await;
                     return true;
                 };
-                let _guard = self.group_create_lock.lock().await;
+                let _guard = self.group_create_lock.write().await;
                 if !matches!(self.store.get_binding_by_tg(m.chat.id, m.message_thread_id).await, Ok(Some(b)) if !b.is_room && b.wxid == wxid) {
                     let _ = self.tg.answer_callback_query(&cb.id, Some("好友绑定已改变，请重新操作"), true).await;
                     return true;

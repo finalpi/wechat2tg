@@ -258,3 +258,41 @@ mod tests {
         assert_eq!(bytes[131072], 0);
     }
 }
+
+/// Only fetch official article images from the WeChat image CDN.
+pub(crate) async fn cover(raw: &str) -> Option<Vec<u8>> {
+    let mut url = reqwest::Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    if !matches!(url.scheme(), "https" | "http")
+        || !(host.ends_with(".qpic.cn") || host.ends_with(".qlogo.cn"))
+    {
+        return None;
+    }
+    url.set_scheme("https").ok()?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4))
+        .build()
+        .ok()?;
+    let mut response = client.get(url).send().await.ok()?.error_for_status().ok()?;
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if data.len() + chunk.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        data.extend_from_slice(&chunk);
+    }
+    tokio::task::spawn_blocking(move || {
+        let reader = image::ImageReader::new(std::io::Cursor::new(&data))
+            .with_guessed_format()
+            .ok()?;
+        let (w, h) = reader.into_dimensions().ok()?;
+        if u64::from(w) * u64::from(h) > 12_000_000 {
+            return None;
+        }
+        bridge_media::prepare_record_preview_jpeg(&data).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}

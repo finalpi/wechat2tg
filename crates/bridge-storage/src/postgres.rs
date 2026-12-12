@@ -111,6 +111,8 @@ CREATE TABLE IF NOT EXISTS wechat2tg_rs.rs_outbox (
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_rs_pending_route ON wechat2tg_rs.rs_outbox(tg_chat_id,COALESCE(tg_topic_id,0),id)
+ WHERE status IN ('pending','sending');
 CREATE INDEX IF NOT EXISTS idx_rs_outbox_due ON wechat2tg_rs.rs_outbox (status, next_retry_at, id);
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -853,8 +855,13 @@ impl BridgeStore for PostgresStore {
         let rows = sqlx::query(
             "SELECT id, dedup_key, wx_msg_id, wx_conversation_id, tg_chat_id, tg_topic_id, reply_to_tg_msg_id,
                     payload_json, status, attempts, next_retry_at, last_error, created_at, updated_at
-             FROM wechat2tg_rs.rs_outbox
-             WHERE status = 'pending' AND next_retry_at <= $1
+             FROM wechat2tg_rs.rs_outbox candidate
+             WHERE status='pending' AND NOT EXISTS (
+               SELECT 1 FROM wechat2tg_rs.rs_outbox earlier
+               WHERE earlier.tg_chat_id=candidate.tg_chat_id
+               AND COALESCE(earlier.tg_topic_id,0)=COALESCE(candidate.tg_topic_id,0)
+               AND earlier.status IN ('pending','sending') AND earlier.id<candidate.id
+             ) AND next_retry_at <= $1
              ORDER BY id ASC LIMIT $2
              FOR UPDATE SKIP LOCKED",
         )

@@ -108,7 +108,7 @@ impl Bridge {
         msg: &TgMessage,
         delete: bool,
     ) -> Result<Option<String>> {
-        let _guard = self.group_create_lock.lock().await;
+        let _guard = self.group_create_lock.write().await;
         let id = msg.chat.id;
         ensure!(id < 0, "仅限群组");
         let current = self
@@ -150,7 +150,7 @@ impl Bridge {
         fold: bool,
         arg: &str,
     ) -> Result<String> {
-        let _guard = self.group_create_lock.lock().await;
+        let _guard = self.group_create_lock.write().await;
         let old = self
             .store
             .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
@@ -320,7 +320,7 @@ impl Bridge {
             user.self_user_id().await == Some(self.cfg.tg_owner_id),
             "请登录主人账号"
         );
-        let _guard = self.group_create_lock.lock().await;
+        let _guard = self.group_create_lock.write().await;
         let mut bound: HashSet<i64> = self
             .store
             .list_bindings()
