@@ -172,7 +172,7 @@ impl MediaConverter {
                 cmd.args(["-c:v", "libvpx-vp9"]);
             }
             let filter = format!(
-                "fps={fps},scale={width}:{width}:force_original_aspect_ratio=decrease:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors={colors}:reserve_transparent=1[p];[s1][p]paletteuse=dither=bayer"
+                "fps={fps},scale={width}:{width}:force_original_aspect_ratio=decrease:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors={colors}:stats_mode=diff:reserve_transparent=1:transparency_color=ffffff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle:alpha_threshold=128"
             );
             cmd.args(["-t", "10", "-i"])
                 .arg(&input)

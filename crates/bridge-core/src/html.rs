@@ -20,13 +20,84 @@ pub fn escape_html(input: &str) -> String {
     out
 }
 
+pub const SENDER_LINK_URL: &str = "https://wx.invalid";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SenderLinkPreview {
+    Disabled,
+    Url(String),
+}
+
+/// When a message contains the synthetic group-sender link (`https://wx.invalid`),
+/// disable preview unless the body contains another real HTTP(S) URL, in which
+/// case point Telegram's `link_preview_options` at that real URL instead.
+/// Exact parity with `origin/v6:src/util/MessageTemplates.ts:resolveSenderLinkPreview`.
+pub fn resolve_sender_link_preview(html: &str) -> Option<SenderLinkPreview> {
+    if !html.contains(SENDER_LINK_URL) {
+        return None;
+    }
+    let stripped = strip_sender_links(html);
+    if let Some(url) = find_first_http_url(&stripped) {
+        Some(SenderLinkPreview::Url(url.replace("&amp;", "&")))
+    } else {
+        Some(SenderLinkPreview::Disabled)
+    }
+}
+
+fn strip_sender_links(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = html[cursor..].find('<') {
+        let lt = cursor + rel;
+        out.push_str(&html[cursor..lt]);
+        let rest = &html[lt..];
+        let Some(gt_rel) = rest.find('>') else {
+            out.push_str(rest);
+            return out;
+        };
+        let open_tag = &rest[..=gt_rel];
+        let lower_open = open_tag.to_ascii_lowercase();
+        let is_sender_link = lower_open.starts_with("<a")
+            && (lower_open.contains("\"https://wx.invalid\"")
+                || lower_open.contains("'https://wx.invalid'"));
+        if is_sender_link {
+            let after_open = lt + gt_rel + 1;
+            let lower_after = html[after_open..].to_ascii_lowercase();
+            if let Some(close_rel) = lower_after.find("</a>") {
+                cursor = after_open + close_rel + 4;
+                continue;
+            }
+        }
+        out.push_str(open_tag);
+        cursor = lt + gt_rel + 1;
+    }
+    out.push_str(&html[cursor..]);
+    out
+}
+
+fn find_first_http_url(text: &str) -> Option<&str> {
+    let lower = text.to_ascii_lowercase();
+    let mut best: Option<usize> = None;
+    for scheme in ["https://", "http://"] {
+        if let Some(pos) = lower.find(scheme) {
+            best = Some(best.map_or(pos, |cur| cur.min(pos)));
+        }
+    }
+    let start = best?;
+    let tail = &text[start..];
+    let end = tail
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+        .unwrap_or(tail.len());
+    (end > "http://".len()).then_some(&tail[..end])
+}
+
 pub fn format_quote_html(sender_name: &str, body_html: &str) -> String {
     let clean_body = strip_blockquote_tags(body_html);
     if sender_name.trim().is_empty() {
         format!("<blockquote>{clean_body}</blockquote>")
     } else {
         format!(
-            "<blockquote><b>{}: </b>\n{clean_body}</blockquote>",
+            "<blockquote><a href=\"{SENDER_LINK_URL}\">{}</a>\n{clean_body}</blockquote>",
             escape_html(sender_name.trim())
         )
     }
@@ -702,5 +773,26 @@ mod tests {
         assert!(compat.contains(
             "<b>A</b>  <code>09:10</code>\n第一句\n第二句\n\n<b>B</b>  <code>09:11</code>\n收到"
         ));
+    }
+
+    #[test]
+    fn quote_and_sender_link_preview_match_v6() {
+        assert_eq!(
+            format_quote_html("Alice", "hello &amp; world"),
+            r#"<blockquote><a href="https://wx.invalid">Alice</a>"#
+                .to_string()
+                + "\nhello &amp; world</blockquote>"
+        );
+        assert_eq!(
+            resolve_sender_link_preview(r#"<a href="https://wx.invalid">Alice</a>\nhi"#),
+            Some(SenderLinkPreview::Disabled)
+        );
+        assert_eq!(
+            resolve_sender_link_preview(
+                r#"<a href="https://wx.invalid">Alice</a>\ncheck https://example.com/a?x=1&amp;y=2 now"#
+            ),
+            Some(SenderLinkPreview::Url("https://example.com/a?x=1&y=2".into()))
+        );
+        assert_eq!(resolve_sender_link_preview("plain text"), None);
     }
 }

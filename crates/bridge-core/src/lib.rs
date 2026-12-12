@@ -1,6 +1,7 @@
 pub mod cards;
 pub mod directory;
 pub mod html;
+pub mod mentions;
 pub mod model;
 pub mod streak;
 pub mod wechat_emoji;
@@ -11,9 +12,14 @@ pub use directory::{
     ParsedOfficialExt, contact_index_letter, matches_directory_query, parse_official_external_info,
 };
 pub use html::{
-    RenderedRecord, RichTableRow, build_rich_status_card_html, build_rich_table_card_html,
-    escape_html, format_quote_html, html_to_rich_html, render_record_compat_html,
-    render_record_rich_html, split_telegram_html,
+    RenderedRecord, RichTableRow, SENDER_LINK_URL, SenderLinkPreview, build_rich_status_card_html,
+    build_rich_table_card_html, escape_html, format_quote_html, html_to_rich_html,
+    render_record_compat_html, render_record_rich_html, resolve_sender_link_preview,
+    split_telegram_html,
+};
+pub use mentions::{
+    SelfMentionDetection, detect_wechat_self_mention, link_wechat_self_mentions_html,
+    parse_wechat_at_user_list,
 };
 pub use model::*;
 pub use streak::TelegramSenderStreak;

@@ -9,14 +9,16 @@ use base64::engine::general_purpose::STANDARD as B64;
 use bridge_core::{
     AccountSession, Binding, BlacklistEntry, BotRuntimeConfig, CanonicalMessage, Contact,
     ContactKind, InboxMessage, InlinePhotoPayload, MessageContent, MessageLink, OutboxButton,
-    OutboxItem, ParsedMiniProgram, RichTableRow, TelegramDeliveryPayload, TelegramSenderStreak,
-    build_rich_table_card_html, escape_html, format_quote_html, is_official_verify_flag,
-    render_mini_program_html, render_record_compat_html, render_record_rich_html,
+    OutboxItem, ParsedMiniProgram, RichTableRow, SelfMentionDetection, TelegramDeliveryPayload,
+    TelegramSenderStreak, build_rich_table_card_html, detect_wechat_self_mention, escape_html,
+    format_channels_body_html, format_quote_html, is_official_verify_flag,
+    link_wechat_self_mentions_html, render_mini_program_html, render_record_compat_html,
+    render_record_rich_html,
 };
 use bridge_media::{
     MediaConverter, compute_avatar_dhash, dhash_distance, large_wechat_avatar_url,
     pad_small_image_for_wechat, prepare_group_avatar_jpeg, prepare_record_preview_jpeg,
-    render_qr_png,
+    prepare_static_sticker_png, render_qr_png,
 };
 use bridge_storage::{BridgeStore, NewOutboxItem};
 use bridge_webui::{WebUiEvent, WebUiState};
@@ -527,11 +529,12 @@ impl Bridge {
                     msg.conversation_id, msg.msg_id, msg.create_time
                 );
             }
-            let mentioned = raw
-                .msg_source
-                .as_deref()
-                .is_some_and(|source| mentions_owner(source, wxid));
-            if let Err(err) = self.process_wechat_message(wxid, msg, mentioned).await {
+            let mention_detection =
+                detect_wechat_self_mention(raw.msg_source.as_deref(), wxid);
+            if let Err(err) = self
+                .process_wechat_message(wxid, msg, mention_detection)
+                .await
+            {
                 let mut seen = self.recent_ids.lock().await;
                 let key = Self::seen_key(&raw);
                 seen.0.remove(&key);
@@ -606,7 +609,7 @@ impl Bridge {
         &self,
         self_wxid: &str,
         msg: CanonicalMessage,
-        mentioned: bool,
+        mention_detection: SelfMentionDetection,
     ) -> Result<()> {
         // Ignore empty-label internal protocol messages (e.g. MsgType 10002 functionmsg / red-dot)
         if matches!(&msg.content, MessageContent::Unsupported { label, .. } if label.trim().is_empty())
@@ -837,36 +840,32 @@ impl Bridge {
         }
 
         self.unarchive_if_needed(&binding).await;
-        if let MessageContent::Revoke { target_msg_id, .. } = &msg.content
-            && let Some(link) = self.store.find_link_by_wx_msg_id(target_msg_id).await?
-            && link.wx_conversation_id == binding.wxid
-            && link.tg_chat_id == binding.tg_chat_id
-            && link.tg_topic_id == binding.tg_topic_id
-        {
-            self.tg
-                .mark_revoked(link.tg_chat_id, link.tg_message_id)
-                .await;
+        // Resolve Telegram native reply target up-front so sender-streak collapse knows
+        // whether this message is a native reply (and inbound WeChat revokes reply natively
+        // without destroying the original saved Telegram message, matching `v6:telegram-recall.ts`).
+        let mut reply_to_tg = None;
+        match &msg.content {
+            MessageContent::Quote { refer_msg_id, .. } if !refer_msg_id.is_empty() => {
+                if let Ok(Some(link)) = self.store.find_link_by_wx_msg_id(refer_msg_id).await
+                    && link.tg_chat_id == binding.tg_chat_id
+                    && link.tg_topic_id == binding.tg_topic_id
+                {
+                    reply_to_tg = Some(link.tg_message_id);
+                }
+            }
+            MessageContent::Revoke { target_msg_id, .. } if !target_msg_id.is_empty() => {
+                if let Ok(Some(link)) = self.store.find_link_by_wx_msg_id(target_msg_id).await
+                    && link.tg_chat_id == binding.tg_chat_id
+                    && link.tg_topic_id == binding.tg_topic_id
+                {
+                    reply_to_tg = Some(link.tg_message_id);
+                }
+            }
+            _ => {}
         }
-        let collapsible = msg.is_room
-            && matches!(
-                msg.content,
-                MessageContent::Text { .. }
-                    | MessageContent::Image { .. }
-                    | MessageContent::Voice { .. }
-                    | MessageContent::Video { .. }
-                    | MessageContent::File { .. }
-            );
-        let collapse_prefix = self.sender_streak.should_collapse(
-            binding.tg_chat_id,
-            binding.tg_topic_id,
-            &msg.sender_id,
-            rt_cfg.collapse_consecutive_sender,
-            collapsible,
-        );
-        let prefix = if collapse_prefix {
-            String::new()
-        } else {
-            self.sender_label(
+
+        let raw_prefix = self
+            .sender_label(
                 msg.is_room,
                 official == Some(true),
                 msg.is_self,
@@ -874,15 +873,75 @@ impl Bridge {
                 &binding.title,
                 &msg.sender_id,
             )
-            .await
-        };
-        let prefix = if mentioned && msg.is_room {
-            format!(
-                "{prefix} <a href=\"tg://user?id={}\">@你</a>",
-                self.cfg.tg_owner_id
-            )
+            .await;
+        let resets_streak = matches!(
+            msg.content,
+            MessageContent::Sticker { .. }
+                | MessageContent::FriendCard { .. }
+                | MessageContent::Location { .. }
+                | MessageContent::Pat { .. }
+                | MessageContent::Revoke { .. }
+        );
+        let streak_collapsible = msg.is_room
+            && !resets_streak
+            && matches!(
+                msg.content,
+                MessageContent::Text { .. }
+                    | MessageContent::Quote { .. }
+                    | MessageContent::Image { .. }
+                    | MessageContent::Voice { .. }
+                    | MessageContent::Video { .. }
+                    | MessageContent::File { .. }
+                    | MessageContent::Link { .. }
+                    | MessageContent::MiniApp { .. }
+                    | MessageContent::Solitaire { .. }
+            );
+        let collapse_prefix = streak_collapsible
+            && self.sender_streak.should_collapse(
+                binding.tg_chat_id,
+                binding.tg_topic_id,
+                &msg.sender_id,
+                &raw_prefix,
+                reply_to_tg.is_some(),
+                rt_cfg.collapse_consecutive_sender,
+            );
+        if resets_streak {
+            self.sender_streak
+                .reset(binding.tg_chat_id, binding.tg_topic_id);
+        } else if !raw_prefix.is_empty() {
+            self.sender_streak.record(
+                binding.tg_chat_id,
+                binding.tg_topic_id,
+                &msg.sender_id,
+                &raw_prefix,
+            );
+        }
+        let prefix = if collapse_prefix {
+            String::new()
         } else {
-            prefix
+            raw_prefix
+        };
+        let self_mention_names = if msg.is_room
+            && (mention_detection.mentioned_self || mention_detection.mentioned_all)
+        {
+            self.resolve_self_mention_names(self_wxid, &msg.conversation_id)
+                .await
+        } else {
+            Vec::new()
+        };
+        let link_mentions = |escaped_body: String| -> String {
+            if msg.is_room && (mention_detection.mentioned_self || mention_detection.mentioned_all)
+            {
+                let name_refs: Vec<&str> = self_mention_names.iter().map(String::as_str).collect();
+                link_wechat_self_mentions_html(
+                    &escaped_body,
+                    self.cfg.tg_owner_id,
+                    &name_refs,
+                    &mention_detection,
+                )
+            } else {
+                escaped_body
+            }
         };
         let template = self
             .template("MESSAGE_DISPLAY", "#[identity]#[br]#[body]")
@@ -899,14 +958,16 @@ impl Bridge {
                 &sender_display,
             )
         };
-        let mut reply_to_tg = None;
         let payload = match &msg.content {
-            MessageContent::Text { text } => TelegramDeliveryPayload::HtmlText {
-                html: with_prefix(&escape_html(text)),
-                buttons: Vec::new(),
-                enable_link_preview: text.contains("http://") || text.contains("https://"),
-                raw_wechat_content: true,
-            },
+            MessageContent::Text { text } => {
+                let body = link_mentions(escape_html(text));
+                TelegramDeliveryPayload::HtmlText {
+                    html: with_prefix(&body),
+                    buttons: Vec::new(),
+                    enable_link_preview: text.contains("http://") || text.contains("https://"),
+                    raw_wechat_content: true,
+                }
+            }
             MessageContent::Solitaire {
                 title, raw_text, ..
             } => {
@@ -944,8 +1005,9 @@ impl Bridge {
                         },
                     ]);
                 }
+                let body = link_mentions(format_solitaire_html(raw_text));
                 TelegramDeliveryPayload::HtmlText {
-                    html: with_prefix(&format_solitaire_html(raw_text)),
+                    html: with_prefix(&body),
                     buttons,
                     enable_link_preview: false,
                     raw_wechat_content: true,
@@ -953,28 +1015,25 @@ impl Bridge {
             }
             MessageContent::Quote {
                 text,
-                refer_msg_id,
+                refer_sender_id,
                 refer_sender_name,
                 refer_content,
                 ..
             } => {
-                if !refer_msg_id.is_empty()
-                    && let Ok(Some(link)) = self.store.find_link_by_wx_msg_id(refer_msg_id).await
-                    && link.tg_chat_id == binding.tg_chat_id
-                    && link.tg_topic_id == binding.tg_topic_id
-                {
-                    reply_to_tg = Some(link.tg_message_id);
-                }
+                let reply_html = link_mentions(escape_html(text));
                 let body = if reply_to_tg.is_some() {
-                    escape_html(text)
+                    reply_html
                 } else {
-                    let q = format_quote_html(refer_sender_name, &escape_html(refer_content));
-                    format!("{q}\n{}", escape_html(text))
+                    let resolved_refer = self
+                        .resolve_quote_sender_name(&msg, refer_sender_id, refer_sender_name)
+                        .await;
+                    let q = format_quote_html(&resolved_refer, &escape_html(refer_content));
+                    format!("{q}\n{reply_html}")
                 };
                 TelegramDeliveryPayload::HtmlText {
                     html: with_prefix(&body),
                     buttons: Vec::new(),
-                    enable_link_preview: false,
+                    enable_link_preview: text.contains("http://") || text.contains("https://"),
                     raw_wechat_content: true,
                 }
             }
@@ -1303,7 +1362,17 @@ impl Bridge {
                             let is_webp = bytes.len() >= 12
                                 && &bytes[0..4] == b"RIFF"
                                 && &bytes[8..12] == b"WEBP";
-                            if is_gif {
+                            // Match v6 (`TelegramMedia.ts`): proven static stickers (PNG, JPEG,
+                            // single-frame GIF, static WebP) render as white-background PNG Photos
+                            // so group sender headers appear cleanly above them (`show_caption_above_media`).
+                            if let Some(static_png) = prepare_static_sticker_png(&bytes) {
+                                TelegramDeliveryPayload::Photo {
+                                    caption_html: (!prefix.is_empty()).then_some(prefix),
+                                    file_name: format!("{stem}.png"),
+                                    data_b64: B64.encode(&static_png),
+                                    buttons: Vec::new(),
+                                }
+                            } else if is_gif {
                                 TelegramDeliveryPayload::Animation {
                                     caption_html: (!prefix.is_empty()).then_some(prefix),
                                     file_name: format!("{stem}.gif"),
@@ -1313,13 +1382,6 @@ impl Bridge {
                                 TelegramDeliveryPayload::Sticker {
                                     file_name: format!("{stem}.webp"),
                                     data_b64: B64.encode(&bytes),
-                                }
-                            } else if let Ok(webp) =
-                                bridge_media::static_image_to_sticker_webp(&bytes)
-                            {
-                                TelegramDeliveryPayload::Sticker {
-                                    file_name: format!("{stem}.webp"),
-                                    data_b64: B64.encode(&webp),
                                 }
                             } else {
                                 let ext = if bytes.starts_with(b"\x89PNG") {
@@ -1411,19 +1473,25 @@ impl Bridge {
                 description,
                 url,
             } => {
+                // Match `v6:src/webui/articles.ts:articleText`
+                let label = if title.trim().is_empty() {
+                    url.as_str()
+                } else {
+                    title.as_str()
+                };
                 let title_html = if url.starts_with("http://") || url.starts_with("https://") {
                     format!(
                         "<a href=\"{}\">{}</a>",
                         escape_html(url),
-                        escape_html(title)
+                        escape_html(label)
                     )
                 } else {
-                    escape_html(title)
+                    escape_html(label)
                 };
                 let desc = if description.trim().is_empty() {
                     String::new()
                 } else {
-                    format!("\n<i>{}</i>", escape_html(description.trim()))
+                    format!("\n<blockquote>{}</blockquote>", escape_html(description.trim()))
                 };
                 TelegramDeliveryPayload::HtmlText {
                     html: with_prefix(&format!("{title_html}{desc}")),
@@ -1433,23 +1501,32 @@ impl Bridge {
                 }
             }
             MessageContent::OfficialArticles { articles } => {
-                let lines: Vec<String> = articles
+                let compat_blocks: Vec<String> = articles
                     .iter()
-                    .enumerate()
-                    .map(|(i, a)| {
-                        if a.url.starts_with("http://") || a.url.starts_with("https://") {
+                    .map(|a| {
+                        let label = if a.title.trim().is_empty() {
+                            a.url.as_str()
+                        } else {
+                            a.title.as_str()
+                        };
+                        let head = if a.url.starts_with("http://") || a.url.starts_with("https://")
+                        {
                             format!(
-                                "{}. <a href=\"{}\">{}</a>",
-                                i + 1,
+                                "<a href=\"{}\">{}</a>",
                                 escape_html(&a.url),
-                                escape_html(&a.title)
+                                escape_html(label)
                             )
                         } else {
-                            format!("{}. {}", i + 1, escape_html(&a.title))
+                            escape_html(label)
+                        };
+                        if a.digest.trim().is_empty() {
+                            head
+                        } else {
+                            format!("{head}\n<blockquote>{}</blockquote>", escape_html(a.digest.trim()))
                         }
                     })
                     .collect();
-                let compat_html = with_prefix(&lines.join("\n"));
+                let compat_html = with_prefix(&compat_blocks.join("\n\n"));
                 let mut rich = Vec::new();
                 let mut inline_photos = Vec::new();
                 if self.cfg.rich_messages_enabled
@@ -1473,13 +1550,32 @@ impl Bridge {
                             data_b64: B64.encode(bytes),
                         });
                     }
-                    for (idx, (article, line)) in articles.iter().zip(&lines).enumerate() {
+                    for (idx, article) in articles.iter().enumerate() {
+                        if idx > 0 {
+                            rich.push("<hr/>".to_string());
+                        }
                         if inline_photos.iter().any(|p| p.id == idx.to_string()) {
                             rich.push(format!(r#"<img src="tg://photo?id=img_{idx}"/>"#));
                         }
-                        rich.push(format!("<h4>{line}</h4>"));
-                        if !article.digest.is_empty() {
-                            rich.push(format!("<p>{}</p>", escape_html(&article.digest)));
+                        let label = if article.title.trim().is_empty() {
+                            article.url.as_str()
+                        } else {
+                            article.title.as_str()
+                        };
+                        let title_link = if article.url.starts_with("http://")
+                            || article.url.starts_with("https://")
+                        {
+                            format!(
+                                "<a href=\"{}\">{}</a>",
+                                escape_html(&article.url),
+                                escape_html(label)
+                            )
+                        } else {
+                            escape_html(label)
+                        };
+                        rich.push(format!("<h4>{title_link}</h4>"));
+                        if !article.digest.trim().is_empty() {
+                            rich.push(format!("<p>{}</p>", escape_html(article.digest.trim())));
                         }
                     }
                 }
@@ -1534,27 +1630,29 @@ impl Bridge {
                 nickname,
                 description,
                 cover_url,
-                ..
+                object_id,
+                duration_sec,
+                is_live,
             } => {
-                let buttons = inbox_row_id
-                    .map(|id| {
-                        vec![vec![OutboxButton {
-                            text: "▶ 解析视频".into(),
-                            callback_data: Some(format!("channel:{id}")),
-                            url: None,
-                            copy_text: None,
-                            style: None,
-                        }]]
-                    })
-                    .unwrap_or_default();
-                let mut parts = Vec::new();
-                if !nickname.is_empty() {
-                    parts.push(format!("<b>{}</b>", escape_html(nickname)));
-                }
-                if !description.is_empty() {
-                    parts.push(escape_html(description));
-                }
-                let caption = with_prefix(&parts.join("\n"));
+                let can_resolve = !(*is_live) && !object_id.trim().is_empty();
+                let buttons = if can_resolve {
+                    inbox_row_id
+                        .map(|id| {
+                            vec![vec![OutboxButton {
+                                text: "▶️ 解析视频".into(),
+                                callback_data: Some(format!("channel:{id}")),
+                                url: None,
+                                copy_text: None,
+                                style: Some("primary".into()),
+                            }]]
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let body =
+                    format_channels_body_html(nickname, description, *duration_sec, *is_live);
+                let caption = with_prefix(if body.is_empty() { "[视频号]" } else { &body });
                 if !cover_url.is_empty()
                     && let Ok(bytes) = self.wx.download_url_bytes(cover_url).await
                     && !bytes.is_empty()
@@ -1648,19 +1746,35 @@ impl Bridge {
                 pay_sub_type,
                 invalid_time,
                 payer_username,
+                receiver_username,
             } => {
-                let title = match *pay_sub_type {
-                    3 => format!("已收款 {}", escape_html(fee_desc)),
-                    4 => format!("已退还转账 {}", escape_html(fee_desc)),
-                    _ => format!("转账 {}", escape_html(fee_desc)),
+                // Exact parity with `v6:src/util/TransferMessage.ts:17-20`
+                let is_receiver = receiver_username.trim().is_empty()
+                    || receiver_username.trim() == self_wxid;
+                let label = match *pay_sub_type {
+                    3 => "收款通知",
+                    4 => "已退还转账",
+                    1 if msg.is_self => "已转出",
+                    1 if msg.is_room && !is_receiver => "群内转账",
+                    1 => "收到转账",
+                    _ => "请在微信查看",
                 };
-                let mut text = format!("<b>{title}</b>");
+                let mut text = if !fee_desc.trim().is_empty() {
+                    format!(
+                        "{}<b>{label}</b>  <code>{}</code>",
+                        telegram::bot_ui_prefix("💰 "),
+                        escape_html(fee_desc.trim())
+                    )
+                } else {
+                    format!("{}<b>{label}</b>", telegram::bot_ui_prefix("💰 "))
+                };
                 if !pay_memo.is_empty() {
                     text.push_str(&format!("\n<i>{}</i>", escape_html(pay_memo)));
                 }
                 let mut buttons = Vec::new();
                 if *pay_sub_type == 1
                     && !msg.is_self
+                    && is_receiver
                     && !transfer_id.trim().is_empty()
                     && !transaction_id.trim().is_empty()
                 {
@@ -1798,7 +1912,7 @@ impl Bridge {
                 raw_wechat_content: true,
             },
             MessageContent::CallStatus { text } => TelegramDeliveryPayload::HtmlText {
-                html: with_prefix(&format!("<i>{}</i>", escape_html(text))),
+                html: with_prefix(&format!("[视频/语音] {}", escape_html(text))),
                 buttons: Vec::new(),
                 enable_link_preview: false,
                 raw_wechat_content: false,
@@ -2746,6 +2860,17 @@ impl Bridge {
 
     async fn resolve_sender_name(&self, self_wxid: &str, msg: &CanonicalMessage) -> String {
         if msg.is_self {
+            if msg.is_room
+                && let Ok(Some(m)) = self
+                    .store
+                    .get_room_member(&msg.conversation_id, self_wxid)
+                    .await
+            {
+                let name = m.best_name();
+                if !name.is_empty() && name != self_wxid {
+                    return name.to_string();
+                }
+            }
             if let Ok(Some(s)) = self.store.get_session().await
                 && !s.nickname.trim().is_empty()
             {
@@ -2772,14 +2897,82 @@ impl Bridge {
             {
                 let _ = self.store.upsert_room_members(&members).await;
                 if let Some(m) = members.iter().find(|m| m.wxid == msg.sender_id) {
-                    return m.best_name().to_string();
+                    let name = m.best_name();
+                    if !name.is_empty() && name != msg.sender_id {
+                        return name.to_string();
+                    }
                 }
             }
         }
         if let Ok(Some(c)) = self.store.get_contact(&msg.sender_id).await {
-            return c.display_name().to_string();
+            let name = c.display_name();
+            if !name.is_empty() && name != msg.sender_id {
+                return name.to_string();
+            }
         }
         msg.sender_id.clone()
+    }
+
+    async fn resolve_quote_sender_name(
+        &self,
+        msg: &CanonicalMessage,
+        refer_sender_id: &str,
+        refer_sender_name: &str,
+    ) -> String {
+        let raw_name = refer_sender_name.trim();
+        let raw_id = refer_sender_id.trim();
+        if !raw_name.is_empty() && raw_name != raw_id {
+            return raw_name.to_string();
+        }
+        if !raw_id.is_empty() {
+            if let Ok(Some(c)) = self.store.get_contact(raw_id).await {
+                let name = c.display_name();
+                if !name.is_empty() && name != raw_id {
+                    return name.to_string();
+                }
+            }
+            if msg.is_room
+                && let Ok(Some(m)) = self
+                    .store
+                    .get_room_member(&msg.conversation_id, raw_id)
+                    .await
+            {
+                let name = m.best_name();
+                if !name.is_empty() && name != raw_id {
+                    return name.to_string();
+                }
+            }
+        }
+        if !raw_name.is_empty() {
+            raw_name.to_string()
+        } else {
+            raw_id.to_string()
+        }
+    }
+
+    async fn resolve_self_mention_names(&self, self_wxid: &str, room_wxid: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Ok(Some(member)) = self.store.get_room_member(room_wxid, self_wxid).await {
+            for candidate in [member.display_name.trim(), member.nickname.trim()] {
+                if !candidate.is_empty() && candidate != self_wxid {
+                    names.push(candidate.to_string());
+                }
+            }
+        }
+        if let Ok(Some(session)) = self.store.get_session().await {
+            let nick = session.nickname.trim();
+            if !nick.is_empty() && nick != self_wxid {
+                names.push(nick.to_string());
+            }
+        }
+        if let Ok(Some(contact)) = self.store.get_contact(self_wxid).await {
+            for candidate in [contact.nickname.trim(), contact.remark.trim()] {
+                if !candidate.is_empty() && candidate != self_wxid {
+                    names.push(candidate.to_string());
+                }
+            }
+        }
+        names
     }
 
     /// Processes due outbox items with persistent retry & backoff.
@@ -7039,7 +7232,7 @@ async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn BridgeStore>,
     if let Ok(bindings) = store.list_bindings().await {
         for b in bindings {
             if b.is_room
-                && b.wxid.ends_with("@chatroom")
+                && (b.wxid.ends_with("@chatroom") || b.wxid.ends_with("@im.chatroom"))
                 && let Ok((members, _)) = wx.get_chatroom_members_with_avatars(wxid, &b.wxid).await
             {
                 let _ = store.upsert_room_members(&members).await;
@@ -7417,18 +7610,10 @@ fn synthetic_tg_message(message_id: i32, chat_id: i64) -> TgMessage {
     }
 }
 
+#[cfg(test)]
 fn mentions_owner(source: &str, owner: &str) -> bool {
-    source
-        .split_once("<atuserlist>")
-        .and_then(|(_, v)| v.split_once("</atuserlist>"))
-        .is_some_and(|(v, _)| {
-            v.trim()
-                .trim_start_matches("<![CDATA[")
-                .trim_end_matches("]]>")
-                .split(',')
-                .map(str::trim)
-                .any(|id| id == "notify@all" || (!owner.is_empty() && id == owner))
-        })
+    let d = detect_wechat_self_mention(Some(source), owner);
+    d.mentioned_self || d.mentioned_all
 }
 
 fn spool_path(id: &str) -> Result<std::path::PathBuf> {

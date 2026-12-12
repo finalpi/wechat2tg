@@ -7,7 +7,7 @@ use quick_xml::events::Event;
 /// Splits a WeChat group message body (`<sender>:\n<content>`).
 /// Safe for `@openim` senders (`259849858500000302@openim:\nhello`) and bodies lacking `:\n`.
 pub fn split_group_sender<'a>(from_room: &'a str, content: &'a str) -> (&'a str, &'a str) {
-    if !from_room.ends_with("@chatroom") {
+    if !from_room.ends_with("@chatroom") && !from_room.ends_with("@im.chatroom") {
         return (from_room, content);
     }
     match content.find(":\n") {

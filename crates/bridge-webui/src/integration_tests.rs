@@ -373,6 +373,28 @@ async fn v6_documents_override_old_rows_without_exposing_embedded_secrets() -> R
     let config = read("config").await?;
     assert_eq!(config["values"]["CONTACT_MESSAGE_GROUP"], "old-format");
     assert_eq!(config["values"]["AI_MODEL"], "legacy-ai");
+    // Legacy v6 default templates upgrade cleanly while preserving custom values like "old-format".
+    let legacy_doc = json!({
+        "CONTACT_MESSAGE_GROUP": r#"<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]"#,
+        "ROOM_MESSAGE_GROUP": r#"<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]"#,
+        "OFFICIAL_MESSAGE_GROUP": r#"<b><a href="https://wx.invalid">#[name]</a></b>"#,
+        "AI_MODEL": "legacy-ai"
+    });
+    db.set_app_setting("environment", &legacy_doc.to_string()).await?;
+    assert!(crate::migrate_legacy_message_templates(db.as_ref()).await?);
+    let upgraded: Value = serde_json::from_str(&db.get_app_setting("environment").await?.unwrap())?;
+    assert_eq!(upgraded["CONTACT_MESSAGE_GROUP"], "");
+    assert_eq!(
+        upgraded["ROOM_MESSAGE_GROUP"],
+        r#"<a href="https://wx.invalid">#[wechat_name]</a>"#
+    );
+    assert_eq!(
+        upgraded["OFFICIAL_MESSAGE_GROUP"],
+        r#"<a href="https://wx.invalid">#[name]</a>"#
+    );
+    assert!(!crate::migrate_legacy_message_templates(db.as_ref()).await?);
+    // Restore original test document for remaining assertions
+    db.set_app_setting("environment",&json!({"AI_MODEL":"legacy-ai","AI_API_KEY":"legacy-secret-key","OPEN_API_KEY":"v6-compatibility-test","CONTACT_MESSAGE_GROUP":"old-format","PROXY_PASSWORD":"private-proxy"}).to_string()).await?;
     for data in [read("settings").await?, config.clone()] {
         let raw = data.to_string();
         for secret in [

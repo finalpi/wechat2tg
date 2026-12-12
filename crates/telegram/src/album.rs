@@ -43,7 +43,7 @@ impl TelegramClient {
             reply_to_message_id: opts.reply_to_message_id,
             ..Default::default()
         };
-        form = apply_media_form_opts(form, None, &album_opts);
+        form = apply_media_form_opts(form, None, &album_opts, false);
         self.pace_chat(chat).await;
         let result: Vec<TgMessage> = self.post_multipart("sendMediaGroup", form).await?;
         if result.len() != count

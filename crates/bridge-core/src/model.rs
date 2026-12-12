@@ -301,6 +301,10 @@ pub enum MessageContent {
         description: String,
         cover_url: String,
         object_id: String,
+        #[serde(default)]
+        duration_sec: u32,
+        #[serde(default)]
+        is_live: bool,
     },
     OfficialArticles {
         articles: Vec<crate::cards::OfficialArticleItem>,
@@ -322,6 +326,8 @@ pub enum MessageContent {
         pay_sub_type: i32,
         invalid_time: String,
         payer_username: String,
+        #[serde(default)]
+        receiver_username: String,
     },
     FriendCard {
         username: String,

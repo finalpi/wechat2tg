@@ -49,6 +49,97 @@ pub fn static_image_to_sticker_webp(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Checks whether a PNG buffer is strictly static (contains no `acTL` APNG chunk and ends cleanly at `IEND`),
+/// matching `origin/v6:src/util/TelegramMedia.ts:staticPng`.
+fn is_static_png(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    let mut offset = 8usize;
+    while offset + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        if offset + 12 + len > bytes.len() || chunk_type == b"acTL" {
+            return false;
+        }
+        if chunk_type == b"IEND" {
+            return len == 0 && offset + 12 == bytes.len();
+        }
+        offset += len + 12;
+    }
+    false
+}
+
+/// Normalizes a proven static WeChat emoji/sticker image (PNG, JPEG, single-frame GIF, or static WebP)
+/// into an opaque white-background PNG suitable for Telegram `sendPhoto` (which supports sender caption
+/// above media), while leaving real animations (multi-frame GIF, APNG, animated WebP) untouched (`None`).
+/// Exact parity with `origin/v6:src/util/TelegramMedia.ts:prepareTelegramMedia`.
+pub fn prepare_static_sticker_png(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() || raw.len() > 20 * 1024 * 1024 {
+        return None;
+    }
+    let is_png = raw.len() >= 8 && &raw[..8] == b"\x89PNG\r\n\x1a\n";
+    let is_gif = raw.len() >= 6 && (&raw[..6] == b"GIF87a" || &raw[..6] == b"GIF89a");
+    let is_jpeg = raw.len() >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff;
+    let is_webp = raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP";
+    if !is_png && !is_gif && !is_jpeg && !is_webp {
+        return None;
+    }
+    if is_png && !is_static_png(raw) {
+        return None;
+    }
+    if is_gif {
+        use image::AnimationDecoder;
+        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(raw)).ok()?;
+        let mut frames = decoder.into_frames();
+        let _first = frames.next()?.ok()?;
+        if frames.next().is_some() {
+            return None; // Multi-frame animated GIF -> keep as animation
+        }
+    }
+    if is_webp {
+        let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(raw)).ok()?;
+        if decoder.has_animation() {
+            return None; // Animated WebP -> keep as animated sticker
+        }
+    }
+    let img = image::load_from_memory(raw).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 || (w as u64) * (h as u64) > 40_000_000 {
+        return None;
+    }
+    if w.max(h) / w.min(h) > 20 {
+        return None;
+    }
+    let resized = if w > 1280 || h > 1280 {
+        img.resize(1280, 1280, FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let mut rgb = Vec::with_capacity((rgba.width() * rgba.height() * 3) as usize);
+    for px in rgba.pixels() {
+        let a = u16::from(px[3]);
+        let inv = 255u16 - a;
+        let r = ((u16::from(px[0]) * a + 255 * inv) / 255) as u8;
+        let g = ((u16::from(px[1]) * a + 255 * inv) / 255) as u8;
+        let b = ((u16::from(px[2]) * a + 255 * inv) / 255) as u8;
+        rgb.push(r);
+        rgb.push(g);
+        rgb.push(b);
+    }
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out)
+        .write_image(&rgb, rgba.width(), rgba.height(), ColorType::Rgb8.into())
+        .ok()?;
+    (out.len() <= 5 * 1024 * 1024).then_some(out)
+}
+
 /// Resizes an image to fit within 1280x1280 and encodes it as JPEG (q=82) for inline Telegram rich cards.
 pub fn prepare_record_preview_jpeg(raw: &[u8]) -> Result<Vec<u8>> {
     let img = image::load_from_memory(raw).context("failed to decode preview image")?;

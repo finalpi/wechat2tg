@@ -376,7 +376,7 @@ impl TelegramClient {
             "chat_id": chat_id,
             "text": text,
             "parse_mode": "HTML",
-            "link_preview_options": { "is_disabled": disable_preview }
+            "link_preview_options": link_preview_options_for_html(&text, disable_preview)
         });
         apply_json_send_opts(&mut body, opts);
         self.post_json("sendMessage", &body).await
@@ -601,7 +601,7 @@ impl TelegramClient {
         let mut form = Form::new()
             .text("chat_id", chat_id.to_string())
             .part("photo", part);
-        form = apply_media_form_opts(form, caption_html, opts);
+        form = apply_media_form_opts(form, caption_html, opts, true);
         self.post_multipart("sendPhoto", form).await
     }
 
@@ -622,7 +622,7 @@ impl TelegramClient {
         if let Some(dur) = duration_sec {
             form = form.text("duration", dur.to_string());
         }
-        form = apply_media_form_opts(form, caption_html, opts);
+        form = apply_media_form_opts(form, caption_html, opts, false);
         self.post_multipart("sendVoice", form).await
     }
 
@@ -639,7 +639,7 @@ impl TelegramClient {
         let mut form = Form::new()
             .text("chat_id", chat_id.to_string())
             .part("document", part);
-        form = apply_media_form_opts(form, caption_html, opts);
+        form = apply_media_form_opts(form, caption_html, opts, false);
         self.post_multipart("sendDocument", form).await
     }
 
@@ -661,7 +661,7 @@ impl TelegramClient {
         if let Some(dur) = duration_sec {
             form = form.text("duration", dur.to_string());
         }
-        form = apply_media_form_opts(form, caption_html, opts);
+        form = apply_media_form_opts(form, caption_html, opts, true);
         self.post_multipart("sendVideo", form).await
     }
 
@@ -678,7 +678,7 @@ impl TelegramClient {
         let mut form = Form::new()
             .text("chat_id", chat_id.to_string())
             .part("animation", part);
-        form = apply_media_form_opts(form, caption_html, opts);
+        form = apply_media_form_opts(form, caption_html, opts, true);
         self.post_multipart("sendAnimation", form).await
     }
 
@@ -694,7 +694,7 @@ impl TelegramClient {
         let mut form = Form::new()
             .text("chat_id", chat_id.to_string())
             .part("sticker", part);
-        form = apply_media_form_opts(form, None, opts);
+        form = apply_media_form_opts(form, None, opts, false);
         self.post_multipart("sendSticker", form).await
     }
 
@@ -744,12 +744,13 @@ impl TelegramClient {
         opts: &SendOptions,
     ) -> Result<Value, TelegramError> {
         let text = format_outgoing_text(html, opts.raw_wechat_content);
+        let disable_preview = opts.disable_link_preview.unwrap_or(true);
         let mut body = json!({
             "chat_id": chat_id,
             "message_id": message_id,
             "text": text,
             "parse_mode": "HTML",
-            "link_preview_options": { "is_disabled": opts.disable_link_preview.unwrap_or(true) }
+            "link_preview_options": link_preview_options_for_html(&text, disable_preview)
         });
         if let Some(markup) = opts
             .reply_markup
@@ -1044,12 +1045,79 @@ fn apply_json_send_opts(body: &mut Value, opts: &SendOptions) {
     }
 }
 
-fn apply_media_form_opts(mut form: Form, caption_html: Option<&str>, opts: &SendOptions) -> Form {
+fn link_preview_options_for_html(html: &str, disable_preview: bool) -> Value {
+    if disable_preview {
+        return json!({ "is_disabled": true });
+    }
+    if !html.contains("https://wx.invalid") {
+        return json!({ "is_disabled": false });
+    }
+    // Strip synthetic `<a href="https://wx.invalid">...</a>` sender headers so Telegram
+    // previews the first real HTTP(S) URL in the body (or disables preview if none exists).
+    let mut stripped = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = html[cursor..].find('<') {
+        let lt = cursor + rel;
+        stripped.push_str(&html[cursor..lt]);
+        let rest = &html[lt..];
+        let Some(gt_rel) = rest.find('>') else {
+            stripped.push_str(rest);
+            cursor = html.len();
+            break;
+        };
+        let open_tag = &rest[..=gt_rel];
+        let lower_open = open_tag.to_ascii_lowercase();
+        let is_sender_link = lower_open.starts_with("<a")
+            && (lower_open.contains("\"https://wx.invalid\"")
+                || lower_open.contains("'https://wx.invalid'"));
+        if is_sender_link {
+            let after_open = lt + gt_rel + 1;
+            let lower_after = html[after_open..].to_ascii_lowercase();
+            if let Some(close_rel) = lower_after.find("</a>") {
+                cursor = after_open + close_rel + 4;
+                continue;
+            }
+        }
+        stripped.push_str(open_tag);
+        cursor = lt + gt_rel + 1;
+    }
+    if cursor < html.len() {
+        stripped.push_str(&html[cursor..]);
+    }
+    let lower = stripped.to_ascii_lowercase();
+    let mut best: Option<usize> = None;
+    for scheme in ["https://", "http://"] {
+        if let Some(pos) = lower.find(scheme) {
+            best = Some(best.map_or(pos, |cur| cur.min(pos)));
+        }
+    }
+    if let Some(start) = best {
+        let tail = &stripped[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(tail.len());
+        if end > "http://".len() {
+            let url = tail[..end].replace("&amp;", "&");
+            return json!({ "url": url });
+        }
+    }
+    json!({ "is_disabled": true })
+}
+
+fn apply_media_form_opts(
+    mut form: Form,
+    caption_html: Option<&str>,
+    opts: &SendOptions,
+    caption_above: bool,
+) -> Form {
     if let Some(cap) = caption_html
         && !cap.is_empty()
     {
         let formatted = format_outgoing_text(cap, opts.raw_wechat_content);
         form = form.text("caption", formatted).text("parse_mode", "HTML");
+        if caption_above {
+            form = form.text("show_caption_above_media", "true");
+        }
     }
     if let Some(tid) = opts.topic_id {
         form = form.text("message_thread_id", tid.to_string());
@@ -1140,5 +1208,30 @@ mod tests {
             description: "Bad Request".to_string(),
         };
         assert!(!client_err.is_retryable());
+    }
+
+    #[test]
+    fn sender_link_preview_skips_synthetic_wx_invalid_url() {
+        assert_eq!(
+            link_preview_options_for_html(
+                r#"<a href="https://wx.invalid">ac</a>\nhello"#,
+                false
+            ),
+            json!({ "is_disabled": true })
+        );
+        assert_eq!(
+            link_preview_options_for_html(
+                r#"<a href="https://wx.invalid">ac</a>\nsee https://example.com/?a=1&amp;b=2"#,
+                false
+            ),
+            json!({ "url": "https://example.com/?a=1&b=2" })
+        );
+        assert_eq!(
+            link_preview_options_for_html(
+                r#"<a href="https://wx.invalid">ac</a>\nsee https://example.com"#,
+                true
+            ),
+            json!({ "is_disabled": true })
+        );
     }
 }

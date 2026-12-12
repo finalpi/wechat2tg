@@ -9,6 +9,69 @@ const ALIASES: &[(&str, &str)] = &[
     ("AI_MODEL", "ai-model"),
     ("OPEN_API_KEY", "open-api-key"),
 ];
+
+/// Exact 6 legacy default message templates upgraded automatically by Node `v6`
+/// (`src/webui/store.ts:63-102`). Truly custom user templates are NEVER modified.
+pub const LEGACY_DEFAULT_TEMPLATES: &[&str] = &[
+    "<b>#[alias_first]: </b>",
+    "<b>#[name]: </b>",
+    "<b>#[member_name]: </b>",
+    r#"<b><a href="https://wx.invalid">#[member_name]</a></b>"#,
+    r#"<b><a href="https://wx.invalid">#[alias_first]</a></b>#[ · <code>member_tag</code>]"#,
+    r#"<b><a href="https://wx.invalid">#[name]</a></b>"#,
+];
+
+const TEMPLATE_MIGRATION_KEYS: &[(&str, &str)] = &[
+    ("CONTACT_MESSAGE", ""),
+    ("CONTACT_MESSAGE_GROUP", ""),
+    ("OFFICIAL_MESSAGE", r#"<a href="https://wx.invalid">#[name]</a>"#),
+    ("OFFICIAL_MESSAGE_GROUP", r#"<a href="https://wx.invalid">#[name]</a>"#),
+    ("ROOM_MESSAGE", r#"<a href="https://wx.invalid">#[wechat_name]</a>"#),
+    ("ROOM_MESSAGE_GROUP", r#"<a href="https://wx.invalid">#[wechat_name]</a>"#),
+];
+
+pub fn is_legacy_default_template(value: &str) -> bool {
+    LEGACY_DEFAULT_TEMPLATES.contains(&value)
+}
+
+/// One-time migration upgrading exact legacy v6 default templates in `app_settings.environment`
+/// (and standalone fallback keys) to the finalized v6 defaults, preserving any custom templates.
+/// Exact parity with `origin/v6:src/webui/store.ts:upgradeRoomLinkTemplates`.
+pub async fn migrate_legacy_message_templates(store: &dyn BridgeStore) -> Result<bool> {
+    if store.get_kv("message-templates-v3").await?.as_deref() == Some("1") {
+        return Ok(false);
+    }
+    let mut changed = false;
+    if let Some(raw) = store.get_app_setting("environment").await?
+        && let Ok(mut doc) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
+    {
+        let mut doc_changed = false;
+        for &(key, target) in TEMPLATE_MIGRATION_KEYS {
+            if let Some(existing) = doc.get(key)
+                && is_legacy_default_template(existing)
+            {
+                doc.insert(key.to_string(), target.to_string());
+                doc_changed = true;
+            }
+        }
+        if doc_changed {
+            store
+                .set_app_setting("environment", &serde_json::to_string(&doc)?)
+                .await?;
+            changed = true;
+        }
+    }
+    for &(key, target) in TEMPLATE_MIGRATION_KEYS {
+        if let Some(existing) = store.get_app_setting(key).await?
+            && is_legacy_default_template(&existing)
+        {
+            store.set_app_setting(key, target).await?;
+            changed = true;
+        }
+    }
+    store.set_kv("message-templates-v3", "1").await?;
+    Ok(changed)
+}
 pub async fn v6_environment(store: &dyn BridgeStore) -> Result<BTreeMap<String, String>> {
     let mut values: BTreeMap<String, String> = match store.get_app_setting("environment").await? {
         Some(raw) => serde_json::from_str(&raw).context("invalid v6 environment document")?,

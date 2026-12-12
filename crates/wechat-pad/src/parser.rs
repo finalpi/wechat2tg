@@ -28,8 +28,8 @@ pub fn extract_openim_push_nick(push_content: Option<&str>) -> Option<String> {
 pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
     let raw_from = raw.from_user_name.string.trim();
     let raw_to = raw.to_user_name.string.trim();
-    let is_from_room = raw_from.ends_with("@chatroom");
-    let is_to_room = raw_to.ends_with("@chatroom");
+    let is_from_room = raw_from.ends_with("@chatroom") || raw_from.ends_with("@im.chatroom");
+    let is_to_room = raw_to.ends_with("@chatroom") || raw_to.ends_with("@im.chatroom");
     let is_room = is_from_room || is_to_room;
     let is_self = !self_wxid.is_empty() && raw_from == self_wxid;
 
@@ -185,11 +185,13 @@ fn parse_content(msg_type: i32, body: &str) -> MessageContent {
         }
         49 => parse_app_content(body),
         50 => MessageContent::CallStatus {
-            text: if body.contains("video") {
-                "视频通话".into()
-            } else {
-                "语音通话".into()
-            },
+            text: bridge_core::parse_voip_bubble_msg(body).unwrap_or_else(|| {
+                if body.contains("video") {
+                    "视频通话".into()
+                } else {
+                    "语音通话".into()
+                }
+            }),
         },
         10000 | 10002 => {
             if let Some(rev) = parse_revoke(body) {
@@ -326,6 +328,8 @@ fn parse_app_content(body: &str) -> MessageContent {
                         description: ch.description,
                         cover_url: ch.cover_url,
                         object_id: ch.object_id,
+                        duration_sec: ch.duration_sec,
+                        is_live: ch.is_live,
                     }
                 } else {
                     MessageContent::Unsupported {
@@ -388,6 +392,7 @@ fn parse_app_content(body: &str) -> MessageContent {
                         pay_sub_type: tr.pay_sub_type,
                         invalid_time: tr.invalid_time,
                         payer_username: tr.payer_username,
+                        receiver_username: tr.receiver_username,
                     }
                 } else {
                     MessageContent::Unsupported {

@@ -618,6 +618,11 @@ async fn run_bridge() -> Result<()> {
     };
     if !explicit_viewer {
         bridge_storage::handoff::mark_rs_active(&database_url)?;
+        match bridge_webui::migrate_legacy_message_templates(store.as_ref()).await {
+            Ok(true) => info!("upgraded legacy v6 default message templates to finalized v6 defaults"),
+            Ok(false) => {}
+            Err(err) => warn!(%err, "failed to check/upgrade legacy message templates"),
+        }
     }
     let forum_mode = cfg.forum_mode(&previous.forum_topics_mode);
     if cfg.forum_override.is_some() {

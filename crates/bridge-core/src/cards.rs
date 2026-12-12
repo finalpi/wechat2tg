@@ -489,6 +489,8 @@ pub struct ParsedTransfer {
     pub pay_sub_type: i32,
     pub invalid_time: String,
     pub payer_username: String,
+    #[serde(default)]
+    pub receiver_username: String,
 }
 
 pub fn parse_transfer_xml(xml: &str) -> Option<ParsedTransfer> {
@@ -505,6 +507,9 @@ pub fn parse_transfer_xml(xml: &str) -> Option<ParsedTransfer> {
         }
         p if p.ends_with("wcpayinfo/invalidtime") => out.invalid_time.push_str(val.trim()),
         p if p.ends_with("wcpayinfo/payer_username") => out.payer_username.push_str(val.trim()),
+        p if p.ends_with("wcpayinfo/receiver_username") => {
+            out.receiver_username.push_str(val.trim())
+        }
         _ => {}
     });
     if out.transfer_id.is_empty() && out.fee_desc.is_empty() {
@@ -521,33 +526,63 @@ pub struct ParsedChannels {
     pub cover_url: String,
     pub object_id: String,
     pub object_nonce_id: String,
+    #[serde(default)]
+    pub duration_sec: u32,
+    #[serde(default)]
+    pub is_live: bool,
 }
 
 pub fn parse_channels_xml(xml: &str) -> Option<ParsedChannels> {
     let mut out = ParsedChannels::default();
-    let mut saw = false;
+    let mut saw_feed = false;
+    let mut saw_live = false;
     walk_xml_text(xml, |path, val| match path {
-        p if p.ends_with("finderfeed/nickname") || p.ends_with("finderlive/nickname") => {
-            saw = true;
+        p if p.ends_with("finderfeed/nickname") => {
+            saw_feed = true;
             out.nickname.push_str(val);
         }
-        p if p.ends_with("finderfeed/desc") || p.ends_with("finderlive/desc") => {
-            saw = true;
+        p if p.ends_with("finderlive/nickname") => {
+            saw_live = true;
+            out.nickname.push_str(val);
+        }
+        p if p.ends_with("finderfeed/desc") => {
+            saw_feed = true;
             out.description.push_str(val);
         }
-        p if p.ends_with("finderfeed/objectid")
-            || p.ends_with("finderlive/finderobjectid")
+        p if p.ends_with("finderlive/desc") => {
+            saw_live = true;
+            out.description.push_str(val);
+        }
+        p if p.ends_with("finderfeed/objectid") => {
+            saw_feed = true;
+            if out.object_id.is_empty() {
+                out.object_id.push_str(val.trim());
+            }
+        }
+        p if p.ends_with("finderlive/finderobjectid")
+            || p.ends_with("finderlive/objectid")
             || p.ends_with("finderlive/liveid") =>
         {
-            saw = true;
+            saw_live = true;
             if out.object_id.is_empty() {
                 out.object_id.push_str(val.trim());
             }
         }
         p if p.ends_with("finderfeed/objectnonceid")
-            || p.ends_with("finderlive/finderobjectnonceid") =>
+            || p.ends_with("finderlive/finderobjectnonceid")
+            || p.ends_with("finderlive/objectnonceid") =>
         {
             out.object_nonce_id.push_str(val.trim());
+        }
+        p if (p.ends_with("media/videoplayduration") || p.ends_with("media/videoplaylen"))
+            && out.duration_sec == 0 =>
+        {
+            if let Ok(secs) = val.trim().parse::<f64>()
+                && secs.is_finite()
+                && secs > 0.0
+            {
+                out.duration_sec = secs.round() as u32;
+            }
         }
         p if (p.ends_with("media/coverurl")
             || p.ends_with("media/thumburl")
@@ -559,12 +594,114 @@ pub fn parse_channels_xml(xml: &str) -> Option<ParsedChannels> {
         }
         _ => {}
     });
-    if !saw {
+    if !saw_feed && !saw_live {
         return None;
     }
+    out.is_live = !saw_feed && saw_live;
     out.nickname = out.nickname.trim().to_string();
     out.description = out.description.trim().to_string();
     Some(out)
+}
+
+/// Formats a WeChat Channels duration badge (`m:ss` or `h:mm:ss`), matching `v6:formatDurationBadge`.
+pub fn format_channels_duration(seconds: u32) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    let h = seconds / 3600;
+    let m = (seconds % 3600) / 60;
+    let s = seconds % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Clean Telegram HTML caption for WeChat Channels cards, matching `v6:WechatChannels.ts:511-549`.
+pub fn format_channels_body_html(
+    nickname: &str,
+    description: &str,
+    duration_sec: u32,
+    is_live: bool,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let author = nickname.trim();
+    let badge = if is_live {
+        "直播".to_string()
+    } else {
+        format_channels_duration(duration_sec)
+    };
+    if !author.is_empty() && !badge.is_empty() {
+        lines.push(format!("<b>{}</b> · <code>{badge}</code>", escape_html(author)));
+    } else if !author.is_empty() {
+        lines.push(format!("<b>{}</b>", escape_html(author)));
+    } else if !badge.is_empty() {
+        lines.push(format!("<code>{badge}</code>"));
+    }
+
+    let normalized = description
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut clean_desc = String::with_capacity(normalized.len());
+    let mut blank_run = 0usize;
+    for ch in normalized.trim().chars() {
+        if ch == '\n' {
+            blank_run += 1;
+            if blank_run <= 2 {
+                clean_desc.push(ch);
+            }
+        } else {
+            blank_run = 0;
+            clean_desc.push(ch);
+        }
+    }
+    if !clean_desc.is_empty() {
+        let header_chars = lines.join("\n").chars().count();
+        let budget = 920usize.saturating_sub(header_chars).max(80);
+        let char_count = clean_desc.chars().count();
+        let bounded = if char_count <= budget {
+            clean_desc
+        } else {
+            let mut s: String = clean_desc.chars().take(budget.saturating_sub(1).max(1)).collect();
+            let trimmed = s.trim_end().to_string();
+            s = trimmed;
+            s.push('…');
+            s
+        };
+        let line_count = bounded.lines().count();
+        let escaped = escape_html(&bounded);
+        if bounded.chars().count() > 140 || line_count > 3 {
+            lines.push(format!("<blockquote expandable>{escaped}</blockquote>"));
+        } else {
+            lines.push(escaped);
+        }
+    }
+    lines.join("\n")
+}
+
+/// Extracts WeChat VoIP bubble text from `<voipmsg type="VoIPBubbleMsg"><VoIPBubbleMsg><msg>...</msg>`,
+/// matching `v6:src/util/WechatCallStatus.ts`.
+pub fn parse_voip_bubble_msg(xml: &str) -> Option<String> {
+    if !xml.contains("<voipmsg") {
+        return None;
+    }
+    let mut msg = String::new();
+    walk_xml_text(xml, |path, val| {
+        if path.ends_with("voipbubblemsg/msg") {
+            msg.push_str(val);
+        }
+    });
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1169,5 +1306,29 @@ mod tests {
         );
         assert_eq!(articles.len(), 2);
         assert_eq!(articles[0].title, "文章一");
+
+        let ch = parse_channels_xml(
+            r#"<msg><appmsg><finderFeed><objectId>123</objectId><nickname>科技号</nickname><desc>简短介绍</desc><mediaList><media><videoPlayDuration>85</videoPlayDuration></media></mediaList></finderFeed></appmsg></msg>"#,
+        )
+        .unwrap();
+        assert_eq!(ch.duration_sec, 85);
+        assert!(!ch.is_live);
+        let ch_html = format_channels_body_html(&ch.nickname, &ch.description, ch.duration_sec, ch.is_live);
+        assert_eq!(ch_html, "<b>科技号</b> · <code>1:25</code>\n简短介绍");
+
+        let long_desc = "第一行\n第二行\n第三行\n第四行";
+        let live_html = format_channels_body_html("直播间", long_desc, 0, true);
+        assert!(live_html.starts_with("<b>直播间</b> · <code>直播</code>\n<blockquote expandable>"));
+
+        let tr = parse_transfer_xml(
+            r#"<msg><appmsg><type>2000</type><wcpayinfo><transferid>t1</transferid><transcationid>x1</transcationid><feedesc>¥10.00</feedesc><paysubtype>1</paysubtype><payer_username>wx_p</payer_username><receiver_username>wx_r</receiver_username></wcpayinfo></appmsg></msg>"#,
+        )
+        .unwrap();
+        assert_eq!(tr.receiver_username, "wx_r");
+
+        assert_eq!(
+            parse_voip_bubble_msg(r#"<voipmsg type="VoIPBubbleMsg"><VoIPBubbleMsg><msg>通话时长 01:20</msg></VoIPBubbleMsg></voipmsg>"#).as_deref(),
+            Some("通话时长 01:20")
+        );
     }
 }

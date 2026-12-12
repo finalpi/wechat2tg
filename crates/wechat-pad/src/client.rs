@@ -406,6 +406,44 @@ impl WechatPadClient {
                 });
             }
         }
+        // Also parse OpenIMContactList for WeCom (@openim) accounts when returned by wx2tg-server.
+        let openim_list = resp
+            .data
+            .as_ref()
+            .and_then(|d| d.get("OpenIMContactList"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for item in openim_list {
+            let user_name = json_string_field(&item, "tpUserName")
+                .or_else(|| json_string_field(&item, "UserName"))
+                .unwrap_or_default();
+            if user_name.is_empty() || contacts.iter().any(|c| c.wxid == user_name) {
+                continue;
+            }
+            let nickname = json_string_field(&item, "nickname")
+                .or_else(|| json_string_field(&item, "NickName"))
+                .unwrap_or_default();
+            let remark = json_string_field(&item, "remark")
+                .or_else(|| json_string_field(&item, "Remark"))
+                .unwrap_or_default();
+            let avatar_url = json_string_field(&item, "smallHeadimg")
+                .or_else(|| json_string_field(&item, "bigHeadimg"))
+                .or_else(|| json_string_field(&item, "SmallHeadImgUrl"))
+                .or_else(|| json_string_field(&item, "BigHeadImgUrl"))
+                .unwrap_or_default();
+            let kind = ContactKind::classify(&user_name, Some(0));
+            contacts.push(Contact {
+                wxid: user_name,
+                nickname,
+                remark,
+                alias: String::new(),
+                avatar_url,
+                verify_flag: Some(0),
+                kind,
+                updated_at: now,
+            });
+        }
         Ok((contacts, rooms, official_exts))
     }
 
@@ -564,42 +602,28 @@ impl WechatPadClient {
             .unwrap_or_default();
 
         let mut avatars = std::collections::HashMap::new();
-        let members = arr
+        let mut members: Vec<RoomMember> = arr
             .into_iter()
             .filter_map(|m| {
-                let member_wxid = m.get("UserName")?.as_str()?.trim().to_string();
+                let member_wxid = json_string_field(&m, "UserName")?;
                 if member_wxid.is_empty() {
                     return None;
                 }
-                if let Some(url) = m
-                    .get("SmallHeadImgUrl")
-                    .or_else(|| m.get("BigHeadImgUrl"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
+                if let Some(url) = json_string_field(&m, "SmallHeadImgUrl")
+                    .or_else(|| json_string_field(&m, "BigHeadImgUrl"))
+                    .or_else(|| json_string_field(&m, "HeadImgUrl"))
                     .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
                 {
-                    avatars.insert(member_wxid.clone(), url.to_string());
+                    avatars.insert(member_wxid.clone(), url);
                 }
-                let raw_nick = m
-                    .get("NickName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let nickname = if raw_nick.eq_ignore_ascii_case("undefined") {
-                    String::new()
-                } else {
-                    raw_nick.to_string()
-                };
-                let raw_disp = m
-                    .get("DisplayName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let display_name = if raw_disp.eq_ignore_ascii_case("undefined") {
-                    String::new()
-                } else {
-                    raw_disp.to_string()
-                };
+                // Match v6 (GroupMemberNameService.ts & mentions.ts): only discard empty or
+                // placeholder "no name"; a WeChat user's real nickname may literally be "undefined".
+                let nickname = json_string_field(&m, "NickName")
+                    .filter(|s| !s.is_empty() && s != "no name" && s != &member_wxid)
+                    .unwrap_or_default();
+                let display_name = json_string_field(&m, "DisplayName")
+                    .filter(|s| !s.is_empty() && s != "no name" && s != &member_wxid)
+                    .unwrap_or_default();
                 Some(RoomMember {
                     chatroom_id: chatroom_id.to_string(),
                     wxid: member_wxid,
@@ -608,6 +632,80 @@ impl WechatPadClient {
                 })
             })
             .collect();
+
+        // Enrich unnamed group members (especially WeCom @openim accounts whose NickName
+        // is omitted from GetChatRoomMemberDetail) via one batched GetContractDetail call,
+        // matching `v6:src/webui/mentions.ts:enrichMissingMemberNames`.
+        let missing_ids: Vec<String> = members
+            .iter()
+            .filter(|m| m.display_name.is_empty() && m.nickname.is_empty())
+            .take(20)
+            .map(|m| m.wxid.clone())
+            .collect();
+        if !missing_ids.is_empty() {
+            if let Ok(detail_resp) = self
+                .http
+                .post(self.url("/Friend/GetContractDetail"))
+                .timeout(Duration::from_secs(10))
+                .json(&json!({
+                    "Wxid": wxid,
+                    "ChatRoom": chatroom_id,
+                    "Towxids": missing_ids.join(",")
+                }))
+                .send()
+                .await
+                && let Ok(parsed) = detail_resp.json::<ApiResponse<Value>>().await
+                && let Some(data) = parsed.data
+            {
+                let mut resolved: std::collections::HashMap<String, (String, Option<String>)> =
+                    std::collections::HashMap::new();
+                if let Some(list) = data.get("ContactList").and_then(Value::as_array) {
+                    for raw in list {
+                        let Some(id) = json_string_field(raw, "UserName") else {
+                            continue;
+                        };
+                        let nick = json_string_field(raw, "NickName")
+                            .filter(|s| !s.is_empty() && s != "no name" && s != &id);
+                        let avatar = json_string_field(raw, "SmallHeadImgUrl")
+                            .or_else(|| json_string_field(raw, "BigHeadImgUrl"))
+                            .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+                        if let Some(n) = nick {
+                            resolved.insert(id, (n, avatar));
+                        }
+                    }
+                }
+                if let Some(list) = data.get("OpenIMContactList").and_then(Value::as_array) {
+                    for raw in list {
+                        let Some(id) = json_string_field(raw, "tpUserName")
+                            .or_else(|| json_string_field(raw, "UserName"))
+                        else {
+                            continue;
+                        };
+                        let nick = json_string_field(raw, "nickname")
+                            .or_else(|| json_string_field(raw, "NickName"))
+                            .filter(|s| !s.is_empty() && s != "no name" && s != &id);
+                        let avatar = json_string_field(raw, "smallHeadimg")
+                            .or_else(|| json_string_field(raw, "bigHeadimg"))
+                            .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+                        if let Some(n) = nick {
+                            resolved.entry(id).or_insert((n, avatar));
+                        }
+                    }
+                }
+                for m in &mut members {
+                    if m.nickname.is_empty()
+                        && let Some((nick, avatar)) = resolved.get(&m.wxid)
+                    {
+                        m.nickname = nick.clone();
+                        if !avatars.contains_key(&m.wxid)
+                            && let Some(url) = avatar
+                        {
+                            avatars.insert(m.wxid.clone(), url.clone());
+                        }
+                    }
+                }
+            }
+        }
         Ok((members, avatars))
     }
 
@@ -2302,6 +2400,16 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+fn json_string_field(obj: &Value, key: &str) -> Option<String> {
+    let val = obj.get(key)?;
+    let raw = val
+        .as_str()
+        .or_else(|| val.get("string").and_then(Value::as_str))
+        .or_else(|| val.get("String").and_then(Value::as_str))?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn parse_receipt(data: Option<Value>) -> SendReceipt {
