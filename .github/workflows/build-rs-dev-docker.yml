@@ -16,6 +16,9 @@ permissions:
 
 env:
   IMAGE: finalpi/wechat2tg
+  CARGO_INCREMENTAL: "0"
+  SCCACHE_GHA_ENABLED: "true"
+  RUSTC_WRAPPER: "sccache"
 
 concurrency:
   group: rs-dev-docker-${{ github.ref }}
@@ -31,10 +34,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: verify-debug
-          cache-workspace-crates: "true"
+          shared-key: verify-debug-v2
       - name: Lint, build, and run regression tests
         shell: bash
         run: |
@@ -64,12 +67,10 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            platform: linux/amd64
             runner: ubuntu-24.04
             rust_target: x86_64-unknown-linux-musl
             musl_arch: x86_64
           - arch: arm64
-            platform: linux/arm64
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-musl
             musl_arch: aarch64
@@ -86,6 +87,9 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
       - name: Set up Node.js with npm cache
         uses: actions/setup-node@v4
         with:
@@ -93,49 +97,88 @@ jobs:
           cache: npm
           cache-dependency-path: webui/package-lock.json
 
-      - name: Restore Rust dependency & workspace cache
+      - name: Restore Rust dependency cache
+        id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: musl-${{ matrix.arch }}-dev-release
-          cache-workspace-crates: "true"
+          shared-key: musl-${{ matrix.arch }}-dev-release-v2
 
-      - name: Install musl/lld tools and build WebUI in parallel
+      - name: Login to DockerHub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Compile, package, and push architecture image
+        env:
+          RUST_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
         shell: bash
         run: |
           set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          DEV_TAG="rs-dev-${SHORT_SHA}"
+
+          # Build WebUI & pre-pull cached runtime base layer in background
           (
             cd webui
             npm ci --prefer-offline --no-audit --no-fund
             npm run build
           ) &
           WEBUI_PID=$!
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            musl-tools lld libclang-dev clang build-essential
-          wait "$WEBUI_PID"
 
-      - name: Compile static musl multicall binary and stage Docker context
-        id: meta
-        shell: bash
-        run: |
-          set -euo pipefail
-          SHORT_SHA="${GITHUB_SHA::7}"
-          DEV_TAG="rs-dev-${SHORT_SHA}"
-          CACHE_SCOPE="wx2tg-rs-runtime-${ARCH}"
-          CACHE_OPTS="mode=min,ignore-error=true"
-          echo "image_tag=${IMAGE}:${DEV_TAG}-${ARCH}" >> "$GITHUB_OUTPUT"
-          echo "cache_from=type=gha,scope=${CACHE_SCOPE}" >> "$GITHUB_OUTPUT"
-          echo "cache_to=type=gha,scope=${CACHE_SCOPE},${CACHE_OPTS}" \
-            >> "$GITHUB_OUTPUT"
+          (
+            docker pull -q "${IMAGE}:rs-cache-${ARCH}" >/dev/null 2>&1 || true
+          ) &
+          PULL_PID=$!
+
+          SYSROOT="$(rustc --print sysroot)"
+          LLD_BIN="$(
+            find "$SYSROOT" -name ld.lld 2>/dev/null | head -n1 || true
+          )"
+          DEPS_DIR="target/${RUST_TARGET}/dev-release/deps"
+          HAVE_C_DEPS=false
+          if [ "${RUST_CACHE_HIT}" = "true" ] &&
+            compgen -G "${DEPS_DIR}/liblibsqlite3_sys-*.rlib" >/dev/null &&
+            compgen -G "${DEPS_DIR}/libsilk_codec-*.rlib" >/dev/null &&
+            compgen -G "${DEPS_DIR}/librquickjs_sys-*.rlib" >/dev/null &&
+            compgen -G "${DEPS_DIR}/libring-*.rlib" >/dev/null; then
+            HAVE_C_DEPS=true
+          fi
+
+          NEED_PKGS=()
+          command -v cc >/dev/null 2>&1 || NEED_PKGS+=(gcc libc6-dev)
+          if [ -z "$LLD_BIN" ] && ! command -v ld.lld >/dev/null 2>&1; then
+            NEED_PKGS+=(lld)
+          fi
+          if [ "$HAVE_C_DEPS" != "true" ]; then
+            command -v musl-gcc >/dev/null 2>&1 || NEED_PKGS+=(musl-tools)
+            if ! ldconfig -p 2>/dev/null | grep -q libclang; then
+              NEED_PKGS+=(libclang-dev clang)
+            fi
+          fi
+          if [ "${#NEED_PKGS[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+              apt-get install -y -qq --no-install-recommends "${NEED_PKGS[@]}"
+          fi
 
           TU="$(echo "${RUST_TARGET}" | tr '[:lower:]-' '[:upper:]_')"
           MUSL_INC="/usr/include/${MUSL_ARCH}-linux-musl"
           export "CC_${TU}=musl-gcc"
           export "BINDGEN_EXTRA_CLANG_ARGS_${TU}=-isystem ${MUSL_INC}"
-          export "CARGO_TARGET_${TU}_RUSTFLAGS=-C link-arg=-fuse-ld=lld"
+          if [ -n "$LLD_BIN" ]; then
+            LLD_DIR="$(dirname "$LLD_BIN")"
+            RFLAGS="-C link-arg=-B${LLD_DIR} -C link-arg=-fuse-ld=lld"
+          else
+            RFLAGS="-C link-arg=-fuse-ld=lld"
+          fi
+          export "CARGO_TARGET_${TU}_RUSTFLAGS=${RFLAGS}"
 
           cargo build --locked --profile dev-release \
             --target "${RUST_TARGET}" --bin wechat2tg-rs
+
+          wait "$WEBUI_PID"
+          wait "$PULL_PID" || true
 
           CTX=/tmp/docker-ctx
           rm -rf "$CTX"
@@ -148,32 +191,23 @@ jobs:
           cp -a webui/dist "$CTX/webui-dist"
           cp Dockerfile "$CTX/Dockerfile"
 
-          # Verify native binary & offline prepare-state guard before pushing
           if "$CTX/bin/prepare-state" off >/dev/null 2>&1; then
             echo "prepare-state unexpectedly succeeded outside staging" >&2
             exit 1
           fi
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to DockerHub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-
-      - name: Package and push architecture image
-        uses: docker/build-push-action@v6
-        with:
-          context: /tmp/docker-ctx
-          file: /tmp/docker-ctx/Dockerfile
-          target: prebuilt
-          platforms: ${{ matrix.platform }}
-          push: true
-          tags: ${{ steps.meta.outputs.image_tag }}
-          cache-from: ${{ steps.meta.outputs.cache_from }}
-          cache-to: ${{ steps.meta.outputs.cache_to }}
+          CACHE_TAG="${IMAGE}:rs-cache-${ARCH}"
+          DEV_ARCH_TAG="${IMAGE}:${DEV_TAG}-${ARCH}"
+          DOCKER_BUILDKIT=1 docker build \
+            --target prebuilt \
+            --build-arg BUILDKIT_INLINE_CACHE=1 \
+            --cache-from "${CACHE_TAG}" \
+            -t "${DEV_ARCH_TAG}" \
+            -t "${CACHE_TAG}" \
+            -f "$CTX/Dockerfile" \
+            "$CTX"
+          docker push "${DEV_ARCH_TAG}"
+          docker push "${CACHE_TAG}"
 
   publish:
     name: Publish multi-arch rs-dev manifest
@@ -181,7 +215,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Login to DockerHub
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
@@ -193,13 +227,17 @@ jobs:
           DEV_TAG="rs-dev-${GITHUB_SHA::7}"
           docker buildx imagetools create \
             -t "$IMAGE:rs-dev-amd64" \
-            "$IMAGE:$DEV_TAG-amd64"
+            "$IMAGE:$DEV_TAG-amd64" &
+          P1=$!
           docker buildx imagetools create \
             -t "$IMAGE:rs-dev-arm64" \
-            "$IMAGE:$DEV_TAG-arm64"
+            "$IMAGE:$DEV_TAG-arm64" &
+          P2=$!
           docker buildx imagetools create \
             -t "$IMAGE:$DEV_TAG" \
             -t "$IMAGE:rs-dev" \
             "$IMAGE:$DEV_TAG-amd64" \
-            "$IMAGE:$DEV_TAG-arm64"
+            "$IMAGE:$DEV_TAG-arm64" &
+          P3=$!
+          wait "$P1" "$P2" "$P3"
           docker buildx imagetools inspect "$IMAGE:rs-dev"
