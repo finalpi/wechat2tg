@@ -75,14 +75,7 @@ fn identity(template: &str, name: &str, alias: &str, topic: &str, member: &str) 
 
 impl Bridge {
     pub(crate) async fn template(&self, key: &str, default: &str) -> String {
-        if let Ok(v) = std::env::var(key) {
-            return v;
-        }
-        self.store
-            .get_app_setting(key)
-            .await
-            .ok()
-            .flatten()
+        bridge_webui::v6_setting(self.store.as_ref(),key).await.ok().flatten()
             .unwrap_or_else(|| default.to_string())
     }
 

@@ -292,6 +292,16 @@ impl TelegramClient {
         self.parse_response("getUpdates", resp).await
     }
 
+    /// Copy just the previously linked message. Never enumerate other chats or topics.
+    pub async fn copy_history_message(&self, source_chat:i64, source_id:i64, target_chat:i64, topic:Option<i64>) -> Result<i64,TelegramError> {
+        self.pace_chat(target_chat).await;
+        let mut body = json!({"from_chat_id":source_chat, "message_id":source_id, "chat_id":target_chat, "disable_notification":true});
+        if let Some(id) = topic { body["message_thread_id"] = json!(id); }
+        let result: Value = self.post_json("copyMessage", &body).await?;
+        result["message_id"].as_i64().filter(|v|*v>0)
+            .ok_or_else(||TelegramError::Transport("missing copyMessage receipt".to_owned()))
+    }
+
     pub async fn send_message(
         &self,
         chat_id: i64,

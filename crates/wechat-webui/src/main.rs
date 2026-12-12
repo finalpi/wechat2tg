@@ -17,8 +17,7 @@ async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn")),
         )
         .init();
 
@@ -28,9 +27,17 @@ async fn main() -> Result<()> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "sqlite://./storage/wechat2tg.db?mode=rwc".into());
 
-    let wx_server_url = std::env::var("WX_SERVER_URL")
-        .or_else(|_| std::env::var("BASE_API"))
-        .unwrap_or_else(|_| "http://127.0.0.1:8058/api".into());
+    let store = bridge_storage::connect(&database_url).await?;
+    let saved = bridge_webui::v6_environment(store.as_ref()).await?;
+    let option = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
+    if option("WEBUI_ENABLED").is_some_and(|v| matches!(v.as_str(), "false" | "0" | "off")) {
+        anyhow::bail!("Cannot start standalone server with WEBUI_ENABLED=false");
+    }
+    let wx_server_url = option("WX_SERVER_URL")
+        .or_else(|| option("BASE_API"))
+        .or_else(|| saved.get("BASE_API").cloned().filter(|v| !v.is_empty()))
+        .or_else(|| option("WX_SERVER_DEFAULT_URL"))
+        .unwrap_or_else(|| "http://127.0.0.1:8058/api".into());
 
     let host = std::env::var("WEBUI_HOST").unwrap_or_else(|_| "0.0.0.0".into());
     let port: u16 = std::env::var("WEBUI_PORT")
@@ -56,8 +63,11 @@ async fn main() -> Result<()> {
                 .find(|p| p.is_dir())
         });
 
-    let store = bridge_storage::connect(&database_url).await?;
     let auth_token = bridge_webui::resolve_auth_token(auth_token, store.as_ref()).await;
+    if std::env::args().any(|arg| arg == "--webui-token") {
+        println!("{}", auth_token.context("WebUI token unavailable")?);
+        return Ok(());
+    }
     let (mcp_write, mcp_read) = bridge_webui::resolve_mcp_tokens(store.as_ref()).await;
     let wx = Arc::new(WechatPadClient::new(&wx_server_url, None)?);
 
@@ -78,26 +88,27 @@ async fn main() -> Result<()> {
         && resp.code == 0
         && resp.success
     {
-            let (dev_id, dev_name) = wx
-                .get_cache_info(&wxid)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let device_type = std::env::var("WX_DEVICE_TYPE")
-                .or_else(|_| std::env::var("DEVICE_TYPE"))
-                .unwrap_or_else(|_| "ipad".into());
-            let _ = store
-                .save_session(&bridge_core::AccountSession {
-                    wxid: wxid.clone(),
-                    nickname: String::new(),
-                    device_type,
-                    device_id: dev_id,
-                    device_name: dev_name,
-                    updated_at: chrono::Utc::now().timestamp(),
-                })
-                .await;
-            info!(%wxid, "standalone wechat-webui attached to active wx2tg-server session");
+        let (dev_id, dev_name) = wx
+            .get_cache_info(&wxid)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let device_type = option("WX_DEVICE_TYPE")
+            .or_else(|| option("DEVICE_TYPE"))
+            .or_else(|| saved.get("DEVICE_TYPE").cloned())
+            .unwrap_or_else(|| "ipad".into());
+        let _ = store
+            .save_session(&bridge_core::AccountSession {
+                wxid: wxid.clone(),
+                nickname: String::new(),
+                device_type,
+                device_id: dev_id,
+                device_name: dev_name,
+                updated_at: chrono::Utc::now().timestamp(),
+            })
+            .await;
+        info!(%wxid, "standalone wechat-webui attached to active wx2tg-server session");
     }
 
     info!(
@@ -108,14 +119,7 @@ async fn main() -> Result<()> {
         "starting standalone wechat-webui (Telegram disabled)"
     );
 
-    let state = WebUiState::with_mcp_tokens(
-        store,
-        wx,
-        auth_token,
-        mcp_write,
-        mcp_read,
-        static_dir,
-        None,
-    );
+    let state =
+        WebUiState::with_mcp_tokens(store, wx, auth_token, mcp_write, mcp_read, static_dir, None);
     bridge_webui::serve(bind_addr, state).await
 }

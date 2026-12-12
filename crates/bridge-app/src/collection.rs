@@ -179,9 +179,7 @@ impl Bridge {
                     .await,
             "请在机器人私聊或已绑定的会话中操作"
         );
-        let target = msg
-            .reply_to_message
-            .as_deref()
+        let target = msg.real_reply()
             .filter(|t| t.chat.id == msg.chat.id && t.message_thread_id == msg.message_thread_id)
             .context("请回复要收藏的图片或表情")?;
         let (file, size) =

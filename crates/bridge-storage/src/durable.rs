@@ -34,8 +34,14 @@ pub(super) async fn migrate(pool: &Pool<DB>) -> Result<()> {
            wxid TEXT PRIMARY KEY, tg_chat_id BIGINT NOT NULL, tg_topic_id BIGINT, reason TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS rs.send_reservations (
            request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, response TEXT, created_at BIGINT NOT NULL)",
-        "CREATE INDEX IF NOT EXISTS idx_rs_inbox_by_request ON inbox (requestid)",
-        "CREATE INDEX IF NOT EXISTS idx_rs_inbox_by_remote ON inbox (wxid, remoteid)",
+        // Never silently delete conflicting legacy history: migration aborts
+        // with the named index and requires reconciliation on an offline copy.
+        "CREATE UNIQUE INDEX IF NOT EXISTS rs_inbox_request_uniq ON inbox(requestid)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS rs_inbox_remote_uniq ON inbox(wxid,remoteid)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS inbox_revoke_request ON inbox(revokerequestid)",
+        "UPDATE inbox SET telegramtracked=1 WHERE direction='incoming' AND telegramtracked IS NULL",
+        "UPDATE inbox SET telegramstatus='pending' WHERE telegramstatus='queued'",
+        "UPDATE inbox SET revokestatus='none' WHERE revokestatus IS NULL",
         // Do not choose a winner when both WeChat contacts were mapped to a single
         // destination before this migration. Retain the pair for manual resolution.
         "INSERT INTO rs.retired_bindings (wxid,tg_chat_id,tg_topic_id,reason)
@@ -135,10 +141,14 @@ pub(super) async fn update_binding(pool: &Pool<DB>, b: &Binding) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn import(store: &Store) -> Result<V6ImportSummary> {
+pub(super) async fn import(store: &Store, mode: &str) -> Result<V6ImportSummary> {
+    ensure!(
+        matches!(mode, "off" | "official_only" | "categorized" | "unified"),
+        "unsupported forum mode"
+    );
     let groups = store.table_exists("bind_group").await?;
-    let topics = store.table_exists("chat_topic").await?;
-    let official = store.table_exists("official_account_topic").await?;
+    let topics = mode != "off" && store.table_exists("chat_topic").await?;
+    let official = mode != "off" && store.table_exists("official_account_topic").await?;
     let forum = store.table_exists("chat_forum").await?;
     let oa_forum = store.table_exists("official_account_forum").await?;
     if !groups && !topics && !official && !forum && !oa_forum {
@@ -193,15 +203,16 @@ pub(super) async fn import(store: &Store) -> Result<V6ImportSummary> {
             r#"INSERT INTO rs_import_candidates
             SELECT "wxId","chatId","threadId",COALESCE(NULLIF(TRIM(alias),''),name,''),
             (type=1 OR "wxId" LIKE '%@chatroom'),"isReceive","isForwardOthers",'','topic',3
-            FROM chat_topic WHERE "wxId"<>'' AND "chatId"<>0 AND "threadId">0 AND status='ready'"#,
-        )
+            FROM chat_topic WHERE "wxId"<>'' AND "chatId"<>0 AND "threadId">1 AND status='ready'
+            AND ($1<>'official_only' OR (category='official' AND type=0 AND "wxId" NOT LIKE '%@openim'))"#,
+        ).bind(mode)
         .execute(&mut *tx)
         .await?;
     }
     if official {
         sqlx::query(r#"INSERT INTO rs_import_candidates
             SELECT "wxId","chatId","threadId",COALESCE(name,''),false,"isReceive","isForwardOthers",'','official',2
-            FROM official_account_topic WHERE "wxId"<>'' AND "chatId"<>0 AND "threadId">0 AND status='ready'"#)
+            FROM official_account_topic WHERE "wxId"<>'' AND "chatId"<>0 AND "threadId">1 AND status='ready'"#)
             .execute(&mut *tx).await?;
     }
     for stmt in [
@@ -359,7 +370,7 @@ pub(super) async fn prune(pool: &Pool<DB>, before_ts: i64) -> Result<u64> {
         "DELETE FROM rs.message_links WHERE created_at < $1",
         "DELETE FROM inbox WHERE timestamp>0
           AND (CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END)<$1
-          AND status NOT IN ('sending','unknown') AND COALESCE(telegramstatus,'') NOT IN ('queued','syncing')",
+          AND status NOT IN ('sending','unknown') AND COALESCE(telegramstatus,'') NOT IN ('queued','pending','syncing')",
         "DELETE FROM rs.send_reservations WHERE response IS NOT NULL AND created_at < $1",
     ] {
         count+=sqlx::query(&sql(stmt)).bind(before_ts).execute(&mut *tx).await?.rows_affected();
@@ -369,7 +380,7 @@ pub(super) async fn prune(pool: &Pool<DB>, before_ts: i64) -> Result<u64> {
 }
 
 async fn sync_status(tx: &mut Tx<'_>, id: i64, status: &str) -> Result<()> {
-    sqlx::query(&sql("UPDATE inbox SET telegramstatus=$1
+    sqlx::query(&sql("UPDATE inbox SET telegramstatus=$1,telegramtracked=1
         WHERE (wxid,remoteid) IN (SELECT wx_conversation_id,wx_msg_id FROM rs.rs_outbox
           WHERE id=$2 AND wx_msg_id NOT IN ('','0'))
         OR (remoteid IS NULL AND EXISTS (SELECT 1 FROM rs.rs_outbox o
@@ -397,7 +408,7 @@ pub(super) async fn enqueue(pool: &Pool<DB>, item: &NewOutboxItem) -> Result<Opt
         .bind(&item.payload_json).bind(Utc::now().timestamp())
         .fetch_optional(&mut *tx).await?;
     if let Some(id) = id {
-        sync_status(&mut tx, id, "queued").await?;
+        sync_status(&mut tx, id, "pending").await?;
     }
     tx.commit().await?;
     Ok(id)
@@ -423,6 +434,168 @@ pub(super) async fn finish(pool: &Pool<DB>, id: i64, error: Option<&str>) -> Res
     sync_status(&mut tx, id, status).await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub(super) async fn legacy_moments(
+    store: &Store,
+    scope: &str,
+    target: &str,
+) -> Result<Option<serde_json::Value>> {
+    if !store.table_exists("moments_posts").await?
+        || !store.table_exists("moments_contacts").await?
+    {
+        return Ok(None);
+    }
+    let enabled = sqlx::query_scalar::<_, i32>(
+        "SELECT enabled FROM moments_contacts WHERE scope=$1 AND target=$2",
+    )
+    .bind(scope)
+    .bind(target)
+    .fetch_optional(&store.pool)
+    .await?;
+    let posts:Vec<_>=sqlx::query("SELECT post,images FROM moments_posts WHERE scope=$1 AND target=$2 ORDER BY published DESC,id DESC")
+        .bind(scope).bind(target).fetch_all(&store.pool).await?.into_iter().map(|r|serde_json::json!({
+            "post":r.get::<String,_>("post"),"images":r.get::<String,_>("images")
+        })).collect();
+    if enabled.is_none() && posts.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        serde_json::json!({"enabled":enabled==Some(1),"posts":posts}),
+    ))
+}
+
+pub(super) async fn legacy_media(store: &Store, id: &str) -> Result<Option<serde_json::Value>> {
+    if !store.table_exists("media").await? {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT id,name,kind,mime,CAST(size AS BIGINT) AS size,digest FROM media WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&store.pool)
+    .await?;
+    Ok(row.map(|r| {
+        serde_json::json!({
+            "id":id,"name":r.try_get::<String,_>("name").ok(),
+            "mime":r.try_get::<String,_>("mime").ok(),"kind":r.try_get::<String,_>("kind").ok(),
+            "size":r.try_get::<i64,_>("size").ok(),"digest":r.try_get::<String,_>("digest").ok()
+        })
+    }))
+}
+
+pub(super) async fn protected_group_ids(store: &Store) -> Result<Vec<i64>> {
+    let mut ids: Vec<i64> = sqlx::query_scalar(&sql(
+        "SELECT DISTINCT tg_chat_id FROM rs.retired_bindings WHERE tg_chat_id<0",
+    ))
+    .fetch_all(&store.pool)
+    .await?;
+    for (table, column) in [
+        ("bind_group", "chatId"),
+        ("chat_topic", "migratedFromChatId"),
+        ("chat_forum", "chatId"),
+        ("official_account_forum", "chatId"),
+    ] {
+        if store.table_exists(table).await? && store.has_field(table, column).await? {
+            let query = format!(
+                r#"SELECT DISTINCT CAST("{column}" AS BIGINT) FROM {table} WHERE "{column}"<0"#
+            );
+            ids.extend(
+                sqlx::query_scalar::<_, i64>(&query)
+                    .fetch_all(&store.pool)
+                    .await?,
+            );
+        }
+    }
+    let stored:Vec<String>=sqlx::query_scalar(&sql("SELECT value FROM rs.app_kv WHERE key LIKE 'route:standalone:%' OR key LIKE 'forum:%' OR key='official_forum_chat_id'"))
+        .fetch_all(&store.pool).await?;
+    for value in stored {
+        if let Ok(id) = value.parse::<i64>() {
+            ids.push(id);
+        } else if let Ok(binding) = serde_json::from_str::<Binding>(&value) {
+            ids.push(binding.tg_chat_id);
+        } else {
+            anyhow::bail!("unreadable historical destination, orphan scan stopped");
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+pub(super) async fn save_inbox(pool: &Pool<DB>, msg: &InboxMessage) -> Result<i64> {
+    let remote = msg
+        .remote_id
+        .as_deref()
+        .filter(|id| !id.is_empty() && *id != "0");
+    let tg_status = match msg.telegram_status.as_deref() {
+        Some("queued") => Some("pending"),
+
+        other => other,
+    };
+    if msg.id > 0 {
+        let res = sqlx::query(
+            "UPDATE inbox SET status=$1,attachmentid=COALESCE($2,attachmentid),
+            details=COALESCE($3,details),telegramstatus=COALESCE($4,telegramstatus),
+            revokestatus=COALESCE($5,revokestatus),revokedat=COALESCE($6,revokedat),
+            remoteid=COALESCE($7,remoteid),revoketelegramstatus=COALESCE($8,revoketelegramstatus)
+            WHERE id=$9 AND wxid=$10",
+        )
+        .bind(&msg.status)
+        .bind(&msg.attachment_id)
+        .bind(&msg.details)
+        .bind(tg_status)
+        .bind(&msg.revoke_status)
+        .bind(msg.revoked_at)
+        .bind(remote)
+        .bind(&msg.revoke_telegram_status)
+        .bind(msg.id)
+        .bind(&msg.wxid)
+        .execute(pool)
+        .await?;
+        ensure!(res.rows_affected() == 1, "inbox row no longer exists");
+        return Ok(msg.id);
+    }
+    // A server echo and a send receipt may arrive in either order. Reuse the
+    // original row id, preserving its tracking state and request ownership.
+    let tracked =
+        msg.direction == "incoming" || matches!(tg_status, Some("pending" | "syncing" | "failed"));
+    let id=sqlx::query_scalar("INSERT INTO inbox (requestid,wxid,remoteid,senderid,sendername,body,direction,type,status,
+            timestamp,attachmentid,telegramstatus,source,details,bodyformat,hidden,revokestatus,revokedat,
+            revoketelegramstatus,telegramtracked)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,COALESCE($17,'none'),$18,COALESCE($19,'none'),$20)
+        ON CONFLICT(wxid,remoteid) DO UPDATE SET
+            requestid=COALESCE(inbox.requestid,excluded.requestid),
+            status=CASE WHEN excluded.requestid IS NOT NULL THEN excluded.status ELSE inbox.status END,
+            details=COALESCE(inbox.details,excluded.details),
+            attachmentid=COALESCE(inbox.attachmentid,excluded.attachmentid)
+        WHERE excluded.requestid IS NULL OR (inbox.direction=excluded.direction
+            AND (inbox.requestid IS NULL OR inbox.requestid=excluded.requestid))
+        RETURNING id")
+        .bind(&msg.request_id).bind(&msg.wxid).bind(remote).bind(&msg.sender_id)
+        .bind(&msg.sender_name).bind(&msg.body).bind(&msg.direction).bind(&msg.msg_type)
+        .bind(&msg.status).bind(msg.timestamp).bind(&msg.attachment_id).bind(tg_status)
+        .bind(&msg.source).bind(&msg.details).bind(&msg.body_format).bind(msg.hidden)
+        .bind(&msg.revoke_status).bind(msg.revoked_at).bind(&msg.revoke_telegram_status)
+        .bind(i32::from(tracked))
+        .fetch_one(pool).await?;
+    Ok(id)
+}
+
+pub(super) async fn quarantine_inflight(pool: &Pool<DB>) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    let affected = sqlx::query(&sql(
+        "UPDATE rs.rs_outbox SET status='unknown',updated_at=$1
+        WHERE status='sending' RETURNING id",
+    ))
+    .bind(Utc::now().timestamp())
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in &affected {
+        sync_status(&mut tx, row.get("id"), "unknown").await?;
+    }
+    tx.commit().await?;
+    Ok(affected.len() as u64)
 }
 #[cfg(test)]
 pub(super) mod tests {
@@ -498,6 +671,7 @@ pub(super) mod tests {
             hidden: 0,
             revoke_status: None,
             revoked_at: None,
+            revoke_telegram_status: None,
         };
         let first = store.insert_inbox_message(&msg).await?;
         msg.request_id = None;
@@ -537,7 +711,7 @@ pub(super) mod tests {
                 .unwrap()
                 .telegram_status
                 .as_deref(),
-            Some("queued")
+            Some("pending")
         );
         store.mark_outbox_sent(id).await?;
         assert_eq!(

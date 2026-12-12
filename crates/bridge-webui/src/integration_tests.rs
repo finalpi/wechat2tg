@@ -288,6 +288,7 @@ async fn incremental_read_starts_now_and_paginates_visible_incoming_messages() -
         body_format: None,
         hidden: 0,
         revoke_status: None,
+        revoke_telegram_status: None,
         revoked_at: None,
     };
     s.store
@@ -349,5 +350,192 @@ async fn built_frontend_and_assets_served_by_rust() -> Result<()> {
         );
         assert!(response.bytes().await?.len() > 1000);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn v6_documents_override_old_rows_without_exposing_embedded_secrets() -> Result<()> {
+    let (s, _, client) = setup().await?;
+    let db = &s.store;
+    db.set_app_setting("environment",&json!({"AI_MODEL":"legacy-ai","AI_API_KEY":"legacy-secret-key","OPEN_API_KEY":"v6-compatibility-test","CONTACT_MESSAGE_GROUP":"old-format","PROXY_PASSWORD":"private-proxy"}).to_string()).await?;
+    db.set_app_setting("mcp",&json!({"enabled":false,"write":"rotated-write-token","read":"rotated-read-token","endpoint":"https://example.invalid/mcp","scriptPath":"/opt/wechat-mcp.cjs"}).to_string()).await?;
+    let url = listen(build_router(s.clone())).await?;
+    let auth = "web-test-session-token";
+    let read = async |path: &str| -> Result<Value> {
+        Ok(client
+            .get(format!("{url}/api/{path}"))
+            .bearer_auth(auth)
+            .send()
+            .await?
+            .json()
+            .await?)
+    };
+    let config = read("config").await?;
+    assert_eq!(config["values"]["CONTACT_MESSAGE_GROUP"], "old-format");
+    assert_eq!(config["values"]["AI_MODEL"], "legacy-ai");
+    for data in [read("settings").await?, config.clone()] {
+        let raw = data.to_string();
+        for secret in [
+            "legacy-secret-key",
+            "private-proxy",
+            "rotated-write-token",
+            "rotated-read-token",
+            "v6-compatibility-test",
+        ] {
+            assert!(!raw.contains(secret));
+        }
+    }
+    let patch=client.patch(format!("{url}/api/config")).bearer_auth(auth)
+        .json(&json!({"revision":config["revision"],"values":{"AI_MODEL":"new-ai","MESSAGE_DISPLAY":"#[body]"}})).send().await?;
+    assert!(patch.status().is_success());
+    let saved: Value = serde_json::from_str(&db.get_app_setting("environment").await?.unwrap())?;
+    assert_eq!(saved["PROXY_PASSWORD"], "private-proxy");
+    assert_eq!(saved["AI_MODEL"], "new-ai");
+    let rpc = |token: &str| {
+        client
+            .post(format!("{url}/mcp"))
+            .bearer_auth(token)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+    };
+    assert_eq!(
+        rpc("rotated-read-token").await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let meta = read("mcp/settings").await?;
+    let patch = client
+        .patch(format!("{url}/api/mcp/settings"))
+        .bearer_auth(auth)
+        .json(&json!({"revision":meta["revision"],"enabled":true}))
+        .send()
+        .await?;
+    assert!(patch.status().is_success());
+    assert_eq!(
+        rpc("write-mcp-test-token").await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(rpc("rotated-read-token").await?.status(), StatusCode::OK);
+    let rotate = |revision: &Value, value: &str| {
+        client
+            .post(format!("{url}/api/mcp/token"))
+            .bearer_auth(auth)
+            .json(&json!({"revision":revision,"action":"replace","role":"read","token":value}))
+            .send()
+    };
+    assert_eq!(
+        rotate(&meta["revision"], "fresh-read-only-value")
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let fresh = read("mcp/settings").await?;
+    assert_eq!(
+        rotate(&fresh["revision"], "rotated-write-token")
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        rotate(&fresh["revision"], "fresh-read-only-value")
+            .await?
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        rpc("rotated-read-token").await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(rpc("fresh-read-only-value").await?.status(), StatusCode::OK);
+    let doc: Value = serde_json::from_str(&db.get_app_setting("mcp").await?.unwrap())?;
+    assert_eq!(doc["read"], "fresh-read-only-value");
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_cursors_and_cached_official_menu() -> Result<()> {
+    let (s, _, client) = setup().await?;
+    for i in 0..5 {
+        s.store
+            .upsert_contact(&Contact {
+                wxid: format!("gh_{i}"),
+                nickname: format!("Account {i}"),
+                remark: String::new(),
+                alias: String::new(),
+                avatar_url: String::new(),
+                verify_flag: Some(8),
+                kind: ContactKind::Personal,
+                updated_at: 0,
+            })
+            .await?;
+    }
+    s.store.set_app_setting("official-menu:gh_0", &json!({"buttons":[{"name":"Docs","kind":"url","url":"https://example.invalid/","private":"unused"}]}).to_string()).await?;
+    let url = listen(build_router(s)).await?;
+    let read = async |path: &str| -> Result<Value> {
+        Ok(client
+            .get(format!("{url}/api/{path}"))
+            .bearer_auth("web-test-session-token")
+            .send()
+            .await?
+            .json()
+            .await?)
+    };
+    let first = read("contacts?order=letter&kind=official&limit=2").await?;
+    let second = read("contacts?order=letter&kind=official&limit=2&offset=2").await?;
+    assert_eq!(first["offset"], 2);
+    assert_eq!(second["offset"], 4);
+    assert_ne!(first["contacts"][0]["wxId"], second["contacts"][0]["wxId"]);
+    assert_eq!(second["contacts"][0]["indexLetter"], "A");
+    let menu = read("contacts/menu?wxId=gh_0").await?;
+    assert_eq!(menu["menu"]["buttons"][0]["name"], "Docs");
+    assert!(!menu.to_string().contains("unused"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_mini_app_session_stops_existing_sse() -> Result<()> {
+    let (s, _, client) = setup().await?;
+    let (token, _) = s.issue_mini_app_session();
+    let url = listen(build_router(s.clone())).await?;
+    let mut resp = client
+        .get(format!("{url}/api/messages/events"))
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    let first = resp.chunk().await?.unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("ready"));
+    s.revoke_mini_app_session(&token);
+    s.publish_event(WebUiEvent::StatusChanged {
+        wechat_logged_in: false,
+    });
+    let next = tokio::time::timeout(std::time::Duration::from_secs(2), resp.chunk())
+        .await??
+        .unwrap();
+    assert!(String::from_utf8_lossy(&next).contains("auth-expired"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_display_reads_scoped_v6_document_and_updates_it() -> Result<()> {
+    let (s, _, _) = setup().await?;
+    let cfg = BotRuntimeConfig {
+        chat_id: 23,
+        bot_id: 19,
+        ..Default::default()
+    };
+    s.store.save_v6_bot_config(&cfg).await?;
+    let store = s.store.as_ref();
+    store.set_app_setting("telegram-display-v1",r#"{"version":1,"botId":19,"ownerId":23,"global":"compatible","chats":{"-55":"enhanced"}}"#).await?;
+    let mut doc = display_policy(store).await?;
+    assert_eq!(doc["global"], "compatible");
+    doc["global"] = json!("auto");
+    save_display_policy(store, &doc).await?;
+    let saved: Value = serde_json::from_str(
+        &store
+            .get_app_setting("telegram-display:19:23")
+            .await?
+            .unwrap(),
+    )?;
+    assert_eq!(saved["chats"]["-55"], "enhanced");
+    assert_eq!(display_policy(store).await?["global"], "auto");
     Ok(())
 }

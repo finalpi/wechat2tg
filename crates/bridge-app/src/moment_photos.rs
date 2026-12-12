@@ -177,3 +177,32 @@ mod tests {
         assert!(photo_url("https://mmsns.qpic.cn/not-media/id/0").is_none());
     }
 }
+
+pub(crate) async fn import_images(
+    account: &str,
+    target: &str,
+    id: u64,
+    images: Vec<String>,
+) -> Result<()> {
+    use base64::Engine;
+    let folder = dir(account, target);
+    if !images.is_empty() {
+        tokio::fs::create_dir_all(&folder).await?;
+    }
+    for (idx, raw) in images.into_iter().enumerate() {
+        let file = folder.join(format!("{id}-{idx}.jpg"));
+        if tokio::fs::try_exists(&file).await? {
+            continue;
+        }
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw) else {
+            continue;
+        };
+        if !bytes.starts_with(&[255, 216, 255]) {
+            continue;
+        }
+        let tmp = file.with_extension("tmp");
+        tokio::fs::write(&tmp, bytes).await?;
+        tokio::fs::rename(tmp, file).await?;
+    }
+    Ok(())
+}

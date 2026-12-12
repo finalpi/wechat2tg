@@ -264,8 +264,7 @@ impl Bridge {
         );
     }
     pub(crate) async fn handle_pending_command(&self, msg: &TgMessage) -> bool {
-        if msg.reply_to_message.is_some() && msg.text.as_deref().is_some_and(|t| t.trim() == "收藏")
-        {
+        if msg.real_reply().is_some() && msg.text.as_deref().is_some_and(|t| t.trim() == "收藏") {
             let reply = self
                 .collect_reply(msg)
                 .await
@@ -285,6 +284,7 @@ impl Bridge {
         else {
             return false;
         };
+        let _route_guard = self.group_create_lock.read().await;
         if p.created.elapsed() > Duration::from_secs(600)
             || self.active_wxid().await.as_deref() != Some(&p.account)
             || !matches!(self.current_target(msg).await,Ok(t) if t==p.binding)
@@ -361,7 +361,7 @@ impl Bridge {
                 let qr = if prompted {
                     Some(msg)
                 } else {
-                    msg.reply_to_message.as_deref()
+                    msg.real_reply()
                 };
                 let input = if arg.is_empty() && official {
                     if let Some(qr) = qr {
@@ -416,7 +416,7 @@ impl Bridge {
                         .collect::<Vec<_>>();
                     let mut content = body.to_string();
                     let mut allow_direct = false;
-                    if let Some(reply) = msg.reply_to_message.as_deref() {
+                    if let Some(reply) = msg.real_reply() {
                         let link = self
                             .store
                             .find_link_by_tg(msg.chat.id, reply.message_id)
@@ -767,8 +767,7 @@ impl Bridge {
     }
     async fn restore_location(&self, msg: &TgMessage) -> Result<()> {
         let reply = msg
-            .reply_to_message
-            .as_deref()
+            .real_reply()
             .filter(|r| {
                 r.chat.id == msg.chat.id && r.from.as_ref().is_some_and(|s| s.id == self.bot_id)
             })
@@ -839,7 +838,12 @@ impl Bridge {
         let mut cursor = 0;
         let mut md5 = String::new();
         let mut complete = false;
-        for _ in 0..50 {
+        let deadline = Instant::now() + Duration::from_secs(15 * 60);
+        let checkpoint = format!("moments-cursor:{account}:{target}");
+        if let Some(v) = self.store.get_kv(&checkpoint).await? {
+            cursor = v.parse().unwrap_or_default();
+        }
+        while Instant::now() < deadline {
             ensure!(
                 self.active_wxid().await.as_deref() == Some(account),
                 "账号已切换"
@@ -853,6 +857,14 @@ impl Bridge {
                     posts.insert(id, p);
                 }
             }
+            ensure!(
+                cursor == 0 || next == 0 || next < cursor,
+                "微信返回了重复的朋友圈游标"
+            );
+            self.store
+                .set_kv(&key, &serde_json::to_string(&posts)?)
+                .await?;
+            self.store.set_kv(&checkpoint, &next.to_string()).await?;
             if next == 0 {
                 complete = true;
                 break;
@@ -877,14 +889,30 @@ impl Bridge {
         let Some(account) = self.active_wxid().await else {
             return;
         };
-        let Ok(binds) = self.store.list_bindings().await else {
-            return;
-        };
-        for b in binds.into_iter().filter(|b| !b.is_room) {
-            let key = format!("moments-daily:{account}:{}", b.wxid);
-            if self.store.get_kv(&key).await.ok().flatten().as_deref() == Some("true")
-                && self.archive_moments(&account, &b.wxid).await.is_err()
-            {
+        let mut targets = self
+            .store
+            .legacy_moments_targets(&legacy_scope(self.cfg.tg_owner_id, &account))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if let Ok(binds) = self.store.list_bindings().await {
+            targets.extend(binds.into_iter().filter(|b| !b.is_room).map(|b| b.wxid));
+        }
+        for target in targets {
+            if self.active_wxid().await.as_deref() != Some(&account) {
+                break;
+            }
+            let key = format!("moments-daily:{account}:{target}");
+            let enabled = match self.store.get_kv(&key).await {
+                Ok(Some(value)) => value == "true",
+                Ok(None) => {
+                    self.import_moments(&account, &target).await.is_ok()
+                        && self.store.get_kv(&key).await.ok().flatten().as_deref() == Some("true")
+                }
+                _ => false,
+            };
+            if enabled && self.archive_moments(&account, &target).await.is_err() {
                 tracing::warn!("daily Moments sync failed");
             }
         }
@@ -923,6 +951,7 @@ impl Bridge {
             is_official_verify_flag(contact.verify_flag) == Some(false),
             "请指定普通好友"
         );
+        self.import_moments(&account, &target).await?;
         if cmd == "/savemoments" {
             if matches!(arg, "on" | "off") {
                 ensure!(
@@ -962,7 +991,7 @@ impl Bridge {
                         let suffix = if complete {
                             ""
                         } else {
-                            "已达到单次 50 页上限。"
+                            "本次保存已到时间上限，下一次从当前页继续。"
                         };
                         let who = if chat > 0 {
                             format!("{target} ")
@@ -1073,6 +1102,9 @@ impl Bridge {
 }
 
 impl CommandCard {
+    pub(crate) fn is_scope(&self, scope: Scope) -> bool {
+        self.scope == scope
+    }
     pub(crate) fn belongs_to(&self, msg: &TgMessage) -> bool {
         self.scope == scope(msg)
     }
@@ -1112,5 +1144,77 @@ mod tests {
         p.toggle("all").unwrap();
         assert_eq!(p.choices()[0].0, "notify@all");
         assert!(p.toggle("9999").is_err());
+    }
+}
+
+fn legacy_scope(owner: i64, account: &str) -> String {
+    serde_json::json!([owner, account]).to_string()
+}
+fn legacy_post(row: &Value, target: &str) -> Option<(u64, Value, Vec<String>)> {
+    let snapshot: Value = serde_json::from_str(row["post"].as_str()?).ok()?;
+    let post = &snapshot["post"];
+    if post["target"] != target {
+        return None;
+    }
+    let id = post["id"].as_str()?.parse::<u64>().ok()?;
+    if id == 0 || post["time"].as_i64()? <= 0 {
+        return None;
+    }
+    let images: Vec<String> = serde_json::from_str(row["images"].as_str()?).ok()?;
+    if images.len() > 9 || images.iter().map(|s| s.len()).sum::<usize>() > 12 * 1024 * 1024 {
+        return None;
+    }
+    let value = serde_json::json!({
+        "id":id,"text":post["text"],"time":post["time"],"comments":post["comments"],"likes":post["likes"],
+        "photos":vec![Value::Null;images.len()]
+    });
+    Some((id, value, images))
+}
+
+impl Bridge {
+    async fn import_moments(&self, account: &str, target: &str) -> Result<()> {
+        static IMPORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = IMPORT.lock().await;
+        let key = format!("moments:{account}:{target}");
+        let marker = format!(
+            "moments-imported:{}:{account}:{target}",
+            self.cfg.tg_owner_id
+        );
+        if self.store.get_kv(&marker).await?.is_some() {
+            return Ok(());
+        }
+        let scope = legacy_scope(self.cfg.tg_owner_id, account);
+        let Some(legacy) = self.store.legacy_moments(&scope, target).await? else {
+            return Ok(());
+        };
+        let mut posts = self.read_archive(&key).await?;
+        let daily = format!("moments-daily:{account}:{target}");
+        if legacy["enabled"] == true && self.store.get_kv(&daily).await?.is_none() {
+            self.store.set_kv(&daily, "true").await?;
+        }
+        for row in legacy["posts"].as_array().into_iter().flatten() {
+            if let Some((id, value, images)) = legacy_post(row, target) {
+                super::moment_photos::import_images(account, target, id, images).await?;
+                posts.entry(id).or_insert(value);
+            }
+        }
+        self.store
+            .set_kv(&key, &serde_json::to_string(&posts)?)
+            .await?;
+        self.store.set_kv(&marker, "true").await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    #[test]
+    fn legacy_contact_scope_is_checked() {
+        let p = serde_json::json!({"post":{"target":"test","id":"18446744073709551615","time":100,"text":"Hi"}});
+        let row = serde_json::json!({"post":p.to_string(),"images":"[]"});
+        assert_eq!(legacy_scope(42, "wx_a"), "[42,\"wx_a\"]");
+        assert_eq!(legacy_post(&row, "test").unwrap().0, u64::MAX);
+        assert!(legacy_post(&row, "other").is_none());
     }
 }

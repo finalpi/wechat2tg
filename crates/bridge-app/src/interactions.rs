@@ -682,7 +682,7 @@ pub fn apply_settings_toggle(cfg: &mut BotRuntimeConfig, key: &str) -> Option<&'
 }
 
 /// Exact `origin/v6` `/message` receive status toggle card.
-pub fn render_receive_status_card(is_receive: bool) -> (String, String, InlineKeyboardMarkup) {
+pub fn render_receive_status_card(is_receive: bool, key:&str) -> (String, String, InlineKeyboardMarkup) {
     let status = if is_receive { "接收消息" } else { "屏蔽消息" };
     let next_status = if is_receive { "屏蔽消息" } else { "接收消息" };
     let note = if is_receive {
@@ -699,7 +699,7 @@ pub fn render_receive_status_card(is_receive: bool) -> (String, String, InlineKe
     let rich_html = build_rich_status_card_html(title, None, "当前状态", status, Some(note));
     let btn = InlineButton::callback(
         format!("{} 切换为{next_status}", if is_receive { "🔕" } else { "🔔" }),
-        "message",
+        format!("message:{key}"),
     )
     .with_style(if is_receive { "danger" } else { "primary" });
     (html, rich_html, InlineKeyboardMarkup::single_row(vec![btn]))
@@ -708,6 +708,7 @@ pub fn render_receive_status_card(is_receive: bool) -> (String, String, InlineKe
 /// Exact `origin/v6` `/forward` forward-others toggle card.
 pub fn render_forward_status_card(
     is_forward_others: bool,
+    key:&str,
 ) -> (String, String, InlineKeyboardMarkup) {
     let status = if is_forward_others { "开启转发" } else { "关闭转发" };
     let next_status = if is_forward_others { "关闭转发" } else { "开启转发" };
@@ -728,7 +729,7 @@ pub fn render_forward_status_card(
             "{} 切换为{next_status}",
             if is_forward_others { "🚫" } else { "➡️" }
         ),
-        "forward",
+        format!("forward:{key}"),
     )
     .with_style(if is_forward_others { "danger" } else { "primary" });
     (html, rich_html, InlineKeyboardMarkup::single_row(vec![btn]))

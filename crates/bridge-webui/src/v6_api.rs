@@ -281,6 +281,7 @@ async fn handle_messages_status(
 pub(crate) struct V6ContactsQuery {
     pub(crate) q: Option<String>,
     pub(crate) kind: Option<String>,
+    pub(crate) order: Option<String>,
     pub(crate) offset: Option<usize>,
     pub(crate) limit: Option<usize>,
     pub(crate) token: Option<String>,
@@ -419,7 +420,15 @@ pub(crate) async fn handle_v6_contacts(
             continue;
         }
 
+        let initial = name
+            .trim()
+            .chars()
+            .next()
+            .filter(char::is_ascii_alphabetic)
+            .map(|c| c.to_ascii_uppercase())
+            .unwrap_or('#');
         all.push(json!({
+            "indexLetter":initial,
             "wxId": c.wxid,
             "name": name,
             "nickname": nickname,
@@ -434,14 +443,26 @@ pub(crate) async fn handle_v6_contacts(
         }));
     }
 
+    if q.order.as_deref() == Some("letter") {
+        all.sort_by(|a, b| {
+            let key = |v: &Value| {
+                (
+                    v["indexLetter"] == "#",
+                    v["name"].as_str().unwrap_or("").to_lowercase(),
+                    v["wxId"].as_str().unwrap_or("").to_string(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+    }
     let total = all.len();
     let page: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
-    let has_more = offset + page.len() < total;
+    let has_more = offset.saturating_add(page.len()) < total;
 
     Json(json!({
         "contacts": page,
         "hasMore": has_more,
-        "offset": offset,
+        "offset": offset.saturating_add(page.len()),
         "directoryAvailable": true,
         "counts": counts,
         "total": total,
@@ -466,7 +487,7 @@ fn clean_name(raw: Option<&str>) -> Option<String> {
         .map(String::from)
 }
 
-fn extract_source_xml(source: Option<&str>) -> Option<String> {
+pub fn extract_source_xml(source: Option<&str>) -> Option<String> {
     let raw = source?.trim();
     if raw.is_empty() {
         return None;
@@ -511,17 +532,112 @@ fn strip_simple_html_tags(input: &str) -> String {
         .replace("&amp;", "&")
 }
 
+// v6 paths are one-based positions within the containing transcript
+// ("root", "2", "2.3", ...), not indexes into a flattened list.
+fn transcript_level(xml: &str) -> (bridge_core::ChatRecord, BTreeMap<usize, String>) {
+    use quick_xml::{Reader, events::Event};
+    let mut reader = Reader::from_str(xml);
+    let mut result = String::new();
+    let mut nested = BTreeMap::new();
+    let mut start = 0;
+    let mut index = 0;
+    let mut in_item = false;
+    loop {
+        let before = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(tag)) if tag.name().as_ref().eq_ignore_ascii_case(b"dataitem") => {
+                index += 1;
+                in_item = true;
+            }
+            Ok(Event::End(tag)) if tag.name().as_ref().eq_ignore_ascii_case(b"dataitem") => {
+                in_item = false
+            }
+            Ok(Event::Start(tag))
+                if in_item
+                    && matches!(
+                        tag.name().as_ref(),
+                        b"recordxml" | b"recorditem" | b"recordinfo"
+                    ) =>
+            {
+                let Ok(span) = reader.read_to_end(tag.name()) else {
+                    break;
+                };
+                let raw = xml[span.start as usize..span.end as usize].trim();
+                let child = if let Some(text) = raw
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|x| x.strip_suffix("]]>"))
+                {
+                    text.to_owned()
+                } else if !raw.contains('<') {
+                    quick_xml::escape::unescape(raw)
+                        .unwrap_or_default()
+                        .into_owned()
+                } else {
+                    raw.to_owned()
+                };
+                if !child.is_empty() {
+                    nested.insert(index, child);
+                }
+                result.push_str(&xml[start..before]);
+                start = reader.buffer_position() as usize;
+            }
+            Err(_) | Ok(Event::Eof) => break,
+            _ => {}
+        }
+    }
+    result.push_str(&xml[start..]);
+    (bridge_core::parse_chat_record(&result), nested)
+}
+fn child_path(path: &str, id: usize) -> String {
+    if path == "root" {
+        id.to_string()
+    } else {
+        format!("{path}.{id}")
+    }
+}
+pub fn select_transcript(input: &str, path: &str) -> Option<bridge_core::ChatRecord> {
+    let mut level = transcript_level(input);
+    if !matches!(path, "root" | "0") {
+        if path.len() > 80 || path.split('.').count() > 6 {
+            return None;
+        }
+        for item in path.split('.') {
+            let n = item.parse::<usize>().ok()?;
+            let inner = level.1.remove(&n)?;
+            level = transcript_level(&inner);
+        }
+    }
+    Some(level.0)
+}
+
 fn build_transcript_json(xml: &str) -> Option<Value> {
     let app = bridge_core::parse_app_msg(xml)?;
     if app.record_item.trim().is_empty() {
         return None;
     }
-    let rec = bridge_core::parse_chat_record(&app.record_item);
+    let mut budget = 1000;
+    transcript_json(&app.record_item, &app.title, "root", 0, &mut budget)
+}
+fn transcript_json(
+    xml: &str,
+    fallback: &str,
+    path: &str,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<Value> {
+    if *budget == 0 || depth > 6 {
+        return None;
+    }
+    let (mut rec, mut nested) = transcript_level(xml);
+    let mut truncated = rec.entries.len() > *budget;
+    rec.entries.truncate(*budget);
+    *budget -= rec.entries.len();
+    let mut children = Vec::new();
     let title = rec
         .title
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| (!app.title.trim().is_empty()).then_some(app.title.as_str()))
+        .or_else(|| (!fallback.trim().is_empty()).then_some(fallback))
         .unwrap_or("聊天记录")
         .to_string();
 
@@ -529,6 +645,12 @@ fn build_transcript_json(xml: &str) -> Option<Value> {
         .entries
         .iter()
         .map(|e| {
+            let nested_id=if let Some(child)=nested.remove(&e.index) {
+                let key=child_path(path,e.index);
+                if let Some(tree)=transcript_json(&child,"聊天记录",&key,depth+1,budget){
+                    children.push(tree); Some(key)
+                }else{truncated=true;None}
+            }else{None};
             let plain = strip_simple_html_tags(&e.body_html);
             let time_str = if e.day.is_empty() {
                 e.time.clone()
@@ -547,7 +669,8 @@ fn build_transcript_json(xml: &str) -> Option<Value> {
                 "id": e.index.to_string(),
                 "sender": e.sender_name,
                 "time": time_str,
-                "type": if e.is_image_only { "image" } else { "text" },
+                "nestedId":nested_id,
+                "type": if nested_id.is_some() {"record"}else if e.is_image_only { "image" } else { "text" },
                 "text": plain,
                 "attachmentId": att_id,
             })
@@ -559,7 +682,7 @@ fn build_transcript_json(xml: &str) -> Option<Value> {
         .iter()
         .map(|a| {
             json!({
-                "path": "0",
+                "path": path,
                 "id": a.id,
                 "type": a.kind,
                 "name": a.file_name,
@@ -583,13 +706,13 @@ fn build_transcript_json(xml: &str) -> Option<Value> {
         .join("\n");
 
     Some(json!({
-        "path": "0",
+        "path": path,
         "title": title,
         "content": content,
         "entries": entries,
         "attachments": attachments,
-        "children": [],
-        "truncated": false,
+        "children": children,
+        "truncated": truncated,
     }))
 }
 
@@ -820,7 +943,7 @@ fn inbox_to_chat_message(m: InboxMessage) -> Value {
         "telegramStatus": m.telegram_status.as_deref().unwrap_or("skipped"),
         "telegramTracked": matches!(m.telegram_status.as_deref(), Some("pending"|"queued"|"failed"|"unknown"|"syncing")),
         "revokeStatus": revoke_status,
-        "revokeTelegramStatus": "none",
+        "revokeTelegramStatus": m.revoke_telegram_status.as_deref().unwrap_or("none"),
         "revokeWindowSeconds": 120,
         "canRevoke": can_revoke,
         "revokeDeadline": revoke_deadline,
@@ -988,55 +1111,59 @@ async fn handle_messages_locate(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    let mut target_id = q.id.filter(|&v| v > 0);
-    if target_id.is_none()
-        && let Some(rid) = q
-            .remote_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let recent = state
-            .store
-            .list_inbox_messages(&q.wx_id, None, 200)
-            .await
-            .unwrap_or_default();
-        if let Some(found) = recent.iter().find(|m| m.remote_id.as_deref() == Some(rid)) {
-            target_id = Some(found.id);
+    let target = if let Some(id) = q.id.filter(|id| *id > 0) {
+        state.store.get_inbox_message(id).await.ok().flatten()
+    } else if let Some(remote) = q.remote_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let mut first = None;
+        let mut before = None;
+        // Legacy message ids are sparse across rooms. Read until the actual
+        // conversation boundary instead of searching the most recent 200 only.
+        loop {
+            let page = match state.store.list_inbox_messages(&q.wx_id, before, 200).await {
+                Ok(rows) => rows,
+                Err(e) => return internal_err(e),
+            };
+            if let Some(found) = page.iter().find(|m| m.remote_id.as_deref() == Some(remote)) {
+                first = Some(found.clone());
+                break;
+            }
+            let Some(next) = page.first().map(|m| m.id) else {
+                break;
+            };
+            if page.len() < 200 || before.is_some_and(|v| v <= next) {
+                break;
+            }
+            before = Some(next);
         }
-    }
-    let mut rows = if let Some(tid) = target_id {
-        let mut window = state
-            .store
-            .list_inbox_messages(&q.wx_id, Some(tid + 25), 50)
-            .await
-            .unwrap_or_default();
-        if !window.iter().any(|m| m.id == tid)
-            && let Ok(Some(exact)) = state.store.get_inbox_message(tid).await
-            && exact.wxid == q.wx_id
-        {
-            window.push(exact);
-            window.sort_by_key(|m| m.id);
-        }
-        window
+        first
     } else {
-        state
-            .store
-            .list_inbox_messages(&q.wx_id, None, 50)
-            .await
-            .unwrap_or_default()
+        None
     };
-    let latest_id = state
+    let Some(target) = target.filter(|m| m.hidden == 0 && m.wxid == q.wx_id) else {
+        return error(StatusCode::NOT_FOUND, "messageMissing");
+    };
+    let resolved_target = target.id;
+    let mut rows = match state
         .store
-        .list_inbox_messages(&q.wx_id, None, 1)
+        .list_inbox_messages(&q.wx_id, Some(target.id), 26)
         .await
-        .ok()
-        .and_then(|v| v.last().map(|m| m.id))
-        .unwrap_or(0);
-    let resolved_target = target_id.unwrap_or_else(|| rows.last().map(|m| m.id).unwrap_or(0));
+    {
+        Ok(v) => v,
+        Err(e) => return internal_err(e),
+    };
+    let has_more = rows.len() > 25;
+    if has_more {
+        rows.remove(0);
+    }
+    let mut newer = match state.store.inbox_next(&q.wx_id, target.id, 26).await {
+        Ok(v) => v,
+        Err(e) => return internal_err(e),
+    };
+    let has_newer = newer.len() > 25;
+    newer.truncate(25);
+    rows.push(target);
+    rows.extend(newer);
     let before = rows.first().map(|m| m.id).unwrap_or(0);
-    let has_newer = rows.last().is_some_and(|m| m.id < latest_id);
-    let has_more = rows.len() >= 50;
     if q.wx_id.ends_with("@chatroom")
         && let Ok(members) = state.store.list_room_members(&q.wx_id).await
     {
@@ -1116,7 +1243,7 @@ fn error(code: StatusCode, message: &str) -> Response {
     (code, Json(json!({"error":message}))).into_response()
 }
 
-fn fingerprint(value: &Value) -> String {
+pub(crate) fn fingerprint(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
@@ -1280,7 +1407,7 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
             Ok(b) => b,
             Err(e) => return internal_err(e.into()),
         };
-        let meta = read_media_meta(att_id).await;
+        let meta = read_media_meta(&state, att_id).await;
         let orig_name = meta
             .as_ref()
             .and_then(|m| m.get("name").and_then(Value::as_str))
@@ -1416,6 +1543,7 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
         body_format: None,
         hidden: 0,
         revoke_status: None,
+        revoke_telegram_status: None,
         revoked_at: None,
     };
 
@@ -1468,7 +1596,7 @@ async fn handle_message_revoke(
         return error(StatusCode::FORBIDDEN, "notOwned");
     }
     if msg.revoke_status.as_deref() == Some("revoked") {
-        return Json(json!({"id":id,"revokeStatus":"revoked","revokeTelegramStatus":"skipped"}))
+        return Json(json!({"id":id,"revokeStatus":"revoked","revokeTelegramStatus":msg.revoke_telegram_status.as_deref().unwrap_or("skipped")}))
             .into_response();
     }
     let Some(remote_id) = msg
@@ -1544,6 +1672,10 @@ async fn handle_message_revoke(
             } else {
                 "skipped"
             };
+            msg.revoke_telegram_status = Some(telegram_result.into());
+            if let Err(e) = state.store.insert_inbox_message(&msg).await {
+                return internal_err(e);
+            }
             let _ = state
                 .store
                 .complete_send(&revoke_key, telegram_result)
@@ -1597,6 +1729,35 @@ async fn handle_message_sync(
         )
             .into_response();
     };
+    if msg.hidden == 0 && msg.revoke_status.as_deref() == Some("revoked") {
+        let mut msg = msg;
+        let result = if msg.revoke_telegram_status.as_deref() == Some("synced") {
+            "synced"
+        } else if let Some(remote) = msg.remote_id.as_deref()
+            && let Some(tg) = state.telegram.as_ref()
+            && let Ok(Some(link)) = state.store.find_link_by_wx_msg_id(remote).await
+            && link.wx_conversation_id == msg.wxid
+            && link.tg_chat_id == binding.tg_chat_id
+            && link.tg_topic_id == binding.tg_topic_id
+        {
+            match tg.mark_revoked(link.tg_chat_id, link.tg_message_id).await {
+                Ok(true) => "synced",
+                Ok(false) => "skipped",
+                Err(_) => "failed",
+            }
+        } else {
+            "skipped"
+        };
+        msg.revoke_telegram_status = Some(result.into());
+        if let Err(e) = state.store.insert_inbox_message(&msg).await {
+            return internal_err(e);
+        }
+        state.publish_event(WebUiEvent::Message {
+            message: Box::new(msg),
+        });
+        return Json(json!({"id":id,"telegramStatus":result,"revokeTelegramStatus":result}))
+            .into_response();
+    }
     if msg.hidden != 0 || msg.revoke_status.as_deref() == Some("revoked") || !binding.enabled {
         return error(StatusCode::CONFLICT, "syncUnavailable");
     }
@@ -1638,7 +1799,7 @@ async fn handle_message_sync(
             Err(e) => return internal_err(e.into()),
         };
         let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let file_name = read_media_meta(att)
+        let file_name = read_media_meta(&state, att)
             .await
             .and_then(|v| v["name"].as_str().map(str::to_string))
             .unwrap_or_else(|| att.to_owned());
@@ -1724,7 +1885,8 @@ async fn handle_contacts_menu(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    let is_official = !q.wx_id.ends_with("@openim")
+    let is_official = !q.wx_id.ends_with("@chatroom")
+        && !q.wx_id.ends_with("@openim")
         && state
             .store
             .get_contact(&q.wx_id)
@@ -1733,6 +1895,12 @@ async fn handle_contacts_menu(
             .flatten()
             .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
             == Some(true);
+    if is_official
+        && let Ok(Some(raw)) = state.store.get_official_menu(&q.wx_id).await
+        && let Some(menu) = safe_menu(&raw)
+    {
+        return Json(json!({"available":true,"menu":menu})).into_response();
+    }
     Json(json!({
         "available": false,
         "menu": Value::Null,
@@ -1924,8 +2092,8 @@ async fn handle_group_members(
     Json(json!({
         "wxId": q.wx_id,
         "members": page,
-        "hasMore": offset + page.len() < total,
-        "offset": offset,
+        "hasMore": offset.saturating_add(page.len()) < total,
+        "offset": offset.saturating_add(page.len()),
         "total": total,
     }))
     .into_response()
@@ -2020,7 +2188,7 @@ async fn handle_group_nickname(
 }
 
 /// Exact `ConfigSnapshot` contract expected by `webui/src/lib/api.ts` & `app.tsx`.
-const TEMPLATES: [(&str, &str, &str); 6] = [
+pub(crate) const TEMPLATES: [(&str, &str, &str); 6] = [
     ("CONTACT_MESSAGE_GROUP", "私聊消息前缀", ""),
     (
         "ROOM_MESSAGE_GROUP",
@@ -2045,18 +2213,7 @@ fn config_revision(
     cfg: &bridge_core::BotRuntimeConfig,
     settings: &BTreeMap<String, String>,
 ) -> String {
-    let templates = TEMPLATES
-        .iter()
-        .map(|(key, _, _)| settings.get(*key))
-        .collect::<Vec<_>>();
-    fingerprint(&json!([
-        cfg,
-        settings.get("ai-api-key"),
-        settings.get("ai-api-url"),
-        settings.get("ai-model"),
-        settings.get("open-api-key"),
-        templates
-    ]))
+    fingerprint(&json!([cfg, settings]))
 }
 async fn handle_v6_config_get(
     State(state): State<Arc<WebUiState>>,
@@ -2067,15 +2224,15 @@ async fn handle_v6_config_get(
         return resp;
     }
     let _guard = state.config_write.lock().await;
-    config_snapshot(&state).await
+    config_snapshot(&state, false).await
 }
 
-async fn config_snapshot(state: &WebUiState) -> Response {
+async fn config_snapshot(state: &WebUiState, restart_required: bool) -> Response {
     let cfg = match state.store.get_v6_bot_config().await {
         Ok(v) => v.unwrap_or_default(),
         Err(e) => return internal_err(e),
     };
-    let settings = match state.store.list_app_settings().await {
+    let settings = match crate::v6_environment(state.store.as_ref()).await {
         Ok(items) => items.into_iter().collect(),
         Err(e) => return internal_err(e),
     };
@@ -2104,12 +2261,16 @@ async fn config_snapshot(state: &WebUiState) -> Response {
     });
 
     let groups = json!([
+        {"id":"connection","label":"账号与连接","caption":"登录和服务地址","icon":"network"},
+        {"id":"proxy","label":"代理","caption":"微信和 Telegram 代理","icon":"network"},
+        {"id":"advanced","label":"高级设置","caption":"任务、日志和历史清理","icon":"sliders"},
         { "id": "runtime", "label": "运行开关", "caption": "动态生效的转发与显示设置", "icon": "sliders" },
         { "id": "forward", "label": "Telegram 显示与转发", "caption": "Emoji 能力与单会话显示覆写", "icon": "send" },
         { "id":"templates","label":"消息样式","caption":"消息前缀、正文与群名","icon":"type" },
         { "id": "ai", "label": "AI 与语音", "caption": "OpenAI 兼容接口、模型选择与连接测试", "icon": "spark" }
     ]);
     let mut fields = json!([
+        {"key":"language","label":"机器人语言","description":"切换 Telegram 提示语言","group":"runtime","type":"select","options":["zh-CN","en-US"],"source":"runtime"},
         { "key": "selfMessage", "label": "转发自己在微信发送的消息", "description": "同步自己在微信端发出的消息", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "receivePublicAccount", "label": "接收公众号消息", "description": "转发微信公众号推送", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "onlyReceiveOfficialNotify", "label": "公众号仅接收通知消息", "description": "过滤非通知类公众号推文", "group": "runtime", "type": "boolean", "source": "runtime" },
@@ -2136,7 +2297,7 @@ async fn config_snapshot(state: &WebUiState) -> Response {
             .map(String::as_str)
             .unwrap_or(default)
             .to_owned();
-        if let Ok(overridden) = std::env::var(key) {
+        if let Some(overridden) = crate::compat::read_env(key) {
             env_overridden.push(key.into());
             value = overridden;
         }
@@ -2154,13 +2315,21 @@ async fn config_snapshot(state: &WebUiState) -> Response {
     if std::env::var("OPEN_API_KEY").is_ok_and(|v| !v.is_empty()) {
         env_overridden.push("OPEN_API_KEY".into());
     }
+    let mut secrets = json!({"AI_API_KEY":ai_key_set,"OPEN_API_KEY":settings.get("OPEN_API_KEY").is_some_and(|v|!v.is_empty())||crate::compat::read_env("OPEN_API_KEY").is_some()});
+    crate::compat::add_fields(
+        &settings,
+        &mut fields,
+        &mut values,
+        &mut secrets,
+        &mut env_overridden,
+    );
     Json(json!({
         "templateDefaults":defaults,
         "revision": config_revision(&cfg,&settings),
         "values": values,
-        "secrets": { "AI_API_KEY": ai_key_set, "OPEN_API_KEY": settings.get("open-api-key").is_some_and(|s|!s.is_empty())||std::env::var("OPEN_API_KEY").is_ok_and(|s|!s.is_empty()) },
+        "secrets":secrets,
         "envOverridden": env_overridden,
-        "restartRequired": false,
+        "restartRequired": restart_required,
         "runtimeAvailable": true,
         "startedAt": Utc::now().to_rfc3339(),
         "fields": fields,
@@ -2191,15 +2360,17 @@ async fn handle_v6_config_patch(
         Ok(v) => v.unwrap_or_default(),
         Err(e) => return internal_err(e),
     };
-    if let Some(revision) = body.get("revision") {
-        let settings = match state.store.list_app_settings().await {
-            Ok(items) => items.into_iter().collect(),
-            Err(e) => return internal_err(e),
-        };
-        if revision != &config_revision(&cfg, &settings) {
-            return error(StatusCode::CONFLICT, "conflict");
-        }
+    let mut env = match crate::v6_environment(state.store.as_ref()).await {
+        Ok(v) => v,
+        Err(e) => return internal_err(e),
+    };
+    let old_env = env.clone();
+    if let Some(revision) = body.get("revision")
+        && revision != &config_revision(&cfg, &env)
+    {
+        return error(StatusCode::CONFLICT, "conflict");
     }
+    let mut restart = false;
     if let Some(map) = values_obj {
         let mut templates = Vec::new();
         for (key, _, default) in TEMPLATES {
@@ -2207,7 +2378,7 @@ async fn handle_v6_config_patch(
                 let Some(text) = value.as_str().filter(|s| s.chars().count() <= 4000) else {
                     return error(StatusCode::BAD_REQUEST, "invalidTemplate");
                 };
-                if std::env::var(key).is_ok() {
+                if crate::compat::read_env(key).is_some() {
                     return error(StatusCode::CONFLICT, "envOverridden");
                 }
                 let effective = if text.trim().is_empty() && !key.ends_with("_GROUP") {
@@ -2234,20 +2405,13 @@ async fn handle_v6_config_patch(
         {
             return error(StatusCode::BAD_REQUEST, "weakOpenApiKey");
         }
-        for (k, v) in templates {
-            if let Err(e) = state.store.set_app_setting(k, v).await {
-                return internal_err(e);
-            }
+        for (key, val) in templates {
+            env.insert(key.into(), val.into());
         }
-        if let Some(key) = map
-            .get("OPEN_API_KEY")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            && let Err(e) = state.store.set_app_setting("open-api-key", key).await
-        {
-            return internal_err(e);
-        }
+        restart = match crate::compat::patch_environment(&mut env, map) {
+            Ok(v) => v,
+            Err(msg) => return error(StatusCode::BAD_REQUEST, msg),
+        };
         if let Some(v) = map.get("selfMessage").and_then(Value::as_bool) {
             cfg.self_message = v;
         }
@@ -2300,24 +2464,15 @@ async fn handle_v6_config_patch(
         {
             cfg.forum_topics_mode = mode.to_string();
         }
-        if let Some(url) = map.get("AI_API_URL").and_then(Value::as_str)
-            && let Err(e) = state.store.set_app_setting("ai-api-url", url.trim()).await
-        {
-            return internal_err(e);
-        }
-        if let Some(key) = map.get("AI_API_KEY").and_then(Value::as_str)
-            && !key.trim().is_empty()
-            && let Err(e) = state.store.set_app_setting("ai-api-key", key.trim()).await
-        {
-            return internal_err(e);
-        }
-        if let Some(model) = map.get("AI_MODEL").and_then(Value::as_str)
-            && let Err(e) = state.store.set_app_setting("ai-model", model.trim()).await
-        {
-            return internal_err(e);
-        }
     }
-
+    if old_env != env
+        && let Err(e) = state
+            .store
+            .set_app_setting("environment", &json!(env).to_string())
+            .await
+    {
+        return internal_err(e);
+    }
     if let Err(e) = state.store.save_v6_bot_config(&cfg).await {
         return internal_err(e);
     }
@@ -2325,7 +2480,7 @@ async fn handle_v6_config_patch(
         port.on_bot_config_updated(&cfg).await;
     }
 
-    config_snapshot(&state).await
+    config_snapshot(&state, restart).await
 }
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
@@ -2355,13 +2510,14 @@ impl Default for TelegramDisplayPolicyStore {
 async fn load_display_policy(
     store: &dyn bridge_storage::BridgeStore,
 ) -> TelegramDisplayPolicyStore {
-    store
-        .get_app_setting("telegram-display-policy")
+    crate::display_policy(store)
         .await
         .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_else(|| TelegramDisplayPolicyStore {
+            global: "compatible".into(),
+            ..Default::default()
+        })
 }
 
 async fn handle_telegram_display_get(
@@ -2441,14 +2597,10 @@ async fn handle_telegram_display_patch(
         };
     }
     policy.revision = uuid::Uuid::new_v4().to_string();
-    if let Ok(serialized) = serde_json::to_string(&policy)
-        && let Err(e) = state
-            .store
-            .set_app_setting("telegram-display-policy", &serialized)
-            .await
-    {
+    if let Err(e) = crate::save_display_policy(state.store.as_ref(), &json!(policy)).await {
         return internal_err(e);
     }
+    let policy = load_display_policy(state.store.as_ref()).await;
     let env_overridden = std::env::var("TELEGRAM_DISPLAY_MODE")
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
@@ -2617,10 +2769,14 @@ fn resolve_media_file(att_id: &str) -> Option<PathBuf> {
     None
 }
 
-async fn read_media_meta(att_id: &str) -> Option<Value> {
+async fn read_media_meta(state: &WebUiState, att_id: &str) -> Option<Value> {
     let meta_path = webui_media_dir().join(format!("{att_id}.meta.json"));
-    let raw = tokio::fs::read_to_string(meta_path).await.ok()?;
-    serde_json::from_str(&raw).ok()
+    if let Ok(bytes) = tokio::fs::read(&meta_path).await
+        && let Ok(meta) = serde_json::from_slice(&bytes)
+    {
+        return Some(meta);
+    }
+    state.store.get_legacy_media(att_id).await.ok().flatten()
 }
 
 fn detect_mime_and_ext(bytes: &[u8], hint_name: Option<&str>) -> (&'static str, &'static str) {
@@ -2736,15 +2892,22 @@ async fn handle_media_upload(
     if let Err(e) = tokio::fs::write(dir.join(&att_id), &body).await {
         return internal_err(e.into());
     }
-    let meta = json!({
-        "id": att_id,
-        "name": file_name,
-        "kind": kind,
-        "mime": mime,
-        "size": body.len(),
-    });
-    let _ = tokio::fs::write(dir.join(format!("{att_id}.meta.json")), meta.to_string()).await;
-    Json(meta).into_response()
+    match persist_metadata(
+        state.store.as_ref(),
+        &att_id,
+        &body,
+        &file_name,
+        kind,
+        &mime,
+    )
+    .await
+    {
+        Ok(meta) => Json(meta).into_response(),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(dir.join(&att_id)).await;
+            internal_err(e)
+        }
+    }
 }
 
 /// Attempts an on-demand WeChat media download from a stored `inbox.source` JSON payload
@@ -2886,14 +3049,16 @@ async fn try_download_inbox_media_on_demand(
     let att_id = uuid::Uuid::new_v4().to_string();
     tokio::fs::write(dir.join(&att_id), &bytes).await.ok()?;
     let (mime, _) = detect_mime_and_ext(&bytes, Some(&suggested_name));
-    let meta = json!({
-        "id": att_id,
-        "name": suggested_name,
-        "kind": kind,
-        "mime": mime,
-        "size": bytes.len(),
-    });
-    let _ = tokio::fs::write(dir.join(format!("{att_id}.meta.json")), meta.to_string()).await;
+    persist_metadata(
+        state.store.as_ref(),
+        &att_id,
+        &bytes,
+        &suggested_name,
+        &kind,
+        &mime,
+    )
+    .await
+    .ok()?;
     let mut updated = msg.clone();
     updated.attachment_id = Some(att_id.clone());
     let _ = state.store.insert_inbox_message(&updated).await;
@@ -2954,7 +3119,7 @@ async fn handle_media_message(
         && let Some(candidate) = resolve_media_file(att_id)
         && let Ok(bytes) = tokio::fs::read(&candidate).await
     {
-        let meta = read_media_meta(att_id).await;
+        let meta = read_media_meta(&state, att_id).await;
         let details_title = msg
             .details
             .as_deref()
@@ -3018,7 +3183,7 @@ async fn handle_media_by_id(
     };
     match tokio::fs::read(&candidate).await {
         Ok(bytes) => {
-            let meta = read_media_meta(&id).await;
+            let meta = read_media_meta(&state, &id).await;
             let hint = meta
                 .as_ref()
                 .and_then(|m| m.get("name").and_then(Value::as_str));
@@ -3138,7 +3303,10 @@ async fn handle_media_transcript(
         )
             .into_response();
     };
-    let rec = bridge_core::parse_chat_record(&app.record_item);
+    let path = q.path.as_deref().unwrap_or("root");
+    let Some(rec) = select_transcript(&app.record_item, path) else {
+        return error(StatusCode::NOT_FOUND, "invalidTranscriptReference");
+    };
     let Some(att) = rec
         .attachments
         .iter()
@@ -3151,7 +3319,7 @@ async fn handle_media_transcript(
             .into_response();
     };
 
-    let safe_key: String = format!("tr-{msg_id}-{}", att.id)
+    let safe_key: String = format!("tr-{msg_id}-{}-{}", path.replace(".", "_"), att.id)
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .collect();
@@ -3205,15 +3373,19 @@ async fn handle_media_transcript(
     let _ = tokio::fs::create_dir_all(&dir).await;
     let _ = tokio::fs::write(dir.join(&safe_key), &bytes).await;
     let (mime, _) = detect_mime_and_ext(&bytes, Some(&att.file_name));
-    let meta = json!({
-        "id": safe_key,
-        "name": att.file_name,
-        "kind": att.kind,
-        "mime": mime,
-        "size": bytes.len(),
-    });
-    let _ = tokio::fs::write(dir.join(format!("{safe_key}.meta.json")), meta.to_string()).await;
-    Json(meta).into_response()
+    match persist_metadata(
+        state.store.as_ref(),
+        &safe_key,
+        &bytes,
+        &att.file_name,
+        &att.kind,
+        &mime,
+    )
+    .await
+    {
+        Ok(meta) => Json(meta).into_response(),
+        Err(e) => internal_err(e),
+    }
 }
 
 async fn handle_media_red_packet(
@@ -3397,8 +3569,13 @@ async fn handle_red_packet_open(
         }))
         .into_response();
     };
-    let key=format!("packet:{}:{}", session.wxid,rp.send_id);
-    if rp.send_id.is_empty() || !matches!(state.store.reserve_send(&key,&msg.wxid).await,Ok(bridge_storage::SendReservation::Fresh)){
+    let key = format!("packet:{}:{}", session.wxid, rp.send_id);
+    if rp.send_id.is_empty()
+        || !matches!(
+            state.store.reserve_send(&key, &msg.wxid).await,
+            Ok(bridge_storage::SendReservation::Fresh)
+        )
+    {
         return Json(json!({"state":"unknown","canOpen":false})).into_response();
     }
     let result = match state
@@ -3424,7 +3601,7 @@ async fn handle_red_packet_open(
         }))
         .into_response(),
     };
-    let _=state.store.complete_send(&key,"processed").await;
+    let _ = state.store.complete_send(&key, "processed").await;
     result
 }
 
@@ -3752,33 +3929,16 @@ fn resolve_ai_config_meta(
     _state: &WebUiState,
     settings: &BTreeMap<String, String>,
 ) -> (String, bool, String, Vec<String>) {
-    let db_url = settings
-        .get("ai-api-url")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let db_key = settings
-        .get("ai-api-key")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let db_model = settings
-        .get("ai-model")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let env_url = std::env::var("AI_API_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_key = std::env::var("AI_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_model = std::env::var("AI_MODEL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let url = db_url.or(env_url).unwrap_or_default();
-    let key_set = db_key.is_some() || env_key.is_some();
-    let model = db_model
-        .or(env_model)
-        .unwrap_or_else(|| "gpt-4o-mini".into());
-    (url, key_set, model, Vec::new())
+    let mut overrides = Vec::new();
+    let mut get = |key: &str| {
+        crate::compat::read_env(key)
+            .inspect(|_| overrides.push(key.to_string()))
+            .or_else(|| settings.get(key).filter(|s| !s.trim().is_empty()).cloned())
+    };
+    let url = get("AI_API_URL").unwrap_or_default();
+    let key = get("AI_API_KEY").is_some();
+    let model = get("AI_MODEL").unwrap_or_else(|| "gpt-4o-mini".to_owned());
+    (url, key, model, overrides)
 }
 
 async fn resolve_ai_credentials(
@@ -3786,64 +3946,25 @@ async fn resolve_ai_credentials(
     override_url: Option<&str>,
     override_model: Option<&str>,
 ) -> (String, String, String) {
-    let db_url = state
-        .store
-        .get_app_setting("ai-api-url")
+    let env = crate::v6_environment(state.store.as_ref())
         .await
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let db_key = state
-        .store
-        .get_app_setting("ai-api-key")
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let db_model = state
-        .store
-        .get_app_setting("ai-model")
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .unwrap_or_default();
+    let get = |key: &str| {
+        crate::compat::read_env(key).or_else(|| env.get(key).filter(|v| !v.is_empty()).cloned())
+    };
     let url = override_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .or(db_url)
-        .or_else(|| {
-            std::env::var("AI_API_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_default();
-    let key = db_key
-        .or_else(|| {
-            std::env::var("AI_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
+        .or_else(|| get("AI_API_URL"))
         .unwrap_or_default();
     let model = override_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .or(db_model)
-        .or_else(|| {
-            std::env::var("AI_MODEL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
+        .or_else(|| get("AI_MODEL"))
         .unwrap_or_else(|| "gpt-4o-mini".into());
-    (
-        url.trim().to_string(),
-        key.trim().to_string(),
-        model.trim().to_string(),
-    )
+    (url, get("AI_API_KEY").unwrap_or_default(), model)
 }
 
 async fn handle_ai_reply(
@@ -4408,230 +4529,8 @@ async fn handle_automation_put(
     Json(json!({ "ok": true, "count": count })).into_response()
 }
 
-async fn build_mcp_metadata(state: &WebUiState) -> Value {
-    let mut env_overridden = Vec::<String>::new();
-    let env_enabled = std::env::var("MCP_ENABLED")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_write = std::env::var("MCP_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_read = std::env::var("MCP_READ_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    if env_enabled.is_some() {
-        env_overridden.push("MCP_ENABLED".into());
-    }
-    if env_write.is_some() {
-        env_overridden.push("MCP_TOKEN".into());
-    }
-    if env_read.is_some() {
-        env_overridden.push("MCP_READ_TOKEN".into());
-    }
-    let db_enabled = state
-        .store
-        .get_app_setting("mcp-enabled")
-        .await
-        .ok()
-        .flatten();
-    let enabled = env_enabled
-        .or(db_enabled)
-        .map(|v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        })
-        .unwrap_or(true);
-    let endpoint = state
-        .store
-        .get_app_setting("mcp-endpoint")
-        .await
-        .ok()
-        .flatten()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/mcp".into());
-    let script_path = state
-        .store
-        .get_app_setting("mcp-script-path")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let write_configured = env_write.is_some()
-        || state
-            .store
-            .get_app_setting("mcp-token")
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|s| !s.trim().is_empty());
-    let read_configured = env_read.is_some()
-        || state
-            .store
-            .get_app_setting("mcp-read-token")
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|s| !s.trim().is_empty());
-    let revision = state
-        .store
-        .get_app_setting("mcp-revision")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "1".into());
-    json!({
-        "enabled": enabled,
-        "available": true,
-        "endpoint": endpoint,
-        "scriptPath": script_path,
-        "revision": revision,
-        "writeConfigured": write_configured,
-        "readConfigured": read_configured,
-        "envOverridden": env_overridden,
-    })
-}
-
-async fn handle_mcp_settings_get(
-    State(state): State<Arc<WebUiState>>,
-    headers: HeaderMap,
-    Query(auth): Query<TokenOnly>,
-) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
-        return resp;
-    }
-    Json(build_mcp_metadata(&state).await).into_response()
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct McpSettingsPatchBody {
-    enabled: Option<bool>,
-    endpoint: Option<String>,
-    #[serde(rename = "scriptPath")]
-    script_path: Option<String>,
-}
-
-async fn handle_mcp_settings_patch(
-    State(state): State<Arc<WebUiState>>,
-    headers: HeaderMap,
-    Query(auth): Query<TokenOnly>,
-    Json(body): Json<McpSettingsPatchBody>,
-) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
-        return resp;
-    }
-    if let Some(enabled) = body.enabled {
-        let _ = state
-            .store
-            .set_app_setting("mcp-enabled", if enabled { "true" } else { "false" })
-            .await;
-    }
-    if let Some(endpoint) = body.endpoint {
-        let _ = state
-            .store
-            .set_app_setting("mcp-endpoint", endpoint.trim())
-            .await;
-    }
-    if let Some(script_path) = body.script_path {
-        let _ = state
-            .store
-            .set_app_setting("mcp-script-path", script_path.trim())
-            .await;
-    }
-    let rev = Utc::now().timestamp_millis().to_string();
-    let _ = state.store.set_app_setting("mcp-revision", &rev).await;
-    Json(build_mcp_metadata(&state).await).into_response()
-}
-
-#[derive(Debug, Deserialize)]
-struct McpTokenBody {
-    role: String,
-    action: String,
-}
-
-async fn handle_mcp_token(
-    State(state): State<Arc<WebUiState>>,
-    headers: HeaderMap,
-    Query(auth): Query<TokenOnly>,
-    Json(body): Json<McpTokenBody>,
-) -> Response {
-    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
-        return resp;
-    }
-    let (key, env_name, role_norm) = match body.role.as_str() {
-        "write" => ("mcp-token", "MCP_TOKEN", "write"),
-        "read" => ("mcp-read-token", "MCP_READ_TOKEN", "read"),
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalidRole" })),
-            )
-                .into_response();
-        }
-    };
-    if std::env::var(env_name)
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "tokenEnvOverridden" })),
-        )
-            .into_response();
-    }
-    let existing = state
-        .store
-        .get_app_setting(key)
-        .await
-        .ok()
-        .flatten()
-        .filter(|s| !s.trim().is_empty());
-    let token_val = match body.action.as_str() {
-        "reveal" => match existing {
-            Some(t) => t,
-            None => {
-                let fresh = format!(
-                    "mcp_{}_{}{}",
-                    role_norm,
-                    uuid::Uuid::new_v4().simple(),
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                );
-                if let Err(e) = state.store.set_app_setting(key, &fresh).await {
-                    return internal_err(e);
-                }
-                fresh
-            }
-        },
-        "rotate" => {
-            let fresh = format!(
-                "mcp_{}_{}{}",
-                role_norm,
-                uuid::Uuid::new_v4().simple(),
-                &uuid::Uuid::new_v4().simple().to_string()[..8]
-            );
-            if let Err(e) = state.store.set_app_setting(key, &fresh).await {
-                return internal_err(e);
-            }
-            fresh
-        }
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalidAction" })),
-            )
-                .into_response();
-        }
-    };
-    let rev = Utc::now().timestamp_millis().to_string();
-    let _ = state.store.set_app_setting("mcp-revision", &rev).await;
-    let mut meta = build_mcp_metadata(&state).await;
-    if let Some(obj) = meta.as_object_mut() {
-        obj.insert("role".into(), json!(role_norm));
-        obj.insert("token".into(), json!(token_val));
-    }
-    Json(meta).into_response()
-}
+mod mcp_config;
+use mcp_config::{handle_mcp_settings_get, handle_mcp_settings_patch, handle_mcp_token};
 
 #[cfg(test)]
 mod tests {
@@ -4656,5 +4555,118 @@ mod tests {
         assert_eq!(tr["entries"].as_array().unwrap().len(), 2);
         assert_eq!(tr["attachments"].as_array().unwrap().len(), 1);
         assert_eq!(tr["attachments"][0]["type"], "image");
+    }
+}
+
+// Only expose safe, normalized v6 menu buttons. Never copy raw native
+// event payloads, keys or mini program metadata into the browser.
+fn safe_menu(raw: &str) -> Option<Value> {
+    fn buttons(source: &Value, depth: usize) -> Option<Vec<Value>> {
+        if depth > 1 {
+            return None;
+        }
+        let input = source.as_array()?;
+        if input.is_empty() || input.len() > 20 {
+            return None;
+        }
+        input.iter().map(|row|{
+            let name=row["name"].as_str()?.trim();
+            if name.is_empty()||name.len()>256{return None}
+            match row["kind"].as_str()?{
+                "group"=>Some(json!({"name":name,"kind":"group","children":buttons(&row["children"],depth+1)?})),
+                "url"=>{
+                    let url=reqwest::Url::parse(row["url"].as_str()?).ok()?;
+                    if !matches!(url.scheme(),"https"|"http")||url.host_str().is_none()||!url.username().is_empty()||url.password().is_some(){return None}
+                    Some(json!({"name":name,"kind":"url","url":row["url"]}))
+                },
+                "unsupported"=>{
+                    let reason=row["reason"].as_str().filter(|s|matches!(*s,"event"|"miniapp"|"wechat")).unwrap_or("unknown");
+                    Some(json!({"name":name,"kind":"unsupported","reason":reason}))
+                },
+                _=>None
+            }
+        }).collect()
+    }
+    if raw.len() > 128 * 1024 {
+        return None;
+    }
+    let doc: Value = serde_json::from_str(raw).ok()?;
+    Some(json!({"buttons":buttons(&doc["buttons"],0)?}))
+}
+
+async fn persist_metadata(
+    store: &dyn bridge_storage::BridgeStore,
+    id: &str,
+    bytes: &[u8],
+    name: &str,
+    kind: &str,
+    mime: &str,
+) -> anyhow::Result<Value> {
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    let meta =
+        json!({"id":id,"name":name,"kind":kind,"mime":mime,"size":bytes.len(),"digest":digest});
+    store
+        .save_legacy_media(id, name, kind, mime, bytes.len() as i64, &digest)
+        .await?;
+    if let Err(e) = tokio::fs::write(
+        webui_media_dir().join(format!("{id}.meta.json")),
+        meta.to_string(),
+    )
+    .await
+    {
+        tracing::warn!(%e, "media metadata stored in database only");
+    }
+    Ok(meta)
+}
+
+pub async fn cache_telegram_media(
+    store: &dyn bridge_storage::BridgeStore,
+    bytes: &[u8],
+    name: &str,
+    kind: &str,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(!bytes.is_empty(), "empty media");
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = webui_media_dir();
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join(&id);
+    tokio::fs::write(&path, bytes).await?;
+    let (mime, ext) = detect_mime_and_ext(bytes, Some(name));
+    let name = name
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{kind}.{ext}"));
+    if let Err(err) = persist_metadata(store, &id, bytes, &name, kind, &mime).await {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(err);
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+mod switching_tests {
+    use super::*;
+    #[test]
+    fn duplicate_child_attachment_ids_use_distinct_paths() {
+        let one = r#"<dataitem datatype="2" dataid="image"><cdndataurl>inner</cdndataurl><cdndatakey>key</cdndatakey><datasize>123</datasize></dataitem>"#;
+        let nested = format!(
+            "<recordinfo><datalist><dataitem datatype=\"17\"><recordxml><recordinfo><datalist>{one}</datalist></recordinfo></recordxml></dataitem></datalist></recordinfo>"
+        );
+        let v = transcript_json(&nested, "", "root", 0, &mut 1000).unwrap();
+        assert_eq!(v["entries"][0]["nestedId"], "1");
+        assert_eq!(v["children"][0]["attachments"][0]["path"], "1");
+        assert!(
+            select_transcript(&nested, "root")
+                .unwrap()
+                .attachments
+                .is_empty()
+        );
+        assert_eq!(
+            select_transcript(&nested, "1").unwrap().attachments[0].cdn_url,
+            "inner"
+        );
+        assert!(select_transcript(&nested, "2").is_none());
     }
 }

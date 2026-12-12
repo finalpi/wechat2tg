@@ -154,13 +154,15 @@ def run(binary, root, mock, db):
     def bindings(chat=-42):
         return db.execute("SELECT wxid FROM bindings WHERE tg_chat_id=?", (chat,)).fetchall()
 
+    sequence = itertools.count(1)
+
     def update(number, text, reply=None, chat=-42):
         msg = {"message_id": number, "chat": dict(CHAT, id=chat), "date": int(time.time()),
                "from": OWNER, "text": text}
         if reply is not None:
             msg["reply_to_message"] = {"message_id": reply, "chat": CHAT, "from": BOT,
                                        "text": "Hello", "date": msg["date"]}
-        mock.updates.put({"update_id": number, "message": msg})
+        mock.updates.put({"update_id": next(sequence), "message": msg})
 
     def sends(text):
         return [body for method, body in mock.calls
@@ -187,12 +189,45 @@ def run(binary, root, mock, db):
         assert len(mention) == 1 and mention[0]["At"] == link[0] and mention[0]["ToWxid"] == OLD, mention
         print("PASS reply mentions the original sender")
 
+        # A real sender receipt and an active sign-up sheet existed in the old chat.
+        update(11, "original-message")
+        await_result("sender receipt", lambda: db.execute(
+            "SELECT wx_client_msg_id FROM message_links WHERE tg_chat_id=-42 AND tg_message_id=11").fetchone())
+        sheet = dict(inbound[0], NewMsgId=919001, MsgType=49,
+                     Content={"string": "wxid_sender:\n<msg><appmsg><title>Sign-up\n1. Amy\n2. Bob</title>"
+                                        "<type>53</type></appmsg></msg>"})
+        request(callback, "/message/callback/wxid_me",
+                {"Code": 0, "Success": True, "Message": "", "Data": {"AddMsgs": [sheet]}})
+        sheet_id = await_result("sign-up receipt", lambda: db.execute(
+            "SELECT tg_message_id FROM message_links WHERE wx_msg_id='919001'").fetchone())[0]
+        def sign_up_token():
+            for method, data in list(mock.calls):
+                if method != "sendMessage":
+                    continue
+                for row in (data.get("reply_markup") or {}).get("inline_keyboard", []):
+                    for btn in row:
+                        if btn.get("callback_data", "").startswith("sl:"):
+                            return btn["callback_data"]
+            return None
+
+        button = await_result("sign-up button", sign_up_token)
         update(2, "/bind " + NEW)
         await_result("exclusive rebind", lambda: bindings() == [(NEW,)])
+        update(12, "/join test")
+        update(13, "/revoke", 11)
+        mock.updates.put({"update_id": next(sequence), "callback_query": {
+            "id": "expired-signup", "from": OWNER, "data": button, "message": {
+                "message_id": sheet_id, "chat": CHAT, "date": int(time.time()), "from": BOT}}})
         update(3, "hello-new-target")
         outgoing = await_result("new recipient", lambda: sends("hello-new-target"))
         assert [row["ToWxid"] for row in outgoing] == [NEW], outgoing
         print("PASS rebind sends only to the new recipient")
+        await_result("expired callback", lambda: any(
+            m == "answerCallbackQuery" and d.get("callback_query_id") == "expired-signup"
+            for m, d in mock.calls))
+        forbidden = [m for m, _ in mock.calls if m in ("SendSolitaire", "Revoke")]
+        assert not forbidden, forbidden
+        print("PASS old /join, sign-up callback and /revoke cannot act after rebind")
 
         payload = {"wxId": NEW, "text": "submit-once", "requestId": "offline-local-123456"}
         first = request(web, "/api/messages", payload)

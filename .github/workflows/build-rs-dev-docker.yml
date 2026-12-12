@@ -43,6 +43,8 @@ jobs:
           cargo build --locked --workspace
           cargo test --locked --workspace
           python3 scripts/test_bridge.py target/debug/wechat2tg-rs
+          python3 scripts/test_backlog.py target/debug/wechat2tg-rs
+          PREPARE_STATE="$PWD/target/debug/prepare-state" python3 scripts/test_switch_state.py
 
   build:
     name: Build Rust (${{ matrix.arch }})

@@ -1,3 +1,6 @@
+pub use v6_api::{cache_telegram_media,extract_source_xml,select_transcript};
+mod compat;
+pub use compat::{display_policy, save_display_policy, v6_environment, v6_setting};
 mod v6_api;
 
 use anyhow::Result;
@@ -281,31 +284,16 @@ pub async fn resolve_auth_token(
 /// Resolves MCP `(write_token, read_token)` from env vars, falling back to `app_settings`
 /// (`mcp-token` and `mcp-read-token`) so legacy `v6` MCP clients keep working seamlessly.
 pub async fn resolve_mcp_tokens(store: &dyn BridgeStore) -> (Option<String>, Option<String>) {
-    let write = match std::env::var("MCP_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(t) => Some(t),
-        None => store
-            .get_app_setting("mcp-token")
-            .await
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty()),
-    };
-    let read = match std::env::var("MCP_READ_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(t) => Some(t),
-        None => store
-            .get_app_setting("mcp-read-token")
-            .await
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty()),
-    };
-    (write, read)
+    if let Ok(data) = bridge_mcp::McpSettings::read(store).await {
+        let effective = data.effective();
+        if effective.enabled && effective.valid_credentials() {
+            return (
+                (!effective.write.is_empty()).then_some(effective.write),
+                (!effective.read.is_empty()).then_some(effective.read),
+            );
+        }
+    }
+    (None, None)
 }
 
 pub fn build_router(state: Arc<WebUiState>) -> Router {
@@ -633,6 +621,22 @@ struct SetSettingRequest {
 
 fn is_secret(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
+    if matches!(
+        key.as_str(),
+        "environment"
+            | "mcp"
+            | "automations"
+            | "mcp-enabled"
+            | "mcp-endpoint"
+            | "mcp-script-path"
+            | "mcp-revision"
+            | "telegram-display-policy"
+            | "telegram-display-v1"
+    ) || key.starts_with("telegram-display:")
+        || key.starts_with("official-menu:")
+    {
+        return true;
+    }
     [
         "token",
         "api-key",
@@ -782,7 +786,7 @@ pub(crate) async fn handle_sse_events(
         return resp;
     }
     let rx = state.events_tx.subscribe();
-    let stream = async_stream_from_broadcast(rx);
+    let stream = async_stream_from_broadcast(rx, state, headers, auth.token);
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
         .into_response()
@@ -790,6 +794,9 @@ pub(crate) async fn handle_sse_events(
 
 fn async_stream_from_broadcast(
     rx: broadcast::Receiver<WebUiEvent>,
+    state: Arc<WebUiState>,
+    headers: HeaderMap,
+    query_token: Option<String>,
 ) -> impl futures_core::Stream<Item = Result<Event, Infallible>> {
     struct BroadcastStream {
         rx: broadcast::Receiver<WebUiEvent>,
@@ -808,7 +815,19 @@ fn async_stream_from_broadcast(
             return;
         }
         loop {
-            match bcast.rx.recv().await {
+            let event = tokio::select! {
+                _=tx.closed()=>break,
+                _=tokio::time::sleep(std::time::Duration::from_secs(15))=>None,
+                changed=bcast.rx.recv()=>Some(changed),
+            };
+            if check_auth(&state, &headers, query_token.as_deref()).is_err() {
+                let _ = tx
+                    .send(Ok(Event::default().event("auth-expired").data("{}")))
+                    .await;
+                break;
+            }
+            let Some(event) = event else { continue };
+            match event {
                 Ok(ev) => {
                     let change_json = match &ev {
                         WebUiEvent::Message { message } => json!({
@@ -829,7 +848,10 @@ fn async_stream_from_broadcast(
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Opening a fresh stream triggers the client's catch-up refresh.
+                    break;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -884,6 +906,18 @@ async fn handle_static_fallback(
                     return (StatusCode::BAD_REQUEST, "invalid path").into_response();
                 }
             }
+        }
+    }
+    // Preserve v6's explicitly mounted static verification files only.
+    if matches!(
+        rel,
+        "subhd-verify.html" | "subhd-verify.js" | "subhd-verify.css"
+    ) {
+        let legacy = Path::new("/app/dist/webui/public").join(rel);
+        if legacy.is_file() {
+            candidate = legacy;
+        } else if !candidate.is_file() {
+            return StatusCode::NOT_FOUND.into_response();
         }
     }
     let file_path = if candidate.is_file() {

@@ -597,6 +597,8 @@ pub struct InboxMessage {
     pub hidden: i32,
     pub revoke_status: Option<String>,
     pub revoked_at: Option<i64>,
+    #[serde(default)]
+    pub revoke_telegram_status: Option<String>,
 }
 
 /// Aggregated conversation summary for WebUI recents sidebar.

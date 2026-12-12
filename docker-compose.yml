@@ -3,10 +3,16 @@ services:
   wechat2tg-rs:
     build: .
     container_name: wechat2tg-rs
+    networks:
+      default:
+        aliases:
+          - wechat2tg
+          - wechat2tg-v6
     env_file: .env
     environment:
       WEBUI_HOST: "0.0.0.0"
-      WX_SERVER_URL: "${WX_SERVER_URL:-http://wx2tg-server:8058/api}"
+      WX_SERVER_DEFAULT_URL: "http://wx2tg-server:8058/api"
+      MESSAGE_STORE_POSTGRES_DSN: ""
     volumes:
       - ./config:/app/storage
       - ./save-files:/app/save-files
@@ -27,7 +33,8 @@ services:
     env_file: .env
     environment:
       WEBUI_HOST: "0.0.0.0"
-      WX_SERVER_URL: "${WX_SERVER_URL:-http://wx2tg-server:8058/api}"
+      WX_SERVER_DEFAULT_URL: "http://wx2tg-server:8058/api"
+      MESSAGE_STORE_POSTGRES_DSN: ""
     volumes:
       - ./config:/app/storage
       - ./save-files:/app/save-files
@@ -45,4 +52,24 @@ services:
     volumes:
       - ./conf:/usr/wic-go/conf
       - ./server-data:/usr/wic-go/data
+      - ./server-logs:/usr/wic-go/logs
+    environment:
+      MESSAGE_STORE_POSTGRES_DSN: "${MESSAGE_STORE_POSTGRES_DSN:-}"
+      WECHAT_IOS_PROTOCOL_PRESET: "${WECHAT_IOS_PROTOCOL_PRESET:-}"
+      WECHAT_MAC_PROTOCOL_PRESET: "${WECHAT_MAC_PROTOCOL_PRESET:-}"
+    depends_on:
+      wx2tg-redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  wx2tg-redis:
+    image: redis:7.2
+    volumes:
+      - ./redis-data:/data
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     restart: unless-stopped

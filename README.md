@@ -35,11 +35,17 @@ cargo run --locked -p bridge-app
 ---
 
 
+## Switching between v6 and Rust
+
+Use the [offline handoff guide](docs/offline-switch.md) for forward migration, rollback and subsequent cutovers. Stop the previous consumer and use its current, consistent snapshot for each transition. Reusing a stale snapshot can restore old destinations. Switching the image alone does not synchronize independent SQLite databases.
+
+Keep existing service names, storage mounts, and port mappings. The supplied Compose bridge has a wechat2tg network alias for the v6 callback URL. If neither WX_RECEIVE_MODE nor MODE is set, polling is used as in v6. Use callback only with a matching Pad push configuration. The explicit database URL takes precedence over BOT_POSTGRES_DSN.
+
 ## Migrating from v6
 
 * Set a positive `TG_OWNER_ID` or import an existing owner. Telegram mode refuses to start without one. Login codes and two-factor passwords belong in the owner's private chat.
 * Set `WEBUI_TOKEN` or retrieve the generated token with `wechat2tg-rs --webui-token` in the same environment. Keep the token private. Both WebUI entry points default to port 17863. Run them one at a time. When switching from v6, keep the existing Compose ports, bind address and reverse proxy. The standalone viewer needs a running receiver for live ingestion.
-* For SQLite, make a checkpointed snapshot of the stopped v6 `storage/db` directory. Mount the snapshot read-only, set `V6_SQLITE_DIR` to that directory and point `DATABASE_URL` at a separate empty SQLite database. The import marker prevents repeating the copy. Remove the variable once migration succeeds. Retain the original media and Telegram session directories. Historical jobs, payments and archives are not automatically replayed.
+* For a one-way SQLite import only, make a checkpointed snapshot of the stopped v6 `storage/db` directory. Mount the snapshot read-only, set `V6_SQLITE_DIR` to that directory and point `DATABASE_URL` at a separate empty SQLite database. The import marker prevents repeating the copy. Remove the variable once migration succeeds. Retain the original media and Telegram session directories. Historical jobs, payments and archives are not automatically replayed.
 * PostgreSQL can read legacy tables from the same database. Prefer a snapshot for rehearsals. Do not run both receivers against one account. `DATABASE_URL` takes priority over `BOT_POSTGRES_DSN`.
 * A binding is unique per Telegram chat and topic. Ambiguous legacy routes are quarantined. Inspect them and explicitly `/bind` again. `/unbind` persists across restarts and suppresses automatic recreation for that WeChat target.
 * `/forum` determines where **new** conversations go. Move existing conversations with `/fold` or `/popout`. The source history stays in place. Add `sync` to copy up to 50 recent saved text messages with a per-destination checkpoint. Review membership before copying.
@@ -55,6 +61,8 @@ Run from the repository root with Rust, a C toolchain and libclang available.
 cargo build --workspace --locked
 cargo test --workspace --locked
 python3 scripts/test_bridge.py target/debug/wechat2tg-rs
+python3 scripts/test_backlog.py target/debug/wechat2tg-rs
+PREPARE_STATE="$PWD/target/debug/prepare-state" python3 scripts/test_switch_state.py
 (cd webui && npm install && npm run build)
 ```
 

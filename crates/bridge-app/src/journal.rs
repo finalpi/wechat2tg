@@ -1,0 +1,213 @@
+use crate::bridge::Bridge;
+use bridge_core::{Binding, InboxMessage, MessageLink};
+use bridge_storage::SendReservation;
+use bridge_webui::WebUiEvent;
+use chrono::Utc;
+use telegram::{SendOptions, TgMessage};
+use tracing::warn;
+use wechat_pad::SendReceipt;
+
+pub(crate) fn part(m: &TgMessage) -> &'static str {
+    if m.text.is_some() {
+        "text"
+    } else if m.location.is_some() || m.venue.is_some() {
+        "location"
+    } else {
+        "media"
+    }
+}
+
+impl Bridge {
+    fn send_key(&self, chat: i64, mid: i64, part: &str) -> String {
+        format!("telegram:{}:{chat}:{mid}:{part}", self.bot_id)
+    }
+
+    pub(crate) async fn reserve_part(&self, chat: i64, mid: i64, wxid: &str, part: &str) -> bool {
+        // The older journal identifies a send by chat/message/part. A stored
+        // receipt OR an uncertain submission must suppress a second send.
+        let legacy = format!("telegram:{chat}:{mid}:{part}");
+        if !matches!(self.store.find_inbox_by_request(&legacy).await, Ok(None)) {
+            return false;
+        }
+        let key = self.send_key(chat, mid, part);
+        match self.store.reserve_send(&key, wxid).await {
+            Ok(SendReservation::Fresh) => true,
+            Err(err) => {
+                warn!(%err,"cannot reserve Telegram input");
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) async fn cache_inbound_file(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        kind: &str,
+    ) -> Option<String> {
+        if bytes.is_empty() || bytes.len() > 50 * 1024 * 1024 {
+            return None;
+        }
+        match bridge_webui::cache_telegram_media(self.store.as_ref(), bytes, name, kind).await {
+            Ok(id) => Some(id),
+            Err(e) => {
+                warn!(%e,"unable to retain Telegram attachment");
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn journal_telegram(
+        &self,
+        binding: &Binding,
+        mid: i64,
+        account: &str,
+        part: &str,
+        kind: &str,
+        body: &str,
+        attachment_id: Option<String>,
+        receipt: &SendReceipt,
+    ) {
+        let id = receipt.new_msg_id.trim();
+        let confirmed = id.parse::<u64>().is_ok_and(|n| n != 0);
+        let status = if confirmed { "submitted" } else { "unknown" };
+        let timestamp = if receipt.create_time > 0 {
+            receipt.create_time
+        } else {
+            Utc::now().timestamp()
+        };
+        // v6 exposes a single reply target per Telegram id. Preserve the
+        // primary media receipt and journal a caption as a separate text row.
+        let caption = part == "text"
+            && self
+                .store
+                .find_inbox_by_request(&format!("telegram:{}:{mid}:media", binding.tg_chat_id))
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.remote_id.is_some());
+        if confirmed
+            && !caption
+            && let Err(e) = self
+                .store
+                .save_message_link(&MessageLink {
+                    wx_msg_id: id.to_owned(),
+                    wx_conversation_id: binding.wxid.clone(),
+                    wx_sender_id: account.to_owned(),
+                    wx_client_msg_id: receipt.client_msg_id,
+                    tg_chat_id: binding.tg_chat_id,
+                    tg_topic_id: binding.tg_topic_id,
+                    tg_message_id: mid,
+                    created_at: timestamp,
+                })
+                .await
+        {
+            warn!(%e,"cannot associate Telegram send with receipt");
+        }
+        let request_id = format!("telegram:{}:{mid}:{part}", binding.tg_chat_id);
+        let details = serde_json::json!({"origin":"telegram","clientMsgId":receipt.client_msg_id,"createTime":timestamp,
+            "telegram":{"chatId":binding.tg_chat_id.to_string(),"messageId":mid.to_string(),"part":part,
+                         "threadId":binding.tg_topic_id,"conversationWxId":binding.wxid}});
+        let mut row = InboxMessage {
+            id: 0,
+            request_id: Some(request_id),
+            wxid: binding.wxid.clone(),
+            remote_id: confirmed.then(|| id.to_owned()),
+            sender_id: Some(account.into()),
+            sender_name: Some("我".into()),
+            body: body.to_owned(),
+            direction: "outgoing".into(),
+            msg_type: Some(kind.into()),
+            status: status.into(),
+            timestamp,
+            attachment_id,
+            telegram_status: Some("synced".into()),
+            source: Some(serde_json::json!({"origin":"telegram","Content":body}).to_string()),
+            details: Some(details.to_string()),
+            body_format: None,
+            hidden: 0,
+            revoke_status: None,
+            revoked_at: None,
+            revoke_telegram_status: None,
+        };
+        match self.store.insert_inbox_message(&row).await {
+            Ok(id) => {
+                row.id = id;
+                if let Some(wui) = &self.webui_state {
+                    wui.publish_event(WebUiEvent::Message {
+                        message: Box::new(row),
+                    });
+                }
+            }
+            Err(err) => warn!(%err,"could not retain Telegram journal row"),
+        }
+        if let Err(e) = self
+            .store
+            .complete_send(&self.send_key(binding.tg_chat_id, mid, part), status)
+            .await
+        {
+            warn!(%e,"could not finalize Telegram send");
+        }
+    }
+
+    pub(crate) async fn relay_caption(&self, m: &TgMessage, binding: &Binding, account: &str) {
+        let Some(caption) = m.caption.as_deref().filter(|v| !v.trim().is_empty()) else {
+            return;
+        };
+        if !self
+            .reserve_part(m.chat.id, m.message_id, &binding.wxid, "text")
+            .await
+        {
+            return;
+        }
+        let text = if let Some(u) = &m.from
+            && u.id != self.cfg.tg_owner_id
+        {
+            format!("{}: {caption}", u.first_name)
+        } else {
+            caption.to_string()
+        };
+        match self.wx.send_text(account, &binding.wxid, &text, "").await {
+            Ok(receipt) => {
+                self.journal_telegram(
+                    binding,
+                    m.message_id,
+                    account,
+                    "text",
+                    "text",
+                    &text,
+                    None,
+                    &receipt,
+                )
+                .await
+            }
+            Err(_) => {
+                self.journal_telegram(
+                    binding,
+                    m.message_id,
+                    account,
+                    "text",
+                    "text",
+                    &text,
+                    None,
+                    &SendReceipt::default(),
+                )
+                .await;
+                let _ = self
+                    .tg
+                    .send_message(
+                        m.chat.id,
+                        "附件说明的发送结果未确认，请在微信核对，避免重复发送。",
+                        &SendOptions {
+                            topic_id: m.message_thread_id,
+                            reply_to_message_id: Some(m.message_id),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+        }
+    }
+}

@@ -136,10 +136,10 @@ CREATE TABLE IF NOT EXISTS inbox (
     telegramstatus TEXT,
     source TEXT,
     details TEXT,
-    telegramtracked INTEGER,
+    telegramtracked INTEGER DEFAULT 0,
     bodyformat TEXT,
     hidden INTEGER DEFAULT 0,
-    revokestatus TEXT,
+    revokestatus TEXT DEFAULT 'none',
     revokerequestid TEXT,
     revokedat BIGINT,
     revoketelegramstatus TEXT
@@ -160,12 +160,15 @@ CREATE TABLE IF NOT EXISTS blacklist (
 
 pub struct PostgresStore {
     pool: PgPool,
+    consumer: tokio::sync::Mutex<Option<(String, sqlx::PgConnection)>>,
 }
 
 impl PostgresStore {
+    async fn has_field(&self, table: &str, column: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name=$2)").bind(table).bind(column).fetch_one(&self.pool).await?)
+    }
     async fn has_standalone_flag(&self) -> Result<bool> {
-        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='bind_group' AND column_name='preferStandalone')")
-            .fetch_one(&self.pool).await?)
+        self.has_field("bind_group", "preferStandalone").await
     }
 
     pub async fn connect(url: &str) -> Result<Self> {
@@ -217,7 +220,10 @@ impl PostgresStore {
         .await?;
         tx.commit().await?;
         durable::migrate(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            consumer: tokio::sync::Mutex::new(None),
+        })
     }
 
     async fn table_exists(&self, table: &str) -> Result<bool> {
@@ -236,6 +242,42 @@ impl PostgresStore {
 
 #[async_trait]
 impl BridgeStore for PostgresStore {
+    async fn claim_consumer(&self, owner: &str, _ttl_seconds: i64) -> Result<bool> {
+        use sqlx::Connection;
+        anyhow::ensure!(!owner.is_empty(), "missing consumer id");
+        let mut guard = self.consumer.lock().await;
+        if let Some((current, conn)) = guard.as_mut() {
+            if current != owner {
+                return Ok(false);
+            }
+            conn.ping().await?;
+            return Ok(true);
+        }
+        let mut conn = sqlx::PgConnection::connect_with(&self.pool.connect_options()).await?;
+        let held: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(7829571773306772)")
+            .fetch_one(&mut conn)
+            .await?;
+        if held {
+            *guard = Some((owner.to_owned(), conn));
+        }
+        Ok(held)
+    }
+
+    async fn release_consumer(&self, owner: &str) -> Result<()> {
+        use sqlx::Connection;
+        let mut guard = self.consumer.lock().await;
+        if let Some((current, _)) = guard.as_ref() {
+            anyhow::ensure!(current == owner, "consumer lock owned by another process");
+        }
+        if let Some((_, mut conn)) = guard.take() {
+            sqlx::query("SELECT pg_advisory_unlock(7829571773306772)")
+                .execute(&mut conn)
+                .await?;
+            conn.close().await?;
+        }
+        Ok(())
+    }
+
     async fn get_session(&self) -> Result<Option<AccountSession>> {
         let row = sqlx::query(
             "SELECT wxid, nickname, device_type, device_id, device_name, updated_at FROM wechat2tg_rs.account_session WHERE id = 1",
@@ -565,8 +607,58 @@ impl BridgeStore for PostgresStore {
         Ok(rows.into_iter().map(map_binding).collect())
     }
 
-    async fn sync_legacy_v6_bindings(&self) -> Result<V6ImportSummary> {
-        durable::import(self).await
+    async fn import_v6_for_mode(&self, mode: &str) -> Result<V6ImportSummary> {
+        durable::import(self, mode).await
+    }
+    async fn protected_group_ids(&self) -> Result<Vec<i64>> {
+        durable::protected_group_ids(self).await
+    }
+    async fn save_legacy_media(
+        &self,
+        id: &str,
+        name: &str,
+        kind: &str,
+        mime: &str,
+        size: i64,
+        digest: &str,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,name TEXT,kind TEXT,mime TEXT,size BIGINT,digest TEXT)").execute(&mut *tx).await?;
+        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_media_legacy_id ON media(id)")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO media(id,name,kind,mime,size,digest) VALUES ($1,$2,$3,$4,$5,$6)
+            ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,mime=excluded.mime,size=excluded.size,digest=excluded.digest")
+            .bind(id).bind(name).bind(kind).bind(mime).bind(size).bind(digest).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn get_legacy_media(&self, id: &str) -> Result<Option<serde_json::Value>> {
+        durable::legacy_media(self, id).await
+    }
+    async fn legacy_moments(&self, scope: &str, target: &str) -> Result<Option<serde_json::Value>> {
+        durable::legacy_moments(self, scope, target).await
+    }
+    async fn legacy_moments_targets(&self, scope: &str) -> Result<Vec<String>> {
+        if !self.table_exists("moments_contacts").await? {
+            return Ok(vec![]);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT target FROM moments_contacts WHERE scope=$1 AND enabled=1 ORDER BY target",
+        )
+        .bind(scope)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+    async fn inbox_next(&self, wxid: &str, after_id: i64, limit: i64) -> Result<Vec<InboxMessage>> {
+        let rows=sqlx::query("SELECT * FROM inbox WHERE wxid=$1 AND id>$2 AND COALESCE(hidden,0)=0 ORDER BY id LIMIT $3")
+            .bind(wxid).bind(after_id).bind(limit.clamp(1,1000)).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(map_inbox).collect())
+    }
+    async fn list_tracked_after(&self, id: i64, limit: i64) -> Result<Vec<InboxMessage>> {
+        let rows=sqlx::query("SELECT * FROM inbox WHERE id>$1 AND telegramtracked=1 AND direction='incoming' AND COALESCE(hidden,0)=0 ORDER BY id LIMIT $2")
+            .bind(id).bind(limit.clamp(1,1000)).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(map_inbox).collect())
     }
 
     async fn discover_legacy_v6_wxid(&self) -> Result<Option<String>> {
@@ -739,6 +831,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn save_message_link(&self, link: &MessageLink) -> Result<()> {
+        anyhow::ensure!(link.tg_message_id > 0, "Telegram receipt is not confirmed");
         let sender = if link.wx_sender_id.is_empty() {
             sqlx::query_scalar(
                 "SELECT senderid FROM inbox WHERE wxid=$1 AND remoteid=$2
@@ -778,7 +871,7 @@ impl BridgeStore for PostgresStore {
     async fn find_link_by_wx_msg_id(&self, wx_msg_id: &str) -> Result<Option<MessageLink>> {
         let row = sqlx::query(
             "SELECT wx_msg_id, wx_conversation_id, wx_sender_id, wx_client_msg_id, tg_chat_id, tg_topic_id, tg_message_id, created_at
-             FROM wechat2tg_rs.message_links WHERE wx_msg_id = $1",
+             FROM wechat2tg_rs.message_links WHERE tg_message_id>0 AND wx_msg_id = $1",
         )
         .bind(wx_msg_id)
         .fetch_optional(&self.pool)
@@ -789,7 +882,7 @@ impl BridgeStore for PostgresStore {
         if self.table_exists("message").await? {
             let legacy = sqlx::query(
                 "SELECT \"wxMsgId\", \"conversationWxId\", \"wxSenderId\", \"msgId\", \"chatId\", \"threadId\", \"tgBotMsgId\", \"createTime\"
-                 FROM message WHERE \"wxMsgId\" = $1 AND \"tgBotMsgId\" IS NOT NULL ORDER BY id DESC LIMIT 1",
+                 FROM message WHERE \"wxMsgId\" = $1 AND \"tgBotMsgId\" > 0 ORDER BY id DESC LIMIT 1",
             )
             .bind(wx_msg_id)
             .fetch_optional(&self.pool)
@@ -840,14 +933,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn reset_inflight_outbox(&self) -> Result<u64> {
-        let now = Utc::now().timestamp();
-        let res = sqlx::query(
-            "UPDATE wechat2tg_rs.rs_outbox SET status = 'pending', updated_at = $1 WHERE status = 'sending'",
-        )
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected())
+        durable::quarantine_inflight(&self.pool).await
     }
 
     async fn claim_due_outbox(&self, now_ts: i64, limit: i64) -> Result<Vec<OutboxItem>> {
@@ -1158,7 +1244,7 @@ impl BridgeStore for PostgresStore {
             sqlx::query(
                 "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
                         status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
-                        COALESCE(hidden, 0) AS hidden, revokestatus, revokedat
+                        COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
                  FROM inbox
                  WHERE wxid = $1 AND COALESCE(hidden, 0) = 0 AND id < $2
                  ORDER BY id DESC LIMIT $3",
@@ -1172,7 +1258,7 @@ impl BridgeStore for PostgresStore {
             sqlx::query(
                 "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
                         status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
-                        COALESCE(hidden, 0) AS hidden, revokestatus, revokedat
+                        COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
                  FROM inbox
                  WHERE wxid = $1 AND COALESCE(hidden, 0) = 0
                  ORDER BY id DESC LIMIT $2",
@@ -1187,11 +1273,16 @@ impl BridgeStore for PostgresStore {
         Ok(msgs)
     }
 
+    async fn find_inbox_id(&self,wxid:&str,remote:&str)->Result<Option<i64>>{
+        Ok(sqlx::query_scalar("SELECT id FROM inbox WHERE wxid=$1 AND remoteid=$2 AND COALESCE(hidden,0)=0 ORDER BY id DESC LIMIT 1")
+            .bind(wxid).bind(remote).fetch_optional(&self.pool).await?)
+    }
+
     async fn get_inbox_message(&self, id: i64) -> Result<Option<InboxMessage>> {
         let row = sqlx::query(
             "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
                     status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
-                    COALESCE(hidden, 0) AS hidden, revokestatus, revokedat
+                    COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
              FROM inbox WHERE id = $1 LIMIT 1",
         )
         .bind(id)
@@ -1201,51 +1292,7 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn insert_inbox_message(&self, msg: &InboxMessage) -> Result<i64> {
-        if msg.id > 0 {
-            let res = sqlx::query(
-                "UPDATE inbox SET status=$1,attachmentid=COALESCE($2,attachmentid),
-                details=COALESCE($3,details),telegramstatus=COALESCE($4,telegramstatus),
-                revokestatus=COALESCE($5,revokestatus),revokedat=COALESCE($6,revokedat),
-                remoteid=COALESCE($7,remoteid) WHERE id=$8 AND wxid=$9",
-            )
-            .bind(&msg.status)
-            .bind(&msg.attachment_id)
-            .bind(&msg.details)
-            .bind(&msg.telegram_status)
-            .bind(&msg.revoke_status)
-            .bind(msg.revoked_at)
-            .bind(&msg.remote_id)
-            .bind(msg.id)
-            .bind(&msg.wxid)
-            .execute(&self.pool)
-            .await?;
-            anyhow::ensure!(res.rows_affected() == 1, "inbox row no longer exists");
-            return Ok(msg.id);
-        }
-        let id=sqlx::query_scalar("INSERT INTO inbox (requestid,wxid,remoteid,senderid,sendername,body,direction,type,status,
-                timestamp,attachmentid,telegramstatus,source,details,bodyformat,hidden,revokestatus,revokedat)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-            RETURNING id")
-        .bind(&msg.request_id)
-        .bind(&msg.wxid)
-        .bind(&msg.remote_id)
-        .bind(&msg.sender_id)
-        .bind(&msg.sender_name)
-        .bind(&msg.body)
-        .bind(&msg.direction)
-        .bind(&msg.msg_type)
-        .bind(&msg.status)
-        .bind(msg.timestamp)
-        .bind(&msg.attachment_id)
-        .bind(&msg.telegram_status)
-        .bind(&msg.source)
-        .bind(&msg.details)
-        .bind(&msg.body_format)
-        .bind(msg.hidden)
-        .bind(&msg.revoke_status)
-        .bind(msg.revoked_at)
-        .fetch_one(&self.pool).await?;
-        Ok(id)
+        durable::save_inbox(&self.pool, msg).await
     }
 
     async fn reserve_send(&self, request_id: &str, fingerprint: &str) -> Result<SendReservation> {
@@ -1432,9 +1479,10 @@ fn map_inbox(r: sqlx::postgres::PgRow) -> InboxMessage {
         source: r.get("source"),
         details: r.get("details"),
         body_format: r.get("bodyformat"),
-        hidden: r.get("hidden"),
+        hidden: r.try_get("hidden").unwrap_or_default(),
         revoke_status: r.get("revokestatus"),
         revoked_at: r.get("revokedat"),
+        revoke_telegram_status: r.get("revoketelegramstatus"),
     }
 }
 
@@ -1506,12 +1554,36 @@ async fn postgres_delivery_regression() -> Result<()> {
     sqlx::query("INSERT INTO public.chat_topic VALUES ('wx_room','room',-400,35,1,'room',NULL,true,false,'ready')")
         .execute(&pool).await?;
     let store = PostgresStore::connect(&url).await?;
+    let standby = PostgresStore::connect(&url).await?;
+    assert!(store.claim_consumer("first", 60).await?);
+    assert!(store.claim_consumer("first", 60).await?);
+    assert!(!standby.claim_consumer("second", 60).await?);
+    store.release_consumer("first").await?;
+    assert!(standby.claim_consumer("second", 60).await?);
+    standby.release_consumer("second").await?;
+    // Equivalent to the conflict clause required by v6 importHistory.
+    for n in 1..=2 {
+        sqlx::query(
+            "INSERT INTO public.inbox (wxId,remoteId,body,direction,status,timestamp)
+            VALUES ('x','shared',$1,'incoming','received',123)
+            ON CONFLICT(wxId,remoteId) DO UPDATE SET body=EXCLUDED.body",
+        )
+        .bind(n.to_string())
+        .execute(&pool)
+        .await?;
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT body FROM inbox WHERE remoteId='shared'")
+            .fetch_one(&pool)
+            .await?,
+        "2"
+    );
     store
         .upsert_official_topic("channel", -1000, 55, "channel")
         .await?;
     assert_eq!(
         store
-            .sync_legacy_v6_bindings()
+            .import_v6_for_mode("categorized")
             .await?
             .official_topic_imported,
         1
@@ -1523,7 +1595,10 @@ async fn postgres_delivery_regression() -> Result<()> {
         Some("room")
     );
     assert_eq!(
-        store.sync_legacy_v6_bindings().await?.chat_topic_imported,
+        store
+            .import_v6_for_mode("categorized")
+            .await?
+            .chat_topic_imported,
         0
     );
     durable::tests::regression_cases(&store).await?;
@@ -1533,5 +1608,22 @@ async fn postgres_delivery_regression() -> Result<()> {
     let mut msg = restarted.get_inbox_message(1000).await?.unwrap();
     msg.id = 0;
     assert!(restarted.insert_inbox_message(&msg).await? > 1000);
+    sqlx::query("DROP TABLE public.inbox")
+        .execute(&pool)
+        .await?;
+    sqlx::query(r#"CREATE TABLE public.inbox (
+        id BIGSERIAL PRIMARY KEY, requestId TEXT UNIQUE,
+        wxId TEXT NOT NULL, remoteId TEXT, senderId TEXT, senderName TEXT,
+        body TEXT NOT NULL, direction TEXT NOT NULL, type TEXT, status TEXT NOT NULL, timestamp BIGINT NOT NULL,
+        attachmentId TEXT, telegramStatus TEXT DEFAULT 'none', source TEXT, details TEXT,
+        telegramTracked INTEGER DEFAULT 0,bodyFormat TEXT DEFAULT 'plain',hidden INTEGER DEFAULT 0,
+        revokeStatus TEXT DEFAULT 'none', revokeRequestId TEXT,revokedAt BIGINT,revokeTelegramStatus TEXT DEFAULT 'none',
+        UNIQUE(wxId,remoteId))"#).execute(&pool).await?;
+    let legacy_first = PostgresStore::connect(&url).await?;
+    msg.remote_id = Some("valid".into());
+    let id = legacy_first.insert_inbox_message(&msg).await?;
+    assert_eq!(legacy_first.insert_inbox_message(&msg).await?, id);
+    assert_eq!(legacy_first.list_tracked_after(0, 10).await?.len(), 1);
+    assert_eq!(legacy_first.inbox_next("x", 0, 10).await?.len(), 1);
     Ok(())
 }

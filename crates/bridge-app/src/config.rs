@@ -33,7 +33,7 @@ pub struct AppConfig {
     pub wx_poll_interval_ms: u64,
     pub wx_proxy: Option<ProxyInfo>,
 
-    pub database_url: String,
+    pub forum_override: Option<String>,
     pub forward_self_messages: bool,
     pub rich_messages_enabled: bool,
     pub auto_create_group: bool,
@@ -46,24 +46,72 @@ pub struct AppConfig {
     pub silk_encoder_bin: String,
 }
 
-impl AppConfig {
-    pub fn from_env() -> Result<Self> {
-        let _ = dotenvy::dotenv();
+use std::collections::BTreeMap;
 
-        let bot_token = std::env::var("BOT_TOKEN")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        let tg_enabled = parse_bool_env("TG_ENABLED", !bot_token.is_empty());
-        if tg_enabled && bot_token.is_empty() {
-            anyhow::bail!("BOT_TOKEN environment variable is required when TG_ENABLED=true");
+pub(crate) fn database_url() -> String {
+    ["DATABASE_URL", "BOT_POSTGRES_DSN"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "sqlite://./storage/wechat2tg.db?mode=rwc".into())
+}
+
+struct Values<'a>(&'a BTreeMap<String, String>);
+impl Values<'_> {
+    fn get(&self, keys: &[&str]) -> Option<String> {
+        keys.iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+            .or_else(|| {
+                keys.iter()
+                    .find_map(|k| self.0.get(*k).filter(|v| !v.trim().is_empty()).cloned())
+            })
+    }
+    fn boolean(&self, keys: &[&str], default: bool) -> bool {
+        self.get(keys)
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(default)
+    }
+}
+
+impl AppConfig {
+    pub fn forum_mode(&self, db: &str) -> String {
+        if let Some(mode) = &self.forum_override {
+            return mode.clone();
         }
-        let webui_enabled = parse_bool_env("WEBUI_ENABLED", true);
-        let webui_host = std::env::var("WEBUI_HOST").unwrap_or_else(|_| "0.0.0.0".into());
-        let webui_port: u16 = std::env::var("WEBUI_PORT")
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(17863);
+        if db != "off" && !db.is_empty() {
+            db.to_owned()
+        } else if self.official_account_forum_enabled {
+            "official_only".into()
+        } else {
+            "off".into()
+        }
+    }
+
+    pub fn from_settings(saved: &BTreeMap<String, String>) -> Result<Self> {
+        let vars = Values(saved);
+
+        let bot_token = vars
+            .get(&["BOT_TOKEN"])
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let tg_enabled = vars.boolean(&["TG_ENABLED"], !bot_token.is_empty());
+        if tg_enabled && bot_token.is_empty() {
+            anyhow::bail!("BOT_TOKEN required in Telegram mode");
+        }
+        let webui_enabled = vars.boolean(&["WEBUI_ENABLED"], true);
+        let webui_host = vars
+            .get(&["WEBUI_HOST"])
+            .unwrap_or_else(|| "127.0.0.1".into());
+        let webui_port = vars
+            .get(&["WEBUI_PORT"])
+            .unwrap_or_else(|| "17863".into())
+            .parse::<u16>()
+            .context("Invalid WEBUI_PORT")?;
         let webui_bind: SocketAddr = format!("{webui_host}:{webui_port}")
             .parse()
             .context("WEBUI_HOST:WEBUI_PORT must be valid socket address")?;
@@ -92,46 +140,54 @@ impl AppConfig {
             .transpose()
             .context("TG_FORUM_CHAT_ID must be an integer")?;
 
-        let wx_callback_bind: SocketAddr = std::env::var("WX_CALLBACK_BIND")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let wx_callback_bind = vars
+            .get(&["WX_CALLBACK_BIND"])
             .unwrap_or_else(|| {
-                let port = std::env::var("CALLBACK_PORT")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "8056".into());
-                format!("0.0.0.0:{port}")
+                format!(
+                    "0.0.0.0:{}",
+                    vars.get(&["CALLBACK_PORT"])
+                        .unwrap_or_else(|| "8056".to_owned())
+                )
             })
             .parse()
-            .context("WX_CALLBACK_BIND must be host:port")?;
-
-        let wx_proxy_ip = std::env::var("WX_PROXY_IP").unwrap_or_default();
-        let wx_proxy = if wx_proxy_ip.trim().is_empty() {
-            None
-        } else {
-            Some(ProxyInfo {
-                proxy_ip: wx_proxy_ip,
-                proxy_user: std::env::var("WX_PROXY_USER").unwrap_or_default(),
-                proxy_password: std::env::var("WX_PROXY_PASSWORD").unwrap_or_default(),
-            })
-        };
-
-        let tg_api_id = std::env::var("TG_API_ID")
-            .or_else(|_| std::env::var("API_ID"))
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+            .context("invalid callback address")?;
+        let wx_proxy = vars
+            .get(&["WX_PROXY_IP", "WX_PROXY_HOST"])
+            .map(|ip| ProxyInfo {
+                proxy_ip: ip,
+                proxy_user: vars
+                    .get(&["WX_PROXY_USER", "WX_PROXY_USERNAME"])
+                    .unwrap_or_default(),
+                proxy_password: vars.get(&["WX_PROXY_PASSWORD"]).unwrap_or_default(),
+            });
+        let tg_api_id = vars
+            .get(&["TG_API_ID", "API_ID"])
             .map(|s| s.trim().parse::<i32>())
             .transpose()
-            .context("TG_API_ID / API_ID must be a 32-bit integer")?;
-        let tg_api_hash = std::env::var("TG_API_HASH")
-            .or_else(|_| std::env::var("API_HASH"))
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-
-        let tg_proxy = std::env::var("TG_PROXY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(build_legacy_socks5_proxy_from_env);
+            .context("Invalid API_ID")?;
+        let tg_api_hash = vars.get(&["TG_API_HASH", "API_HASH"]);
+        let tg_proxy = match vars.get(&["TG_PROXY"]) {
+            Some(s) => Some(s),
+            None => legacy_proxy(&vars)?,
+        };
+        let mode = vars
+            .get(&["WX_RECEIVE_MODE", "MODE"])
+            .unwrap_or_else(|| "polling".into())
+            .trim()
+            .to_ascii_lowercase();
+        anyhow::ensure!(
+            matches!(mode.as_str(), "polling" | "callback"),
+            "MODE must be polling or callback"
+        );
+        let forum_override = vars
+            .get(&["FORUM_TOPICS_MODE"])
+            .map(|m| m.trim().to_ascii_lowercase());
+        anyhow::ensure!(
+            forum_override
+                .as_deref()
+                .is_none_or(|m| matches!(m, "off" | "official_only" | "categorized" | "unified")),
+            "Invalid FORUM_TOPICS_MODE"
+        );
 
         let tg_legacy_user_session_dir = std::env::var("TG_LEGACY_USER_SESSION_DIR")
             .ok()
@@ -155,7 +211,9 @@ impl AppConfig {
             bot_token,
             tg_owner_id,
             tg_forum_chat_id,
-            tg_api_base: std::env::var("TG_API_BASE").ok().filter(|s| !s.trim().is_empty()),
+            tg_api_base: std::env::var("TG_API_BASE")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
             tg_proxy,
             tg_api_id,
             tg_api_hash,
@@ -171,40 +229,43 @@ impl AppConfig {
             webui_bind,
             webui_token,
             webui_static_dir,
-            webui_mini_app_url: std::env::var("WEBUI_MINI_APP_URL")
+            webui_mini_app_url: vars
+                .get(&["WEBUI_MINI_APP_URL"])
+                .filter(|v| v.starts_with("https://")),
+            wx_server_url: vars
+                .get(&["WX_SERVER_URL", "BASE_API"])
+                .or_else(|| std::env::var("WX_SERVER_DEFAULT_URL").ok())
+                .unwrap_or_else(|| "http://127.0.0.1:8058/api".into()),
+            wx_wxid: std::env::var("WX_WXID")
                 .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| s.starts_with("https://")),
-            wx_server_url: std::env::var("WX_SERVER_URL")
-                .or_else(|_| std::env::var("BASE_API"))
-                .unwrap_or_else(|_| "http://127.0.0.1:8058/api".into()),
-            wx_wxid: std::env::var("WX_WXID").ok().filter(|s| !s.trim().is_empty()),
-            wx_device_type: std::env::var("WX_DEVICE_TYPE")
-                .or_else(|_| std::env::var("DEVICE_TYPE"))
-                .unwrap_or_else(|_| "ipad".into()),
-            wx_device_id: std::env::var("WX_DEVICE_ID").ok().filter(|s| !s.trim().is_empty()),
-            wx_device_name: std::env::var("WX_DEVICE_NAME").ok().filter(|s| !s.trim().is_empty()),
-            wx_receive_mode: std::env::var("WX_RECEIVE_MODE")
-                .or_else(|_| std::env::var("MODE"))
-                .unwrap_or_else(|_| "callback".into()),
+                .filter(|s| !s.trim().is_empty()),
+            wx_device_type: vars
+                .get(&["WX_DEVICE_TYPE", "DEVICE_TYPE"])
+                .unwrap_or_else(|| "ipad".into()),
+            wx_device_id: std::env::var("WX_DEVICE_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            wx_device_name: std::env::var("WX_DEVICE_NAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            wx_receive_mode: mode,
             wx_callback_bind,
             wx_poll_interval_ms: std::env::var("WX_POLL_INTERVAL_MS")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1500),
             wx_proxy,
-            database_url: std::env::var("DATABASE_URL")
-                .or_else(|_| std::env::var("BOT_POSTGRES_DSN"))
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "sqlite://./storage/wechat2tg.db?mode=rwc".into()),
-            forward_self_messages: parse_bool_env("FORWARD_SELF_MESSAGES", false),
-            rich_messages_enabled: parse_bool_env("RICH_MESSAGES_ENABLED", true),
-            auto_create_group: parse_bool_env_any(&["AUTO_CREATE_GROUP", "AUTO_CREATE_GROUPS"], true),
-            auto_sync_group_meta: parse_bool_env("AUTO_SYNC_GROUP_META", true),
-            auto_organize_folder: parse_bool_env("AUTO_ORGANIZE_FOLDER", true),
-            official_account_forum_enabled: parse_bool_env_any(
-                &["OFFICIAL_ACCOUNT_FORUM_ENABLED", "OFFICIAL_ACCOUNT_TOPICS_ENABLED"],
+            forum_override,
+            forward_self_messages: vars.boolean(&["FORWARD_SELF_MESSAGES"], false),
+            rich_messages_enabled: vars.boolean(&["RICH_MESSAGES_ENABLED"], true),
+            auto_create_group: vars.boolean(&["AUTO_CREATE_GROUP", "AUTO_CREATE_GROUPS"], true),
+            auto_sync_group_meta: vars.boolean(&["AUTO_SYNC_GROUP_META"], true),
+            auto_organize_folder: vars.boolean(&["AUTO_ORGANIZE_FOLDER"], true),
+            official_account_forum_enabled: vars.boolean(
+                &[
+                    "OFFICIAL_ACCOUNT_FORUM_ENABLED",
+                    "OFFICIAL_ACCOUNT_TOPICS_ENABLED",
+                ],
                 false,
             ),
             ffmpeg_bin: std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".into()),
@@ -216,38 +277,44 @@ impl AppConfig {
     }
 }
 
-fn build_legacy_socks5_proxy_from_env() -> Option<String> {
-    let host = std::env::var("HOST").ok()?;
-    let host = host.trim();
-    if host.is_empty() {
-        return None;
-    }
-    let port = std::env::var("PORT").ok().unwrap_or_default();
-    let port = port.trim();
-    if port.is_empty() {
-        return None;
-    }
-    let user = std::env::var("USERNAME").ok().unwrap_or_default();
-    let pass = std::env::var("PASSWORD").ok().unwrap_or_default();
-    if !user.is_empty() {
-        Some(format!("socks5://{user}:{pass}@{host}:{port}"))
+fn legacy_proxy(vars: &Values<'_>) -> Result<Option<String>> {
+    let host = vars.get(&["PROXY_HOST"]);
+    let legacy = host.is_none();
+    let Some(host) = host.or_else(|| vars.get(&["HOST"])) else {
+        return Ok(None);
+    };
+    let Some(port) = vars.get(if legacy { &["PORT"] } else { &["PROXY_PORT"] }) else {
+        return Ok(None);
+    };
+    let protocol = vars
+        .get(&["PROXY_PROTOCOL"])
+        .unwrap_or_else(|| "socks5".into())
+        .trim_end_matches("://")
+        .to_ascii_lowercase();
+    anyhow::ensure!(
+        matches!(protocol.as_str(), "http" | "https" | "socks5" | "socks5h"),
+        "Unsupported TG proxy protocol"
+    );
+    let mut url = reqwest::Url::parse(&format!("{protocol}://localhost"))?;
+    url.set_host(Some(host.trim()))
+        .context("invalid proxy host")?;
+    url.set_port(Some(port.parse()?))
+        .map_err(|_| anyhow::anyhow!("invalid proxy port"))?;
+    if let Some(user) = vars.get(if legacy {
+        &["USERNAME"]
     } else {
-        Some(format!("socks5://{host}:{port}"))
-    }
-}
-
-fn parse_bool_env(key: &str, default: bool) -> bool {
-    parse_bool_env_any(&[key], default)
-}
-
-fn parse_bool_env_any(keys: &[&str], default: bool) -> bool {
-    for key in keys {
-        if let Ok(v) = std::env::var(key) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
-            }
+        &["PROXY_USERNAME"]
+    }) {
+        url.set_username(&user)
+            .map_err(|_| anyhow::anyhow!("invalid proxy user"))?;
+        if let Some(pass) = vars.get(if legacy {
+            &["PASSWORD"]
+        } else {
+            &["PROXY_PASSWORD"]
+        }) {
+            url.set_password(Some(&pass))
+                .map_err(|_| anyhow::anyhow!("invalid proxy password"))?;
         }
     }
-    default
+    Ok(Some(url.to_string().trim_end_matches('/').to_owned()))
 }

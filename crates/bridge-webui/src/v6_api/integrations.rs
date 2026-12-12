@@ -110,6 +110,7 @@ impl bridge_mcp::MessageCenter for Center {
                             kind,
                             offset: Some(offset),
                             limit: Some(limit as usize),
+                            order: None,
                             token: s.auth_token.clone(),
                         }),
                     )
@@ -174,7 +175,7 @@ impl bridge_mcp::MessageCenter for Center {
                 'pages: while cursor < max {
                     let rows = s
                         .store
-                        .list_inbox_after(cursor, 200)
+                        .list_tracked_after(cursor, 200)
                         .await
                         .map_err(|_| "readFailed")?;
                     if rows.is_empty() {
@@ -237,7 +238,7 @@ impl bridge_mcp::MessageCenter for Center {
                     (None, None) => {
                         as_json(handle_media_message(st(), h, id, auth()).await).await?
                     }
-                    (Some(path), Some(item)) if path == "root" => {
+                    (Some(path), Some(item)) if !path.is_empty() => {
                         as_json(
                             handle_media_transcript(
                                 st(),
@@ -313,10 +314,9 @@ pub(super) async fn open_auth(s: &WebUiState, h: &HeaderMap) -> Result<(), Respo
         })
         .unwrap_or("")
         .trim();
-    let expected = std::env::var("OPEN_API_KEY")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or(s.store.get_app_setting("open-api-key").await.ok().flatten());
+    let expected = crate::v6_setting(s.store.as_ref(), "OPEN_API_KEY")
+        .await
+        .map_err(internal_err)?;
     if key.len() >= 16
         && [expected.as_deref(), s.auth_token.as_deref()]
             .into_iter()
@@ -333,12 +333,14 @@ pub(super) async fn open_auth(s: &WebUiState, h: &HeaderMap) -> Result<(), Respo
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct Official {
     q: String,
+    #[serde(alias = "wxId", alias = "wxid")]
     username: String,
     name: String,
     limit: Option<i64>,
     after_id: i64,
     since: i64,
     direction: String,
+    #[serde(alias = "text", alias = "body")]
     message: String,
     request_id: Option<String>,
     wait_reply_ms: u64,
@@ -361,20 +363,36 @@ async fn resolve(s: &WebUiState, q: &Official) -> Result<bridge_core::Contact, R
     if name.is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "invalidRequest"));
     }
-    let mut matches = s
+    if name.chars().count() > 100 {
+        return Err(error(StatusCode::BAD_REQUEST, "invalidRequest"));
+    }
+    let needle = name.to_lowercase();
+    let matches = s
         .store
         .list_contacts(Some(name), 10001)
         .await
         .map_err(internal_err)?
         .into_iter()
-        .filter(|c| is_official(c) && (c.nickname == name || c.display_name() == name));
-    let c = matches
-        .next()
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "officialNotFound"))?;
-    if matches.next().is_some() {
-        return Err(error(StatusCode::CONFLICT, "ambiguousAccount"));
+        .filter(is_official)
+        .filter(|c| {
+            [c.nickname.as_str(), c.display_name(), &c.wxid]
+                .iter()
+                .any(|v| v.to_lowercase().contains(&needle))
+        })
+        .collect::<Vec<_>>();
+    let mut exact = matches
+        .iter()
+        .filter(|c| c.nickname == name || c.display_name() == name);
+    if let Some(c) = exact.next()
+        && exact.next().is_none()
+    {
+        return Ok(c.clone());
     }
-    Ok(c)
+    match matches.len() {
+        0 => Err(error(StatusCode::NOT_FOUND, "officialNotFound")),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => Err(error(StatusCode::CONFLICT, "ambiguousAccount")),
+    }
 }
 pub(super) async fn open_accounts(
     State(s): State<Arc<WebUiState>>,
@@ -414,8 +432,20 @@ async fn messages(s: &WebUiState, wx: &str, q: &Official) -> Result<Vec<Value>, 
         } else {
             "out"
         };
-        if m.id > q.after_id && m.timestamp >= q.since && dir.is_none_or(|v| v == d) {
-            rows.push(json!({"direction":d,"id":m.id,"type":m.msg_type,"text":m.body,"timestamp":m.timestamp,"newMsgId":m.remote_id}));
+        let timestamp = if m.timestamp > 100_000_000_000 {
+            m.timestamp
+        } else {
+            m.timestamp.saturating_mul(1000)
+        };
+        let since = if q.since > 100_000_000_000 {
+            q.since
+        } else {
+            q.since.saturating_mul(1000)
+        };
+        let created = chrono::DateTime::<Utc>::from_timestamp_millis(timestamp)
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        if m.id > q.after_id && timestamp >= since && dir.is_none_or(|v| v == d) {
+            rows.push(json!({"direction":d,"id":m.id,"type":m.msg_type.as_deref().unwrap_or("text"),"text":m.body,"body":m.body,"timestamp":m.timestamp,"createdAt":created,"newMsgId":m.remote_id}));
         }
     }
     rows.drain(

@@ -79,6 +79,80 @@ fn decode_prefix(bytes: &mut [u8], key: u64) {
 }
 
 impl Bridge {
+    pub(crate) async fn legacy_media(&self, cb: &TgCallbackQuery, data: &str) -> Result<()> {
+        let msg = cb.message.as_ref().context("no Telegram message")?;
+        let binding = self
+            .store
+            .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+            .await?
+            .context("unbound")?;
+        ensure!(binding.enabled, "disabled");
+        let mut parts = data.split(':');
+        let action = parts.next().context("missing operation")?;
+        let id = parts.next().context("missing id")?;
+        ensure!(id.parse::<u64>().is_ok_and(|v| v > 0), "invalid ID");
+        let remote = if matches!(action, "chr" | "chrf") {
+            let link = self
+                .store
+                .find_link_by_tg(msg.chat.id, id.parse()?)
+                .await?
+                .context("unknown message")?;
+            ensure!(
+                link.wx_conversation_id == binding.wxid
+                    && link.tg_topic_id == msg.message_thread_id,
+                "stale reply"
+            );
+            link.wx_msg_id
+        } else {
+            id.into()
+        };
+        let row_id = self
+            .store
+            .find_inbox_id(&binding.wxid, &remote)
+            .await?
+            .context("message expired")?;
+        if action == "wch" {
+            return self.channel_download(cb, row_id).await;
+        }
+        let path = parts.next().context("missing path")?;
+        let row = self
+            .store
+            .get_inbox_message(row_id)
+            .await?
+            .context("record expired")?;
+        ensure!(row.revoke_status.as_deref() != Some("revoked"), "revoked");
+        let xml = bridge_webui::extract_source_xml(row.source.as_deref()).context("missing XML")?;
+        let app = bridge_core::parse_app_msg(&xml).context("missing record")?;
+        let record = bridge_webui::select_transcript(&app.record_item, path)
+            .context("invalid record path")?;
+        if matches!(action, "chrf" | "chrfw") {
+            let item = parts.next().context("missing item")?;
+            let att = record
+                .attachments
+                .iter()
+                .find(|a| a.id == item)
+                .context("missing attachment")?;
+            return self.download_record_item(cb, att).await;
+        }
+        let html = bridge_core::render_record_compat_html(&record);
+        self.tg.answer_callback_query(&cb.id, None, false).await?;
+        for part in bridge_core::split_telegram_html(&html, 4096) {
+            self.tg
+                .send_message(
+                    msg.chat.id,
+                    &part,
+                    &SendOptions {
+                        topic_id: msg.message_thread_id,
+                        reply_to_message_id: Some(msg.message_id),
+                        raw_wechat_content: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn record_attachment(
         &self,
         cb: &TgCallbackQuery,
@@ -97,12 +171,19 @@ impl Bridge {
             .await?
             .context("unbound")?;
         ensure!(binding.enabled && binding.wxid == row.wxid, "stale binding");
-        let source: serde_json::Value =
-            serde_json::from_str(row.source.as_deref().context("missing source")?)?;
-        let app = bridge_core::parse_app_msg(source["xml"].as_str().unwrap_or_default())
-            .context("missing record")?;
+        let xml = bridge_webui::extract_source_xml(row.source.as_deref()).context("missing XML")?;
+        let app = bridge_core::parse_app_msg(&xml).context("missing record")?;
         let record = bridge_core::parse_chat_record(&app.record_item);
         let att = record.attachments.get(n).context("missing attachment")?;
+        self.download_record_item(cb, att).await
+    }
+
+    async fn download_record_item(
+        &self,
+        cb: &TgCallbackQuery,
+        att: &bridge_core::RecordAttachmentRef,
+    ) -> Result<()> {
+        let msg = cb.message.as_ref().context("missing callback")?;
         ensure!(att.data_len <= 45 * 1024 * 1024, "attachment too large");
         let wxid = self.active_wxid().await.context("offline")?;
         let _ = self
@@ -158,10 +239,8 @@ impl Bridge {
             .await?
             .context("unbound")?;
         ensure!(binding.enabled && binding.wxid == row.wxid, "stale binding");
-        let data: serde_json::Value =
-            serde_json::from_str(row.source.as_deref().context("missing source")?)?;
-        let feed = bridge_core::parse_channels_xml(data["xml"].as_str().unwrap_or_default())
-            .context("missing XML")?;
+        let xml = bridge_webui::extract_source_xml(row.source.as_deref()).context("missing XML")?;
+        let feed = bridge_core::parse_channels_xml(&xml).context("missing XML")?;
         ensure!(!feed.object_id.is_empty(), "missing object");
         let wxid = self.active_wxid().await.context("offline")?;
         let _ = self

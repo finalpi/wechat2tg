@@ -2,7 +2,10 @@ mod bridge;
 mod channels;
 mod commands;
 mod config;
+mod consumer;
+mod ingress;
 mod interactions;
+mod journal;
 mod notices;
 mod notify;
 mod routing;
@@ -243,14 +246,12 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let mut cfg = AppConfig::from_env()?;
-    info!(
-        wx_server = %cfg.wx_server_url,
-        mode = %cfg.wx_receive_mode,
-        "starting wechat2tg-rs"
-    );
-
-    let store = bridge_storage::connect(&cfg.database_url).await?;
+    let _ = dotenvy::dotenv();
+    let database_url = config::database_url();
+    let store = bridge_storage::connect(&database_url).await?;
+    let saved = bridge_webui::v6_environment(store.as_ref()).await?;
+    let mut cfg = AppConfig::from_settings(&saved)?;
+    info!(mode=%cfg.wx_receive_mode,"starting wechat2tg-rs");
     if std::env::args().any(|arg| arg == "--webui-token") {
         let token = bridge_webui::resolve_auth_token(cfg.webui_token.clone(), store.as_ref())
             .await
@@ -258,37 +259,52 @@ async fn main() -> Result<()> {
         println!("{token}");
         return Ok(());
     }
-    if cfg.tg_owner_id == 0
-        && let Ok(Some(v6_cfg)) = store.get_v6_bot_config().await
-        && v6_cfg.chat_id != 0
-    {
-        cfg.tg_owner_id = v6_cfg.chat_id;
-        info!(
-            tg_owner_id = v6_cfg.chat_id,
-            "resolved TG_OWNER_ID from legacy v6 configuration.chatId"
+    anyhow::ensure!(
+        cfg.tg_enabled || cfg.webui_enabled,
+        "TG_ENABLED and WEBUI_ENABLED are both false"
+    );
+    let previous = store.get_v6_bot_config().await?.unwrap_or_default();
+    if cfg.tg_owner_id == 0 {
+        cfg.tg_owner_id = previous.chat_id;
+    }
+    if cfg.tg_enabled {
+        anyhow::ensure!(
+            cfg.tg_owner_id > 0,
+            "Set a positive TG_OWNER_ID for the bot owner before enabling Telegram"
+        );
+        anyhow::ensure!(
+            previous.chat_id <= 0 || previous.chat_id == cfg.tg_owner_id,
+            "TG_OWNER_ID differs from the stored owner. Use a separate database for a different account."
         );
     }
-    if cfg.tg_enabled && cfg.tg_owner_id <= 0 {
-        anyhow::bail!("Set a positive TG_OWNER_ID for the bot owner before enabling Telegram");
-    }
-    let reset_count = store.reset_inflight_outbox().await?;
-    if reset_count > 0 {
-        info!(
-            reset_count,
-            "reset stale in-flight outbox entries to pending"
+    if let Some(expected) = cfg.wx_wxid.as_deref() {
+        let existing = match store.get_session().await? {
+            Some(session) => Some(session.wxid),
+            None => store.get_kv("v6-wxid").await?,
+        };
+        anyhow::ensure!(
+            existing.as_deref().is_none_or(|old| old == expected),
+            "WX_WXID differs from the account in storage"
         );
     }
-    match store.sync_legacy_v6_bindings().await {
-        Ok(s) if s.bind_group_imported + s.chat_topic_imported + s.official_topic_imported > 0 => {
-            info!(
-                bind_groups = s.bind_group_imported,
-                chat_topics = s.chat_topic_imported,
-                official_topics = s.official_topic_imported,
-                "synced legacy v6 Telegram bindings"
-            );
-        }
-        Ok(_) => {}
-        Err(err) => warn!(%err, "legacy v6 bindings sync skipped"),
+    let _consumer = if cfg.tg_enabled {
+        Some(consumer::Consumer::acquire(&database_url, store.clone()).await?)
+    } else {
+        None
+    };
+    let forum_mode = cfg.forum_mode(&previous.forum_topics_mode);
+    if cfg.forum_override.is_some() {
+        cfg.official_account_forum_enabled = false;
+    }
+    // A viewer may open the database concurrently; only a receiver owns recovery.
+    if cfg.tg_enabled || std::env::var_os("V6_SQLITE_DIR").is_some() {
+        let summary = store.import_v6_for_mode(&forum_mode).await?;
+        info!(
+            groups = summary.bind_group_imported,
+            topics = summary.chat_topic_imported,
+            official = summary.official_topic_imported,
+            "checked v6 bindings"
+        );
     }
 
     notify::init();
@@ -321,59 +337,101 @@ async fn main() -> Result<()> {
         cfg.tg_proxy.as_deref(),
     )?;
     let me = tg.get_me().await?;
+    anyhow::ensure!(
+        me.is_bot && me.id > 0 && (previous.bot_id == 0 || previous.bot_id == me.id),
+        "BOT_TOKEN does not match the bot associated with this database"
+    );
+    let reset_count = store.reset_inflight_outbox().await?;
+    if reset_count > 0 {
+        warn!(
+            reset_count,
+            "interrupted Telegram sends quarantined for receipt reconciliation"
+        );
+    }
     info!(bot_id = me.id, username = ?me.username, "Telegram Bot API connected");
 
     // Initialize Telegram MTProto (User + Bot) when TG_API_ID & TG_API_HASH are configured.
     let (mtp_tx, mut mtp_rx) = mpsc::channel::<MtprotoEvent>(256);
-    let (bot_mtproto, user_mtproto) =
-        match (cfg.tg_api_id, cfg.tg_api_hash.as_ref()) {
-            (Some(api_id), Some(api_hash)) => {
-                let mtp_cfg = MtprotoConfig {
-                    api_id,
-                    api_hash: api_hash.clone(),
-                    proxy_url: cfg.tg_proxy.clone(),
-                    device_model: "wechat2tg-rs".to_string(),
-                    app_version: env!("CARGO_PKG_VERSION").to_string(),
-                    legacy_user_session_dir: cfg.tg_legacy_user_session_dir.clone(),
-                    legacy_bot_session_dir: cfg.tg_legacy_bot_session_dir.clone(),
-                    legacy_user_string_session: cfg.tg_user_string_session.clone(),
-                    legacy_bot_string_session: cfg.tg_bot_string_session.clone(),
-                };
-                let bot_mtp = match BotMtprotoClient::connect_and_start(
-                    &mtp_cfg,
-                    &cfg.bot_token,
-                    Arc::clone(&store),
-                    mtp_tx.clone(),
-                )
-                .await
-                {
-                    Ok(c) => Some(c),
-                    Err(err) => {
-                        warn!(%err, "Bot MTProto startup failed (falling back to Bot API only)");
-                        None
-                    }
-                };
-                let user_mtp =
-                    match UserMtprotoClient::connect(&mtp_cfg, Arc::clone(&store), mtp_tx.clone())
-                        .await
-                    {
-                        Ok(c) => Some(c),
-                        Err(err) => {
-                            warn!(%err, "User MTProto startup failed");
-                            None
-                        }
-                    };
-                (bot_mtp, user_mtp)
+    let (bot_mtproto, user_mtproto) = match (cfg.tg_api_id, cfg.tg_api_hash.as_ref()) {
+        (Some(api_id), Some(api_hash)) => {
+            let user_signed_out = store.get_kv("tg-user-signed-out").await?.as_deref() == Some("1");
+            if user_signed_out {
+                store.delete_mtproto_session("user").await?;
             }
-            _ => {
-                info!("TG_API_ID / TG_API_HASH not configured; running in Bot API only mode");
-                (None, None)
-            }
-        };
+            let mtp_cfg = MtprotoConfig {
+                api_id,
+                api_hash: api_hash.clone(),
+                proxy_url: cfg.tg_proxy.clone(),
+                device_model: "wechat2tg-rs".to_string(),
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                legacy_user_session_dir: if user_signed_out {
+                    None
+                } else {
+                    cfg.tg_legacy_user_session_dir.clone()
+                },
+                legacy_bot_session_dir: cfg.tg_legacy_bot_session_dir.clone(),
+                legacy_user_string_session: if user_signed_out {
+                    None
+                } else {
+                    cfg.tg_user_string_session.clone()
+                },
+                legacy_bot_string_session: cfg.tg_bot_string_session.clone(),
+            };
+            let bot_mtp = match BotMtprotoClient::connect_and_start(
+                &mtp_cfg,
+                &cfg.bot_token,
+                Arc::clone(&store),
+                mtp_tx.clone(),
+            )
+            .await
+            {
+                Ok(c) => Some(c),
+                Err(err) => {
+                    warn!(%err, "Bot MTProto startup failed (falling back to Bot API only)");
+                    None
+                }
+            };
+            let user_mtp = match UserMtprotoClient::connect_for(
+                &mtp_cfg,
+                Arc::clone(&store),
+                mtp_tx.clone(),
+                Some(cfg.tg_owner_id),
+            )
+            .await
+            {
+                Ok(c) => Some(c),
+                Err(err) => {
+                    warn!(%err, "User MTProto startup failed");
+                    None
+                }
+            };
+            (bot_mtp, user_mtp)
+        }
+        _ => {
+            info!("TG_API_ID / TG_API_HASH not configured; running in Bot API only mode");
+            (None, None)
+        }
+    };
 
+    if let Some(ref bot) = bot_mtproto {
+        anyhow::ensure!(
+            bot.bot_id() == me.id,
+            "Bot MTProto session belongs to a different Telegram bot"
+        );
+    }
+    if let Some(ref user) = user_mtproto
+        && user.has_server_authorization().await?
+    {
+        anyhow::ensure!(
+            user.self_user_id().await == Some(cfg.tg_owner_id),
+            "User MTProto session does not match TG_OWNER_ID"
+        );
+    }
     // Shared live runtime config so WebUI PATCH /api/config updates Bridge immediately.
     let shared_runtime_cfg = Arc::new(tokio::sync::RwLock::new(bridge_core::BotRuntimeConfig {
         bot_id: me.id,
+        chat_id: cfg.tg_owner_id,
+        forum_topics_mode: forum_mode,
         self_message: cfg.forward_self_messages,
         ..Default::default()
     }));
@@ -521,38 +579,8 @@ async fn main() -> Result<()> {
         });
     }
 
-    // 4. Telegram Bot API long-polling loop
-    let tg_bridge = Arc::clone(&bridge);
-    tokio::spawn(async move {
-        let mut offset = 0i64;
-        loop {
-            match tg_bridge.tg.get_updates(offset, 30).await {
-                Ok(updates) => {
-                    // Advance getUpdates only after processing. In particular, a /bind or
-                    // /unbind must take effect before dispatching the next message.
-                    for u in updates {
-                        if let Some(msg) = u.message {
-                            tg_bridge.handle_telegram_message(msg).await;
-                        }
-                        if let Some(cb) = u.callback_query {
-                            tg_bridge.handle_callback_query(cb).await;
-                        }
-                        if let Some(iq) = u.inline_query {
-                            tg_bridge.handle_inline_query(iq).await;
-                        }
-                        if let Some(reaction) = u.message_reaction {
-                            tg_bridge.handle_sticker_reaction(reaction).await;
-                        }
-                        offset = u.update_id + 1;
-                    }
-                }
-                Err(err) => {
-                    warn!(%err, "Telegram getUpdates error, retrying in 3s");
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                }
-            }
-        }
-    });
+    // Persist ordinary updates before acknowledging them, then process each chat in order.
+    let mut polling = tokio::spawn(ingress::run(bridge.clone()));
 
     let reminders = Arc::clone(&bridge);
     tokio::spawn(async move {
@@ -594,9 +622,23 @@ async fn main() -> Result<()> {
         }
     });
 
-    tokio::signal::ctrl_c().await?;
+    tokio::select! {
+        result=&mut polling=>{ result??; anyhow::bail!("Telegram receiver stopped"); }
+        result=shutdown()=>{ result?; }
+    }
+    polling.abort();
     info!("received shutdown signal, exiting cleanly");
     Ok(())
+}
+
+async fn shutdown() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {result=tokio::signal::ctrl_c()=>result,_=term.recv()=>Ok(())}
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 #[cfg(test)]

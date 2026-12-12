@@ -1,3 +1,4 @@
+mod settings;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -6,6 +7,7 @@ use axum::{Json, Router};
 use bridge_storage::BridgeStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
+pub use settings::{McpSettings, valid_token};
 use std::sync::Arc;
 use wechat_pad::WechatPadClient;
 
@@ -59,46 +61,6 @@ impl McpState {
             write_token: write_token.filter(|s| !s.trim().is_empty()),
             read_token: read_token.filter(|s| !s.trim().is_empty()),
         })
-    }
-
-    async fn resolve_scope(&self, bearer: &str) -> Option<McpScope> {
-        let env_write = std::env::var("MCP_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let env_read = std::env::var("MCP_READ_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-
-        let db_write = self
-            .store
-            .get_app_setting("mcp-token")
-            .await
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty());
-        let db_read = self
-            .store
-            .get_app_setting("mcp-read-token")
-            .await
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty());
-
-        // Prefer live rotated DB token unless env explicitly overrides, falling back to boot snapshot.
-        let effective_write = env_write.or(db_write).or_else(|| self.write_token.clone());
-        let effective_read = env_read.or(db_read).or_else(|| self.read_token.clone());
-
-        if let Some(wt) = effective_write.as_deref()
-            && constant_time_eq(bearer.as_bytes(), wt.trim().as_bytes())
-        {
-            return Some(McpScope::ReadWrite);
-        }
-        if let Some(rt) = effective_read.as_deref()
-            && constant_time_eq(bearer.as_bytes(), rt.trim().as_bytes())
-        {
-            return Some(McpScope::ReadOnly);
-        }
-        None
     }
 }
 
@@ -404,28 +366,20 @@ async fn authenticate(
     headers: &HeaderMap,
     id: &Option<Value>,
 ) -> Result<McpScope, Response> {
-    let mcp_enabled = std::env::var("MCP_ENABLED")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let enabled = match mcp_enabled {
-        Some(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        None => state
-            .store
-            .get_app_setting("mcp-enabled")
-            .await
-            .ok()
-            .flatten()
-            .map(|v| {
-                !matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off" | "no"
-                )
-            })
-            .unwrap_or(true),
-    };
+    let mut cfg = McpSettings::read(state.store.as_ref())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+    // Only allow constructor-supplied credentials for the isolated adapter.
+    if state.center.is_none() {
+        if cfg.read.is_empty() {
+            cfg.read = state.read_token.clone().unwrap_or_default();
+        }
+        if cfg.write.is_empty() {
+            cfg.write = state.write_token.clone().unwrap_or_default();
+        }
+    }
+    let cfg = cfg.effective();
+    let enabled = cfg.enabled && cfg.valid_credentials();
     if !enabled {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -461,13 +415,18 @@ async fn authenticate(
             .into_response());
     };
 
-    let Some(scope) = state.resolve_scope(bearer).await else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalid MCP token" })),
-        )
-            .into_response());
-    };
+    let scope =
+        if !cfg.write.is_empty() && constant_time_eq(bearer.as_bytes(), cfg.write.as_bytes()) {
+            McpScope::ReadWrite
+        } else if !cfg.read.is_empty() && constant_time_eq(bearer.as_bytes(), cfg.read.as_bytes()) {
+            McpScope::ReadOnly
+        } else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid MCP token" })),
+            )
+                .into_response());
+        };
 
     Ok(scope)
 }
@@ -584,8 +543,8 @@ mod tests {
         let state = McpState::new(
             store,
             wx,
-            Some("write-secret".into()),
-            Some("read-secret".into()),
+            Some("write-secret-token".into()),
+            Some("read-secret-token".into()),
         );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -608,7 +567,7 @@ mod tests {
         // Cross-origin DNS rebinding -> 403
         let r1 = client
             .post(&url)
-            .bearer_auth("write-secret")
+            .bearer_auth("write-secret-token")
             .header("Origin", "https://evil.example")
             .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .send()
@@ -618,7 +577,7 @@ mod tests {
         // Read-only token hides write tools and blocks send_text
         let r2: Value = client
             .post(&url)
-            .bearer_auth("read-secret")
+            .bearer_auth("read-secret-token")
             .json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
             .send()
             .await?
@@ -630,7 +589,7 @@ mod tests {
         // Write token exposes send_text and succeeds on wechat_status
         let r3: Value = client
             .post(&url)
-            .bearer_auth("write-secret")
+            .bearer_auth("write-secret-token")
             .json(&json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wechat_status"}}))
             .send()
             .await?

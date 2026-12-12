@@ -1,0 +1,159 @@
+-- Explicit offline exchange on a PostgreSQL copy with BOTH initialized schemas.
+-- psql -X -v target=rs [-v mode=off] [-v apply=true] -f scripts/switch_postgres.sql
+\set ON_ERROR_STOP on
+\if :{?apply}
+\else
+\set apply false
+\endif
+\if :{?mode}
+\else
+\set mode ''
+\endif
+BEGIN;
+SET LOCAL lock_timeout='3s';
+SET LOCAL search_path=pg_catalog,pg_temp,public;
+SELECT set_config('bridge.target', :'target', true),set_config('bridge.mode', :'mode', true);
+DO $guard$
+BEGIN
+  IF current_setting('bridge.target') NOT IN ('v6','rs') THEN RAISE EXCEPTION 'missing or invalid target'; END IF;
+  IF NOT pg_try_advisory_xact_lock(7829571773306772)
+     OR EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+                AND pid<>pg_backend_pid() AND backend_type='client backend') THEN
+    RAISE EXCEPTION 'stop other consumers and database clients before handoff';
+  END IF;
+END $guard$;
+LOCK TABLE public.configuration,public.bind_group,public.chat_topic,public.official_account_topic,
+    public.chat_forum,public.official_account_forum,public.message,public.inbox,public.outbox,
+    wechat2tg_rs.bindings,wechat2tg_rs.retired_bindings,wechat2tg_rs.message_links,
+    wechat2tg_rs.rs_outbox,wechat2tg_rs.app_kv IN ACCESS EXCLUSIVE MODE;
+CREATE TABLE IF NOT EXISTS wechat2tg_rs.switch_ledger (
+   singleton integer PRIMARY KEY CHECK(singleton=1),active text NOT NULL,
+   generation bigint NOT NULL, identity_hash text NOT NULL, inactive_hash text NOT NULL
+);
+CREATE FUNCTION pg_temp.route_hash(side text) RETURNS text LANGUAGE SQL AS $$
+ SELECT CASE WHEN side='rs' THEN md5(
+   COALESCE((SELECT string_agg(md5(row_to_json(t)::text),'' ORDER BY wxid) FROM wechat2tg_rs.bindings t),'') ||
+   COALESCE((SELECT string_agg(md5(row_to_json(t)::text),'' ORDER BY wxid) FROM wechat2tg_rs.retired_bindings t),''))
+ ELSE md5(
+   COALESCE((SELECT string_agg(md5(row_to_json(t)::text),'' ORDER BY id) FROM public.bind_group t),'') ||
+   COALESCE((SELECT string_agg(md5(row_to_json(t)::text),'' ORDER BY "wxId") FROM public.chat_topic t),'')) END
+$$;
+CREATE TEMP TABLE handoff AS
+SELECT current_setting('bridge.target') AS target,
+  COALESCE(NULLIF(current_setting('bridge.mode'),''),c."forumTopicsMode",'off') AS mode,
+  c."chatId" AS owner,c."botId" AS bot,
+  COALESCE((SELECT wxid FROM wechat2tg_rs.account_session WHERE id=1),
+           (SELECT value FROM wechat2tg_rs.app_kv WHERE key='account-owner'),
+           (SELECT senderid FROM public.inbox WHERE direction='outgoing' AND senderid<>'' ORDER BY id DESC LIMIT 1)) AS wx
+FROM public.configuration c ORDER BY c.id LIMIT 1;
+DO $guard$
+DECLARE s record; prev record;
+BEGIN
+  SELECT * INTO STRICT s FROM handoff;
+  IF s.owner IS NULL OR s.owner<=0 OR s.bot IS NULL OR s.bot<=0 OR COALESCE(s.wx,'')=''
+     OR s.mode NOT IN ('off','official_only','categorized','unified') THEN
+    RAISE EXCEPTION 'owner, bot, account or mode cannot be verified';
+  END IF;
+  IF EXISTS (SELECT 1 FROM wechat2tg_rs.app_kv WHERE
+    (key='account-owner' AND value<>s.wx) OR (key IN ('wx-signed-out','tg-user-signed-out') AND value='1')
+    OR (key LIKE 'telegram-inflight-v1:%' AND trim(value)<>'{}'))
+    OR EXISTS(SELECT 1 FROM public.outbox WHERE state NOT IN ('sent','failed','unknown','cancelled','skipped'))
+    OR EXISTS(SELECT 1 FROM wechat2tg_rs.rs_outbox WHERE status IN ('pending','sending'))
+    OR EXISTS(SELECT 1 FROM public.inbox WHERE status='sending' OR revokestatus='revoking')
+    THEN RAISE EXCEPTION 'account mismatch, signed out session or in-flight work'; END IF;
+  SELECT * INTO prev FROM wechat2tg_rs.switch_ledger WHERE singleton=1;
+  IF FOUND THEN
+    IF prev.active=s.target OR prev.inactive_hash<>pg_temp.route_hash(s.target)
+        OR prev.identity_hash<>md5(concat_ws(':',s.owner,s.bot,s.wx)) THEN
+      RAISE EXCEPTION 'invalid handoff direction, identity change or divergent writers';
+    END IF;
+  ELSIF s.target<>'rs' OR EXISTS(SELECT 1 FROM wechat2tg_rs.bindings)
+        OR EXISTS(SELECT 1 FROM wechat2tg_rs.retired_bindings) THEN
+    RAISE EXCEPTION 'first exchange requires v6 authority and empty Rust routing tables';
+  END IF;
+END $guard$;
+CREATE TEMP VIEW candidates AS
+ SELECT b."wxId" AS wxid,b."chatId" AS chat,NULL::bigint AS topic,
+        COALESCE(NULLIF(b.alias,''),b.name,'') AS title,b.type=1 AS room,b."isReceive" AS enabled,
+        b."isForwardOthers" AS others,CASE WHEN b."preferStandalone" THEN 4 ELSE 1 END AS priority,
+        NULL::text AS category FROM public.bind_group b WHERE b."wxId"<>'' AND b."chatId"<>0
+ UNION ALL
+ SELECT t."wxId",t."chatId",t."threadId",COALESCE(NULLIF(t.alias,''),t.name,''),t.type=1,
+        t."isReceive",t."isForwardOthers",3,t.category FROM public.chat_topic t,handoff h
+ WHERE h.mode<>'off' AND t.status='ready' AND t."threadId">1 AND t."chatId"<>0
+   AND (h.mode<>'official_only' OR (t.category='official' AND t.type=0 AND t."wxId" NOT LIKE '%@openim'))
+ UNION ALL
+ SELECT t."wxId",t."chatId",t."threadId",t.name,false,t."isReceive",t."isForwardOthers",2,'official'
+ FROM public.official_account_topic t,handoff h WHERE h.mode<>'off' AND t.status='ready' AND t."threadId">1 AND t."chatId"<>0;
+CREATE TEMP VIEW chosen AS SELECT * FROM candidates c WHERE priority=(SELECT max(priority) FROM candidates k WHERE k.wxid=c.wxid);
+CREATE TEMP VIEW route_diff AS
+ SELECT COALESCE(c.wxid,r.wxid) AS wxid FROM chosen c FULL JOIN wechat2tg_rs.bindings r USING(wxid)
+ WHERE c.chat IS DISTINCT FROM r.tg_chat_id OR c.topic IS DISTINCT FROM r.tg_topic_id;
+SELECT mode,target,(SELECT COUNT(*) FROM route_diff) AS differences,
+ (SELECT COUNT(*) FROM public.inbox) AS history,
+ (SELECT COUNT(*) FROM public.outbox WHERE state='unknown') AS legacy_unknown,
+ (SELECT COUNT(*) FROM wechat2tg_rs.rs_outbox WHERE status='unknown') AS rust_unknown FROM handoff;
+\if :apply
+DO $switch$
+DECLARE s record; now_sec bigint=extract(epoch FROM now())::bigint;
+BEGIN
+  SELECT * INTO STRICT s FROM handoff;
+  IF EXISTS(SELECT 1 FROM chosen GROUP BY wxid HAVING COUNT(*)>1)
+    OR EXISTS(SELECT 1 FROM chosen GROUP BY chat,topic HAVING COUNT(*)>1)
+    OR EXISTS(SELECT 1 FROM wechat2tg_rs.retired_bindings WHERE reason IN ('ambiguous','legacy conflict'))
+    THEN RAISE EXCEPTION 'ambiguous destinations'; END IF;
+  IF s.target='rs' THEN
+    INSERT INTO wechat2tg_rs.retired_bindings(wxid,tg_chat_id,tg_topic_id,reason)
+      SELECT wxid,tg_chat_id,tg_topic_id,'v6 removed' FROM wechat2tg_rs.bindings
+      WHERE wxid NOT IN (SELECT wxid FROM chosen) ON CONFLICT(wxid) DO NOTHING;
+    DELETE FROM wechat2tg_rs.retired_bindings WHERE wxid IN (SELECT wxid FROM chosen);
+    DELETE FROM wechat2tg_rs.bindings WHERE wxid IN (SELECT wxid FROM route_diff);
+    INSERT INTO wechat2tg_rs.bindings(wxid,tg_chat_id,tg_topic_id,title,is_room,enabled,forward_others,updated_at)
+      SELECT wxid,chat,topic,title,room,enabled,others,now_sec FROM chosen
+      ON CONFLICT(wxid) DO UPDATE SET title=excluded.title,is_room=excluded.is_room,
+      enabled=excluded.enabled,forward_others=excluded.forward_others;
+    DELETE FROM wechat2tg_rs.app_kv WHERE key LIKE 'forum:%' OR key LIKE 'active-topic:%' OR key='official_forum_chat_id';
+    INSERT INTO wechat2tg_rs.app_kv(key,value,updated_at)
+      SELECT 'forum:'||category,"chatId"::text,now_sec FROM public.chat_forum
+        WHERE "creationStatus"='ready' AND "chatId"<0 UNION ALL
+      SELECT 'active-topic:'||wxid,category,now_sec FROM chosen WHERE category IS NOT NULL;
+  ELSE
+    CREATE TEMP TABLE moving ON COMMIT DROP AS SELECT wxid FROM route_diff UNION SELECT wxid FROM wechat2tg_rs.retired_bindings;
+    DELETE FROM public.bind_group WHERE "wxId" IN (SELECT wxid FROM moving);
+    DELETE FROM public.chat_topic WHERE "wxId" IN (SELECT wxid FROM moving);
+    DELETE FROM public.official_account_topic WHERE "wxId" IN (SELECT wxid FROM moving);
+    INSERT INTO public.bind_group("wxId","chatId",name,type,"isReceive","isForwardOthers","preferStandalone")
+      SELECT wxid,tg_chat_id,title,is_room::integer,enabled,forward_others,true FROM wechat2tg_rs.bindings
+        WHERE tg_topic_id IS NULL AND wxid IN (SELECT wxid FROM moving);
+    INSERT INTO public.chat_topic("wxId","chatId","threadId",category,name,type,"isReceive","isForwardOthers",status,"randomId")
+      SELECT r.wxid,r.tg_chat_id,r.tg_topic_id,f.category,r.title,r.is_room::integer,r.enabled,r.forward_others,
+        'ready',('x'||substr(md5(r.wxid||':'||r.tg_topic_id),1,16))::bit(64)::bigint::text
+      FROM wechat2tg_rs.bindings r JOIN public.chat_forum f ON f."chatId"=r.tg_chat_id
+      WHERE r.tg_topic_id>1 AND r.wxid IN (SELECT wxid FROM moving) AND f."creationStatus"='ready';
+    UPDATE public.bind_group b SET "isReceive"=r.enabled,"isForwardOthers"=r.forward_others
+      FROM wechat2tg_rs.bindings r WHERE b."wxId"=r.wxid AND r.tg_topic_id IS NULL;
+    UPDATE public.chat_topic t SET "isReceive"=r.enabled,"isForwardOthers"=r.forward_others
+      FROM wechat2tg_rs.bindings r WHERE t."wxId"=r.wxid AND t."chatId"=r.tg_chat_id AND t."threadId"=r.tg_topic_id;
+    UPDATE public.official_account_topic t SET "isReceive"=r.enabled,"isForwardOthers"=r.forward_others
+      FROM wechat2tg_rs.bindings r WHERE t."wxId"=r.wxid AND t."chatId"=r.tg_chat_id AND t."threadId"=r.tg_topic_id;
+    INSERT INTO public.message("wxMsgId","wxSenderId","conversationWxId","msgId","chatId","threadId","tgBotMsgId","createTime")
+      SELECT l.wx_msg_id,l.wx_sender_id,l.wx_conversation_id,l.wx_client_msg_id::text,l.tg_chat_id,l.tg_topic_id,l.tg_message_id,l.created_at
+      FROM wechat2tg_rs.message_links l WHERE l.tg_message_id>0 AND NOT EXISTS
+      (SELECT 1 FROM public.message m WHERE m."chatId"=l.tg_chat_id AND m."tgBotMsgId"=l.tg_message_id);
+    UPDATE public.inbox SET telegramstatus='unverified' WHERE telegramstatus='skipped';
+  END IF;
+  IF EXISTS(SELECT 1 FROM route_diff) THEN RAISE EXCEPTION 'route validation failed; affected forum must be configured in v6'; END IF;
+  INSERT INTO wechat2tg_rs.switch_ledger VALUES (1,s.target,1,md5(concat_ws(':',s.owner,s.bot,s.wx)),
+    pg_temp.route_hash(CASE WHEN s.target='rs' THEN 'v6' ELSE 'rs' END))
+    ON CONFLICT(singleton) DO UPDATE SET active=excluded.active,generation=switch_ledger.generation+1,
+      inactive_hash=excluded.inactive_hash;
+END $switch$;
+DROP VIEW pg_temp.route_diff;
+DROP VIEW pg_temp.chosen;
+DROP VIEW pg_temp.candidates;
+DROP TABLE pg_temp.handoff;
+DROP FUNCTION pg_temp.route_hash(text);
+COMMIT;
+\else
+ROLLBACK;
+\endif

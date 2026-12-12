@@ -3,6 +3,8 @@ use crate::bridge::Bridge;
 pub(crate) mod extra;
 #[path = "collection.rs"]
 mod collection;
+#[path = "command_guard.rs"]
+pub(crate) mod guard;
 #[path = "welcome.rs"]
 pub(crate) mod welcome;
 #[path = "moment_photos.rs"]
@@ -575,6 +577,11 @@ impl Bridge {
                 DirectoryKind::Us | DirectoryKind::Of | DirectoryKind::Ro => {
                     let is_room = state.kind == DirectoryKind::Ro;
                     let _route_guard = self.group_create_lock.write().await;
+                    let live = self.interactions.lock().await.directories.contains_key(&state.token);
+                    if !live {
+                        let _ = self.tg.send_message(m.chat.id, "原列表已失效，请重新选择。", &SendOptions{topic_id:m.message_thread_id,..Default::default()}).await;
+                        return;
+                    }
                     let back_kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
                         "‹ 返回列表",
                         format!("dl:{}:b", state.token),
@@ -586,7 +593,10 @@ impl Bridge {
                     };
 
                     if m.chat.id < 0 {
-                        // In group chat: bind current Telegram group/topic to selected WeChat target.
+                        if m.chat.is_forum == Some(true) && m.message_thread_id.is_none() {
+                            let _ = self.tg.send_message(m.chat.id, "请在目标群或具体话题内绑定。", &reply_opts).await;
+                            return;
+                        }
                         let binding = Binding {
                             wxid: item.action.clone(),
                             tg_chat_id: m.chat.id,
@@ -598,7 +608,7 @@ impl Bridge {
                             avatar_hash: String::new(),
                             updated_at: Utc::now().timestamp(),
                         };
-                        let html = match self.store.upsert_binding(&binding).await {
+                        let html = match self.bind_route(&binding).await {
                             Ok(()) => format!(
                                 "<b>✅ 绑定成功</b>\n\n已将当前会话绑定至 <b>{}</b>（<code>{}</code>）。",
                                 escape_html(&item.remark),
@@ -669,11 +679,11 @@ impl Bridge {
                         if let Some(category) = self.forum_for(
                             state.kind == DirectoryKind::Of, is_room, &rt_cfg.forum_topics_mode,
                         ) {
-                            let res = self.new_topic(category, &item.remark).await;
+                            let res = self.new_topic(category, &item.remark, &item.action).await;
                             let mut kb_rows = Vec::new();
                             let html = match res {
                                 Ok((fid, tid)) => {
-                                    if self.store.upsert_binding(&Binding {
+                                    if self.bind_route(&Binding {
                                         wxid: item.action.clone(),
                                         tg_chat_id: fid,
                                         tg_topic_id: Some(tid),
@@ -748,7 +758,7 @@ impl Bridge {
                                             avatar_hash: String::new(),
                                             updated_at: Utc::now().timestamp(),
                                         };
-                                        if self.store.upsert_binding(&binding).await.is_err() {
+                                        if self.bind_route(&binding).await.is_err() {
                                             let _ = self.tg.send_message(m.chat.id, "群组已创建，但保存绑定失败，请先核对绑定。", &reply_opts).await;
                                             return;
                                         }
@@ -909,6 +919,7 @@ impl Bridge {
             ]);
         }
         kb_rows.push(vec![
+            InlineButton::callback("预览迁移", "fm:preview"),
             InlineButton::callback("刷新状态", "fm:refresh"),
             InlineButton::callback("完成", "fm:close").with_style("primary"),
         ]);
@@ -924,6 +935,12 @@ impl Bridge {
         if action == "close" {
             let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            return;
+        }
+        if action == "preview" {
+            let _=self.tg.answer_callback_query(&cb.id,None,false).await;
+            let text=self.migrate_routes(m,"migrate").await.unwrap_or_else(|e|escape_html(&e.to_string()));
+            let _=self.tg.send_message(m.chat.id,&text,&SendOptions{topic_id:m.message_thread_id,..Default::default()}).await;
             return;
         }
         if action == "refresh" {
@@ -1479,6 +1496,7 @@ impl Bridge {
         };
 
         if is_group && !force_all {
+            let _route_guard = self.group_create_lock.read().await;
             let Ok(Some(bound)) = self
                 .store
                 .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
@@ -1691,7 +1709,11 @@ impl Bridge {
                     .iter()
                     .map(|r| (r.chatroom_id.as_str(), (r.display_name(), r.avatar_url.as_str())))
                     .collect();
-                for b in all_bindings {
+                for original in all_bindings {
+                    let _route_guard = bridge.group_create_lock.read().await;
+                    if bridge.active_wxid().await.as_deref()!=Some(&wxid) {return;}
+                    let Ok(Some(b)) = bridge.store.get_binding_by_tg(original.tg_chat_id,original.tg_topic_id).await else {continue};
+                    if b.wxid != original.wxid {continue;}
                     if let Some(&(title, avatar)) = if b.is_room {
                         room_map.get(b.wxid.as_str())
                     } else {
@@ -1817,19 +1839,23 @@ impl Bridge {
                 return true;
             }
         }
-        if data == "message" {
+        if let Some(key)=data.strip_prefix("message:") {
             if let Ok(Some(mut b)) = self
                 .store
                 .get_binding_by_tg(m.chat.id, m.message_thread_id)
                 .await
             {
+                if key!=guard::toggle_key(&b) {
+                    let _=self.tg.answer_callback_query(&cb.id,Some("绑定已改变，请重新发送命令。"),true).await;
+                    return true;
+                }
                 b.enabled = !b.enabled;
                 b.updated_at = Utc::now().timestamp();
                 if self.store.update_binding(&b).await.is_err() {
                     let _ = self.tg.answer_callback_query(&cb.id, Some("绑定已改变或保存失败，请重新检查"), true).await;
                     return true;
                 }
-                let (html, rich_html, kb) = render_receive_status_card(b.enabled);
+                let (html, rich_html, kb) = render_receive_status_card(b.enabled, &guard::toggle_key(&b));
                 let _ = self
                     .tg
                     .deliver_rich_card(
@@ -1862,19 +1888,23 @@ impl Bridge {
             }
             return true;
         }
-        if data == "forward" {
+        if let Some(key)=data.strip_prefix("forward:") {
             if let Ok(Some(mut b)) = self
                 .store
                 .get_binding_by_tg(m.chat.id, m.message_thread_id)
                 .await
             {
+                if key!=guard::toggle_key(&b) {
+                    let _=self.tg.answer_callback_query(&cb.id,Some("绑定已改变，请重新发送命令。"),true).await;
+                    return true;
+                }
                 b.forward_others = !b.forward_others;
                 b.updated_at = Utc::now().timestamp();
                 if self.store.update_binding(&b).await.is_err() {
                     let _ = self.tg.answer_callback_query(&cb.id, Some("绑定已改变或保存失败，请重新检查"), true).await;
                     return true;
                 }
-                let (html, rich_html, kb) = render_forward_status_card(b.forward_others);
+                let (html, rich_html, kb) = render_forward_status_card(b.forward_others, &guard::toggle_key(&b));
                 let _ = self
                     .tg
                     .deliver_rich_card(
@@ -1972,7 +2002,13 @@ impl Bridge {
                 let res = self.wx.delete_friend(&self_wxid, &wxid).await;
                 let text = match res {
                     Ok(()) => {
-                        let _ = self.store.delete_binding(&wxid).await;
+                        if let Ok(Some(current))=self.store.get_binding_by_wxid(&wxid).await{
+                            self.forget_route(&current).await;
+                        }
+                        if !matches!(self.store.delete_binding(&wxid).await, Ok(true)) {
+                            let _ = self.tg.answer_callback_query(&cb.id, Some("微信好友已删除，但本地解绑失败，请核对绑定。"),true).await;
+                            return true;
+                        }
                         format!(
                             "已删除微信好友 <b>{}</b>（<code>{}</code>）并解除本地绑定。",
                             escape_html(&display_name),

@@ -63,7 +63,41 @@ pub trait BridgeStore: Send + Sync {
 
     /// Imports any existing `v6` bindings (`bind_group`, `chat_topic`, `official_account_topic`)
     /// into `bindings` without overwriting newer entries (safe & idempotent on live v6 DBs).
-    async fn sync_legacy_v6_bindings(&self) -> Result<V6ImportSummary>;
+    async fn sync_legacy_v6_bindings(&self) -> Result<V6ImportSummary> {
+        let mode = self
+            .get_v6_bot_config()
+            .await?
+            .map(|c| c.forum_topics_mode)
+            .unwrap_or_else(|| "off".into());
+        self.import_v6_for_mode(&mode).await
+    }
+    async fn import_v6_for_mode(&self, mode: &str) -> Result<V6ImportSummary>;
+    /// PostgreSQL: an advisory lock attached to a single, non-pooled connection.
+    /// SQLite consumers use the application file guard instead.
+    async fn claim_consumer(&self, _owner: &str, _ttl_seconds: i64) -> Result<bool> {
+        bail!("SQLite requires the file guard")
+    }
+    async fn release_consumer(&self, _owner: &str) -> Result<()> {
+        bail!("SQLite requires the file guard")
+    }
+    async fn protected_group_ids(&self) -> Result<Vec<i64>>;
+    async fn save_legacy_media(
+        &self,
+        id: &str,
+        name: &str,
+        kind: &str,
+        mime: &str,
+        size: i64,
+        digest: &str,
+    ) -> Result<()>;
+    async fn get_legacy_media(&self, id: &str) -> Result<Option<serde_json::Value>>;
+    async fn get_official_menu(&self, wxid: &str) -> Result<Option<String>> {
+        self.get_app_setting(&format!("official-menu:{wxid}")).await
+    }
+    async fn legacy_moments(&self, scope: &str, target: &str) -> Result<Option<serde_json::Value>>;
+    async fn legacy_moments_targets(&self, scope: &str) -> Result<Vec<String>>;
+    async fn inbox_next(&self, wxid: &str, after_id: i64, limit: i64) -> Result<Vec<InboxMessage>>;
+    async fn list_tracked_after(&self, id: i64, limit: i64) -> Result<Vec<InboxMessage>>;
 
     /// Discovers the previously logged-in WeChat `wxid` from legacy `v6` `inbox` / `outbox`
     /// tables so switching from Node `v6` to Rust attaches with zero QR re-scan.
@@ -83,7 +117,7 @@ pub trait BridgeStore: Send + Sync {
 
     /// Inserts a new outbox entry unless `dedup_key` already exists; returns `Some(id)` if inserted.
     async fn enqueue_outbox(&self, item: &NewOutboxItem) -> Result<Option<i64>>;
-    /// Resets stale `sending` entries back to `pending` on startup recovery.
+    /// Quarantines interrupted sends on exclusive startup. Their delivery is unknown.
     async fn reset_inflight_outbox(&self) -> Result<u64>;
     /// Atomically claims due pending entries ready for delivery.
     async fn claim_due_outbox(&self, now_ts: i64, limit: i64) -> Result<Vec<OutboxItem>>;
@@ -148,6 +182,7 @@ pub trait BridgeStore: Send + Sync {
         before_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<InboxMessage>>;
+    async fn find_inbox_id(&self,wxid:&str,remote:&str)->Result<Option<i64>>;
     async fn get_inbox_message(&self, id: i64) -> Result<Option<InboxMessage>>;
     async fn insert_inbox_message(&self, msg: &InboxMessage) -> Result<i64>;
 
@@ -179,5 +214,22 @@ pub async fn connect(database_url: &str) -> Result<Arc<dyn BridgeStore>> {
         Ok(Arc::new(postgres::PostgresStore::connect(url).await?))
     } else {
         bail!("Unsupported DATABASE_URL scheme (expected sqlite: or postgres://): {url}");
+    }
+}
+
+pub fn sqlite_path(database_url: &str) -> Result<std::path::PathBuf> {
+    use std::str::FromStr;
+    let opts = sqlx::sqlite::SqliteConnectOptions::from_str(database_url.trim())?;
+    Ok(opts.get_filename().to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sqlite_guard_uses_actual_filename() {
+        assert_eq!(
+            super::sqlite_path("sqlite://./storage/test%20db.db?mode=rwc").unwrap(),
+            std::path::PathBuf::from("./storage/test db.db")
+        );
     }
 }

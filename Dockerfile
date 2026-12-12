@@ -33,14 +33,16 @@ RUN for dir in bridge-core bridge-storage wechat-pad telegram telegram-mtproto b
     for dir in wechat-webui bridge-app; do \
       mkdir -p "crates/$dir/src" && echo "fn main() {}" > "crates/$dir/src/main.rs"; \
     done && \
-    cargo build --release --locked --bin wechat2tg-rs --bin wechat-webui
+    mkdir -p crates/bridge-storage/src/bin && echo 'fn main() {}' > crates/bridge-storage/src/bin/prepare-state.rs && \
+    cargo build --release --locked --bin wechat2tg-rs --bin wechat-webui --bin prepare-state
 
 FROM rust-deps AS rust-builder
 COPY crates ./crates
 RUN rm -rf target/release/.fingerprint/bridge-* target/release/.fingerprint/telegram* target/release/.fingerprint/wechat* && \
     find crates -name '*.rs' -exec touch {} + && \
-    cargo build --release --locked --offline --bin wechat2tg-rs --bin wechat-webui && \
+    cargo build --release --locked --offline --bin wechat2tg-rs --bin wechat-webui --bin prepare-state && \
     cp /build/target/release/wechat2tg-rs /usr/local/bin/wechat2tg-rs && \
+    cp /build/target/release/prepare-state /usr/local/bin/prepare-state && \
     cp /build/target/release/wechat-webui /usr/local/bin/wechat-webui
 
 FROM alpine:3.21 AS runtime
@@ -57,7 +59,10 @@ WORKDIR /app
 
 COPY --from=rust-builder /usr/local/bin/wechat2tg-rs /usr/local/bin/wechat2tg-rs
 COPY --from=rust-builder /usr/local/bin/wechat-webui /usr/local/bin/wechat-webui
+COPY --from=rust-builder /usr/local/bin/prepare-state /usr/local/bin/prepare-state
 COPY --from=webui-builder /webui/dist /app/webui/dist
+# Retain v6 custom static-file bind mounts in addition to the new asset root.
+RUN mkdir -p /app/dist/webui/public
 RUN mkdir -p /app/storage /app/save-files
 
 EXPOSE 8056 17863

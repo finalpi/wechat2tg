@@ -44,6 +44,8 @@ pub struct UserMtprotoClient {
     client: Client,
     session: Arc<BridgeMtprotoSession>,
     api_hash: String,
+    expected_owner: Option<i64>,
+    store: Arc<dyn BridgeStore>,
     pending_auth: Arc<Mutex<PendingAuth>>,
     updates_rx: Arc<Mutex<Option<mpsc::Receiver<UpdatesLike>>>>,
     event_tx: mpsc::Sender<MtprotoEvent>,
@@ -60,6 +62,15 @@ impl UserMtprotoClient {
         store: Arc<dyn BridgeStore>,
         event_tx: mpsc::Sender<MtprotoEvent>,
     ) -> Result<Self> {
+        Self::connect_for(cfg, store, event_tx, None).await
+    }
+    pub async fn connect_for(
+        cfg: &MtprotoConfig,
+        store: Arc<dyn BridgeStore>,
+        event_tx: mpsc::Sender<MtprotoEvent>,
+        expected_owner: Option<i64>,
+    ) -> Result<Self> {
+        let owner_store = store.clone();
         let (session, _imported) = BridgeMtprotoSession::load_or_import_legacy(
             "user",
             store,
@@ -86,6 +97,8 @@ impl UserMtprotoClient {
             client,
             session,
             api_hash: cfg.api_hash.clone(),
+            expected_owner,
+            store: owner_store,
             pending_auth: Arc::new(Mutex::new(PendingAuth::None)),
             updates_rx: Arc::new(Mutex::new(Some(updates_rx))),
             event_tx,
@@ -122,8 +135,15 @@ impl UserMtprotoClient {
         Ok(this)
     }
 
+    pub async fn has_server_authorization(&self) -> Result<bool> {
+        self.client.is_authorized().await.map_err(Into::into)
+    }
     pub async fn is_authorized(&self) -> bool {
         self.client.is_authorized().await.unwrap_or(false)
+            && match self.expected_owner {
+                Some(owner) => self.self_user_id().await == Some(owner),
+                None => true,
+            }
     }
 
     pub fn session_peer_count(&self) -> usize {
@@ -183,8 +203,13 @@ impl UserMtprotoClient {
 
         match self.client.sign_in(&token, code.trim()).await {
             Ok(user) => {
-                self.session.save_now().await?;
                 let uid = user.id().bare_id().unwrap_or(0);
+                if self.expected_owner.is_some_and(|owner| owner != uid) {
+                    self.sign_out().await?;
+                    bail!("登录的 Telegram 账号与机器人主人不一致，已中止");
+                }
+                self.store.set_kv("tg-user-signed-out", "0").await?;
+                self.session.save_now().await?;
                 *self.self_user_id.lock().await = Some(uid);
                 self.spawn_update_listener().await;
                 let warm = self.clone();
@@ -223,10 +248,19 @@ impl UserMtprotoClient {
             }
         };
 
-        match self.client.check_password(pw_token, password.as_bytes()).await {
+        match self
+            .client
+            .check_password(pw_token, password.as_bytes())
+            .await
+        {
             Ok(user) => {
-                self.session.save_now().await?;
                 let uid = user.id().bare_id().unwrap_or(0);
+                if self.expected_owner.is_some_and(|owner| owner != uid) {
+                    self.sign_out().await?;
+                    bail!("登录的 Telegram 账号与机器人主人不一致，已中止");
+                }
+                self.store.set_kv("tg-user-signed-out", "0").await?;
+                self.session.save_now().await?;
                 *self.self_user_id.lock().await = Some(uid);
                 self.spawn_update_listener().await;
                 let warm = self.clone();
@@ -248,6 +282,7 @@ impl UserMtprotoClient {
 
     /// Signs out and clears the persisted User MTProto session.
     pub async fn sign_out(&self) -> Result<()> {
+        self.store.set_kv("tg-user-signed-out", "1").await?;
         let _ = self.client.sign_out().await;
         *self.self_user_id.lock().await = None;
         *self.pending_auth.lock().await = PendingAuth::None;
@@ -322,6 +357,11 @@ impl UserMtprotoClient {
                         };
                         let mine = *self_uid.lock().await;
                         if Some(sender_uid) == mine {
+                            continue;
+                        }
+                        // Bot API owns both parts of a media message. A caption
+                        // exposed as MTProto text must not win the reservation.
+                        if msg.media().is_some() {
                             continue;
                         }
                         let text = msg.text().trim().to_string();
@@ -536,14 +576,13 @@ impl UserMtprotoClient {
             .await
             .map_err(|e| anyhow!("avatar upload_stream failed: {e}"))?;
 
-        let photo = tl::enums::InputChatPhoto::InputChatUploadedPhoto(
-            tl::types::InputChatUploadedPhoto {
+        let photo =
+            tl::enums::InputChatPhoto::InputChatUploadedPhoto(tl::types::InputChatUploadedPhoto {
                 file: Some(uploaded.raw),
                 video: None,
                 video_start_ts: None,
                 video_emoji_markup: None,
-            },
-        );
+            });
 
         let result = match peer_id.kind() {
             PeerKind::Chat => {
@@ -607,7 +646,11 @@ impl UserMtprotoClient {
     // -------------------------------------------------------------------------
 
     /// Ensures the primary `WeChat` chat folder exists and pins the bridge bot inside it.
-    pub async fn ensure_primary_folder(&self, bot_id: i64, bot_username: Option<&str>) -> Result<()> {
+    pub async fn ensure_primary_folder(
+        &self,
+        bot_id: i64,
+        bot_username: Option<&str>,
+    ) -> Result<()> {
         let _guard = self.folder_lock.lock().await;
         let peer = if let Some(u) = bot_username.filter(|s| !s.trim().is_empty())
             && let Ok(Some(p)) = self
@@ -676,10 +719,11 @@ impl UserMtprotoClient {
         }
 
         // Respect explicit user exclusion.
-        if managed
-            .iter()
-            .any(|f| f.exclude_peers.iter().any(|p| input_peer_key(p) == peer_key))
-        {
+        if managed.iter().any(|f| {
+            f.exclude_peers
+                .iter()
+                .any(|p| input_peer_key(p) == peer_key)
+        }) {
             return Ok(());
         }
 
@@ -864,8 +908,17 @@ impl UserMtprotoClient {
 
     /// Creates a Forum Topic inside a supergroup via MTProto `messages.createForumTopic`.
     pub async fn create_forum_topic(&self, chat_id: i64, title: &str) -> Result<i32> {
+        self.create_topic_with_id(chat_id, title, generate_random_i64())
+            .await
+    }
+
+    pub async fn create_topic_with_id(
+        &self,
+        chat_id: i64,
+        title: &str,
+        random_id: i64,
+    ) -> Result<i32> {
         let peer: tl::enums::InputPeer = self.resolve_peer_ref(chat_id).await?.into();
-        let random_id = generate_random_i64();
         let updates = self
             .client
             .invoke(&tl::functions::messages::CreateForumTopic {
@@ -922,10 +975,9 @@ impl UserMtprotoClient {
         let mut folder_peers = Vec::with_capacity(chat_ids.len());
         for &chat_id in chat_ids {
             let peer: tl::enums::InputPeer = self.resolve_peer_ref(chat_id).await?.into();
-            folder_peers.push(tl::enums::InputFolderPeer::Peer(tl::types::InputFolderPeer {
-                peer,
-                folder_id,
-            }));
+            folder_peers.push(tl::enums::InputFolderPeer::Peer(
+                tl::types::InputFolderPeer { peer, folder_id },
+            ));
         }
         self.client
             .invoke(&tl::functions::folders::EditPeerFolders { folder_peers })
@@ -1012,8 +1064,30 @@ impl UserMtprotoClient {
         Ok(result)
     }
 
+    pub async fn orphan_dialogs(&self) -> Result<Vec<(i64, bool, String)>> {
+        let mut stream = self.client.iter_dialogs();
+        let mut result = Vec::new();
+        while let Some(dialog) = stream.next().await.map_err(|e| anyhow!("{e}"))? {
+            if let Some(id) = dialog.peer_id().bot_api_dialog_id()
+                && id < 0
+                && let tl::enums::Dialog::Dialog(d) = &dialog.raw
+            {
+                result.push((
+                    id,
+                    d.folder_id == Some(1),
+                    dialog.peer().name().unwrap_or_default().to_string(),
+                ));
+            }
+        }
+        Ok(result)
+    }
+
     /// Lists member user IDs of a basic Telegram group (`messages.getFullChat`).
     pub async fn get_basic_chat_member_ids(&self, chat_id: i64) -> Result<Vec<i64>> {
+        Ok(self.basic_participants(chat_id).await?.0)
+    }
+    pub async fn basic_participants(&self, chat_id: i64) -> Result<(Vec<i64>, Option<i64>)> {
+        let mut creator = None;
         let peer_id = PeerId::from_bot_api_dialog_id(chat_id)
             .with_context(|| format!("invalid chat_id {chat_id}"))?;
         if peer_id.kind() != PeerKind::Chat {
@@ -1033,13 +1107,16 @@ impl UserMtprotoClient {
             for p in parts.participants {
                 let uid = match p {
                     tl::enums::ChatParticipant::Participant(x) => x.user_id,
-                    tl::enums::ChatParticipant::Creator(x) => x.user_id,
+                    tl::enums::ChatParticipant::Creator(x) => {
+                        creator = Some(x.user_id);
+                        x.user_id
+                    }
                     tl::enums::ChatParticipant::Admin(x) => x.user_id,
                 };
                 ids.push(uid);
             }
         }
-        Ok(ids)
+        Ok((ids, creator))
     }
 
     async fn in_metadata_cooldown(&self) -> bool {
@@ -1057,7 +1134,10 @@ impl UserMtprotoClient {
             let secs = rpc.value.unwrap_or(60).max(5) as u64;
             self.metadata_cooldown.lock().await.blocked_until =
                 Some(Instant::now() + Duration::from_secs(secs));
-            warn!(secs, "Telegram FloodWait on group metadata sync; pausing metadata updates");
+            warn!(
+                secs,
+                "Telegram FloodWait on group metadata sync; pausing metadata updates"
+            );
         }
     }
 }

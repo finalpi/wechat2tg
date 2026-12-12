@@ -260,6 +260,8 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
       if (e instanceof ApiError && e.status === 401) onLogout()
       const isConflict = e instanceof ApiError && e.code === 'conflict'
       const fieldErrors: Record<string, string> = {
+        invalidSettingUrl: '服务地址格式不正确，请核对协议、域名和路径。',
+        invalidSetting: '配置值不符合要求，请检查各项的类型和范围。',
         weakOpenApiKey: '开放接口密钥至少需要 16 个字符。',
         invalidTemplate: '模板最长 4000 个字符。',
         missingMessageBody: '正文格式中需要保留 #[body]，否则消息正文会丢失。',
@@ -373,7 +375,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
                   <Section title={active === 'templates' ? '消息样式（实时生效）' : active === 'ai' ? 'AI 接口配置（实时生效）' : '应用配置（重启生效）'} fields={environment} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} envOverridden={snapshot.envOverridden} />
                 )}
                 {runtime.length > 0 && (
-                  <Section title={active === 'ai' ? 'AI 接口配置（实时生效）' : '机器人偏好'} fields={runtime} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} />
+                  <Section title={active === 'ai' ? 'AI 接口配置（实时生效）' : '机器人偏好'} fields={runtime} envOverridden={snapshot.envOverridden} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} />
                 )}
                 {active === 'ai' && aiModelField && !snapshot.demo && (
                   <AITools token={token} url={aiUrl} model={aiModel} onModel={model => setField(aiModelField, model)} />

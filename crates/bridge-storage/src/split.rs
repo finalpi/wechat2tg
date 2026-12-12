@@ -179,6 +179,11 @@ pub(super) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
                     FROM puppet.contact WHERE userName<>'' AND userName NOT LIKE '%@chatroom'")
                     .execute(&mut *tx).await?;
             }
+            if exists(&mut tx,schema,"contact").await? && sqlx::query_scalar::<_,bool>(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('contact','puppet') WHERE name='officialMenu')").fetch_one(&mut *tx).await? {
+                sqlx::query("INSERT INTO main.app_settings(name,value) SELECT 'official-menu:' || userName,officialMenu
+                    FROM puppet.contact WHERE userName<>'' AND officialMenu<>'' ON CONFLICT(name) DO NOTHING").execute(&mut *tx).await?;
+            }
             if exists(&mut tx, schema, "room").await? {
                 sqlx::query("INSERT INTO main.rooms (chatroom_id,name,remark,avatar_url,updated_at)
                     SELECT chatroomId,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(smallHeadImgUrl,''),unixepoch()
