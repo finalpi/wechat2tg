@@ -9,15 +9,25 @@ use grammers_client::update::Update;
 use grammers_client::{Client, SignInError};
 use grammers_mtsender::{InvocationError, SenderPool, UpdatesConfiguration};
 use grammers_session::Session;
-use grammers_session::types::{PeerId, PeerKind, PeerRef};
+use grammers_session::types::{PeerAuth, PeerId, PeerInfo, PeerKind, PeerRef};
 use grammers_session::updates::UpdatesLike;
 use grammers_tl_types as tl;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};
+
+/// Snapshot of a Telegram group/channel dialog across Main (`folder_id = 0`) and Archived (`folder_id = 1`).
+#[derive(Debug, Clone)]
+pub struct DialogFolderSnapshot {
+    pub chat_id: i64,
+    pub archived: bool,
+    pub pinned: bool,
+    pub last_message_date: i64,
+    pub title: String,
+}
 
 /// Result of submitting a Telegram login code or 2FA password.
 #[derive(Debug, Clone)]
@@ -403,8 +413,17 @@ impl UserMtprotoClient {
         if peer_id.kind() == PeerKind::Chat {
             return Ok(peer_id.to_ambient_ref());
         }
-        // Populate cache from dialogs if missing access_hash after restart.
+        // Populate cache from dialogs (main + archived) if missing access_hash after restart.
         let _ = self.warm_dialog_cache(300).await;
+        if let Some(peer_ref) = self
+            .session
+            .peer_ref(peer_id)
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+        {
+            return Ok(peer_ref);
+        }
+        let _ = self.list_dialogs_in_folder(1).await;
         if let Some(peer_ref) = self
             .session
             .peer_ref(peer_id)
@@ -1049,37 +1068,212 @@ impl UserMtprotoClient {
         }
     }
 
-    /// Snapshot (Bot API id, archived) for dialogs where Telegram returns a folder.
-    pub async fn dialog_folders(&self) -> Result<Vec<(i64, bool)>> {
-        let mut stream = self.client.iter_dialogs();
-        let mut result = Vec::new();
-        while let Some(dialog) = stream.next().await.map_err(|e| anyhow!("{e}"))? {
-            if let Some(id) = dialog.peer_id().bot_api_dialog_id()
-                && id < 0
-                && let tl::enums::Dialog::Dialog(d) = &dialog.raw
-            {
-                result.push((id, d.folder_id == Some(1)));
+    /// Lists group/channel dialogs explicitly inside Telegram folder `0` (Main) or `1` (Archived).
+    /// Unlike `iter_dialogs()` (which passes `folder_id: None` and omits individual archived chats),
+    /// calling `messages.getDialogs` with `folder_id: Some(1)` enumerates every archived chat and
+    /// caches its peer `access_hash` in the session so `archive_chats(..., false)` always resolves.
+    async fn list_dialogs_in_folder(&self, folder_id: i32) -> Result<Vec<DialogFolderSnapshot>> {
+        let mut req = tl::functions::messages::GetDialogs {
+            exclude_pinned: false,
+            folder_id: Some(folder_id),
+            offset_date: 0,
+            offset_id: 0,
+            offset_peer: tl::enums::InputPeer::Empty,
+            limit: 100,
+            hash: 0,
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cached_any = false;
+
+        for _page in 0..30 {
+            let resp = self
+                .client
+                .invoke(&req)
+                .await
+                .map_err(|e| anyhow!("messages.getDialogs(folder={folder_id}) failed: {e}"))?;
+            let (dialogs, messages, users, chats, last_chunk) = match resp {
+                tl::enums::messages::Dialogs::Dialogs(d) => {
+                    (d.dialogs, d.messages, d.users, d.chats, true)
+                }
+                tl::enums::messages::Dialogs::Slice(d) => {
+                    let done = d.dialogs.len() < req.limit as usize;
+                    (d.dialogs, d.messages, d.users, d.chats, done)
+                }
+                tl::enums::messages::Dialogs::NotModified(_) => break,
+            };
+
+            let mut titles: HashMap<i64, String> = HashMap::new();
+            let mut input_peers: HashMap<i64, tl::enums::InputPeer> = HashMap::new();
+
+            for user in users {
+                if let tl::enums::User::User(u) = user {
+                    input_peers.insert(
+                        u.id,
+                        tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                            user_id: u.id,
+                            access_hash: u.access_hash.unwrap_or(0),
+                        }),
+                    );
+                }
+            }
+            for chat in chats {
+                match chat {
+                    tl::enums::Chat::Chat(c) => {
+                        if let Some(bot_id) =
+                            PeerId::chat(c.id).and_then(|p| p.bot_api_dialog_id())
+                        {
+                            titles.insert(bot_id, c.title.clone());
+                            input_peers.insert(
+                                bot_id,
+                                tl::enums::InputPeer::Chat(tl::types::InputPeerChat {
+                                    chat_id: c.id,
+                                }),
+                            );
+                            if self
+                                .session
+                                .cache_peer(PeerInfo::Chat { id: c.id })
+                                .await
+                                .is_ok()
+                            {
+                                cached_any = true;
+                            }
+                        }
+                    }
+                    tl::enums::Chat::Channel(ch) => {
+                        if let Some(bot_id) =
+                            PeerId::channel(ch.id).and_then(|p| p.bot_api_dialog_id())
+                        {
+                            titles.insert(bot_id, ch.title.clone());
+                            input_peers.insert(
+                                bot_id,
+                                tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                                    channel_id: ch.id,
+                                    access_hash: ch.access_hash.unwrap_or(0),
+                                }),
+                            );
+                            if self
+                                .session
+                                .cache_peer(PeerInfo::Channel {
+                                    id: ch.id,
+                                    auth: ch.access_hash.map(PeerAuth::from_hash),
+                                    kind: None,
+                                })
+                                .await
+                                .is_ok()
+                            {
+                                cached_any = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut msg_dates: HashMap<(i64, i32), i64> = HashMap::new();
+            for msg in messages {
+                match msg {
+                    tl::enums::Message::Message(m) => {
+                        if let Some(pid) = tl_peer_to_bot_api_id(&m.peer_id) {
+                            msg_dates.insert((pid, m.id), i64::from(m.date));
+                        }
+                    }
+                    tl::enums::Message::Service(m) => {
+                        if let Some(pid) = tl_peer_to_bot_api_id(&m.peer_id) {
+                            msg_dates.insert((pid, m.id), i64::from(m.date));
+                        }
+                    }
+                    tl::enums::Message::Empty(_) => {}
+                }
+            }
+
+            let mut next_date = 0i32;
+            let mut next_id = 0i32;
+            let mut next_peer: Option<tl::enums::InputPeer> = None;
+
+            for dialog in &dialogs {
+                let tl::enums::Dialog::Dialog(d) = dialog else {
+                    continue;
+                };
+                let Some(bot_id) = tl_peer_to_bot_api_id(&d.peer) else {
+                    continue;
+                };
+                let msg_date = msg_dates
+                    .get(&(bot_id, d.top_message))
+                    .copied()
+                    .unwrap_or(0);
+                if let Some(ip) = input_peers.get(&bot_id) {
+                    if msg_date > 0 {
+                        next_date = msg_date as i32;
+                        next_id = d.top_message;
+                    }
+                    next_peer = Some(ip.clone());
+                }
+                if bot_id < 0 && seen.insert(bot_id) {
+                    out.push(DialogFolderSnapshot {
+                        chat_id: bot_id,
+                        archived: folder_id == 1 || d.folder_id == Some(1),
+                        pinned: d.pinned,
+                        last_message_date: msg_date,
+                        title: titles.get(&bot_id).cloned().unwrap_or_default(),
+                    });
+                }
+            }
+
+            if last_chunk || dialogs.is_empty() {
+                break;
+            }
+            let Some(offset_peer) = next_peer else {
+                break;
+            };
+            req.exclude_pinned = true;
+            req.offset_date = next_date;
+            req.offset_id = next_id;
+            req.offset_peer = offset_peer;
+        }
+
+        if cached_any {
+            let _ = self.session.save_now().await;
+        }
+        Ok(out)
+    }
+
+    /// Snapshot of all group/channel dialogs across both Main (`folder_id = 0`) and Archived (`folder_id = 1`).
+    pub async fn dialog_snapshots(&self) -> Result<Vec<DialogFolderSnapshot>> {
+        let mut by_id: HashMap<i64, DialogFolderSnapshot> = HashMap::new();
+        for snap in self.list_dialogs_in_folder(0).await? {
+            by_id.insert(snap.chat_id, snap);
+        }
+        match self.list_dialogs_in_folder(1).await {
+            Ok(archived) => {
+                for snap in archived {
+                    by_id.insert(snap.chat_id, snap);
+                }
+            }
+            Err(err) => {
+                warn!(%err, "failed to list archived Telegram dialogs (folder_id=1)");
             }
         }
-        Ok(result)
+        Ok(by_id.into_values().collect())
+    }
+
+    /// Snapshot (Bot API id, archived) for dialogs across both Main and Archived folders.
+    pub async fn dialog_folders(&self) -> Result<Vec<(i64, bool)>> {
+        Ok(self
+            .dialog_snapshots()
+            .await?
+            .into_iter()
+            .map(|d| (d.chat_id, d.archived))
+            .collect())
     }
 
     pub async fn orphan_dialogs(&self) -> Result<Vec<(i64, bool, String)>> {
-        let mut stream = self.client.iter_dialogs();
-        let mut result = Vec::new();
-        while let Some(dialog) = stream.next().await.map_err(|e| anyhow!("{e}"))? {
-            if let Some(id) = dialog.peer_id().bot_api_dialog_id()
-                && id < 0
-                && let tl::enums::Dialog::Dialog(d) = &dialog.raw
-            {
-                result.push((
-                    id,
-                    d.folder_id == Some(1),
-                    dialog.peer().name().unwrap_or_default().to_string(),
-                ));
-            }
-        }
-        Ok(result)
+        Ok(self
+            .dialog_snapshots()
+            .await?
+            .into_iter()
+            .map(|d| (d.chat_id, d.archived, d.title))
+            .collect())
     }
 
     /// Lists member user IDs of a basic Telegram group (`messages.getFullChat`).
@@ -1246,6 +1440,16 @@ fn extract_service_notice_ids(updates: &tl::enums::Updates) -> Vec<i32> {
         }
     }
     ids
+}
+
+fn tl_peer_to_bot_api_id(peer: &tl::enums::Peer) -> Option<i64> {
+    match peer {
+        tl::enums::Peer::User(u) => Some(u.user_id),
+        tl::enums::Peer::Chat(c) => PeerId::chat(c.chat_id).and_then(|p| p.bot_api_dialog_id()),
+        tl::enums::Peer::Channel(ch) => {
+            PeerId::channel(ch.channel_id).and_then(|p| p.bot_api_dialog_id())
+        }
+    }
 }
 
 fn extract_topic_id(raw: &tl::enums::Update) -> Option<i64> {

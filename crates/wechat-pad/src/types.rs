@@ -61,6 +61,27 @@ where
     }
 }
 
+/// Deserializes an integer field that may arrive as a JSON number, numeric string, or null.
+fn de_i64_tolerant<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(de_opt_i64_tolerant(deserializer)?.unwrap_or(0))
+}
+
+/// Deserializes an optional integer field without failing on non-numeric strings (e.g.
+/// `SendVoice`/`SendApp`/`SendVideo` returning `"ClientMsgId": "wxid_..._123"`).
+fn de_opt_i64_tolerant<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        Some(Value::Number(n)) => Ok(n.as_i64().or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))),
+        Some(Value::String(s)) => Ok(s.trim().parse::<i64>().ok()),
+        _ => Ok(None),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawAddMsg {
     #[serde(rename = "MsgId", default)]
@@ -125,13 +146,41 @@ pub struct ChatRoomMeta {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SendReceipt {
-    #[serde(rename = "MsgId", alias = "msgid", alias = "msgId", default)]
+    #[serde(
+        rename = "MsgId",
+        alias = "Msgid",
+        alias = "msgid",
+        alias = "msgId",
+        default,
+        deserialize_with = "de_i64_tolerant"
+    )]
     pub msg_id: i64,
-    #[serde(rename = "NewMsgId", alias = "newmsgid", alias = "newMsgId", default, deserialize_with = "de_string_or_u64")]
+    #[serde(
+        rename = "NewMsgId",
+        alias = "Newmsgid",
+        alias = "newmsgid",
+        alias = "newMsgId",
+        default,
+        deserialize_with = "de_string_or_u64"
+    )]
     pub new_msg_id: String,
-    #[serde(rename = "ClientMsgId", alias = "ClientMsgid", alias = "clientmsgid", alias = "clientMsgId", default)]
+    #[serde(
+        rename = "ClientMsgId",
+        alias = "ClientMsgid",
+        alias = "clientmsgid",
+        alias = "clientMsgId",
+        default,
+        deserialize_with = "de_opt_i64_tolerant"
+    )]
     pub client_msg_id: Option<i64>,
-    #[serde(rename = "CreateTime", alias = "Createtime", alias = "createtime", alias = "createTime", default)]
+    #[serde(
+        rename = "CreateTime",
+        alias = "Createtime",
+        alias = "createtime",
+        alias = "createTime",
+        default,
+        deserialize_with = "de_i64_tolerant"
+    )]
     pub create_time: i64,
 }
 
@@ -155,5 +204,52 @@ mod tests {
         assert_eq!(receipt.new_msg_id, "3535346954918036152");
         assert_eq!(receipt.client_msg_id, Some(1674210101));
         assert_eq!(receipt.create_time, 1796970539);
+    }
+
+    #[test]
+    fn deserializes_upload_img_voice_app_and_emoji_receipts() {
+        let img = r#"{
+            "Msgid": 12345,
+            "ClientImgId": { "string": "wxid_demo_1797055508" },
+            "CreateTime": 1797055508,
+            "Newmsgid": 8735807618269907471
+        }"#;
+        let img_receipt: SendReceipt = serde_json::from_str(img).unwrap();
+        assert_eq!(img_receipt.msg_id, 12345);
+        assert_eq!(img_receipt.new_msg_id, "8735807618269907471");
+        assert_eq!(img_receipt.create_time, 1797055508);
+
+        let voice = r#"{
+            "MsgId": 67890,
+            "ClientMsgId": "1759149513",
+            "CreateTime": 1797055577,
+            "NewMsgId": 4029679106843140999
+        }"#;
+        let voice_receipt: SendReceipt = serde_json::from_str(voice).unwrap();
+        assert_eq!(voice_receipt.msg_id, 67890);
+        assert_eq!(voice_receipt.client_msg_id, Some(1759149513));
+        assert_eq!(voice_receipt.new_msg_id, "4029679106843140999");
+
+        let app = r#"{
+            "msgId": 54321,
+            "clientMsgId": "wxid_demo_nonnumeric",
+            "createTime": 1797055580,
+            "newMsgId": 555666777888999
+        }"#;
+        let app_receipt: SendReceipt = serde_json::from_str(app).unwrap();
+        assert_eq!(app_receipt.msg_id, 54321);
+        assert_eq!(app_receipt.client_msg_id, None);
+        assert_eq!(app_receipt.new_msg_id, "555666777888999");
+        assert_eq!(app_receipt.create_time, 1797055580);
+
+        let emoji_item = r#"{
+            "ret": 0,
+            "md5": "0123456789abcdef0123456789abcdef",
+            "msgId": 99999,
+            "newMsgId": 777888999000111
+        }"#;
+        let emoji_receipt: SendReceipt = serde_json::from_str(emoji_item).unwrap();
+        assert_eq!(emoji_receipt.msg_id, 99999);
+        assert_eq!(emoji_receipt.new_msg_id, "777888999000111");
     }
 }

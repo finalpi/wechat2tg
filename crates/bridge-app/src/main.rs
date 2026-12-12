@@ -38,6 +38,7 @@ struct AttachedTelegramPort {
     bot_mtproto: Option<BotMtprotoClient>,
     user_mtproto: Option<UserMtprotoClient>,
     runtime_cfg: Arc<tokio::sync::RwLock<bridge_core::BotRuntimeConfig>>,
+    archive_trigger: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -128,7 +129,15 @@ impl TelegramBridgePort for AttachedTelegramPort {
 
     async fn on_bot_config_updated(&self, cfg: &bridge_core::BotRuntimeConfig) {
         telegram::set_bot_ui_emoji_enabled(cfg.bot_ui_emoji);
-        *self.runtime_cfg.write().await = cfg.clone();
+        let enabled_now = {
+            let mut guard = self.runtime_cfg.write().await;
+            let was = guard.auto_archive;
+            *guard = cfg.clone();
+            !was && cfg.auto_archive
+        };
+        if enabled_now {
+            self.archive_trigger.notify_one();
+        }
     }
 }
 
@@ -763,6 +772,7 @@ async fn run_bridge() -> Result<()> {
     }
 
     // Coexist mode: mount decoupled WebUI HTTP server alongside Telegram bridge.
+    let archive_trigger = Arc::new(tokio::sync::Notify::new());
     let webui_state = {
         let tg_port: Arc<dyn TelegramBridgePort> = Arc::new(AttachedTelegramPort {
             tg: tg.clone(),
@@ -774,6 +784,7 @@ async fn run_bridge() -> Result<()> {
             bot_mtproto: bot_mtproto.clone(),
             user_mtproto: user_mtproto.clone(),
             runtime_cfg: Arc::clone(&shared_runtime_cfg),
+            archive_trigger: Arc::clone(&archive_trigger),
         });
         let webui_token =
             bridge_webui::resolve_auth_token(cfg.webui_token.clone(), store.as_ref()).await;
@@ -816,6 +827,7 @@ async fn run_bridge() -> Result<()> {
         media,
         webui_state,
         shared_runtime_cfg,
+        Arc::clone(&archive_trigger),
     );
     bridge.init_runtime_config().await;
     bridge.restore_or_prompt_login().await?;
@@ -927,11 +939,18 @@ async fn run_bridge() -> Result<()> {
 
     // 5. Periodic 7-day inactive Telegram group auto-archive sweep (only active when `autoArchive=true`)
     let archive_bridge = Arc::clone(&bridge);
+    let archive_wake = Arc::clone(&archive_trigger);
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(180)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            _ = archive_wake.notified() => {}
+        }
         loop {
             archive_bridge.run_auto_archive_sweep().await;
-            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(6 * 3600)) => {}
+                _ = archive_wake.notified() => {}
+            }
         }
     });
 

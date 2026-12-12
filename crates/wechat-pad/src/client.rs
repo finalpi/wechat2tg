@@ -1199,7 +1199,7 @@ impl WechatPadClient {
         Ok(parse_receipt(resp.data))
     }
 
-    /// Sends an animated GIF/sticker emoji (`/Msg/SendEmoji`).
+    /// Sends an animated GIF/sticker emoji (`/Msg/SendEmoji`) by MD5/length (legacy signature).
     pub async fn send_emoji(
         &self,
         wxid: &str,
@@ -1217,6 +1217,32 @@ impl WechatPadClient {
                         "ToWxid": to_wxid,
                         "Md5": md5,
                         "TotalLen": total_len
+                    })),
+            )
+            .await?;
+        if resp.code != 0 || !resp.success {
+            bail!("SendEmoji failed ({}): {}", resp.code, resp.message);
+        }
+        Ok(parse_receipt(resp.data))
+    }
+
+    /// Sends raw GIF/sticker bytes as a native WeChat emoji (`MsgType=47`) via `/Msg/SendEmoji`.
+    pub async fn send_emoji_bytes(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        gif_bytes: &[u8],
+    ) -> Result<SendReceipt> {
+        let resp = self
+            .submit_message(
+                self.http
+                    .post(self.url("/Msg/SendEmoji"))
+                    .timeout(Duration::from_secs(120))
+                    .json(&json!({
+                        "Wxid": wxid,
+                        "ToWxid": to_wxid,
+                        "Base64": B64.encode(gif_bytes),
+                        "TotalLen": gif_bytes.len()
                     })),
             )
             .await?;
@@ -2257,9 +2283,17 @@ fn parse_receipt(data: Option<Value>) -> SendReceipt {
     let entry = data
         .get("List")
         .or_else(|| data.get("list"))
+        .or_else(|| data.get("EmojiItem"))
+        .or_else(|| data.get("emojiItem"))
         .unwrap_or(&data);
     let row = entry.as_array().and_then(|v| v.first()).unwrap_or(entry);
-    serde_json::from_value(row.clone()).unwrap_or_default()
+    match serde_json::from_value(row.clone()) {
+        Ok(receipt) => receipt,
+        Err(err) => {
+            tracing::warn!(%err, "failed to deserialize WeChat send receipt");
+            SendReceipt::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2314,5 +2348,40 @@ mod tests {
             solitaire_title_from_xml(xml).as_deref(),
             Some("#接龙\n今日用餐\n\n1. 张三")
         );
+    }
+
+    #[test]
+    fn parse_receipt_handles_emoji_img_and_voice_payloads() {
+        let emoji = json!({
+            "emojiItemCount": 1,
+            "emojiItem": [{
+                "ret": 0,
+                "msgId": 1001,
+                "newMsgId": 888999000111222u64
+            }]
+        });
+        let r_emoji = parse_receipt(Some(emoji));
+        assert_eq!(r_emoji.msg_id, 1001);
+        assert_eq!(r_emoji.new_msg_id, "888999000111222");
+
+        let img = json!({
+            "Msgid": 2002,
+            "Newmsgid": 777666555444333u64,
+            "CreateTime": 1797055508
+        });
+        let r_img = parse_receipt(Some(img));
+        assert_eq!(r_img.msg_id, 2002);
+        assert_eq!(r_img.new_msg_id, "777666555444333");
+
+        let voice = json!({
+            "MsgId": 3003,
+            "ClientMsgId": "1759149513",
+            "CreateTime": 1797055577,
+            "NewMsgId": 666555444333222u64
+        });
+        let r_voice = parse_receipt(Some(voice));
+        assert_eq!(r_voice.msg_id, 3003);
+        assert_eq!(r_voice.client_msg_id, Some(1759149513));
+        assert_eq!(r_voice.new_msg_id, "666555444333222");
     }
 }

@@ -7,7 +7,7 @@ pub mod user;
 pub use bot::{BotMtprotoClient, DownloadedMtprotoMedia};
 pub use events::{MtprotoEvent, MtprotoRole};
 pub use gramjs_import::GramJsImportStats;
-pub use user::{UserAuthStep, UserMtprotoClient};
+pub use user::{DialogFolderSnapshot, UserAuthStep, UserMtprotoClient};
 
 use grammers_mtsender::ConnectionParams;
 use std::path::PathBuf;

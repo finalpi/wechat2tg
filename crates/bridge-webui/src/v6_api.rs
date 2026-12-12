@@ -1591,6 +1591,15 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
                 .wx
                 .send_voice(&session.wxid, req.wx_id.trim(), &mp3, dur_ms, 2)
                 .await
+        } else if mime == "image/gif" || orig_name.to_ascii_lowercase().ends_with(".gif") {
+            sent_msg_type = "emoji".into();
+            if sent_body.is_empty() {
+                sent_body = String::new();
+            }
+            state
+                .wx
+                .send_emoji_bytes(&session.wxid, req.wx_id.trim(), &bytes)
+                .await
         } else if mime.starts_with("image/") {
             sent_msg_type = "image".into();
             if sent_body.is_empty() {

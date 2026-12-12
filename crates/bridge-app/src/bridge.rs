@@ -73,6 +73,57 @@ pub struct Bridge {
     directory_backfill_lock: Mutex<()>,
     pub(crate) started_at: i64,
     archived: Mutex<HashSet<i64>>,
+    archive_trigger: Arc<tokio::sync::Notify>,
+}
+
+fn auto_archived_state_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("STORAGE_DIR").unwrap_or_else(|| "storage".into()))
+        .join("auto-archived-chats.json")
+}
+
+fn load_auto_archived_state() -> HashSet<i64> {
+    let path = auto_archived_state_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashSet::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return HashSet::new();
+    };
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("chatIds").and_then(|v| v.as_array()));
+    let Some(items) = arr else {
+        return HashSet::new();
+    };
+    items
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .filter(|&id| id < 0)
+        .collect()
+}
+
+fn save_auto_archived_state(chat_ids: &HashSet<i64>) {
+    let path = auto_archived_state_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut sorted: Vec<i64> = chat_ids.iter().copied().filter(|&id| id < 0).collect();
+    sorted.sort_unstable();
+    let payload = serde_json::json!({ "chatIds": sorted });
+    let Ok(text) = serde_json::to_string_pretty(&payload) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &path).or_else(|_| {
+            let _ = std::fs::remove_file(&path);
+            std::fs::rename(&tmp, &path)
+        });
+    }
+}
+
+fn normalize_ts_secs(ts: i64) -> i64 {
+    if ts > 100_000_000_000 { ts / 1000 } else { ts }
 }
 
 impl Bridge {
@@ -89,6 +140,7 @@ impl Bridge {
         media: MediaConverter,
         webui_state: Option<Arc<WebUiState>>,
         runtime_cfg: Arc<RwLock<BotRuntimeConfig>>,
+        archive_trigger: Arc<tokio::sync::Notify>,
     ) -> Arc<Self> {
         Arc::new(Self {
             cfg,
@@ -110,8 +162,13 @@ impl Bridge {
             classifier_state: Mutex::new(AccountClassifierState::default()),
             directory_backfill_lock: Mutex::new(()),
             started_at: Utc::now().timestamp(),
-            archived: Mutex::new(HashSet::new()),
+            archived: Mutex::new(load_auto_archived_state()),
+            archive_trigger,
         })
+    }
+
+    pub(crate) fn trigger_auto_archive_sweep(&self) {
+        self.archive_trigger.notify_one();
     }
 
     /// Loads persisted `v6` `configuration` row (botUiEmoji, collapseConsecutiveSender, etc.)
@@ -2452,11 +2509,18 @@ impl Bridge {
             return;
         }
         let was_archived = self.archived.lock().await.remove(&b.tg_chat_id);
-        if was_archived
-            && let Some(user) = &self.user_mtproto
-            && user.archive_chats(&[b.tg_chat_id], false).await.is_err()
-        {
-            self.archived.lock().await.insert(b.tg_chat_id);
+        if was_archived && let Some(user) = &self.user_mtproto {
+            match user.archive_chats(&[b.tg_chat_id], false).await {
+                Ok(()) => {
+                    let snapshot = self.archived.lock().await.clone();
+                    save_auto_archived_state(&snapshot);
+                    info!(chat_id = b.tg_chat_id, "auto-unarchived active Telegram chat");
+                }
+                Err(err) => {
+                    self.archived.lock().await.insert(b.tg_chat_id);
+                    warn!(chat_id = b.tg_chat_id, %err, "auto-unarchive failed");
+                }
+            }
         }
     }
 
@@ -2476,53 +2540,93 @@ impl Bridge {
             .filter(|n| (1..=36500).contains(n))
             .unwrap_or(7);
         let cutoff = Utc::now().timestamp() - days * 86400;
-        let Ok(dialogs) = user.dialog_folders().await else {
-            return;
+        let dialogs = match user.dialog_snapshots().await {
+            Ok(d) => d,
+            Err(err) => {
+                warn!(%err, "auto-archive sweep failed to list Telegram dialogs");
+                return;
+            }
         };
-        let folders: HashMap<_, _> = dialogs.into_iter().collect();
+        let by_chat: HashMap<i64, _> = dialogs.into_iter().map(|d| (d.chat_id, d)).collect();
         let Ok(bindings) = self.store.list_bindings().await else {
             return;
         };
         let Ok(blocked) = self.store.list_blacklist().await else {
             return;
         };
+        let protected: HashSet<i64> = self
+            .store
+            .protected_group_ids()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let mut archive = Vec::new();
         let mut restore = Vec::new();
         let mut tracked = HashSet::new();
         for b in bindings {
-            if b.tg_topic_id.is_some() || blocked.iter().any(|e| e.wxid == b.wxid) {
+            if b.tg_topic_id.is_some()
+                || protected.contains(&b.tg_chat_id)
+                || blocked.iter().any(|e| e.wxid == b.wxid)
+            {
                 continue;
             }
-            let Some(&old) = folders.get(&b.tg_chat_id) else {
+            let Some(snap) = by_chat.get(&b.tg_chat_id) else {
                 continue;
             };
-            if old {
+            let inbox_ts = self
+                .store
+                .list_inbox_messages(&b.wxid, None, 1)
+                .await
+                .ok()
+                .and_then(|rows| rows.first().map(|m| normalize_ts_secs(m.timestamp)))
+                .unwrap_or(0);
+            let last_active = inbox_ts.max(snap.last_message_date);
+            if snap.archived {
+                // Adopt pre-existing archived bound chats so future activity immediately unarchives them.
                 tracked.insert(b.tg_chat_id);
-            }
-            let Ok(rows) = self.store.list_inbox_messages(&b.wxid, None, 1).await else {
-                continue;
-            };
-            if let Some(m) = rows.first() {
-                if m.timestamp < cutoff && !old {
-                    archive.push(b.tg_chat_id);
-                }
-                if m.timestamp >= cutoff && old {
+                if last_active >= cutoff {
                     restore.push(b.tg_chat_id);
                 }
+            } else if !snap.pinned && last_active > 0 && last_active < cutoff {
+                archive.push(b.tg_chat_id);
             }
         }
-        for ids in archive.chunks(50) {
-            if user.archive_chats(ids, true).await.is_ok() {
-                tracked.extend(ids);
-            }
-        }
-        for ids in restore.chunks(50) {
-            if user.archive_chats(ids, false).await.is_ok() {
-                for id in ids {
-                    tracked.remove(id);
+        let mut archived_ok = 0usize;
+        for ids in archive.chunks(20) {
+            match user.archive_chats(ids, true).await {
+                Ok(()) => {
+                    archived_ok += ids.len();
+                    tracked.extend(ids);
+                }
+                Err(err) => {
+                    warn!(%err, count = ids.len(), "auto-archive batch failed");
                 }
             }
         }
+        let mut unarchived_ok = 0usize;
+        for ids in restore.chunks(20) {
+            match user.archive_chats(ids, false).await {
+                Ok(()) => {
+                    unarchived_ok += ids.len();
+                    for id in ids {
+                        tracked.remove(id);
+                    }
+                }
+                Err(err) => {
+                    warn!(%err, count = ids.len(), "auto-unarchive batch failed");
+                }
+            }
+        }
+        if archived_ok > 0 || unarchived_ok > 0 || !tracked.is_empty() {
+            info!(
+                archived = archived_ok,
+                unarchived = unarchived_ok,
+                tracked = tracked.len(),
+                "auto-archive sweep finished"
+            );
+        }
+        save_auto_archived_state(&tracked);
         *self.archived.lock().await = tracked;
     }
 
@@ -4100,7 +4204,7 @@ impl Bridge {
                         attachment = self
                             .cache_inbound_file(&gif, "animation.gif", "image")
                             .await;
-                        self.wx.send_image(&wxid, &binding.wxid, &gif).await
+                        self.wx.send_emoji_bytes(&wxid, &binding.wxid, &gif).await
                     }
                     Err(_) => self.wx.send_file(&wxid, &binding.wxid, fname, bytes).await,
                 },
@@ -4130,7 +4234,7 @@ impl Bridge {
                         attachment = self
                             .cache_inbound_file(&gif, "animation.gif", "image")
                             .await;
-                        self.wx.send_image(&wxid, &binding.wxid, &gif).await
+                        self.wx.send_emoji_bytes(&wxid, &binding.wxid, &gif).await
                     }
                     Err(_) => self.wx.send_file(&wxid, &binding.wxid, &fname, bytes).await,
                 },

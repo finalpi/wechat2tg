@@ -1832,6 +1832,9 @@ impl Bridge {
                 let snapshot = cfg.clone();
                 drop(cfg);
                 let _ = self.store.save_v6_bot_config(&snapshot).await;
+                if matches!(key, "autoArchive" | "auto_archive") && snapshot.auto_archive {
+                    self.trigger_auto_archive_sweep();
+                }
                 let (html, rich_html, kb) = render_settings_card(&snapshot);
                 let _ = self
                     .tg

@@ -209,6 +209,9 @@ impl Bridge {
         }
         *lock = cfg.clone();
         drop(lock);
+        if key == "autoArchive" && cfg.auto_archive {
+            self.trigger_auto_archive_sweep();
+        }
         let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
         if key == "lang" {
             let _ = self.tg.set_my_commands(&commands_for(&cfg.language)).await;
