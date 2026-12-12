@@ -15,7 +15,8 @@ pub use html::{
     RenderedRecord, RichTableRow, SENDER_LINK_URL, SenderLinkPreview, build_rich_status_card_html,
     build_rich_table_card_html, escape_html, format_quote_html, html_to_rich_html,
     render_record_compat_html, render_record_rich_html, resolve_sender_link_preview,
-    split_telegram_html,
+    split_telegram_html, strip_blockquote_tags, strip_tg_time_tags, try_render_record_rich_html,
+    visible_utf16_len,
 };
 pub use mentions::{
     SelfMentionDetection, detect_wechat_self_mention, link_wechat_self_mentions_html,
@@ -24,11 +25,13 @@ pub use mentions::{
 pub use model::*;
 pub use streak::TelegramSenderStreak;
 pub use wechat_emoji::{
-    render_wechat_custom_emoji_html, render_wechat_emoji_html, strip_telegram_custom_emoji,
+    emoji_fallback_links_enabled, render_wechat_custom_emoji_html,
+    render_wechat_emoji_fallback_html, render_wechat_emoji_html, render_wechat_emoji_html_bounded,
+    strip_telegram_custom_emoji,
 };
 pub use xml::{
-    ParsedAppMsg, ParsedQuote, ParsedRevoke, parse_app_msg, parse_chat_record, parse_quote,
-    parse_revoke, split_group_sender,
+    ParsedAppMsg, ParsedQuote, ParsedRevoke, configured_tz_offset, parse_app_msg,
+    parse_chat_record, parse_quote, parse_record_time_with_unix, parse_revoke, split_group_sender,
 };
 
 pub use wechat_emoji::{restore_wechat_aliases,may_have_pack_emoji};

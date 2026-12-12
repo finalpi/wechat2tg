@@ -698,6 +698,15 @@ impl BridgeStore for PostgresStore {
         .await?)
     }
 
+    async fn is_binding_conflict(&self, wxid: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM wechat2tg_rs.retired_bindings WHERE wxid=$1 AND reason IN ('ambiguous','legacy conflict'))",
+        )
+        .bind(wxid)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     async fn get_binding_by_wxid(&self, wxid: &str) -> Result<Option<Binding>> {
         let row = sqlx::query(
             "SELECT wxid, tg_chat_id, tg_topic_id, title, is_room, enabled, forward_others, avatar_hash, updated_at FROM wechat2tg_rs.bindings WHERE wxid = $1",
@@ -776,6 +785,9 @@ impl BridgeStore for PostgresStore {
     }
     async fn protected_group_ids(&self) -> Result<Vec<i64>> {
         durable::protected_group_ids(self).await
+    }
+    async fn managed_forum_ids(&self) -> Result<Vec<i64>> {
+        durable::managed_forum_ids(self).await
     }
     async fn save_legacy_media(
         &self,

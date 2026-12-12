@@ -36,6 +36,8 @@ pub struct McpState {
     pub wx: Arc<WechatPadClient>,
     pub write_token: Option<String>,
     pub read_token: Option<String>,
+    /// Per-client auth failure timestamps (epoch secs) for 20/min rate limiting (`v6:src/mcp/http.ts`).
+    auth_failures: std::sync::Mutex<std::collections::HashMap<String, Vec<i64>>>,
 }
 
 impl McpState {
@@ -60,6 +62,7 @@ impl McpState {
             wx,
             write_token: write_token.filter(|s| !s.trim().is_empty()),
             read_token: read_token.filter(|s| !s.trim().is_empty()),
+            auth_failures: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 }
@@ -68,10 +71,18 @@ impl McpState {
 /// Zero Telegram dependencies — works in both standalone `wechat-webui` and full `wechat2tg-rs`.
 pub fn build_mcp_router(state: Arc<McpState>) -> Router {
     Router::new()
-        .route("/mcp", post(handle_mcp_rpc))
+        .route("/mcp", post(handle_mcp_rpc).get(mcp_method_not_allowed))
         .route("/mcp/media/{id}", get(download))
         .route("/mcp/media", post(upload))
         .with_state(state)
+}
+
+async fn mcp_method_not_allowed() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(json!({ "error": "methodNotAllowed" })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,8 +98,32 @@ struct JsonRpcReq {
 async fn handle_mcp_rpc(
     State(state): State<Arc<McpState>>,
     headers: HeaderMap,
-    Json(req): Json<JsonRpcReq>,
+    body: axum::body::Body,
 ) -> Response {
+    let raw = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "tooLarge" })),
+            )
+                .into_response();
+        }
+    };
+    let req: JsonRpcReq = match serde_json::from_slice(&raw) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                })),
+            )
+                .into_response();
+        }
+    };
     let scope = match authenticate(&state, &headers, &req.id).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -101,7 +136,7 @@ async fn handle_mcp_rpc(
             "result": {
                 "protocolVersion": "2025-03-26",
                 "serverInfo": {
-                    "name": "wechat2tg-rs-mcp",
+                    "name": "wechat2tg",
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "capabilities": {
@@ -386,7 +421,13 @@ async fn upload(
 ) -> Response {
     match authenticate(&state, &headers, &None).await {
         Ok(McpScope::ReadWrite) => {}
-        Ok(McpScope::ReadOnly) => return StatusCode::FORBIDDEN.into_response(),
+        Ok(McpScope::ReadOnly) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "readOnlyToken" })),
+            )
+                .into_response();
+        }
         Err(resp) => return resp,
     }
     if headers
@@ -465,7 +506,36 @@ async fn authenticate(
             .into_response());
     }
 
-    // 2. Strict Bearer authentication
+    // 2. Per-IP auth rate limit (20 failures / 60s, matching `v6:src/mcp/http.ts`)
+    let client_key = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("local")
+        .to_string();
+    let now = chrono::Utc::now().timestamp();
+    if let Ok(mut buckets) = state.auth_failures.lock() {
+        let entries = buckets.entry(client_key.clone()).or_default();
+        entries.retain(|&ts| now - ts < 60);
+        if entries.len() >= 20 {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "rateLimited" })),
+            )
+                .into_response());
+        }
+    }
+
+    // 3. Strict Bearer authentication
     let Some(bearer) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -473,6 +543,9 @@ async fn authenticate(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        if let Ok(mut buckets) = state.auth_failures.lock() {
+            buckets.entry(client_key).or_default().push(now);
+        }
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing Bearer token" })),
@@ -486,6 +559,9 @@ async fn authenticate(
         } else if !cfg.read.is_empty() && constant_time_eq(bearer.as_bytes(), cfg.read.as_bytes()) {
             McpScope::ReadOnly
         } else {
+            if let Ok(mut buckets) = state.auth_failures.lock() {
+                buckets.entry(client_key).or_default().push(now);
+            }
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "invalid MCP token" })),
@@ -505,12 +581,18 @@ fn compat_tools(scope: McpScope) -> Vec<Value> {
         let mut props = json!({});
         for key in keys {
             props[*key] = match *key {
-                "messageId" | "limit" | "before" | "cursor" | "offset" | "replyToId" => {
+                "messageId" | "limit" | "before" | "replyToId" => {
+                    json!({"type":"integer","minimum":1})
+                }
+                "cursor" | "offset" => {
                     json!({"type":"integer","minimum":0})
+                }
+                "kind" => {
+                    json!({"type":"string","enum":["all","contacts","rooms","official","friends","wecom"]})
                 }
                 "confirm" | "confirmUncertain" | "refresh" => json!({"type":"boolean"}),
                 "mentions" => {
-                    json!({"type":"object","properties":{"memberIds":{"type":"array","items":{"type":"string"}},"all":{"type":"boolean"},"inline":{"type":"boolean"}}})
+                    json!({"type":"object","additionalProperties":false,"properties":{"memberIds":{"type":"array","items":{"type":"string"}},"all":{"type":"boolean"},"inline":{"type":"boolean"}}})
                 }
                 _ => json!({"type":"string"}),
             };
@@ -518,7 +600,7 @@ fn compat_tools(scope: McpScope) -> Vec<Value> {
         let mut spec = tool_def(
             name,
             desc,
-            json!({"type":"object","properties":props,"required":required}),
+            json!({"type":"object","properties":props,"required":required,"additionalProperties":false}),
         );
         spec["annotations"] = json!({"readOnlyHint":!write,"destructiveHint":write,"openWorldHint":true,"idempotentHint":true});
         v.push(spec);

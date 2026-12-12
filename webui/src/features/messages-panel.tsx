@@ -1108,9 +1108,11 @@ export function MessagesPanel({
         <div className="flex shrink-0 flex-col gap-2.5 border-b border-border/75 p-3">
           <h1 className="sr-only">消息</h1>
           <div className="flex items-center gap-1.5">
-            <div className="flex items-center gap-1 md:hidden">
+            <div className="flex items-center gap-1">
               {controls}
-              {notifications && <NotificationSettingsDialog notifications={notifications} />}
+              <span className="md:hidden">
+                {notifications && <NotificationSettingsDialog notifications={notifications} />}
+              </span>
             </div>
             <div className="relative flex flex-1 items-center">
               <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />

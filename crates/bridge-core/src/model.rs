@@ -185,7 +185,7 @@ pub enum Direction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordAttachmentRef {
     pub id: String,
-    pub kind: String, // "image" | "file" | "video"
+    pub kind: String, // "image" | "file" | "video" | "emoji"
     pub title: String,
     pub file_name: String,
     pub data_id: String,
@@ -193,6 +193,12 @@ pub struct RecordAttachmentRef {
     pub cdn_key: String,
     pub data_len: u64,
     pub full_md5: String,
+    #[serde(default)]
+    pub tp_url: String,
+    #[serde(default)]
+    pub auth_key: String,
+    #[serde(default)]
+    pub encrypt_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +208,8 @@ pub struct RecordEntry {
     pub sender_name: String,
     pub day: String,
     pub time: String,
+    #[serde(default)]
+    pub unix_ts: Option<i64>,
     pub body_html: String,
     pub image_id: Option<String>,
     pub is_image_only: bool,
@@ -236,6 +244,8 @@ pub enum MessageContent {
         #[serde(default)]
         cdn_url: String,
         #[serde(default)]
+        thumb_url: String,
+        #[serde(default)]
         length: u64,
         #[serde(default)]
         hd_url: String,
@@ -243,6 +253,12 @@ pub enum MessageContent {
         hd_length: u64,
         #[serde(default)]
         tp_url: String,
+        #[serde(default)]
+        tp_mid_url: String,
+        #[serde(default)]
+        tp_thumb_url: String,
+        #[serde(default)]
+        tp_thumb_aes_key: String,
         #[serde(default)]
         tp_auth_key: String,
     },
@@ -300,6 +316,8 @@ pub enum MessageContent {
         title: String,
         description: String,
         url: String,
+        #[serde(default)]
+        cover_url: String,
     },
     MiniApp {
         #[serde(default)]

@@ -302,9 +302,8 @@ pub fn compute_avatar_dhash(raw: &[u8]) -> Result<String> {
         for x in 0..8 {
             let left = small.get_pixel(x, y).0[0];
             let right = small.get_pixel(x + 1, y).0[0];
-            if left > right {
-                hash |= 1u64 << (y * 8 + x);
-            }
+            // MSB-first bit order matching `v6:src/util/GroupAvatar.ts:23-35`.
+            hash = (hash << 1) | u64::from(left > right);
         }
     }
     Ok(format!("{hash:016x}"))

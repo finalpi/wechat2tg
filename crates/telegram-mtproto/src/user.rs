@@ -370,7 +370,8 @@ impl UserMtprotoClient {
                             Some(id) if id < 0 => id,
                             _ => continue,
                         };
-                        let sender_uid = match msg.sender().and_then(|p| p.id().bare_id()) {
+                        let sender_peer = msg.sender();
+                        let sender_uid = match sender_peer.as_ref().and_then(|p| p.id().bare_id()) {
                             Some(id) => id,
                             None => continue,
                         };
@@ -378,15 +379,26 @@ impl UserMtprotoClient {
                         if Some(sender_uid) == mine {
                             continue;
                         }
-                        // Bot API owns both parts of a media message. A caption
-                        // exposed as MTProto text must not win the reservation.
-                        if msg.media().is_some() {
+                        let sender_name = sender_peer
+                            .as_ref()
+                            .and_then(|p| p.name())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let location = extract_geo_location(&msg.raw);
+                        // Bot API owns binary media (photos/videos/files/stickers/voice) so MTProto
+                        // must not race captions, except for Geo/Venue locations which are lightweight.
+                        if msg.media().is_some() && location.is_none() {
                             continue;
                         }
                         let text = msg.text().trim().to_string();
-                        if text.is_empty() || text.starts_with('/') {
+                        if text.is_empty() && location.is_none() {
                             continue;
                         }
+                        if text.starts_with('/') && location.is_none() {
+                            continue;
+                        }
+                        let custom_spans = extract_custom_emoji_spans(&msg.raw);
                         let topic_id = extract_topic_id(&msg.raw);
                         let _ = event_tx
                             .send(MtprotoEvent::OtherUserGroupMessage {
@@ -394,7 +406,10 @@ impl UserMtprotoClient {
                                 topic_id,
                                 message_id: msg.id(),
                                 sender_user_id: sender_uid,
+                                sender_name,
                                 text,
+                                custom_spans,
+                                location,
                             })
                             .await;
                     }
@@ -717,6 +732,7 @@ impl UserMtprotoClient {
         let mut used_ids: HashSet<i32> = HashSet::new();
         let mut used_titles: HashSet<String> = HashSet::new();
 
+        let mut has_primary_wechat_chatlist = false;
         for f in resp.filters {
             match f {
                 tl::enums::DialogFilter::Filter(df) => {
@@ -731,6 +747,9 @@ impl UserMtprotoClient {
                     let title = dialog_filter_title(&cl.title);
                     used_ids.insert(cl.id);
                     used_titles.insert(title.clone());
+                    if title == "WeChat" {
+                        has_primary_wechat_chatlist = true;
+                    }
                     if wechat_folder_ordinal(&title).is_some()
                         && cl
                             .include_peers
@@ -747,11 +766,13 @@ impl UserMtprotoClient {
 
         managed.sort_by_key(|f| wechat_folder_ordinal(&dialog_filter_title(&f.title)).unwrap_or(0));
 
-        // Do not alter an existing primary "WeChat" folder during startup bootstrap.
+        // Do not alter an existing primary "WeChat" folder (including shareable Chatlist)
+        // during startup bootstrap (`v6:TelegramChatFolderService.ts:60-82`).
         if primary
-            && managed
-                .iter()
-                .any(|f| dialog_filter_title(&f.title) == "WeChat")
+            && (has_primary_wechat_chatlist
+                || managed
+                    .iter()
+                    .any(|f| dialog_filter_title(&f.title) == "WeChat"))
         {
             return Ok(());
         }
@@ -1049,7 +1070,13 @@ impl UserMtprotoClient {
                     }
                 }
             }
-            if let Some(lim) = default_limit.or(premium_limit) {
+            let is_premium = self.is_self_premium().await;
+            let chosen = if is_premium == Some(true) {
+                premium_limit.or(default_limit)
+            } else {
+                default_limit.or(premium_limit)
+            };
+            if let Some(lim) = chosen {
                 return Ok(lim);
             }
         }
@@ -1484,6 +1511,62 @@ fn extract_topic_id(raw: &tl::enums::Update) -> Option<i64> {
         return hdr.reply_to_top_id.or(hdr.reply_to_msg_id).map(i64::from);
     }
     None
+}
+
+fn extract_custom_emoji_spans(raw: &tl::enums::Update) -> Vec<(usize, usize, String)> {
+    let msg = match raw {
+        tl::enums::Update::NewMessage(m) => &m.message,
+        tl::enums::Update::NewChannelMessage(m) => &m.message,
+        _ => return Vec::new(),
+    };
+    let tl::enums::Message::Message(m) = msg else {
+        return Vec::new();
+    };
+    m.entities
+        .as_deref()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| match e {
+            tl::enums::MessageEntity::CustomEmoji(c) => Some((
+                usize::try_from(c.offset).ok()?,
+                usize::try_from(c.length).ok()?,
+                c.document_id.to_string(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn extract_geo_location(
+    raw: &tl::enums::Update,
+) -> Option<(f64, f64, Option<String>, Option<String>)> {
+    let msg = match raw {
+        tl::enums::Update::NewMessage(m) => &m.message,
+        tl::enums::Update::NewChannelMessage(m) => &m.message,
+        _ => return None,
+    };
+    let tl::enums::Message::Message(m) = msg else {
+        return None;
+    };
+    match m.media.as_ref()? {
+        tl::enums::MessageMedia::Geo(g) => {
+            if let tl::enums::GeoPoint::Point(p) = &g.geo {
+                Some((p.lat, p.long, None, None))
+            } else {
+                None
+            }
+        }
+        tl::enums::MessageMedia::Venue(v) => {
+            if let tl::enums::GeoPoint::Point(p) = &v.geo {
+                let title = (!v.title.trim().is_empty()).then(|| v.title.clone());
+                let addr = (!v.address.trim().is_empty()).then(|| v.address.clone());
+                Some((p.lat, p.long, title, addr))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

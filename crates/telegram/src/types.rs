@@ -83,6 +83,8 @@ pub struct TgAnimation {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TgSticker {
     pub file_id: String,
+    #[serde(default)]
+    pub file_unique_id: Option<String>,
     pub width: i32,
     pub height: i32,
     #[serde(default)]
@@ -175,6 +177,8 @@ pub struct TgMessage {
     pub venue: Option<TgVenue>,
     pub contact: Option<TgContact>,
     pub media_group_id: Option<String>,
+    #[serde(default)]
+    pub reply_markup: Option<Value>,
     #[serde(default, deserialize_with = "parse_telegram_reply")]
     pub reply_to_message: Option<Box<TgMessage>>,
 }

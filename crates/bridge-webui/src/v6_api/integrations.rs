@@ -120,7 +120,11 @@ impl bridge_mcp::MessageCenter for Center {
                 page["offset"] =
                     json!(offset + page["contacts"].as_array().map(Vec::len).unwrap_or(0));
                 if recent {
-                    page["conversations"] = page["contacts"].take();
+                    let convs = page
+                        .as_object_mut()
+                        .and_then(|m| m.remove("contacts"))
+                        .unwrap_or_else(|| json!([]));
+                    page["conversations"] = convs;
                 }
                 Ok(page)
             }
@@ -165,10 +169,13 @@ impl bridge_mcp::MessageCenter for Center {
                 let max = s.store.latest_inbox_id().await.map_err(|_| "readFailed")?;
                 let mut cursor = match args.get("cursor") {
                     None => max,
-                    Some(n) => n
-                        .as_i64()
-                        .filter(|n| *n >= 0 && *n <= max)
-                        .ok_or("invalidCursor")?,
+                    Some(n) => {
+                        let v = n.as_i64().filter(|n| *n >= 0).ok_or("invalidCursor")?;
+                        if v > max {
+                            return Err("cursorAhead".into());
+                        }
+                        v
+                    }
                 };
                 let mut messages = Vec::new();
                 let mut next = max;
@@ -335,6 +342,7 @@ impl bridge_mcp::MessageCenter for Center {
 }
 
 pub(super) async fn open_auth(s: &WebUiState, h: &HeaderMap) -> Result<(), Response> {
+    let rate_key = crate::check_origin_and_rate_limit(s, h)?;
     let key = h
         .get("x-api-key")
         .and_then(|h| h.to_str().ok())
@@ -355,6 +363,7 @@ pub(super) async fn open_auth(s: &WebUiState, h: &HeaderMap) -> Result<(), Respo
     {
         Ok(())
     } else {
+        crate::record_auth_failure(s, &rate_key);
         Err(error(StatusCode::UNAUTHORIZED, "unauthorized"))
     }
 }

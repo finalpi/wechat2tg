@@ -13,6 +13,7 @@ pub fn escape_html(input: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
             _ => out.push(ch),
         }
     }
@@ -126,8 +127,115 @@ pub fn strip_blockquote_tags(html: &str) -> String {
     out
 }
 
+/// Strips `<tg-time ...>...</tg-time>` wrapper tags while keeping inner fallback text.
+pub fn strip_tg_time_tags(html: &str) -> String {
+    if !html.contains("<tg-time") {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0usize;
+    while i < html.len() {
+        if html[i..].starts_with("<tg-time")
+            && let Some(end) = html[i..].find('>')
+        {
+            i += end + 1;
+            continue;
+        }
+        if html[i..].starts_with("</tg-time>") {
+            i += "</tg-time>".len();
+            continue;
+        }
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Computes the visible UTF-16 code unit count of Telegram HTML (ignoring tags and decoding entities).
+pub fn visible_utf16_len(html: &str) -> usize {
+    let mut used = 0usize;
+    let mut rest = html;
+    while !rest.is_empty() {
+        if rest.starts_with('<')
+            && let Some(end) = find_tag_end(rest)
+        {
+            rest = &rest[end + 1..];
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        let (len, visible) = next_text_unit(rest, ch);
+        used += visible;
+        rest = &rest[len..];
+    }
+    used
+}
+
+fn find_tag_end(rest: &str) -> Option<usize> {
+    let mut quote = None;
+    rest.char_indices().find_map(|(i, c)| {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            if matches!(c, '\'' | '"') {
+                quote = Some(c);
+            } else if c == '>' {
+                return Some(i);
+            }
+        }
+        None
+    })
+}
+
+fn next_text_unit(rest: &str, ch: char) -> (usize, usize) {
+    let (mut len, mut visible) = (ch.len_utf8(), ch.len_utf16());
+    if ch == '&'
+        && let Some(idx) = rest.bytes().take(16).position(|c| c == b';')
+    {
+        let entity = &rest[1..idx];
+        let decoded = if let Some(hex) = entity
+            .strip_prefix("#x")
+            .or_else(|| entity.strip_prefix("#X"))
+        {
+            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+        } else if let Some(dec) = entity.strip_prefix('#') {
+            dec.parse().ok().and_then(char::from_u32)
+        } else if matches!(entity, "amp" | "gt" | "lt" | "quot" | "apos") {
+            Some(' ')
+        } else {
+            None
+        };
+        if let Some(value) = decoded {
+            len = idx + 1;
+            visible = value.len_utf16();
+        }
+    }
+    (len, visible)
+}
+
+fn is_void_html_tag(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
 /// Count the displayed UTF-16 units. Close/reopen formatting across message
-/// boundaries, never break a scalar, a quoted href, or an HTML entity.
+/// boundaries, never break a scalar, a quoted href, an HTML entity, or an
+/// atomic `<tg-emoji>` / `<tg-time>` span, and never emit closing tags for void elements.
 pub fn split_telegram_html(html: &str, max_chars: usize) -> Vec<String> {
     let mut result = Vec::new();
     let mut piece = String::new();
@@ -135,60 +243,66 @@ pub fn split_telegram_html(html: &str, max_chars: usize) -> Vec<String> {
     let mut used = 0;
     let mut rest = html;
     while !rest.is_empty() {
-        if rest.starts_with('<') {
-            let mut quote = None;
-            let end = rest.char_indices().find_map(|(i, c)| {
-                if quote == Some(c) {
-                    quote = None;
-                } else if quote.is_none() {
-                    if matches!(c, '\'' | '"') {
-                        quote = Some(c);
-                    } else if c == '>' {
-                        return Some(i);
+        if rest.starts_with('<')
+            && let Some(end) = find_tag_end(rest)
+        {
+            let tag = &rest[..=end];
+            let label = rest[1..end].trim();
+            let name = label
+                .trim_start_matches('/')
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('/');
+            let lower_name = name.to_ascii_lowercase();
+
+            // Treat `<tg-emoji ...>...</tg-emoji>` and `<tg-time ...>...</tg-time>` as indivisible atomic spans.
+            if !label.starts_with('/')
+                && !label.ends_with('/')
+                && matches!(lower_name.as_str(), "tg-emoji" | "tg-time")
+            {
+                let close_pat = format!("</{lower_name}>");
+                let tail_after_open = &rest[end + 1..];
+                if let Some(close_rel) = tail_after_open.to_ascii_lowercase().find(&close_pat) {
+                    let span_end = end + 1 + close_rel + close_pat.len();
+                    let span = &rest[..span_end];
+                    let inner = &tail_after_open[..close_rel];
+                    let visible = visible_utf16_len(inner).max(1);
+                    if used > 0 && used + visible > max_chars {
+                        for (tname, _) in tags.iter().rev() {
+                            piece.push_str("</");
+                            piece.push_str(tname);
+                            piece.push('>');
+                        }
+                        result.push(std::mem::take(&mut piece));
+                        for (_, open_tag) in &tags {
+                            piece.push_str(open_tag);
+                        }
+                        used = 0;
                     }
+                    piece.push_str(span);
+                    used += visible;
+                    rest = &rest[span_end..];
+                    continue;
                 }
-                None
-            });
-            if let Some(end) = end {
-                let tag = &rest[..=end];
-                let label = rest[1..end].trim();
-                let name = label
-                    .trim_start_matches('/')
-                    .split_ascii_whitespace()
-                    .next()
-                    .unwrap_or_default();
-                if label.starts_with('/') {
-                    if tags.last().is_some_and(|(open, _)| *open == name) {
-                        tags.pop();
-                    }
-                } else if !label.ends_with('/') && !name.is_empty() {
-                    tags.push((name, tag));
-                }
-                piece.push_str(tag);
-                rest = &rest[end + 1..];
-                continue;
             }
+
+            if label.starts_with('/') {
+                if tags
+                    .last()
+                    .is_some_and(|(open, _)| open.eq_ignore_ascii_case(name))
+                {
+                    tags.pop();
+                }
+            } else if !label.ends_with('/') && !name.is_empty() && !is_void_html_tag(name) {
+                tags.push((name, tag));
+            }
+            piece.push_str(tag);
+            rest = &rest[end + 1..];
+            continue;
         }
         let ch = rest.chars().next().unwrap();
-        let (mut len, mut visible) = (ch.len_utf8(), ch.len_utf16());
-        if ch == '&'
-            && let Some(idx) = rest.bytes().take(16).position(|c| c == b';')
-        {
-            let entity = &rest[1..idx];
-            let decoded = if let Some(hex) = entity.strip_prefix("#x") {
-                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-            } else if let Some(dec) = entity.strip_prefix('#') {
-                dec.parse().ok().and_then(char::from_u32)
-            } else if matches!(entity, "amp" | "gt" | "lt" | "quot" | "apos") {
-                Some(' ')
-            } else {
-                None
-            };
-            if let Some(value) = decoded {
-                len = idx + 1;
-                visible = value.len_utf16();
-            }
-        }
+        let (len, visible) = next_text_unit(rest, ch);
         if used > 0 && used + visible > max_chars {
             for (name, _) in tags.iter().rev() {
                 piece.push_str("</");
@@ -312,14 +426,51 @@ fn build_record_header(record: &ChatRecord) -> RecordHeader {
     }
 }
 
+fn format_record_time_html(unix_ts: Option<i64>, text: &str, format: &str) -> String {
+    let escaped = escape_html(text);
+    if let Some(ts) = unix_ts.filter(|&t| t > 0) {
+        format!("<tg-time unix=\"{ts}\" format=\"{format}\">{escaped}</tg-time>")
+    } else if format == "t" {
+        format!("<code>{escaped}</code>")
+    } else {
+        escaped
+    }
+}
+
+/// Attempts to render a forwarded WeChat chat record into Bot API 10.1+ Rich HTML.
+/// Returns `None` when the record exceeds 150 rows or 30,000 HTML characters so the caller
+/// cleanly falls back to un-truncated Compatibility HTML split across 4096-char messages
+/// (matching `v6:src/util/TelegramRecordMessage.ts:138-145`).
+pub fn try_render_record_rich_html(
+    record: &ChatRecord,
+    embedded_image_ids: &HashSet<String>,
+    forwarder_prefix: Option<&str>,
+) -> Option<String> {
+    const MAX_RICH_ROWS: usize = 150;
+    const MAX_RICH_CHARS: usize = 30_000;
+    if record.entries.len() > MAX_RICH_ROWS {
+        return None;
+    }
+    let html = render_record_rich_html_inner(record, embedded_image_ids, forwarder_prefix, false);
+    (html.len() <= MAX_RICH_CHARS).then_some(html)
+}
+
 /// Renders a forwarded WeChat chat record into official Telegram Bot API 10.1+ Rich HTML
 /// using Plan 3 (细线分栏风): `<h4>` title, `<footer>` metadata, `<hr/>` speaker dividers,
-/// color dots for multi-speaker chats, `<code>` timestamps, `<tg-collage>` for consecutive
-/// inline photos, and `<details>` collapse for long transcripts.
+/// `<tg-time>` timestamps, `<tg-collage>` for consecutive inline photos, and `<details>` collapse.
 pub fn render_record_rich_html(
     record: &ChatRecord,
     embedded_image_ids: &HashSet<String>,
     forwarder_prefix: Option<&str>,
+) -> String {
+    render_record_rich_html_inner(record, embedded_image_ids, forwarder_prefix, true)
+}
+
+fn render_record_rich_html_inner(
+    record: &ChatRecord,
+    embedded_image_ids: &HashSet<String>,
+    forwarder_prefix: Option<&str>,
+    allow_truncate: bool,
 ) -> String {
     let header = build_record_header(record);
     let mut blocks: Vec<String> = Vec::new();
@@ -379,7 +530,7 @@ pub fn render_record_rich_html(
     let mut truncated_rest = 0usize;
 
     for (idx, entry) in record.entries.iter().enumerate() {
-        if idx >= MAX_RICH_ROWS || rendered_chars >= MAX_RICH_CHARS {
+        if allow_truncate && (idx >= MAX_RICH_ROWS || rendered_chars >= MAX_RICH_CHARS) {
             truncated_rest = record.entries.len().saturating_sub(idx);
             break;
         }
@@ -397,7 +548,10 @@ pub fn render_record_rich_html(
             flush_photos(&mut pending_photos, &mut body_blocks);
             push_divider(&mut body_blocks);
             current_day = entry.day.clone();
-            body_blocks.push(format!("<footer>{}</footer>", escape_html(&entry.day)));
+            body_blocks.push(format!(
+                "<footer>{}</footer>",
+                format_record_time_html(entry.unix_ts, &entry.day, "d")
+            ));
         } else if turn_break {
             flush_lines(&mut pending_lines, &mut body_blocks);
             flush_photos(&mut pending_photos, &mut body_blocks);
@@ -411,14 +565,14 @@ pub fn render_record_rich_html(
             let name_html = format!("<b>{}</b>", escape_html(&entry.sender_name));
             if !entry.time.is_empty() {
                 pending_lines.push(format!(
-                    "{name_html}  <code>{}</code>",
-                    escape_html(&entry.time)
+                    "{name_html}  {}",
+                    format_record_time_html(entry.unix_ts, &entry.time, "t")
                 ));
             } else {
                 pending_lines.push(name_html);
             }
         } else if time_changed && !entry.time.is_empty() {
-            pending_lines.push(format!("<code>{}</code>", escape_html(&entry.time)));
+            pending_lines.push(format_record_time_html(entry.unix_ts, &entry.time, "t"));
         }
 
         let embedded_img = entry
@@ -470,6 +624,8 @@ pub fn render_record_rich_html(
 }
 
 /// Compatibility fallback renderer using standard Telegram HTML `<blockquote expandable>`.
+/// Renders ALL entries without truncation so long transcripts split cleanly across 4096-char
+/// messages instead of dropping messages (matching `v6:src/util/TelegramRecordMessage.ts`).
 pub fn render_record_compat_html(record: &ChatRecord) -> String {
     let header = build_record_header(record);
     if record.entries.is_empty() {
@@ -492,17 +648,7 @@ pub fn render_record_compat_html(record: &ChatRecord) -> String {
     let mut prev_speaker_name = String::new();
     let mut just_inserted_day = false;
 
-    const MAX_RICH_ROWS: usize = 150;
-    const MAX_RICH_CHARS: usize = 30_000;
-    let mut rendered_chars = 0usize;
-    let mut truncated_rest = 0usize;
-
     for (idx, entry) in record.entries.iter().enumerate() {
-        if idx >= MAX_RICH_ROWS || rendered_chars >= MAX_RICH_CHARS {
-            truncated_rest = record.entries.len().saturating_sub(idx);
-            break;
-        }
-        rendered_chars += entry.body_html.len() + entry.sender_name.len() + 32;
         let same_day = !entry.day.is_empty() && idx > 0 && entry.day == prev_day;
         let same_turn = !entry.sender_key.is_empty()
             && same_day
@@ -515,7 +661,10 @@ pub fn render_record_compat_html(record: &ChatRecord) -> String {
             if idx > 0 {
                 lines.push(String::new());
             }
-            lines.push(format!("<i>── {} ──</i>", escape_html(&entry.day)));
+            lines.push(format!(
+                "<i>── {} ──</i>",
+                format_record_time_html(entry.unix_ts, &entry.day, "d")
+            ));
             last_shown_day = entry.day.clone();
             just_inserted_day = true;
         }
@@ -527,12 +676,15 @@ pub fn render_record_compat_html(record: &ChatRecord) -> String {
             let speaker_line = if !entry.sender_name.is_empty() {
                 let name = format!("<b>{}</b>", escape_html(&entry.sender_name));
                 if !entry.time.is_empty() {
-                    format!("{name}  <code>{}</code>", escape_html(&entry.time))
+                    format!(
+                        "{name}  {}",
+                        format_record_time_html(entry.unix_ts, &entry.time, "t")
+                    )
                 } else {
                     name
                 }
             } else if !entry.time.is_empty() {
-                format!("<code>{}</code>", escape_html(&entry.time))
+                format_record_time_html(entry.unix_ts, &entry.time, "t")
             } else {
                 String::new()
             };
@@ -541,7 +693,7 @@ pub fn render_record_compat_html(record: &ChatRecord) -> String {
             }
             lines.push(entry.body_html.clone());
         } else if time_changed {
-            lines.push(format!("<code>{}</code>", escape_html(&entry.time)));
+            lines.push(format_record_time_html(entry.unix_ts, &entry.time, "t"));
             lines.push(entry.body_html.clone());
         } else {
             lines.push(entry.body_html.clone());
@@ -552,10 +704,6 @@ pub fn render_record_compat_html(record: &ChatRecord) -> String {
         prev_time = entry.time.clone();
         prev_speaker_key = entry.sender_key.clone();
         prev_speaker_name = entry.sender_name.clone();
-    }
-
-    if truncated_rest > 0 {
-        lines.push(format!("<i>… 其余 {truncated_rest} 条已省略</i>"));
     }
 
     let inner = strip_blockquote_tags(&lines.join("\n"));
@@ -734,6 +882,7 @@ mod tests {
             sender_name: sender.to_string(),
             day: day.to_string(),
             time: time.to_string(),
+            unix_ts: None,
             body_html: escape_html(body),
             image_id: None,
             is_image_only: false,

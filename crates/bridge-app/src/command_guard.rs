@@ -114,7 +114,10 @@ impl Bridge {
                 link.created_at,
             )
             .await?;
-        let marked = self.tg.mark_revoked(m.chat.id, link.tg_message_id).await;
+        let marked = self
+            .tg
+            .mark_revoked_in_topic(m.chat.id, m.message_thread_id, link.tg_message_id, None)
+            .await;
         self.store.complete_send(&request, "revoked").await?;
         if let Some(id) = self
             .store

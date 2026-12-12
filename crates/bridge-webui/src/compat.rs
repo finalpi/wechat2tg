@@ -501,7 +501,8 @@ pub(crate) fn patch_environment(
         }
         env.insert(key.into(), value);
     }
-    // Cross-field validation: proxy completeness and CALLBACK_PORT != WEBUI_PORT.
+    // Cross-field validation: require host+port only when PROXY_PROTOCOL is non-empty
+    // (allowing users to disable proxy by clearing PROXY_PROTOCOL, matching `v6:server.ts:186-205`).
     let eff = |k: &str| {
         read_env(k)
             .or_else(|| env.get(k).cloned())
@@ -510,8 +511,7 @@ pub(crate) fn patch_environment(
     let p_proto = eff("PROXY_PROTOCOL");
     let p_host = eff("PROXY_HOST");
     let p_port = eff("PROXY_PORT");
-    let proxy_any = !p_proto.is_empty() || !p_host.is_empty() || !p_port.is_empty();
-    if proxy_any && (p_proto.is_empty() || p_host.is_empty() || p_port.is_empty()) {
+    if !p_proto.is_empty() && (p_host.is_empty() || p_port.is_empty()) {
         return Err("proxyIncomplete");
     }
     let cb_port = eff("CALLBACK_PORT").parse::<u16>().unwrap_or(8056);

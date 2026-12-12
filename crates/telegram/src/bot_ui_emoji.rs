@@ -75,13 +75,17 @@ pub fn strip_bot_ui_emojis(input: &str) -> String {
         out.push(ch);
         i += 1;
     }
-    // Trim trailing spaces before newlines or at end
-    out.lines()
+    // Trim trailing spaces per line while preserving intentional leading/trailing blank lines.
+    let had_trailing_nl = out.ends_with('\n');
+    let mut joined = out
+        .lines()
         .map(str::trim_end)
         .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
+        .join("\n");
+    if had_trailing_nl && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }
 
 /// Formats an inline button label according to the live `botUiEmoji` toggle,
@@ -117,7 +121,12 @@ fn is_entity_name_callback(data: &str) -> bool {
     {
         return true;
     }
-    if data.starts_with("bl:v:") || data.starts_with("bl:p:") || data.starts_with("bl:rm:") {
+    if data.starts_with("bl:v:")
+        || data.starts_with("bl:addpick:")
+        || data.starts_with("bl:rm:")
+        || data.starts_with("bl:d:")
+        || data.starts_with("bl:n:")
+    {
         return true;
     }
     if let Some(rest) = data
@@ -140,8 +149,11 @@ fn is_regional_indicator(ch: char) -> bool {
 }
 
 fn is_ui_emoji_char(ch: char) -> bool {
-    // Keep ✓ (U+2713) intentionally for multi-select checkmarks.
-    if ch == '\u{2713}' {
+    // Keep non-emoji Unicode symbols (`✓`, `✕`, `★`, `☆`, `♪`, `♫`) intact (`v6:BotUiEmoji.ts`).
+    if matches!(
+        ch,
+        '\u{2713}' | '\u{2715}' | '\u{2605}' | '\u{2606}' | '\u{266A}' | '\u{266B}'
+    ) {
         return false;
     }
     let cp = ch as u32;

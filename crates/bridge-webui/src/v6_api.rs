@@ -148,8 +148,13 @@ struct TelegramAuthBody {
 
 async fn handle_auth_telegram(
     State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
     Json(body): Json<TelegramAuthBody>,
 ) -> Response {
+    let rate_key = match crate::check_origin_and_rate_limit(&state, &headers) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
     let Some(port) = &state.telegram else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -174,8 +179,8 @@ async fn handle_auth_telegram(
         return error(StatusCode::SERVICE_UNAVAILABLE, "miniAppUnavailable");
     }
     let init_data = body.init_data.unwrap_or_default();
-    match port.verify_mini_app_init_data(&init_data).await {
-        Ok(true) => {
+    match port.verify_mini_app_init_data_detailed(&init_data).await {
+        Ok(crate::MiniAppAuthVerdict::Authorized) => {
             if owner != port.mini_app_owner_id() {
                 return error(StatusCode::FORBIDDEN, "miniAppForbidden");
             }
@@ -187,11 +192,18 @@ async fn handle_auth_telegram(
             }))
             .into_response()
         }
-        Ok(false) => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "miniAppUnauthorized" })),
-        )
-            .into_response(),
+        Ok(crate::MiniAppAuthVerdict::Forbidden) => {
+            crate::record_auth_failure(&state, &rate_key);
+            error(StatusCode::FORBIDDEN, "miniAppForbidden")
+        }
+        Ok(crate::MiniAppAuthVerdict::Unauthorized) => {
+            crate::record_auth_failure(&state, &rate_key);
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "miniAppUnauthorized" })),
+            )
+                .into_response()
+        }
         Err(e) => internal_err(e),
     }
 }
@@ -518,8 +530,27 @@ pub(crate) async fn handle_v6_contacts(
             Some((wxid.to_string(), st))
         })
         .collect();
+    let cached_avatar_urls = state.avatar_urls.read().await;
+    let binding_avatars: std::collections::HashSet<String> = state
+        .store
+        .list_bindings()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| !b.avatar_hash.trim().is_empty())
+        .map(|b| b.wxid)
+        .collect();
     let mut all: Vec<Value> = Vec::with_capacity(convs.len());
-    let mut counts: HashMap<&'static str, usize> = HashMap::new();
+    // Initialize all 6 category keys to 0 and track pre-kind `total` (matching `v6:contact-directory.ts:48,62`).
+    let mut counts: HashMap<&'static str, usize> = HashMap::from([
+        ("person", 0),
+        ("group", 0),
+        ("official", 0),
+        ("service", 0),
+        ("enterprise", 0),
+        ("unknown", 0),
+    ]);
+    let mut pre_kind_total = 0usize;
 
     for c in convs {
         let is_group = c.wxid.ends_with("@chatroom") || c.wxid.ends_with("@im.chatroom");
@@ -561,6 +592,7 @@ pub(crate) async fn handle_v6_contacts(
         }
 
         *counts.entry(category).or_insert(0) += 1;
+        pre_kind_total += 1;
 
         let kind_ok = match kind_filter {
             "all" | "" | "recent" => true,
@@ -576,6 +608,9 @@ pub(crate) async fn handle_v6_contacts(
             continue;
         }
 
+        let has_avatar = avatar_set.contains(&c.wxid)
+            || cached_avatar_urls.contains_key(&c.wxid)
+            || binding_avatars.contains(&c.wxid);
         let initial = bridge_core::contact_index_letter(&name);
         all.push(json!({
             "indexLetter": initial,
@@ -584,7 +619,7 @@ pub(crate) async fn handle_v6_contacts(
             "nickname": nickname,
             "kind": if is_group { "group" } else { "contact" },
             "category": category,
-            "hasAvatar": avatar_set.contains(&c.wxid),
+            "hasAvatar": has_avatar,
             "lastActivity": c.last_timestamp,
             "lastSequence": c.last_message_id,
             "lastBody": c.last_body,
@@ -592,6 +627,7 @@ pub(crate) async fn handle_v6_contacts(
             "unsyncedCount": unsynced.get(&c.wxid).copied().unwrap_or_default(),
         }));
     }
+    drop(cached_avatar_urls);
 
     if q.order.as_deref() == Some("letter") {
         all.sort_by(|a, b| {
@@ -607,9 +643,9 @@ pub(crate) async fn handle_v6_contacts(
             key(a).cmp(&key(b))
         });
     }
-    let total = all.len();
+    let filtered_total = all.len();
     let page: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
-    let has_more = offset.saturating_add(page.len()) < total;
+    let has_more = offset.saturating_add(page.len()) < filtered_total;
 
     Json(json!({
         "contacts": page,
@@ -617,7 +653,7 @@ pub(crate) async fn handle_v6_contacts(
         "offset": offset.saturating_add(page.len()),
         "directoryAvailable": true,
         "counts": counts,
-        "total": total,
+        "total": pre_kind_total,
         "countsScope": "cached",
     }))
     .into_response()
@@ -1560,9 +1596,11 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
     {
         return error(StatusCode::BAD_REQUEST, "invalidMessageCombination");
     }
+    let is_room_target =
+        req.wx_id.ends_with("@chatroom") || req.wx_id.ends_with("@im.chatroom");
     if !at_csv.is_empty()
         && (quoting
-            || !req.wx_id.ends_with("@chatroom")
+            || !is_room_target
             || req.mentions.as_ref().is_some_and(|m| {
                 (m.all && !m.member_ids.is_empty())
                     || m.member_ids.len() > 20
@@ -1583,10 +1621,10 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
         let Ok(Some(target)) = state.store.get_inbox_message(rid).await else {
             return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
         };
-        if target.wxid != req.wx_id
-            || target.hidden != 0
-            || target.revoke_status.as_deref() == Some("revoked")
-        {
+        if target.wxid != req.wx_id {
+            return error(StatusCode::BAD_REQUEST, "quoteWrongConversation");
+        }
+        if target.hidden != 0 || target.revoke_status.as_deref() == Some("revoked") {
             return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
         }
         quote_msg_type = match target.msg_type.as_deref() {
@@ -1596,13 +1634,37 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
             Some("emoji" | "sticker") => 47,
             Some("location") => 48,
             Some("contact") => 42,
-            Some("file" | "audio" | "link" | "quote" | "chat_histroy" | "red_packet" | "transfer" | "solitaire") => 49,
+            Some(
+                "file" | "audio" | "link" | "quote" | "chat_histroy" | "red_packet" | "transfer"
+                | "solitaire",
+            ) => 49,
             _ => 1,
         };
         quote_msg_id = target.remote_id;
         quote_name = target.sender_name;
-        quote_sender = target.sender_id;
-        quote_content = Some(target.body);
+        quote_sender = target.sender_id.filter(|s| !s.trim().is_empty());
+        if is_room_target
+            && quote_sender
+                .as_deref()
+                .is_none_or(|s| s.ends_with("@chatroom") || s.ends_with("@im.chatroom"))
+        {
+            if target.direction == "outgoing" {
+                quote_sender = Some(session.wxid.clone());
+            } else {
+                return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
+            }
+        }
+        // Preserve raw WeChat XML (`source.Content`/`source.xml`, stripping `senderId:\n`) for
+        // non-text quotes so WeChat renders native thumbnails/cards (`v6:src/webui/quotes.ts:6-26`).
+        let raw_refer = if quote_msg_type != 1 {
+            extract_source_xml(target.source.as_deref()).map(|s| {
+                let (_, rest) = bridge_core::split_group_sender(&target.wxid, &s);
+                rest.to_string()
+            })
+        } else {
+            None
+        };
+        quote_content = Some(raw_refer.unwrap_or(target.body));
     }
     if quoting
         && quote_msg_id
@@ -1814,18 +1876,33 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
             .await
     };
 
-    let receipt = match receipt {
-        Ok(r) => r,
-        Err(_) => {
-            tracing::warn!("Pad submission returned no confirmed receipt, leaving status unknown");
-            wechat_pad::types::SendReceipt::default()
+    let (receipt, clearly_rejected) = match receipt {
+        Ok(r) => (r, false),
+        Err(ref e) => {
+            let em = e.to_string().to_ascii_lowercase();
+            let uncertain = em.contains("timeout")
+                || em.contains("timed out")
+                || em.contains("connect")
+                || em.contains("connection")
+                || em.contains("eof")
+                || em.contains("500")
+                || em.contains("502")
+                || em.contains("503")
+                || em.contains("504");
+            let rejected = !uncertain && em.contains("failed (");
+            tracing::warn!(
+                error = %e,
+                rejected,
+                "Pad submission returned no confirmed receipt"
+            );
+            (wechat_pad::types::SendReceipt::default(), rejected)
         }
     };
     let confirmed = receipt.new_msg_id.parse::<u64>().is_ok_and(|n| n != 0);
 
     let self_name = if !session.nickname.trim().is_empty() {
         session.nickname.clone()
-    } else if req.wx_id.trim().ends_with("@chatroom")
+    } else if is_room_target
         && let Ok(Some(member)) = state
             .store
             .get_room_member(req.wx_id.trim(), &session.wxid)
@@ -1891,7 +1968,14 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
         body: sent_body,
         direction: "outgoing".into(),
         msg_type: Some(sent_msg_type),
-        status: if confirmed { "submitted" } else { "unknown" }.into(),
+        status: if confirmed {
+            "submitted"
+        } else if clearly_rejected {
+            "failed"
+        } else {
+            "unknown"
+        }
+        .into(),
         timestamp: ts_sec,
         attachment_id,
         telegram_status: Some(if confirmed && state.telegram.is_some() {
@@ -2071,7 +2155,10 @@ async fn handle_message_revoke(
                 && let Ok(Some(link)) = state.store.find_link_by_wx_msg_id(&remote_id).await
                 && link.wx_conversation_id == msg.wxid
             {
-                match port.mark_revoked(link.tg_chat_id, link.tg_message_id).await {
+                match port
+                    .mark_revoked_in_topic(link.tg_chat_id, link.tg_topic_id, link.tg_message_id)
+                    .await
+                {
                     Ok(true) => "synced",
                     Ok(false) => "skipped",
                     Err(_) => "failed",
@@ -2208,12 +2295,29 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
         Err(e) => return internal_err(e),
         _ => {}
     }
-    let Ok(Some(binding)) = state.store.get_binding_by_wxid(&msg.wxid).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "automaticGroupCreationDisabled" })),
-        )
-            .into_response();
+    let binding = match state.store.get_binding_by_wxid(&msg.wxid).await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            let auto_create = crate::v6_setting(state.store.as_ref(), "AUTO_CREATE_GROUPS")
+                .await
+                .ok()
+                .flatten()
+                .map(|v| !v.trim().eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            if auto_create
+                && let Some(port) = &state.telegram
+                && let Ok(Some(created)) = port.ensure_binding_for_wxid(&msg.wxid).await
+            {
+                created
+            } else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "automaticGroupCreationDisabled" })),
+                )
+                    .into_response();
+            }
+        }
+        Err(e) => return internal_err(e),
     };
     if msg.hidden == 0 && msg.revoke_status.as_deref() == Some("revoked") {
         let mut msg = msg;
@@ -2226,7 +2330,10 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
             && link.tg_chat_id == binding.tg_chat_id
             && link.tg_topic_id == binding.tg_topic_id
         {
-            match tg.mark_revoked(link.tg_chat_id, link.tg_message_id).await {
+            match tg
+                .mark_revoked_in_topic(link.tg_chat_id, link.tg_topic_id, link.tg_message_id)
+                .await
+            {
                 Ok(true) => "synced",
                 Ok(false) => "skipped",
                 Err(_) => "failed",
@@ -2264,11 +2371,52 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
     } else {
         msg.body.clone()
     };
-    let html = format!(
-        "<b>{}</b>\n{}",
-        bridge_core::escape_html(sender),
-        bridge_core::escape_html(&body_text)
-    );
+    // Render using configured `v6` message templates (`MESSAGE_DISPLAY` + group header template).
+    let env_map = crate::v6_environment(state.store.as_ref())
+        .await
+        .unwrap_or_default();
+    let tpl_val = |key: &str, default: &str| {
+        crate::compat::read_env(key)
+            .or_else(|| env_map.get(key).cloned())
+            .unwrap_or_else(|| default.to_string())
+    };
+    let is_room_wx = msg.wxid.ends_with("@chatroom") || msg.wxid.ends_with("@im.chatroom");
+    let is_official_wx = msg.wxid.starts_with("gh_");
+    let group_tpl = if is_room_wx {
+        tpl_val("ROOM_MESSAGE_GROUP", "<i>#[alias]</i> #[[name]]")
+    } else if is_official_wx {
+        tpl_val("OFFICIAL_MESSAGE_GROUP", "")
+    } else {
+        tpl_val("CONTACT_MESSAGE_GROUP", "")
+    };
+    let display_tpl = tpl_val("MESSAGE_DISPLAY", "#[identity]\n#[body]");
+    let escaped_sender = bridge_core::escape_html(sender);
+    let escaped_body = bridge_core::escape_html(&body_text);
+    let identity = if group_tpl.trim().is_empty() {
+        if msg.direction == "outgoing" {
+            format!(
+                "<a href=\"{}\">{escaped_sender}</a>",
+                bridge_core::SENDER_LINK_URL
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        group_tpl
+            .replace("#[[name]]", &escaped_sender)
+            .replace("#[name]", &escaped_sender)
+            .replace("#[alias]", "")
+            .replace("<i></i>", "")
+            .trim()
+            .to_string()
+    };
+    let html = if identity.is_empty() {
+        escaped_body.clone()
+    } else {
+        display_tpl
+            .replace("#[identity]", &identity)
+            .replace("#[body]", &escaped_body)
+    };
     let mut resolved_att = msg.attachment_id.clone();
     if resolved_att.is_none()
         && matches!(
@@ -2308,6 +2456,22 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
                 data_b64,
                 buttons: Vec::new(),
             },
+            Some("emoji" | "sticker") => {
+                if bytes.starts_with(b"GIF8") || file_name.to_ascii_lowercase().ends_with(".gif") {
+                    Payload::Animation {
+                        caption_html,
+                        file_name,
+                        data_b64,
+                    }
+                } else {
+                    Payload::Photo {
+                        caption_html,
+                        file_name,
+                        data_b64,
+                        buttons: Vec::new(),
+                    }
+                }
+            }
             Some("video") => Payload::Video {
                 caption_html,
                 file_name,
@@ -2338,6 +2502,52 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
         Some("image" | "voice" | "video" | "file" | "audio" | "sticker" | "emoji")
     ) {
         return error(StatusCode::NOT_FOUND, "mediaMissing");
+    } else if msg.msg_type.as_deref() == Some("location")
+        && let Some(xml) = extract_source_xml(msg.source.as_deref())
+        && let Some(loc) = bridge_core::parse_location_xml(&xml)
+    {
+        Payload::Venue {
+            latitude: loc.wgs84_lat,
+            longitude: loc.wgs84_lon,
+            title: if loc.poi_name.is_empty() {
+                "位置".into()
+            } else {
+                loc.poi_name
+            },
+            address: loc.label,
+            buttons: Vec::new(),
+        }
+    } else if msg.msg_type.as_deref() == Some("chat_histroy")
+        && let Some(xml) = extract_source_xml(msg.source.as_deref())
+        && let Some(app) = bridge_core::parse_app_msg(&xml)
+        && !app.record_item.trim().is_empty()
+    {
+        let rec = bridge_core::parse_chat_record(&app.record_item);
+        let compat_html = bridge_core::render_record_compat_html(&rec);
+        if let Some(rich_html) = bridge_core::try_render_record_rich_html(
+            &rec,
+            &std::collections::HashSet::new(),
+            if identity.is_empty() {
+                None
+            } else {
+                Some(identity.as_str())
+            },
+        ) {
+            Payload::RichRecord {
+                buttons: Vec::new(),
+                fallback_buttons: Vec::new(),
+                rich_html,
+                compat_html,
+                inline_photos: Vec::new(),
+            }
+        } else {
+            Payload::HtmlText {
+                html: compat_html,
+                buttons: Vec::new(),
+                enable_link_preview: false,
+                raw_wechat_content: true,
+            }
+        }
     } else {
         Payload::HtmlText {
             html,
@@ -2439,19 +2649,25 @@ fn map_group_or_friend_err(e: anyhow::Error) -> Response {
     if msg.contains("仅群主或群管理员") || msg.contains("管理员") {
         return error(StatusCode::FORBIDDEN, "notRoomAdmin");
     }
-    if msg.contains("超过 40") || msg.contains("最多") {
+    if msg.contains("最多允许") && msg.contains("字符") {
+        return error(StatusCode::BAD_REQUEST, "tooLong");
+    }
+    if msg.contains("超过 40") || msg.contains("最多邀请") {
         return error(StatusCode::BAD_REQUEST, "tooManyMembers");
+    }
+    if msg.contains("需选择") && msg.contains("位好友") {
+        return error(StatusCode::BAD_REQUEST, "tooFewMembers");
     }
     if msg.contains("至少") {
         return error(StatusCode::BAD_REQUEST, "tooFewMembers");
     }
     if msg.contains("群名必须") || msg.contains("1 至 64") {
-        return error(StatusCode::BAD_REQUEST, "emptyName");
+        return error(StatusCode::BAD_REQUEST, "tooLong");
     }
-    if msg.contains("不支持的群聊") {
+    if msg.contains("不支持的群聊") || msg.contains("不支持该群类型") {
         return error(StatusCode::BAD_REQUEST, "invalidRoom");
     }
-    if msg.contains("成员") {
+    if msg.contains("不支持的联系人 ID") || msg.contains("成员") {
         return error(StatusCode::BAD_REQUEST, "invalidMember");
     }
     internal_err(e)
@@ -2833,7 +3049,25 @@ fn config_revision(
     cfg: &bridge_core::BotRuntimeConfig,
     settings: &BTreeMap<String, String>,
 ) -> String {
-    fingerprint(&json!([cfg, settings]))
+    // Hash only form-managed fields (exclude runtime `chat_id`, `bot_id`, `onboarding_completed`)
+    // so background state updates never trigger spurious 409 conflicts (`v6:server.ts:447`).
+    let form_cfg = json!({
+        "selfMessage": cfg.self_message,
+        "receivePublicAccount": cfg.receive_public_account,
+        "onlyReceiveOfficialNotify": cfg.only_receive_official_notify,
+        "emojiPicture": cfg.emoji_picture,
+        "aiContextLimit": cfg.ai_context_limit,
+        "botUiEmoji": cfg.bot_ui_emoji,
+        "collapseConsecutiveSender": cfg.collapse_consecutive_sender,
+        "syncWechat": cfg.sync_wechat,
+        "deleteAvatarNotices": cfg.delete_avatar_notices,
+        "deleteTitleNotices": cfg.delete_title_notices,
+        "autoTranscript": cfg.auto_transcript,
+        "autoArchive": cfg.auto_archive,
+        "language": cfg.language,
+        "forumTopicsMode": cfg.forum_topics_mode,
+    });
+    fingerprint(&json!([form_cfg, settings]))
 }
 async fn handle_v6_config_get(
     State(state): State<Arc<WebUiState>>,
@@ -2844,6 +3078,12 @@ async fn handle_v6_config_get(
         return resp;
     }
     let _guard = state.config_write.lock().await;
+    if let Ok(env_now) = crate::v6_environment(state.store.as_ref()).await {
+        let mut base = state.startup_env.write().await;
+        if base.is_none() {
+            *base = Some(env_now);
+        }
+    }
     let restart_req = state
         .restart_required
         .load(std::sync::atomic::Ordering::Relaxed);
@@ -2988,6 +3228,12 @@ async fn handle_v6_config_patch(
         Err(e) => return internal_err(e),
     };
     let old_env = env.clone();
+    {
+        let mut base = state.startup_env.write().await;
+        if base.is_none() {
+            *base = Some(old_env.clone());
+        }
+    }
     if let Some(revision) = body.get("revision")
         && revision != &config_revision(&cfg, &env)
     {
@@ -3045,6 +3291,7 @@ async fn handle_v6_config_patch(
         }
         restart = match crate::compat::patch_environment(&mut env, map) {
             Ok(v) => v,
+            Err("envOverridden") => return error(StatusCode::CONFLICT, "envOverridden"),
             Err(msg) => return error(StatusCode::BAD_REQUEST, msg),
         };
         if let Some(v) = map.get("selfMessage").and_then(Value::as_bool) {
@@ -3111,14 +3358,34 @@ async fn handle_v6_config_patch(
     if let Err(e) = state.store.save_v6_bot_config(&cfg).await {
         return internal_err(e);
     }
-    if restart {
-        state
-            .restart_required
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    let any_restart = state
+    // Dynamically compute `restartRequired` by comparing restart-sensitive keys against startup baseline.
+    let dynamic_restart = {
+        let base_guard = state.startup_env.read().await;
+        if let Some(base) = base_guard.as_ref() {
+            let live_keys = [
+                "AI_API_KEY",
+                "AI_API_URL",
+                "AI_MODEL",
+                "OPEN_API_KEY",
+                "VOICE_TRANSCRIPT_PROVIDER",
+                "TENCENT_SECRET_ID",
+                "TENCENT_SECRET_KEY",
+            ];
+            let all_keys: std::collections::BTreeSet<&String> =
+                base.keys().chain(env.keys()).collect();
+            all_keys.into_iter().any(|k| {
+                !live_keys.contains(&k.as_str())
+                    && !TEMPLATES.iter().any(|(tk, _, _)| *tk == k.as_str())
+                    && base.get(k) != env.get(k)
+            })
+        } else {
+            restart
+        }
+    };
+    state
         .restart_required
-        .load(std::sync::atomic::Ordering::Relaxed);
+        .store(dynamic_restart, std::sync::atomic::Ordering::Relaxed);
+    let any_restart = dynamic_restart;
     if let Some(port) = &state.telegram {
         port.on_bot_config_updated(&cfg).await;
     }
@@ -3424,6 +3691,7 @@ async fn read_media_meta(state: &WebUiState, att_id: &str) -> Option<Value> {
 }
 
 fn detect_mime_and_ext(bytes: &[u8], hint_name: Option<&str>) -> (&'static str, &'static str) {
+    let hint_lower = hint_name.map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     if bytes.starts_with(b"\xFF\xD8\xFF") {
         return ("image/jpeg", "jpg");
     }
@@ -3436,15 +3704,41 @@ fn detect_mime_and_ext(bytes: &[u8], hint_name: Option<&str>) -> (&'static str, 
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return ("image/webp", "webp");
     }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return ("audio/wav", "wav");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return ("audio/flac", "flac");
+    }
+    if bytes.starts_with(b"\x1A\x45\xDF\xA3") {
+        if hint_lower.ends_with(".webm") {
+            return ("audio/webm", "webm");
+        }
+        return ("audio/webm", "webm");
+    }
     if bytes.starts_with(b"OggS") {
         return ("audio/ogg", "ogg");
     }
-    if bytes.starts_with(b"ID3")
-        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
-    {
+    if bytes.starts_with(b"ID3") {
+        return ("audio/mpeg", "mp3");
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xF0) == 0xF0 {
+        if hint_lower.ends_with(".aac") {
+            return ("audio/aac", "aac");
+        }
+        if (bytes[1] & 0x06) == 0 {
+            return ("audio/aac", "aac");
+        }
+        return ("audio/mpeg", "mp3");
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0 {
         return ("audio/mpeg", "mp3");
     }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"M4A " || brand == b"M4B " || hint_lower.ends_with(".m4a") {
+            return ("audio/mp4", "m4a");
+        }
         return ("video/mp4", "mp4");
     }
     if bytes.starts_with(b"%PDF-") {
@@ -3453,33 +3747,48 @@ fn detect_mime_and_ext(bytes: &[u8], hint_name: Option<&str>) -> (&'static str, 
     if bytes.starts_with(b"PK\x03\x04") {
         return ("application/zip", "zip");
     }
-    if let Some(name) = hint_name {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+    if !hint_lower.is_empty() {
+        if hint_lower.ends_with(".jpg") || hint_lower.ends_with(".jpeg") {
             return ("image/jpeg", "jpg");
         }
-        if lower.ends_with(".png") {
+        if hint_lower.ends_with(".png") {
             return ("image/png", "png");
         }
-        if lower.ends_with(".gif") {
+        if hint_lower.ends_with(".gif") {
             return ("image/gif", "gif");
         }
-        if lower.ends_with(".webp") {
+        if hint_lower.ends_with(".webp") {
             return ("image/webp", "webp");
         }
-        if lower.ends_with(".mp4") {
+        if hint_lower.ends_with(".mp4") {
             return ("video/mp4", "mp4");
         }
-        if lower.ends_with(".ogg") || lower.ends_with(".oga") {
+        if hint_lower.ends_with(".m4a") {
+            return ("audio/mp4", "m4a");
+        }
+        if hint_lower.ends_with(".webm") {
+            return ("audio/webm", "webm");
+        }
+        if hint_lower.ends_with(".wav") {
+            return ("audio/wav", "wav");
+        }
+        if hint_lower.ends_with(".aac") {
+            return ("audio/aac", "aac");
+        }
+        if hint_lower.ends_with(".flac") {
+            return ("audio/flac", "flac");
+        }
+        if hint_lower.ends_with(".ogg") || hint_lower.ends_with(".oga") {
             return ("audio/ogg", "ogg");
         }
-        if lower.ends_with(".mp3") {
+        if hint_lower.ends_with(".mp3") {
             return ("audio/mpeg", "mp3");
         }
-        if lower.ends_with(".pdf") {
+        if hint_lower.ends_with(".pdf") {
             return ("application/pdf", "pdf");
         }
-        if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".log") {
+        if hint_lower.ends_with(".txt") || hint_lower.ends_with(".md") || hint_lower.ends_with(".log")
+        {
             return ("text/plain; charset=utf-8", "txt");
         }
     }
@@ -4018,13 +4327,6 @@ async fn handle_media_transcript(
     if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
         return resp;
     }
-    let Ok(Some(session)) = state.store.get_session().await else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "wechatOffline" })),
-        )
-            .into_response();
-    };
     let Ok(Some(msg)) = state.store.get_inbox_message(msg_id).await else {
         return (
             StatusCode::NOT_FOUND,
@@ -4065,10 +4367,17 @@ async fn handle_media_transcript(
             .into_response();
     };
 
-    let safe_key: String = format!("tr-{msg_id}-{}-{}", path.replace(".", "_"), att.id)
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .collect();
+    // Deterministic UUID-shaped ID (`[a-f0-9-]{36}`) compatible with `scripts/wechat-mcp.cjs:63`
+    // and checked BEFORE the WeChat offline guard so cached attachments still open offline.
+    let digest_hex = fingerprint(&json!(["transcript", msg_id, path, &att.id]));
+    let safe_key = format!(
+        "{}-{}-{}-{}-{}",
+        &digest_hex[0..8],
+        &digest_hex[8..12],
+        &digest_hex[12..16],
+        &digest_hex[16..20],
+        &digest_hex[20..32]
+    );
     if let Some(existing) = resolve_media_file(&safe_key)
         && let Ok(bytes) = tokio::fs::read(&existing).await
         && !bytes.is_empty()
@@ -4083,6 +4392,14 @@ async fn handle_media_transcript(
         }))
         .into_response();
     }
+
+    let Ok(Some(session)) = state.store.get_session().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
+    };
 
     let data_type = match att.kind.as_str() {
         "image" => 2,
@@ -4245,6 +4562,14 @@ async fn handle_red_packet_info(
         }))
         .into_response();
     };
+    if !red_packet_owned_by_account(msg.source.as_deref(), &session.wxid) {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": "redPacketUnavailable",
+        }))
+        .into_response();
+    }
     if !rp.send_id.is_empty()
         && let Ok(Some(saved)) = state
             .store
@@ -4263,18 +4588,46 @@ async fn handle_red_packet_info(
         .into_response();
     }
     let token = uuid::Uuid::new_v4().simple().to_string();
-    let expires_at = Utc::now().timestamp() + 120;
-    state
-        .red_packet_confirmations
-        .write()
-        .await
-        .insert(id, (token.clone(), expires_at));
+    let now = Utc::now().timestamp();
+    let expires_at = now + 120;
+    {
+        let mut map = state.red_packet_confirmations.write().await;
+        map.retain(|_, (_, _, exp)| *exp >= now);
+        if map.len() > 2048 {
+            map.clear();
+        }
+        map.insert(token.clone(), (id, session.wxid.clone(), expires_at));
+    }
     Json(json!({
         "state": "ready",
         "canOpen": true,
         "confirmation": token,
     }))
     .into_response()
+}
+
+fn red_packet_owned_by_account(source: Option<&str>, self_wxid: &str) -> bool {
+    let Some(raw) = source else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return true;
+    };
+    let extract = |k: &str| {
+        val.get(k)
+            .and_then(|v| {
+                v.as_str()
+                    .or_else(|| v.get("string").and_then(Value::as_str))
+            })
+            .unwrap_or("")
+            .trim()
+    };
+    let from = extract("FromUserName");
+    let to = extract("ToUserName");
+    if from.is_empty() && to.is_empty() {
+        return true;
+    }
+    from == self_wxid || to == self_wxid
 }
 
 #[derive(Debug, Deserialize)]
@@ -4302,10 +4655,20 @@ async fn handle_red_packet_open(
         )
             .into_response();
     }
+    let Ok(Some(session)) = state.store.get_session().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "wechatOffline" })),
+        )
+            .into_response();
+    };
     let now = Utc::now().timestamp();
     let valid = {
         let mut map = state.red_packet_confirmations.write().await;
-        matches!(map.remove(&id), Some((expected, exp)) if expected == body.confirmation && now <= exp)
+        matches!(
+            map.remove(body.confirmation.trim()),
+            Some((msg_id, acct, exp)) if msg_id == id && acct == session.wxid && now <= exp
+        )
     };
     if !valid {
         return (
@@ -4314,13 +4677,6 @@ async fn handle_red_packet_open(
         )
             .into_response();
     }
-    let Ok(Some(session)) = state.store.get_session().await else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "wechatOffline" })),
-        )
-            .into_response();
-    };
     let Ok(Some(msg)) = state.store.get_inbox_message(id).await else {
         return Json(json!({
             "state": "unavailable",
@@ -4329,6 +4685,18 @@ async fn handle_red_packet_open(
         }))
         .into_response();
     };
+    if msg.hidden != 0
+        || msg.revoke_status.as_deref() == Some("revoked")
+        || msg.msg_type.as_deref() != Some("red_packet")
+        || !red_packet_owned_by_account(msg.source.as_deref(), &session.wxid)
+    {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": "redPacketUnavailable",
+        }))
+        .into_response();
+    }
     let Some(xml) = extract_source_xml(msg.source.as_deref()) else {
         return Json(json!({
             "state": "unavailable",
@@ -4345,6 +4713,14 @@ async fn handle_red_packet_open(
         }))
         .into_response();
     };
+    if rp.native_url.trim().is_empty() || rp.is_wecom() {
+        return Json(json!({
+            "state": "unavailable",
+            "canOpen": false,
+            "reason": if rp.is_wecom() { "wecomGroup" } else { "redPacketUnavailable" },
+        }))
+        .into_response();
+    }
     let key = format!("packet:{}:{}", session.wxid, rp.send_id);
     let state_kv_key = format!("rp-state:{}:{}", session.wxid, rp.send_id);
     if !rp.send_id.is_empty()
@@ -4772,6 +5148,15 @@ async fn handle_moments_comment(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
+    let id = body.id.trim();
+    let content = body.content.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || !matches!(body.comment_type, 1 | 2)
+        || (body.comment_type == 2 && (content.is_empty() || content.chars().count() > 2000))
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
     let Ok(Some(session)) = state.store.get_session().await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -4781,7 +5166,7 @@ async fn handle_moments_comment(
     };
     match state
         .wx
-        .comment_moment(&session.wxid, &body.id, &body.content, body.comment_type)
+        .comment_moment(&session.wxid, id, content, body.comment_type)
         .await
     {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -4898,10 +5283,33 @@ fn normalize_ai_endpoints(raw_url: &str) -> Result<(String, String, String), &'s
     Ok((chat_url, models_url, origin))
 }
 
+fn extract_ai_content(v: &Value) -> String {
+    let Some(content) = v.pointer("/choices/0/message/content") else {
+        return String::new();
+    };
+    if let Some(s) = content.as_str() {
+        return s.trim().to_string();
+    }
+    if let Some(arr) = content.as_array() {
+        return arr
+            .iter()
+            .filter_map(|p| {
+                p.as_str()
+                    .or_else(|| p.get("text").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+    }
+    String::new()
+}
+
 async fn resolve_ai_credentials_checked(
     state: &WebUiState,
     override_url: Option<&str>,
     override_model: Option<&str>,
+    override_key: Option<&str>,
 ) -> Result<(String, String, String), (StatusCode, &'static str)> {
     let env = crate::v6_environment(state.store.as_ref())
         .await
@@ -4912,10 +5320,12 @@ async fn resolve_ai_credentials_checked(
     let saved_url = get("AI_API_URL").unwrap_or_default();
     let saved_key = get("AI_API_KEY").unwrap_or_default();
     let requested_override = override_url.map(str::trim).filter(|s| !s.is_empty());
+    let key_override = override_key.map(str::trim).filter(|s| !s.is_empty());
     let effective_url = requested_override
         .map(String::from)
         .unwrap_or_else(|| saved_url.clone());
     if let Some(ov) = requested_override
+        && key_override.is_none()
         && !saved_key.is_empty()
     {
         let ov_origin = normalize_ai_endpoints(ov)
@@ -4926,13 +5336,16 @@ async fn resolve_ai_credentials_checked(
             return Err((StatusCode::BAD_REQUEST, "aiKeyForNewProvider"));
         }
     }
+    let effective_key = key_override
+        .map(String::from)
+        .unwrap_or(saved_key);
     let model = override_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| get("AI_MODEL"))
         .unwrap_or_else(|| "gpt-4o-mini".into());
-    Ok((effective_url, saved_key, model))
+    Ok((effective_url, effective_key, model))
 }
 
 async fn resolve_ai_credentials(
@@ -4940,7 +5353,7 @@ async fn resolve_ai_credentials(
     override_url: Option<&str>,
     override_model: Option<&str>,
 ) -> (String, String, String) {
-    resolve_ai_credentials_checked(state, override_url, override_model)
+    resolve_ai_credentials_checked(state, override_url, override_model, None)
         .await
         .unwrap_or_default()
 }
@@ -4962,15 +5375,24 @@ async fn handle_ai_reply(
         )
             .into_response();
     }
-    let limit = state
-        .store
-        .get_v6_bot_config()
+    let limit = if let Some(n) = crate::v6_setting(state.store.as_ref(), "AI_CONTEXT_LIMIT")
         .await
         .ok()
         .flatten()
-        .unwrap_or_default()
-        .ai_context_limit
-        .clamp(1, 200);
+        .and_then(|s| s.trim().parse::<i32>().ok())
+    {
+        n.clamp(1, 200)
+    } else {
+        state
+            .store
+            .get_v6_bot_config()
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .ai_context_limit
+            .clamp(1, 200)
+    };
     let recent = state
         .store
         .list_inbox_messages(&req.wx_id, None, i64::from(limit))
@@ -5005,30 +5427,58 @@ async fn handle_ai_reply(
         Ok(c) => c,
         Err(e) => return internal_err(e.into()),
     };
-    let resp = match client
-        .post(&endpoint)
-        .bearer_auth(api_key.trim())
-        .json(&json!({
+    let send_req = |use_completion_tokens: bool| {
+        let mut payload = json!({
             "model": model,
             "messages": [
                 { "role": "system", "content": "你是一个简洁、自然的聊天回复助手。" },
                 { "role": "user", "content": user_msg }
             ]
-        }))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return internal_err(e.into()),
+        });
+        if use_completion_tokens {
+            payload["max_completion_tokens"] = json!(512);
+        } else {
+            payload["max_tokens"] = json!(512);
+        }
+        client
+            .post(&endpoint)
+            .bearer_auth(api_key.trim())
+            .json(&payload)
     };
-    match resp.json::<Value>().await {
+    let mut resp = match send_req(false).send().await {
+        Ok(r) => r,
+        Err(_) => return error(StatusCode::BAD_GATEWAY, "aiConnectionFailed"),
+    };
+    if resp.status().as_u16() == 400 {
+        let body_txt = resp.text().await.unwrap_or_default();
+        let lower = body_txt.to_ascii_lowercase();
+        if lower.contains("max_tokens") || lower.contains("max_completion_tokens") {
+            resp = match send_req(true).send().await {
+                Ok(r) => r,
+                Err(_) => return error(StatusCode::BAD_GATEWAY, "aiConnectionFailed"),
+            };
+        } else {
+            return error(StatusCode::BAD_GATEWAY, "aiRequestRejected");
+        }
+    }
+    if !resp.status().is_success() {
+        let code = match resp.status().as_u16() {
+            401 | 403 => "aiUnauthorized",
+            404 => "aiEndpointMissing",
+            429 => "aiRateLimited",
+            _ => "aiRequestRejected",
+        };
+        return error(StatusCode::BAD_GATEWAY, code);
+    }
+    let Ok(bytes) = resp.bytes().await else {
+        return error(StatusCode::BAD_GATEWAY, "aiConnectionFailed");
+    };
+    if bytes.len() > 1024 * 1024 {
+        return error(StatusCode::BAD_GATEWAY, "aiResponseTooLarge");
+    }
+    match serde_json::from_slice::<Value>(&bytes) {
         Ok(v) => {
-            let suggestion = v
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let suggestion = extract_ai_content(&v);
             Json(json!({ "ok": true, "suggestion": suggestion })).into_response()
         }
         Err(e) => internal_err(e.into()),
@@ -5039,6 +5489,7 @@ async fn handle_ai_reply(
 struct AiToolBody {
     url: Option<String>,
     model: Option<String>,
+    key: Option<String>,
 }
 
 async fn handle_ai_models(
@@ -5050,11 +5501,20 @@ async fn handle_ai_models(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let (api_url, api_key, _) =
-        match resolve_ai_credentials_checked(&state, req.url.as_deref(), None).await {
-            Ok(v) => v,
-            Err((status, code)) => return error(status, code),
-        };
+    let Ok(_ai_guard) = state.ai_busy.try_lock() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "aiBusy");
+    };
+    let (api_url, api_key, _) = match resolve_ai_credentials_checked(
+        &state,
+        req.url.as_deref(),
+        None,
+        req.key.as_deref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err((status, code)) => return error(status, code),
+    };
     let Ok((_, endpoint, _)) = normalize_ai_endpoints(&api_url) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -5108,7 +5568,7 @@ async fn handle_ai_models(
     }
     if code == 429 {
         return (
-            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
             Json(json!({ "error": "aiRateLimited" })),
         )
             .into_response();
@@ -5166,12 +5626,20 @@ async fn handle_ai_test(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let (api_url, api_key, model) =
-        match resolve_ai_credentials_checked(&state, req.url.as_deref(), req.model.as_deref()).await
-        {
-            Ok(v) => v,
-            Err((status, code)) => return error(status, code),
-        };
+    let Ok(_ai_guard) = state.ai_busy.try_lock() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "aiBusy");
+    };
+    let (api_url, api_key, model) = match resolve_ai_credentials_checked(
+        &state,
+        req.url.as_deref(),
+        req.model.as_deref(),
+        req.key.as_deref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err((status, code)) => return error(status, code),
+    };
     let Ok((endpoint, _, _)) = normalize_ai_endpoints(&api_url) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -5269,7 +5737,7 @@ async fn handle_ai_test(
     }
     if code == 429 {
         return (
-            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
             Json(json!({ "error": "aiRateLimited" })),
         )
             .into_response();
@@ -5285,11 +5753,7 @@ async fn handle_ai_test(
         .json::<Value>()
         .await
         .ok()
-        .and_then(|v| {
-            v.pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_string())
-        })
+        .map(|v| extract_ai_content(&v))
         .unwrap_or_default();
     Json(json!({
         "ok": true,
@@ -5410,6 +5874,62 @@ async fn handle_automation_post(
         return resp;
     }
     state.hydrate_automation().await;
+    // Live scope pre-flight verification when enabling a `live` rule (`v6:src/automation/engine.ts:140-165`).
+    if body.get("operation").and_then(Value::as_str) == Some("saveRule")
+        && let Some(rule_obj) = body.get("rule")
+        && rule_obj
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        && rule_obj.get("mode").and_then(Value::as_str) == Some("live")
+    {
+        let meta = build_automation_metadata(&state).await;
+        let known_keys: std::collections::HashSet<String> = meta
+            .get("scopes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| serde_json::from_value::<bridge_automation::V6Scope>(s.clone()).ok())
+            .map(|s| s.key())
+            .collect();
+        let active_session = state.store.get_session().await.ok().flatten();
+        let mut issues: Vec<Value> = Vec::new();
+        for field in ["scopes", "targets"] {
+            if let Some(arr) = rule_obj.get(field).and_then(Value::as_array) {
+                for item in arr {
+                    if let Ok(scope) =
+                        serde_json::from_value::<bridge_automation::V6Scope>(item.clone())
+                    {
+                        if !scope.is_complete() {
+                            issues.push(json!({"field": field, "scope": scope, "reason": "incomplete"}));
+                        } else if scope.source == "wechat" {
+                            if active_session.as_ref().map(|s| s.wxid.as_str())
+                                != Some(scope.account_id.as_str())
+                            {
+                                issues.push(json!({"field": field, "scope": scope, "reason": "accountOfflineOrMismatch"}));
+                            } else if !known_keys.contains(&scope.key()) {
+                                issues.push(json!({"field": field, "scope": scope, "reason": "scopeUnresolved"}));
+                            }
+                        } else if !known_keys.contains(&scope.key()) {
+                            issues.push(json!({"field": field, "scope": scope, "reason": "scopeUnresolved"}));
+                        }
+                    }
+                }
+            }
+        }
+        if !issues.is_empty() {
+            let code = if issues.iter().any(|i| i["field"] == "targets") {
+                "targetScopeIncomplete"
+            } else {
+                "scopeIncomplete"
+            };
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": code, "issues": issues })),
+            )
+                .into_response();
+        }
+    }
     if let Err((code, msg)) = state.automation.apply_webui_operation(&body) {
         let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
         return (status, Json(json!({ "error": msg }))).into_response();
@@ -5473,7 +5993,7 @@ async fn handle_automation_generate(
     if requirement.is_empty() || requirement.chars().count() > 4000 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "requirementRequired" })),
+            Json(json!({ "error": "invalidRequest" })),
         )
             .into_response();
     }
@@ -5481,7 +6001,7 @@ async fn handle_automation_generate(
     if api_url.is_empty() || api_key.is_empty() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "请先在「AI 与语音」中配置 AI API 地址与密钥。" })),
+            Json(json!({ "error": "aiNotConfigured" })),
         )
             .into_response();
     }
@@ -5524,22 +6044,18 @@ async fn handle_automation_generate(
     }
     match resp.json::<Value>().await {
         Ok(v) => {
-            let raw = v
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let raw = extract_ai_content(&v);
             let without_open = raw
                 .strip_prefix("```javascript")
                 .or_else(|| raw.strip_prefix("```js"))
                 .or_else(|| raw.strip_prefix("```"))
-                .unwrap_or(raw);
+                .unwrap_or(&raw);
             let stripped = without_open
                 .strip_suffix("```")
                 .unwrap_or(without_open)
                 .trim();
-            if stripped.len() > 20 * 1024 {
-                return error(StatusCode::BAD_GATEWAY, "scriptTooLarge");
+            if stripped.is_empty() || stripped.len() > 20 * 1024 {
+                return error(StatusCode::BAD_GATEWAY, "aiInvalidScript");
             }
             Json(json!({
                 "source": stripped,

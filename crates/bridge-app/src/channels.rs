@@ -196,24 +196,58 @@ impl Bridge {
             _ => 8,
         };
         let bytes = if att.kind == "emoji" {
+            let mut res = Vec::new();
+            if !att.cdn_url.is_empty() && !att.cdn_key.is_empty()
+                && let Ok(b) = self
+                    .wx
+                    .cdn_download_record_item(
+                        &wxid,
+                        kind,
+                        &att.cdn_key,
+                        &att.cdn_url,
+                        &att.data_id,
+                        att.data_len,
+                        &att.full_md5,
+                    )
+                    .await
+            {
+                res = b;
+            }
+            if res.is_empty() {
+                res = self
+                    .wx
+                    .download_emoji_full(
+                        &wxid,
+                        &att.full_md5,
+                        &att.cdn_url,
+                        &att.encrypt_url,
+                        &att.cdn_key,
+                        &att.tp_url,
+                        &att.auth_key,
+                    )
+                    .await?;
+            }
+            res
+        } else if !att.tp_url.is_empty() {
             match self
                 .wx
-                .cdn_download_record_item(
-                    &wxid,
-                    kind,
-                    &att.cdn_key,
-                    &att.cdn_url,
-                    &att.data_id,
-                    att.data_len,
-                    &att.full_md5,
-                )
+                .download_tp_media(&att.tp_url, &att.auth_key, &att.cdn_key, false)
                 .await
             {
                 Ok(b) if !b.is_empty() => b,
-                _ => self
-                    .wx
-                    .download_emoji_full(&wxid, &att.full_md5, &att.cdn_url, "", &att.cdn_key, "", "")
-                    .await?,
+                _ => {
+                    self.wx
+                        .cdn_download_record_item(
+                            &wxid,
+                            kind,
+                            &att.cdn_key,
+                            &att.cdn_url,
+                            &att.data_id,
+                            att.data_len,
+                            &att.full_md5,
+                        )
+                        .await?
+                }
             }
         } else {
             self.wx
@@ -428,7 +462,108 @@ impl Bridge {
             detail.get("Code").and_then(|v| v.as_i64()).unwrap_or(0) == 0,
             "Finder/GetCommentDetail rejected"
         );
-        let media = &detail["Data"]["media"][0];
+        let media_list = detail["Data"]["media"]
+            .as_array()
+            .or_else(|| detail["Data"]["objectDesc"]["media"].as_array());
+        let media = media_list
+            .and_then(|arr| arr.first())
+            .unwrap_or(&detail["Data"]["media"][0]);
+        let media_type = media["mediaType"].as_i64().unwrap_or(4);
+        // Handle image-post Channels (`mediaType == 2`) (`v6:WechatChannels.ts` parity).
+        if media_type == 2 {
+            let items: Vec<&serde_json::Value> = media_list
+                .map(|arr| arr.iter().take(9).collect())
+                .unwrap_or_else(|| vec![media]);
+            let mut images = Vec::new();
+            for item in items {
+                let mut img_link = match item["url"].as_str().filter(|s| !s.is_empty()) {
+                    Some(u) => u.to_owned(),
+                    None => continue,
+                };
+                if let Some(tok) = item["urlToken"]
+                    .as_str()
+                    .filter(|v| !v.is_empty() && !img_link.contains(*v))
+                {
+                    img_link.push(if img_link.contains('?') { '&' } else { '?' });
+                    img_link.push_str(tok.trim_start_matches(['?', '&']));
+                }
+                let Ok(img_url) = reqwest::Url::parse(&img_link) else {
+                    continue;
+                };
+                let img_host = img_url.host_str().unwrap_or_default();
+                if !matches!(img_url.scheme(), "https" | "http")
+                    || !["qq.com", "qpic.cn", "qlogo.cn", "wechat.com"]
+                        .iter()
+                        .any(|h| img_host == *h || img_host.ends_with(&format!(".{h}")))
+                {
+                    continue;
+                }
+                if let Ok(mut r) = http.get(img_url).send().await
+                    && r.status().is_success()
+                {
+                    let mut buf = Vec::new();
+                    let mut ok = true;
+                    while let Ok(Some(chunk)) = r.chunk().await {
+                        if buf.len() + chunk.len() > 15 * 1024 * 1024 {
+                            ok = false;
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    if ok && !buf.is_empty() {
+                        images.push(buf);
+                    }
+                }
+            }
+            ensure!(!images.is_empty(), "视频号图片下载失败");
+            let opts = SendOptions {
+                topic_id: msg.message_thread_id,
+                reply_to_message_id: Some(msg.message_id),
+                raw_wechat_content: true,
+                ..Default::default()
+            };
+            if images.len() == 1 {
+                self.tg
+                    .send_photo(
+                        msg.chat.id,
+                        "channels.jpg",
+                        images.remove(0),
+                        (!resolved_caption_html.is_empty()).then_some(resolved_caption_html.as_str()),
+                        &opts,
+                    )
+                    .await?;
+            } else {
+                self.tg.send_photo_album(msg.chat.id, images, &opts).await?;
+            }
+            if is_photo_card {
+                let _ = self
+                    .tg
+                    .edit_message_caption(
+                        msg.chat.id,
+                        msg.message_id,
+                        &resolved_caption_html,
+                        &SendOptions {
+                            raw_wechat_content: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            } else {
+                let _ = self
+                    .tg
+                    .edit_message_text(
+                        msg.chat.id,
+                        msg.message_id,
+                        &resolved_caption_html,
+                        &SendOptions {
+                            raw_wechat_content: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+            return Ok(());
+        }
         let mut link = media["url"].as_str().context("missing URL")?.to_owned();
         if let Some(token) = media["urlToken"]
             .as_str()
@@ -438,8 +573,12 @@ impl Bridge {
             link.push_str(token.trim_start_matches(['?', '&']));
         }
         let max = if self.bot_mtproto.is_some() { 512 } else { 45 } * 1024 * 1024;
-        // Prefer an H.264 spec fitting the Telegram upload limit (matching `v6:WechatChannels.ts`).
-        if let Some(specs) = media.get("spec").and_then(|v| v.as_array()) {
+        // Prefer an H.264 spec fitting the Telegram upload limit (matching `v6:WechatChannels.ts` `specs` plural).
+        if let Some(specs) = media
+            .get("specs")
+            .or_else(|| media.get("spec"))
+            .and_then(|v| v.as_array())
+        {
             let best_flag = specs
                 .iter()
                 .filter_map(|s| {
@@ -472,40 +611,86 @@ impl Bridge {
             "invalid media host"
         );
         update_progress("⏳ 正在下载并解密视频…").await;
-        let mut resp = http.get(url).send().await?.error_for_status()?;
-        let total_size = resp.content_length().unwrap_or(0) as usize;
-        let mut bytes = Vec::new();
-        let mut last_pct: usize = 0;
-        let mut last_tick = std::time::Instant::now();
-        while let Some(chunk) = resp.chunk().await? {
-            ensure!(bytes.len() + chunk.len() <= max, "video too large");
-            bytes.extend_from_slice(&chunk);
-            if total_size > 0 && last_tick.elapsed() >= Duration::from_secs(2) {
-                let pct = ((bytes.len() * 100) / total_size).min(99);
-                if pct >= last_pct + 15 {
-                    last_pct = pct;
-                    last_tick = std::time::Instant::now();
-                    let filled = (pct / 10).min(10);
-                    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
-                    let mb_done = bytes.len() as f64 / (1024.0 * 1024.0);
-                    let mb_all = total_size as f64 / (1024.0 * 1024.0);
-                    update_progress(&format!(
-                        "⏳ 下载中 <code>[{bar}] {pct}% ({mb_done:.1} / {mb_all:.1} MB)</code>"
-                    ))
-                    .await;
-                }
+        // Stream video directly to a temp file to avoid holding 512 MiB in RAM (`v6` parity).
+        let tmp_path = std::env::temp_dir().join(format!("wx-channels-{}.mp4", uuid::Uuid::new_v4()));
+        struct TempCleanup(std::path::PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
             }
         }
-        if bytes.get(4..8) != Some(b"ftyp") {
-            let key = media["decodeKey"]
-                .as_u64()
-                .or_else(|| media["decodeKey"].as_str()?.parse().ok())
-                .context("missing decode key")?;
-            decode_prefix(&mut bytes, key);
+        let _cleanup = TempCleanup(tmp_path.clone());
+        let mut resp = http.get(url).send().await?.error_for_status()?;
+        let total_size = resp.content_length().unwrap_or(0) as usize;
+        let mut written: usize = 0;
+        let mut last_pct: usize = 0;
+        let mut last_tick = std::time::Instant::now();
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut file = tokio::fs::File::create(&tmp_path).await?;
+            while let Some(chunk) = resp.chunk().await? {
+                ensure!(written + chunk.len() <= max, "video too large");
+                file.write_all(&chunk).await?;
+                written += chunk.len();
+                if total_size > 0 && last_tick.elapsed() >= Duration::from_secs(2) {
+                    let pct = ((written * 100) / total_size).min(99);
+                    if pct >= last_pct + 15 {
+                        last_pct = pct;
+                        last_tick = std::time::Instant::now();
+                        let filled = (pct / 10).min(10);
+                        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+                        let mb_done = written as f64 / (1024.0 * 1024.0);
+                        let mb_all = total_size as f64 / (1024.0 * 1024.0);
+                        update_progress(&format!(
+                            "⏳ 下载中 <code>[{bar}] {pct}% ({mb_done:.1} / {mb_all:.1} MB)</code>"
+                        ))
+                        .await;
+                    }
+                }
+            }
+            file.flush().await?;
         }
-        ensure!(bytes.get(4..8) == Some(b"ftyp"), "invalid MP4");
+        ensure!(written >= 16, "invalid MP4");
+        // Decrypt the first 131,072 bytes (64 * 2048) in-place on disk if obfuscated.
+        {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+            let mut file = tokio::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tmp_path)
+                .await?;
+            let prefix_len = written.min(64 * 2048);
+            let mut prefix = vec![0u8; prefix_len];
+            file.read_exact(&mut prefix).await?;
+            if prefix.get(4..8) != Some(b"ftyp") {
+                let key = media["decodeKey"]
+                    .as_u64()
+                    .or_else(|| media["decodeKey"].as_str()?.parse().ok())
+                    .context("missing decode key")?;
+                decode_prefix(&mut prefix, key);
+                ensure!(prefix.get(4..8) == Some(b"ftyp"), "invalid MP4");
+                file.seek(std::io::SeekFrom::Start(0)).await?;
+                file.write_all(&prefix).await?;
+                file.flush().await?;
+            }
+        }
         update_progress("⏳ 正在上传到 Telegram…").await;
         let duration = media["videoPlayLen"].as_u64().map(|n| n as u32);
+        let width = media["width"]
+            .as_u64()
+            .or_else(|| media["width"].as_f64().map(|v| v as u64))
+            .map(|n| n as u32)
+            .filter(|&n| n > 0);
+        let height = media["height"]
+            .as_u64()
+            .or_else(|| media["height"].as_f64().map(|v| v as u64))
+            .map(|n| n as u32)
+            .filter(|&n| n > 0);
+        let cover_bytes = if !feed.cover_url.is_empty() {
+            cover(&feed.cover_url).await
+        } else {
+            None
+        };
         let final_caption =
             (!resolved_caption_html.is_empty()).then_some(resolved_caption_html.clone());
         let opts = SendOptions {
@@ -514,35 +699,64 @@ impl Bridge {
             raw_wechat_content: true,
             ..Default::default()
         };
-        if bytes.len() > 45 * 1024 * 1024 {
+        if written > 45 * 1024 * 1024 {
+            let file = tokio::fs::File::open(&tmp_path).await?;
             self.bot_mtproto
                 .as_ref()
                 .context("MTProto offline")?
-                .send_large_file(
+                .send_large_stream(
                     msg.chat.id,
                     msg.message_thread_id.map(|id| id as i32),
                     Some(msg.message_id as i32),
                     "channels.mp4",
-                    bytes,
+                    file,
+                    written,
                     final_caption.as_deref(),
                     false,
                 )
                 .await?;
-            let _ = self
-                .tg
-                .edit_message_reply_markup(msg.chat.id, msg.message_id, None)
-                .await;
+            // Clear "⏳ 正在上传到 Telegram…" from original cover card and remove the button (`v6` parity).
+            let restore_opts = SendOptions {
+                raw_wechat_content: true,
+                ..Default::default()
+            };
+            if is_photo_card {
+                let _ = self
+                    .tg
+                    .edit_message_caption(
+                        msg.chat.id,
+                        msg.message_id,
+                        &resolved_caption_html,
+                        &restore_opts,
+                    )
+                    .await;
+            } else {
+                let _ = self
+                    .tg
+                    .edit_message_text(
+                        msg.chat.id,
+                        msg.message_id,
+                        &resolved_caption_html,
+                        &restore_opts,
+                    )
+                    .await;
+            }
         } else if is_photo_card {
+            let bytes = tokio::fs::read(&tmp_path).await?;
             // Exact `origin/v6` UX: replace cover preview in-place via `editMessageMedia`
-            // with `show_caption_above_media: true`, clearing the resolve button.
+            // with `width`/`height`/`thumbnail`/`cover` and `show_caption_above_media: true`.
             if self
                 .tg
-                .edit_message_media_video(
+                .edit_message_media_video_full(
                     msg.chat.id,
                     msg.message_id,
                     "channels.mp4",
                     bytes.clone(),
                     duration,
+                    width,
+                    height,
+                    cover_bytes.clone(),
+                    cover_bytes,
                     final_caption.as_deref(),
                     &SendOptions {
                         raw_wechat_content: true,
@@ -568,6 +782,7 @@ impl Bridge {
                     .await;
             }
         } else {
+            let bytes = tokio::fs::read(&tmp_path).await?;
             self.tg
                 .send_video(
                     msg.chat.id,
@@ -587,25 +802,26 @@ impl Bridge {
     }
 }
 
-/// Only fetch official article images from the WeChat image CDN.
+/// Only fetch official article / Channels cover images from allowed WeChat image CDNs (up to 15 MiB).
 pub(crate) async fn cover(raw: &str) -> Option<Vec<u8>> {
     let mut url = reqwest::Url::parse(raw).ok()?;
     let host = url.host_str()?;
-    if !matches!(url.scheme(), "https" | "http")
-        || !(host.ends_with(".qpic.cn") || host.ends_with(".qlogo.cn"))
-    {
+    let allowed = ["qpic.cn", "qlogo.cn", "qq.com", "wechat.com"]
+        .iter()
+        .any(|h| host == *h || host.ends_with(&format!(".{h}")));
+    if !matches!(url.scheme(), "https" | "http") || !allowed {
         return None;
     }
     url.set_scheme("https").ok()?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(6))
         .build()
         .ok()?;
     let mut response = client.get(url).send().await.ok()?.error_for_status().ok()?;
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
-        if data.len() + chunk.len() > 4 * 1024 * 1024 {
+        if data.len() + chunk.len() > 15 * 1024 * 1024 {
             return None;
         }
         data.extend_from_slice(&chunk);

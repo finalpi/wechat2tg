@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 const FORBIDDEN_STATE_KEYS: &[&str] = &["__proto__", "constructor", "prototype"];
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 const SANDBOX_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
-const SANDBOX_STACK_LIMIT: usize = 1024 * 1024;
-const SANDBOX_TIMEOUT: Duration = Duration::from_secs(2);
+const SANDBOX_STACK_LIMIT: usize = 256 * 1024;
+const SANDBOX_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub const AUTOMATION_TEMPLATE_SOLITAIRE: &str = r#"// Preview first. The host deduplicates account/group/round across rules and restarts.
 export default async function handler(event, api, params) {
@@ -35,15 +35,15 @@ pub const AUTOMATION_TEMPLATE_REPLY: &str = r#"export default async function han
   const reply = String(params.reply || '').trim()
   if (!keyword || !reply) return
   if (String(event.text || '').includes(keyword)) {
-    await api.reply(reply)
+    await api.replyText(reply)
   }
 }"#;
 
 pub const AUTOMATION_AI_PROMPT: &str = "请编写一个 ES Module 群消息自动化函数：\n\
 export default async function handler(event, api, params) { ... }\n\
 可用接口：\n\
-- event: { source: 'wechat'|'telegram', accountId, groupId, topicId?, id, type: 'message.received'|'solitaire.received', text, sender: { id, name }, timestamp, self, solitaire?: { id?, title, messageId, entryCount?, joined? } }\n\
-- api.log(msg), api.reply(text), api.send(scope, text), api.solitaire.join({ solitaireId, entry? }), api.solitaire.create({ title, entry, tail? }), api.state.get(k), api.state.set(k, v)\n\
+- event: { source: 'wechat'|'telegram', accountId, groupId, topicId?, id, type: 'message.received'|'solitaire.received', text, sender: { id, name }, timestamp, self, solitaire?: { id?, title, messageId, entryCount? } }\n\
+- api.log(msg), api.replyText(text), api.sendText(scope, text), api.solitaire.join({ solitaireId, entry? }), api.solitaire.create({ title, entry, tail? }), api.state.get(k), api.state.set(k, v)\n\
 严禁访问文件系统、网络、环境变量或外部 npm 包。只返回纯 JavaScript 代码。\n\n用户需求：\n";
 
 // -----------------------------------------------------------------------------
@@ -320,21 +320,67 @@ pub struct SandboxOutput {
 // Sandboxed QuickJS Executor (`export default async function handler(event, api, params)`)
 // -----------------------------------------------------------------------------
 
-/// Transforms an ES module default export handler into a callable JS expression.
+/// Transforms an ES module default export handler into a callable JS expression,
+/// handling leading comments/whitespace, `export default ...`, and `export const/function`.
 fn strip_export_default(source: &str) -> String {
-    let mut out = String::with_capacity(source.len() + 16);
+    let mut out = String::with_capacity(source.len() + 64);
     let mut replaced = false;
+    let mut in_block_comment = false;
     for line in source.lines() {
         let trimmed = line.trim_start();
-        if !replaced && let Some(rest) = trimmed.strip_prefix("export default ") {
-            out.push_str("const __handler = ");
-            out.push_str(rest);
-            out.push('\n');
-            replaced = true;
-        } else {
+        if in_block_comment {
             out.push_str(line);
             out.push('\n');
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
         }
+        if trimmed.starts_with("/*") && !trimmed.contains("*/") {
+            in_block_comment = true;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if !replaced {
+            // Strip optional inline block comment prefix on the same line, e.g. `/* ... */ export default ...`
+            let code_part = if let Some(after) = trimmed.strip_prefix("/*")
+                && let Some(end) = after.find("*/")
+            {
+                after[end + 2..].trim_start()
+            } else {
+                trimmed
+            };
+            if let Some(rest) = code_part.strip_prefix("export default ") {
+                out.push_str("const __handler = ");
+                out.push_str(rest);
+                out.push('\n');
+                replaced = true;
+                continue;
+            }
+            if let Some(rest) = code_part
+                .strip_prefix("export async function ")
+                .or_else(|| code_part.strip_prefix("export function "))
+                .or_else(|| code_part.strip_prefix("export const "))
+                .or_else(|| code_part.strip_prefix("export let "))
+            {
+                let prefix = if code_part.starts_with("export async function ") {
+                    "async function "
+                } else if code_part.starts_with("export function ") {
+                    "function "
+                } else if code_part.starts_with("export const ") {
+                    "const "
+                } else {
+                    "let "
+                };
+                out.push_str(prefix);
+                out.push_str(rest);
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
     }
     if !replaced {
         // Fallback: if user wrote `async function handler(...)` without `export default`
@@ -344,7 +390,8 @@ fn strip_export_default(source: &str) -> String {
 }
 
 /// Runs a user-supplied automation JS script inside a fresh, strictly sandboxed QuickJS VM
-/// (16 MiB memory cap, 1 MiB stack cap, 2s wall-clock deadline, zero fs/net/env/process globals).
+/// (16 MiB memory cap, 256 KiB stack cap, 500ms wall-clock deadline, zero fs/net/env/process globals,
+/// user code compiled in an isolated strict scope with zero access to host closure state).
 pub fn run_js_sandbox(
     source: &str,
     event: &V6Event,
@@ -369,11 +416,26 @@ pub fn run_js_sandbox(
         &empty_obj
     })?;
     let handler_code = strip_export_default(source);
+    // Compile user code inside an isolated strict-mode scope with ZERO access to host locals
+    // (`__perms`, `__actions`, `__state`, `__logs`, `__requirePerm`, `__pushAction`).
+    let factory_body_json = serde_json::to_string(&format!(
+        "\"use strict\";\n{handler_code}\nreturn (typeof __handler === 'function') ? __handler : null;"
+    ))?;
 
     let wrapper = format!(
         r#"(function() {{
-  const __event = {event_json};
-  const __params = {params_json};
+  "use strict";
+  function __deepFreeze(obj) {{
+    if (!obj || typeof obj !== 'object') return obj;
+    Object.freeze(obj);
+    for (const k of Object.keys(obj)) {{
+      const v = obj[k];
+      if (v && typeof v === 'object' && !Object.isFrozen(v)) __deepFreeze(v);
+    }}
+    return obj;
+  }}
+  const __event = __deepFreeze({event_json});
+  const __params = __deepFreeze({params_json});
   const __perms = new Set({perms_json});
   const __state = Object.assign(Object.create(null), {state_json});
   const __forbidden = new Set(['__proto__', 'constructor', 'prototype']);
@@ -397,7 +459,7 @@ pub fn run_js_sandbox(
       const s = String(text ?? '').trim();
       if (!s || s.length > 4000) throw new Error('invalidReplyText');
       __pushAction({{ kind: 'reply', text: s }});
-      return Promise.resolve();
+      return Promise.resolve({{ planned: true }});
     }},
     replyText(text) {{
       return __api.reply(text);
@@ -412,7 +474,7 @@ pub fn run_js_sandbox(
         groupId: String(target.groupId || ''),
         ...(target.topicId ? {{ topicId: String(target.topicId) }} : {{}}),
       }}, text: s }});
-      return Promise.resolve();
+      return Promise.resolve({{ planned: true }});
     }},
     sendText(target, text) {{
       return __api.send(target, text);
@@ -437,6 +499,7 @@ pub fn run_js_sandbox(
         if (!solitaireId || solitaireId.length > 200) throw new Error('missingSolitaireId');
         if (entry !== undefined && entry.length > 4000) throw new Error('invalidSolitaireEntry');
         __pushAction({{ kind: 'solitaire.join', solitaireId, ...(entry !== undefined ? {{ entry }} : {{}}) }});
+        return {{ planned: true }};
       }},
       async create(argOrTitle, maybeEntry, maybeTail) {{
         __requirePerm('solitaire.create');
@@ -452,6 +515,7 @@ pub fn run_js_sandbox(
         }}
         if (!title || !entry) throw new Error('invalidSolitaireCreate');
         __pushAction({{ kind: 'solitaire.create', title: title.slice(0, 500), entry: entry.slice(0, 4000), ...(tail ? {{ tail }} : {{}}) }});
+        return {{ planned: true }};
       }},
     }}),
     state: Object.freeze({{
@@ -459,7 +523,8 @@ pub fn run_js_sandbox(
         __requirePerm('state');
         const k = String(key || '').trim();
         if (!k || __forbidden.has(k)) throw new Error('forbiddenStateKey');
-        return __state[k];
+        const v = __state[k];
+        return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
       }},
       set(key, value) {{
         __requirePerm('state');
@@ -470,15 +535,21 @@ pub fn run_js_sandbox(
     }}),
   }});
 
-  {handler_code}
+  const __factory = new Function({factory_body_json});
+  const __handler = __factory();
 
   if (typeof __handler !== 'function') {{
     throw new Error('missingDefaultExportHandler');
   }}
 
-  globalThis.__automation_done = false;
-  globalThis.__automation_err = null;
-  globalThis.__automation_out = null;
+  let __done = false;
+  let __err = null;
+  let __out = null;
+  Object.defineProperty(globalThis, '__automation_collect', {{
+    value: () => ({{ done: __done, err: __err, out: __out }}),
+    configurable: false,
+    writable: false,
+  }});
 
   Promise.resolve(__handler(__event, __api, __params)).then(
     () => {{
@@ -486,16 +557,16 @@ pub fn run_js_sandbox(
       for (const k of Object.keys(__state)) {{
         if (!__forbidden.has(k)) plainState[k] = __state[k];
       }}
-      globalThis.__automation_out = JSON.stringify({{
+      __out = JSON.stringify({{
         actions: __actions,
         logs: __logs,
         state: plainState,
       }});
-      globalThis.__automation_done = true;
+      __done = true;
     }},
     (err) => {{
-      globalThis.__automation_err = String(err && err.message ? err.message : err);
-      globalThis.__automation_done = true;
+      __err = String(err && err.message ? err.message : err);
+      __done = true;
     }}
   );
 }})();"#
@@ -516,24 +587,22 @@ pub fn run_js_sandbox(
         if let Err(err) = ctx.drain_jobs() {
             bail!("scriptPromiseError: {err}");
         }
-        let done: bool = ctx
-            .globals()
-            .get("__automation_done")
-            .unwrap_or(false);
+        let collected: rquickjs::Object = ctx
+            .eval("__automation_collect()")
+            .context("sandbox collector missing")?;
+        let done: bool = collected.get("done").unwrap_or(false);
         if !done {
             bail!("scriptDidNotSettle");
         }
-        let err_val: Option<String> = ctx
-            .globals()
-            .get::<_, rquickjs::Value>("__automation_err")
+        let err_val: Option<String> = collected
+            .get::<_, rquickjs::Value>("err")
             .ok()
             .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()));
         if let Some(err_msg) = err_val {
             bail!("{err_msg}");
         }
-        let out_str: String = ctx
-            .globals()
-            .get("__automation_out")
+        let out_str: String = collected
+            .get("out")
             .context("sandbox returned empty output")?;
         if out_str.len() > 32 * 1024 {
             bail!("sandboxOutputTooLarge");
@@ -561,6 +630,7 @@ pub struct AutomationEngine {
     state: Mutex<AutomationStateFile>,
     revision: AtomicI64,
     kv_state: Mutex<HashMap<String, Value>>,
+    dispatch_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for AutomationEngine {
@@ -575,11 +645,41 @@ impl AutomationEngine {
             state: Mutex::new(AutomationStateFile::default()),
             revision: AtomicI64::new(Utc::now().timestamp_millis()),
             kv_state: Mutex::new(HashMap::new()),
+            dispatch_lock: tokio::sync::Mutex::new(()),
         }
     }
 
+    /// Computes a deterministic revision over scripts and rule definitions (excluding runtime
+    /// counters `last_run`, `daily`, `failures` so background executions never trigger 409
+    /// conflicts in the WebUI editor, matching `v6:src/automation/engine.ts:87-94`).
     pub fn revision(&self) -> String {
-        self.revision.load(Ordering::Relaxed).to_string()
+        let Ok(guard) = self.state.lock() else {
+            return self.revision.load(Ordering::Relaxed).to_string();
+        };
+        let rules_norm: Vec<Value> = guard
+            .rules
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "name": r.name,
+                    "scriptId": r.script_id,
+                    "version": r.version,
+                    "enabled": r.enabled,
+                    "mode": r.mode,
+                    "scopes": r.scopes,
+                    "targets": r.targets,
+                    "permissions": r.permissions,
+                    "trigger": r.trigger,
+                    "keyword": r.keyword,
+                    "senders": r.senders,
+                    "params": r.params,
+                    "cooldownSeconds": r.cooldown_seconds,
+                    "maxActionsPerDay": r.max_actions_per_day,
+                })
+            })
+            .collect();
+        sha256_json(&json!({ "scripts": &guard.scripts, "rules": rules_norm }))[..16].to_string()
     }
 
     fn bump_revision(&self) {
@@ -708,13 +808,15 @@ impl AutomationEngine {
                 if source.len() > 20 * 1024 {
                     return Err((400, "scriptTooLarge"));
                 }
-                let id = script
+                let explicit_id = script
                     .get("id")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                if let Some(existing) = guard.scripts.iter_mut().find(|s| s.id == id) {
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(id) = explicit_id {
+                    let Some(existing) = guard.scripts.iter_mut().find(|s| s.id == id) else {
+                        return Err((404, "scriptNotFound"));
+                    };
                     existing.name = name.to_string();
                     existing.draft = source.to_string();
                     existing.updated_at = now_ms;
@@ -723,7 +825,7 @@ impl AutomationEngine {
                         return Err((400, "tooManyScripts"));
                     }
                     guard.scripts.push(V6Script {
-                        id,
+                        id: uuid::Uuid::new_v4().to_string(),
                         name: name.to_string(),
                         draft: source.to_string(),
                         versions: Vec::new(),
@@ -797,6 +899,13 @@ impl AutomationEngine {
                 if rule.scopes.is_empty() {
                     return Err((400, "scopeRequired"));
                 }
+                if rule.scopes.len() > 30 || rule.targets.len() > 30 {
+                    return Err((400, "tooManyScopes"));
+                }
+                if rule.cooldown_seconds > 86_400 || !(1..=500).contains(&rule.max_actions_per_day)
+                {
+                    return Err((400, "automationValidation"));
+                }
                 if rule.scopes.iter().any(|s| !s.is_complete()) {
                     return Err((400, "scopeIncomplete"));
                 }
@@ -816,15 +925,17 @@ impl AutomationEngine {
                 if rule.enabled && rule.mode == "live" && !confirm_live {
                     return Err((400, "liveConfirmationRequired"));
                 }
-                let id = body
+                let explicit_id = body
                     .get("id")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                rule.id = id.clone();
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 rule.version = latest_ver;
-                if let Some(existing) = guard.rules.iter_mut().find(|r| r.id == id) {
+                if let Some(id) = explicit_id {
+                    let Some(existing) = guard.rules.iter_mut().find(|r| r.id == id) else {
+                        return Err((404, "ruleNotFound"));
+                    };
+                    rule.id = id.to_string();
                     rule.last_run = existing.last_run;
                     rule.daily = existing.daily.clone();
                     rule.failures = 0;
@@ -833,6 +944,7 @@ impl AutomationEngine {
                     if guard.rules.len() >= 100 {
                         return Err((400, "tooManyRules"));
                     }
+                    rule.id = uuid::Uuid::new_v4().to_string();
                     rule.failures = 0;
                     guard.rules.push(rule);
                 }
@@ -941,7 +1053,7 @@ impl AutomationEngine {
             .get("targets")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        if !scopes.is_empty() && !scopes.iter().any(|s| s.key() == event.scope_key()) {
+        if scopes.is_empty() || !scopes.iter().any(|s| s.key() == event.scope_key()) {
             return Ok(json!({
                 "ok": true,
                 "dryRun": true,
@@ -956,22 +1068,35 @@ impl AutomationEngine {
             .unwrap_or_else(|| json!({}));
         let src = source.to_string();
         let ev_clone = event.clone();
+        let perms_for_js = permissions.clone();
         let out = tokio::task::spawn_blocking(move || {
-            run_js_sandbox(&src, &ev_clone, &params, &permissions, &initial_state)
+            run_js_sandbox(&src, &ev_clone, &params, &perms_for_js, &initial_state)
         })
         .await
         .context("sandbox worker panicked")??;
 
         for action in &out.actions {
+            let needed_perm = match action {
+                PlannedAction::Reply { .. } => "reply",
+                PlannedAction::Send { .. } => "send",
+                PlannedAction::SolitaireJoin { .. } => "solitaire.join",
+                PlannedAction::SolitaireCreate { .. } => "solitaire.create",
+            };
+            if !permissions.iter().any(|p| p == needed_perm) {
+                bail!("permissionDenied:{needed_perm}");
+            }
             match action {
                 PlannedAction::Send { target, .. } => {
-                    if !targets.is_empty() && !targets.iter().any(|t| t.key() == target.key()) {
+                    if targets.is_empty() || !targets.iter().any(|t| t.key() == target.key()) {
                         bail!("targetNotAuthorized");
                     }
                 }
                 PlannedAction::SolitaireJoin { solitaire_id, .. } => {
                     if event.source != "wechat" {
                         bail!("solitaireWechatOnly");
+                    }
+                    if event.event_type != "solitaire.received" {
+                        bail!("solitaireEventRequired");
                     }
                     let expected = event
                         .solitaire
@@ -1035,6 +1160,9 @@ impl AutomationEngine {
                 return;
             }
         }
+        // Serialize live event execution (matching `v6:src/automation/engine.ts:80-86`) so
+        // concurrent updates for the same solitaire round cannot race dedup claims.
+        let _serial = self.dispatch_lock.lock().await;
         let ev_scope = event.scope_key();
 
         // 1. Record recent sample & collect matching enabled rules
@@ -1183,15 +1311,56 @@ impl AutomationEngine {
         record.actions = plan.actions.clone();
         record.logs = plan.logs.iter().map(|s| redact(s)).collect();
 
-        // Validate target scopes for `send` actions
+        // Host-side independent verification of permissions, target scopes & solitaire binding
+        // (never trust sandbox output alone, matching `v6:src/automation/engine.ts:188-205`).
         for action in &plan.actions {
-            if let PlannedAction::Send { target, .. } = action
-                && !rule_snapshot.targets.iter().any(|t| t.key() == target.key())
-            {
+            let needed_perm = match action {
+                PlannedAction::Reply { .. } => "reply",
+                PlannedAction::Send { .. } => "send",
+                PlannedAction::SolitaireJoin { .. } => "solitaire.join",
+                PlannedAction::SolitaireCreate { .. } => "solitaire.create",
+            };
+            if !rule_snapshot.permissions.iter().any(|p| p == needed_perm) {
                 record.status = "failed".into();
-                record.error = Some("targetScopeUnauthorized".into());
+                record.error = Some(format!("permissionDenied:{needed_perm}"));
                 self.finish_run(rule_id, &ev_key, record, None, persist).await;
                 return;
+            }
+            match action {
+                PlannedAction::Send { target, .. } => {
+                    if rule_snapshot.targets.is_empty()
+                        || !rule_snapshot.targets.iter().any(|t| t.key() == target.key())
+                    {
+                        record.status = "failed".into();
+                        record.error = Some("targetScopeUnauthorized".into());
+                        self.finish_run(rule_id, &ev_key, record, None, persist).await;
+                        return;
+                    }
+                }
+                PlannedAction::SolitaireJoin { solitaire_id, .. } => {
+                    let expected_sid = event
+                        .solitaire
+                        .as_ref()
+                        .and_then(|s| s.id.as_deref())
+                        .unwrap_or("");
+                    if event.source != "wechat"
+                        || event.event_type != "solitaire.received"
+                        || expected_sid.is_empty()
+                        || solitaire_id != expected_sid
+                    {
+                        record.status = "failed".into();
+                        record.error = Some("stableSolitaireIdRequired".into());
+                        self.finish_run(rule_id, &ev_key, record, None, persist).await;
+                        return;
+                    }
+                }
+                PlannedAction::SolitaireCreate { .. } if event.source != "wechat" => {
+                    record.status = "failed".into();
+                    record.error = Some("solitaireWechatOnly".into());
+                    self.finish_run(rule_id, &ev_key, record, None, persist).await;
+                    return;
+                }
+                _ => {}
             }
         }
 
@@ -1283,26 +1452,19 @@ impl AutomationEngine {
                     _ => None,
                 };
 
-                if let Some(ref jk) = join_key {
-                    let already_claimed = self
-                        .state
-                        .lock()
-                        .map(|g| g.claims.contains_key(jk))
-                        .unwrap_or(true);
-                    if already_claimed {
-                        record.logs.push(
-                            "该账号/群/轮次已有参加尝试，已跳过；不确定结果需人工确认。".into(),
-                        );
-                        continue;
-                    }
-                }
-
-                // Mark pending join claim + increment daily count and flush BEFORE sending!
+                // Atomically check & mark pending join claim + increment daily count under a single
+                // lock acquisition (eliminating TOCTOU races), then flush BEFORE sending!
                 let pre_action_json = {
                     let Ok(mut guard) = self.state.lock() else {
                         return;
                     };
                     if let Some(ref jk) = join_key {
+                        if guard.claims.contains_key(jk) {
+                            record.logs.push(
+                                "该账号/群/轮次已有参加尝试，已跳过；不确定结果需人工确认。".into(),
+                            );
+                            continue;
+                        }
                         guard.claims.insert(
                             jk.clone(),
                             ClaimEntry {
@@ -1356,7 +1518,7 @@ impl AutomationEngine {
                     }
                 }
             }
-            if !failed {
+            if !failed && rule_snapshot.permissions.iter().any(|p| p == "state") {
                 final_state_to_save = Some(plan.state);
             }
         } else if rule_snapshot.mode == "preview" {
@@ -1417,7 +1579,8 @@ impl AutomationEngine {
             }
             serde_json::to_string(&*guard).ok()
         };
-        self.bump_revision();
+        // Do not bump `revision` here: `revision()` hashes scripts + rule configs only so
+        // background runs never trigger spurious 409 conflicts in the WebUI editor.
         if let Some(raw) = final_json {
             persist(raw).await;
         }
@@ -1454,8 +1617,9 @@ fn sha256_json(val: &Value) -> String {
 }
 
 fn prune_old_claims(claims: &mut HashMap<String, ClaimEntry>, now_ms: i64) {
-    let cutoff = now_ms - 30 * 24 * 3600 * 1000;
-    claims.retain(|k, v| !k.starts_with("event:") || v.time >= cutoff);
+    // Prune event claims after 24h while preserving any active `pending` claims (`v6:engine.ts`).
+    let cutoff = now_ms - 24 * 3600 * 1000;
+    claims.retain(|k, v| !k.starts_with("event:") || v.status == "pending" || v.time >= cutoff);
 }
 
 fn redact(raw: &str) -> String {

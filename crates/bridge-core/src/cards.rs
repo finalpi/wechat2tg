@@ -439,15 +439,22 @@ impl ParsedRedPacket {
 /// URL-decoding `<appmsgcontent>` and returning `(optional_target_tousername, decoded_xml)`.
 /// Matches `v6:src/util/WechatRedPacket.ts:15-44`.
 pub fn parse_paymsg_red_packet(xml: &str) -> Option<(Option<String>, String)> {
+    parse_paymsg_red_packet_full(xml).map(|(target, _svrid, decoded)| (target, decoded))
+}
+
+/// Extracts `(to_username, msg_svrid, decoded_appmsg_xml)` from `<sysmsg type="paymsg"><PayMsgType>14</PayMsgType>`.
+pub fn parse_paymsg_red_packet_full(xml: &str) -> Option<(Option<String>, Option<String>, String)> {
     if !(xml.contains("type=\"paymsg\"") || xml.contains("type='paymsg'")) {
         return None;
     }
     let mut pay_msg_type = String::new();
     let mut to_username = String::new();
+    let mut msg_svrid = String::new();
     let mut app_msg_content = String::new();
     walk_xml_text(xml, |path, val| match path {
         p if p.ends_with("paymsg/paymsgtype") => pay_msg_type.push_str(val.trim()),
         p if p.ends_with("paymsg/tousername") => to_username.push_str(val.trim()),
+        p if p.ends_with("paymsg/msgsvrid") => msg_svrid.push_str(val.trim()),
         p if p.ends_with("paymsg/appmsgcontent") => app_msg_content.push_str(val),
         _ => {}
     });
@@ -456,7 +463,8 @@ pub fn parse_paymsg_red_packet(xml: &str) -> Option<(Option<String>, String)> {
     }
     let decoded = percent_decode(app_msg_content.trim());
     let target = (!to_username.trim().is_empty()).then(|| to_username.trim().to_string());
-    Some((target, decoded))
+    let svrid = (!msg_svrid.trim().is_empty()).then(|| msg_svrid.trim().to_string());
+    Some((target, svrid, decoded))
 }
 
 pub fn parse_red_packet_xml(xml: &str) -> Option<ParsedRedPacket> {
@@ -637,6 +645,7 @@ pub fn parse_channels_xml(xml: &str) -> Option<ParsedChannels> {
         p if (p.ends_with("media/coverurl")
             || p.ends_with("media/thumburl")
             || p.ends_with("finderlive/coverurl")
+            || p.ends_with("finderlive/mediacoverurl")
             || p.ends_with("finderlive/headurl"))
             && out.cover_url.is_empty() =>
         {

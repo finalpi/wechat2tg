@@ -56,7 +56,11 @@ impl Bridge {
         {
             return chat_mode == "compatible";
         }
-        if let Ok(mode) = std::env::var("TELEGRAM_DISPLAY_MODE")
+        if let Some(mode) = bridge_webui::v6_setting(self.store.as_ref(), "TELEGRAM_DISPLAY_MODE")
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_ascii_lowercase())
             && matches!(mode.as_str(), "compatible" | "enhanced")
         {
             return mode == "compatible";
@@ -82,8 +86,10 @@ impl Bridge {
                 category.to_uppercase()
             }
         );
-        let mut chat = std::env::var(env_key)
+        let mut chat = bridge_webui::v6_setting(self.store.as_ref(), &env_key)
+            .await
             .ok()
+            .flatten()
             .and_then(|s| s.trim().parse::<i64>().ok())
             .filter(|n| *n < 0);
         if chat.is_none() && category == "unified" {
@@ -102,9 +108,9 @@ impl Bridge {
                 id
             } else {
                 let name = match category {
-                    "contact" => "WeChat 好友",
-                    "room" => "WeChat 群聊",
-                    "official" => "WeChat 公众号",
+                    "contact" => "WeChat Contacts",
+                    "room" => "WeChat Groups",
+                    "official" => "WeChat Official Accounts",
                     _ => "WeChat",
                 };
                 let id = user
@@ -185,6 +191,24 @@ impl Bridge {
                 "仅支持群组中使用"
             }
         );
+        // Block whole-group /unbind or /quit inside any managed Forum / Official Account Forum General topic (`v6` parity).
+        let is_managed_forum = self
+            .store
+            .managed_forum_ids()
+            .await
+            .unwrap_or_default()
+            .contains(&id);
+        if msg.message_thread_id.is_none() && (is_managed_forum || msg.chat.is_forum == Some(true))
+        {
+            anyhow::bail!(
+                "{}",
+                if en {
+                    "Cannot unbind or delete a shared Forum Topics group. Use /official or run inside a specific topic."
+                } else {
+                    "公众号/共享话题群不支持整群解绑或解散，请在具体话题内操作或在私聊中使用 /official。"
+                }
+            );
+        }
         let current = self
             .store
             .get_binding_by_tg(id, msg.message_thread_id)
@@ -286,7 +310,7 @@ impl Bridge {
         Ok(report)
     }
 
-    async fn move_route(&self, old: Binding, fold: bool) -> Result<Binding> {
+    pub(crate) async fn move_route(&self, old: Binding, fold: bool) -> Result<Binding> {
         let mode = self
             .cfg
             .forum_mode(&self.runtime_cfg.read().await.forum_topics_mode);
@@ -373,11 +397,34 @@ impl Bridge {
         }
         next.updated_at = Utc::now().timestamp();
         self.bind_route(&next).await?;
-        if old.tg_topic_id.is_none()
-            && fold
-            && let Some(user) = &self.user_mtproto
-        {
-            let _ = user.archive_chats(&[old.tg_chat_id], true).await;
+        if old.tg_topic_id.is_none() && fold {
+            if let Some(user) = &self.user_mtproto {
+                let _ = user.archive_chats(&[old.tg_chat_id], true).await;
+            }
+            // Post a zero-copy jump anchor into the new topic pointing back to the archived group (`v6` parity).
+            let jump_url = self.build_chat_jump_url(old.tg_chat_id, None).await;
+            let anchor_text = match jump_url {
+                Some(url) => format!(
+                    "📌 历史记录保留在原独立群（已归档）：<a href=\"{}\">点此直达原群查看历史</a>",
+                    escape_html(&url)
+                ),
+                None => format!(
+                    "📌 历史记录保留在原独立群（已归档，群 ID <code>{}</code>）。",
+                    old.tg_chat_id
+                ),
+            };
+            let _ = self
+                .tg
+                .send_message(
+                    next.tg_chat_id,
+                    &anchor_text,
+                    &SendOptions {
+                        topic_id: next.tg_topic_id,
+                        disable_notification: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
         }
         // Close the old topic cleanly when popping out to a standalone group (`v6` parity).
         if !fold
@@ -563,7 +610,7 @@ impl Bridge {
             raw_wechat_content: true,
             ..Default::default()
         };
-        let tz = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let tz = bridge_core::configured_tz_offset();
         let mut copied = 0;
         let mut skipped = 0;
         let mut last_cluster_ts: Option<i64> = None;
@@ -580,17 +627,22 @@ impl Bridge {
                 && m.revoke_status.as_deref() != Some("revoked")
                 && !matches!(m.status.as_str(), "failed" | "sending" | "unknown")
             {
+                let ts_secs = if m.timestamp > 10_000_000_000 {
+                    m.timestamp / 1000
+                } else {
+                    m.timestamp
+                };
                 // Insert 30-min time-cluster header (matching `v6` ForumMigrationService).
-                if m.timestamp > 0
-                    && last_cluster_ts.is_none_or(|prev| (m.timestamp - prev).abs() >= 1800)
-                    && let Some(dt) = chrono::DateTime::from_timestamp(m.timestamp, 0)
+                if ts_secs > 0
+                    && last_cluster_ts.is_none_or(|prev| (ts_secs - prev).abs() >= 1800)
+                    && let Some(dt) = chrono::DateTime::from_timestamp(ts_secs, 0)
                 {
                     let label = format!("🕒 {}", dt.with_timezone(&tz).format("%Y-%m-%d %H:%M"));
                     let _ = self
                         .tg
                         .send_message(b.tg_chat_id, &format!("<i>{label}</i>"), &opts)
                         .await;
-                    last_cluster_ts = Some(m.timestamp);
+                    last_cluster_ts = Some(ts_secs);
                 }
                 let source = match m
                     .remote_id
@@ -636,7 +688,7 @@ impl Bridge {
                     }
                 }
                 if !sent && !m.body.trim().is_empty() {
-                    let ts_str = chrono::DateTime::from_timestamp(m.timestamp, 0)
+                    let ts_str = chrono::DateTime::from_timestamp(ts_secs, 0)
                         .map(|d| d.with_timezone(&tz).format("%m-%d %H:%M").to_string())
                         .unwrap_or_default();
                     let text = if ts_str.is_empty() {

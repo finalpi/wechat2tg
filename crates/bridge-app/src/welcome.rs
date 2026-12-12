@@ -160,6 +160,105 @@ fn mode_display(mode: &str, en: bool) -> &'static str {
     }
 }
 
+fn render_step1_mode_card(
+    mode: &str,
+    locked: bool,
+    en: bool,
+) -> (String, String, InlineKeyboardMarkup) {
+    let lines = if en {
+        vec![
+            "<b>Chat Layout Mode (Optional)</b>".to_string(),
+            String::new(),
+            "• <b>Standalone Private Groups (Default)</b> — Classic 1 Telegram group per WeChat chat (pairs nicely with 7-day auto-archive).".to_string(),
+            "• <b>Official Accounts Topics Only</b> — Collects Official/Service Accounts into 1 topic forum while keeping friends and groups as standalone groups.".to_string(),
+            "• <b>3 Categorized Forums</b> — Organizes Contacts, Groups, and Official Accounts into 3 forum supergroups.".to_string(),
+            "• <b>Single Unified Forum</b> — Puts every WeChat conversation inside 1 \"WeChat\" forum.".to_string(),
+            String::new(),
+            format!(
+                "Current: <b>{}</b>{}",
+                escape_html(mode_display(mode, true)),
+                if locked { " (locked by FORUM_TOPICS_MODE)" } else { "" }
+            ),
+        ]
+    } else {
+        vec![
+            "<b>自定义收纳模式（可选）</b>".to_string(),
+            String::new(),
+            "• <b>独立私人群组（默认）</b> — 每个微信会话建一个独立 TG 群（可配合 7 天自动归档，活跃时自动移出）。".to_string(),
+            "• <b>仅公众号/服务号话题</b> — 仅把公众号与服务号收进 1 个话题群，好友和微信群继续保持独立群。".to_string(),
+            "• <b>分类 3 话题群</b> — 按「联系人 / 微信群 / 公众号」收进 3 个话题群。".to_string(),
+            "• <b>单一总群</b> — 所有好友、群聊、公众号全部收进 1 个「WeChat」话题群。".to_string(),
+            String::new(),
+            format!(
+                "当前已选：<b>{}</b>{}",
+                escape_html(mode_display(mode, false)),
+                if locked {
+                    "（由环境变量 FORUM_TOPICS_MODE 锁定）"
+                } else {
+                    ""
+                }
+            ),
+        ]
+    };
+    let mut rows = Vec::new();
+    if !locked {
+        rows.push(vec![
+            InlineButton::callback(
+                format!(
+                    "{}{}",
+                    if mode == "off" { "✓ " } else { "" },
+                    if en { "Standalone Groups" } else { "独立私人群组" }
+                ),
+                "ob:mode:off",
+            ),
+            InlineButton::callback(
+                format!(
+                    "{}{}",
+                    if mode == "official_only" { "✓ " } else { "" },
+                    if en { "Official Topics Only" } else { "仅公众号话题" }
+                ),
+                "ob:mode:official_only",
+            ),
+        ]);
+        rows.push(vec![
+            InlineButton::callback(
+                format!(
+                    "{}{}",
+                    if mode == "categorized" { "✓ " } else { "" },
+                    if en { "3 Forums" } else { "分类 3 话题群" }
+                ),
+                "ob:mode:categorized",
+            ),
+            InlineButton::callback(
+                format!(
+                    "{}{}",
+                    if mode == "unified" { "✓ " } else { "" },
+                    if en { "Single Forum" } else { "单一总群" }
+                ),
+                "ob:mode:unified",
+            ),
+        ]);
+    }
+    rows.push(vec![
+        InlineButton::callback(
+            if en {
+                "Next: Preferences ›"
+            } else {
+                "下一步：常用偏好 ›"
+            },
+            "ob:step:2",
+        )
+        .with_style("primary"),
+        InlineButton::callback(
+            if en { "Skip to Login" } else { "直接去登录" },
+            "ob:step:3",
+        ),
+    ]);
+    let html = lines.join("\n");
+    let rich_html = bridge_core::html_to_rich_html(&html);
+    (html, rich_html, InlineKeyboardMarkup { rows })
+}
+
 fn render_step2_preferences_card(cfg: &BotRuntimeConfig) -> (String, String, InlineKeyboardMarkup) {
     let en = cfg.language.starts_with("en");
     let items: [(&str, &str, bool); 4] = [
@@ -467,7 +566,7 @@ impl Bridge {
         let en = cfg.language.starts_with("en");
         let tg_ok = match &self.user_mtproto {
             Some(u) => u.is_authorized().await,
-            None => true,
+            None => false,
         };
         let wx_ok = self.active_wxid().await.is_some();
         let pref_val = if en {
@@ -648,10 +747,24 @@ impl Bridge {
         }
         let tg_ok = match &self.user_mtproto {
             Some(u) => u.is_authorized().await,
-            None => true,
+            None => false,
         };
         let wx_ok = self.active_wxid().await.is_some();
-        let (html, rich_html, kb) = if tg_ok && wx_ok {
+        // Refresh Telegram Mini App menu button when configured (`v6` parity).
+        if self.cfg.webui_enabled
+            && let Some(mini_url) = bridge_webui::v6_setting(self.store.as_ref(), "WEBUI_MINI_APP_URL")
+                .await
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| self.cfg.webui_mini_app_url.clone())
+        {
+            let _ = self
+                .tg
+                .set_chat_menu_button_webapp(msg.chat.id, "控制台", &mini_url)
+                .await;
+        }
+        let (html, rich_html, kb) = if cfg.onboarding_completed || (tg_ok && wx_ok) {
             self.render_status_dashboard(&cfg).await
         } else {
             self.render_welcome_card(&cfg).await
@@ -740,7 +853,7 @@ impl Bridge {
         }
         if action == "open:blacklist" {
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
-            self.show_blacklist_card(m.chat.id, m.message_thread_id, None)
+            self.show_blacklist_card(m.chat.id, m.message_thread_id, Some(m.message_id))
                 .await;
             return;
         }
@@ -768,10 +881,10 @@ impl Bridge {
             let _ = self.tg.set_my_commands(&commands_for(&snapshot.language)).await;
             let tg_ok = match &self.user_mtproto {
                 Some(u) => u.is_authorized().await,
-                None => true,
+                None => false,
             };
             let wx_ok = self.active_wxid().await.is_some();
-            let (html, rich_html, kb) = if tg_ok && wx_ok {
+            let (html, rich_html, kb) = if snapshot.onboarding_completed || (tg_ok && wx_ok) {
                 self.render_status_dashboard(&snapshot).await
             } else {
                 self.render_welcome_card(&snapshot).await
@@ -874,7 +987,10 @@ impl Bridge {
         }
         if action == "step:1" {
             let cfg = self.runtime_cfg.read().await.clone();
-            let (html, rich_html, kb) = render_step2_preferences_card(&cfg);
+            let en = cfg.language.starts_with("en");
+            let mode = self.cfg.forum_mode(&cfg.forum_topics_mode);
+            let locked = self.cfg.forum_override.is_some();
+            let (html, rich_html, kb) = render_step1_mode_card(&mode, locked, en);
             let _ = self
                 .tg
                 .deliver_rich_card_ref(
@@ -893,13 +1009,35 @@ impl Bridge {
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             return;
         }
-        if let Some(mode) = action
-            .strip_prefix("mode:")
-            .or_else(|| action.strip_prefix("quickmode:"))
+        if let Some((is_quick, mode)) = action
+            .strip_prefix("quickmode:")
+            .map(|m| (true, m))
+            .or_else(|| action.strip_prefix("mode:").map(|m| (false, m)))
         {
-            let _ = self.change_forum_mode(mode).await;
-            let cfg = self.runtime_cfg.read().await.clone();
-            let (html, rich_html, kb) = render_step2_preferences_card(&cfg);
+            let en = self.runtime_cfg.read().await.language.starts_with("en");
+            if let Err(err) = self.change_forum_mode(mode).await {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some(&err.to_string()), true)
+                    .await;
+                return;
+            }
+            let snapshot = if is_quick {
+                let mut cfg = self.runtime_cfg.write().await;
+                cfg.onboarding_completed = true;
+                let s = cfg.clone();
+                drop(cfg);
+                let _ = self.store.save_v6_bot_config(&s).await;
+                s
+            } else {
+                self.runtime_cfg.read().await.clone()
+            };
+            let effective = self.cfg.forum_mode(&snapshot.forum_topics_mode);
+            let (html, rich_html, kb) = if is_quick {
+                self.render_status_dashboard(&snapshot).await
+            } else {
+                render_step1_mode_card(&effective, self.cfg.forum_override.is_some(), en)
+            };
             let _ = self
                 .tg
                 .deliver_rich_card_ref(
@@ -915,7 +1053,18 @@ impl Bridge {
                     compat,
                 )
                 .await;
-            let _ = self.tg.answer_callback_query(&cb.id, Some("已切换模式"), false).await;
+            let toast = if is_quick {
+                if en {
+                    format!("Mode saved: {}", mode_display(&effective, true))
+                } else {
+                    format!("已设为{}", mode_display(&effective, false))
+                }
+            } else if en {
+                format!("Selected {}", mode_display(&effective, true))
+            } else {
+                format!("已选择{}", mode_display(&effective, false))
+            };
+            let _ = self.tg.answer_callback_query(&cb.id, Some(&toast), false).await;
             return;
         }
         if action == "login:tg" {

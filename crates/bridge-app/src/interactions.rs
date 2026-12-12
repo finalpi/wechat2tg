@@ -243,6 +243,7 @@ pub struct DirectoryScope {
     pub chat_id: i64,
     pub user_id: i64,
     pub thread_id: Option<i64>,
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -348,6 +349,15 @@ pub struct InteractionStore {
     pub orphan_sessions: HashMap<String, OrphanScanSession>,
     /// Active interactive Telegram User MTProto login state in owner DM (`v6` parity).
     pub tg_auth_state: Option<TgAuthInteractiveState>,
+    /// Cancellation token for an active background `/forum` batch migration.
+    pub forum_migration_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Short-lived in-memory `/moments` page cache keyed by `account:target:cursor`.
+    pub moment_page_cache: HashMap<String, (Vec<Value>, u64, Option<String>, std::time::Instant)>,
+    /// Current photo index for Compat-mode in-place `/moments` photo flipping `(chat, topic, msg_id) -> idx`.
+    pub moment_photo_index: HashMap<(i64, Option<i64>, i64), usize>,
+    /// In-flight / recent WeChat native voice-to-text requests (`talker:new_msg_id` -> started time)
+    /// to prevent parallel duplicate ASR calls on double-tap (10-min dedup matching `v6`).
+    pub wvt_recent: HashMap<String, std::time::Instant>,
 }
 
 impl InteractionStore {
@@ -387,11 +397,8 @@ impl InteractionStore {
         tok
     }
 
-    pub fn resolve_blacklist_target(&self, raw_or_tok: &str) -> String {
-        self.blacklist_targets
-            .get(raw_or_tok)
-            .cloned()
-            .unwrap_or_else(|| raw_or_tok.to_string())
+    pub fn resolve_blacklist_target(&self, raw_or_tok: &str) -> Option<String> {
+        self.blacklist_targets.get(raw_or_tok).cloned()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -606,7 +613,11 @@ impl InteractionStore {
         let token = parts.next()?;
         let op = parts.next()?;
         let state = self.directories.get(token)?.clone();
-        if state.scope.chat_id != scope.chat_id || state.scope.thread_id != scope.thread_id {
+        if state.scope.chat_id != scope.chat_id
+            || state.scope.thread_id != scope.thread_id
+            || state.scope.user_id != scope.user_id
+            || state.scope.account_id != scope.account_id
+        {
             return None;
         }
         match op {

@@ -53,17 +53,24 @@ pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
         .and_then(|b| b.buffer.clone())
         .unwrap_or_default();
 
+    let mut new_msg_id = raw.new_msg_id.clone();
+    let mut is_self = is_self;
     let mut content = parse_content(raw.msg_type, body_str, &thumb_b64);
 
     // Self-sent / WeCom `<sysmsg type="paymsg"><PayMsgType>14</PayMsgType>` carries
-    // URL-encoded `<appmsgcontent>` and the real target `<tousername>` (matching `v6`).
+    // URL-encoded `<appmsgcontent>`, target `<tousername>`, and `<msgsvrid>` (matching `v6`).
     if matches!(raw.msg_type, 10000 | 10002)
-        && let Some((target_override, decoded_xml)) = bridge_core::parse_paymsg_red_packet(body_str)
+        && let Some((target_override, svrid_override, decoded_xml)) =
+            bridge_core::parse_paymsg_red_packet_full(body_str)
     {
         if let Some(target) = target_override
             && (conversation_id == self_wxid || conversation_id.is_empty())
         {
             conversation_id = target;
+            is_self = true;
+        }
+        if let Some(svrid) = svrid_override {
+            new_msg_id = svrid;
         }
         if let Some(rp) = parse_red_packet_xml(&decoded_xml) {
             content = MessageContent::RedPacket {
@@ -84,7 +91,7 @@ pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
         || conversation_id.ends_with("@im.chatroom");
 
     CanonicalMessage {
-        new_msg_id: raw.new_msg_id.clone(),
+        new_msg_id,
         msg_id: raw.msg_id,
         conversation_id,
         sender_id: sender_id.to_string(),
@@ -99,32 +106,24 @@ pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
 
 fn parse_content(msg_type: i32, body: &str, thumb_b64: &str) -> MessageContent {
     match msg_type {
-        1 => {
-            if let Some(sol) = parse_solitaire(body) {
-                MessageContent::Solitaire {
-                    title: sol.title,
-                    items: sol.items,
-                    raw_text: body.to_string(),
-                    raw_xml: String::new(),
-                }
-            } else {
-                MessageContent::Text {
-                    text: body.to_string(),
-                }
-            }
-        }
+        1 => MessageContent::Text {
+            text: body.to_string(),
+        },
         3 => {
-            let (aes_key, cdn_url, length, hd_url, hd_length, tp_url, tp_auth_key) =
-                parse_img_attrs(body);
+            let img = parse_img_attrs(body);
             MessageContent::Image {
                 xml: body.to_string(),
-                aes_key,
-                cdn_url,
-                length,
-                hd_url,
-                hd_length,
-                tp_url,
-                tp_auth_key,
+                aes_key: img.aes_key,
+                cdn_url: img.mid_url,
+                thumb_url: img.thumb_url,
+                length: img.length,
+                hd_url: img.hd_url,
+                hd_length: img.hd_length,
+                tp_url: img.tp_hd_url,
+                tp_mid_url: img.tp_url,
+                tp_thumb_url: img.tp_thumb_url,
+                tp_thumb_aes_key: img.tp_thumb_aes_key,
+                tp_auth_key: img.tp_auth_key,
             }
         }
         34 => {
@@ -231,15 +230,18 @@ fn parse_content(msg_type: i32, body: &str, thumb_b64: &str) -> MessageContent {
             }
         }
         49 => parse_app_content(body),
-        50 => MessageContent::CallStatus {
-            text: bridge_core::parse_voip_bubble_msg(body).unwrap_or_else(|| {
-                if body.contains("video") {
-                    "视频通话".into()
-                } else {
-                    "语音通话".into()
+        50 => {
+            // Only forward `<voipmsg type="VoIPBubbleMsg">` call status bubbles; silently drop
+            // signaling packets (matching `v6:src/util/WechatCallStatus.ts:5-15`).
+            if let Some(text) = bridge_core::parse_voip_bubble_msg(body) {
+                MessageContent::CallStatus { text }
+            } else {
+                MessageContent::Unsupported {
+                    msg_type: 50,
+                    label: String::new(),
                 }
-            }),
-        },
+            }
+        }
         56 => MessageContent::Unsupported {
             msg_type: 56,
             label: String::new(),
@@ -264,16 +266,12 @@ fn parse_content(msg_type: i32, body: &str, thumb_b64: &str) -> MessageContent {
                         text: String::new(),
                     }
                 }
-            } else if (body.contains("type=\"paymsg\"") || body.contains("type='paymsg'"))
-                && body.contains("<PayMsgType>14</PayMsgType>")
-            {
-                MessageContent::Pat {
-                    text: "🧧 收到红包，请在微信客户端查看。".into(),
-                }
             } else if msg_type == 10002
                 || body.contains("<sysmsg")
                 || body.contains("pullfunctionmsg")
                 || body.contains("MMKANYIKAN")
+                || body.contains("<newcount>")
+                || body.contains("<version>")
             {
                 // Drop internal WeChat protocol sysmsgs (functionmsg, red-dot, extinfo, etc.)
                 MessageContent::Unsupported {
@@ -291,8 +289,21 @@ fn parse_content(msg_type: i32, body: &str, thumb_b64: &str) -> MessageContent {
                     MessageContent::Pat {
                         text: "🧧 收到红包，请在微信客户端查看。".into(),
                     }
-                } else {
+                } else if plain.contains("你已添加了")
+                    || plain.contains("你们已经是好友")
+                    || plain.contains("现在可以开始聊天")
+                    || plain.contains("以上是打招呼的内容")
+                    || plain.contains("通过了你的朋友验证请求")
+                    || plain.contains("我通过了你的朋友验证请求")
+                {
+                    // Preserve new-friend notices for `send_new_friend_card` routing (`v6:WechatClient.ts`).
                     MessageContent::Pat { text: plain }
+                } else {
+                    // Drop generic MsgType=10000 room/system notices (join/leave/rename/etc.) matching `v6`.
+                    MessageContent::Unsupported {
+                        msg_type,
+                        label: String::new(),
+                    }
                 }
             }
         }
@@ -340,6 +351,7 @@ fn parse_app_content(body: &str) -> MessageContent {
                 },
                 description: app.des,
                 url: app.url,
+                cover_url: app.thumb_url,
             },
             6 => MessageContent::File {
                 title: app.title,
@@ -386,6 +398,7 @@ fn parse_app_content(body: &str) -> MessageContent {
                         },
                         description: app.des,
                         url: app.url,
+                        cover_url: app.thumb_url,
                     }
                 }
             }
@@ -395,6 +408,7 @@ fn parse_app_content(body: &str) -> MessageContent {
                         title: app.title,
                         description: app.des,
                         url: app.url,
+                        cover_url: app.thumb_url,
                     };
                 }
                 let articles = parse_official_articles_xml(body);
@@ -402,11 +416,24 @@ fn parse_app_content(body: &str) -> MessageContent {
                     || (articles.len() == 1 && !articles[0].cover_url.trim().is_empty())
                 {
                     MessageContent::OfficialArticles { articles }
+                } else if !app.thumb_url.trim().is_empty()
+                    && (!app.title.trim().is_empty() || !app.url.trim().is_empty())
+                {
+                    // Single link (`app_type=5`) with `<thumburl>` renders as a rich article card (`v6:articles.ts:55-57`).
+                    MessageContent::OfficialArticles {
+                        articles: vec![bridge_core::OfficialArticleItem {
+                            title: app.title,
+                            digest: app.des,
+                            url: app.url,
+                            cover_url: app.thumb_url,
+                        }],
+                    }
                 } else {
                     MessageContent::Link {
                         title: app.title,
                         description: app.des,
                         url: app.url,
+                        cover_url: app.thumb_url,
                     }
                 }
             }
@@ -479,6 +506,7 @@ fn parse_app_content(body: &str) -> MessageContent {
                 },
                 description: app.des,
                 url: app.url,
+                cover_url: app.thumb_url,
             },
             2000 => {
                 if let Some(tr) = parse_transfer_xml(body) {
@@ -642,19 +670,25 @@ fn strip_xml_tags(input: &str) -> String {
     out.trim().to_string()
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_img_attrs(xml: &str) -> (String, String, u64, String, u64, String, String) {
+#[derive(Default)]
+struct ParsedImgAttrs {
+    aes_key: String,
+    mid_url: String,
+    thumb_url: String,
+    hd_url: String,
+    length: u64,
+    hd_length: u64,
+    tp_hd_url: String,
+    tp_url: String,
+    tp_thumb_url: String,
+    tp_thumb_aes_key: String,
+    tp_auth_key: String,
+}
+
+fn parse_img_attrs(xml: &str) -> ParsedImgAttrs {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
-    let (mut aes_key, mut mid_url, mut hd_url, mut length, mut hd_length, mut tp_url, mut tp_auth) = (
-        String::new(),
-        String::new(),
-        String::new(),
-        0u64,
-        0u64,
-        String::new(),
-        String::new(),
-    );
+    let mut out = ParsedImgAttrs::default();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
@@ -663,19 +697,22 @@ fn parse_img_attrs(xml: &str) -> (String, String, u64, String, u64, String, Stri
                         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
                         let v = attr.unescape_value().unwrap_or_default();
                         match k.as_str() {
-                            "aeskey" => aes_key = v.into_owned(),
-                            "cdnmidimgurl" => mid_url = v.into_owned(),
-                            "cdnbigimgurl" => hd_url = v.into_owned(),
+                            "aeskey" => out.aes_key = v.into_owned(),
+                            "cdnmidimgurl" => out.mid_url = v.into_owned(),
+                            "cdnthumburl" => out.thumb_url = v.into_owned(),
+                            "cdnbigimgurl" => out.hd_url = v.into_owned(),
                             "length" => {
-                                length = v.trim().parse().unwrap_or(0);
+                                out.length = v.trim().parse().unwrap_or(0);
                             }
                             "hdlength" => {
-                                hd_length = v.trim().parse().unwrap_or(0);
+                                out.hd_length = v.trim().parse().unwrap_or(0);
                             }
-                            "tphdurl" => tp_url = v.into_owned(),
-                            "tpurl" if tp_url.is_empty() => tp_url = v.into_owned(),
-                            "tpauthkey" | "authkey" if tp_auth.is_empty() => {
-                                tp_auth = v.into_owned();
+                            "tphdurl" => out.tp_hd_url = v.into_owned(),
+                            "tpurl" => out.tp_url = v.into_owned(),
+                            "tpthumburl" => out.tp_thumb_url = v.into_owned(),
+                            "tpthumbaeskey" => out.tp_thumb_aes_key = v.into_owned(),
+                            "tpauthkey" | "authkey" if out.tp_auth_key.is_empty() => {
+                                out.tp_auth_key = v.into_owned();
                             }
                             _ => {}
                         }
@@ -688,21 +725,7 @@ fn parse_img_attrs(xml: &str) -> (String, String, u64, String, u64, String, Stri
         }
         buf.clear();
     }
-    let primary_url = if !hd_url.is_empty() {
-        hd_url.clone()
-    } else {
-        mid_url
-    };
-    let final_len = if hd_length > 0 { hd_length } else { length };
-    (
-        aes_key,
-        primary_url,
-        final_len,
-        hd_url,
-        hd_length,
-        tp_url,
-        tp_auth,
-    )
+    out
 }
 
 fn parse_voice_attrs(xml: &str) -> (u32, String, u64) {

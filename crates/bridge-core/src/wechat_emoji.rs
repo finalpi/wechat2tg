@@ -8,6 +8,7 @@ const CUSTOM_EMOJI_BUDGET: usize = 100;
 pub struct WechatCustomEmoji {
     pub id: &'static str,
     pub emoji: &'static str,
+    pub canonical_alias: &'static str,
 }
 
 /// Complete 107-entry `WeChatPack` custom emoji table matching `v6` (`WechatCustomEmojiData.ts`),
@@ -297,12 +298,65 @@ fn emoji_map() -> &'static HashMap<&'static str, WechatCustomEmoji> {
     MAP.get_or_init(|| {
         let mut m = HashMap::with_capacity(300);
         for &(aliases, id, emoji) in ENTRIES {
+            let canonical_alias = aliases.first().copied().unwrap_or("");
             for &alias in aliases {
-                m.insert(alias, WechatCustomEmoji { id, emoji });
+                m.insert(
+                    alias,
+                    WechatCustomEmoji {
+                        id,
+                        emoji,
+                        canonical_alias,
+                    },
+                );
             }
         }
         m
     })
+}
+
+fn emoji_by_id() -> &'static HashMap<&'static str, &'static str> {
+    static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = HashMap::with_capacity(ENTRIES.len());
+        for &(aliases, id, _) in ENTRIES {
+            if let Some(&canonical) = aliases.first() {
+                m.insert(id, canonical);
+            }
+        }
+        m
+    })
+}
+
+fn percent_encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.as_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~' | b'!');
+        if keep {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn format_webp_emoji_link(canonical_alias: &str, display_alias: &str) -> String {
+    let name = canonical_alias
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(canonical_alias);
+    let encoded = percent_encode_uri_component(name);
+    format!(
+        "<a href=\"https://raw.githubusercontent.com/finalpi/wechat-emoji/main/{encoded}.webp\">{}</a>",
+        escape_html(display_alias)
+    )
+}
+
+/// Returns whether `TELEGRAM_EMOJI_FALLBACK` requests `.webp` links (`true` unless set to `"text"`).
+pub fn emoji_fallback_links_enabled() -> bool {
+    !std::env::var("TELEGRAM_EMOJI_FALLBACK")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("text"))
 }
 
 fn unicode_fallback_map() -> &'static HashMap<&'static str, &'static str> {
@@ -319,11 +373,11 @@ fn unicode_fallback_map() -> &'static HashMap<&'static str, &'static str> {
 }
 
 /// Converts WeChat bracket emoji aliases (e.g. `[得意][微笑]`) in Telegram HTML text nodes into
-/// `<tg-emoji emoji-id="...">😎</tg-emoji>` (when `use_custom_emoji = true`), or Unicode fallbacks
-/// (`😎🙂`) when `emoji_picture = true`, or preserves raw `[得意]` aliases when both are false
-/// (matching `v6:src/util/EmojiUtils.ts:447-466`).
+/// `<tg-emoji emoji-id="...">😎</tg-emoji>` (when `use_custom_emoji = true`), or `.webp` image
+/// links when `emoji_picture = true` & `TELEGRAM_EMOJI_FALLBACK != "text"` (matching `v6:WechatCustomEmoji.ts`
+/// and `EmojiUtils.ts:447-466`), preserving raw `[alias]` when disabled.
 pub fn render_wechat_custom_emoji_html(html: &str, use_custom_emoji: bool) -> String {
-    render_wechat_emoji_html(html, use_custom_emoji, true)
+    render_wechat_emoji_html_bounded(html, use_custom_emoji, true, None)
 }
 
 pub fn render_wechat_emoji_html(
@@ -331,14 +385,37 @@ pub fn render_wechat_emoji_html(
     use_custom_emoji: bool,
     emoji_picture: bool,
 ) -> String {
-    if !html.contains('[') || (!use_custom_emoji && !emoji_picture) {
+    render_wechat_emoji_html_bounded(html, use_custom_emoji, emoji_picture, None)
+}
+
+pub fn render_wechat_emoji_html_bounded(
+    html: &str,
+    use_custom_emoji: bool,
+    emoji_picture: bool,
+    max_length: Option<usize>,
+) -> String {
+    if !html.contains('[') {
         return html.to_string();
+    }
+    if !use_custom_emoji {
+        if !emoji_picture || !emoji_fallback_links_enabled() {
+            return html.to_string();
+        }
+        let rendered = render_wechat_emoji_fallback_html(html, true);
+        if let Some(max_len) = max_length
+            && crate::html::visible_utf16_len(&rendered) > max_len
+            && crate::html::visible_utf16_len(html) <= max_len
+        {
+            return html.to_string();
+        }
+        return rendered;
     }
     let map = emoji_map();
     let unicode_map = unicode_fallback_map();
     let mut out = String::with_capacity(html.len() + 64);
     let mut protected_depth: usize = 0;
-    let mut remaining = CUSTOM_EMOJI_BUDGET;
+    let existing_custom = html.matches("<tg-emoji").count();
+    let mut remaining = CUSTOM_EMOJI_BUDGET.saturating_sub(existing_custom);
     let mut i = 0usize;
     let bytes = html.as_bytes();
 
@@ -376,7 +453,7 @@ pub fn render_wechat_emoji_html(
             let alias = &html[i..=i + 1 + rel_close];
             if let Some(entry) = map.get(alias) {
                 let fallback = escape_html(entry.emoji);
-                if use_custom_emoji && remaining > 0 {
+                if remaining > 0 {
                     remaining -= 1;
                     out.push_str("<tg-emoji emoji-id=\"");
                     out.push_str(entry.id);
@@ -391,6 +468,104 @@ pub fn render_wechat_emoji_html(
             }
             if let Some(&unicode) = unicode_map.get(alias) {
                 out.push_str(&escape_html(unicode));
+                i += rel_close + 2;
+                continue;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if let Some(max_len) = max_length
+        && crate::html::visible_utf16_len(&out) > max_len
+        && crate::html::visible_utf16_len(html) <= max_len
+    {
+        return html.to_string();
+    }
+    out
+}
+
+/// Compatibility fallback renderer matching `v6:WechatCustomEmoji.ts:renderWechatEmojiFallbackHtml`.
+/// Downgrades both `<tg-emoji>` spans and literal `[alias]` tokens to GitHub `.webp` links
+/// (up to 100 links) when `links = true`, or to original `[alias]` text when `links = false`.
+pub fn render_wechat_emoji_fallback_html(html: &str, links: bool) -> String {
+    if !html.contains('[') && !html.contains("<tg-emoji") {
+        return html.to_string();
+    }
+    let map = emoji_map();
+    let by_id = emoji_by_id();
+    let existing_links = html.matches("<a ").count() + html.matches("<a>").count();
+    let mut remaining = CUSTOM_EMOJI_BUDGET.saturating_sub(existing_links);
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut protected_depth: usize = 0;
+    let mut i = 0usize;
+    let bytes = html.as_bytes();
+
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(rel_end) = html[i..].find('>')
+        {
+            let tag = &html[i..=i + rel_end];
+            let lower = tag.to_ascii_lowercase();
+            if lower.starts_with("<tg-emoji") {
+                let after_open = i + rel_end + 1;
+                if let Some(close_rel) = html[after_open..].to_ascii_lowercase().find("</tg-emoji>")
+                {
+                    let fallback = &html[after_open..after_open + close_rel];
+                    let id = tag
+                        .split("emoji-id")
+                        .nth(1)
+                        .and_then(|s| s.split(['"', '\'']).nth(1))
+                        .unwrap_or("");
+                    if let Some(&canonical) = by_id.get(id)
+                        && protected_depth == 0
+                    {
+                        if links && remaining > 0 {
+                            remaining -= 1;
+                            out.push_str(&format_webp_emoji_link(canonical, canonical));
+                        } else {
+                            out.push_str(&escape_html(canonical));
+                        }
+                    } else {
+                        out.push_str(fallback);
+                    }
+                    i = after_open + close_rel + "</tg-emoji>".len();
+                    continue;
+                }
+            }
+            out.push_str(tag);
+            let inner = tag[1..tag.len() - 1].trim();
+            let is_close = inner.starts_with('/');
+            let name = inner
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if matches!(name.as_str(), "a" | "code" | "pre" | "tg-emoji" | "tg-time") {
+                if is_close {
+                    protected_depth = protected_depth.saturating_sub(1);
+                } else if !inner.ends_with('/') {
+                    protected_depth += 1;
+                }
+            }
+            i += rel_end + 1;
+            continue;
+        }
+        if protected_depth == 0
+            && bytes[i] == b'['
+            && let Some(rel_close) = html[i + 1..].find([']', '[', '<', '\r', '\n'])
+            && html.as_bytes()[i + 1 + rel_close] == b']'
+        {
+            let alias = &html[i..=i + 1 + rel_close];
+            if let Some(entry) = map.get(alias) {
+                if links && remaining > 0 {
+                    remaining -= 1;
+                    out.push_str(&format_webp_emoji_link(entry.canonical_alias, alias));
+                } else {
+                    out.push_str(&escape_html(alias));
+                }
                 i += rel_close + 2;
                 continue;
             }

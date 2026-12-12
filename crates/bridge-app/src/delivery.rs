@@ -74,7 +74,12 @@ impl Bridge {
             Some(raw) => serde_json::from_str(&raw).map_err(|_| unknown())?,
             None => {
                 let rendered = if opts.raw_wechat_content {
-                    bridge_core::render_wechat_emoji_html(html, effective_custom, emoji_picture)
+                    bridge_core::render_wechat_emoji_html_bounded(
+                        html,
+                        effective_custom,
+                        emoji_picture,
+                        Some(4096),
+                    )
                 } else {
                     html.to_string()
                 };
@@ -104,23 +109,34 @@ impl Bridge {
                 options.reply_markup = None;
             }
             let result = self.tg.send_message(item.tg_chat_id, part, &options).await;
+            let fallback_links = emoji_picture || bridge_core::emoji_fallback_links_enabled();
             let sent = match result {
                 Err(TelegramError::Api { code: 400, .. }) if part.contains("<tg-emoji") => {
                     self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
-                    let fallback = bridge_core::strip_telegram_custom_emoji(part);
+                    let cache_json = self.tg.export_custom_emoji_cache().to_string();
+                    let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
+                    let fallback = bridge_core::render_wechat_emoji_fallback_html(part, fallback_links);
                     self.tg
                         .send_message(item.tg_chat_id, &fallback, &options)
                         .await?
                 }
                 Ok(msg) => {
+                    let was_confirmed = self.tg.is_custom_emoji_confirmed(item.tg_chat_id);
+                    let was_rejected = self.tg.is_custom_emoji_rejected(item.tg_chat_id);
                     if self.tg.observe_custom_emoji_result(item.tg_chat_id, part, &msg) {
-                        let fallback = bridge_core::strip_telegram_custom_emoji(part);
+                        let cache_json = self.tg.export_custom_emoji_cache().to_string();
+                        let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
+                        let fallback =
+                            bridge_core::render_wechat_emoji_fallback_html(part, fallback_links);
                         if fallback != *part {
                             let _ = self
                                 .tg
                                 .edit_message_text(item.tg_chat_id, msg.message_id, &fallback, &options)
                                 .await;
                         }
+                    } else if !was_confirmed && !was_rejected && self.tg.is_custom_emoji_confirmed(item.tg_chat_id) {
+                        let cache_json = self.tg.export_custom_emoji_cache().to_string();
+                        let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
                     }
                     msg
                 }

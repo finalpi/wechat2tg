@@ -96,21 +96,29 @@ pub async fn transcribe_tencent_asr(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let resp: Value = client
+    let mut http_resp = client
         .post(format!("https://{host}/"))
         .header("Content-Type", "application/json; charset=utf-8")
         .header("Host", host)
         .header("X-TC-Action", action)
         .header("X-TC-Version", version)
+        .header("X-TC-Region", "ap-guangzhou")
         .header("X-TC-Timestamp", timestamp.to_string())
         .header("Authorization", authorization)
         .body(payload)
         .send()
         .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .error_for_status()?;
+    let mut raw_body = Vec::new();
+    while let Some(chunk) = http_resp.chunk().await? {
+        if raw_body.len() + chunk.len() > 1024 * 1024 {
+            bail!("Tencent ASR response exceeded 1 MiB");
+        }
+        raw_body.extend_from_slice(&chunk);
+    }
+    let resp: Value = serde_json::from_slice(&raw_body)?;
 
     if let Some(err) = resp.pointer("/Response/Error/Message").and_then(Value::as_str) {
         bail!("Tencent ASR error: {err}");

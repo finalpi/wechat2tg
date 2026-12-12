@@ -785,7 +785,10 @@ impl WechatPadClient {
         chatroom_id: &str,
         announcement: &str,
     ) -> Result<()> {
-        let announcement = group_management::clearable(announcement, 2000)?;
+        let announcement = announcement.trim();
+        if announcement.encode_utf16().count() > 2000 {
+            bail!("最多允许 2000 个字符");
+        }
         self.require_admin(wxid, chatroom_id).await?;
         let resp: ApiResponse<Value> = self
             .http
@@ -897,13 +900,14 @@ impl WechatPadClient {
         bytes: Vec<u8>,
     ) -> Result<SendReceipt> {
         const LARGE_FILE_THRESHOLD: usize = 25 * 1024 * 1024 - 16;
+        let size = bytes.len() as u64;
         let is_large = bytes.len() >= LARGE_FILE_THRESHOLD;
         let part = Part::bytes(bytes)
             .file_name(file_name.to_string())
             .mime_str("application/octet-stream")?;
         if is_large {
             return self
-                .send_large_file_part(wxid, to_wxid, file_name, part)
+                .send_large_file_part(wxid, to_wxid, file_name, part, size)
                 .await;
         }
         self.send_file_part(wxid, to_wxid, file_name, part).await
@@ -924,7 +928,7 @@ impl WechatPadClient {
             .mime_str("application/octet-stream")?;
         if size >= LARGE_FILE_THRESHOLD {
             return self
-                .send_large_file_part(wxid, to_wxid, file_name, part)
+                .send_large_file_part(wxid, to_wxid, file_name, part, size)
                 .await;
         }
         self.send_file_part(wxid, to_wxid, file_name, part).await
@@ -937,17 +941,21 @@ impl WechatPadClient {
         to_wxid: &str,
         file_name: &str,
         part: Part,
+        size_bytes: u64,
     ) -> Result<SendReceipt> {
         let form = Form::new()
             .text("wxid", wxid.to_string())
             .text("toWxid", to_wxid.to_string())
             .text("fileName", file_name.to_string())
             .part("file", part);
+        // Scale timeout dynamically: 2.5s/MiB + 60s, clamped to [60s, 3600s] (matching `v6:WechatLargeFile.ts:27-33`).
+        let mib = size_bytes / (1024 * 1024);
+        let timeout_secs = (mib.saturating_mul(5) / 2 + 60).clamp(60, 3600);
         let resp = self
             .submit_message(
                 self.http
                     .post(self.url("/Msg/SendLargeFileBinary"))
-                    .timeout(Duration::from_secs(600))
+                    .timeout(Duration::from_secs(timeout_secs))
                     .multipart(form),
             )
             .await?;
@@ -1293,7 +1301,8 @@ impl WechatPadClient {
         );
         let grace_secs = [2u64, 4, 8];
         let mut grace_idx = 0usize;
-        for attempt in 1..=10 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        for attempt in 1..=12 {
             let resp: ApiResponse<Value> = self
                 .http
                 .post(self.url("/Tools/VoiceToText"))
@@ -1339,12 +1348,13 @@ impl WechatPadClient {
                 if status != "pending" || retry == 0 {
                     bail!("invalidVoiceTranscriptionResponse");
                 }
-                retry.min(10)
+                retry.min(15)
             };
-            if attempt == 10 {
+            if attempt == 12 || tokio::time::Instant::now() >= deadline {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(Duration::from_secs(wait_secs).min(remaining)).await;
         }
         bail!("voiceTranscriptionTimeout")
     }
@@ -1724,6 +1734,7 @@ impl WechatPadClient {
                 .http
                 .post(self.url("/Tools/DownloadFileMessage"))
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, "application/octet-stream")
                 .timeout(Duration::from_secs(180))
                 .body(body)
                 .send()
@@ -1962,8 +1973,229 @@ impl WechatPadClient {
         }
     }
 
-    /// Full WeChat / WeCom sticker downloader supporting `tpurl`+`tpauthkey` (AES-CBC),
-    /// `encrypturl`+`aeskey` (AES-CBC), plain `cdnurl`, and `/Tools/EmojiDownload` fallback.
+    /// Streams a WeCom (`@openim`) TP media file directly to disk with optional parallel Range
+    /// requests (`WECHAT_TP_DOWNLOAD_WORKERS`, default 4) and AES-128-ECB/CBC decryption,
+    /// avoiding buffering >50 MiB files in RAM (matching `v6:src/util/WechatTpMedia.ts:430-549`).
+    pub async fn download_tp_media_to_file(
+        &self,
+        tp_url: &str,
+        tp_auth_key: &str,
+        aes_key: &str,
+        use_cbc: bool,
+        dest: &std::path::Path,
+    ) -> Result<u64> {
+        let trimmed = tp_url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let after = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+            .context("tp_url must be http(s)")?;
+        let host = after.split(['/', ':']).next().unwrap_or("");
+        if !(host.ends_with(".work.weixin.qq.com")
+            || host == "work.weixin.qq.com"
+            || host.ends_with(".qpic.cn")
+            || host.ends_with(".wechat.com"))
+        {
+            bail!("tp_url host not allowed: {host}");
+        }
+        let workers: usize = std::env::var("WECHAT_TP_DOWNLOAD_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let head = {
+            let mut req = self
+                .http
+                .head(trimmed)
+                .header(reqwest::header::USER_AGENT, "MicroMessenger Client")
+                .timeout(Duration::from_secs(20));
+            if !tp_auth_key.trim().is_empty() {
+                req = req.header("authkey", tp_auth_key.trim());
+            }
+            req.send().await.ok()
+        };
+        let total_len = head
+            .as_ref()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.content_length())
+            .unwrap_or(0);
+        let accepts_ranges = head
+            .as_ref()
+            .and_then(|r| r.headers().get(reqwest::header::ACCEPT_RANGES))
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+
+        let raw_tmp = dest.with_extension("tp.raw");
+        const CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+        if accepts_ranges && total_len > CHUNK_SIZE && workers > 1 {
+            // Parallel ranged download into pre-sized file.
+            let file = tokio::fs::File::create(&raw_tmp).await?;
+            file.set_len(total_len).await?;
+            drop(file);
+            let mut ranges = Vec::new();
+            let mut off = 0u64;
+            while off < total_len {
+                let end = (off + CHUNK_SIZE - 1).min(total_len - 1);
+                ranges.push((off, end));
+                off = end + 1;
+            }
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(workers));
+            let mut handles = Vec::with_capacity(ranges.len());
+            for (start, end) in ranges {
+                let permit = sem.clone().acquire_owned().await?;
+                let http = self.http.clone();
+                let url = trimmed.to_string();
+                let auth = tp_auth_key.trim().to_string();
+                let path = raw_tmp.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut req = http
+                        .get(&url)
+                        .header(reqwest::header::USER_AGENT, "MicroMessenger Client")
+                        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                        .timeout(Duration::from_secs(120));
+                    if !auth.is_empty() {
+                        req = req.header("authkey", &auth);
+                    }
+                    let resp = req.send().await?;
+                    if !(resp.status().is_success() || resp.status().as_u16() == 206) {
+                        bail!("tp_media range HTTP {}", resp.status());
+                    }
+                    let chunk = resp.bytes().await?;
+                    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+                    let mut f = tokio::fs::OpenOptions::new().write(true).open(&path).await?;
+                    f.seek(std::io::SeekFrom::Start(start)).await?;
+                    f.write_all(&chunk).await?;
+                    Ok::<(), anyhow::Error>(())
+                }));
+            }
+            for h in handles {
+                h.await??;
+            }
+        } else {
+            let mut req = self
+                .http
+                .get(trimmed)
+                .header(reqwest::header::USER_AGENT, "MicroMessenger Client")
+                .timeout(Duration::from_secs(300));
+            if !tp_auth_key.trim().is_empty() {
+                req = req.header("authkey", tp_auth_key.trim());
+            }
+            let mut resp = req.send().await?;
+            if !resp.status().is_success() {
+                bail!("tp_media HTTP {}", resp.status());
+            }
+            use tokio::io::AsyncWriteExt;
+            let mut f = tokio::fs::File::create(&raw_tmp).await?;
+            while let Some(chunk) = resp.chunk().await? {
+                f.write_all(&chunk).await?;
+            }
+            f.flush().await?;
+        }
+
+        if aes_key.trim().is_empty() {
+            tokio::fs::rename(&raw_tmp, dest).await?;
+            return Ok(tokio::fs::metadata(dest).await?.len());
+        }
+        let key = crate::aes128::parse_aes128_key(aes_key)?;
+        let raw_bytes = tokio::fs::read(&raw_tmp).await?;
+        let _ = tokio::fs::remove_file(&raw_tmp).await;
+        if raw_bytes.is_empty() {
+            bail!("tp_media empty body");
+        }
+        let dec = if use_cbc {
+            crate::aes128::decrypt_aes128_cbc_pkcs7(&raw_bytes, &key, &key)?
+        } else {
+            crate::aes128::decrypt_aes128_ecb_pkcs7(&raw_bytes, &key)?
+        };
+        tokio::fs::write(dest, &dec).await?;
+        Ok(dec.len() as u64)
+    }
+
+    /// Streams `/Tools/DownloadFileMessage` directly to a destination file when supported,
+    /// avoiding buffering large WeChat files in RAM or falling back to 64 KiB POST loops.
+    pub async fn download_file_message_to_file(
+        &self,
+        wxid: &str,
+        talker: &str,
+        msg_id: i64,
+        new_msg_id: &str,
+        xml: &str,
+        dest: &std::path::Path,
+    ) -> Result<u64> {
+        let new_msg_num: u64 = new_msg_id
+            .trim()
+            .parse()
+            .ok()
+            .filter(|&n| n > 0)
+            .context("invalid new_msg_id for DownloadFileMessage")?;
+        if xml.trim().is_empty() {
+            bail!("empty xml for DownloadFileMessage");
+        }
+        let body = format!(
+            "{{\"Wxid\":{},\"Talker\":{},\"NewMsgID\":{new_msg_num},\"MsgID\":{msg_id},\"MsgType\":49,\"Xml\":{}}}",
+            serde_json::to_string(wxid)?,
+            serde_json::to_string(talker)?,
+            serde_json::to_string(xml)?,
+        );
+        let mut resp = self
+            .http
+            .post(self.url("/Tools/DownloadFileMessage"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "application/octet-stream")
+            .timeout(Duration::from_secs(600))
+            .body(body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("DownloadFileMessage HTTP {}", resp.status());
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ct.contains("octet-stream") || (!ct.contains("json") && !ct.is_empty()) {
+            use tokio::io::AsyncWriteExt;
+            let mut f = tokio::fs::File::create(dest).await?;
+            let mut written = 0u64;
+            while let Some(chunk) = resp.chunk().await? {
+                f.write_all(&chunk).await?;
+                written += chunk.len() as u64;
+            }
+            f.flush().await?;
+            if written == 0 {
+                bail!("DownloadFileMessage empty stream");
+            }
+            return Ok(written);
+        }
+        let api: ApiResponse<Value> = resp.json().await?;
+        let bytes = extract_base64_payload(
+            &api,
+            &[
+                "data/buffer",
+                "data/Buffer",
+                "Data/buffer",
+                "Data/Buffer",
+                "FileData",
+                "fileData",
+                "buffer",
+                "Buffer",
+                "Base64",
+                "Data",
+            ],
+        )?;
+        if bytes.is_empty() {
+            bail!("DownloadFileMessage empty payload");
+        }
+        tokio::fs::write(dest, &bytes).await?;
+        Ok(bytes.len() as u64)
+    }
+
+    /// Full WeChat / WeCom sticker downloader supporting `tpurl`+`tpauthkey` (AES-128-ECB,
+    /// matching `v6:WechatTpMedia.ts:175-243`), `encrypturl`+`aeskey` (AES-128-CBC),
+    /// plain `cdnurl`, and `/Tools/EmojiDownload` fallback.
     #[allow(clippy::too_many_arguments)]
     pub async fn download_emoji_full(
         &self,
@@ -1975,13 +2207,22 @@ impl WechatPadClient {
         tp_url: &str,
         tp_auth_key: &str,
     ) -> Result<Vec<u8>> {
-        if !tp_url.trim().is_empty()
-            && let Ok(b) = self
+        if !tp_url.trim().is_empty() {
+            // WeCom `tpurl` stickers use AES-128-ECB (not CBC); try ECB first, fallback CBC.
+            if let Ok(b) = self
+                .download_tp_media(tp_url, tp_auth_key, aes_key, false)
+                .await
+                && !b.is_empty()
+            {
+                return Ok(b);
+            }
+            if let Ok(b) = self
                 .download_tp_media(tp_url, tp_auth_key, aes_key, true)
                 .await
-            && !b.is_empty()
-        {
-            return Ok(b);
+                && !b.is_empty()
+            {
+                return Ok(b);
+            }
         }
         if !encrypt_url.trim().is_empty()
             && !aes_key.trim().is_empty()
@@ -2518,14 +2759,37 @@ impl WechatPadClient {
     }
 
     /// Deletes a WeChat friend (`/Friend/Delete`, matching `wx2tg-puppet` `FriendApi.Delete`).
+    /// Explicitly blocks system accounts and self-wxid (matching `v6:WechatFriendRemarkService.ts`).
     pub async fn delete_friend(&self, wxid: &str, target_wxid: &str) -> Result<()> {
+        let target = target_wxid.trim();
+        if target.is_empty()
+            || target == wxid.trim()
+            || target.starts_with("gh_")
+            || target.contains("@chatroom")
+            || target.contains("@im.chatroom")
+            || matches!(
+                target,
+                "filehelper"
+                    | "weixin"
+                    | "fmessage"
+                    | "medianote"
+                    | "floatbottle"
+                    | "qmessage"
+                    | "qqmail"
+                    | "newsapp"
+                    | "mphelper"
+                    | "brandsessionholder"
+            )
+        {
+            bail!("不支持的联系人 ID");
+        }
         let http_resp = self
             .http
             .post(self.url("/Friend/Delete"))
             .timeout(Duration::from_secs(15))
             .json(&json!({
                 "Wxid": wxid,
-                "ToWxid": target_wxid,
+                "ToWxid": target,
             }))
             .send()
             .await?;

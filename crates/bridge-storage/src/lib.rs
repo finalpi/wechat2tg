@@ -71,6 +71,9 @@ pub trait BridgeStore: Send + Sync {
     /// Metadata changes must never recreate a displaced binding.
     async fn update_binding(&self, b: &Binding) -> Result<()>;
     async fn is_binding_retired(&self, wxid: &str) -> Result<bool>;
+    /// Returns true only when `retired_bindings` holds a hard migration conflict
+    /// (`ambiguous` or `legacy conflict`), NOT a normal user `/unbind`.
+    async fn is_binding_conflict(&self, wxid: &str) -> Result<bool>;
     async fn get_binding_by_wxid(&self, wxid: &str) -> Result<Option<Binding>>;
     async fn get_binding_by_tg(
         &self,
@@ -100,6 +103,9 @@ pub trait BridgeStore: Send + Sync {
         bail!("SQLite requires the file guard")
     }
     async fn protected_group_ids(&self) -> Result<Vec<i64>>;
+    /// Returns only managed Forum supergroup chat IDs (used by auto-archive so standalone chats
+    /// migrated from `v6` remain eligible for 7-day auto-archiving).
+    async fn managed_forum_ids(&self) -> Result<Vec<i64>>;
     async fn save_legacy_media(
         &self,
         id: &str,

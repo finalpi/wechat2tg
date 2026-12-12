@@ -42,6 +42,14 @@ pub struct TelegramBridgeStatus {
     pub bound_count: usize,
 }
 
+/// Result of verifying Telegram Mini App `initData` HMAC-SHA256 & owner ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiniAppAuthVerdict {
+    Authorized,
+    Unauthorized,
+    Forbidden,
+}
+
 /// Optional integration hook injected by `bridge-app` when WebUI coexists with the Telegram bridge.
 /// In standalone WebUI mode (`wechat-webui`), this port is `None` and the binary has zero
 /// compile-time or runtime dependency on Telegram.
@@ -62,9 +70,35 @@ pub trait TelegramBridgePort: Send + Sync {
         Ok(false)
     }
 
+    async fn mark_revoked_in_topic(
+        &self,
+        chat_id: i64,
+        _topic_id: Option<i64>,
+        message_id: i64,
+    ) -> Result<bool> {
+        self.mark_revoked(chat_id, message_id).await
+    }
+
+    /// Auto-creates a Telegram binding for `wxid` when `AUTO_CREATE_GROUPS=true` (coexist mode).
+    async fn ensure_binding_for_wxid(&self, _wxid: &str) -> Result<Option<bridge_core::Binding>> {
+        Ok(None)
+    }
+
     /// Verifies Telegram Mini App `initData` HMAC-SHA256 using `BOT_TOKEN` (coexist mode only).
     async fn verify_mini_app_init_data(&self, _init_data: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Detailed Mini App verification separating invalid signature (401) from non-owner (403).
+    async fn verify_mini_app_init_data_detailed(
+        &self,
+        init_data: &str,
+    ) -> Result<MiniAppAuthVerdict> {
+        if self.verify_mini_app_init_data(init_data).await? {
+            Ok(MiniAppAuthVerdict::Authorized)
+        } else {
+            Ok(MiniAppAuthVerdict::Unauthorized)
+        }
     }
 
     /// Notifies the attached Telegram bridge when runtime config (e.g. `botUiEmoji`) changes via WebUI.
@@ -94,11 +128,14 @@ pub struct WebUiState {
     config_write: tokio::sync::Mutex<()>,
     pub started_at: String,
     pub restart_required: std::sync::atomic::AtomicBool,
+    pub startup_env: RwLock<Option<BTreeMap<String, String>>>,
     pub sse_active: std::sync::atomic::AtomicUsize,
-    pub auth_failures: std::sync::Mutex<Vec<i64>>,
+    pub auth_failures: std::sync::Mutex<HashMap<String, Vec<i64>>>,
+    pub ai_busy: tokio::sync::Mutex<()>,
     pub avatar_urls: RwLock<HashMap<String, String>>,
     pub avatar_bytes: RwLock<HashMap<String, (Vec<u8>, String)>>,
-    pub red_packet_confirmations: RwLock<HashMap<i64, (String, i64)>>,
+    /// Keyed by confirmation token -> `(msg_id, account_wxid, expires_at)` so concurrent tabs never overwrite.
+    pub red_packet_confirmations: RwLock<HashMap<String, (i64, String, i64)>>,
     /// Mini App sessions expire after one hour and are bound to the issuing owner.
     pub mini_app_sessions: std::sync::RwLock<HashMap<String, (i64, Option<i64>)>>,
     pub(crate) emoji_probe: tokio::sync::Mutex<Option<(i64, Option<bool>)>>,
@@ -155,8 +192,10 @@ impl WebUiState {
             config_write: tokio::sync::Mutex::new(()),
             started_at: chrono::Utc::now().to_rfc3339(),
             restart_required: std::sync::atomic::AtomicBool::new(false),
+            startup_env: RwLock::new(None),
             sse_active: std::sync::atomic::AtomicUsize::new(0),
-            auth_failures: std::sync::Mutex::new(Vec::new()),
+            auth_failures: std::sync::Mutex::new(HashMap::new()),
+            ai_busy: tokio::sync::Mutex::new(()),
             avatar_urls: RwLock::new(HashMap::new()),
             avatar_bytes: RwLock::new(HashMap::new()),
             red_packet_confirmations: RwLock::new(HashMap::new()),
@@ -362,10 +401,7 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
         Some(Arc::new(v6_api::Center(state.clone()))),
     );
 
-    let mini_app_enabled = std::env::var("WEBUI_MINI_APP_URL")
-        .ok()
-        .map(|s| s.trim().starts_with("https://"))
-        .unwrap_or(false);
+    let csp_store = Arc::clone(&state.store);
 
     Router::new()
         .nest("/api", api)
@@ -373,36 +409,49 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
         .with_state(state)
         .merge(build_mcp_router(mcp_state))
         .layer(axum::middleware::from_fn(
-            move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| async move {
-                let is_api = req.uri().path().starts_with("/api/");
-                let mut resp = next.run(req).await;
-                let frame_ancestors = if mini_app_enabled {
-                    "frame-ancestors https://web.telegram.org https://*.web.telegram.org"
-                } else {
-                    "frame-ancestors 'none'"
-                };
-                let csp = format!(
-                    "default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'; {frame_ancestors}"
-                );
-                if let Ok(val) = axum::http::HeaderValue::from_str(&csp) {
-                    resp.headers_mut()
-                        .insert(axum::http::header::CONTENT_SECURITY_POLICY, val);
-                }
-                resp.headers_mut().insert(
-                    axum::http::header::X_CONTENT_TYPE_OPTIONS,
-                    HeaderValue::from_static("nosniff"),
-                );
-                resp.headers_mut().insert(
-                    axum::http::header::REFERRER_POLICY,
-                    HeaderValue::from_static("no-referrer"),
-                );
-                if is_api && !resp.headers().contains_key(axum::http::header::CACHE_CONTROL) {
-                    resp.headers_mut().insert(
-                        axum::http::header::CACHE_CONTROL,
-                        HeaderValue::from_static("no-store"),
+            move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+                let csp_store = Arc::clone(&csp_store);
+                async move {
+                    let is_api = req.uri().path().starts_with("/api/");
+                    let mut resp = next.run(req).await;
+                    // Read merged env + DB-saved `WEBUI_MINI_APP_URL` so saving it in WebUI Settings
+                    // immediately enables Telegram Web framing (matching `v6:src/webui/server.ts:166,245`).
+                    let mini_app_enabled = std::env::var("WEBUI_MINI_APP_URL")
+                        .ok()
+                        .is_some_and(|s| s.trim().starts_with("https://"))
+                        || v6_setting(csp_store.as_ref(), "WEBUI_MINI_APP_URL")
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|s| s.trim().starts_with("https://"));
+                    let frame_ancestors = if mini_app_enabled {
+                        "frame-ancestors https://web.telegram.org https://*.web.telegram.org"
+                    } else {
+                        "frame-ancestors 'none'"
+                    };
+                    let csp = format!(
+                        "default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'; {frame_ancestors}"
                     );
+                    if let Ok(val) = axum::http::HeaderValue::from_str(&csp) {
+                        resp.headers_mut()
+                            .insert(axum::http::header::CONTENT_SECURITY_POLICY, val);
+                    }
+                    resp.headers_mut().insert(
+                        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                        HeaderValue::from_static("nosniff"),
+                    );
+                    resp.headers_mut().insert(
+                        axum::http::header::REFERRER_POLICY,
+                        HeaderValue::from_static("no-referrer"),
+                    );
+                    if is_api && !resp.headers().contains_key(axum::http::header::CACHE_CONTROL) {
+                        resp.headers_mut().insert(
+                            axum::http::header::CACHE_CONTROL,
+                            HeaderValue::from_static("no-store"),
+                        );
+                    }
+                    resp
                 }
-                resp
             },
         ))
 }
@@ -427,6 +476,103 @@ struct AuthQuery {
     token: Option<String>,
 }
 
+pub(crate) fn client_rate_key(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("local")
+        .to_string()
+}
+
+pub(crate) fn check_origin_and_rate_limit(
+    state: &WebUiState,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+    {
+        let origin_host = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let origin_hostname = origin_host.split(':').next().unwrap_or("");
+        let is_https = origin.starts_with("https://");
+        // Exact host match (prevents `https://web.telegram.org.evil.com` prefix bypass).
+        let allowed_mini_app = is_https
+            && (origin_hostname.eq_ignore_ascii_case("web.telegram.org")
+                || origin_hostname
+                    .to_ascii_lowercase()
+                    .ends_with(".web.telegram.org"));
+        if !origin_host.eq_ignore_ascii_case(host) && !allowed_mini_app {
+            return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response());
+        }
+    }
+    let key = client_rate_key(headers);
+    let now_s = chrono::Utc::now().timestamp();
+    if let Ok(mut buckets) = state.auth_failures.lock() {
+        let fails = buckets.entry(key.clone()).or_default();
+        fails.retain(|t| *t >= now_s - 60);
+        if fails.len() >= 20 {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "rateLimited" })),
+            )
+                .into_response());
+        }
+    }
+    Ok(key)
+}
+
+pub(crate) fn record_auth_failure(state: &WebUiState, key: &str) {
+    let now_s = chrono::Utc::now().timestamp();
+    if let Ok(mut buckets) = state.auth_failures.lock() {
+        let fails = buckets.entry(key.to_string()).or_default();
+        fails.retain(|t| *t >= now_s - 60);
+        fails.push(now_s);
+        if buckets.len() > 2048 {
+            buckets.retain(|_, v| {
+                v.retain(|t| *t >= now_s - 60);
+                !v.is_empty()
+            });
+        }
+    }
+}
+
+pub(crate) fn check_auth_silent(
+    state: &WebUiState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> bool {
+    let Some(expected) = state.auth_token.as_deref() else {
+        return false;
+    };
+    let candidate = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .or_else(|| headers.get("x-webui-token").and_then(|v| v.to_str().ok()))
+        .or(query_token);
+    candidate.is_some_and(|c| {
+        constant_time_eq(c.as_bytes(), expected.as_bytes()) || state.verify_mini_app_session(c)
+    })
+}
+
 pub(crate) fn check_auth(
     state: &WebUiState,
     headers: &HeaderMap,
@@ -439,33 +585,7 @@ pub(crate) fn check_auth(
         )
             .into_response());
     };
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
-    {
-        let origin_host = origin
-            .strip_prefix("https://")
-            .or_else(|| origin.strip_prefix("http://"))
-            .unwrap_or("")
-            .split('/')
-            .next()
-            .unwrap_or("");
-        let allowed_mini_app = origin.starts_with("https://web.telegram.org")
-            || (origin.starts_with("https://") && origin_host.ends_with(".web.telegram.org"));
-        if !origin_host.eq_ignore_ascii_case(host) && !allowed_mini_app {
-            return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response());
-        }
-    }
-    let now_s = chrono::Utc::now().timestamp();
-    if let Ok(mut fails) = state.auth_failures.lock() {
-        fails.retain(|t| *t >= now_s - 60);
-        if fails.len() >= 20 {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({ "error": "rateLimited" })),
-            )
-                .into_response());
-        }
-    }
+    let rate_key = check_origin_and_rate_limit(state, headers)?;
     let candidate = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -481,9 +601,7 @@ pub(crate) fn check_auth(
     }) {
         Ok(())
     } else {
-        if let Ok(mut fails) = state.auth_failures.lock() {
-            fails.push(now_s);
-        }
+        record_auth_failure(state, &rate_key);
         Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized" })),
@@ -943,7 +1061,7 @@ fn async_stream_from_broadcast(
                 _=tokio::time::sleep(std::time::Duration::from_secs(15))=>None,
                 changed=bcast.rx.recv()=>Some(changed),
             };
-            if check_auth(&state, &headers, query_token.as_deref()).is_err() {
+            if !check_auth_silent(&state, &headers, query_token.as_deref()) {
                 let _ = tx
                     .send(Ok(Event::default().event("auth-expired").data("{}")))
                     .await;

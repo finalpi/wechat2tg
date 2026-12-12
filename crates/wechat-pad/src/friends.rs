@@ -123,6 +123,19 @@ impl WechatPadClient {
         cursor: u64,
         md5: &str,
     ) -> Result<(Vec<Value>, u64, String)> {
+        let (posts, next, next_md5, _tip) = self
+            .moments_for_contact_with_tip(account, target, cursor, md5)
+            .await?;
+        Ok((posts, next, next_md5))
+    }
+
+    pub async fn moments_for_contact_with_tip(
+        &self,
+        account: &str,
+        target: &str,
+        cursor: u64,
+        md5: &str,
+    ) -> Result<(Vec<Value>, u64, String, String)> {
         let d = self
             .friend_api(
                 "/FriendCircle/GetDetail",
@@ -133,6 +146,12 @@ impl WechatPadClient {
         if !matches!(ret, 0 | 2004 | 207) {
             bail!("朋友圈访问失败，微信返回 {ret}");
         }
+        let tip = string_value(&d["RetTips"]);
+        let tip = if tip.is_empty() {
+            string_value(&d["retTips"]).to_string()
+        } else {
+            tip.to_string()
+        };
         let mut posts = vec![];
         let mut next = 0;
         for row in d["ObjectList"].as_array().into_iter().flatten().take(50) {
@@ -151,6 +170,7 @@ impl WechatPadClient {
             posts,
             if ret == 207 { 0 } else { next },
             string_value(&d["FristPageMd5"]).into(),
+            tip,
         ))
     }
 }
@@ -167,6 +187,9 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
     let mut path = Vec::<String>::new();
     let mut fields = std::collections::HashMap::new();
     let mut photos = Vec::new();
+    let mut other_media = false;
+    let mut content_title = String::new();
+    let mut content_url = String::new();
     let mut media = Value::Null;
     loop {
         let event = reader.read_event().ok()?;
@@ -182,11 +205,15 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
                 continue;
             }
             Event::End(_) => {
-                if path == ["TimelineObject", "ContentObject", "mediaList", "media"]
-                    && media["type"] == "2"
-                    && photos.len() < 9
-                {
-                    photos.push(media.take());
+                if path == ["TimelineObject", "ContentObject", "mediaList", "media"] {
+                    if media["type"] == "2" {
+                        if photos.len() < 9 {
+                            photos.push(media.take());
+                        }
+                    } else if media.get("type").is_some() {
+                        other_media = true;
+                        media = Value::Null;
+                    }
                 }
                 path.pop()?;
                 continue;
@@ -203,6 +230,16 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
             && text.len() <= 768
         {
             media[&path[4]] = json!(text.trim());
+        }
+        if path.len() == 3
+            && path[0] == "TimelineObject"
+            && path[1] == "ContentObject"
+        {
+            match path[2].as_str() {
+                "title" if content_title.is_empty() => content_title = text.trim().to_string(),
+                "contentUrl" if content_url.is_empty() => content_url = text.trim().to_string(),
+                _ => {}
+            }
         }
         if path.len() == 2
             && path[0] == "TimelineObject"
@@ -226,9 +263,31 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
     {
         return None;
     }
-    Some(
-        json!({"id":id,"time":ts,"text":fields.get("contentDesc").map(|v|v.chars().take(2600).collect::<String>()).unwrap_or_default(),"likes":row["LikeCount"],"comments":row["CommentCount"],"photos":photos}),
-    )
+    let raw_desc = fields.get("contentDesc").map(String::as_str).unwrap_or("").trim();
+    let combined_text = if !raw_desc.is_empty() {
+        raw_desc.to_string()
+    } else if !content_title.is_empty() && !content_url.is_empty() {
+        format!("{content_title}\n{content_url}")
+    } else if !content_title.is_empty() {
+        content_title.clone()
+    } else {
+        content_url.clone()
+    };
+    let mut obj = json!({
+        "id": id,
+        "time": ts,
+        "text": combined_text.chars().take(2600).collect::<String>(),
+        "likes": row["LikeCount"],
+        "comments": row["CommentCount"],
+        "photos": photos
+    });
+    if other_media {
+        obj["otherMedia"] = json!(true);
+    }
+    if !content_title.is_empty() {
+        obj["title"] = json!(content_title);
+    }
+    Some(obj)
 }
 
 #[cfg(test)]

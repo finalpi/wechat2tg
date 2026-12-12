@@ -90,6 +90,7 @@ pub struct ParsedAppMsg {
     pub title: String,
     pub des: String,
     pub url: String,
+    pub thumb_url: String,
     pub attach_id: String,
     pub file_ext: String,
     pub total_len: u64,
@@ -150,6 +151,7 @@ fn assign_app_field(stack: &[String], val: &str, out: &mut ParsedAppMsg) {
         p if p.ends_with("appmsg/title") => out.title.push_str(val),
         p if p.ends_with("appmsg/des") => out.des.push_str(val),
         p if p.ends_with("appmsg/url") => out.url.push_str(val.trim()),
+        p if p.ends_with("appmsg/thumburl") => out.thumb_url.push_str(val.trim()),
         p if p.ends_with("appattach/attachid") => out.attach_id.push_str(val.trim()),
         p if p.ends_with("appattach/fileext") => out.file_ext.push_str(val.trim()),
         p if p.ends_with("appattach/totallen") => {
@@ -242,6 +244,10 @@ struct RawRecordItem {
     data_fmt: String,
     full_md5: String,
     emoji_cdn_url: String,
+    emoji_encrypt_url: String,
+    emoji_tp_url: String,
+    emoji_auth_key: String,
+    emoji_aes_key: String,
     emoji_md5: String,
 }
 
@@ -335,7 +341,7 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
 
     for (idx, item) in items.into_iter().enumerate() {
         let id = (idx + 1).to_string();
-        let (day, time) = parse_record_time(&item.source_time, &item.src_create_time);
+        let (day, time, unix_ts) = parse_record_time_with_unix(&item.source_time, &item.src_create_time);
         let sender_name = item.source_name.trim().to_string();
         let sender_key = if !item.hash_username.is_empty() {
             item.hash_username.clone()
@@ -371,6 +377,9 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                         cdn_key: item.cdn_key.clone(),
                         data_len: item.data_size,
                         full_md5: item.full_md5.clone(),
+                        tp_url: String::new(),
+                        auth_key: String::new(),
+                        encrypt_url: String::new(),
                     });
                 }
                 image_id = Some(id.clone());
@@ -393,6 +402,9 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                         cdn_key: item.cdn_key.clone(),
                         data_len: item.data_size,
                         full_md5: item.full_md5.clone(),
+                        tp_url: String::new(),
+                        auth_key: String::new(),
+                        encrypt_url: String::new(),
                     });
                 }
                 if item.data_title.is_empty() {
@@ -429,6 +441,9 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                         cdn_key: item.cdn_key.clone(),
                         data_len: item.data_size,
                         full_md5: item.full_md5.clone(),
+                        tp_url: String::new(),
+                        auth_key: String::new(),
+                        encrypt_url: String::new(),
                     });
                 }
                 if item.data_title.is_empty() {
@@ -468,7 +483,12 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                 } else {
                     item.cdn_url.clone()
                 };
-                if !cdn.is_empty() {
+                let key = if !item.emoji_aes_key.is_empty() {
+                    item.emoji_aes_key.clone()
+                } else {
+                    item.cdn_key.clone()
+                };
+                if !cdn.is_empty() || !item.emoji_tp_url.is_empty() || !item.emoji_encrypt_url.is_empty() {
                     let md5 = if !item.emoji_md5.is_empty() {
                         item.emoji_md5.clone()
                     } else {
@@ -485,9 +505,12 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                             item.data_id.clone()
                         },
                         cdn_url: cdn,
-                        cdn_key: item.cdn_key.clone(),
+                        cdn_key: key,
                         data_len: item.data_size,
                         full_md5: md5,
+                        tp_url: item.emoji_tp_url.clone(),
+                        auth_key: item.emoji_auth_key.clone(),
+                        encrypt_url: item.emoji_encrypt_url.clone(),
                     });
                     image_id = Some(id.clone());
                     is_image_only = true;
@@ -503,6 +526,7 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
             sender_name,
             day,
             time,
+            unix_ts,
             body_html,
             image_id,
             is_image_only,
@@ -547,10 +571,22 @@ fn assign_record_field(
             }
             Some("datafmt") => item.data_fmt.push_str(val.trim()),
             Some("fullmd5") => item.full_md5.push_str(val.trim()),
-            Some("cdnurl") | Some("externurl") | Some("thumburl")
+            Some("cdnurl" | "cdnurlstring" | "externurl" | "thumburl")
                 if item.emoji_cdn_url.is_empty() =>
             {
                 item.emoji_cdn_url.push_str(val.trim());
+            }
+            Some("encrypturl" | "encrypturlstring") if item.emoji_encrypt_url.is_empty() => {
+                item.emoji_encrypt_url.push_str(val.trim());
+            }
+            Some("tpurl" | "tpurlstring") if item.emoji_tp_url.is_empty() => {
+                item.emoji_tp_url.push_str(val.trim());
+            }
+            Some("authkey" | "tpauthkey") if item.emoji_auth_key.is_empty() => {
+                item.emoji_auth_key.push_str(val.trim());
+            }
+            Some("aeskey") if item.emoji_aes_key.is_empty() => {
+                item.emoji_aes_key.push_str(val.trim());
             }
             Some("md5") if item.emoji_md5.is_empty() => item.emoji_md5.push_str(val.trim()),
             _ => {}
@@ -570,8 +606,84 @@ fn normalize_image_ext(raw: &str) -> &'static str {
     }
 }
 
+/// Resolves the configured `TZ` environment variable to a fixed UTC offset (default `+08:00`
+/// for `Asia/Shanghai`, matching `v6:src/util/RecordTime.ts:4`).
+pub fn configured_tz_offset() -> FixedOffset {
+    let raw = std::env::var("TZ").unwrap_or_default();
+    let tz = raw.trim();
+    if tz.is_empty()
+        || tz.eq_ignore_ascii_case("Asia/Shanghai")
+        || tz.eq_ignore_ascii_case("Asia/Hong_Kong")
+        || tz.eq_ignore_ascii_case("Asia/Taipei")
+        || tz.eq_ignore_ascii_case("Asia/Singapore")
+        || tz.eq_ignore_ascii_case("PRC")
+        || tz.eq_ignore_ascii_case("CST-8")
+    {
+        return FixedOffset::east_opt(8 * 3600).unwrap();
+    }
+    if tz.eq_ignore_ascii_case("UTC")
+        || tz.eq_ignore_ascii_case("GMT")
+        || tz.eq_ignore_ascii_case("Etc/UTC")
+    {
+        return FixedOffset::east_opt(0).unwrap();
+    }
+    if tz.eq_ignore_ascii_case("Asia/Tokyo") || tz.eq_ignore_ascii_case("Asia/Seoul") {
+        return FixedOffset::east_opt(9 * 3600).unwrap();
+    }
+    if let Some(rest) = tz
+        .strip_prefix("UTC")
+        .or_else(|| tz.strip_prefix("GMT"))
+        .or_else(|| tz.strip_prefix("Etc/GMT"))
+        && !rest.is_empty()
+    {
+        let invert = tz.starts_with("Etc/GMT");
+        let (sign, digits) = if let Some(d) = rest.strip_prefix('+') {
+            (if invert { -1 } else { 1 }, d)
+        } else if let Some(d) = rest.strip_prefix('-') {
+            (if invert { 1 } else { -1 }, d)
+        } else {
+            (1, rest)
+        };
+        let mut parts = digits.split(':');
+        if let Ok(h) = parts.next().unwrap_or("").parse::<i32>() {
+            let m = parts
+                .next()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            if let Some(off) = FixedOffset::east_opt(sign * (h * 3600 + m * 60)) {
+                return off;
+            }
+        }
+    }
+    *chrono::Local::now().offset()
+}
+
 /// Parses WeChat wall-clock strings (`2026-11-13 09:10:11`) or Unix timestamps (s/ms) into (day, HH:mm).
 pub fn parse_record_time(source_time: &str, unix_candidate: &str) -> (String, String) {
+    let (d, t, _) = parse_record_time_with_unix(source_time, unix_candidate);
+    (d, t)
+}
+
+/// Parses WeChat wall-clock strings or Unix timestamps (s/ms) into (day, HH:mm, unix_ts).
+pub fn parse_record_time_with_unix(
+    source_time: &str,
+    unix_candidate: &str,
+) -> (String, String, Option<i64>) {
+    let offset = configured_tz_offset();
+    // Extract explicit unix timestamp candidate first if available.
+    let mut parsed_unix: Option<i64> = None;
+    for raw in [unix_candidate.trim(), source_time.trim()] {
+        if (raw.len() == 10 || raw.len() == 13)
+            && raw.chars().all(|c| c.is_ascii_digit())
+            && let Ok(num) = raw.parse::<i64>()
+        {
+            let secs = if raw.len() == 13 { num / 1000 } else { num };
+            if secs > 0 {
+                parsed_unix = Some(secs);
+                break;
+            }
+        }
+    }
     for raw in [source_time.trim(), unix_candidate.trim()] {
         if raw.is_empty() {
             continue;
@@ -582,12 +694,12 @@ pub fn parse_record_time(source_time: &str, unix_candidate: &str) -> (String, St
             && let Ok(num) = raw.parse::<i64>()
         {
             let secs = if raw.len() == 13 { num / 1000 } else { num };
-            let offset = FixedOffset::east_opt(8 * 3600).unwrap();
             if let Some(dt) = DateTime::from_timestamp(secs, 0) {
                 let local = dt.with_timezone(&offset);
                 return (
                     local.format("%Y/%m/%d").to_string(),
                     local.format("%H:%M").to_string(),
+                    Some(secs),
                 );
             }
         }
@@ -609,25 +721,35 @@ pub fn parse_record_time(source_time: &str, unix_candidate: &str) -> (String, St
                 && (1..=31).contains(&d)
             {
                 let day = format!("{y:04}/{m:02}/{d:02}");
-                let time = parts
+                let (time, hm_pair) = parts
                     .next()
                     .and_then(|t| {
                         let hm: Vec<&str> = t.split(':').collect();
                         if hm.len() >= 2 {
                             let h: u32 = hm[0].parse().ok()?;
                             let min: u32 = hm[1].parse().ok()?;
-                            if h < 24 && min < 60 {
-                                return Some(format!("{h:02}:{min:02}"));
+                            let sec: u32 = hm.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                            if h < 24 && min < 60 && sec < 60 {
+                                return Some((format!("{h:02}:{min:02}"), Some((h, min, sec))));
                             }
                         }
                         None
                     })
-                    .unwrap_or_default();
-                return (day, time);
+                    .unwrap_or_else(|| (String::new(), None));
+                if parsed_unix.is_none()
+                    && let Some((h, min, sec)) = hm_pair
+                    && let Some(naive_d) = chrono::NaiveDate::from_ymd_opt(y as i32, m, d)
+                    && let Some(naive_dt) = naive_d.and_hms_opt(h, min, sec)
+                    && let chrono::LocalResult::Single(dt) =
+                        chrono::TimeZone::from_local_datetime(&offset, &naive_dt)
+                {
+                    parsed_unix = Some(dt.timestamp());
+                }
+                return (day, time, parsed_unix);
             }
         }
     }
-    (String::new(), String::new())
+    (String::new(), String::new(), parsed_unix)
 }
 
 #[cfg(test)]

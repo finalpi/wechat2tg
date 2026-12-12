@@ -562,8 +562,8 @@ async fn import_puppet_room_members(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>
                 .unwrap_or("")
                 .trim();
             sqlx::query(
-                "INSERT OR REPLACE INTO main.room_members (chatroom_id, member_wxid, nickname, display_name, updated_at)
-                 VALUES (?, ?, ?, ?, unixepoch())",
+                "INSERT OR REPLACE INTO main.room_members (chatroom_id, wxid, nickname, display_name)
+                 VALUES (?, ?, ?, ?)",
             )
             .bind(&room_id)
             .bind(member_wxid)

@@ -50,11 +50,22 @@ fn resize(bytes: Vec<u8>) -> Result<Vec<u8>> {
         .with_guessed_format()?
         .into_dimensions()?;
     ensure!(u64::from(w) * u64::from(h) <= 20_000_000, "图片过大");
-    let img = image::load_from_memory(&bytes)?
+    let rgba = image::load_from_memory(&bytes)?
         .thumbnail(1400, 1400)
-        .to_rgb8();
+        .to_rgba8();
+    // Composite alpha onto white #FFFFFF so transparent PNGs don't turn black in JPEG (`v6` parity).
+    let (rw, rh) = rgba.dimensions();
+    let mut rgb = image::RgbImage::new(rw, rh);
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let a = u16::from(px[3]);
+        let inv = 255u16 - a;
+        let r = ((u16::from(px[0]) * a + 255u16 * inv + 127) / 255) as u8;
+        let g = ((u16::from(px[1]) * a + 255u16 * inv + 127) / 255) as u8;
+        let b = ((u16::from(px[2]) * a + 255u16 * inv + 127) / 255) as u8;
+        rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+    }
     let mut out = vec![];
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&img)?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&rgb)?;
     Ok(out)
 }
 async fn fetch(client: &reqwest::Client, url: reqwest::Url) -> Result<Vec<u8>> {
@@ -77,6 +88,7 @@ impl Bridge {
         let folder = dir(account, target);
         tokio::fs::create_dir_all(&folder).await?;
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;

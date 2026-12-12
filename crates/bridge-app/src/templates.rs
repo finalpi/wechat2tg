@@ -275,11 +275,12 @@ impl Bridge {
             .ok()
             .flatten()
             .filter(|s| !s.trim().is_empty())?;
+        let clean_quoted = bridge_core::strip_blockquote_tags(quoted_content);
         let rendered = expand(
             &tpl,
             &[
                 ("title", &escape_html(quoted_sender)),
-                ("content", &escape_html(quoted_content)),
+                ("content", &escape_html(&clean_quoted)),
                 ("body", reply_body),
                 ("br", "\n"),
             ],

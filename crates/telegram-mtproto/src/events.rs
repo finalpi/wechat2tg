@@ -15,7 +15,10 @@ pub enum MtprotoEvent {
         topic_id: Option<i64>,
         message_id: i32,
         sender_user_id: i64,
+        sender_name: Option<String>,
         text: String,
+        custom_spans: Vec<(usize, usize, String)>,
+        location: Option<(f64, f64, Option<String>, Option<String>)>,
     },
 }
 

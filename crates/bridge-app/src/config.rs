@@ -295,7 +295,11 @@ impl AppConfig {
                 ],
                 false,
             ),
-            ffmpeg_bin: std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".into()),
+            ffmpeg_bin: std::env::var("FFMPEG_BIN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("FFMPEG_PATH").ok().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| "ffmpeg".into()),
             silk_decoder_bin: std::env::var("SILK_DECODER_BIN")
                 .unwrap_or_else(|_| "silk_v3_decoder".into()),
             silk_encoder_bin: std::env::var("SILK_ENCODER_BIN")

@@ -72,12 +72,12 @@ impl McpSettings {
         let mut settings = Self::read(store).await?;
         if auto_init && (settings.write.is_empty() || settings.read.is_empty()) {
             if settings.write.is_empty() {
-                settings.write = generate_hex_token_32();
+                settings.write = generate_hex_token_64();
             }
             if settings.read.is_empty() || settings.read == settings.write {
-                settings.read = generate_hex_token_32();
+                settings.read = generate_hex_token_64();
                 while settings.read == settings.write {
-                    settings.read = generate_hex_token_32();
+                    settings.read = generate_hex_token_64();
                 }
             }
             if let Ok(encoded) = serde_json::to_string(&settings) {
@@ -99,14 +99,16 @@ impl McpSettings {
         }
     }
     pub fn valid_credentials(&self) -> bool {
-        (self.read.is_empty() || valid_token(&self.read))
+        let has_any = !self.read.is_empty() || !self.write.is_empty();
+        has_any
+            && (self.read.is_empty() || valid_token(&self.read))
             && (self.write.is_empty() || valid_token(&self.write))
             && (self.read.is_empty() || self.write != self.read)
     }
 }
 
-fn generate_hex_token_32() -> String {
-    let mut bytes = [0u8; 16];
+fn generate_hex_token_64() -> String {
+    let mut bytes = [0u8; 32];
     #[cfg(unix)]
     {
         use std::io::Read;
@@ -118,9 +120,16 @@ fn generate_hex_token_32() -> String {
     }
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
-    let s1 = RandomState::new().build_hasher().finish().to_le_bytes();
-    let s2 = RandomState::new().build_hasher().finish().to_le_bytes();
-    bytes[..8].copy_from_slice(&s1);
-    bytes[8..].copy_from_slice(&s2);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    for chunk in bytes.as_chunks_mut::<8>().0 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        h.write_u32(std::process::id());
+        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            h.write_u128(d.as_nanos());
+        }
+        *chunk = h.finish().to_le_bytes();
+    }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

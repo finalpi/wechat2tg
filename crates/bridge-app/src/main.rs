@@ -40,6 +40,7 @@ struct AttachedTelegramPort {
     user_mtproto: Option<UserMtprotoClient>,
     runtime_cfg: Arc<tokio::sync::RwLock<bridge_core::BotRuntimeConfig>>,
     archive_trigger: Arc<tokio::sync::Notify>,
+    bridge: Arc<tokio::sync::OnceCell<Arc<Bridge>>>,
 }
 
 #[async_trait]
@@ -77,31 +78,21 @@ impl TelegramBridgePort for AttachedTelegramPort {
         let owner = self
             .mini_app_owner_id()
             .ok_or_else(|| anyhow::anyhow!("owner unavailable"))?;
-        let text = bridge_core::render_wechat_custom_emoji_html("[微笑]", true);
-        let m = self
-            .tg
-            .send_message(
-                owner,
-                &text,
-                &telegram::SendOptions {
-                    raw_wechat_content: true,
-                    disable_notification: true,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let supported = m
-            .entities
-            .iter()
-            .flatten()
-            .any(|e| e.custom_emoji_id.as_deref() == Some("5461028200781979412"));
-        if m.chat.id == owner && m.message_id > 0 {
-            let _ = self.tg.delete_message(owner, m.message_id).await;
-        }
+        let supported = self.tg.probe_custom_emoji_button(owner).await?;
+        let cache_json = self.tg.export_custom_emoji_cache().to_string();
+        let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
         Ok(supported)
     }
 
     async fn verify_mini_app_init_data(&self, init_data: &str) -> Result<bool> {
+        Ok(self.verify_mini_app_init_data_detailed(init_data).await?
+            == bridge_webui::MiniAppAuthVerdict::Authorized)
+    }
+
+    async fn verify_mini_app_init_data_detailed(
+        &self,
+        init_data: &str,
+    ) -> Result<bridge_webui::MiniAppAuthVerdict> {
         let owner_id = if self.tg_owner_id > 0 {
             self.tg_owner_id
         } else {
@@ -114,10 +105,10 @@ impl TelegramBridgePort for AttachedTelegramPort {
                 .unwrap_or(0)
         };
         if owner_id <= 0 {
-            return Ok(false);
+            return Ok(bridge_webui::MiniAppAuthVerdict::Unauthorized);
         }
         let now_secs = chrono::Utc::now().timestamp();
-        Ok(verify_telegram_webapp_init_data(
+        Ok(verify_telegram_webapp_init_data_detailed(
             init_data,
             &self.bot_token,
             owner_id,
@@ -127,6 +118,25 @@ impl TelegramBridgePort for AttachedTelegramPort {
 
     async fn mark_revoked(&self, chat_id: i64, message_id: i64) -> Result<bool> {
         Ok(self.tg.mark_revoked(chat_id, message_id).await)
+    }
+
+    async fn mark_revoked_in_topic(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        message_id: i64,
+    ) -> Result<bool> {
+        Ok(self
+            .tg
+            .mark_revoked_in_topic(chat_id, topic_id, message_id, None)
+            .await)
+    }
+
+    async fn ensure_binding_for_wxid(&self, wxid: &str) -> Result<Option<bridge_core::Binding>> {
+        let Some(bridge) = self.bridge.get() else {
+            return Ok(None);
+        };
+        bridge.ensure_binding_for_wxid_webui(wxid).await
     }
 
     async fn on_bot_config_updated(&self, cfg: &bridge_core::BotRuntimeConfig) {
@@ -216,55 +226,57 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Exact port of `origin/v6:src/webui/mini-app-auth.ts` `validate()` + owner check.
-fn verify_telegram_webapp_init_data(
+/// Exact port of `origin/v6:src/webui/mini-app-auth.ts` `validate()` + owner check,
+/// distinguishing invalid/expired HMAC (`Unauthorized`) from non-owner Telegram user (`Forbidden`).
+fn verify_telegram_webapp_init_data_detailed(
     init_data: &str,
     bot_token: &str,
     owner_id: i64,
     now_secs: i64,
-) -> bool {
+) -> bridge_webui::MiniAppAuthVerdict {
+    use bridge_webui::MiniAppAuthVerdict;
     if bot_token.trim().is_empty()
         || init_data.is_empty()
         || init_data.len() > 16 * 1024
         || owner_id <= 0
     {
-        return false;
+        return MiniAppAuthVerdict::Unauthorized;
     }
     let mut fields: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for part in init_data.split('&') {
         let Some((raw_k, raw_v)) = part.split_once('=') else {
-            return false;
+            return MiniAppAuthVerdict::Unauthorized;
         };
         let (Some(k), Some(v)) = (percent_decode_strict(raw_k), percent_decode_strict(raw_v))
         else {
-            return false;
+            return MiniAppAuthVerdict::Unauthorized;
         };
         if k.is_empty() || fields.contains_key(&k) {
-            return false;
+            return MiniAppAuthVerdict::Unauthorized;
         }
         fields.insert(k, v);
     }
     let Some(hash_hex) = fields.get("hash") else {
-        return false;
+        return MiniAppAuthVerdict::Unauthorized;
     };
     let Some(provided_hash) = decode_hex_32(hash_hex) else {
-        return false;
+        return MiniAppAuthVerdict::Unauthorized;
     };
     let Some(auth_date_str) = fields.get("auth_date") else {
-        return false;
+        return MiniAppAuthVerdict::Unauthorized;
     };
     if auth_date_str.is_empty() || !auth_date_str.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return MiniAppAuthVerdict::Unauthorized;
     }
     let Ok(auth_date) = auth_date_str.parse::<i64>() else {
-        return false;
+        return MiniAppAuthVerdict::Unauthorized;
     };
     let age = now_secs - auth_date;
     if !(-30..=300).contains(&age) {
-        return false;
+        return MiniAppAuthVerdict::Unauthorized;
     }
     let Some(raw_user) = fields.get("user") else {
-        return false;
+        return MiniAppAuthVerdict::Unauthorized;
     };
 
     let data_check_string = fields
@@ -281,13 +293,31 @@ fn verify_telegram_webapp_init_data(
         diff |= a ^ b;
     }
     if diff != 0 {
-        return false;
+        return MiniAppAuthVerdict::Unauthorized;
     }
 
     let Ok(user_val) = serde_json::from_str::<serde_json::Value>(raw_user) else {
-        return false;
+        return MiniAppAuthVerdict::Unauthorized;
     };
-    user_val.get("id").and_then(|v| v.as_i64()) == Some(owner_id)
+    let Some(uid) = user_val.get("id").and_then(|v| v.as_i64()) else {
+        return MiniAppAuthVerdict::Unauthorized;
+    };
+    if uid == owner_id {
+        MiniAppAuthVerdict::Authorized
+    } else {
+        MiniAppAuthVerdict::Forbidden
+    }
+}
+
+#[cfg(test)]
+fn verify_telegram_webapp_init_data(
+    init_data: &str,
+    bot_token: &str,
+    owner_id: i64,
+    now_secs: i64,
+) -> bool {
+    verify_telegram_webapp_init_data_detailed(init_data, bot_token, owner_id, now_secs)
+        == bridge_webui::MiniAppAuthVerdict::Authorized
 }
 
 fn invoked_bin_name() -> String {
@@ -402,11 +432,13 @@ async fn run_standalone_webui() -> Result<()> {
     let wx_proxy = option("WX_PROXY_IP")
         .or_else(|| option("WX_PROXY_HOST"))
         .or_else(|| saved.get("WX_PROXY_IP").cloned().filter(|v| !v.is_empty()))
+        .or_else(|| saved.get("WX_PROXY_HOST").cloned().filter(|v| !v.is_empty()))
         .map(|ip| wechat_pad::ProxyInfo {
             proxy_ip: ip,
             proxy_user: option("WX_PROXY_USER")
                 .or_else(|| option("WX_PROXY_USERNAME"))
-                .or_else(|| saved.get("WX_PROXY_USER").cloned())
+                .or_else(|| saved.get("WX_PROXY_USER").cloned().filter(|v| !v.is_empty()))
+                .or_else(|| saved.get("WX_PROXY_USERNAME").cloned().filter(|v| !v.is_empty()))
                 .unwrap_or_default(),
             proxy_password: option("WX_PROXY_PASSWORD")
                 .or_else(|| saved.get("WX_PROXY_PASSWORD").cloned())
@@ -682,11 +714,45 @@ async fn run_bridge() -> Result<()> {
         cfg.tg_api_base.as_deref(),
         cfg.tg_proxy.as_deref(),
     )?;
+    if let Ok(Some(raw)) = store.get_kv("telegram-emoji-probe").await
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        tg.import_custom_emoji_cache(&val);
+    }
     let me = tg.get_me().await?;
     anyhow::ensure!(
         me.is_bot && me.id > 0 && (previous.bot_id == 0 || previous.bot_id == me.id),
         "BOT_TOKEN does not match the bot associated with this database"
     );
+    // Ensure default bot avatar on startup when the bot currently has no profile photo (`v6` parity).
+    {
+        let tg_bg = tg.clone();
+        let bid = me.id;
+        let avatar_path = cfg
+            .webui_static_dir
+            .as_ref()
+            .map(|d| d.join("icons/icon-512.png"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                [
+                    "dist/webui/public/icons/icon-512.png",
+                    "webui/dist/icons/icon-512.png",
+                    "webui/public/icons/icon-512.png",
+                ]
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .find(|p| p.is_file())
+            });
+        if let Some(path) = avatar_path {
+            tokio::spawn(async move {
+                if let Ok(bytes) = tokio::fs::read(&path).await
+                    && tg_bg.ensure_default_bot_avatar(bid, bytes).await
+                {
+                    info!(bot_id = bid, "installed default Telegram Bot profile photo");
+                }
+            });
+        }
+    }
     let reset_count = store.reset_inflight_outbox().await?;
     if reset_count > 0 {
         warn!(
@@ -813,6 +879,7 @@ async fn run_bridge() -> Result<()> {
 
     // Coexist mode: mount decoupled WebUI HTTP server alongside Telegram bridge.
     let archive_trigger = Arc::new(tokio::sync::Notify::new());
+    let bridge_cell = Arc::new(tokio::sync::OnceCell::new());
     let webui_state = {
         let tg_port: Arc<dyn TelegramBridgePort> = Arc::new(AttachedTelegramPort {
             tg: tg.clone(),
@@ -825,6 +892,7 @@ async fn run_bridge() -> Result<()> {
             user_mtproto: user_mtproto.clone(),
             runtime_cfg: Arc::clone(&shared_runtime_cfg),
             archive_trigger: Arc::clone(&archive_trigger),
+            bridge: Arc::clone(&bridge_cell),
         });
         let webui_token =
             bridge_webui::resolve_auth_token(cfg.webui_token.clone(), store.as_ref()).await;
@@ -869,6 +937,7 @@ async fn run_bridge() -> Result<()> {
         shared_runtime_cfg,
         Arc::clone(&archive_trigger),
     );
+    let _ = bridge_cell.set(Arc::clone(&bridge));
     bridge.init_runtime_config().await;
     bridge.restore_or_prompt_login().await?;
 
@@ -914,6 +983,16 @@ async fn run_bridge() -> Result<()> {
                         cb_bridge.sync_once().await;
                     }
                 }
+            }
+        });
+        // 5-minute fallback sync safety net in callback mode (`v6` parity).
+        let cb_sync_bridge = Arc::clone(&bridge);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(300));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                cb_sync_bridge.sync_once().await;
             }
         });
     } else {

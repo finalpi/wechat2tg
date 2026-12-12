@@ -136,6 +136,11 @@ pub(super) async fn delete_binding(pool: &Pool<DB>, wxid: &str) -> Result<bool> 
         .bind(wxid)
         .execute(&mut *tx)
         .await?;
+    let standalone_key = format!("route:standalone:{wxid}");
+    let _ = sqlx::query(&sql("DELETE FROM rs.app_kv WHERE key=$1"))
+        .bind(&standalone_key)
+        .execute(&mut *tx)
+        .await;
     tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }
@@ -667,17 +672,12 @@ pub(super) async fn legacy_media(store: &Store, id: &str) -> Result<Option<serde
     }))
 }
 
-pub(super) async fn protected_group_ids(store: &Store) -> Result<Vec<i64>> {
-    let mut ids: Vec<i64> = sqlx::query_scalar(&sql(
-        "SELECT DISTINCT tg_chat_id FROM rs.retired_bindings WHERE tg_chat_id<0",
-    ))
-    .fetch_all(&store.pool)
-    .await?;
+pub(super) async fn managed_forum_ids(store: &Store) -> Result<Vec<i64>> {
+    let mut ids: Vec<i64> = Vec::new();
     for (table, column) in [
-        ("bind_group", "chatId"),
-        ("chat_topic", "migratedFromChatId"),
         ("chat_forum", "chatId"),
         ("official_account_forum", "chatId"),
+        ("chat_topic", "chatId"),
     ] {
         if store.table_exists(table).await? && store.has_field(table, column).await? {
             let query = format!(
@@ -690,8 +690,49 @@ pub(super) async fn protected_group_ids(store: &Store) -> Result<Vec<i64>> {
             );
         }
     }
-    let stored:Vec<String>=sqlx::query_scalar(&sql("SELECT value FROM rs.app_kv WHERE key LIKE 'route:standalone:%' OR key LIKE 'forum:%' OR key='official_forum_chat_id'"))
-        .fetch_all(&store.pool).await?;
+    let stored: Vec<String> = sqlx::query_scalar(&sql(
+        "SELECT value FROM rs.app_kv WHERE key LIKE 'forum:%' OR key='official_forum_chat_id'",
+    ))
+    .fetch_all(&store.pool)
+    .await?;
+    for value in stored {
+        if let Ok(id) = value.parse::<i64>()
+            && id < 0
+        {
+            ids.push(id);
+        } else if let Ok(binding) = serde_json::from_str::<Binding>(&value)
+            && binding.tg_chat_id < 0
+        {
+            ids.push(binding.tg_chat_id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+pub(super) async fn protected_group_ids(store: &Store) -> Result<Vec<i64>> {
+    // Only protect managed forum supergroups and folded standalone chats still referenced for
+    // `/popout` (`migratedFromChatId` / `route:standalone:*`). Active bindings are added by
+    // `/orphans` from `rs.bindings`; unbound (`retired_bindings`) and stale legacy `bind_group`
+    // rows MUST NOT be hidden from `/orphans` (matching `v6:TelegramOrphanGroupService.ts:276-283`).
+    let mut ids = managed_forum_ids(store).await?;
+    if store.table_exists("chat_topic").await?
+        && store.has_field("chat_topic", "migratedFromChatId").await?
+    {
+        ids.extend(
+            sqlx::query_scalar::<_, i64>(
+                r#"SELECT DISTINCT CAST("migratedFromChatId" AS BIGINT) FROM chat_topic WHERE "migratedFromChatId"<0"#,
+            )
+            .fetch_all(&store.pool)
+            .await?,
+        );
+    }
+    let stored: Vec<String> = sqlx::query_scalar(&sql(
+        "SELECT value FROM rs.app_kv WHERE key LIKE 'route:standalone:%'",
+    ))
+    .fetch_all(&store.pool)
+    .await?;
     for value in stored {
         if let Ok(id) = value.parse::<i64>() {
             ids.push(id);
