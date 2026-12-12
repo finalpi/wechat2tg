@@ -186,6 +186,24 @@ pub struct SendReceipt {
     pub create_time: i64,
 }
 
+impl SendReceipt {
+    /// Returns the numeric WeChat `ClientMsgId` needed by `/Msg/Revoke`, falling back
+    /// to `MsgId` and converting signed negative int32 values to unsigned u32 (`>>> 0`)
+    /// to match `wx2tg-puppet` / `v6:wechat-receipt.ts`.
+    pub fn effective_client_msg_id(&self) -> Option<i64> {
+        let norm = |v: i64| -> Option<i64> {
+            if v < 0 {
+                Some(i64::from(v as i32 as u32))
+            } else if v > 0 {
+                Some(v)
+            } else {
+                None
+            }
+        };
+        self.client_msg_id.and_then(norm).or_else(|| norm(self.msg_id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

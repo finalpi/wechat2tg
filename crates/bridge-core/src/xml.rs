@@ -163,7 +163,10 @@ fn assign_app_field(stack: &[String], val: &str, out: &mut ParsedAppMsg) {
         p if p.ends_with("appattach/cdnattachurl") => out.cdn_attach_url.push_str(val.trim()),
         p if p.ends_with("appattach/tpurl") => out.tp_url.push_str(val.trim()),
         p if p.ends_with("appattach/tpauthkey") => out.tp_auth_key.push_str(val.trim()),
-        p if p.ends_with("appattach/filemd5") || p.ends_with("appattach/md5") => {
+        p if p.ends_with("appattach/filemd5")
+            || p.ends_with("appattach/md5")
+            || p.ends_with("appmsg/md5") =>
+        {
             if out.md5.is_empty() {
                 out.md5.push_str(val.trim());
             }

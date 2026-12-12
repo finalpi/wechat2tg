@@ -34,7 +34,14 @@ async fn main() -> Result<()> {
         .or_else(|_| std::env::var("BOT_POSTGRES_DSN"))
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "sqlite://./storage/wechat2tg.db?mode=rwc".into());
+        .unwrap_or_else(|| {
+            let dir = std::env::var("STORAGE_DIR")
+                .ok()
+                .map(|s| s.trim().trim_end_matches(['/', '\\']).to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "./storage".into());
+            format!("sqlite://{dir}/wechat2tg.db?mode=rwc")
+        });
 
     let store = bridge_storage::connect(&database_url).await?;
     let saved = bridge_webui::v6_environment(store.as_ref()).await?;

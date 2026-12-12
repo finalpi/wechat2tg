@@ -390,16 +390,12 @@ impl UserMtprotoClient {
                             .filter(|s| !s.is_empty())
                             .map(ToString::to_string);
                         let location = extract_geo_location(&msg.raw);
-                        // Bot API owns binary media (photos/videos/files/stickers/voice) so MTProto
-                        // must not race captions, except for Geo/Venue locations which are lightweight.
-                        if msg.media().is_some() && location.is_none() {
-                            continue;
-                        }
+                        let has_media = msg.media().is_some() && location.is_none();
                         let text = msg.text().trim().to_string();
-                        if text.is_empty() && location.is_none() {
+                        if text.is_empty() && location.is_none() && !has_media {
                             continue;
                         }
-                        if text.starts_with('/') && location.is_none() {
+                        if text.starts_with('/') && location.is_none() && !has_media {
                             continue;
                         }
                         let custom_spans = extract_custom_emoji_spans(&msg.raw);
@@ -414,6 +410,7 @@ impl UserMtprotoClient {
                                 text,
                                 custom_spans,
                                 location,
+                                has_media,
                             })
                             .await;
                     }
@@ -425,6 +422,117 @@ impl UserMtprotoClient {
                 }
             }
         });
+    }
+
+    /// Downloads binary media from a group message via User MTProto (used by `forward_others`
+    /// when Telegram Bot privacy mode hides non-owner group media from Bot API).
+    pub async fn download_group_message_media(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        max_bytes: usize,
+    ) -> Result<crate::events::DownloadedGroupMedia> {
+        let peer = self.resolve_peer_ref(chat_id).await?;
+        let msgs = self
+            .client
+            .get_messages_by_id(peer, &[message_id])
+            .await
+            .map_err(|e| anyhow!("User MTProto get_messages_by_id failed: {e}"))?;
+        let msg = msgs
+            .into_iter()
+            .flatten()
+            .next()
+            .with_context(|| format!("User MTProto message {chat_id}/{message_id} not found"))?;
+        let (kind, file_name, mime_type, duration_sec) = match &msg.raw {
+            tl::enums::Message::Message(raw) => match raw.media.as_ref() {
+                Some(tl::enums::MessageMedia::Photo(p)) if p.ttl_seconds.is_none() => (
+                    "photo".to_string(),
+                    "photo.jpg".to_string(),
+                    "image/jpeg".to_string(),
+                    0u32,
+                ),
+                Some(tl::enums::MessageMedia::Document(d)) if d.ttl_seconds.is_none() => {
+                    let mut mime = String::new();
+                    let mut fname = String::new();
+                    let mut is_sticker = false;
+                    let mut is_voice = false;
+                    let mut is_video = false;
+                    let mut is_anim = false;
+                    let mut dur = 0u32;
+                    if let Some(tl::enums::Document::Document(doc)) = &d.document {
+                        mime = doc.mime_type.clone();
+                        for attr in &doc.attributes {
+                            match attr {
+                                tl::enums::DocumentAttribute::Filename(f) => {
+                                    fname = f.file_name.clone();
+                                }
+                                tl::enums::DocumentAttribute::Sticker(_) => is_sticker = true,
+                                tl::enums::DocumentAttribute::Animated => is_anim = true,
+                                tl::enums::DocumentAttribute::Audio(a) => {
+                                    if a.voice {
+                                        is_voice = true;
+                                    }
+                                    dur = a.duration.max(0) as u32;
+                                }
+                                tl::enums::DocumentAttribute::Video(v) => {
+                                    is_video = true;
+                                    dur = v.duration.max(0.0).round() as u32;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let kind = if is_sticker {
+                        "sticker"
+                    } else if is_voice {
+                        "voice"
+                    } else if is_anim {
+                        "animation"
+                    } else if is_video || mime.starts_with("video/") {
+                        "video"
+                    } else if mime.starts_with("image/") {
+                        "photo"
+                    } else {
+                        "document"
+                    };
+                    if fname.is_empty() {
+                        fname = match kind {
+                            "sticker" => "sticker.webp".into(),
+                            "voice" => "voice.ogg".into(),
+                            "video" => "video.mp4".into(),
+                            "animation" => "anim.mp4".into(),
+                            "photo" => "image.jpg".into(),
+                            _ => "file.bin".into(),
+                        };
+                    }
+                    (kind.to_string(), fname, mime, dur)
+                }
+                _ => bail!("User MTProto message has unsupported or TTL media"),
+            },
+            _ => bail!("User MTProto message has no media"),
+        };
+        let media = msg
+            .media()
+            .with_context(|| format!("User MTProto message {chat_id}/{message_id} has no media"))?;
+        let mut bytes = Vec::new();
+        let mut iter = self.client.iter_download(&media);
+        while let Some(chunk) = iter
+            .next()
+            .await
+            .map_err(|e| anyhow!("User MTProto download failed: {e}"))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                bail!("User MTProto media exceeds size limit");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(crate::events::DownloadedGroupMedia {
+            kind,
+            file_name,
+            mime_type,
+            duration_sec,
+            bytes,
+        })
     }
 
     async fn resolve_peer_ref(&self, chat_id: i64) -> Result<PeerRef> {

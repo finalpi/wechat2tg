@@ -650,6 +650,74 @@ impl MediaConverter {
         Ok(())
     }
 
+    /// Extracts a first-frame JPEG thumbnail from a video file on disk without buffering the whole video in RAM.
+    pub async fn extract_video_thumbnail_jpeg_from_file(&self, input: &Path) -> Result<Vec<u8>> {
+        let dir = temp_job_dir()?;
+        let output = dir.join("thumb.jpg");
+
+        let status = tokio::time::timeout(
+            Duration::from_secs(20),
+            Command::new(&self.ffmpeg_bin)
+                .kill_on_drop(true)
+                .args(["-y", "-loglevel", "error", "-i"])
+                .arg(input)
+                .args(["-vframes", "1", "-vf", "scale=320:-1", "-q:v", "4"])
+                .arg(&output)
+                .status(),
+        )
+        .await
+        .context("ffmpeg video thumbnail timed out")??;
+
+        let res = if status.success() {
+            Ok(tokio::fs::read(&output).await?)
+        } else {
+            Err(anyhow::anyhow!("ffmpeg video thumbnail failed with {status}"))
+        };
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        res
+    }
+
+    /// Probes `(width, height, duration_sec)` of a video file on disk via `ffmpeg -i` stderr parsing.
+    pub async fn probe_video_info_from_file(&self, file: &Path) -> Option<(u32, u32, Option<u32>)> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            Command::new(&self.ffmpeg_bin)
+                .kill_on_drop(true)
+                .args(["-hide_banner", "-i"])
+                .arg(file)
+                .output(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let dur_sec = stderr.find("Duration:").and_then(|idx| {
+            let rest = stderr[idx + "Duration:".len()..].trim_start();
+            let token = rest.split([',', ' ', '\r', '\n']).next()?;
+            let mut parts = token.split(':');
+            let h: f64 = parts.next()?.parse().ok()?;
+            let m: f64 = parts.next()?.parse().ok()?;
+            let s: f64 = parts.next()?.parse().ok()?;
+            let total = (h * 3600.0 + m * 60.0 + s).round() as u32;
+            (total > 0).then_some(total)
+        });
+        for line in stderr.lines() {
+            if !line.contains("Video:") {
+                continue;
+            }
+            for token in line.split([',', ' ', '(', ')']) {
+                if let Some((ws, hs)) = token.split_once('x')
+                    && let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>())
+                    && (16..=8192).contains(&w)
+                    && (16..=8192).contains(&h)
+                {
+                    return Some((w, h, dur_sec));
+                }
+            }
+        }
+        None
+    }
+
     /// Extracts a first-frame JPEG thumbnail from a video buffer.
     pub async fn extract_video_thumbnail_jpeg(&self, video_bytes: &[u8]) -> Result<Vec<u8>> {
         let dir = temp_job_dir()?;
@@ -774,6 +842,56 @@ impl MediaConverter {
     /// decoding frames in pure Rust (`WebPDecoder`) and preserving alpha transparency.
     pub async fn animated_webp_to_gif(&self, webp_bytes: &[u8]) -> Result<Vec<u8>> {
         self.sticker_to_gif(webp_bytes, "webp").await
+    }
+
+    /// Transcodes an image (e.g. WebP or BMP Telegram document) into a standard PNG
+    /// suitable for WeChat `UploadImg` / `SendImage` (pure Rust `image` first, `ffmpeg` fallback for BMP).
+    pub async fn convert_image_to_png(&self, raw: &[u8], ext: &str) -> Result<Vec<u8>> {
+        if let Ok(img) = image::load_from_memory(raw) {
+            let rgba = img.to_rgba8();
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png).write_image(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                ColorType::Rgba8.into(),
+            )?;
+            if !png.is_empty() {
+                return Ok(png);
+            }
+        }
+        let dir = temp_job_dir()?;
+        let safe_ext: String = ext
+            .trim_start_matches('.')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .collect();
+        let input = dir.join(format!(
+            "in.{}",
+            if safe_ext.is_empty() { "bmp" } else { &safe_ext }
+        ));
+        let output = dir.join("out.png");
+        tokio::fs::write(&input, raw).await?;
+        let status = tokio::time::timeout(
+            Duration::from_secs(20),
+            Command::new(&self.ffmpeg_bin)
+                .kill_on_drop(true)
+                .args(["-y", "-loglevel", "error", "-i"])
+                .arg(&input)
+                .args(["-frames:v", "1"])
+                .arg(&output)
+                .status(),
+        )
+        .await
+        .context("ffmpeg image->png timed out")??;
+        let res = if status.success() {
+            Ok(tokio::fs::read(&output).await?)
+        } else {
+            Err(anyhow::anyhow!("ffmpeg image->png failed with {status}"))
+        };
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        res
     }
 }
 

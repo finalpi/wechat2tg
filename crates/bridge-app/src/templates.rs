@@ -163,7 +163,8 @@ impl Bridge {
                 },
             )
             .await;
-        let title = identity(&template, name, alias, name, "", "");
+        let effective_alias = if alias.trim() == name.trim() { "" } else { alias };
+        let title = identity(&template, name, effective_alias, name, "", "");
         if title.trim().is_empty() {
             fallback.to_string()
         } else {

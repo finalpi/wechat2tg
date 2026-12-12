@@ -182,6 +182,11 @@ pub(crate) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
                 sqlx::query("INSERT INTO main.app_settings(name,value) SELECT 'official-menu:' || userName,officialMenu
                     FROM puppet.contact WHERE userName<>'' AND officialMenu<>'' ON CONFLICT(name) DO NOTHING").execute(&mut *tx).await?;
             }
+            if exists(&mut tx,schema,"contact").await? && sqlx::query_scalar::<_,bool>(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('contact','puppet') WHERE name='serviceType')").fetch_one(&mut *tx).await? {
+                sqlx::query("INSERT INTO main.app_settings(name,value) SELECT 'official-service-type:' || userName,CAST(serviceType AS TEXT)
+                    FROM puppet.contact WHERE userName<>'' AND serviceType IS NOT NULL ON CONFLICT(name) DO NOTHING").execute(&mut *tx).await?;
+            }
             if exists(&mut tx, schema, "room").await? {
                 sqlx::query("INSERT INTO main.rooms (chatroom_id,name,remark,avatar_url,updated_at)
                     SELECT chatroomId,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(smallHeadImgUrl,''),unixepoch()
@@ -453,6 +458,23 @@ pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
                     "INSERT OR REPLACE INTO main.app_settings(name,value)
                      SELECT 'official-menu:' || userName,officialMenu
                      FROM puppet.contact WHERE userName<>'' AND officialMenu<>''",
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('contact','puppet') WHERE name='serviceType')",
+            )
+            .fetch_one(&mut *tx)
+            .await?
+            {
+                sqlx::query("DELETE FROM main.app_settings WHERE name LIKE 'official-service-type:%'")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "INSERT OR REPLACE INTO main.app_settings(name,value)
+                     SELECT 'official-service-type:' || userName,CAST(serviceType AS TEXT)
+                     FROM puppet.contact WHERE userName<>'' AND serviceType IS NOT NULL",
                 )
                 .execute(&mut *tx)
                 .await?;

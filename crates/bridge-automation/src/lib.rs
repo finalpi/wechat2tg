@@ -109,6 +109,7 @@ pub struct DailyCounter {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct V6Rule {
+    #[serde(default)]
     pub id: String,
     pub name: String,
     #[serde(rename = "scriptId")]
@@ -899,19 +900,26 @@ impl AutomationEngine {
                 if !matches!(rule.mode.as_str(), "preview" | "live") {
                     return Err((400, "automationValidation"));
                 }
-                if !matches!(
-                    rule.trigger.as_str(),
-                    "message" | "keyword" | "solitaire" | "all"
-                ) {
-                    return Err((400, "automationValidation"));
-                }
+                rule.trigger = match rule.trigger.as_str() {
+                    "message" => "message.received".to_string(),
+                    "solitaire" => "solitaire.received".to_string(),
+                    "message.received" | "solitaire.received" | "keyword" | "all" => {
+                        rule.trigger.clone()
+                    }
+                    _ => return Err((400, "automationValidation")),
+                };
                 if rule.trigger == "keyword" && rule.keyword.trim().is_empty() {
                     return Err((400, "automationValidation"));
+                }
+                for p in &mut rule.permissions {
+                    if p == "joinSolitaire" {
+                        *p = "solitaire.join".to_string();
+                    }
                 }
                 if rule.permissions.iter().any(|p| {
                     !matches!(
                         p.as_str(),
-                        "reply" | "send" | "joinSolitaire" | "state"
+                        "reply" | "send" | "solitaire.join" | "solitaire.create" | "state"
                     )
                 }) {
                     return Err((400, "automationValidation"));

@@ -224,8 +224,7 @@ async fn handle_mcp_rpc(
                 }))
                 .into_response(),
                 Err(msg)
-                    if msg != "readOnlyToken"
-                        && state.center.is_some()
+                    if state.center.is_some()
                         && (name == "wechat_status"
                             || compat_tools(McpScope::ReadWrite)
                                 .iter()
@@ -507,24 +506,19 @@ async fn authenticate(
             .into_response());
     }
 
-    // 2. Per-IP auth rate limit (20 failures / 60s, matching `v6:src/mcp/http.ts`)
-    let client_key = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("local")
-        .to_string();
+    // 2. Auth rate limit (20 failures / 60s, bounded at 1024 keys; never trust spoofable XFF headers).
+    let client_key = "local".to_string();
     let now = chrono::Utc::now().timestamp();
     if let Ok(mut buckets) = state.auth_failures.lock() {
+        if buckets.len() >= 1024 {
+            buckets.retain(|_, v| {
+                v.retain(|&ts| now - ts < 60);
+                !v.is_empty()
+            });
+            if buckets.len() >= 1024 {
+                buckets.clear();
+            }
+        }
         let entries = buckets.entry(client_key.clone()).or_default();
         entries.retain(|&ts| now - ts < 60);
         if entries.len() >= 20 {

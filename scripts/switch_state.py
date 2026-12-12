@@ -403,15 +403,37 @@ def refresh(root, expected):
                 SELECT userName,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(alias,''),
                 COALESCE(NULLIF(bigHeadImgUrl,''),smallHeadImgUrl,''),verifyFlag,
                 CASE WHEN userName LIKE '%@openim' THEN 'enterprise' WHEN (verifyFlag & 8)<>0 THEN 'official'
-                     ELSE 'personal' END,unixepoch() FROM p.contact WHERE userName<>'' AND userName NOT LIKE '%@chatroom'""")
+                     ELSE 'personal' END,unixepoch() FROM p.contact WHERE userName<>'' AND userName NOT LIKE '%@chatroom' AND userName NOT LIKE '%@im.chatroom'""")
             if "officialmenu" in cols(db,"contact","p"):
                 db.execute("""INSERT OR REPLACE INTO app_settings SELECT 'official-menu:' || userName,officialMenu
                     FROM p.contact WHERE officialMenu<>''""")
+            if "servicetype" in cols(db,"contact","p"):
+                db.execute("DELETE FROM app_settings WHERE name LIKE 'official-service-type:%'")
+                db.execute("""INSERT OR REPLACE INTO app_settings SELECT 'official-service-type:' || userName,CAST(serviceType AS TEXT)
+                    FROM p.contact WHERE userName<>'' AND serviceType IS NOT NULL""")
         if exists(db,"room","p"):
             db.execute("DELETE FROM rooms WHERE NOT EXISTS(SELECT 1 FROM p.room WHERE chatroomId=rooms.chatroom_id)")
             db.execute("DELETE FROM room_members WHERE chatroom_id NOT IN (SELECT chatroom_id FROM rooms)")
             db.execute("""INSERT OR REPLACE INTO rooms (chatroom_id,name,remark,avatar_url,updated_at)
                 SELECT chatroomId,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(smallHeadImgUrl,''),unixepoch() FROM p.room""")
+            if "memberlist" in cols(db,"room","p"):
+                for r_id, raw_ml in db.execute("SELECT chatroomId, memberList FROM p.room WHERE chatroomId<>'' AND memberList IS NOT NULL AND memberList<>''").fetchall():
+                    try:
+                        parsed_ml = json.loads(raw_ml)
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(parsed_ml, list):
+                        continue
+                    for m in parsed_ml:
+                        if not isinstance(m, dict):
+                            continue
+                        m_id = str(m.get("userName") or m.get("wxid") or "").strip()
+                        if not m_id:
+                            continue
+                        db.execute(
+                            "INSERT OR IGNORE INTO room_members(chatroom_id,wxid,nickname,display_name) VALUES(?,?,?,?)",
+                            (r_id, m_id, str(m.get("nickName") or ""), str(m.get("displayName") or "")),
+                        )
 
 def put(db, table, keys, values):
     """Preserve fields outside the compatibility mapping, including v6 notice IDs."""
@@ -449,8 +471,11 @@ def export_routes(db, expected, mode):
                 common["alias"]=title
             require(not scalar(db,"SELECT 1 FROM bind_group WHERE chatId=? AND wxId<>?", (chat,wx)),
                     "inactive standalone destination is owned by another contact")
-            if old.get(wx, ())[:2] != (chat,None):
+            pref = scalar(db, "SELECT value FROM rs.app_kv WHERE key=?", ("prefer-standalone:" + wx,))
+            if pref == "1" or (mode != "off" and old.get(wx, ())[:2] != (chat, None)):
                 common["preferStandalone"]=1
+            elif pref == "":
+                common["preferStandalone"]=0
             if len(avatar or "") == 16:
                 common["avatarDHash"]=avatar
             put(db,"bind_group",{"wxId":wx},{**common,"chatId":chat})
@@ -473,8 +498,14 @@ def export_routes(db, expected, mode):
             category="unified" if mode=="unified" else "official"
         require(category in ("room","contact","official","unified"), "missing topic category")
         require(mode!="official_only" or category=="official","incompatible official_only topic")
-        require(scalar(db,"SELECT chatId FROM chat_forum WHERE category=?",(category,)) in (None,chat),
-                "v6 forum category already belongs to another destination")
+        existing_forum = scalar(db,"SELECT chatId FROM chat_forum WHERE category=?",(category,))
+        if existing_forum not in (None, chat):
+            # Allow adopting a Rust-rebuilt forum when Rust recorded `forum:{category}` = chat
+            # and no active Rust binding still targets the old deleted forum chatId.
+            rs_forum = scalar(db,"SELECT value FROM rs.app_kv WHERE key=?",("forum:"+category,))
+            old_in_use = scalar(db,"SELECT 1 FROM rs.bindings WHERE tg_chat_id=?",(existing_forum,))
+            require(rs_forum == str(chat) and not old_in_use,
+                    "v6 forum category already belongs to another destination")
         put(db,"chat_forum",{"category":category},{"chatId":chat,"creationStatus":"ready"})
         if not same:
             common.update(randomId=str(secrets.randbelow(2**63-1)+1))
@@ -532,7 +563,7 @@ def export_directory(root):
         if exists(db,"contact"):
             for wx,nick,remark,alias,url,flag in db.execute(
                     "SELECT wxid,nickname,remark,alias,avatar_url,verify_flag FROM rs.contacts WHERE wxid<>''"):
-                if wx.endswith("@chatroom"):
+                if wx.endswith("@chatroom") or wx.endswith("@im.chatroom"):
                     continue
                 fields={"remark":remark}
                 if nick:
@@ -546,6 +577,9 @@ def export_directory(root):
                 menu=scalar(db,"SELECT value FROM rs.app_settings WHERE name=?",("official-menu:"+wx,))
                 if menu:
                     fields["officialMenu"]=menu
+                svc=scalar(db,"SELECT value FROM rs.app_settings WHERE name=?",("official-service-type:"+wx,))
+                if svc and svc.lstrip("-").isdigit():
+                    fields["serviceType"]=int(svc)
                 put(db,"contact",{"userName":wx},fields)
         if exists(db,"room"):
             for room,name,remark,url in db.execute("SELECT chatroom_id,name,remark,avatar_url FROM rs.rooms"):
@@ -554,6 +588,12 @@ def export_directory(root):
                     fields["nickName"]=name
                 if url:
                     fields["smallHeadImgUrl"]=url
+                members=db.execute("SELECT wxid,nickname,display_name FROM rs.room_members WHERE chatroom_id=?",(room,)).fetchall()
+                if members:
+                    fields["memberList"]=json.dumps(
+                        [{"userName":m_id,"nickName":m_nick,"displayName":m_disp} for m_id,m_nick,m_disp in members],
+                        ensure_ascii=False,
+                    )
                 put(db,"room",{"chatroomId":room},fields)
 
 

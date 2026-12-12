@@ -355,12 +355,16 @@ pub(super) async fn open_auth(s: &WebUiState, h: &HeaderMap) -> Result<(), Respo
     let expected = crate::v6_setting(s.store.as_ref(), "OPEN_API_KEY")
         .await
         .map_err(internal_err)?;
-    if key.len() >= 16
-        && [expected.as_deref(), s.auth_token.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(|k| constant_time_eq(k.as_bytes(), key.as_bytes()))
-    {
+    let expected_open_ok = expected
+        .as_deref()
+        .filter(|k| k.len() >= 16)
+        .is_some_and(|k| constant_time_eq(k.as_bytes(), key.as_bytes()));
+    let expected_auth_ok = !key.is_empty()
+        && s.auth_token
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .is_some_and(|k| constant_time_eq(k.as_bytes(), key.as_bytes()));
+    if expected_open_ok || expected_auth_ok {
         Ok(())
     } else {
         crate::record_auth_failure(s, &rate_key);

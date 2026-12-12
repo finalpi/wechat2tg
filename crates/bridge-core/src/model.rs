@@ -588,6 +588,19 @@ pub enum TelegramDeliveryPayload {
         file_name: String,
         spool_id: String,
     },
+    SpoolVideo {
+        caption_html: Option<String>,
+        file_name: String,
+        spool_id: String,
+        #[serde(default)]
+        duration_sec: Option<u32>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        thumb_b64: Option<String>,
+    },
     Document {
         caption_html: Option<String>,
         file_name: String,

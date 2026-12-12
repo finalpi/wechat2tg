@@ -461,7 +461,7 @@ impl BridgeStore for PostgresStore {
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (wxid) DO UPDATE SET
                 nickname = CASE WHEN EXCLUDED.nickname <> '' THEN EXCLUDED.nickname ELSE contacts.nickname END,
-                remark = CASE WHEN EXCLUDED.remark <> '' THEN EXCLUDED.remark ELSE contacts.remark END,
+                remark = CASE WHEN EXCLUDED.nickname <> '' OR EXCLUDED.remark <> '' THEN EXCLUDED.remark ELSE contacts.remark END,
                 alias = CASE WHEN EXCLUDED.alias <> '' THEN EXCLUDED.alias ELSE contacts.alias END,
                 avatar_url = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE contacts.avatar_url END,
                 verify_flag = COALESCE(EXCLUDED.verify_flag, contacts.verify_flag),
@@ -479,6 +479,30 @@ impl BridgeStore for PostgresStore {
         .bind(c.verify_flag)
         .bind(c.kind.as_str())
         .bind(c.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn set_contact_remark(&self, wxid: &str, remark: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE wechat2tg_rs.contacts SET remark = $1, updated_at = $2 WHERE wxid = $3",
+        )
+        .bind(remark)
+        .bind(Utc::now().timestamp())
+        .bind(wxid)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn set_room_remark(&self, chatroom_id: &str, remark: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE wechat2tg_rs.rooms SET remark = $1, updated_at = $2 WHERE chatroom_id = $3",
+        )
+        .bind(remark)
+        .bind(Utc::now().timestamp())
+        .bind(chatroom_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -506,7 +530,7 @@ impl BridgeStore for PostgresStore {
             qb.push(
                 " ON CONFLICT (wxid) DO UPDATE SET
                     nickname = CASE WHEN EXCLUDED.nickname <> '' THEN EXCLUDED.nickname ELSE contacts.nickname END,
-                    remark = CASE WHEN EXCLUDED.remark <> '' THEN EXCLUDED.remark ELSE contacts.remark END,
+                    remark = CASE WHEN EXCLUDED.nickname <> '' OR EXCLUDED.remark <> '' THEN EXCLUDED.remark ELSE contacts.remark END,
                     alias = CASE WHEN EXCLUDED.alias <> '' THEN EXCLUDED.alias ELSE contacts.alias END,
                     avatar_url = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE contacts.avatar_url END,
                     verify_flag = COALESCE(EXCLUDED.verify_flag, contacts.verify_flag),
@@ -606,7 +630,7 @@ impl BridgeStore for PostgresStore {
              VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (chatroom_id) DO UPDATE SET
                 name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE rooms.name END,
-                remark = CASE WHEN EXCLUDED.remark <> '' THEN EXCLUDED.remark ELSE rooms.remark END,
+                remark = CASE WHEN EXCLUDED.name <> '' OR EXCLUDED.remark <> '' THEN EXCLUDED.remark ELSE rooms.remark END,
                 avatar_url = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE rooms.avatar_url END,
                 member_count = CASE WHEN EXCLUDED.member_count > 0 THEN EXCLUDED.member_count ELSE rooms.member_count END,
                 updated_at = EXCLUDED.updated_at",
@@ -642,7 +666,7 @@ impl BridgeStore for PostgresStore {
             qb.push(
                 " ON CONFLICT (chatroom_id) DO UPDATE SET
                     name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE rooms.name END,
-                    remark = CASE WHEN EXCLUDED.remark <> '' THEN EXCLUDED.remark ELSE rooms.remark END,
+                    remark = CASE WHEN EXCLUDED.name <> '' OR EXCLUDED.remark <> '' THEN EXCLUDED.remark ELSE rooms.remark END,
                     avatar_url = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE rooms.avatar_url END,
                     member_count = CASE WHEN EXCLUDED.member_count > 0 THEN EXCLUDED.member_count ELSE rooms.member_count END,
                     updated_at = EXCLUDED.updated_at",
@@ -1452,6 +1476,7 @@ impl BridgeStore for PostgresStore {
     async fn save_official_forum_chat_id(&self, chat_id: i64) -> Result<()> {
         self.set_kv("official_forum_chat_id", &chat_id.to_string())
             .await?;
+        let status = if chat_id < 0 { "ready" } else { "pending" };
         if self.table_exists("official_account_forum").await? {
             let existing: Option<i32> = sqlx::query_scalar(
                 "SELECT id FROM public.official_account_forum ORDER BY id ASC LIMIT 1",
@@ -1460,15 +1485,39 @@ impl BridgeStore for PostgresStore {
             .await?;
             if let Some(id) = existing {
                 let _ = sqlx::query(
-                    "UPDATE public.official_account_forum SET \"chatId\" = $1, \"creationStatus\" = 'ready' WHERE id = $2",
+                    "UPDATE public.official_account_forum SET \"chatId\" = $1, \"creationStatus\" = $2 WHERE id = $3",
                 )
                 .bind(chat_id)
+                .bind(status)
                 .bind(id)
                 .execute(&self.pool)
                 .await;
-            } else {
+            } else if chat_id < 0 {
                 let _ = sqlx::query(
                     "INSERT INTO public.official_account_forum (\"chatId\", \"creationStatus\") VALUES ($1, 'ready')",
+                )
+                .bind(chat_id)
+                .execute(&self.pool)
+                .await;
+            }
+        }
+        if self.table_exists("chat_forum").await? {
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT category FROM public.chat_forum WHERE category = 'official' LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+            if existing.is_some() {
+                let _ = sqlx::query(
+                    "UPDATE public.chat_forum SET \"chatId\" = $1, \"creationStatus\" = $2 WHERE category = 'official'",
+                )
+                .bind(chat_id)
+                .bind(status)
+                .execute(&self.pool)
+                .await;
+            } else if chat_id < 0 {
+                let _ = sqlx::query(
+                    "INSERT INTO public.chat_forum (category, \"chatId\", title, \"creationStatus\") VALUES ('official', $1, 'WeChat', 'ready')",
                 )
                 .bind(chat_id)
                 .execute(&self.pool)

@@ -1406,12 +1406,14 @@ impl Bridge {
         let rt_mode = self.runtime_cfg.read().await.forum_topics_mode.clone();
         let mode = self.cfg.forum_mode(&rt_mode);
         let contact = self.store.get_contact(&binding.wxid).await.ok().flatten();
-        let is_official = !binding.wxid.ends_with("@chatroom")
-            && !binding.wxid.ends_with("@openim")
-            && contact
-                .as_ref()
-                .and_then(|c| is_official_verify_flag(c.verify_flag))
-                == Some(true);
+        let is_official = binding.wxid == "app"
+            || (!binding.wxid.ends_with("@chatroom")
+                && !binding.wxid.ends_with("@im.chatroom")
+                && !binding.wxid.ends_with("@openim")
+                && contact
+                    .as_ref()
+                    .and_then(|c| is_official_verify_flag(c.verify_flag))
+                    == Some(true));
         let is_room = binding.wxid.ends_with("@chatroom") || binding.wxid.ends_with("@im.chatroom");
         let target_cat = self.forum_for(is_official, is_room, &rt_mode);
         let can_fold = target_cat.is_some();
@@ -1551,9 +1553,20 @@ impl Bridge {
                 .answer_callback_query(&cb.id, Some("正在批量归档独立群…"), false)
                 .await;
             let bindings = self.store.list_bindings().await.unwrap_or_default();
-            let mut standalone_ids: Vec<i64> = Vec::new();
-            for b in &bindings {
+            let mut standalone_bindings: Vec<Binding> = Vec::new();
+            for b in bindings {
                 if b.tg_topic_id.is_some() || b.tg_chat_id >= 0 {
+                    continue;
+                }
+                if self
+                    .store
+                    .get_kv(&format!("prefer-standalone:{}", b.wxid))
+                    .await
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("1")
+                {
                     continue;
                 }
                 if effective == "official_only" {
@@ -1561,25 +1574,46 @@ impl Bridge {
                     if b.is_room || b.wxid.ends_with("@openim") {
                         continue;
                     }
-                    let is_official = self
-                        .store
-                        .get_contact(&b.wxid)
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|c| is_official_verify_flag(c.verify_flag))
-                        == Some(true);
+                    let is_official = b.wxid == "app"
+                        || self
+                            .store
+                            .get_contact(&b.wxid)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|c| is_official_verify_flag(c.verify_flag))
+                            == Some(true);
                     if !is_official {
                         continue;
                     }
                 }
-                standalone_ids.push(b.tg_chat_id);
+                standalone_bindings.push(b);
             }
             let mut archived = 0usize;
             let mut failed = 0usize;
-            for chunk in standalone_ids.chunks(20) {
-                match user.archive_chats(chunk, true).await {
-                    Ok(()) => archived += chunk.len(),
+            for chunk in standalone_bindings.chunks(20) {
+                let ids: Vec<i64> = chunk.iter().map(|b| b.tg_chat_id).collect();
+                match user.archive_chats(&ids, true).await {
+                    Ok(()) => {
+                        // Persist standalone group snapshot and retire the active standalone binding
+                        // so subsequent WeChat traffic lazily opens a Forum Topic (and `/popout` can restore).
+                        let _guard = self.group_create_lock.write().await;
+                        for b in chunk {
+                            if let Ok(Some(cur)) = self.store.get_binding_by_wxid(&b.wxid).await
+                                && cur.tg_topic_id.is_none()
+                                && cur.tg_chat_id == b.tg_chat_id
+                            {
+                                if let Ok(raw) = serde_json::to_string(&cur) {
+                                    let _ = self
+                                        .store
+                                        .set_kv(&format!("route:standalone:{}", b.wxid), &raw)
+                                        .await;
+                                }
+                                let _ = self.store.delete_binding(&b.wxid).await;
+                            }
+                        }
+                        archived += chunk.len();
+                    }
                     Err(err) => {
                         let msg_str = err.to_string();
                         failed += chunk.len();
@@ -1588,6 +1622,11 @@ impl Bridge {
                         }
                     }
                 }
+            }
+            if archived > 0
+                && let Some(ref wui) = self.webui_state
+            {
+                wui.publish_event(bridge_webui::WebUiEvent::Contacts);
             }
             let html = format!(
                 "<b>📦 独立旧群归档完成</b>\n\n• 已归档：<b>{archived}</b> 个（保留全部聊天记录，未触发复制）{}",
@@ -1677,7 +1716,20 @@ impl Bridge {
                         if b.tg_topic_id.is_some() {
                             continue;
                         }
-                        let is_official = if b.is_room || b.wxid.ends_with("@openim") {
+                        if b_bg
+                            .store
+                            .get_kv(&format!("prefer-standalone:{}", b.wxid))
+                            .await
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some("1")
+                        {
+                            continue;
+                        }
+                        let is_official = if b.wxid == "app" {
+                            Some(true)
+                        } else if b.is_room || b.wxid.ends_with("@openim") {
                             Some(false)
                         } else {
                             b_bg.store
@@ -2492,7 +2544,7 @@ impl Bridge {
     }
 
     /// Synchronize disabled bindings (`enabled == false`, e.g. muted via `/message`) into the blacklist table.
-    async fn sync_disabled_bindings_into_blacklist(&self) {
+    pub(crate) async fn sync_disabled_bindings_into_blacklist(&self) {
         let bindings = self.store.list_bindings().await.unwrap_or_default();
         let existing: std::collections::HashSet<String> = self
             .store
@@ -2637,12 +2689,6 @@ impl Bridge {
                 "当前分类下暂无黑名单记录。"
             };
             html_lines.push(format!("<i>{empty_msg}</i>"));
-            if !view.query.trim().is_empty() {
-                kb_rows.push(vec![
-                    InlineButton::callback("🔍 去通讯录搜索并添加", "bl:aq")
-                        .with_style("primary"),
-                ]);
-            }
         } else {
             html_lines.push("点击条目查看详情、编辑备注或移出黑名单：".to_string());
             let mut inter = self.interactions.lock().await;
@@ -2681,14 +2727,21 @@ impl Bridge {
             kb_rows.push(nav);
         }
 
-        kb_rows.push(vec![
-            InlineButton::callback("添加黑名单", "bl:add").with_style("primary"),
-            if !view.query.trim().is_empty() {
-                InlineButton::callback("清除搜索", "bl:clear")
-            } else {
-                InlineButton::callback("搜索", "bl:search")
-            },
-        ]);
+        if page_items.is_empty() && !view.query.trim().is_empty() {
+            kb_rows.push(vec![
+                InlineButton::callback("🔍 去通讯录搜索并添加", "bl:aq").with_style("primary"),
+                InlineButton::callback("清除搜索", "bl:clear"),
+            ]);
+        } else {
+            kb_rows.push(vec![
+                InlineButton::callback("添加黑名单", "bl:add").with_style("primary"),
+                if !view.query.trim().is_empty() {
+                    InlineButton::callback("清除搜索", "bl:clear")
+                } else {
+                    InlineButton::callback("搜索", "bl:search")
+                },
+            ]);
+        }
         kb_rows.push(vec![InlineButton::callback("关闭", "bl:close")]);
 
         let subtitle = format!(
@@ -2911,7 +2964,7 @@ impl Bridge {
                 let blocked = blocked_set.contains(&c.wxid);
                 candidates.push((c.wxid.clone(), c.display_name().to_string(), tag, blocked));
             }
-            const PAGE_SIZE: usize = 8;
+            const PAGE_SIZE: usize = 6;
             let total = candidates.len();
             let pages = total.div_ceil(PAGE_SIZE).max(1);
             let page = page.min(pages - 1);
@@ -3068,7 +3121,7 @@ impl Bridge {
                     .collect(),
             };
             candidates.sort_by(|a, b| a.1.cmp(&b.1));
-            const PAGE_SIZE: usize = 8;
+            const PAGE_SIZE: usize = 6;
             let total = candidates.len();
             let pages = total.div_ceil(PAGE_SIZE).max(1);
             let page = page.min(pages - 1);
@@ -3613,12 +3666,17 @@ impl Bridge {
 
     /// Exact `origin/v6` `/sync` command with live progress card edited in-place upon completion.
     pub(crate) async fn handle_sync_command(self: &Arc<Self>, msg: &TgMessage, raw_arg: &str) {
+        let en = self.is_en().await;
         let Some(wxid) = self.active_wxid().await else {
             let _ = self
                 .tg
                 .send_message(
                     msg.chat.id,
-                    "请先登录微信",
+                    if en {
+                        "Please log in to WeChat first."
+                    } else {
+                        "请先登录微信"
+                    },
                     &SendOptions {
                         topic_id: msg.message_thread_id,
                         ..Default::default()
@@ -3655,7 +3713,15 @@ impl Bridge {
             else {
                 let _ = self
                     .tg
-                    .send_message(msg.chat.id, "该群组暂未绑定", &base_opts)
+                    .send_message(
+                        msg.chat.id,
+                        if en {
+                            "This group is not bound yet."
+                        } else {
+                            "该群组暂未绑定"
+                        },
+                        &base_opts,
+                    )
                     .await;
                 return;
             };
@@ -3680,7 +3746,9 @@ impl Bridge {
                 .await
                 .ok();
 
-            if bound.is_room && bound.wxid.ends_with("@chatroom") {
+            if bound.is_room
+                && (bound.wxid.ends_with("@chatroom") || bound.wxid.ends_with("@im.chatroom"))
+            {
                 let mut actual_name = bound.title.clone();
                 let mut remark = String::new();
                 let mut avatar_url = String::new();
@@ -3714,13 +3782,11 @@ impl Bridge {
                         .map(|m| m.len())
                         .unwrap_or(0),
                 };
-                let target_title = if !remark.trim().is_empty() {
-                    remark.as_str()
-                } else {
-                    actual_name.as_str()
-                };
+                let target_title = self
+                    .group_title(true, &actual_name, &remark, &bound.wxid)
+                    .await;
                 let tg_synced = self
-                    .sync_telegram_binding_metadata(&bound, target_title, &avatar_url, true)
+                    .sync_telegram_binding_metadata(&bound, &target_title, &avatar_url, false)
                     .await;
                 let done_html = [
                     "<b>✅ 微信群信息同步完成</b>".to_string(),
@@ -3759,18 +3825,38 @@ impl Bridge {
             // 1-on-1 contact / official account sync
             let done_html = match self
                 .wx
-                .get_contact_details(&wxid, std::slice::from_ref(&bound.wxid))
+                .get_contact_details_with_ext(&wxid, std::slice::from_ref(&bound.wxid))
                 .await
             {
-                Ok((contacts, _)) => {
+                Ok((contacts, _, official_exts)) => {
+                    for (official_wxid, ext) in official_exts {
+                        if let Some(st) = ext.service_type {
+                            let _ = self
+                                .store
+                                .set_app_setting(
+                                    &format!("official-service-type:{official_wxid}"),
+                                    &st.to_string(),
+                                )
+                                .await;
+                        }
+                        if let Some(menu) = ext.menu_json {
+                            let _ = self
+                                .store
+                                .set_app_setting(&format!("official-menu:{official_wxid}"), &menu)
+                                .await;
+                        }
+                    }
                     if let Some(c) = contacts.into_iter().next() {
                         let _ = self.store.upsert_contact(&c).await;
+                        let target_title = self
+                            .group_title(false, &c.nickname, &c.remark, &c.wxid)
+                            .await;
                         let tg_synced = self
                             .sync_telegram_binding_metadata(
                                 &bound,
-                                c.display_name(),
+                                &target_title,
                                 &c.avatar_url,
-                                true,
+                                false,
                             )
                             .await;
                         let mut lines = vec![
@@ -3887,13 +3973,23 @@ impl Bridge {
             let room_cnt = rooms.len();
             let mut tg_synced_cnt = 0usize;
             if let Ok(all_bindings) = bridge.store.list_bindings().await {
-                let contact_map: std::collections::HashMap<&str, (&str, &str)> = contacts
+                let contact_map: std::collections::HashMap<&str, (&str, &str, &str)> = contacts
                     .iter()
-                    .map(|c| (c.wxid.as_str(), (c.display_name(), c.avatar_url.as_str())))
+                    .map(|c| {
+                        (
+                            c.wxid.as_str(),
+                            (c.nickname.as_str(), c.remark.as_str(), c.avatar_url.as_str()),
+                        )
+                    })
                     .collect();
-                let room_map: std::collections::HashMap<&str, (&str, &str)> = rooms
+                let room_map: std::collections::HashMap<&str, (&str, &str, &str)> = rooms
                     .iter()
-                    .map(|r| (r.chatroom_id.as_str(), (r.display_name(), r.avatar_url.as_str())))
+                    .map(|r| {
+                        (
+                            r.chatroom_id.as_str(),
+                            (r.name.as_str(), r.remark.as_str(), r.avatar_url.as_str()),
+                        )
+                    })
                     .collect();
                 for original in all_bindings {
                     let _route_guard = bridge.group_create_lock.read().await;
@@ -3910,15 +4006,18 @@ impl Bridge {
                     if b.wxid != original.wxid {
                         continue;
                     }
-                    if let Some(&(title, avatar)) = if b.is_room {
+                    if let Some(&(name, remark, avatar)) = if b.is_room {
                         room_map.get(b.wxid.as_str())
                     } else {
                         contact_map.get(b.wxid.as_str())
-                    } && bridge
-                        .sync_telegram_binding_metadata(&b, title, avatar, false)
-                        .await
-                    {
-                        tg_synced_cnt += 1;
+                    } {
+                        let title = bridge.group_title(b.is_room, name, remark, &b.wxid).await;
+                        if bridge
+                            .sync_telegram_binding_metadata(&b, &title, avatar, false)
+                            .await
+                        {
+                            tg_synced_cnt += 1;
+                        }
                     }
                 }
             }
@@ -5002,9 +5101,16 @@ impl Bridge {
                     skipped += 1;
                     continue;
                 }
-                let Ok((ids, creator)) = user.basic_participants(item.chat_id).await else {
-                    skipped += 1;
-                    continue;
+                let (ids, creator) = match user.basic_participants(item.chat_id).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if err.to_string().contains("FLOOD_WAIT") {
+                            flood_hit = true;
+                            break;
+                        }
+                        skipped += 1;
+                        continue;
+                    }
                 };
                 if ids.len() != 2
                     || !ids.contains(&self.bot_id)

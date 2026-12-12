@@ -4,6 +4,7 @@ use bridge_core::{Binding, escape_html};
 use chrono::Utc;
 use std::collections::HashSet;
 use telegram::{SendOptions, TgMessage};
+use tracing::warn;
 
 fn category(mode: &str, official: bool, room: bool, legacy: bool) -> Option<&'static str> {
     match mode {
@@ -138,8 +139,7 @@ impl Bridge {
         if let Some(user) = &self.user_mtproto
             && user.is_authorized().await
         {
-            let id = if let Some(id) = chat {
-                // Recover stuck intent marker when an explicit forum ID is provided (`v6` parity).
+            let mut forum_id = if let Some(id) = chat {
                 let _ = self.store.set_kv(&creating_key, "").await;
                 if stored_chat != Some(id) {
                     let _ = self.store.set_kv(&key, &id.to_string()).await;
@@ -147,17 +147,50 @@ impl Bridge {
                         let _ = self.store.save_official_forum_chat_id(id).await;
                     }
                 }
-                let _ = user
+                match user
                     .ensure_forum_ready(id, self.bot_id, self.bot_username.as_deref())
-                    .await;
-                id
+                    .await
+                {
+                    Ok(()) => {
+                        // Also verify Bot API still sees this forum (catches deleted/kicked forums).
+                        if let Err(err) = self.tg.get_chat(id).await
+                            && is_deleted_forum_err(&err.to_string())
+                            && configured_chat.is_none()
+                        {
+                            warn!(category, chat_id = id, %err, "stored forum unreachable via Bot API; clearing for recreate");
+                            let _ = self.store.set_kv(&key, "").await;
+                            if category == "official" {
+                                let _ = self.store.save_official_forum_chat_id(0).await;
+                            }
+                            None
+                        } else {
+                            Some(id)
+                        }
+                    }
+                    Err(err) if is_deleted_forum_err(&err.to_string()) && configured_chat.is_none() => {
+                        warn!(category, chat_id = id, %err, "stored forum deleted/inaccessible; clearing for recreate");
+                        let _ = self.store.set_kv(&key, "").await;
+                        if category == "official" {
+                            let _ = self.store.save_official_forum_chat_id(0).await;
+                        }
+                        None
+                    }
+                    Err(err) => {
+                        warn!(category, chat_id = id, %err, "ensure_forum_ready failed; attempting topic anyway");
+                        Some(id)
+                    }
+                }
             } else {
-                if self
-                    .store
-                    .get_kv(&creating_key)
-                    .await?
-                    .as_deref()
-                    .is_some_and(|v| v == "creating")
+                None
+            };
+            if forum_id.is_none() {
+                if category == "official"
+                    && self
+                        .store
+                        .get_kv(&creating_key)
+                        .await?
+                        .as_deref()
+                        .is_some_and(|v| v == "creating")
                 {
                     anyhow::bail!(
                         "Previous {category} forum creation did not confirm; inspect Telegram groups and set {env_key} to recover without creating a duplicate forum."
@@ -185,12 +218,50 @@ impl Bridge {
                             self.store.save_official_forum_chat_id(id).await?;
                         }
                         let _ = self.store.set_kv(&creating_key, "").await;
-                        id
+                        forum_id = Some(id);
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        // Only Official Account forum fails closed (`v6:OfficialAccountForumService.ts:156-178`);
+                        // clear transient creating lock for contact/room/unified forums (`ChatForumService.ts:486-492`).
+                        if category != "official" {
+                            let _ = self.store.set_kv(&creating_key, "").await;
+                        }
+                        return Err(err);
+                    }
                 }
-            };
-            return self.provision_topic(id, title, wxid, Some(user)).await;
+            }
+            let id = forum_id.context("failed to resolve forum chat id")?;
+            match self.provision_topic(id, title, wxid, Some(user)).await {
+                Ok(pair) => return Ok(pair),
+                Err(err) if is_deleted_forum_err(&err.to_string()) && configured_chat.is_none() => {
+                    warn!(category, chat_id = id, %err, "forum deleted during topic creation; rebuilding once");
+                    let _ = self.store.set_kv(&key, "").await;
+                    let _ = self.store.set_kv(&creating_key, "").await;
+                    if category == "official" {
+                        let _ = self.store.save_official_forum_chat_id(0).await;
+                    }
+                    let name = match category {
+                        "contact" => "WeChat Contacts",
+                        "room" => "WeChat Groups",
+                        "official" => "WeChat Official Accounts",
+                        _ => "WeChat",
+                    };
+                    let rebuilt = user
+                        .create_official_forum_with_folder(
+                            name,
+                            self.bot_id,
+                            self.bot_username.as_deref(),
+                            self.cfg.auto_organize_folder,
+                        )
+                        .await?;
+                    self.store.set_kv(&key, &rebuilt.to_string()).await?;
+                    if category == "official" {
+                        self.store.save_official_forum_chat_id(rebuilt).await?;
+                    }
+                    return self.provision_topic(rebuilt, title, wxid, Some(user)).await;
+                }
+                Err(err) => return Err(err),
+            }
         }
         let id = chat.context("请先登录 Telegram 个人账号或指定话题群")?;
         let _ = self.store.set_kv(&creating_key, "").await;
@@ -228,17 +299,30 @@ impl Bridge {
                     .await?;
                 random_id
             };
-            i64::from(user.create_topic_with_id(chat, title, random_id).await?)
+            match user.create_topic_with_id(chat, title, random_id).await {
+                Ok(tid) => i64::from(tid),
+                Err(err) => {
+                    if is_deleted_forum_err(&err.to_string()) {
+                        let _ = self.store.set_kv(&key, "").await;
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             ensure!(
                 existing.is_none(),
                 "话题创建结果未知，请先检查 Telegram 并手动绑定。"
             );
             self.store.set_kv(&key, "checking").await?;
-            self.tg
-                .create_forum_topic(chat, title)
-                .await?
-                .message_thread_id
+            match self.tg.create_forum_topic(chat, title).await {
+                Ok(t) => t.message_thread_id,
+                Err(err) => {
+                    if is_deleted_forum_err(&err.to_string()) {
+                        let _ = self.store.set_kv(&key, "").await;
+                    }
+                    return Err(err.into());
+                }
+            }
         };
         self.store.set_kv(&key, &format!("ready:{result}")).await?;
         Ok((chat, result))
@@ -363,20 +447,28 @@ impl Bridge {
         );
         let next = self.move_route(current, fold).await?;
         drop(_guard);
-        let mut report = format!(
-            "已切换到 <code>{}</code>，原聊天记录保留。",
-            next.tg_chat_id
-        );
+        let mut lines = if fold {
+            vec![
+                "已收进对应话题群（原独立群历史记录已保留）".to_string(),
+                "后续新消息将直接进入该话题；如需恢复独立群，可在话题内发送 /popout。".to_string(),
+            ]
+        } else {
+            vec![
+                "已提取为独立群（已自动移出归档，原话题已关闭）".to_string(),
+                "后续新消息将直接进入该独立群，批量迁移也会跳过此群。".to_string(),
+            ]
+        };
         if arg == "sync" {
             match self.report_history(&next).await {
-                Ok(text) => report.push_str(&text),
-                Err(err) => report.push_str(&format!(
+                Ok(text) if !text.trim().is_empty() => lines.push(text.trim().to_string()),
+                Ok(_) => {}
+                Err(err) => lines.push(format!(
                     "历史同步中断：{}。可在目标聊天再次发送原命令续传。",
                     escape_html(&err.to_string())
                 )),
             }
         }
-        Ok(report)
+        Ok(lines.join("\n"))
     }
 
     pub(crate) async fn move_route(&self, old: Binding, fold: bool) -> Result<Binding> {
@@ -392,12 +484,15 @@ impl Bridge {
         let mode = self
             .cfg
             .forum_mode(&self.runtime_cfg.read().await.forum_topics_mode);
-        let official = self
-            .store
-            .get_contact(&old.wxid)
-            .await?
-            .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
-            == Some(true);
+        let official = if old.wxid == "app" {
+            true
+        } else {
+            self.store
+                .get_contact(&old.wxid)
+                .await?
+                .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
+                == Some(true)
+        };
         let to = if fold {
             self.forum_for(official, old.is_room, &mode)
                 .context("请先通过 /forum 开启适用的话题模式")?
@@ -406,6 +501,7 @@ impl Bridge {
         };
         let slot = format!("route:{to}:{}", old.wxid);
         let mut next = old.clone();
+        let mut created_standalone = false;
         let previous = self
             .store
             .get_kv(&slot)
@@ -423,6 +519,12 @@ impl Bridge {
             );
             next.tg_chat_id = prev.tg_chat_id;
             next.tg_topic_id = prev.tg_topic_id;
+            if fold
+                && let Some(tid) = prev.tg_topic_id
+                && tid > 1
+            {
+                let _ = self.tg.reopen_forum_topic(prev.tg_chat_id, tid).await;
+            }
             if !fold && let Some(user) = &self.user_mtproto {
                 user.archive_chats(&[prev.tg_chat_id], false).await?;
             }
@@ -446,6 +548,7 @@ impl Bridge {
                 .await?;
             next.tg_topic_id = None;
             next.avatar_hash.clear();
+            created_standalone = true;
             if self.cfg.auto_organize_folder {
                 let _ = user.add_chat_to_folder(next.tg_chat_id).await;
             }
@@ -468,13 +571,25 @@ impl Bridge {
                 &serde_json::to_string(&old)?,
             )
             .await?;
+        let pref_key = format!("prefer-standalone:{}", old.wxid);
         if fold {
             self.store
                 .set_kv(&format!("active-topic:{}", old.wxid), to)
                 .await?;
+            let _ = self.store.set_kv(&pref_key, "").await;
+        } else {
+            let _ = self.store.set_kv(&pref_key, "1").await;
         }
         next.updated_at = Utc::now().timestamp();
         self.bind_route(&next).await?;
+        if created_standalone
+            && self.cfg.auto_sync_group_meta
+            && let Some(user) = &self.user_mtproto
+        {
+            let (_, avatar_url) = self.conversation_meta(&next.wxid, next.is_room).await;
+            self.spawn_sync_group_avatar(user.clone(), next.clone(), avatar_url)
+                .await;
+        }
         if old.tg_topic_id.is_none() && fold {
             if archive_legacy && let Some(user) = &self.user_mtproto {
                 let _ = user.archive_chats(&[old.tg_chat_id], true).await;
@@ -538,7 +653,9 @@ impl Bridge {
         let mut history = Vec::new();
         let mut unknown = 0;
         for b in self.store.list_bindings().await? {
-            let flag = if b.is_room || b.wxid.ends_with("@openim") {
+            let flag = if b.wxid == "app" {
+                Some(true)
+            } else if b.is_room || b.wxid.ends_with("@openim") {
                 Some(false)
             } else {
                 self.store
@@ -551,6 +668,17 @@ impl Bridge {
                 continue;
             }
             let to = self.forum_for(flag.unwrap_or(false), b.is_room, &mode);
+            if b.tg_topic_id.is_none()
+                && to.is_some()
+                && self
+                    .store
+                    .get_kv(&format!("prefer-standalone:{}", b.wxid))
+                    .await?
+                    .as_deref()
+                    == Some("1")
+            {
+                continue;
+            }
             let active = self
                 .store
                 .get_kv(&format!("active-topic:{}", b.wxid))
@@ -675,17 +803,20 @@ impl Bridge {
             .map(|v| v.parse::<i64>())
             .transpose()?
             .unwrap_or(0);
-        // Cap to the latest 50 messages (matching `v6` "同步最近50条·带时间" contract).
+        // Cap to the latest 50 messages (matching `v6` "同步最近50条·带时间" contract)
+        // and sort ascending by `id` so out-of-order timestamps never abort the cursor.
         let recent = self.store.list_inbox_messages(&b.wxid, None, 50).await?;
-        let rows: Vec<_> = recent
+        let mut rows: Vec<_> = recent
             .into_iter()
             .filter(|m| m.id > last)
             .collect();
+        rows.sort_by_key(|m| m.id);
         if rows.is_empty() {
             return Ok((0, 0));
         }
         let opts = SendOptions {
             topic_id: b.tg_topic_id,
+            disable_notification: true,
             raw_wechat_content: true,
             ..Default::default()
         };
@@ -695,6 +826,10 @@ impl Bridge {
         let mut last_cluster_ts: Option<i64> = None;
         for m in rows {
             ensure!(m.id > last && m.wxid == b.wxid, "历史游标异常");
+            if copied > 0 {
+                let pause_ms = if copied % 15 == 0 { 1500 } else { 250 };
+                tokio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
+            }
             let _guard = self.group_create_lock.read().await;
             ensure!(
                 self.active_wxid().await.as_deref() == Some(&account)
@@ -846,44 +981,54 @@ impl Bridge {
             Some(saved) => return Ok(saved.parse::<i64>().ok()),
         }
         self.store.set_kv(key, "unknown").await?;
-        let result = if let Some(src) = link {
-            self.tg
-                .copy_history_message(
-                    src.tg_chat_id,
-                    src.tg_message_id,
-                    b.tg_chat_id,
-                    b.tg_topic_id,
-                )
-                .await
-        } else {
-            self.tg
-                .send_message(b.tg_chat_id, body, opts)
-                .await
-                .map(|m| m.message_id)
-        };
-        match result {
-            Ok(id) => {
-                self.store.set_kv(key, &id.to_string()).await?;
-                Ok(Some(id))
-            }
-            Err(telegram::TelegramError::Api {
-                code: 400,
-                description,
-            }) if link.is_some() && description.to_lowercase().contains("not found") => {
-                self.store.set_kv(key, "missing").await?;
-                Ok(None)
-            }
-            Err(
-                e @ (telegram::TelegramError::Api {
-                    code: 400..=499, ..
+        for attempt in 0..3u8 {
+            let result = if let Some(src) = link {
+                self.tg
+                    .copy_history_message(
+                        src.tg_chat_id,
+                        src.tg_message_id,
+                        b.tg_chat_id,
+                        b.tg_topic_id,
+                    )
+                    .await
+            } else {
+                self.tg
+                    .send_message(b.tg_chat_id, body, opts)
+                    .await
+                    .map(|m| m.message_id)
+            };
+            match result {
+                Ok(id) => {
+                    self.store.set_kv(key, &id.to_string()).await?;
+                    return Ok(Some(id));
                 }
-                | telegram::TelegramError::RateLimited { .. }),
-            ) => {
-                self.store.set_kv(key, "retry").await?;
-                Err(e.into())
+                Err(telegram::TelegramError::Api {
+                    code: 400,
+                    description,
+                }) if link.is_some() && description.to_lowercase().contains("not found") => {
+                    self.store.set_kv(key, "missing").await?;
+                    return Ok(None);
+                }
+                Err(telegram::TelegramError::RateLimited {
+                    retry_after_sec, ..
+                }) if attempt < 2 => {
+                    let wait = retry_after_sec.clamp(1, 30);
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                }
+                Err(
+                    e @ (telegram::TelegramError::Api {
+                        code: 400..=499, ..
+                    }
+                    | telegram::TelegramError::RateLimited { .. }),
+                ) => {
+                    self.store.set_kv(key, "retry").await?;
+                    return Err(e.into());
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => Err(e.into()),
         }
+        self.store.set_kv(key, "retry").await?;
+        anyhow::bail!("历史消息发送触发 Telegram 限流，请稍后重试")
     }
     pub(crate) async fn orphan_groups(&self, msg: &TgMessage, arg: &str) -> Result<String> {
         let owner_id = self.owner_id();
@@ -985,6 +1130,19 @@ impl Bridge {
             rows.join("\n\n")
         ))
     }
+}
+
+fn is_deleted_forum_err(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("channel_invalid")
+        || lower.contains("channel_private")
+        || lower.contains("chat not found")
+        || lower.contains("bot was kicked")
+        || lower.contains("chat_write_forbidden")
+        || lower.contains("deactivated")
+        || lower.contains("not a forum")
+        || lower.contains("forbidden")
+        || lower.contains("peer_id_invalid")
 }
 
 #[cfg(test)]

@@ -1618,6 +1618,10 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
     let mut quote_sender = req.quote_sender.clone();
     let mut quote_name = req.quote_sender.clone();
     let mut quote_content = req.quote_content.clone();
+    let mut quote_preview = req
+        .quote_content
+        .as_deref()
+        .map(|s| s.chars().take(500).collect::<String>());
     if let Some(rid) = req.reply_to_id {
         let Ok(Some(target)) = state.store.get_inbox_message(rid).await else {
             return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
@@ -1637,7 +1641,7 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
             Some("contact") => 42,
             Some(
                 "file" | "audio" | "link" | "quote" | "chat_histroy" | "red_packet" | "transfer"
-                | "solitaire",
+                | "solitaire" | "miniapp" | "mini_app" | "video_channel",
             ) => 49,
             _ => 1,
         };
@@ -1655,8 +1659,14 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
                 return error(StatusCode::BAD_REQUEST, "quoteUnavailable");
             }
         }
-        // Preserve raw WeChat XML (`source.Content`/`source.xml`, stripping `senderId:\n`) for
-        // non-text quotes so WeChat renders native thumbnails/cards (`v6:src/webui/quotes.ts:6-26`).
+        // Keep human-readable `quote_preview` separate from raw WeChat XML `quote_content`
+        // so AES keys / CDN URLs never leak into `details.replyTo.preview` (`v6:quotes.ts:14-22`).
+        let human_preview = if !target.body.trim().is_empty() {
+            target.body.trim().chars().take(500).collect::<String>()
+        } else {
+            format!("[{}]", target.msg_type.as_deref().unwrap_or("消息"))
+        };
+        quote_preview = Some(human_preview);
         let raw_refer = if quote_msg_type != 1 {
             extract_source_xml(target.source.as_deref()).map(|s| {
                 let (_, rest) = bridge_core::split_group_sender(&target.wxid, &s);
@@ -1945,7 +1955,7 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
     }
     if let Some(parent) = req.reply_to_id {
         details["replyTo"] =
-            json!({"id":parent,"remoteId":quote_msg_id,"name":quote_name,"preview":quote_content});
+            json!({"id":parent,"remoteId":quote_msg_id,"name":quote_name,"preview":quote_preview});
     }
     let wire_type = match sent_msg_type.as_str() {
         "voice" => 34,
@@ -2330,11 +2340,7 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
         _ => {}
     }
     match state.store.list_blacklist().await {
-        Ok(list)
-            if list.iter().any(|item| {
-                item.wxid == msg.wxid || msg.sender_id.as_deref() == Some(item.wxid.as_str())
-            }) =>
-        {
+        Ok(list) if list.iter().any(|item| item.wxid == msg.wxid) => {
             return error(StatusCode::CONFLICT, "messageExcluded");
         }
         Err(e) => return internal_err(e),
@@ -2446,7 +2452,10 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
             "<a href=\"https://wx.invalid\">#[wechat_name]</a>",
         )
     } else if is_official_wx {
-        tpl_val("OFFICIAL_MESSAGE_GROUP", "")
+        tpl_val(
+            "OFFICIAL_MESSAGE_GROUP",
+            "<a href=\"https://wx.invalid\">#[name]</a>",
+        )
     } else {
         tpl_val("CONTACT_MESSAGE_GROUP", "")
     };
@@ -2619,6 +2628,148 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
                 enable_link_preview: false,
                 raw_wechat_content: true,
             }
+        }
+    } else if matches!(msg.msg_type.as_deref(), Some("link" | "official_account"))
+        && let Some(xml) = extract_source_xml(msg.source.as_deref())
+    {
+        let articles = bridge_core::parse_official_articles_xml(&xml);
+        let rich_body = if !articles.is_empty() {
+            articles
+                .iter()
+                .map(|a| {
+                    let t = bridge_core::escape_html(&a.title);
+                    let u = bridge_core::escape_html(&a.url);
+                    let mut line = if !a.url.is_empty() {
+                        format!("<a href=\"{u}\"><b>{t}</b></a>")
+                    } else {
+                        format!("<b>{t}</b>")
+                    };
+                    if !a.digest.trim().is_empty() {
+                        line.push('\n');
+                        line.push_str(&format!(
+                            "<blockquote>{}</blockquote>",
+                            bridge_core::escape_html(a.digest.trim())
+                        ));
+                    }
+                    line
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else if let Some(app) = bridge_core::parse_app_msg(&xml) {
+            let mut out = if !app.url.trim().is_empty() {
+                format!(
+                    "<a href=\"{}\"><b>{}</b></a>",
+                    bridge_core::escape_html(app.url.trim()),
+                    bridge_core::escape_html(if app.title.is_empty() {
+                        &body_text
+                    } else {
+                        &app.title
+                    })
+                )
+            } else {
+                format!("<b>{}</b>", bridge_core::escape_html(&app.title))
+            };
+            if !app.des.trim().is_empty() {
+                out.push_str(&format!(
+                    "\n<blockquote>{}</blockquote>",
+                    bridge_core::escape_html(app.des.trim())
+                ));
+            }
+            out
+        } else {
+            escaped_body.clone()
+        };
+        let final_html = if identity.is_empty() {
+            rich_body
+        } else {
+            format!("{identity}\n{rich_body}")
+        };
+        Payload::HtmlText {
+            html: final_html,
+            buttons: Vec::new(),
+            enable_link_preview: true,
+            raw_wechat_content: true,
+        }
+    } else if matches!(msg.msg_type.as_deref(), Some("miniapp" | "mini_app"))
+        && let Some(xml) = extract_source_xml(msg.source.as_deref())
+    {
+        let mp = bridge_core::parse_mini_program_xml(&xml);
+        let card = bridge_core::render_mini_program_html(&mp);
+        let final_html = if identity.is_empty() {
+            card
+        } else {
+            format!("{identity}\n{card}")
+        };
+        Payload::HtmlText {
+            html: final_html,
+            buttons: Vec::new(),
+            enable_link_preview: false,
+            raw_wechat_content: true,
+        }
+    } else if msg.msg_type.as_deref() == Some("contact")
+        && let Some(xml) = extract_source_xml(msg.source.as_deref())
+        && let Some(card) = bridge_core::parse_friend_card_xml(&xml)
+    {
+        let card_html = format!(
+            "推荐给你一位联系人 <b>{}</b>",
+            bridge_core::escape_html(&card.nickname)
+        );
+        let final_html = if identity.is_empty() {
+            card_html
+        } else {
+            format!("{identity}\n{card_html}")
+        };
+        let buttons = if !card.username.is_empty() && !card.antispam_ticket.is_empty() {
+            vec![vec![bridge_core::OutboxButton {
+                text: "➕ 添加好友".into(),
+                callback_data: Some(format!("af:row:{id}")),
+                url: None,
+                copy_text: None,
+                style: Some("primary".into()),
+            }]]
+        } else {
+            Vec::new()
+        };
+        Payload::HtmlText {
+            html: final_html,
+            buttons,
+            enable_link_preview: false,
+            raw_wechat_content: true,
+        }
+    } else if msg.msg_type.as_deref() == Some("red_packet")
+        && let Some(xml) = extract_source_xml(msg.source.as_deref())
+        && let Some(rp) = bridge_core::parse_red_packet_xml(&xml)
+    {
+        let wishing = if rp.wishing.trim().is_empty() {
+            "恭喜发财，大吉大利"
+        } else {
+            rp.wishing.trim()
+        };
+        let rp_html = format!("🧧 <b>微信红包</b>\n{}", bridge_core::escape_html(wishing));
+        let final_html = if identity.is_empty() {
+            rp_html
+        } else {
+            format!("{identity}\n{rp_html}")
+        };
+        let can_claim = !rp.is_wecom()
+            && !rp.send_id.is_empty()
+            && (msg.direction != "outgoing" || is_room_wx);
+        let buttons = if can_claim {
+            vec![vec![bridge_core::OutboxButton {
+                text: "🧧 拆红包".into(),
+                callback_data: Some(format!("rp:row:{id}")),
+                url: None,
+                copy_text: None,
+                style: Some("primary".into()),
+            }]]
+        } else {
+            Vec::new()
+        };
+        Payload::HtmlText {
+            html: final_html,
+            buttons,
+            enable_link_preview: false,
+            raw_wechat_content: true,
         }
     } else {
         Payload::HtmlText {
@@ -3227,14 +3378,13 @@ async fn config_snapshot(state: &WebUiState, restart_required: bool) -> Response
 
     let mut defaults = json!({});
     for (key, label, default) in TEMPLATES {
-        let mut value = settings
+        let value = settings
             .get(key)
             .map(String::as_str)
             .unwrap_or(default)
             .to_owned();
-        if let Some(overridden) = crate::compat::read_env(key) {
+        if crate::compat::read_env(key).is_some() {
             env_overridden.push(key.into());
-            value = overridden;
         }
         defaults[key] = json!(default);
         values[key] = json!(value);
@@ -3311,6 +3461,15 @@ async fn handle_v6_config_patch(
     {
         return error(StatusCode::CONFLICT, "conflict");
     }
+    let requested_source = body.get("source").and_then(Value::as_str);
+    if let Some(src) = requested_source
+        && !matches!(src, "environment" | "runtime")
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    if requested_source == Some("runtime") && state.telegram.is_none() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "runtimeUnavailable");
+    }
     let mut restart = false;
     if let Some(map) = values_obj {
         let mut templates = Vec::new();
@@ -3319,9 +3478,6 @@ async fn handle_v6_config_patch(
                 let Some(text) = value.as_str().filter(|s| s.chars().count() <= 4000) else {
                     return error(StatusCode::BAD_REQUEST, "invalidTemplate");
                 };
-                if crate::compat::read_env(key).is_some() {
-                    return error(StatusCode::CONFLICT, "envOverridden");
-                }
                 let effective = if text.trim().is_empty() && !key.ends_with("_GROUP") {
                     default
                 } else {
@@ -5269,14 +5425,26 @@ fn resolve_ai_config_meta(
     settings: &BTreeMap<String, String>,
 ) -> (String, bool, String, Vec<String>) {
     let mut overrides = Vec::new();
-    let mut get = |key: &str| {
-        crate::compat::read_env(key)
-            .inspect(|_| overrides.push(key.to_string()))
-            .or_else(|| settings.get(key).filter(|s| !s.trim().is_empty()).cloned())
-    };
-    let url = get("AI_API_URL").unwrap_or_default();
-    let key = get("AI_API_KEY").is_some();
-    let model = get("AI_MODEL").unwrap_or_else(|| "gpt-4o-mini".to_owned());
+    for key in ["AI_API_URL", "AI_API_KEY", "AI_MODEL"] {
+        if crate::compat::read_env(key).is_some() {
+            overrides.push(key.to_string());
+        }
+    }
+    // Show saved DB values in `values` while `envOverridden` indicates ENV override (`v6` parity).
+    let url = settings
+        .get("AI_API_URL")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_default();
+    let key = settings
+        .get("AI_API_KEY")
+        .is_some_and(|s| !s.trim().is_empty())
+        || crate::compat::read_env("AI_API_KEY").is_some();
+    let model = settings
+        .get("AI_MODEL")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "gpt-4o-mini".to_owned());
     (url, key, model, overrides)
 }
 
@@ -5342,8 +5510,19 @@ async fn fetch_allowed_image_bytes(
     Ok((bytes, ct))
 }
 
+async fn read_bounded_json(mut resp: reqwest::Response, max_bytes: usize) -> Result<Value, ()> {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<Value>(&buf).map_err(|_| ())
+}
+
 fn normalize_ai_endpoints(raw_url: &str) -> Result<(String, String, String), &'static str> {
-    let trimmed = raw_url.trim().trim_end_matches('/');
+    let trimmed = raw_url.trim();
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| "aiInvalidURL")?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
@@ -5352,17 +5531,22 @@ fn normalize_ai_endpoints(raw_url: &str) -> Result<(String, String, String), &'s
         return Err("aiInvalidURL");
     }
     let origin = parsed.origin().ascii_serialization();
-    let lower = trimmed.to_ascii_lowercase();
-    let (chat_url, models_url) = if lower.ends_with("/chat/completions") {
-        let base = &trimmed[..trimmed.len() - "/chat/completions".len()];
-        (trimmed.to_string(), format!("{base}/models"))
-    } else if lower.ends_with("/models") {
-        let base = &trimmed[..trimmed.len() - "/models".len()];
-        (format!("{base}/chat/completions"), trimmed.to_string())
+    let raw_path = parsed.path().trim_end_matches('/');
+    let lower_path = raw_path.to_ascii_lowercase();
+    let (chat_path, models_path) = if lower_path.ends_with("/chat/completions") {
+        let base = &raw_path[..raw_path.len() - "/chat/completions".len()];
+        (raw_path.to_string(), format!("{base}/models"))
+    } else if lower_path.ends_with("/models") {
+        let base = &raw_path[..raw_path.len() - "/models".len()];
+        (format!("{base}/chat/completions"), raw_path.to_string())
     } else {
-        (format!("{trimmed}/chat/completions"), format!("{trimmed}/models"))
+        (format!("{raw_path}/chat/completions"), format!("{raw_path}/models"))
     };
-    Ok((chat_url, models_url, origin))
+    let mut chat_u = parsed.clone();
+    chat_u.set_path(&chat_path);
+    let mut models_u = parsed;
+    models_u.set_path(&models_path);
+    Ok((chat_u.into(), models_u.into(), origin))
 }
 
 fn extract_ai_content(v: &Value) -> String {
@@ -5561,7 +5745,7 @@ async fn handle_ai_reply(
             let suggestion = extract_ai_content(&v);
             Json(json!({ "ok": true, "suggestion": suggestion })).into_response()
         }
-        Err(e) => internal_err(e.into()),
+        Err(_) => error(StatusCode::BAD_GATEWAY, "aiInvalidResponse"),
     }
 }
 
@@ -5660,7 +5844,7 @@ async fn handle_ai_models(
         )
             .into_response();
     }
-    let Ok(body) = resp.json::<Value>().await else {
+    let Ok(body) = read_bounded_json(resp, 2 * 1024 * 1024).await else {
         return (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": "aiInvalidModels" })),
@@ -5829,8 +6013,7 @@ async fn handle_ai_test(
         )
             .into_response();
     }
-    let reply = resp
-        .json::<Value>()
+    let reply = read_bounded_json(resp, 2 * 1024 * 1024)
         .await
         .ok()
         .map(|v| extract_ai_content(&v))
@@ -5856,21 +6039,36 @@ async fn build_automation_metadata(state: &WebUiState) -> Value {
         .await
         .unwrap_or_default();
     let mut scopes: Vec<Value> = Vec::new();
+    let bindings_all = state.store.list_bindings().await.unwrap_or_default();
     if !account_id.is_empty() {
+        let mut seen_rooms = std::collections::HashSet::new();
         for r in &rooms {
-            scopes.push(json!({
-                "source": "wechat",
-                "accountId": account_id,
-                "groupId": r.chatroom_id,
-                "name": r.display_name(),
-            }));
+            if seen_rooms.insert(r.chatroom_id.clone()) {
+                scopes.push(json!({
+                    "source": "wechat",
+                    "accountId": account_id,
+                    "groupId": r.chatroom_id,
+                    "name": r.display_name(),
+                }));
+            }
+        }
+        for b in &bindings_all {
+            if (b.is_room || b.wxid.ends_with("@chatroom") || b.wxid.ends_with("@im.chatroom"))
+                && seen_rooms.insert(b.wxid.clone())
+            {
+                scopes.push(json!({
+                    "source": "wechat",
+                    "accountId": account_id,
+                    "groupId": b.wxid,
+                    "name": if b.title.trim().is_empty() { b.wxid.as_str() } else { b.title.as_str() },
+                }));
+            }
         }
     }
     if let Some(tg) = state.telegram.as_ref()
         && let Some(bot_id) = tg.status().await.bot_id
-        && let Ok(bindings) = state.store.list_bindings().await
     {
-        for b in bindings.into_iter().filter(|b| b.tg_chat_id < 0) {
+        for b in bindings_all.iter().filter(|b| b.tg_chat_id < 0) {
             let mut scope = json!({"source":"telegram","accountId":bot_id.to_string(),"groupId":b.tg_chat_id.to_string(),"name":b.title});
             if let Some(topic) = b.tg_topic_id {
                 scope["topicId"] = json!(topic.to_string());
@@ -5925,8 +6123,8 @@ async fn build_automation_metadata(state: &WebUiState) -> Value {
         "runs": runs,
         "samples": samples,
         "scopes": scopes,
-        "permissions": ["reply", "send", "joinSolitaire", "state"],
-        "available": state.is_wechat_online(session.is_some()),
+        "permissions": ["reply", "send", "solitaire.join", "solitaire.create", "state"],
+        "available": state.telegram.is_some() || state.is_wechat_online(session.is_some()),
         "prompt": bridge_automation::AUTOMATION_AI_PROMPT,
         "templates": {
             "solitaire": bridge_automation::AUTOMATION_TEMPLATE_SOLITAIRE,
@@ -5975,39 +6173,57 @@ async fn handle_automation_post(
             .map(|s| s.key())
             .collect();
         let active_session = state.store.get_session().await.ok().flatten();
-        let mut issues: Vec<Value> = Vec::new();
+        let wechat_online = state.is_wechat_online(active_session.is_some());
+        let mut incomplete_issues: Vec<Value> = Vec::new();
+        let mut unavailable_found = false;
+        let mut incomplete_in_targets = false;
         for field in ["scopes", "targets"] {
             if let Some(arr) = rule_obj.get(field).and_then(Value::as_array) {
-                for item in arr {
+                for (idx, item) in arr.iter().enumerate() {
                     if let Ok(scope) =
                         serde_json::from_value::<bridge_automation::V6Scope>(item.clone())
                     {
                         if !scope.is_complete() {
-                            issues.push(json!({"field": field, "scope": scope, "reason": "incomplete"}));
+                            if field == "targets" {
+                                incomplete_in_targets = true;
+                            }
+                            if scope.account_id.trim().is_empty() {
+                                incomplete_issues.push(json!({"path": [field, idx, "accountId"], "code": "required"}));
+                            }
+                            if scope.group_id.trim().is_empty() {
+                                incomplete_issues.push(json!({"path": [field, idx, "groupId"], "code": "required"}));
+                            }
                         } else if scope.source == "wechat" {
-                            if active_session.as_ref().map(|s| s.wxid.as_str())
-                                != Some(scope.account_id.as_str())
+                            if !wechat_online
+                                || active_session.as_ref().map(|s| s.wxid.as_str())
+                                    != Some(scope.account_id.as_str())
+                                || !known_keys.contains(&scope.key())
                             {
-                                issues.push(json!({"field": field, "scope": scope, "reason": "accountOfflineOrMismatch"}));
-                            } else if !known_keys.contains(&scope.key()) {
-                                issues.push(json!({"field": field, "scope": scope, "reason": "scopeUnresolved"}));
+                                unavailable_found = true;
                             }
                         } else if !known_keys.contains(&scope.key()) {
-                            issues.push(json!({"field": field, "scope": scope, "reason": "scopeUnresolved"}));
+                            unavailable_found = true;
                         }
                     }
                 }
             }
         }
-        if !issues.is_empty() {
-            let code = if issues.iter().any(|i| i["field"] == "targets") {
+        if !incomplete_issues.is_empty() {
+            let code = if incomplete_in_targets {
                 "targetScopeIncomplete"
             } else {
                 "scopeIncomplete"
             };
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": code, "issues": issues })),
+                Json(json!({ "error": code, "issues": incomplete_issues })),
+            )
+                .into_response();
+        }
+        if unavailable_found {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "scopeUnavailable" })),
             )
                 .into_response();
         }
@@ -6080,7 +6296,7 @@ async fn handle_automation_generate(
             .into_response();
     }
     let (api_url, api_key, model) = resolve_ai_credentials(&state, None, None).await;
-    if api_url.is_empty() || api_key.is_empty() {
+    if api_url.is_empty() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "aiNotConfigured" })),
@@ -6106,20 +6322,20 @@ async fn handle_automation_generate(
         let mut payload = json!({
             "model": model,
             "messages": [
-                { "role": "system", "content": "你是一个严谨的 JavaScript 自动化脚本生成器。仅输出 ES Module 函数代码，不要包含 Markdown 代码围栏或额外解释。" },
-                { "role": "user", "content": format!("{}{requirement}", bridge_automation::AUTOMATION_AI_PROMPT) }
+                { "role": "system", "content": bridge_automation::AUTOMATION_AI_PROMPT },
+                { "role": "user", "content": requirement }
             ]
         });
         if use_completion_tokens {
-            payload["max_completion_tokens"] = json!(2048);
+            payload["max_completion_tokens"] = json!(4096);
         } else {
-            payload["max_tokens"] = json!(2048);
+            payload["max_tokens"] = json!(4096);
         }
-        client
-            .post(&endpoint)
-            .bearer_auth(&api_key)
-            .json(&payload)
-            .send()
+        let mut req_b = client.post(&endpoint).json(&payload);
+        if !api_key.is_empty() {
+            req_b = req_b.bearer_auth(&api_key);
+        }
+        req_b.send()
     };
     let mut resp = match send_gen(false).await {
         Ok(r) => r,
@@ -6145,7 +6361,7 @@ async fn handle_automation_generate(
         };
         return error(StatusCode::BAD_GATEWAY, code);
     }
-    match resp.json::<Value>().await {
+    match read_bounded_json(resp, 2 * 1024 * 1024).await {
         Ok(v) => {
             let raw = extract_ai_content(&v);
             let without_open = raw
@@ -6167,7 +6383,7 @@ async fn handle_automation_generate(
             }))
             .into_response()
         }
-        Err(e) => internal_err(e.into()),
+        Err(_) => error(StatusCode::BAD_GATEWAY, "aiInvalidResponse"),
     }
 }
 

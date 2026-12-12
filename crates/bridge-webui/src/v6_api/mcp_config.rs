@@ -16,7 +16,7 @@ fn metadata(data: &McpSettings) -> Value {
         .into_iter()
         .filter(|k| overridden(k))
         .collect::<Vec<_>>();
-    json!({"enabled":effective.enabled,"available":effective.valid_credentials(),"endpoint":data.endpoint,
+    json!({"enabled":data.enabled,"available":effective.valid_credentials(),"endpoint":data.endpoint,
         "scriptPath":data.script_path,"revision":digest(data),"writeConfigured":!effective.write.is_empty(),
         "readConfigured":!effective.read.is_empty(),"envOverridden":overrides})
 }
@@ -122,12 +122,7 @@ pub(super) async fn handle_mcp_settings_patch(
         return Err(error(StatusCode::CONFLICT, "mcpConflict"));
     }
     if let Some(enabled) = body.enabled {
-        if overridden("MCP_ENABLED") && enabled != cfg.effective().enabled {
-            return Err(error(StatusCode::CONFLICT, "mcpEnvironmentOverride"));
-        }
-        if !overridden("MCP_ENABLED") {
-            cfg.enabled = enabled;
-        }
+        cfg.enabled = enabled;
     }
     if let Some(v) = body.endpoint {
         cfg.endpoint = v.trim().into();

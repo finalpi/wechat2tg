@@ -786,10 +786,9 @@ impl Bridge {
                             .await;
                         return Ok(None);
                     }
-                    self.prompt_for(msg, cmd, &account, binding).await;
-                    return Ok(Some(
-                        "请直接输入新群名，发送 /cancel 取消。".into(),
-                    ));
+                    self.show_group_panel_card_ref(msg.chat.id, msg.message_thread_id, edit_ref, None)
+                        .await;
+                    return Ok(None);
                 }
                 ensure!(!arg.trim().is_empty(), "请输入文字内容");
                 if cmd == "/rename" {
@@ -1604,27 +1603,45 @@ impl Bridge {
             .map(|(w, _)| w.as_str())
             .collect::<Vec<_>>()
             .join(",");
+        let full_text = format!("{prefix}{body}");
+        let conv_lock = self.conversation_send_lock(room).await;
+        let _echo_guard = conv_lock.lock().await;
         let receipt = self
             .wx
-            .send_text(account, room, &format!("{prefix}{body}"), &csv)
+            .send_text(account, room, &full_text, &csv)
             .await?;
         ensure!(
             !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0",
             "未收到微信回执，请先核对，避免重复发送"
         );
-        let _ = self
-            .store
-            .save_message_link(&bridge_core::MessageLink {
-                wx_msg_id: receipt.new_msg_id,
-                wx_conversation_id: room.into(),
-                wx_sender_id: account.into(),
-                wx_client_msg_id: receipt.client_msg_id,
-                tg_chat_id: msg.chat.id,
-                tg_topic_id: msg.message_thread_id,
-                tg_message_id: msg.message_id,
-                created_at: Utc::now().timestamp(),
-            })
+        if let Ok(Some(binding)) = self.store.get_binding_by_wxid(room).await {
+            self.journal_telegram(
+                &binding,
+                msg.message_id,
+                account,
+                "text",
+                "text",
+                &full_text,
+                None,
+                &receipt,
+            )
             .await;
+        } else {
+            let client_msg_id = receipt.effective_client_msg_id();
+            let _ = self
+                .store
+                .save_message_link(&bridge_core::MessageLink {
+                    wx_msg_id: receipt.new_msg_id,
+                    wx_conversation_id: room.into(),
+                    wx_sender_id: account.into(),
+                    wx_client_msg_id: client_msg_id,
+                    tg_chat_id: msg.chat.id,
+                    tg_topic_id: msg.message_thread_id,
+                    tg_message_id: msg.message_id,
+                    created_at: Utc::now().timestamp(),
+                })
+                .await;
+        }
         let _ = self
             .tg
             .set_message_reaction(msg.chat.id, msg.message_id, "👌")
@@ -1970,24 +1987,42 @@ impl Bridge {
                 source_msg_id,
             } => {
                 if op == "raw" {
+                    let conv_lock = self.conversation_send_lock(&room_wxid).await;
+                    let _echo_guard = conv_lock.lock().await;
                     let receipt = self
                         .wx
                         .send_text(&account, &room_wxid, &original_text, "")
                         .await?;
                     if !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0" {
-                        let _ = self
-                            .store
-                            .save_message_link(&bridge_core::MessageLink {
-                                wx_msg_id: receipt.new_msg_id,
-                                wx_conversation_id: room_wxid,
-                                wx_sender_id: account,
-                                wx_client_msg_id: receipt.client_msg_id,
-                                tg_chat_id: msg.chat.id,
-                                tg_topic_id: msg.message_thread_id,
-                                tg_message_id: source_msg_id,
-                                created_at: Utc::now().timestamp(),
-                            })
+                        if let Ok(Some(binding)) = self.store.get_binding_by_wxid(&room_wxid).await
+                        {
+                            self.journal_telegram(
+                                &binding,
+                                source_msg_id,
+                                &account,
+                                "text",
+                                "text",
+                                &original_text,
+                                None,
+                                &receipt,
+                            )
                             .await;
+                        } else {
+                            let client_msg_id = receipt.effective_client_msg_id();
+                            let _ = self
+                                .store
+                                .save_message_link(&bridge_core::MessageLink {
+                                    wx_msg_id: receipt.new_msg_id,
+                                    wx_conversation_id: room_wxid,
+                                    wx_sender_id: account,
+                                    wx_client_msg_id: client_msg_id,
+                                    tg_chat_id: msg.chat.id,
+                                    tg_topic_id: msg.message_thread_id,
+                                    tg_message_id: source_msg_id,
+                                    created_at: Utc::now().timestamp(),
+                                })
+                                .await;
+                        }
                     }
                     "✅ 已按原文本直接发送（未带 @ 提醒）。".into()
                 } else {
@@ -2016,24 +2051,43 @@ impl Bridge {
                         &account,
                     ) {
                         Ok((final_text, final_at_csv)) => {
+                            let conv_lock = self.conversation_send_lock(&room_wxid).await;
+                            let _echo_guard = conv_lock.lock().await;
                             let receipt = self
                                 .wx
                                 .send_text(&account, &room_wxid, &final_text, &final_at_csv)
                                 .await?;
                             if !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0" {
-                                let _ = self
-                                    .store
-                                    .save_message_link(&bridge_core::MessageLink {
-                                        wx_msg_id: receipt.new_msg_id,
-                                        wx_conversation_id: room_wxid,
-                                        wx_sender_id: account,
-                                        wx_client_msg_id: receipt.client_msg_id,
-                                        tg_chat_id: msg.chat.id,
-                                        tg_topic_id: msg.message_thread_id,
-                                        tg_message_id: source_msg_id,
-                                        created_at: Utc::now().timestamp(),
-                                    })
+                                if let Ok(Some(binding)) =
+                                    self.store.get_binding_by_wxid(&room_wxid).await
+                                {
+                                    self.journal_telegram(
+                                        &binding,
+                                        source_msg_id,
+                                        &account,
+                                        "text",
+                                        "text",
+                                        &final_text,
+                                        None,
+                                        &receipt,
+                                    )
                                     .await;
+                                } else {
+                                    let client_msg_id = receipt.effective_client_msg_id();
+                                    let _ = self
+                                        .store
+                                        .save_message_link(&bridge_core::MessageLink {
+                                            wx_msg_id: receipt.new_msg_id,
+                                            wx_conversation_id: room_wxid,
+                                            wx_sender_id: account,
+                                            wx_client_msg_id: client_msg_id,
+                                            tg_chat_id: msg.chat.id,
+                                            tg_topic_id: msg.message_thread_id,
+                                            tg_message_id: source_msg_id,
+                                            created_at: Utc::now().timestamp(),
+                                        })
+                                        .await;
+                                }
                                 let _ = self
                                     .tg
                                     .set_message_reaction(msg.chat.id, source_msg_id, "👌")
@@ -2241,8 +2295,9 @@ impl Bridge {
                 return Ok(false);
             };
             r.remark = value.into();
-            self.store.upsert_room(&r).await?;
-            (r.display_name().to_owned(), r.avatar_url)
+            self.store.set_room_remark(target, value).await?;
+            let title = self.group_title(true, &r.name, &r.remark, target).await;
+            (title, r.avatar_url)
         } else {
             let mut contact = self
                 .store
@@ -2260,8 +2315,11 @@ impl Bridge {
             );
             self.wx.set_friend_remark(account, target, value).await?;
             contact.remark = value.into();
-            self.store.upsert_contact(&contact).await?;
-            (contact.display_name().to_owned(), contact.avatar_url)
+            self.store.set_contact_remark(target, value).await?;
+            let title = self
+                .group_title(false, &contact.nickname, &contact.remark, target)
+                .await;
+            (title, contact.avatar_url)
         };
         if let Some(b) = self.store.get_binding_by_wxid(target).await? {
             return Ok(self
@@ -3124,26 +3182,30 @@ impl Bridge {
             } else {
                 "没有更多可见动态。".to_string()
             };
-            if local {
-                let kb = InlineKeyboardMarkup::single_row(vec![
+            let kb = InlineKeyboardMarkup::single_row(if local {
+                vec![
                     button("🌐 线上朋友圈", "online").with_style("primary"),
                     button("⚙️ 保存设置", "cfg"),
-                ]);
-                let _ = self
-                    .tg
-                    .send_message(
-                        m.chat.id,
-                        &empty_msg,
-                        &SendOptions {
-                            topic_id: m.message_thread_id,
-                            reply_markup: Some(kb),
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                return Ok(String::new());
-            }
-            return Ok(empty_msg);
+                ]
+            } else {
+                vec![
+                    button("📦 本地归档", "local"),
+                    button("⚙️ 保存设置", "cfg"),
+                ]
+            });
+            let _ = self
+                .tg
+                .send_message(
+                    m.chat.id,
+                    &empty_msg,
+                    &SendOptions {
+                        topic_id: m.message_thread_id,
+                        reply_markup: Some(kb),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            return Ok(String::new());
         };
         let id = post["id"].as_u64().context("无效的朋友圈 ID")?;
         let daily = self
@@ -3186,31 +3248,35 @@ impl Bridge {
         if has_prev {
             nav.push(button("‹ 上一条", "prev"));
         }
-        nav.push(if local {
-            button("🌐 线上朋友圈", "online")
-        } else {
-            button("📦 本地归档", "local")
-        });
+        if !position_label.is_empty() {
+            nav.push(button(&position_label, "noop"));
+        }
         if more {
+            let next_label = if !local && posts.len() <= 1 {
+                "加载更多 ›"
+            } else {
+                "下一条 ›"
+            };
             nav.push(
                 button(
-                    "下一条 ›",
+                    next_label,
                     &format!("{}:{id}", if local { "local" } else { "online" }),
                 )
                 .with_style("primary"),
             );
         }
-        let base_rows = vec![
-            nav,
-            vec![
-                button("⚙️ 保存设置", "cfg"),
-                if daily {
-                    button("⏹ 停止每日同步", "off").with_style("danger")
-                } else {
-                    button("▶️ 开启每日同步", "on").with_style("primary")
-                },
-            ],
-        ];
+        let mut base_rows = Vec::new();
+        if !nav.is_empty() {
+            base_rows.push(nav);
+        }
+        base_rows.push(vec![
+            if local {
+                button("🌐 线上朋友圈", "online")
+            } else {
+                button("📦 本地归档", "local")
+            },
+            button("⚙️ 保存设置", "cfg"),
+        ]);
         let opts = SendOptions {
             topic_id: m.message_thread_id,
             reply_markup: Some(InlineKeyboardMarkup {
@@ -3539,6 +3605,18 @@ impl Bridge {
                 return;
             };
             let target = target_wxid.clone();
+            if action == "cfg" {
+                let extra = self
+                    .interactions
+                    .lock()
+                    .await
+                    .moment_extra_ids
+                    .remove(&scope(m))
+                    .unwrap_or_default();
+                for eid in extra {
+                    let _ = self.tg.delete_message(m.chat.id, eid).await;
+                }
+            }
             let card_ref = m.card_ref(Some(cb.from.id));
             let compat = self.is_compat_mode(m.chat.id).await;
             let btn = |label: &str, op: &str| InlineButton::callback(label, format!("mom:{code}:{op}"));
@@ -3654,8 +3732,17 @@ impl Bridge {
                 .await
                 .map(|m| m.len())
                 .unwrap_or(0);
+            let friend_name = self
+                .store
+                .get_contact(&target)
+                .await
+                .ok()
+                .flatten()
+                .map(|c| c.display_name().to_string())
+                .unwrap_or_else(|| target.clone());
             let html = format!(
-                "<b>⚙️ 朋友圈保存设置</b>\n\n本地已归档：<b>{archived_cnt}</b> 条\n每日自动同步：<b>{}</b>",
+                "<b>{} · 朋友圈保存</b>\n\n本地已归档：<b>{archived_cnt}</b> 条\n每日自动同步：<b>{}</b>\n\n<i>每天最多检查一次。关闭不会删除已有内容。</i>",
+                escape_html(&friend_name),
                 if daily { "已开启" } else { "未开启" }
             );
             let has_checkpoint = self
@@ -3680,10 +3767,14 @@ impl Bridge {
             } else {
                 btn("▶️ 开启每日同步", "cfgon").with_style("primary")
             }]);
-            cfg_rows.push(vec![
-                btn("📦 本地归档", "local"),
-                btn("🗑 清空此人归档…", "clearask").with_style("danger"),
-            ]);
+            if archived_cnt > 0 {
+                cfg_rows.push(vec![
+                    btn("📦 本地归档", "local"),
+                    btn("🗑 清空此人归档…", "clearask").with_style("danger"),
+                ]);
+            } else {
+                cfg_rows.push(vec![btn("📦 本地归档", "local")]);
+            }
             cfg_rows.push(vec![btn("‹ 返回朋友圈", "online")]);
             let kb = InlineKeyboardMarkup { rows: cfg_rows };
             let _ = self

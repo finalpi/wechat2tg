@@ -314,6 +314,11 @@ impl TelegramClient {
         }
     }
 
+    /// Calls Bot API `getChat` to verify chat reachability and metadata.
+    pub async fn get_chat(&self, chat_id: i64) -> Result<crate::TgChat, TelegramError> {
+        self.post_json("getChat", &json!({ "chat_id": chat_id })).await
+    }
+
     /// Downloads the live Telegram chat's current big profile photo via `getChat` + `getFile`
     /// so avatar sync can visually compare against the existing group photo before calling `EditPhoto`.
     pub async fn get_chat_photo_bytes(&self, chat_id: i64) -> Option<Vec<u8>> {

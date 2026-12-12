@@ -168,6 +168,104 @@ fn unpad_pkcs7(mut data: Vec<u8>) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Returns true when bytes already start with plaintext GIF / PNG / JPEG / WebP magic headers.
+pub fn has_plain_image_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+/// Streams AES-128-ECB or AES-128-CBC (PKCS#7 padded) decryption from `src` to `dest`
+/// in bounded 64 KiB chunks so large WeCom `tp*` files never double RAM usage.
+pub fn decrypt_aes128_file_streaming(
+    src: &std::path::Path,
+    dest: &std::path::Path,
+    key: &[u8; 16],
+    use_cbc: bool,
+) -> Result<u64> {
+    use std::io::{Read, Write};
+    let meta = std::fs::metadata(src)?;
+    let total = meta.len();
+    if total == 0 {
+        bail!("empty ciphertext");
+    }
+    let mut reader = std::fs::File::open(src)?;
+    let mut probe = [0u8; 16];
+    let probe_n = reader.read(&mut probe)?;
+    if has_plain_image_magic(&probe[..probe_n]) {
+        drop(reader);
+        std::fs::copy(src, dest)?;
+        return Ok(total);
+    }
+    if !total.is_multiple_of(16) {
+        bail!("AES-128 ciphertext length must be non-zero multiple of 16");
+    }
+    let rk = expand_key(key);
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(dest)?);
+    let mut prev = *key;
+    // Re-open from byte 0 so chunk reads stay 16-byte aligned.
+    let mut reader = std::fs::File::open(src)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut rem = total;
+    let mut written = 0u64;
+    let mut pending: Vec<u8> = Vec::with_capacity(64 * 1024 + 16);
+    while rem > 0 {
+        let want = (buf.len() as u64).min(rem) as usize;
+        let n = reader.read(&mut buf[..want])?;
+        if n == 0 {
+            bail!("unexpected EOF reading ciphertext");
+        }
+        rem -= n as u64;
+        pending.extend_from_slice(&buf[..n]);
+        let full_blocks = pending.len() / 16;
+        if full_blocks == 0 {
+            continue;
+        }
+        // Keep the very last 16-byte block until `rem == 0` so we can unpad PKCS#7 cleanly.
+        let emit_blocks = if rem > 0 {
+            full_blocks
+        } else {
+            full_blocks.saturating_sub(1)
+        };
+        let mut plain_chunk = Vec::with_capacity(emit_blocks * 16);
+        for blk_idx in 0..emit_blocks {
+            let blk: &[u8; 16] = pending[blk_idx * 16..(blk_idx + 1) * 16]
+                .try_into()
+                .unwrap();
+            let mut plain = decrypt_block(blk, &rk);
+            if use_cbc {
+                for i in 0..16 {
+                    plain[i] ^= prev[i];
+                }
+                prev = *blk;
+            }
+            plain_chunk.extend_from_slice(&plain);
+        }
+        if !plain_chunk.is_empty() {
+            writer.write_all(&plain_chunk)?;
+            written += plain_chunk.len() as u64;
+        }
+        pending.drain(..emit_blocks * 16);
+    }
+    if pending.len() != 16 {
+        bail!("invalid final AES-128 block size");
+    }
+    let last_blk: &[u8; 16] = pending.as_slice().try_into().unwrap();
+    let mut last_plain = decrypt_block(last_blk, &rk);
+    if use_cbc {
+        for i in 0..16 {
+            last_plain[i] ^= prev[i];
+        }
+    }
+    let unpadded = unpad_pkcs7(last_plain.to_vec())?;
+    writer.write_all(&unpadded)?;
+    writer.flush()?;
+    written += unpadded.len() as u64;
+    Ok(written)
+}
+
 pub fn decrypt_aes128_ecb_pkcs7(ciphertext: &[u8], key: &[u8; 16]) -> Result<Vec<u8>> {
     if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
         bail!("AES-128-ECB ciphertext length must be non-zero multiple of 16");

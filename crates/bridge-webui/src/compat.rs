@@ -336,9 +336,10 @@ pub(crate) fn add_fields(
         if overridden.is_some() {
             overrides.push(key.into());
         }
-        let raw = overridden
-            .as_ref()
-            .or_else(|| env.get(key))
+        // Match `v6:src/webui/server.ts:182,204-206`: `values` shows the saved DB value
+        // while `envOverridden` flags keys currently overridden by process environment.
+        let raw = env
+            .get(key)
             .map(String::as_str)
             .unwrap_or_else(|| match key {
                 "AUTO_CREATE_GROUPS" | "WECHAT_CUSTOM_EMOJI_ENABLED" => "true",
@@ -379,7 +380,7 @@ pub(crate) fn add_fields(
         values[key] = match kind {
             "boolean" => json!(raw == "true" || raw == "1"),
             "password" => {
-                secrets[key] = json!(!raw.is_empty());
+                secrets[key] = json!(!raw.is_empty() || overridden.is_some());
                 json!("")
             }
             "select" => {
@@ -422,14 +423,30 @@ pub(crate) fn patch_environment(
             _ => return Err("invalidSetting"),
         };
         if value.is_empty() && kind == "password" {
+            if matches!(
+                key,
+                "OPEN_API_KEY"
+                    | "AI_API_KEY"
+                    | "PROXY_PASSWORD"
+                    | "WX_PROXY_PASSWORD"
+                    | "TENCENT_SECRET_ID"
+                    | "TENCENT_SECRET_KEY"
+            ) && env.remove(key).is_some()
+                && !matches!(
+                    key,
+                    "OPEN_API_KEY"
+                        | "AI_API_KEY"
+                        | "TENCENT_SECRET_ID"
+                        | "TENCENT_SECRET_KEY"
+                )
+            {
+                restart = true;
+            }
             continue;
         }
         if value.is_empty() && matches!(key, "BOT_TOKEN" | "API_ID" | "API_HASH" | "CALLBACK_PORT")
         {
             return Err("invalidSetting");
-        }
-        if read_env(key).is_some() {
-            return Err("envOverridden");
         }
         if value.len() > 4096 || value.chars().any(char::is_control) {
             return Err("invalidSetting");

@@ -371,11 +371,17 @@ pub struct InteractionStore {
     pub moment_photo_index: HashMap<(i64, Option<i64>, i64), usize>,
     /// Single-flight active QR login card `(chat_id, message_id, started_at)` to avoid duplicate QR codes.
     pub active_qr_chat: Option<(i64, i64, std::time::Instant)>,
+    /// Cancellation token for the currently active QR polling loop.
+    pub qr_poll_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Owner's Telegram Premium status observed from Bot API `from.is_premium` (`v6` parity).
     pub owner_is_premium: Option<bool>,
     /// In-flight / recent WeChat native voice-to-text requests (`talker:new_msg_id` -> started time)
     /// to prevent parallel duplicate ASR calls on double-tap (10-min dedup matching `v6`).
     pub wvt_recent: HashMap<String, std::time::Instant>,
+    /// In-flight `wmr:` media download retries (`chat_id:msg_id`) to deduplicate concurrent taps.
+    pub wmr_active: std::collections::HashSet<String>,
+    /// In-flight red-packet claim keys (`wxid:send_id`) to prevent concurrent double claims.
+    pub rp_in_flight: std::collections::HashSet<String>,
 }
 
 impl InteractionStore {

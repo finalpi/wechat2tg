@@ -243,6 +243,16 @@ pub(super) async fn import(store: &Store, mode: &str) -> Result<V6ImportSummary>
         ))
         .execute(&mut *tx)
         .await?;
+        if prefer_standalone {
+            let _ = sqlx::query(&sql(
+                r#"INSERT INTO rs.app_kv(key,value,updated_at)
+                   SELECT 'prefer-standalone:' || "wxId",'1',0
+                   FROM bind_group WHERE "wxId"<>'' AND "preferStandalone"
+                   ON CONFLICT(key) DO NOTHING"#,
+            ))
+            .execute(&mut *tx)
+            .await;
+        }
     }
     if topics {
         sqlx::query(

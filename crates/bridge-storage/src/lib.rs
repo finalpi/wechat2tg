@@ -38,6 +38,20 @@ pub trait BridgeStore: Send + Sync {
     async fn clear_session(&self) -> Result<()>;
 
     async fn upsert_contact(&self, contact: &Contact) -> Result<()>;
+    async fn set_contact_remark(&self, wxid: &str, remark: &str) -> Result<()> {
+        if let Some(mut c) = self.get_contact(wxid).await? {
+            c.remark = remark.to_string();
+            self.upsert_contact(&c).await?;
+        }
+        Ok(())
+    }
+    async fn set_room_remark(&self, chatroom_id: &str, remark: &str) -> Result<()> {
+        if let Some(mut r) = self.get_room(chatroom_id).await? {
+            r.remark = remark.to_string();
+            self.upsert_room(&r).await?;
+        }
+        Ok(())
+    }
     async fn upsert_contacts_batch(&self, contacts: &[Contact]) -> Result<()> {
         for c in contacts {
             self.upsert_contact(c).await?;

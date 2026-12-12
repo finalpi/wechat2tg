@@ -96,7 +96,7 @@ impl Bridge {
                     wx_msg_id: id.to_owned(),
                     wx_conversation_id: binding.wxid.clone(),
                     wx_sender_id: account.to_owned(),
-                    wx_client_msg_id: receipt.client_msg_id,
+                    wx_client_msg_id: receipt.effective_client_msg_id(),
                     tg_chat_id: binding.tg_chat_id,
                     tg_topic_id: binding.tg_topic_id,
                     tg_message_id: mid,
@@ -107,7 +107,7 @@ impl Bridge {
             warn!(%e,"cannot associate Telegram send with receipt");
         }
         let request_id = format!("telegram:{}:{mid}:{part}", binding.tg_chat_id);
-        let details = serde_json::json!({"origin":"telegram","clientMsgId":receipt.client_msg_id,"createTime":timestamp,
+        let details = serde_json::json!({"origin":"telegram","clientMsgId":receipt.effective_client_msg_id(),"createTime":timestamp,
             "telegram":{"chatId":binding.tg_chat_id.to_string(),"messageId":mid.to_string(),"part":part,
                          "threadId":binding.tg_topic_id,"conversationWxId":binding.wxid}});
         let mut row = InboxMessage {
@@ -165,7 +165,7 @@ impl Bridge {
         // Match Node `v6`: do not prepend Telegram username on `forward_others` relays.
         let mut text = caption.to_string();
         let mut at_list = String::new();
-        if binding.is_room
+        if binding.wxid.ends_with("@chatroom")
             && let Some((out_text, ids)) = self
                 .resolve_direct_room_mentions_for_caption(account, &binding.wxid, &text)
                 .await
@@ -173,10 +173,13 @@ impl Bridge {
             text = out_text;
             at_list = ids;
         }
+        let conv_lock = self.conversation_send_lock(&binding.wxid).await;
+        let _echo_guard = conv_lock.lock().await;
         let send_res = if let Some(reply) = m.real_reply()
             && let Ok(Some(link)) = self.store.find_link_by_tg(m.chat.id, reply.message_id).await
             && link.wx_conversation_id == binding.wxid
             && link.tg_topic_id == m.message_thread_id
+            && link.wx_msg_id.trim().parse::<u64>().is_ok_and(|n| n > 0)
         {
             let inbox_row = if let Ok(Some(row_id)) =
                 self.store.find_inbox_id(&binding.wxid, &link.wx_msg_id).await
@@ -185,14 +188,6 @@ impl Bridge {
             } else {
                 None
             };
-            let orig_text = inbox_row
-                .as_ref()
-                .map(|r| r.body.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .or(reply.text.as_deref())
-                .or(reply.caption.as_deref())
-                .unwrap_or("[消息]")
-                .to_string();
             let orig_type = inbox_row
                 .as_ref()
                 .and_then(|r| r.msg_type.as_deref())
@@ -205,7 +200,7 @@ impl Bridge {
                     "emoji" => 47,
                     "location" => 48,
                     "file" | "link" | "quote" | "chat_histroy" | "video_channel" | "red_packet"
-                    | "transfer" | "mini_app" => 49,
+                    | "transfer" | "mini_app" | "miniapp" | "solitaire" => 49,
                     _ => 1,
                 })
                 .unwrap_or_else(|| {
@@ -225,6 +220,22 @@ impl Bridge {
                         1
                     }
                 });
+            let orig_text = if orig_type != 1
+                && let Some(raw_xml) = inbox_row
+                    .as_ref()
+                    .and_then(|r| bridge_webui::extract_source_xml(r.source.as_deref()))
+            {
+                raw_xml
+            } else {
+                inbox_row
+                    .as_ref()
+                    .map(|r| r.body.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or(reply.text.as_deref())
+                    .or(reply.caption.as_deref())
+                    .unwrap_or("[消息]")
+                    .to_string()
+            };
             let refer_name = if link.wx_sender_id.is_empty() {
                 binding.title.clone()
             } else if link.wx_sender_id == account {
@@ -243,6 +254,11 @@ impl Bridge {
                 )
                 .await
             };
+            let refer_chatusr = if link.wx_sender_id.trim().is_empty() {
+                binding.wxid.as_str()
+            } else {
+                link.wx_sender_id.as_str()
+            };
             if at_list.is_empty() {
                 self.wx
                     .send_quote_reply_typed(
@@ -251,7 +267,7 @@ impl Bridge {
                         &text,
                         orig_type,
                         &link.wx_msg_id,
-                        &link.wx_sender_id,
+                        refer_chatusr,
                         &refer_name,
                         &orig_text,
                     )

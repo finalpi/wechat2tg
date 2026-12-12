@@ -17,7 +17,8 @@ services:
       - ./config:/app/storage
       - ./save-files:/app/save-files
     ports:
-      - "8056:8056"
+      # Keep Pad callback internal on the Compose network unless explicitly needed:
+      # - "8056:8056"
       - "${WEBUI_BIND_ADDRESS:-0.0.0.0}:${WEBUI_PORT:-17863}:${WEBUI_PORT:-17863}"
     restart: unless-stopped
     depends_on:

@@ -1959,7 +1959,7 @@ impl WechatPadClient {
         if raw.is_empty() {
             bail!("tp_media empty body");
         }
-        if aes_key.trim().is_empty() {
+        if aes_key.trim().is_empty() || crate::aes128::has_plain_image_magic(&raw) {
             return Ok(raw);
         }
         let key = crate::aes128::parse_aes128_key(aes_key)?;
@@ -2095,18 +2095,14 @@ impl WechatPadClient {
             return Ok(tokio::fs::metadata(dest).await?.len());
         }
         let key = crate::aes128::parse_aes128_key(aes_key)?;
-        let raw_bytes = tokio::fs::read(&raw_tmp).await?;
+        let src_path = raw_tmp.clone();
+        let dst_path = dest.to_path_buf();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::aes128::decrypt_aes128_file_streaming(&src_path, &dst_path, &key, use_cbc)
+        })
+        .await?;
         let _ = tokio::fs::remove_file(&raw_tmp).await;
-        if raw_bytes.is_empty() {
-            bail!("tp_media empty body");
-        }
-        let dec = if use_cbc {
-            crate::aes128::decrypt_aes128_cbc_pkcs7(&raw_bytes, &key, &key)?
-        } else {
-            crate::aes128::decrypt_aes128_ecb_pkcs7(&raw_bytes, &key)?
-        };
-        tokio::fs::write(dest, &dec).await?;
-        Ok(dec.len() as u64)
+        res
     }
 
     /// Streams `/Tools/DownloadFileMessage` directly to a destination file when supported,
@@ -2204,6 +2200,16 @@ impl WechatPadClient {
         tp_url: &str,
         tp_auth_key: &str,
     ) -> Result<Vec<u8>> {
+        // Match `wx2tg-puppet/utils/emojiDownload.js:157-188`: try plaintext `cdnurl` first,
+        // then `tpurl`, then `encrypturl`, checking plaintext image magic before AES decrypt.
+        if !cdn_url.trim().is_empty()
+            && (cdn_url.trim().starts_with("http://") || cdn_url.trim().starts_with("https://"))
+            && let Ok(bytes) = self.download_url_bytes(cdn_url).await
+            && !bytes.is_empty()
+            && crate::aes128::has_plain_image_magic(&bytes)
+        {
+            return Ok(bytes);
+        }
         if !tp_url.trim().is_empty() {
             // WeCom `tpurl` stickers use AES-128-ECB (not CBC); try ECB first, fallback CBC.
             if let Ok(b) = self
@@ -2222,13 +2228,19 @@ impl WechatPadClient {
             }
         }
         if !encrypt_url.trim().is_empty()
-            && !aes_key.trim().is_empty()
-            && let Ok(key) = crate::aes128::parse_aes128_key(aes_key)
             && let Ok(raw) = self.download_url_bytes(encrypt_url).await
-            && let Ok(dec) = crate::aes128::decrypt_aes128_cbc_pkcs7(&raw, &key, &key)
-            && !dec.is_empty()
+            && !raw.is_empty()
         {
-            return Ok(dec);
+            if crate::aes128::has_plain_image_magic(&raw) {
+                return Ok(raw);
+            }
+            if !aes_key.trim().is_empty()
+                && let Ok(key) = crate::aes128::parse_aes128_key(aes_key)
+                && let Ok(dec) = crate::aes128::decrypt_aes128_cbc_pkcs7(&raw, &key, &key)
+                && !dec.is_empty()
+            {
+                return Ok(dec);
+            }
         }
         self.download_emoji(wxid, md5, cdn_url).await
     }

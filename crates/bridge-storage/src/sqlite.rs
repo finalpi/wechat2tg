@@ -348,7 +348,7 @@ impl BridgeStore for SqliteStore {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(wxid) DO UPDATE SET
                 nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE contacts.nickname END,
-                remark = CASE WHEN excluded.remark != '' THEN excluded.remark ELSE contacts.remark END,
+                remark = CASE WHEN excluded.nickname != '' OR excluded.remark != '' THEN excluded.remark ELSE contacts.remark END,
                 alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE contacts.alias END,
                 avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE contacts.avatar_url END,
                 verify_flag = COALESCE(excluded.verify_flag, contacts.verify_flag),
@@ -368,6 +368,26 @@ impl BridgeStore for SqliteStore {
         .bind(c.updated_at)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn set_contact_remark(&self, wxid: &str, remark: &str) -> Result<()> {
+        sqlx::query("UPDATE contacts SET remark = ?, updated_at = ? WHERE wxid = ?")
+            .bind(remark)
+            .bind(Utc::now().timestamp())
+            .bind(wxid)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_room_remark(&self, chatroom_id: &str, remark: &str) -> Result<()> {
+        sqlx::query("UPDATE rooms SET remark = ?, updated_at = ? WHERE chatroom_id = ?")
+            .bind(remark)
+            .bind(Utc::now().timestamp())
+            .bind(chatroom_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -393,7 +413,7 @@ impl BridgeStore for SqliteStore {
             qb.push(
                 " ON CONFLICT(wxid) DO UPDATE SET
                     nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE contacts.nickname END,
-                    remark = CASE WHEN excluded.remark != '' THEN excluded.remark ELSE contacts.remark END,
+                    remark = CASE WHEN excluded.nickname != '' OR excluded.remark != '' THEN excluded.remark ELSE contacts.remark END,
                     alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE contacts.alias END,
                     avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE contacts.avatar_url END,
                     verify_flag = COALESCE(excluded.verify_flag, contacts.verify_flag),
@@ -525,7 +545,7 @@ impl BridgeStore for SqliteStore {
              VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(chatroom_id) DO UPDATE SET
                 name = CASE WHEN excluded.name != '' THEN excluded.name ELSE rooms.name END,
-                remark = CASE WHEN excluded.remark != '' THEN excluded.remark ELSE rooms.remark END,
+                remark = CASE WHEN excluded.name != '' OR excluded.remark != '' THEN excluded.remark ELSE rooms.remark END,
                 avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE rooms.avatar_url END,
                 member_count = CASE WHEN excluded.member_count > 0 THEN excluded.member_count ELSE rooms.member_count END,
                 updated_at = excluded.updated_at",
@@ -561,7 +581,7 @@ impl BridgeStore for SqliteStore {
             qb.push(
                 " ON CONFLICT(chatroom_id) DO UPDATE SET
                     name = CASE WHEN excluded.name != '' THEN excluded.name ELSE rooms.name END,
-                    remark = CASE WHEN excluded.remark != '' THEN excluded.remark ELSE rooms.remark END,
+                    remark = CASE WHEN excluded.name != '' OR excluded.remark != '' THEN excluded.remark ELSE rooms.remark END,
                     avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE rooms.avatar_url END,
                     member_count = CASE WHEN excluded.member_count > 0 THEN excluded.member_count ELSE rooms.member_count END,
                     updated_at = excluded.updated_at",
@@ -1353,6 +1373,7 @@ impl BridgeStore for SqliteStore {
     async fn save_official_forum_chat_id(&self, chat_id: i64) -> Result<()> {
         self.set_kv("official_forum_chat_id", &chat_id.to_string())
             .await?;
+        let status = if chat_id < 0 { "ready" } else { "pending" };
         if self.table_exists("official_account_forum").await? {
             let existing: Option<i64> = sqlx::query_scalar(
                 "SELECT id FROM official_account_forum ORDER BY id ASC LIMIT 1",
@@ -1361,15 +1382,39 @@ impl BridgeStore for SqliteStore {
             .await?;
             if let Some(id) = existing {
                 let _ = sqlx::query(
-                    "UPDATE official_account_forum SET \"chatId\" = ?, \"creationStatus\" = 'ready' WHERE id = ?",
+                    "UPDATE official_account_forum SET \"chatId\" = ?, \"creationStatus\" = ? WHERE id = ?",
                 )
                 .bind(chat_id)
+                .bind(status)
                 .bind(id)
                 .execute(&self.pool)
                 .await;
-            } else {
+            } else if chat_id < 0 {
                 let _ = sqlx::query(
                     "INSERT INTO official_account_forum (\"chatId\", \"creationStatus\") VALUES (?, 'ready')",
+                )
+                .bind(chat_id)
+                .execute(&self.pool)
+                .await;
+            }
+        }
+        if self.table_exists("chat_forum").await? {
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT category FROM chat_forum WHERE category = 'official' LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+            if existing.is_some() {
+                let _ = sqlx::query(
+                    "UPDATE chat_forum SET \"chatId\" = ?, \"creationStatus\" = ? WHERE category = 'official'",
+                )
+                .bind(chat_id)
+                .bind(status)
+                .execute(&self.pool)
+                .await;
+            } else if chat_id < 0 {
+                let _ = sqlx::query(
+                    "INSERT INTO chat_forum (category, \"chatId\", \"creationStatus\") VALUES ('official', ?, 'ready')",
                 )
                 .bind(chat_id)
                 .execute(&self.pool)

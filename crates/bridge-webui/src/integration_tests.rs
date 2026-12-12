@@ -92,7 +92,11 @@ async fn retries_across_web_and_mcp_share_one_pad_call() -> Result<()> {
         .await?
         .json::<Value>()
         .await?;
-    assert!(ro["error"].is_object());
+    assert_eq!(ro["result"]["isError"], json!(true));
+    assert_eq!(
+        ro["result"]["content"][0]["text"],
+        json!("{\"error\":\"readOnlyToken\"}")
+    );
     let rw = mcp("write-mcp-test-token", "wechat_send_text", args)
         .await?
         .json::<Value>()

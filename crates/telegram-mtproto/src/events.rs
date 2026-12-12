@@ -19,7 +19,18 @@ pub enum MtprotoEvent {
         text: String,
         custom_spans: Vec<(usize, usize, String)>,
         location: Option<(f64, f64, Option<String>, Option<String>)>,
+        has_media: bool,
     },
+}
+
+/// Binary media fetched on-demand via User MTProto for `forward_others` group relays.
+#[derive(Debug, Clone)]
+pub struct DownloadedGroupMedia {
+    pub kind: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub duration_sec: u32,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

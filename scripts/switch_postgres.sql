@@ -128,17 +128,20 @@ BEGIN
     DELETE FROM public.chat_topic WHERE "wxId" IN (SELECT wxid FROM moving);
     DELETE FROM public.official_account_topic WHERE "wxId" IN (SELECT wxid FROM moving);
     INSERT INTO public.bind_group("wxId","chatId",name,type,"isReceive","isForwardOthers","preferStandalone")
-      SELECT wxid,tg_chat_id,title,is_room::integer,enabled,forward_others,true FROM wechat2tg_rs.bindings
-        WHERE tg_topic_id IS NULL AND wxid IN (SELECT wxid FROM moving);
-    -- Adopt only forum ids that Rust already recorded. A different existing
-    -- category destination must fail validation instead of being reassigned.
+      SELECT b.wxid,b.tg_chat_id,b.title,b.is_room::integer,b.enabled,b.forward_others,
+        (EXISTS (SELECT 1 FROM wechat2tg_rs.app_kv k WHERE k.key='prefer-standalone:'||b.wxid AND k.value='1')
+         OR s.mode <> 'off')
+      FROM wechat2tg_rs.bindings b
+        WHERE b.tg_topic_id IS NULL AND b.wxid IN (SELECT wxid FROM moving);
+    -- Adopt forum IDs recorded by Rust, including rebuilt forums whose old chatId has no active Rust binding.
     INSERT INTO public.chat_forum(category,"chatId",title,"creationStatus")
       SELECT substring(k.key from 7),k.value::bigint,'WeChat','ready' FROM wechat2tg_rs.app_kv k
       WHERE k.key IN ('forum:room','forum:contact','forum:unified','forum:official')
         AND k.value ~ '^-[1-9][0-9]+$' AND EXISTS (SELECT 1 FROM wechat2tg_rs.bindings b
             WHERE b.tg_chat_id::text=k.value AND b.tg_topic_id>1)
-        AND NOT EXISTS (SELECT 1 FROM public.chat_forum f WHERE f."chatId"::text=k.value)
-      ON CONFLICT(category) DO NOTHING;
+        AND NOT EXISTS (SELECT 1 FROM public.chat_forum f WHERE f."chatId"::text=k.value AND f.category <> substring(k.key from 7))
+      ON CONFLICT(category) DO UPDATE SET "chatId"=excluded."chatId","creationStatus"='ready'
+        WHERE NOT EXISTS (SELECT 1 FROM wechat2tg_rs.bindings b WHERE b.tg_chat_id=public.chat_forum."chatId");
     INSERT INTO public.chat_topic("wxId","chatId","threadId",category,name,type,"isReceive","isForwardOthers",status,"randomId")
       SELECT r.wxid,r.tg_chat_id,r.tg_topic_id,f.category,r.title,r.is_room::integer,r.enabled,r.forward_others,
         'ready',('x'||substr(md5(r.wxid||':'||r.tg_topic_id),1,16))::bit(64)::bigint::text
@@ -168,11 +171,21 @@ BEGIN
           COALESCE(i.body,''),COALESCE(i.sendername,l.wx_sender_id),CASE WHEN i.type IN ('text','system') OR i.type IS NULL THEN 0 ELSE 1 END,
           CASE i.type WHEN 'image' THEN '3' WHEN 'voice' THEN '34' WHEN 'video' THEN '43'
             WHEN 'emoji' THEN '47' WHEN 'location' THEN '48' WHEN 'contact' THEN '42'
-            WHEN 'file' THEN '49' WHEN 'link' THEN '49' ELSE '1' END,COALESCE(i.body,'')
+            WHEN 'file' THEN '49' WHEN 'link' THEN '49' ELSE '1' END,
+          COALESCE(CASE WHEN i.source LIKE '{%' THEN (i.source::jsonb->>'Content') ELSE NULL END, i.body, '')
       FROM wechat2tg_rs.message_links l LEFT JOIN public.inbox i
          ON i.wxid=l.wx_conversation_id AND i.remoteid=l.wx_msg_id
       WHERE l.tg_message_id>0 AND l.wx_msg_id NOT IN ('','0') AND NOT EXISTS
       (SELECT 1 FROM public.message m WHERE m."chatId"=l.tg_chat_id AND m."tgBotMsgId"=l.tg_message_id);
+    UPDATE public.inbox SET status='submitted' WHERE status='sent';
+    UPDATE public.inbox i SET source = jsonb_build_object(
+        'ClientMsgId', COALESCE(l.wx_client_msg_id::text, CASE WHEN i.details LIKE '{%' THEN i.details::jsonb->>'clientMsgId' ELSE NULL END),
+        'CreateTime', CASE WHEN i.timestamp>100000000000 THEN i.timestamp/1000 ELSE i.timestamp END
+      )::text
+      FROM wechat2tg_rs.message_links l
+      WHERE i.wxid=l.wx_conversation_id AND i.remoteid=l.wx_msg_id
+        AND (i.source IS NULL OR i.source='' OR i.source NOT LIKE '{%')
+        AND COALESCE(l.wx_client_msg_id::text, CASE WHEN i.details LIKE '{%' THEN i.details::jsonb->>'clientMsgId' ELSE NULL END) IS NOT NULL;
     UPDATE public.inbox SET telegramstatus='unverified' WHERE telegramstatus='skipped';
   END IF;
   IF EXISTS(SELECT 1 FROM route_diff) THEN RAISE EXCEPTION 'route validation failed; affected forum must be configured in v6'; END IF;

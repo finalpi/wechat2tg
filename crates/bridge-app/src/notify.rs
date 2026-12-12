@@ -172,12 +172,21 @@ impl Alerts {
         }
     }
 
-    fn message_failure(&self, attempts: u32, title: &str) {
+    fn delivery_failure(&self, counter: &AtomicU32, attempts: u32, title: &str) {
+        let prev = counter.fetch_add(1, Ordering::Relaxed);
         if attempts == self.threshold {
             self.publish(
                 title,
                 &format!(
                     "单条消息已连续 {} 次发送失败，请检查连接和消息状态。结果不确定时，请先核对收件方再补发。",
+                    self.threshold
+                ),
+            );
+        } else if prev == self.threshold - 1 {
+            self.publish(
+                title,
+                &format!(
+                    "连续 {} 次发送失败，请检查连接和消息状态。结果不确定时，请先核对收件方再补发。",
                     self.threshold
                 ),
             );
@@ -199,9 +208,9 @@ pub(crate) fn telegram_delivery(ok: bool) {
         alerts.delivery(&alerts.telegram_failures, ok, "Telegram 转发尚未完成");
     }
 }
-pub(crate) fn telegram_message_failure(attempts: u32) {
+pub(crate) fn telegram_delivery_failure(attempts: u32) {
     if let Some(Some(alerts)) = ALERTS.get() {
-        alerts.message_failure(attempts, "Telegram 转发尚未完成");
+        alerts.delivery_failure(&alerts.telegram_failures, attempts, "Telegram 转发尚未完成");
     }
 }
 pub(crate) fn wechat_delivery(ok: bool) {

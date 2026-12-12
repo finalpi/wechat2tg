@@ -446,14 +446,14 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
                             .is_some_and(|s| s.trim().starts_with("https://"));
                     let (script_src, frame_ancestors) = if mini_app_enabled {
                         (
-                            "script-src 'self' 'unsafe-inline' https://telegram.org",
+                            "script-src 'self' https://telegram.org",
                             "frame-ancestors https://web.telegram.org https://*.web.telegram.org",
                         )
                     } else {
-                        ("script-src 'self' 'unsafe-inline'", "frame-ancestors 'none'")
+                        ("script-src 'self'", "frame-ancestors 'none'")
                     };
                     let csp = format!(
-                        "default-src 'self'; {script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'; {frame_ancestors}"
+                        "default-src 'self'; {script_src}; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'; {frame_ancestors}"
                     );
                     if let Ok(val) = axum::http::HeaderValue::from_str(&csp) {
                         resp.headers_mut()
@@ -525,24 +525,7 @@ pub(crate) fn check_origin_and_rate_limit(
             .split('/')
             .next()
             .unwrap_or("");
-        let origin_hostname = origin_host.split(':').next().unwrap_or("");
-        let is_https = origin.starts_with("https://");
-        let mini_app_configured = std::env::var("WEBUI_MINI_APP_URL")
-            .ok()
-            .is_some_and(|s| s.trim().starts_with("https://"))
-            || state
-                .telegram
-                .as_ref()
-                .and_then(|t| t.mini_app_owner_id())
-                .is_some();
-        // Exact host match (prevents `https://web.telegram.org.evil.com` prefix bypass).
-        let allowed_mini_app = mini_app_configured
-            && is_https
-            && (origin_hostname.eq_ignore_ascii_case("web.telegram.org")
-                || origin_hostname
-                    .to_ascii_lowercase()
-                    .ends_with(".web.telegram.org"));
-        if !origin_host.eq_ignore_ascii_case(host) && !allowed_mini_app {
+        if !origin_host.eq_ignore_ascii_case(host) {
             return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response());
         }
     }
@@ -954,6 +937,38 @@ async fn handle_list_blacklist(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
+    // Mirror any disabled bindings into blacklist (matching `v6:BlacklistService.syncFromMutedBindings`).
+    if let (Ok(bindings), Ok(existing)) = (
+        state.store.list_bindings().await,
+        state.store.list_blacklist().await,
+    ) {
+        let have: std::collections::HashSet<String> =
+            existing.into_iter().map(|e| e.wxid).collect();
+        let now = Utc::now().timestamp_millis();
+        for b in bindings.into_iter().filter(|b| !b.enabled) {
+            if !have.contains(&b.wxid) {
+                let kind: i32 = if b.is_room {
+                    1
+                } else if b.wxid == "app" {
+                    2
+                } else {
+                    0
+                };
+                let _ = state
+                    .store
+                    .upsert_blacklist(&BlacklistEntry {
+                        wxid: b.wxid,
+                        name: b.title,
+                        kind,
+                        note: String::new(),
+                        source: "group".into(),
+                        created_at: now,
+                        updated_at: now,
+                    })
+                    .await;
+            }
+        }
+    }
     match state.store.list_blacklist().await {
         Ok(items) => Json(json!({ "blacklist": items })).into_response(),
         Err(e) => internal_err(e),
@@ -975,7 +990,16 @@ async fn handle_upsert_blacklist(
     }
     entry.updated_at = now;
     match state.store.upsert_blacklist(&entry).await {
-        Ok(()) => Json(json!({ "ok": true, "entry": entry })).into_response(),
+        Ok(()) => {
+            if let Ok(Some(mut b)) = state.store.get_binding_by_wxid(&entry.wxid).await
+                && b.enabled
+            {
+                b.enabled = false;
+                b.updated_at = Utc::now().timestamp();
+                let _ = state.store.update_binding(&b).await;
+            }
+            Json(json!({ "ok": true, "entry": entry })).into_response()
+        }
         Err(e) => internal_err(e),
     }
 }
@@ -990,7 +1014,16 @@ async fn handle_delete_blacklist(
         return resp;
     }
     match state.store.delete_blacklist(&wxid).await {
-        Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
+        Ok(deleted) => {
+            if let Ok(Some(mut b)) = state.store.get_binding_by_wxid(&wxid).await
+                && !b.enabled
+            {
+                b.enabled = true;
+                b.updated_at = Utc::now().timestamp();
+                let _ = state.store.update_binding(&b).await;
+            }
+            Json(json!({ "ok": true, "deleted": deleted })).into_response()
+        }
         Err(e) => internal_err(e),
     }
 }

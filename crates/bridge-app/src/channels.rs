@@ -184,7 +184,14 @@ impl Bridge {
         att: &bridge_core::RecordAttachmentRef,
     ) -> Result<()> {
         let msg = cb.message.as_ref().context("missing callback")?;
-        ensure!(att.data_len <= 45 * 1024 * 1024, "attachment too large");
+        const BOT_API_LIMIT: u64 = 45 * 1024 * 1024;
+        const MTPROTO_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+        let max_allowed = if self.bot_mtproto.is_some() {
+            MTPROTO_LIMIT
+        } else {
+            BOT_API_LIMIT
+        };
+        ensure!(att.data_len <= max_allowed, "attachment too large");
         let wxid = self.active_wxid().await.context("offline")?;
         let _ = self
             .tg
@@ -195,6 +202,110 @@ impl Bridge {
             "video" => 4,
             _ => 8,
         };
+        // Large (>45 MiB) record attachments stream to disk and upload via Bot MTProto (`v6` parity).
+        if att.data_len > BOT_API_LIMIT {
+            let bot_mtp = self.bot_mtproto.as_ref().context("MTProto offline")?;
+            let tmp_path = std::env::temp_dir().join(format!("wx-rec-{}", uuid::Uuid::new_v4()));
+            struct TempCleanup(std::path::PathBuf);
+            impl Drop for TempCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let _cleanup = TempCleanup(tmp_path.clone());
+            let written: u64 = if !att.tp_url.is_empty() {
+                match self
+                    .wx
+                    .download_tp_media_to_file(
+                        &att.tp_url,
+                        &att.auth_key,
+                        &att.cdn_key,
+                        false,
+                        &tmp_path,
+                    )
+                    .await
+                {
+                    Ok(n) if n > 0 => n,
+                    _ => {
+                        let bytes = self
+                            .wx
+                            .cdn_download_record_item(
+                                &wxid,
+                                kind,
+                                &att.cdn_key,
+                                &att.cdn_url,
+                                &att.data_id,
+                                att.data_len,
+                                &att.full_md5,
+                            )
+                            .await?;
+                        tokio::fs::write(&tmp_path, &bytes).await?;
+                        bytes.len() as u64
+                    }
+                }
+            } else {
+                let bytes = self
+                    .wx
+                    .cdn_download_record_item(
+                        &wxid,
+                        kind,
+                        &att.cdn_key,
+                        &att.cdn_url,
+                        &att.data_id,
+                        att.data_len,
+                        &att.full_md5,
+                    )
+                    .await?;
+                tokio::fs::write(&tmp_path, &bytes).await?;
+                bytes.len() as u64
+            };
+            ensure!(written > 0 && written <= max_allowed, "invalid length");
+            if att.kind == "video" {
+                let (width, height, duration) =
+                    match self.media.probe_video_info_from_file(&tmp_path).await {
+                        Some((w, h, d)) => (Some(w), Some(h), d),
+                        None => (None, None, None),
+                    };
+                let thumb = self
+                    .media
+                    .extract_video_thumbnail_jpeg_from_file(&tmp_path)
+                    .await
+                    .ok()
+                    .and_then(|raw| bridge_media::prepare_video_thumb_jpeg(&raw));
+                let file = tokio::fs::File::open(&tmp_path).await?;
+                bot_mtp
+                    .send_large_stream_with_video_meta(
+                        msg.chat.id,
+                        msg.message_thread_id.map(|id| id as i32),
+                        Some(msg.message_id as i32),
+                        &att.file_name,
+                        file,
+                        written as usize,
+                        None,
+                        false,
+                        duration,
+                        width,
+                        height,
+                        thumb,
+                    )
+                    .await?;
+            } else {
+                let file = tokio::fs::File::open(&tmp_path).await?;
+                bot_mtp
+                    .send_large_stream(
+                        msg.chat.id,
+                        msg.message_thread_id.map(|id| id as i32),
+                        Some(msg.message_id as i32),
+                        &att.file_name,
+                        file,
+                        written as usize,
+                        None,
+                        true,
+                    )
+                    .await?;
+            }
+            return Ok(());
+        }
         let bytes = if att.kind == "emoji" {
             let mut res = Vec::new();
             if !att.cdn_url.is_empty() && !att.cdn_key.is_empty()
@@ -263,7 +374,7 @@ impl Bridge {
                 .await?
         };
         ensure!(
-            !bytes.is_empty() && bytes.len() <= 45 * 1024 * 1024,
+            !bytes.is_empty() && (bytes.len() as u64) <= max_allowed,
             "invalid length"
         );
         let reply_opts = SendOptions {
@@ -271,6 +382,57 @@ impl Bridge {
             reply_to_message_id: Some(msg.message_id),
             ..Default::default()
         };
+        if (bytes.len() as u64) > BOT_API_LIMIT {
+            let bot_mtp = self.bot_mtproto.as_ref().context("MTProto offline")?;
+            if att.kind == "video" {
+                let (width, height, duration) = match self.media.probe_video_info(&bytes).await {
+                    Some((w, h, d)) => (Some(w), Some(h), d),
+                    None => (None, None, None),
+                };
+                let thumb = self
+                    .media
+                    .extract_video_thumbnail_jpeg(&bytes)
+                    .await
+                    .ok()
+                    .and_then(|raw| bridge_media::prepare_video_thumb_jpeg(&raw));
+                let tmp_path =
+                    std::env::temp_dir().join(format!("wx-rec-vid-{}.mp4", uuid::Uuid::new_v4()));
+                let written = bytes.len();
+                tokio::fs::write(&tmp_path, &bytes).await?;
+                let file = tokio::fs::File::open(&tmp_path).await?;
+                let res = bot_mtp
+                    .send_large_stream_with_video_meta(
+                        msg.chat.id,
+                        msg.message_thread_id.map(|id| id as i32),
+                        Some(msg.message_id as i32),
+                        &att.file_name,
+                        file,
+                        written,
+                        None,
+                        false,
+                        duration,
+                        width,
+                        height,
+                        thumb,
+                    )
+                    .await;
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                res?;
+            } else {
+                bot_mtp
+                    .send_large_file(
+                        msg.chat.id,
+                        msg.message_thread_id.map(|id| id as i32),
+                        Some(msg.message_id as i32),
+                        &att.file_name,
+                        bytes,
+                        None,
+                        true,
+                    )
+                    .await?;
+            }
+            return Ok(());
+        }
         match att.kind.as_str() {
             "emoji" => {
                 if let Some(png) = bridge_media::prepare_static_sticker_png(&bytes) {
@@ -313,8 +475,29 @@ impl Bridge {
                 }
             }
             "video" => {
+                let (width, height, duration) = match self.media.probe_video_info(&bytes).await {
+                    Some((w, h, d)) => (Some(w), Some(h), d),
+                    None => (None, None, None),
+                };
+                let thumb = self
+                    .media
+                    .extract_video_thumbnail_jpeg(&bytes)
+                    .await
+                    .ok()
+                    .and_then(|raw| bridge_media::prepare_video_thumb_jpeg(&raw));
                 self.tg
-                    .send_video(msg.chat.id, &att.file_name, bytes, None, None, &reply_opts)
+                    .send_video_full(
+                        msg.chat.id,
+                        &att.file_name,
+                        bytes,
+                        duration,
+                        width,
+                        height,
+                        thumb.clone(),
+                        thumb,
+                        None,
+                        &reply_opts,
+                    )
                     .await?;
             }
             _ => {

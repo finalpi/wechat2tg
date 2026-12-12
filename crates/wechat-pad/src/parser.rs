@@ -375,7 +375,13 @@ fn parse_app_content(body: &str) -> MessageContent {
             },
             8 => MessageContent::Sticker {
                 md5: app.md5,
-                cdn_url: app.cdn_attach_url,
+                cdn_url: if app.cdn_attach_url.starts_with("http://")
+                    || app.cdn_attach_url.starts_with("https://")
+                {
+                    app.cdn_attach_url
+                } else {
+                    String::new()
+                },
                 encrypt_url: String::new(),
                 aes_key: app.aes_key,
                 width: 0,
