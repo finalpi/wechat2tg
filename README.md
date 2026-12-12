@@ -38,7 +38,7 @@ cargo run --locked -p bridge-app
 ## Migrating from v6
 
 * Set a positive `TG_OWNER_ID` or import an existing owner. Telegram mode refuses to start without one. Login codes and two-factor passwords belong in the owner's private chat.
-* Set `WEBUI_TOKEN` or retrieve the generated token with `wechat2tg-rs --webui-token` in the same environment. Keep the token private. The main WebUI uses port 17863. The optional standalone viewer uses host port 17864 and needs a running receiver for live ingestion.
+* Set `WEBUI_TOKEN` or retrieve the generated token with `wechat2tg-rs --webui-token` in the same environment. Keep the token private. Both WebUI entry points default to port 17863. Run them one at a time. When switching from v6, keep the existing Compose ports, bind address and reverse proxy. The standalone viewer needs a running receiver for live ingestion.
 * For SQLite, make a checkpointed snapshot of the stopped v6 `storage/db` directory. Mount the snapshot read-only, set `V6_SQLITE_DIR` to that directory and point `DATABASE_URL` at a separate empty SQLite database. The import marker prevents repeating the copy. Remove the variable once migration succeeds. Retain the original media and Telegram session directories. Historical jobs, payments and archives are not automatically replayed.
 * PostgreSQL can read legacy tables from the same database. Prefer a snapshot for rehearsals. Do not run both receivers against one account. `DATABASE_URL` takes priority over `BOT_POSTGRES_DSN`.
 * A binding is unique per Telegram chat and topic. Ambiguous legacy routes are quarantined. Inspect them and explicitly `/bind` again. `/unbind` persists across restarts and suppresses automatic recreation for that WeChat target.
