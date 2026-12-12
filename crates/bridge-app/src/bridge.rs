@@ -6459,14 +6459,13 @@ impl Bridge {
                         "categorized" => Some("categorized"),
                         "unified" => Some("unified"),
                         _ => None,
-                    } {
-                        if let Err(e) = self.change_forum_mode(next_mode).await {
-                            let _ = self
-                                .tg
-                                .send_message(msg.chat.id, &escape_html(&e.to_string()), &opts)
-                                .await;
-                            return;
-                        }
+                    } && let Err(e) = self.change_forum_mode(next_mode).await
+                    {
+                        let _ = self
+                            .tg
+                            .send_message(msg.chat.id, &escape_html(&e.to_string()), &opts)
+                            .await;
+                        return;
                     }
                 }
                 let (html, rich_html, kb) = self.render_forum_mode_card().await;

@@ -1,0 +1,35 @@
+# Version control & CI metadata
+.git
+.github
+.ovis
+
+# Rust & Node build artifacts
+/target
+/dist
+/node_modules
+webui/node_modules
+webui/dist
+
+# Runtime data, secrets & compose bind mounts
+.env
+.env.*
+!.env.example
+/storage
+/save-files
+/logs
+/conf
+/server-data
+/server-logs
+/redis-data
+*.db
+*.db-shm
+*.db-wal
+
+# Docs & test scripts (not needed in image build context)
+/*.md
+/docs
+/scripts
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

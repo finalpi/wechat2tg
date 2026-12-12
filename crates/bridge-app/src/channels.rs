@@ -322,22 +322,6 @@ impl Bridge {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn matches_v6_finder_vector() {
-        let mut bytes = vec![0; 131073];
-        bytes[..16].copy_from_slice(&0x65acb03a52ca15150d24905212201af4u128.to_be_bytes());
-        decode_prefix(&mut bytes, 1274370112);
-        assert_eq!(
-            &bytes[..16],
-            &0x000000206674797069736f6d00000200u128.to_be_bytes()
-        );
-        assert_eq!(bytes[131072], 0);
-    }
-}
-
 /// Only fetch official article images from the WeChat image CDN.
 pub(crate) async fn cover(raw: &str) -> Option<Vec<u8>> {
     let mut url = reqwest::Url::parse(raw).ok()?;
@@ -374,4 +358,20 @@ pub(crate) async fn cover(raw: &str) -> Option<Vec<u8>> {
     .await
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn matches_v6_finder_vector() {
+        let mut bytes = vec![0; 131073];
+        bytes[..16].copy_from_slice(&0x65acb03a52ca15150d24905212201af4u128.to_be_bytes());
+        decode_prefix(&mut bytes, 1274370112);
+        assert_eq!(
+            &bytes[..16],
+            &0x000000206674797069736f6d00000200u128.to_be_bytes()
+        );
+        assert_eq!(bytes[131072], 0);
+    }
 }

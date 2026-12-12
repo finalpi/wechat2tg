@@ -14,3 +14,5 @@ webui/node_modules/
 *.db-wal
 .DS_Store
 Thumbs.db
+__pycache__/
+*.pyc

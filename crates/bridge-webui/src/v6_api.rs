@@ -1568,7 +1568,7 @@ async fn submit(state: &WebUiState, mut req: V6SendMessageBody) -> Response {
             Ok(b) => b,
             Err(e) => return internal_err(e.into()),
         };
-        let meta = read_media_meta(&state, att_id).await;
+        let meta = read_media_meta(state, att_id).await;
         let orig_name = meta
             .as_ref()
             .and_then(|m| m.get("name").and_then(Value::as_str))
@@ -2090,7 +2090,7 @@ async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> Response {
             Err(e) => return internal_err(e.into()),
         };
         let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let file_name = read_media_meta(&state, att)
+        let file_name = read_media_meta(state, att)
             .await
             .and_then(|v| v["name"].as_str().map(str::to_string))
             .unwrap_or_else(|| att.to_owned());
@@ -3207,7 +3207,7 @@ async fn handle_media_upload(
         &body,
         &file_name,
         kind,
-        &mime,
+        mime,
     )
     .await
     {
@@ -3363,8 +3363,8 @@ async fn try_download_inbox_media_on_demand(
         &att_id,
         &bytes,
         &suggested_name,
-        &kind,
-        &mime,
+        kind,
+        mime,
     )
     .await
     .ok()?;
@@ -3673,7 +3673,7 @@ async fn handle_media_transcript(
         &bytes,
         &att.file_name,
         &att.kind,
-        &mime,
+        mime,
     )
     .await
     {
@@ -4954,7 +4954,7 @@ pub async fn cache_telegram_media(
         .filter(|v| !v.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("{kind}.{ext}"));
-    if let Err(err) = persist_metadata(store, &id, bytes, &name, kind, &mime).await {
+    if let Err(err) = persist_metadata(store, &id, bytes, &name, kind, mime).await {
         let _ = tokio::fs::remove_file(&path).await;
         return Err(err);
     }

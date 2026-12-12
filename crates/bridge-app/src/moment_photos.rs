@@ -155,23 +155,6 @@ impl Bridge {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn restrict_photo_origins() {
-        assert_eq!(
-            photo_url("http://mmsns.qpic.cn/mmsns/id/0")
-                .unwrap()
-                .scheme(),
-            "https"
-        );
-        assert!(photo_url("https://other.qpic.cn/mmsns/id/0").is_none());
-        assert!(photo_url("https://mmsns.qpic.cn/mmsns/id/0?foo").is_none());
-        assert!(photo_url("https://mmsns.qpic.cn/not-media/id/0").is_none());
-    }
-}
-
 pub(crate) async fn import_images(
     account: &str,
     target: &str,
@@ -255,4 +238,21 @@ pub(crate) async fn preview(
     }
     list.sort_by(|a, b| a.id.cmp(&b.id));
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restrict_photo_origins() {
+        assert_eq!(
+            photo_url("http://mmsns.qpic.cn/mmsns/id/0")
+                .unwrap()
+                .scheme(),
+            "https"
+        );
+        assert!(photo_url("https://other.qpic.cn/mmsns/id/0").is_none());
+        assert!(photo_url("https://mmsns.qpic.cn/mmsns/id/0?foo").is_none());
+        assert!(photo_url("https://mmsns.qpic.cn/not-media/id/0").is_none());
+    }
 }

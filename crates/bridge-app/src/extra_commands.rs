@@ -1528,7 +1528,7 @@ impl Bridge {
             .to_string();
         let title = format!(
             "<b>{}</b> · {}{}",
-            &escape_html(&name.chars().take(96).collect::<String>()),
+            escape_html(&name.chars().take(96).collect::<String>()),
             time,
             if local { " · 本地" } else { "" }
         );
