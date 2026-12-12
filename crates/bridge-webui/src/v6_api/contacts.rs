@@ -1,0 +1,593 @@
+use super::*;
+
+/// Exact `ContactsPage` contract for `GET /api/contacts?q=&kind=&offset=&order=`.
+/// Merges `inbox` conversation summaries + `bindings` + `contacts` + `rooms` so all
+/// existing `v6` conversations appear immediately with real titles & timestamps!
+#[derive(Debug, Deserialize)]
+pub(crate) struct V6ContactsQuery {
+    pub(crate) q: Option<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) order: Option<String>,
+    pub(crate) offset: Option<usize>,
+    pub(crate) limit: Option<usize>,
+    pub(crate) token: Option<String>,
+}
+
+pub(crate) async fn handle_v6_contacts(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(q): Query<V6ContactsQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(60).clamp(1, 300);
+    let kw =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+    let kind_filter = q.kind.as_deref().unwrap_or("all");
+    if offset > 10000
+        || kw.as_deref().is_some_and(|v| v.chars().count() > 100)
+        || !matches!(
+            kind_filter,
+            "all"
+                | "recent"
+                | "group"
+                | "groups"
+                | "contact"
+                | "contacts"
+                | "person"
+                | "official"
+                | "service"
+                | "enterprise"
+                | "unknown"
+        )
+        || q.order.as_deref().is_some_and(|v| v != "letter")
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+
+    let mut name_map: HashMap<String, (String, String)> = HashMap::new();
+    let mut verify_flag_map: HashMap<String, Option<i32>> = HashMap::new();
+    let mut avatar_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut aliases_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut push_alias = |wxid: &str, candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() {
+            let list = aliases_map.entry(wxid.to_string()).or_default();
+            if !list.iter().any(|s| s == trimmed) {
+                list.push(trimmed.to_string());
+            }
+        }
+    };
+    if let Ok(bindings) = state.store.list_bindings().await {
+        for b in bindings {
+            if !b.title.trim().is_empty() {
+                push_alias(&b.wxid, &b.title);
+                name_map.insert(b.wxid, (b.title.clone(), b.title));
+            }
+        }
+    }
+    if let Ok(contacts) = state.store.list_contacts(None, 10000).await {
+        for c in contacts {
+            verify_flag_map.insert(c.wxid.clone(), c.verify_flag);
+            if !c.avatar_url.trim().is_empty() {
+                avatar_set.insert(c.wxid.clone());
+            }
+            push_alias(&c.wxid, c.display_name());
+            push_alias(&c.wxid, &c.nickname);
+            push_alias(&c.wxid, &c.remark);
+            push_alias(&c.wxid, &c.alias);
+            name_map.insert(
+                c.wxid.clone(),
+                (c.display_name().to_string(), c.nickname.clone()),
+            );
+        }
+    }
+    if let Ok(rooms) = state.store.list_rooms(None, 10000).await {
+        for r in rooms {
+            if !r.avatar_url.trim().is_empty() {
+                avatar_set.insert(r.chatroom_id.clone());
+            }
+            push_alias(&r.chatroom_id, r.display_name());
+            push_alias(&r.chatroom_id, &r.name);
+            push_alias(&r.chatroom_id, &r.remark);
+            name_map.insert(
+                r.chatroom_id.clone(),
+                (r.display_name().to_string(), r.name.clone()),
+            );
+        }
+    }
+    let official_hints: std::collections::HashSet<String> = state
+        .store
+        .list_kv_prefix("active-topic:")
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            (v.trim() == "official")
+                .then(|| k.strip_prefix("active-topic:").map(str::to_string))
+                .flatten()
+        })
+        .collect();
+
+    let mut convs = state
+        .store
+        .list_inbox_conversations(None, 10000)
+        .await
+        .unwrap_or_default();
+
+    let mut cached = Vec::new();
+    if kind_filter != "recent" {
+        let active = convs
+            .iter()
+            .map(|c| &c.wxid)
+            .collect::<std::collections::HashSet<_>>();
+        for id in name_map.keys().filter(|wxid| !active.contains(wxid)) {
+            cached.push(bridge_core::ConversationSummary {
+                wxid: id.clone(),
+                last_message_id: 0,
+                last_body: String::new(),
+                last_type: None,
+                last_sender_name: None,
+                last_direction: String::new(),
+                last_timestamp: 0,
+                message_count: 0,
+            });
+        }
+        cached.sort_by(|a, b| {
+            name_map[&a.wxid]
+                .0
+                .cmp(&name_map[&b.wxid].0)
+                .then(a.wxid.cmp(&b.wxid))
+        });
+    }
+    convs.extend(cached);
+    let unsynced: HashMap<_, _> = state
+        .store
+        .get_unsynced_counts()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let service_types: HashMap<String, i32> = state
+        .store
+        .list_app_settings()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let wxid = k.strip_prefix("official-service-type:")?;
+            let st = v.trim().parse::<i32>().ok()?;
+            Some((wxid.to_string(), st))
+        })
+        .collect();
+    let cached_avatar_urls = state.avatar_urls.read().await;
+    let binding_avatars: std::collections::HashSet<String> = state
+        .store
+        .list_bindings()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| !b.avatar_hash.trim().is_empty())
+        .map(|b| b.wxid)
+        .collect();
+    let mut all: Vec<Value> = Vec::with_capacity(convs.len());
+    // Initialize all 6 category keys to 0 and track pre-kind `total` (matching `v6:contact-directory.ts:48,62`).
+    let mut counts: HashMap<&'static str, usize> = HashMap::from([
+        ("person", 0),
+        ("group", 0),
+        ("official", 0),
+        ("service", 0),
+        ("enterprise", 0),
+        ("unknown", 0),
+    ]);
+    let mut pre_kind_total = 0usize;
+
+    for c in convs {
+        let is_group = c.wxid.ends_with("@chatroom") || c.wxid.ends_with("@im.chatroom");
+        let vf = verify_flag_map.get(&c.wxid).copied().flatten();
+        let category = if is_group {
+            "group"
+        } else if c.wxid.ends_with("@openim") {
+            "enterprise"
+        } else {
+            match bridge_core::is_official_verify_flag(vf) {
+                Some(true) => {
+                    if service_types.get(&c.wxid).copied() == Some(1) {
+                        "service"
+                    } else {
+                        "official"
+                    }
+                }
+                Some(false) => "person",
+                None => {
+                    if let Some(&st) = service_types.get(&c.wxid) {
+                        if st == 1 { "service" } else { "official" }
+                    } else if official_hints.contains(&c.wxid) {
+                        "official"
+                    } else {
+                        "unknown"
+                    }
+                }
+            }
+        };
+        let (name, nickname) = name_map.get(&c.wxid).cloned().unwrap_or_else(|| {
+            let fallback = c
+                .last_sender_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty() && !is_group)
+                .unwrap_or(&c.wxid);
+            (fallback.to_string(), fallback.to_string())
+        });
+
+        if let Some(ref needle) = kw {
+            let alias_hit = aliases_map.get(&c.wxid).is_some_and(|list| {
+                list.iter()
+                    .any(|a| bridge_core::matches_directory_query(a, needle))
+            });
+            let matches = alias_hit
+                || bridge_core::matches_directory_query(&name, needle)
+                || bridge_core::matches_directory_query(&nickname, needle)
+                || c.wxid.to_ascii_lowercase().contains(needle);
+            if !matches {
+                continue;
+            }
+        }
+
+        *counts.entry(category).or_insert(0) += 1;
+        pre_kind_total += 1;
+
+        let kind_ok = match kind_filter {
+            "all" | "" | "recent" => true,
+            "group" | "groups" => is_group,
+            "contact" | "contacts" => !is_group,
+            "person" => category == "person",
+            "official" => category == "official",
+            "service" => category == "service",
+            "enterprise" => category == "enterprise",
+            other => category == other,
+        };
+        if !kind_ok {
+            continue;
+        }
+
+        let has_avatar = avatar_set.contains(&c.wxid)
+            || cached_avatar_urls.contains_key(&c.wxid)
+            || binding_avatars.contains(&c.wxid);
+        let initial = bridge_core::contact_index_letter(&name);
+        all.push(json!({
+            "indexLetter": initial,
+            "wxId": c.wxid,
+            "name": name,
+            "nickname": nickname,
+            "kind": if is_group { "group" } else { "contact" },
+            "category": category,
+            "hasAvatar": has_avatar,
+            "lastActivity": c.last_timestamp,
+            "lastSequence": c.last_message_id,
+            "lastBody": c.last_body,
+            "lastType": c.last_type.unwrap_or_else(|| "text".into()),
+            "unsyncedCount": unsynced.get(&c.wxid).copied().unwrap_or_default(),
+        }));
+    }
+    drop(cached_avatar_urls);
+
+    if q.order.as_deref() == Some("letter")
+        || matches!(
+            kind_filter,
+            "person" | "official" | "service" | "enterprise" | "unknown" | "contacts" | "groups"
+        )
+    {
+        all.sort_by(|a, b| {
+            let key = |v: &Value| {
+                let letter = v["indexLetter"].as_str().unwrap_or("#");
+                (
+                    letter == "#",
+                    letter.to_string(),
+                    v["name"].as_str().unwrap_or("").to_lowercase(),
+                    v["wxId"].as_str().unwrap_or("").to_string(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+    }
+    let filtered_total = all.len();
+    let page: Vec<Value> = all.into_iter().skip(offset).take(limit).collect();
+    let has_more = offset.saturating_add(page.len()) < filtered_total;
+
+    Json(json!({
+        "contacts": page,
+        "hasMore": has_more,
+        "offset": offset.saturating_add(page.len()),
+        "directoryAvailable": true,
+        "counts": counts,
+        "total": pre_kind_total,
+        "countsScope": "cached",
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct WxidQuery {
+    #[serde(rename = "wxId", alias = "wxid")]
+    pub(super) wx_id: String,
+    pub(super) token: Option<String>,
+}
+
+pub(super) async fn handle_contacts_menu(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(q): Query<WxidQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let wx = q.wx_id.trim();
+    if wx.is_empty() || wx.len() > 256 {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let contact = state.store.get_contact(wx).await.ok().flatten();
+    let vf = contact.as_ref().and_then(|c| c.verify_flag);
+    let is_official = !wx.ends_with("@chatroom")
+        && !wx.ends_with("@openim")
+        && bridge_core::is_official_verify_flag(vf) == Some(true);
+    let maybe_unsynced_gh = !wx.ends_with("@chatroom")
+        && !wx.ends_with("@openim")
+        && vf.is_none()
+        && wx.starts_with("gh_");
+    if is_official
+        && let Ok(Some(raw)) = state.store.get_official_menu(wx).await
+        && let Some(menu) = safe_menu(&raw)
+    {
+        return Json(json!({"available":true,"menu":menu})).into_response();
+    }
+    Json(json!({
+        "available": false,
+        "menu": Value::Null,
+        "reason": if is_official || maybe_unsynced_gh { "notSynced" } else { "notOfficial" }
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct AvatarQuery {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    #[serde(rename = "roomId", alias = "roomid")]
+    room_id: Option<String>,
+    token: Option<String>,
+}
+
+pub(super) async fn handle_avatar(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(q): Query<AvatarQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let wx_trimmed = q.wx_id.trim();
+    if wx_trimmed.is_empty() || wx_trimmed.len() > 256 {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    if let Some(ref room_id) = q.room_id
+        && !room_id.is_empty()
+        && (room_id.len() > 256
+            || (!room_id.ends_with("@chatroom") && !room_id.ends_with("@im.chatroom")))
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    // 1. In-memory image byte cache
+    if let Some((bytes, ct)) = state.avatar_bytes.read().await.get(&q.wx_id).cloned() {
+        let mut resp = bytes.into_response();
+        if let Ok(hv) = HeaderValue::from_str(&ct) {
+            resp.headers_mut().insert(header::CONTENT_TYPE, hv);
+        }
+        return resp;
+    }
+    // 2. Local disk cache (compatible with v6 storage/webui-avatars)
+    let safe_id: String = q
+        .wx_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@' | '.'))
+        .collect();
+    let storage_root = std::env::var("STORAGE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("storage"));
+    let cache_dir = storage_root.join("webui-avatars");
+    for ext in ["jpg", "png", "webp"] {
+        let p = cache_dir.join(format!("{safe_id}.{ext}"));
+        if let Ok(bytes) = tokio::fs::read(&p).await {
+            let mime = match ext {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                _ => "image/jpeg",
+            };
+            let mut resp = bytes.into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            return resp;
+        }
+    }
+    // 3. Resolve avatar URL from memory cache -> contacts -> rooms -> wx2tg-server
+    let mut url = state.avatar_urls.read().await.get(&q.wx_id).cloned();
+    if url.is_none() {
+        url = state
+            .store
+            .get_contact(&q.wx_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|c| c.avatar_url)
+            .filter(|u| !u.is_empty());
+    }
+    if url.is_none() && q.wx_id.ends_with("@chatroom") {
+        url = state
+            .store
+            .get_room(&q.wx_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.avatar_url)
+            .filter(|u| !u.is_empty());
+    }
+    if url.is_none()
+        && let Ok(Some(session)) = state.store.get_session().await
+    {
+        if let Some(room_id) = q.room_id.as_deref().filter(|s| s.ends_with("@chatroom"))
+            && let Ok((_, avatars)) = state
+                .wx
+                .get_chatroom_members_with_avatars(&session.wxid, room_id)
+                .await
+        {
+            url = avatars.get(&q.wx_id).cloned();
+            state.avatar_urls.write().await.extend(avatars);
+        }
+        if url.is_none()
+            && let Ok((contacts, rooms)) = state
+                .wx
+                .get_contact_details(&session.wxid, std::slice::from_ref(&q.wx_id))
+                .await
+        {
+            if let Some(c) = contacts.into_iter().next()
+                && !c.avatar_url.is_empty()
+            {
+                url = Some(c.avatar_url.clone());
+                let _ = state.store.upsert_contact(&c).await;
+            } else if let Some(r) = rooms.into_iter().next()
+                && !r.avatar_url.is_empty()
+            {
+                url = Some(r.avatar_url.clone());
+                let _ = state.store.upsert_room(&r).await;
+            }
+        }
+    }
+    if let Some(u) = url {
+        let url_hash = format!("{:x}", Sha256::digest(u.as_bytes()));
+        let hashed_path = cache_dir.join(format!("{url_hash}.png"));
+        if let Ok(bytes) = tokio::fs::read(&hashed_path).await
+            && !bytes.is_empty()
+        {
+            let mut resp = bytes.into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            return resp;
+        }
+        if let Ok((bytes, ct)) = fetch_allowed_image_bytes(&u, false).await
+            && !bytes.is_empty()
+        {
+            let raw_bytes = bytes.clone();
+            let (final_bytes, final_ct) = match tokio::task::spawn_blocking(move || {
+                bridge_media::normalize_avatar_96_png(&raw_bytes)
+            })
+            .await
+            {
+                Ok(Ok(png)) if !png.is_empty() => {
+                    let _ = tokio::fs::create_dir_all(&cache_dir).await;
+                    let _ = tokio::fs::write(&hashed_path, &png).await;
+                    (png, "image/png")
+                }
+                _ => (bytes, ct),
+            };
+            {
+                let mut cache = state.avatar_bytes.write().await;
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(q.wx_id.clone(), (final_bytes.clone(), final_ct.to_string()));
+            }
+            let mut resp = final_bytes.into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(final_ct));
+            return resp;
+        }
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "avatarUnavailable" })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct MomentsQuery {
+    #[serde(default)]
+    md5: String,
+    #[serde(default)]
+    max_id: u64,
+    token: Option<String>,
+}
+
+pub(super) async fn handle_moments_list(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(q): Query<MomentsQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let session = match state.require_live_wechat_session().await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match state
+        .wx
+        .get_moments_list(&session.wxid, &q.md5, q.max_id)
+        .await
+    {
+        Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct MomentCommentBody {
+    id: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default = "default_comment_type")]
+    comment_type: i32,
+}
+
+pub(super) fn default_comment_type() -> i32 {
+    2
+}
+
+pub(super) async fn handle_moments_comment(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<MomentCommentBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let id = body.id.trim();
+    let content = body.content.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || !matches!(body.comment_type, 1 | 2)
+        || (body.comment_type == 2 && (content.is_empty() || content.chars().count() > 2000))
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let session = match state.require_live_wechat_session().await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match state
+        .wx
+        .comment_moment(&session.wxid, id, content, body.comment_type)
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => internal_err(e),
+    }
+}
+
