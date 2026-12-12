@@ -417,11 +417,19 @@ pub(super) async fn try_download_inbox_media_on_demand(
                         .filter(|s| !s.trim().is_empty())
                 })
                 .unwrap_or(&msg.wxid);
-            let raw_voice = state
+            let raw_voice = match state
                 .wx
                 .download_voice(&session.wxid, from_user, raw_msg_id, &buf_id, length)
                 .await
-                .ok()?;
+            {
+                Ok(b) if !b.is_empty() => b,
+                _ if from_user != msg.wxid.as_str() => state
+                    .wx
+                    .download_voice(&session.wxid, &msg.wxid, raw_msg_id, &buf_id, length)
+                    .await
+                    .ok()?,
+                _ => return None,
+            };
             let ogg = state.media.wechat_voice_to_ogg(&raw_voice).await.ok()?;
             (ogg, format!("voice-{}.ogg", msg.id))
         }

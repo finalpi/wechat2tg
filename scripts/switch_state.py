@@ -329,8 +329,11 @@ def inspect(root, target, override):
             with closing(ro(root/file)) as db:
                 if exists(db, table):
                     counts = dict(db.execute(f"SELECT {field},COUNT(*) FROM {table} GROUP BY {field}"))
-                    require(not set(counts).difference({"sent", "failed", "unknown", "cancelled", "skipped"}),
-                            "drain in-flight and pending tasks before switching")
+                    # Only enforce active drain on the engine being left; stale inactive `rs_outbox`
+                    # rows are cancelled safely during `v6 -> rs` refresh (matching `switch_postgres.sql`).
+                    if engine == previous:
+                        require(not set(counts).difference({"sent", "failed", "unknown", "cancelled", "skipped"}),
+                                "drain in-flight and pending tasks before switching")
                     report[engine+"_jobs"] = counts
     with closing(ro(root/(WEB if previous == "v6" else RS))) as db:
         report["inbox"] = scalar(db, "SELECT COUNT(*) FROM inbox")
@@ -832,6 +835,7 @@ def export_red_packets(root):
             reason = data.get("reason")
             updated_at = int(data.get("updatedAt") or int(time.time() * 1000))
             prev = entries.get(v6_key, {})
+            merged_state = "received" if prev.get("state") == "received" else st
             entries[v6_key] = {
                 "key": v6_key,
                 "token": prev.get("token") or v6_key[:32],
@@ -839,7 +843,7 @@ def export_red_packets(root):
                 "owner": int(prev.get("owner") or owner_id or 0),
                 "conversation": str(data.get("conversation") or prev.get("conversation") or ""),
                 "remoteId": str(data.get("remoteId") or prev.get("remoteId") or ""),
-                "state": st,
+                "state": merged_state,
                 "amount": amt if amt is not None else prev.get("amount"),
                 "reason": reason if reason is not None else prev.get("reason"),
                 "updatedAt": max(updated_at, int(prev.get("updatedAt") or 0)),

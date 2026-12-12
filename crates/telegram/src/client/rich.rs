@@ -649,8 +649,9 @@ impl TelegramClient {
         }
         let sent = match self.send_message(chat_id, html, &regular_opts).await {
             Ok(msg) => msg,
-            Err(err) => {
-                // Match `v6:TelegramRichCard.ts:490-509`: fall back to plain text if HTML parsing fails.
+            Err(err @ TelegramError::Api { code: 400, .. }) => {
+                // Match `v6:TelegramRichCard.ts:490-509`: fall back to plain text ONLY when
+                // Telegram rejects the HTML payload (HTTP 400), never on timeouts or 429/403.
                 let plain = Self::strip_html_to_plain(html);
                 if plain.is_empty() {
                     return Err(err);
@@ -660,6 +661,7 @@ impl TelegramClient {
                     Err(_) => return Err(err),
                 }
             }
+            Err(err) => return Err(err),
         };
         if let Some(old_mid) = regular_edit_id {
             let _ = self.delete_message(chat_id, old_mid).await;
@@ -682,11 +684,11 @@ pub(super) fn strip_html_to_plain(html: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    out.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&amp;", "&")
         .trim()
         .to_string()
 }

@@ -603,7 +603,7 @@ impl Bridge {
                             String::new(),
                             Vec::new(),
                             &filter_query,
-                            format!(" {content}"),
+                            content.to_string(),
                             people,
                         )
                         .await;

@@ -16,6 +16,7 @@ impl Bridge {
         remaining: String,
         candidates: Vec<(String, String)>,
     ) {
+        let candidates: Vec<(String, String)> = candidates.into_iter().take(12).collect();
         let token = uuid::Uuid::new_v4().simple().to_string();
         let nick_map: BTreeMap<String, String> = self
             .store

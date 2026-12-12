@@ -200,6 +200,14 @@ impl Bridge {
                         let stand_key = format!("route:standalone:{}", sib.wxid);
                         let prev_stand = self.store.get_kv(&stand_key).await.ok().flatten();
                         let _ = self.store.delete_binding(&sib.wxid).await;
+                        let _ = self
+                            .store
+                            .set_kv(&format!("active-topic:{}", sib.wxid), "")
+                            .await;
+                        let _ = self
+                            .store
+                            .set_kv(&format!("route:{cat}:{}", sib.wxid), "")
+                            .await;
                         if let Some(account) = self.active_wxid().await {
                             let sib_intent =
                                 format!("topic-intent:{account}:{old_chat_id}:{}", sib.wxid);
@@ -349,37 +357,50 @@ impl Bridge {
                             message: Box::new(row.clone()),
                         });
                     }
-                    if let Ok(
-                        TelegramDeliveryPayload::SpoolDocument { spool_id, file_name, .. }
-                        | TelegramDeliveryPayload::SpoolVideo { spool_id, file_name, .. },
-                    ) = serde_json::from_str(&item.payload_json)
+                    if let Ok(parsed_payload) =
+                        serde_json::from_str::<TelegramDeliveryPayload>(&item.payload_json)
                     {
-                        if let Ok(path) = spool_path(&spool_id) {
-                            let _ = tokio::fs::remove_file(path).await;
-                        }
-                        if let Some(row) = row_opt {
-                            let notice_opts = SendOptions {
-                                topic_id: item.tg_topic_id,
-                                reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
-                                    InlineButton::callback(
-                                        "🔄 重试下载",
-                                        format!("wmr:{}", row.id),
+                        let spool_meta = match &parsed_payload {
+                            TelegramDeliveryPayload::SpoolDocument {
+                                spool_id,
+                                file_name,
+                                ..
+                            } => Some((spool_id.as_str(), file_name.as_str(), "wfd:row:")),
+                            TelegramDeliveryPayload::SpoolVideo {
+                                spool_id,
+                                file_name,
+                                ..
+                            } => Some((spool_id.as_str(), file_name.as_str(), "wmr:row:")),
+                            _ => None,
+                        };
+                        if let Some((spool_id, file_name, retry_prefix)) = spool_meta {
+                            if let Ok(path) = spool_path(spool_id) {
+                                let _ = tokio::fs::remove_file(path).await;
+                            }
+                            if let Some(row) = row_opt {
+                                let notice_opts = SendOptions {
+                                    topic_id: item.tg_topic_id,
+                                    reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
+                                        InlineButton::callback(
+                                            "🔄 重试下载",
+                                            format!("{retry_prefix}{}", row.id),
+                                        )
+                                        .with_style("primary"),
+                                    ])),
+                                    ..Default::default()
+                                };
+                                let _ = self
+                                    .tg
+                                    .send_message(
+                                        item.tg_chat_id,
+                                        &format!(
+                                            "⚠️ <b>大文件上传状态未确认</b>（{}），请核对后再决定是否重试。",
+                                            escape_html(file_name)
+                                        ),
+                                        &notice_opts,
                                     )
-                                    .with_style("primary"),
-                                ])),
-                                ..Default::default()
-                            };
-                            let _ = self
-                                .tg
-                                .send_message(
-                                    item.tg_chat_id,
-                                    &format!(
-                                        "⚠️ <b>大文件上传状态未确认</b>（{}），请核对后再决定是否重试。",
-                                        escape_html(&file_name)
-                                    ),
-                                    &notice_opts,
-                                )
-                                .await;
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -424,37 +445,50 @@ impl Bridge {
                             message: Box::new(row.clone()),
                         });
                     }
-                    if let Ok(
-                        TelegramDeliveryPayload::SpoolDocument { spool_id, file_name, .. }
-                        | TelegramDeliveryPayload::SpoolVideo { spool_id, file_name, .. },
-                    ) = serde_json::from_str(&item.payload_json)
+                    if let Ok(parsed_payload) =
+                        serde_json::from_str::<TelegramDeliveryPayload>(&item.payload_json)
                     {
-                        if let Ok(path) = spool_path(&spool_id) {
-                            let _ = tokio::fs::remove_file(path).await;
-                        }
-                        if let Some(row) = row_opt {
-                            let notice_opts = SendOptions {
-                                topic_id: item.tg_topic_id,
-                                reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
-                                    InlineButton::callback(
-                                        "🔄 重试下载",
-                                        format!("wmr:{}", row.id),
+                        let spool_meta = match &parsed_payload {
+                            TelegramDeliveryPayload::SpoolDocument {
+                                spool_id,
+                                file_name,
+                                ..
+                            } => Some((spool_id.as_str(), file_name.as_str(), "wfd:row:")),
+                            TelegramDeliveryPayload::SpoolVideo {
+                                spool_id,
+                                file_name,
+                                ..
+                            } => Some((spool_id.as_str(), file_name.as_str(), "wmr:row:")),
+                            _ => None,
+                        };
+                        if let Some((spool_id, file_name, retry_prefix)) = spool_meta {
+                            if let Ok(path) = spool_path(spool_id) {
+                                let _ = tokio::fs::remove_file(path).await;
+                            }
+                            if let Some(row) = row_opt {
+                                let notice_opts = SendOptions {
+                                    topic_id: item.tg_topic_id,
+                                    reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
+                                        InlineButton::callback(
+                                            "🔄 重试下载",
+                                            format!("{retry_prefix}{}", row.id),
+                                        )
+                                        .with_style("primary"),
+                                    ])),
+                                    ..Default::default()
+                                };
+                                let _ = self
+                                    .tg
+                                    .send_message(
+                                        item.tg_chat_id,
+                                        &format!(
+                                            "⚠️ <b>大文件上传失败</b>（{}），可点击下方按钮重新下载发送。",
+                                            escape_html(file_name)
+                                        ),
+                                        &notice_opts,
                                     )
-                                    .with_style("primary"),
-                                ])),
-                                ..Default::default()
-                            };
-                            let _ = self
-                                .tg
-                                .send_message(
-                                    item.tg_chat_id,
-                                    &format!(
-                                        "⚠️ <b>大文件上传失败</b>（{}），可点击下方按钮重新下载发送。",
-                                        escape_html(&file_name)
-                                    ),
-                                    &notice_opts,
-                                )
-                                .await;
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -476,6 +510,14 @@ impl Bridge {
                 .flatten()
                 .is_some_and(|row| row.telegram_status.as_deref() == Some("synced"))
         {
+            if let Ok(
+                TelegramDeliveryPayload::SpoolDocument { spool_id, .. }
+                | TelegramDeliveryPayload::SpoolVideo { spool_id, .. },
+            ) = serde_json::from_str(&item.payload_json)
+                && let Ok(path) = spool_path(&spool_id)
+            {
+                let _ = tokio::fs::remove_file(path).await;
+            }
             let _ = self.store.mark_outbox_sent(item.id).await;
             return Ok(());
         }

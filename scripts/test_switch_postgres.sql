@@ -70,6 +70,8 @@ INSERT INTO wechat2tg_rs.app_kv VALUES
   ('moments:account:wx_friend', '{"100":{"id":100,"time":1700000000,"text":"hello moments"}}', 1700000002),
   ('rp-state:wx_friend:1001', '{"status":"unknown","updatedAt":1700000000}', 1700000000)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+INSERT INTO public.inbox(wxid,remoteid,timestamp,body,type,telegramstatus) VALUES
+  ('wx_friend','m_pending',1700000003,'in flight','text','pending');
 \set target v6
 \ir switch_postgres.sql
 DO $$ BEGIN
@@ -79,11 +81,16 @@ DO $$ BEGIN
  IF (SELECT "threadId" FROM public.chat_topic WHERE "wxId"='gh_new_official') IS DISTINCT FROM 42 THEN
    RAISE EXCEPTION 'new official topic lost on rs -> v6 rollback';
  END IF;
- IF (SELECT count(*) FROM public.moments_contacts WHERE scope='88:account' AND target='wx_friend' AND enabled=1) <> 1 THEN
+ IF (SELECT count(*) FROM public.moments_contacts WHERE scope='[88,"account"]' AND target='wx_friend' AND enabled=1) <> 1 THEN
    RAISE EXCEPTION 'moments_contacts not exported on rs -> v6';
  END IF;
- IF (SELECT count(*) FROM public.moments_posts WHERE scope='88:account' AND target='wx_friend' AND id='100' AND published=1700000000) <> 1 THEN
-   RAISE EXCEPTION 'moments_posts not exported on rs -> v6';
+ IF (SELECT count(*) FROM public.moments_posts
+     WHERE scope='[88,"account"]' AND target='wx_friend' AND id='100' AND published=1700000000
+       AND post::jsonb->'post'->>'target'='wx_friend' AND post::jsonb->'post'->>'id'='100') <> 1 THEN
+   RAISE EXCEPTION 'moments_posts not exported in v6 envelope format on rs -> v6';
+ END IF;
+ IF (SELECT telegramstatus FROM public.inbox WHERE remoteid='m_pending') IS DISTINCT FROM 'unknown' THEN
+   RAISE EXCEPTION 'pending inbox status not normalized to unknown on rs -> v6';
  END IF;
 END $$;
 

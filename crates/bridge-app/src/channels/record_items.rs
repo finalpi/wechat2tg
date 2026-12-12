@@ -54,7 +54,24 @@ impl Bridge {
                 .iter()
                 .find(|a| a.id == item)
                 .context("missing attachment")?;
-            return self.download_record_item(cb, att).await;
+            let src_json = row
+                .source
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            let raw_msg_id = src_json
+                .as_ref()
+                .and_then(|v| v.get("MsgId").and_then(|x| x.as_i64()))
+                .unwrap_or(0);
+            let new_msg_id = row.remote_id.as_deref().map(str::trim).unwrap_or("");
+            let parent_ctx = if !row.wxid.is_empty() && (raw_msg_id != 0 || !new_msg_id.is_empty())
+            {
+                Some((row.wxid.as_str(), raw_msg_id, new_msg_id))
+            } else {
+                None
+            };
+            return self
+                .download_record_item_with_parent(cb, att, parent_ctx)
+                .await;
         }
         let msg_display = bridge_webui::v6_setting(self.store.as_ref(), "MESSAGE_DISPLAY")
             .await

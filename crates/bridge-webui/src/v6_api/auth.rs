@@ -283,23 +283,30 @@ pub(super) async fn handle_emoji_capability(
         None
     };
     let policy = load_display_policy(state.store.as_ref()).await;
+    let saved_env_mode = crate::v6_setting(state.store.as_ref(), "TELEGRAM_DISPLAY_MODE")
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "auto" | "compatible" | "enhanced"));
+    let env_mode = std::env::var("TELEGRAM_DISPLAY_MODE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "auto" | "compatible" | "enhanced"));
     let raw_mode = state
         .telegram
         .as_ref()
         .and_then(|tg| tg.mini_app_owner_id())
         .and_then(|id| policy.chats.get(&id.to_string()).cloned())
+        .filter(|s| matches!(s.as_str(), "auto" | "compatible" | "enhanced"))
+        .or(env_mode)
         .or_else(|| {
-            std::env::var("TELEGRAM_DISPLAY_MODE")
-                .ok()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
+            let g = policy.global.trim().to_ascii_lowercase();
+            matches!(g.as_str(), "auto" | "compatible" | "enhanced").then_some(g)
         })
-        .unwrap_or(policy.global);
-    let mode = if raw_mode == "inherit" || raw_mode.trim().is_empty() {
-        "auto".to_string()
-    } else {
-        raw_mode
-    };
+        .or(saved_env_mode)
+        .unwrap_or_else(|| "auto".to_string());
+    let mode = raw_mode;
     let effective = tg_on && custom_emoji_on && supported && mode != "compatible";
     let (probing, failed, retry) = match state.emoji_probe.try_lock() {
         Ok(probe) => match *probe {

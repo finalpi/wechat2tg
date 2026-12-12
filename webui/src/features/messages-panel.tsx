@@ -428,7 +428,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                           ? (first.body || (groupOutgoing ? '你撤回了一条消息' : '对方撤回了一条消息'))
                           : (first.body || `[${first.type}]`)}
                       </span>
-                      {first.revokeStatus === 'revoked' && ['failed', 'unknown'].includes(first.revokeTelegramStatus || '') && (
+                      {telegramEnabled && first.revokeStatus === 'revoked' && ['failed', 'unknown'].includes(first.revokeTelegramStatus || '') && (
                         <Button variant="ghost" size="sm" className="h-6 text-xs" disabled={busyIds.has(first.id)} onClick={() => void action(first,'sync')}>重新同步撤回</Button>
                       )}
                     </div>

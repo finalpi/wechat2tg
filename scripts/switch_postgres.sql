@@ -239,6 +239,8 @@ BEGIN
         AND (i.source IS NULL OR i.source='' OR i.source NOT LIKE '{%')
         AND COALESCE(l.wx_client_msg_id::text, CASE WHEN i.details LIKE '{%' THEN i.details::jsonb->>'clientMsgId' ELSE NULL END) IS NOT NULL;
     UPDATE public.inbox SET telegramstatus='unverified' WHERE telegramstatus='skipped';
+    UPDATE public.inbox SET telegramstatus='unknown', telegramtracked=1
+      WHERE telegramstatus IN ('pending','queued','syncing');
     -- Export terminal/unknown red-packet claims recorded in Rust `app_kv` into `public.red_packets`
     -- so switching back to `v6` never allows duplicate red-packet open attempts.
     IF EXISTS (SELECT 1 FROM wechat2tg_rs.app_kv WHERE key LIKE 'rp-state:%') THEN
@@ -315,8 +317,9 @@ BEGIN
         updatedat = EXCLUDED.updatedat
       WHERE public.red_packets.state NOT IN ('received');
     END IF;
-    -- Export Rust `app_kv` Moments daily switches & post archives back to `public.moments_*`.
-    IF EXISTS (SELECT 1 FROM wechat2tg_rs.app_kv WHERE key LIKE 'moments-daily:%' OR key LIKE 'moments:%') THEN
+    -- Export Rust `app_kv` Moments daily switches & post archives back to `public.moments_*`
+    -- using the exact `v6` scope format `[owner,"account"]` and `{"post":{...},"expectedPhotos":N}` envelope.
+    IF EXISTS (SELECT 1 FROM wechat2tg_rs.app_kv WHERE key LIKE 'moments-daily:' || s.wx || ':%' OR key LIKE 'moments:' || s.wx || ':%') THEN
       CREATE TABLE IF NOT EXISTS public.moments_contacts (
         scope text NOT NULL,
         target text NOT NULL,
@@ -342,43 +345,57 @@ BEGIN
       );
       INSERT INTO public.moments_contacts (scope, target, name, enabled)
       SELECT
-        s.owner::text || ':' || split_part(k.key, ':', 2),
-        split_part(k.key, ':', 3),
-        split_part(k.key, ':', 3),
+        format('[%s,%s]', s.owner, to_json(s.wx)::text),
+        substring(k.key FROM length('moments-daily:' || s.wx || ':') + 1),
+        substring(k.key FROM length('moments-daily:' || s.wx || ':') + 1),
         CASE WHEN k.value = 'true' THEN 1 ELSE 0 END
       FROM wechat2tg_rs.app_kv k
-      WHERE k.key LIKE 'moments-daily:%'
-        AND split_part(k.key, ':', 2) <> ''
-        AND split_part(k.key, ':', 3) <> ''
+      WHERE k.key LIKE 'moments-daily:' || s.wx || ':%'
+        AND substring(k.key FROM length('moments-daily:' || s.wx || ':') + 1) <> ''
       ON CONFLICT (scope, target) DO UPDATE SET enabled = EXCLUDED.enabled;
       INSERT INTO public.moments_contacts (scope, target, name, enabled)
       SELECT DISTINCT
-        s.owner::text || ':' || split_part(k.key, ':', 2),
-        split_part(k.key, ':', 3),
-        split_part(k.key, ':', 3),
+        format('[%s,%s]', s.owner, to_json(s.wx)::text),
+        substring(k.key FROM length('moments:' || s.wx || ':') + 1),
+        substring(k.key FROM length('moments:' || s.wx || ':') + 1),
         0
       FROM wechat2tg_rs.app_kv k
-      WHERE k.key LIKE 'moments:%'
-        AND split_part(k.key, ':', 2) <> ''
-        AND split_part(k.key, ':', 3) <> ''
+      WHERE k.key LIKE 'moments:' || s.wx || ':%'
+        AND substring(k.key FROM length('moments:' || s.wx || ':') + 1) <> ''
       ON CONFLICT (scope, target) DO NOTHING;
       INSERT INTO public.moments_posts (scope, target, id, published, post, images, bytes)
       SELECT
-        s.owner::text || ':' || split_part(k.key, ':', 2),
-        split_part(k.key, ':', 3),
+        format('[%s,%s]', s.owner, to_json(s.wx)::text),
+        tgt,
         e.key,
         CASE WHEN (e.value->>'time') ~ '^[0-9]+$' THEN (e.value->>'time')::bigint
              WHEN (e.value->>'createTime') ~ '^[0-9]+$' THEN (e.value->>'createTime')::bigint
              WHEN (e.value->>'published') ~ '^[0-9]+$' THEN (e.value->>'published')::bigint
              ELSE 0 END,
-        e.value::text,
+        jsonb_build_object(
+          'post', jsonb_build_object(
+            'id', e.key,
+            'target', tgt,
+            'name', COALESCE(NULLIF(e.value->>'name', ''), tgt),
+            'time', CASE WHEN (e.value->>'time') ~ '^[0-9]+$' THEN (e.value->>'time')::bigint
+                         WHEN (e.value->>'createTime') ~ '^[0-9]+$' THEN (e.value->>'createTime')::bigint
+                         WHEN (e.value->>'published') ~ '^[0-9]+$' THEN (e.value->>'published')::bigint
+                         ELSE 0 END,
+            'text', COALESCE(e.value->>'text', ''),
+            'likes', COALESCE(e.value->'likes', '0'::jsonb),
+            'comments', COALESCE(e.value->'comments', '0'::jsonb),
+            'photos', '[]'::jsonb,
+            'otherMedia', COALESCE(e.value->'otherMedia', 'false'::jsonb)
+          ),
+          'expectedPhotos', CASE WHEN jsonb_typeof(e.value->'photos') = 'array' THEN jsonb_array_length(e.value->'photos') ELSE 0 END
+        )::text,
         '[]',
         0
       FROM wechat2tg_rs.app_kv k
+      CROSS JOIN LATERAL (SELECT substring(k.key FROM length('moments:' || s.wx || ':') + 1) AS tgt) t
       CROSS JOIN LATERAL jsonb_each(CASE WHEN k.value LIKE '{%' THEN k.value::jsonb ELSE '{}'::jsonb END) AS e(key, value)
-      WHERE k.key LIKE 'moments:%'
-        AND split_part(k.key, ':', 2) <> ''
-        AND split_part(k.key, ':', 3) <> ''
+      WHERE k.key LIKE 'moments:' || s.wx || ':%'
+        AND tgt <> ''
         AND e.key <> ''
       ON CONFLICT (scope, target, id) DO UPDATE SET
         published = CASE WHEN EXCLUDED.published > 0 THEN EXCLUDED.published ELSE public.moments_posts.published END,

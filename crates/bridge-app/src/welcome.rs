@@ -6,7 +6,17 @@ use bridge_core::BotRuntimeConfig;
 /// `origin/v6:src/webui/mini-app-auth.ts` (`normalizeMiniAppUrl`).
 pub(crate) fn normalize_mini_app_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.contains("..")
+    {
         return None;
     }
     let parsed = reqwest::Url::parse(trimmed).ok()?;

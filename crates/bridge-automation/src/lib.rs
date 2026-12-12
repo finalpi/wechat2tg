@@ -1944,7 +1944,7 @@ fn validate_js_syntax(source: &str) -> Result<()> {
     })));
     let context = rquickjs::Context::full(&runtime)?;
     context.with(|ctx| -> Result<()> {
-        if source.contains("export") {
+        if has_esm_export(source) {
             let module = rquickjs::Module::declare(ctx.clone(), "user-script.mjs", source.as_bytes())
                 .map_err(|e| format_qjs_err(&ctx, e))?;
             let (evaluated, eval_promise) = module.eval().map_err(|e| format_qjs_err(&ctx, e))?;

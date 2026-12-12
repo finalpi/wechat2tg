@@ -317,11 +317,6 @@ pub(crate) fn read_env(key: &str) -> Option<String> {
         "AUTO_CREATE_GROUPS" => "AUTO_CREATE_GROUP",
         "WX_PROXY_HOST" => "WX_PROXY_IP",
         "WX_PROXY_USERNAME" => "WX_PROXY_USER",
-        "PROXY_PROTOCOL" => "PROTOCOL",
-        "PROXY_HOST" => "HOST",
-        "PROXY_PORT" => "PORT",
-        "PROXY_USERNAME" => "USERNAME",
-        "PROXY_PASSWORD" => "PASSWORD",
         _ => key,
     };
     [alias, key]
@@ -499,19 +494,18 @@ pub(crate) fn patch_environment(
                 }
                 _ => {}
             }
-            if matches!(
+            if key == "WEBUI_MINI_APP_URL" {
+                if crate::normalize_mini_app_url(&value).is_none() {
+                    return Err("invalidSettingUrl");
+                }
+            } else if matches!(
                 key,
-                "WEBUI_MINI_APP_URL" | "BASE_API" | "AI_API_URL" | "FILE_API" | "CALLBACK_API"
+                "BASE_API" | "AI_API_URL" | "FILE_API" | "CALLBACK_API"
             ) {
                 let url = reqwest::Url::parse(&value).map_err(|_| "invalidSettingUrl")?;
                 if !matches!(url.scheme(), "http" | "https")
                     || !url.username().is_empty()
                     || url.password().is_some()
-                    || (key == "WEBUI_MINI_APP_URL"
-                        && (url.scheme() != "https"
-                            || url.path() != "/"
-                            || url.query().is_some()
-                            || url.fragment().is_some()))
                 {
                     return Err("invalidSettingUrl");
                 }

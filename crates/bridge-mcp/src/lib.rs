@@ -516,7 +516,10 @@ fn is_safe_host_and_origin(headers: &HeaderMap, endpoint: &str) -> bool {
     {
         return false;
     }
-    if matches!(host_auth.host(), "localhost" | "127.0.0.1" | "[::1]") {
+    if matches!(
+        host_auth.host().to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]"
+    ) {
         return true;
     }
     let Ok(ep_uri) = endpoint.trim().parse::<axum::http::Uri>() else {
@@ -525,6 +528,9 @@ fn is_safe_host_and_origin(headers: &HeaderMap, endpoint: &str) -> bool {
     let Some(ep_scheme) = ep_uri.scheme_str() else {
         return false;
     };
+    if !origin_scheme.eq_ignore_ascii_case(ep_scheme) {
+        return false;
+    }
     let Some(ep_auth) = ep_uri.authority() else {
         return false;
     };

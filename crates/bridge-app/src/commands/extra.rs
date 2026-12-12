@@ -33,27 +33,28 @@ fn format_member_label(
     is_dup: bool,
     max_chars: usize,
 ) -> String {
-    let base = if is_dup {
+    if is_dup {
         let disambig = nickname
             .map(str::trim)
             .filter(|n| !n.is_empty() && *n != name);
-        if let Some(nick) = disambig {
-            format!("{name} ({nick})")
+        let tag = if let Some(nick) = disambig {
+            truncate_label(nick, 8)
         } else {
-            let tail: String = wxid
-                .chars()
+            wxid.chars()
                 .rev()
                 .take(6)
                 .collect::<String>()
                 .chars()
                 .rev()
-                .collect();
-            format!("{name} ({tail})")
+                .collect()
+        };
+        if !tag.is_empty() {
+            let suffix = format!(" ({tag})");
+            let head_budget = max_chars.saturating_sub(suffix.chars().count()).max(3);
+            return format!("{}{suffix}", truncate_label(name, head_budget));
         }
-    } else {
-        name.to_string()
-    };
-    truncate_label(&base, max_chars)
+    }
+    truncate_label(name, max_chars)
 }
 
 #[derive(Clone, Debug)]

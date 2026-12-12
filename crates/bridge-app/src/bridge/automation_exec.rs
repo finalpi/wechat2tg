@@ -50,11 +50,17 @@ impl WechatAutomationExecutor {
         if let Ok(Some(binding)) = self.store.get_binding_by_wxid(target_wxid).await
             && binding.enabled
         {
-            let payload = TelegramDeliveryPayload::HtmlText {
-                html: escape_html(text),
-                buttons: Vec::new(),
-                enable_link_preview: contains_http_url(text),
-                raw_wechat_content: true,
+            let payload = bridge_core::OutboxPayloadEnvelope {
+                payload: TelegramDeliveryPayload::HtmlText {
+                    html: escape_html(text),
+                    buttons: Vec::new(),
+                    enable_link_preview: contains_http_url(text),
+                    raw_wechat_content: true,
+                },
+                streak: Some(bridge_core::DeliveryStreakMeta {
+                    resets: true,
+                    ..Default::default()
+                }),
             };
             if let Ok(payload_json) = serde_json::to_string(&payload) {
                 let item = NewOutboxItem {

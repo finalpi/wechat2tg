@@ -120,7 +120,11 @@ pub(super) async fn submit_with_options(
         m.member_ids = deduped;
         m.inline = (m.all || !m.member_ids.is_empty()) && m.inline;
     }
-    let raw_input_text = text.to_string();
+    let raw_input_text = if attachment_id.is_some() && text.trim().is_empty() {
+        String::new()
+    } else {
+        text.to_string()
+    };
     let target_wxid = req.wx_id.trim();
     // Check existing requestId replay BEFORE live session / recipient / quote / mention / media checks
     // (`v6:src/webui/messages.ts:778-783`).
@@ -133,8 +137,7 @@ pub(super) async fn submit_with_options(
         let prev_text = prev_details
             .get("mentions")
             .and_then(|_| prev_details.get("text").and_then(Value::as_str))
-            .unwrap_or(prev.body.as_str())
-            .trim();
+            .unwrap_or(prev.body.as_str());
         let prev_att = prev.attachment_id.as_deref().unwrap_or("").trim();
         let cur_att = attachment_id.as_deref().unwrap_or("").trim();
         let prev_reply_id = prev_details
@@ -177,7 +180,7 @@ pub(super) async fn submit_with_options(
             && prev_mentions_all == cur_mentions_all
             && prev_mentions_inline == cur_mentions_inline
             && prev_mention_ids == cur_mention_ids
-            && (prev_text == text || (!cur_att.is_empty() && text.is_empty()));
+            && (prev_text == text || (!cur_att.is_empty() && text.trim().is_empty()));
         if !same_payload {
             return error(StatusCode::CONFLICT, "requestConflict");
         }

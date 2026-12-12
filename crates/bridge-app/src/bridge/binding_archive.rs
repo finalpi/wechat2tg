@@ -339,6 +339,22 @@ impl Bridge {
             updated_at: Utc::now().timestamp(),
         };
         self.store.upsert_binding(&binding).await?;
+        let fallback_cat = if msg.is_room { "group" } else { "contact" };
+        let _ = self
+            .store
+            .set_kv(&format!("active-topic:{}", binding.wxid), fallback_cat)
+            .await;
+        let _ = self
+            .store
+            .set_kv(
+                &format!("route:{fallback_cat}:{}", binding.wxid),
+                &serde_json::json!({
+                    "chatId": forum_chat_id,
+                    "topicId": topic.message_thread_id,
+                })
+                .to_string(),
+            )
+            .await;
         Ok(Some(binding))
     }
 
