@@ -45,7 +45,7 @@ cargo run --locked -p bridge-app
 * `/forum` determines where **new** conversations go. Move existing conversations with `/fold` or `/popout`. The source history stays in place. Add `sync` to copy up to 50 recent saved text messages with a per-destination checkpoint. Review membership before copying.
 * `/creategroup` creates a WeChat group. Use `/createtggroup` for a Telegram group. `/orphans` lists unbound basic groups containing only the owner and bot. Removing a group requires an explicit confirmation.
 * `/moments` and `/savemoments` support text and photo archives. Videos and full historical reconstruction are not guaranteed. Large documents need Bot MTProto and writable space under `STORAGE_DIR/transfer`. Unrenderable stickers fall back to files.
-* WeChat transcription is the default. Selecting `tencent` or `auto` and configuring both Tencent credentials enables sending audio to Tencent ASR for automatic transcription. MQTT and history expiration are opt-in.
+* Transcription uses the native WeChat service. MQTT and history expiration are opt-in.
 
 ## Regression checks
 
