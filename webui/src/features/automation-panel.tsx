@@ -96,6 +96,14 @@ export function AutomationPanel({token}:{token:string}) {
   const [requirement,setRequirement] = useState(''),[showPrompt,setShowPrompt] = useState(false)
   const [busy,setBusy] = useState(false),[error,setError] = useState(''),[notice,setNotice] = useState('')
   const [scopeIssues,setScopeIssues] = useState<AutomationScopeIssue[]>([])
+  const [quickOpen,setQuickOpen] = useState(false)
+  const [quickKind,setQuickKind] = useState<'solitaire'|'reply'>('solitaire')
+  const [quickGroupKey,setQuickGroupKey] = useState('')
+  const [quickKeyword,setQuickKeyword] = useState('用餐')
+  const [quickPosition,setQuickPosition] = useState('5')
+  const [quickEntry,setQuickEntry] = useState('')
+  const [quickReply,setQuickReply] = useState('收到，稍后处理。')
+  const [quickLive,setQuickLive] = useState(true)
   const current = meta?.scripts.find(s=>s.id===scriptId)
   const dirty = !!source && (source!==current?.draft || name!==current?.name)
   const perform = async <T,>(action:()=>Promise<T>,message='')=>{
@@ -170,6 +178,55 @@ export function AutomationPanel({token}:{token:string}) {
     ruleBaseline.current=JSON.stringify(input)
     setRule(input)
   },'监听已保存。')
+  const toggleRuleQuick = (target:AutomationRule, patch:Partial<RuleInput>, confirmMsg?:string)=>perform(async()=>{
+    if(confirmMsg && !window.confirm(confirmMsg))return false
+    const {id,version,failures,lastRun,daily,...base}=target
+    void version;void failures;void lastRun;void daily
+    const updated:RuleInput={...base,...patch}
+    const confirmLive=updated.enabled && updated.mode==='live'
+    const next=await mutate({operation:'saveRule',id,rule:updated,confirmLive})
+    if(ruleId===id){ruleBaseline.current=JSON.stringify(updated);setRule(updated)}
+    return next
+  },'规则状态已更新。')
+  const createQuickRule = ()=>perform(async()=>{
+    if(!meta)throw Error('请先加载配置')
+    const chosen=meta.scopes.find(s=>key(s)===quickGroupKey) || meta.scopes.find(completeScope)
+    if(!chosen || !completeScope(chosen))throw Error('请先选择一个可用的群组')
+    const kw=quickKeyword.trim()
+    const pos=Math.max(1,Math.min(200,Number(quickPosition) || 1))
+    const entry=quickEntry.trim()
+    const isSol=quickKind==='solitaire'
+    const scriptName=isSol
+      ? `${chosen.name || chosen.groupId} · 自动接龙（第${pos}位）`.slice(0,80)
+      : `${chosen.name || chosen.groupId} · 关键词回复`.slice(0,80)
+    const scriptSource=isSol
+      ? `export default async function handler(event, api, params) {\n  if (event.type !== 'solitaire.received' || !event.solitaire) return\n  const title = String(event.solitaire.title || event.text || '')\n  if (params.keyword && !title.includes(String(params.keyword))) return\n  if (event.solitaire.joined === true) return\n  const numbered = title.split(/\\r?\\n/).filter(l => /^\\s*\\d+[\\.、\\s]/.test(l)).length\n  const count = typeof event.solitaire.entryCount === 'number' ? event.solitaire.entryCount : numbered\n  const targetPos = Number(params.targetPosition || 1)\n  if (count < targetPos - 1) {\n    api.log('当前已有 ' + count + ' 人，未达到第 ' + targetPos + ' 位条件')\n    return\n  }\n  const entry = params.entry ? String(params.entry) : undefined\n  api.solitaire.join(entry ? { entry } : {})\n}`
+      : `export default async function handler(event, api, params) {\n  if (event.type !== 'message.received') return\n  const text = String(event.text || '')\n  if (params.keyword && !text.includes(String(params.keyword))) return\n  if (params.reply) api.reply(String(params.reply))\n}`
+    const oldIds=new Set(meta.scripts.map(s=>s.id))
+    const afterSave=await request<Metadata>('/api/automation',token,{method:'POST',body:JSON.stringify({operation:'saveScript',revision:meta.revision,script:{name:scriptName,source:scriptSource}})})
+    const createdScript=afterSave.scripts.find(s=>!oldIds.has(s.id)) || afterSave.scripts[afterSave.scripts.length-1]
+    if(!createdScript)throw Error('创建函数失败')
+    const afterPub=await request<Metadata>('/api/automation',token,{method:'POST',body:JSON.stringify({operation:'publishScript',revision:afterSave.revision,id:createdScript.id})})
+    const ruleInput:RuleInput={
+      name:scriptName,
+      scriptId:createdScript.id,
+      enabled:true,
+      mode:quickLive && afterPub.available ? 'live' : 'preview',
+      scopes:[cleanScope(chosen)],
+      targets:[],
+      permissions:isSol ? ['solitaire.join'] : ['reply'],
+      trigger:isSol ? 'solitaire.received' : 'message.received',
+      keyword:'',
+      senders:[],
+      params:isSol ? {keyword:kw,targetPosition:pos,...(entry?{entry}:{})} : {keyword:kw,reply:quickReply.trim() || '收到'},
+      cooldownSeconds:10,
+      maxActionsPerDay:20,
+    }
+    const finalMeta=await request<Metadata>('/api/automation',token,{method:'POST',body:JSON.stringify({operation:'saveRule',revision:afterPub.revision,rule:ruleInput,confirmLive:ruleInput.mode==='live'})})
+    setMeta(finalMeta)
+    setQuickOpen(false)
+    return finalMeta
+  },'快捷自动化规则已创建并启用。')
   const makeSample = ()=>{
     const scope=rule.scopes[0] || meta?.scopes[0] || {source:'wechat',accountId:'sample-account',groupId:'sample@chatroom'}
     const solitaire=scope.source==='wechat' && rule.trigger!=='message.received' && (rule.trigger==='solitaire.received' || meta?.scripts.find(s=>s.id===rule.scriptId)?.draft.includes('api.solitaire'))
@@ -177,11 +234,32 @@ export function AutomationPanel({token}:{token:string}) {
   }
   if(!meta)return <div className="flex flex-col gap-3">{error?<><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert><Button variant="outline" className="self-start" onClick={()=>setLoadNonce(v=>v+1)}>重试</Button></>:<Spinner />}</div>
   return <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
-    <CardHeader><div className="flex flex-wrap items-center justify-between gap-2"><CardTitle>群消息自动化 <Badge variant="outline">开发版</Badge></CardTitle><Button variant="outline" disabled={busy} onClick={()=>void reload()}>刷新配置与记录</Button></div><CardDescription>选群 → 选择触发条件 → 执行函数。默认只预览，确认后再开启实际执行。</CardDescription></CardHeader>
+    <CardHeader><div className="flex flex-wrap items-center justify-between gap-2"><CardTitle>群消息自动化 <Badge variant="outline">快捷 + 脚本</Badge></CardTitle><div className="flex flex-wrap gap-2"><Dialog open={quickOpen} onOpenChange={setQuickOpen}><DialogTrigger asChild><Button size="sm" disabled={busy}>一键新建规则</Button></DialogTrigger><DialogContent className="max-h-[85dvh] overflow-y-auto"><DialogHeader><DialogTitle>一键新建常用自动化</DialogTitle><DialogDescription>无需写代码或手动配置权限，选群填参数后自动生成并发布规则。</DialogDescription></DialogHeader><FieldSet disabled={busy}><FieldGroup className="gap-3"><Dropdown label="规则类型" value={quickKind} onChange={v=>setQuickKind(v==='reply'?'reply':'solitaire')} items={[{value:'solitaire',label:'群自动接龙（达到第 N 位自动报名）'},{value:'reply',label:'关键词自动回复'}]} /><Dropdown label="监听微信群" value={quickGroupKey || (meta.scopes.find(completeScope) ? key(meta.scopes.find(completeScope)!) : '')} onChange={setQuickGroupKey} items={meta.scopes.filter(completeScope).map(s=>({value:key(s),label:`${s.source==='wechat'?'微信':'TG'} · ${s.name || s.groupId}`}))} /><Field><FieldLabel htmlFor="quick-kw">标题 / 消息包含关键词（留空匹配全部）</FieldLabel><Input id="quick-kw" value={quickKeyword} onChange={e=>setQuickKeyword(e.target.value)} placeholder="例如：用餐 或 午餐" /></Field>{quickKind==='solitaire'?<><Field><FieldLabel htmlFor="quick-pos">目标接龙位次（第几位报名）</FieldLabel><Input id="quick-pos" type="number" min={1} max={200} value={quickPosition} onChange={e=>setQuickPosition(e.target.value)} /><FieldDescription>填 5 表示前 4 位报名后自动接第 5 位；填 1 表示出现就立刻接龙。</FieldDescription></Field><Field><FieldLabel htmlFor="quick-entry">报名内容（留空默认用你的群昵称）</FieldLabel><Input id="quick-entry" value={quickEntry} onChange={e=>setQuickEntry(e.target.value)} placeholder="留空自动使用本群昵称" /></Field></>:<Field><FieldLabel htmlFor="quick-reply">自动回复内容</FieldLabel><Textarea id="quick-reply" value={quickReply} onChange={e=>setQuickReply(e.target.value)} /></Field>}<Field orientation="horizontal"><FieldLabel htmlFor="quick-live">创建后直接实际执行（关闭则仅预览日志）</FieldLabel><Switch id="quick-live" checked={quickLive} onCheckedChange={setQuickLive} /></Field></FieldGroup></FieldSet><DialogFooter><DialogClose asChild><Button variant="outline">取消</Button></DialogClose><Button disabled={busy} onClick={()=>void createQuickRule()}>创建并生效</Button></DialogFooter></DialogContent></Dialog><Button variant="outline" size="sm" disabled={busy} onClick={()=>void reload()}>刷新</Button></div></div><CardDescription>上方直接一键开关或新建常用规则；下方可展开高级脚本与模拟测试。</CardDescription></CardHeader>
     <CardContent className="flex min-w-0 flex-col gap-4">
       {!meta.available && <Alert><AlertDescription>当前为离线编辑：可以编写、发布函数和模拟，不能启用实际执行。请在 Bot 登录后刷新目录。</AlertDescription></Alert>}
       {error && (![scopeRequired,scopeIncomplete].includes(error) || tab!=='rules') && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
       {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
+      {meta.rules.length > 0 && <div className="flex flex-col gap-2">
+        {meta.rules.map(item=>{
+          const groupNames=item.scopes.map(s=>meta.scopes.find(c=>key(c)===key(s))?.name || s.groupId).join('、')
+          return <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/75 bg-background/50 px-3.5 py-2.5">
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="truncate text-sm font-medium">{item.name}</span>
+                <Badge variant={item.mode==='live'?'default':'secondary'}>{item.mode==='live'?'实际执行':'仅预览'}</Badge>
+                <Badge variant="outline">{item.trigger==='solitaire.received'?'接龙':item.trigger==='message.received'?'文本':'全部'}</Badge>
+                {item.failures > 0 && <Badge variant="destructive">失败 {item.failures} 次</Badge>}
+              </div>
+              <p className="truncate text-xs text-muted-foreground">群：{groupNames || '未指定'} · 今日 <span className="tabular-nums">{item.daily?.count ?? 0}/{item.maxActionsPerDay}</span> 次</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button variant="outline" size="sm" disabled={busy} onClick={()=>void toggleRuleQuick(item,{mode:item.mode==='live'?'preview':'live'},item.mode==='live'?undefined:`确认将「${item.name}」切为实际执行？`)}>{item.mode==='live'?'切回预览':'开启执行'}</Button>
+              <Button variant="ghost" size="sm" disabled={busy} onClick={()=>{chooseRule(item.id);setTab('rules')}}>编辑</Button>
+              <Switch aria-label={`启用 ${item.name}`} disabled={busy} checked={item.enabled} onCheckedChange={enabled=>void toggleRuleQuick(item,{enabled})} />
+            </div>
+          </div>
+        })}
+      </div>}
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="flex h-auto flex-wrap"><TabsTrigger value="rules">群消息监听</TabsTrigger><TabsTrigger value="runs">运行记录</TabsTrigger><TabsTrigger value="scripts">函数库</TabsTrigger><TabsTrigger value="test">模拟测试</TabsTrigger></TabsList>
         <TabsContent value="scripts">

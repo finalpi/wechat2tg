@@ -21,6 +21,7 @@ pub struct AppConfig {
     pub webui_bind: SocketAddr,
     pub webui_token: Option<String>,
     pub webui_static_dir: Option<std::path::PathBuf>,
+    pub webui_mini_app_url: Option<String>,
 
     pub wx_server_url: String,
     pub wx_wxid: Option<String>,
@@ -170,6 +171,10 @@ impl AppConfig {
             webui_bind,
             webui_token,
             webui_static_dir,
+            webui_mini_app_url: std::env::var("WEBUI_MINI_APP_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.starts_with("https://")),
             wx_server_url: std::env::var("WX_SERVER_URL")
                 .or_else(|_| std::env::var("BASE_API"))
                 .unwrap_or_else(|_| "http://127.0.0.1:8058/api".into()),

@@ -132,21 +132,38 @@ async fn handle_auth_telegram(
     };
     let init_data = body.init_data.unwrap_or_default();
     match port.verify_mini_app_init_data(&init_data).await {
-        Ok(true) => Json(json!({
-            "ok": true,
-            "token": state.auth_token,
-        }))
-        .into_response(),
+        Ok(true) => {
+            let (token, expires_at) = state.issue_mini_app_session();
+            Json(json!({
+                "ok": true,
+                "token": token,
+                "expiresAt": expires_at,
+            }))
+            .into_response()
+        }
         Ok(false) => (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalidTelegramInitData" })),
+            Json(json!({ "error": "miniAppUnauthorized" })),
         )
             .into_response(),
         Err(e) => internal_err(e),
     }
 }
 
-async fn handle_auth_logout() -> Json<Value> {
+async fn handle_auth_logout(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Json<Value> {
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .or_else(|| headers.get("x-webui-token").and_then(|v| v.to_str().ok()))
+        .or(auth.token.as_deref());
+    if let Some(tok) = supplied {
+        state.revoke_mini_app_session(tok);
+    }
     Json(json!({ "ok": true }))
 }
 
@@ -1693,6 +1710,7 @@ async fn handle_v6_config_get(
         "selfMessage": cfg.self_message,
         "receivePublicAccount": cfg.receive_public_account,
         "onlyReceiveOfficialNotify": cfg.only_receive_official_notify,
+        "emojiPicture": cfg.emoji_picture,
         "botUiEmoji": cfg.bot_ui_emoji,
         "collapseConsecutiveSender": cfg.collapse_consecutive_sender,
         "syncWechat": cfg.sync_wechat,
@@ -1700,6 +1718,7 @@ async fn handle_v6_config_get(
         "deleteTitleNotices": cfg.delete_title_notices,
         "autoTranscript": cfg.auto_transcript,
         "autoArchive": cfg.auto_archive,
+        "aiContextLimit": cfg.ai_context_limit,
         "language": cfg.language,
         "forumTopicsMode": cfg.forum_topics_mode,
         "AI_API_URL": ai_url,
@@ -1716,6 +1735,7 @@ async fn handle_v6_config_get(
         { "key": "selfMessage", "label": "转发自己在微信发送的消息", "description": "同步自己在微信端发出的消息", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "receivePublicAccount", "label": "接收公众号消息", "description": "转发微信公众号推送", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "onlyReceiveOfficialNotify", "label": "公众号仅接收通知消息", "description": "过滤非通知类公众号推文", "group": "runtime", "type": "boolean", "source": "runtime" },
+        { "key": "emojiPicture", "label": "微信表情以图片链接显示", "description": "用可点击原图链接替代动画表情下载", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "collapseConsecutiveSender", "label": "连续同人消息折叠名称", "description": "同一发送者连续多条消息只保留首条名称", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "botUiEmoji", "label": "Bot 界面展示 Emoji", "description": "控制 Bot 操作提示和按钮是否展示 Emoji", "group": "runtime", "type": "boolean", "source": "runtime" },
         { "key": "syncWechat", "label": "启动时同步群组信息", "description": "启动时自动同步微信通讯录和群成员", "group": "runtime", "type": "boolean", "source": "runtime" },
@@ -1727,6 +1747,7 @@ async fn handle_v6_config_get(
         { "key": "AI_API_URL", "label": "AI API 地址", "description": "OpenAI 兼容 Base URL（例如 https://api.openai.com/v1），保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
         { "key": "AI_API_KEY", "label": "AI API 密钥", "description": "留空则保留当前已保存的密钥，保存后立即生效", "group": "ai", "type": "password", "source": "runtime" },
         { "key": "AI_MODEL", "label": "AI 模型名称", "description": "用于回复建议、/ai 命令与自动化脚本草稿生成，保存后立即生效", "group": "ai", "type": "text", "source": "runtime" },
+        { "key": "aiContextLimit", "label": "AI 上下文消息条数", "description": "调用 /ai 建议回复时读取的最近聊天记录条数（1-100），实时生效", "group": "ai", "type": "number", "source": "runtime" },
     ]);
 
     Json(json!({
@@ -1777,6 +1798,14 @@ async fn handle_v6_config_patch(
         }
         if let Some(v) = map.get("onlyReceiveOfficialNotify").and_then(Value::as_bool) {
             cfg.only_receive_official_notify = v;
+        }
+        if let Some(v) = map.get("emojiPicture").and_then(Value::as_bool) {
+            cfg.emoji_picture = v;
+        }
+        if let Some(v) = map.get("aiContextLimit").and_then(Value::as_i64)
+            && (1..=100).contains(&v)
+        {
+            cfg.ai_context_limit = v as i32;
         }
         if let Some(v) = map.get("botUiEmoji").and_then(Value::as_bool) {
             cfg.bot_ui_emoji = v;
@@ -1864,6 +1893,40 @@ async fn handle_v6_config_patch(
     .into_response()
 }
 
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+struct TelegramDisplayPolicyStore {
+    #[serde(default = "default_display_mode")]
+    global: String,
+    #[serde(default)]
+    chats: HashMap<String, String>,
+    #[serde(default)]
+    revision: String,
+}
+
+fn default_display_mode() -> String {
+    "auto".to_string()
+}
+
+impl Default for TelegramDisplayPolicyStore {
+    fn default() -> Self {
+        Self {
+            global: "auto".into(),
+            chats: HashMap::new(),
+            revision: "1".into(),
+        }
+    }
+}
+
+async fn load_display_policy(store: &dyn bridge_storage::BridgeStore) -> TelegramDisplayPolicyStore {
+    store
+        .get_app_setting("telegram-display-policy")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
 async fn handle_telegram_display_get(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
@@ -1872,29 +1935,30 @@ async fn handle_telegram_display_get(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let cfg = state
-        .store
-        .get_v6_bot_config()
-        .await
+    if state.telegram.is_none() {
+        return Json(json!({ "available": false })).into_response();
+    }
+    let policy = load_display_policy(state.store.as_ref()).await;
+    let env_overridden = std::env::var("TELEGRAM_DISPLAY_MODE")
         .ok()
-        .flatten()
-        .unwrap_or_default();
+        .is_some_and(|s| !s.trim().is_empty());
     Json(json!({
-        "telegramEnabled": state.telegram.is_some(),
-        "botUiEmoji": cfg.bot_ui_emoji,
-        "collapseConsecutiveSender": cfg.collapse_consecutive_sender,
-        "language": cfg.language,
+        "available": true,
+        "revision": if policy.revision.is_empty() { "1" } else { &policy.revision },
+        "global": policy.global,
+        "chats": policy.chats,
+        "envOverridden": env_overridden,
     }))
     .into_response()
 }
 
 #[derive(Debug, Deserialize)]
 struct TelegramDisplayPatch {
-    #[serde(rename = "botUiEmoji")]
-    bot_ui_emoji: Option<bool>,
-    #[serde(rename = "collapseConsecutiveSender")]
-    collapse_consecutive_sender: Option<bool>,
-    language: Option<String>,
+    #[serde(rename = "chatId")]
+    chat_id: Option<i64>,
+    mode: Option<String>,
+    #[allow(dead_code)]
+    revision: Option<String>,
 }
 
 async fn handle_telegram_display_patch(
@@ -1906,33 +1970,47 @@ async fn handle_telegram_display_patch(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let mut cfg = state
-        .store
-        .get_v6_bot_config()
-        .await
+    if state.telegram.is_none() {
+        return Json(json!({ "available": false })).into_response();
+    }
+    let mode = patch.mode.as_deref().unwrap_or("inherit");
+    if !matches!(mode, "inherit" | "auto" | "compatible" | "enhanced") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalidDisplayMode" })),
+        )
+            .into_response();
+    }
+    let mut policy = load_display_policy(state.store.as_ref()).await;
+    if let Some(cid) = patch.chat_id {
+        if mode == "inherit" {
+            policy.chats.remove(&cid.to_string());
+        } else {
+            policy.chats.insert(cid.to_string(), mode.to_string());
+        }
+    } else {
+        policy.global = if mode == "inherit" {
+            "auto".into()
+        } else {
+            mode.to_string()
+        };
+    }
+    policy.revision = Utc::now().timestamp_millis().to_string();
+    if let Ok(serialized) = serde_json::to_string(&policy) {
+        let _ = state
+            .store
+            .set_app_setting("telegram-display-policy", &serialized)
+            .await;
+    }
+    let env_overridden = std::env::var("TELEGRAM_DISPLAY_MODE")
         .ok()
-        .flatten()
-        .unwrap_or_default();
-    if let Some(v) = patch.bot_ui_emoji {
-        cfg.bot_ui_emoji = v;
-    }
-    if let Some(v) = patch.collapse_consecutive_sender {
-        cfg.collapse_consecutive_sender = v;
-    }
-    if let Some(lang) = patch.language {
-        cfg.language = lang;
-    }
-    if let Err(e) = state.store.save_v6_bot_config(&cfg).await {
-        return internal_err(e);
-    }
-    if let Some(port) = &state.telegram {
-        port.on_bot_config_updated(&cfg).await;
-    }
+        .is_some_and(|s| !s.trim().is_empty());
     Json(json!({
-        "ok": true,
-        "botUiEmoji": cfg.bot_ui_emoji,
-        "collapseConsecutiveSender": cfg.collapse_consecutive_sender,
-        "language": cfg.language,
+        "available": true,
+        "revision": policy.revision,
+        "global": policy.global,
+        "chats": policy.chats,
+        "envOverridden": env_overridden,
     }))
     .into_response()
 }

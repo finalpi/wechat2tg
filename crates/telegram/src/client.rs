@@ -773,6 +773,27 @@ impl TelegramClient {
             .await
     }
 
+    /// Installs the owner-only private chat WebApp menu button ("控制台") for Telegram Mini App.
+    pub async fn set_chat_menu_button_webapp(
+        &self,
+        chat_id: i64,
+        text: &str,
+        url: &str,
+    ) -> Result<bool, TelegramError> {
+        self.post_json(
+            "setChatMenuButton",
+            &json!({
+                "chat_id": chat_id,
+                "menu_button": {
+                    "type": "web_app",
+                    "text": text,
+                    "web_app": { "url": url }
+                }
+            }),
+        )
+        .await
+    }
+
     pub async fn edit_forum_topic(
         &self,
         chat_id: i64,

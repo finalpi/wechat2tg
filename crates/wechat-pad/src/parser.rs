@@ -343,15 +343,25 @@ fn parse_app_content(body: &str) -> MessageContent {
                 }
             }
             53 => {
-                if let Some(sol) = parse_solitaire(&app.title) {
+                let raw_title = app.title.trim();
+                if !raw_title.is_empty() {
+                    let (title, items) = if let Some(sol) = parse_solitaire(raw_title) {
+                        (sol.title, sol.items)
+                    } else {
+                        let mut lines = raw_title
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty());
+                        let head = lines.next().unwrap_or(raw_title).to_string();
+                        let rest: Vec<String> = lines.map(ToString::to_string).collect();
+                        (head, rest)
+                    };
                     MessageContent::Solitaire {
-                        title: sol.title,
-                        items: sol.items,
+                        title,
+                        items,
                         raw_text: app.title,
                         raw_xml: body.to_string(),
                     }
-                } else if !app.title.trim().is_empty() {
-                    MessageContent::Text { text: app.title }
                 } else {
                     MessageContent::Unsupported {
                         msg_type: 49,
@@ -692,6 +702,24 @@ mod tests {
         match parse_app_content(xml) {
             MessageContent::Unsupported { label, .. } => assert!(label.is_empty()),
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn app_type_53_native_solitaire_without_hash_prefix_parses_as_solitaire() {
+        let xml = "<msg><appmsg><title>📢 通知：请于9:30前完成用餐接龙！\n\n1. 综合部-刘敏\n2. 研发部-廖方俊</title><type>53</type></appmsg></msg>";
+        match parse_app_content(xml) {
+            MessageContent::Solitaire {
+                title,
+                items,
+                raw_text,
+                ..
+            } => {
+                assert_eq!(title, "📢 通知：请于9:30前完成用餐接龙！");
+                assert_eq!(items.len(), 2);
+                assert!(raw_text.contains("1. 综合部-刘敏"));
+            }
+            other => panic!("expected Solitaire, got: {other:?}"),
         }
     }
 }

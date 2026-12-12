@@ -74,6 +74,8 @@ pub struct WebUiState {
     pub avatar_urls: RwLock<HashMap<String, String>>,
     pub avatar_bytes: RwLock<HashMap<String, (Vec<u8>, String)>>,
     pub red_packet_confirmations: RwLock<HashMap<i64, (String, i64)>>,
+    /// Ephemeral Telegram Mini App session tokens (`miniapp_<64hex> -> expires_at_ms`, 1h TTL, max 128).
+    pub mini_app_sessions: std::sync::RwLock<HashMap<String, i64>>,
 }
 
 impl WebUiState {
@@ -127,7 +129,49 @@ impl WebUiState {
             avatar_urls: RwLock::new(HashMap::new()),
             avatar_bytes: RwLock::new(HashMap::new()),
             red_packet_confirmations: RwLock::new(HashMap::new()),
+            mini_app_sessions: std::sync::RwLock::new(HashMap::new()),
         })
+    }
+
+    pub fn issue_mini_app_session(&self) -> (String, i64) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let expires_at = now_ms + 3_600_000;
+        let token = format!(
+            "miniapp_{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        if let Ok(mut map) = self.mini_app_sessions.write() {
+            map.retain(|_, &mut exp| exp > now_ms);
+            while map.len() >= 128 {
+                if let Some(oldest) = map.keys().next().cloned() {
+                    map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            map.insert(token.clone(), expires_at);
+        }
+        (token, expires_at)
+    }
+
+    pub fn verify_mini_app_session(&self, token: &str) -> bool {
+        if !token.starts_with("miniapp_") || token.len() != 72 {
+            return false;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Ok(map) = self.mini_app_sessions.read()
+            && let Some(&exp) = map.get(token)
+        {
+            return exp > now_ms;
+        }
+        false
+    }
+
+    pub fn revoke_mini_app_session(&self, token: &str) {
+        if let Ok(mut map) = self.mini_app_sessions.write() {
+            map.remove(token);
+        }
     }
 
     pub fn mode(&self) -> &'static str {
@@ -271,11 +315,31 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
         state.mcp_read_token.clone(),
     );
 
+    let mini_app_enabled = std::env::var("WEBUI_MINI_APP_URL")
+        .ok()
+        .map(|s| s.trim().starts_with("https://"))
+        .unwrap_or(false);
+
     Router::new()
         .nest("/api", api)
         .fallback(get(handle_static_fallback))
         .with_state(state)
         .merge(build_mcp_router(mcp_state))
+        .layer(axum::middleware::from_fn(move |req, next: axum::middleware::Next| async move {
+            let mut resp = next.run(req).await;
+            let frame_ancestors = if mini_app_enabled {
+                "frame-ancestors https://web.telegram.org https://*.web.telegram.org"
+            } else {
+                "frame-ancestors 'none'"
+            };
+            if let Ok(val) = axum::http::HeaderValue::from_str(frame_ancestors) {
+                resp.headers_mut().insert(
+                    axum::http::header::CONTENT_SECURITY_POLICY,
+                    val,
+                );
+            }
+            resp
+        }))
 }
 
 /// Binds and serves the WebUI HTTP server until shutdown.
@@ -313,7 +377,9 @@ pub(crate) fn check_auth(
         .or_else(|| headers.get("x-webui-token").and_then(|v| v.to_str().ok()))
         .or(query_token);
 
-    if candidate.is_some_and(|c| constant_time_eq(c.as_bytes(), expected.as_bytes())) {
+    if candidate.is_some_and(|c| {
+        constant_time_eq(c.as_bytes(), expected.as_bytes()) || state.verify_mini_app_session(c)
+    }) {
         Ok(())
     } else {
         Err((

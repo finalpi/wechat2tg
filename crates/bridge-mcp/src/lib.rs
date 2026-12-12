@@ -38,25 +38,38 @@ impl McpState {
     }
 
     async fn resolve_scope(&self, bearer: &str) -> Option<McpScope> {
-        if let Some(wt) = self.write_token.as_deref()
-            && constant_time_eq(bearer.as_bytes(), wt.as_bytes())
-        {
-            return Some(McpScope::ReadWrite);
-        }
-        if let Some(rt) = self.read_token.as_deref()
-            && constant_time_eq(bearer.as_bytes(), rt.as_bytes())
-        {
-            return Some(McpScope::ReadOnly);
-        }
-        // Fallback to v6 `app_settings` persisted `mcp-token` / `mcp-read-token`
-        if let Ok(Some(wt)) = self.store.get_app_setting("mcp-token").await
-            && !wt.trim().is_empty()
+        let env_write = std::env::var("MCP_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let env_read = std::env::var("MCP_READ_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        let db_write = self
+            .store
+            .get_app_setting("mcp-token")
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let db_read = self
+            .store
+            .get_app_setting("mcp-read-token")
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+
+        // Prefer live rotated DB token unless env explicitly overrides, falling back to boot snapshot.
+        let effective_write = env_write.or(db_write).or_else(|| self.write_token.clone());
+        let effective_read = env_read.or(db_read).or_else(|| self.read_token.clone());
+
+        if let Some(wt) = effective_write.as_deref()
             && constant_time_eq(bearer.as_bytes(), wt.trim().as_bytes())
         {
             return Some(McpScope::ReadWrite);
         }
-        if let Ok(Some(rt)) = self.store.get_app_setting("mcp-read-token").await
-            && !rt.trim().is_empty()
+        if let Some(rt) = effective_read.as_deref()
             && constant_time_eq(bearer.as_bytes(), rt.trim().as_bytes())
         {
             return Some(McpScope::ReadOnly);

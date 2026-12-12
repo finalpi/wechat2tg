@@ -1430,6 +1430,7 @@ impl Bridge {
             if bound.is_room && bound.wxid.ends_with("@chatroom") {
                 let mut actual_name = bound.title.clone();
                 let mut remark = String::new();
+                let mut avatar_url = String::new();
                 if let Ok((_, rooms)) = self
                     .wx
                     .get_contact_details(&wxid, std::slice::from_ref(&bound.wxid))
@@ -1440,6 +1441,7 @@ impl Bridge {
                         actual_name = r.name.clone();
                     }
                     remark = r.remark.clone();
+                    avatar_url = r.avatar_url.clone();
                     let _ = self.store.upsert_room(&r).await;
                 }
                 let member_count = match self
@@ -1459,6 +1461,14 @@ impl Bridge {
                         .map(|m| m.len())
                         .unwrap_or(0),
                 };
+                let target_title = if !remark.trim().is_empty() {
+                    remark.as_str()
+                } else {
+                    actual_name.as_str()
+                };
+                let tg_synced = self
+                    .sync_telegram_binding_metadata(&bound, target_title, &avatar_url, true)
+                    .await;
                 let done_html = [
                     "<b>✅ 微信群信息同步完成</b>".to_string(),
                     [
@@ -1468,6 +1478,10 @@ impl Bridge {
                             escape_html(if remark.is_empty() { "未设置" } else { &remark })
                         ),
                         format!("群成员资料：<code>共 {member_count} 人</code>"),
+                        format!(
+                            "Telegram 群同步：<code>{}</code>",
+                            if tg_synced { "已同步头像与群名" } else { "已更新本地绑定资料" }
+                        ),
                     ]
                     .join("\n"),
                     "<i>提示：在机器人私聊发送 /sync 或群内发送 /sync all 可全量同步全部联系人、群组及所有群成员。</i>".into(),
@@ -1498,6 +1512,14 @@ impl Bridge {
                 Ok((contacts, _)) => {
                     if let Some(c) = contacts.into_iter().next() {
                         let _ = self.store.upsert_contact(&c).await;
+                        let tg_synced = self
+                            .sync_telegram_binding_metadata(
+                                &bound,
+                                c.display_name(),
+                                &c.avatar_url,
+                                true,
+                            )
+                            .await;
                         let mut lines = vec![
                             format!("昵称：<code>{}</code>", escape_html(&c.nickname)),
                             format!(
@@ -1508,6 +1530,10 @@ impl Bridge {
                         if !c.alias.is_empty() {
                             lines.push(format!("微信号：<code>{}</code>", escape_html(&c.alias)));
                         }
+                        lines.push(format!(
+                            "Telegram 群同步：<code>{}</code>",
+                            if tg_synced { "已同步头像与群名" } else { "已更新本地绑定资料" }
+                        ));
                         format!("<b>✅ 微信联系人同步完成</b>\n\n{}", lines.join("\n"))
                     } else {
                         "<b>❌ 同步失败</b>\n\n未能从微信接口获取到该联系人的最新资料。".into()
@@ -1566,18 +1592,42 @@ impl Bridge {
                 .iter()
                 .filter(|c| c.wxid.ends_with("@openim") || is_official_verify_flag(c.verify_flag) == Some(false))
                 .count();
-            let room_cnt = bridge
+            let rooms = bridge
                 .store
                 .list_rooms(None, 2000)
                 .await
-                .map(|r| r.len())
-                .unwrap_or(0);
+                .unwrap_or_default();
+            let room_cnt = rooms.len();
+            let mut tg_synced_cnt = 0usize;
+            if let Ok(all_bindings) = bridge.store.list_bindings().await {
+                let contact_map: std::collections::HashMap<&str, (&str, &str)> = contacts
+                    .iter()
+                    .map(|c| (c.wxid.as_str(), (c.display_name(), c.avatar_url.as_str())))
+                    .collect();
+                let room_map: std::collections::HashMap<&str, (&str, &str)> = rooms
+                    .iter()
+                    .map(|r| (r.chatroom_id.as_str(), (r.display_name(), r.avatar_url.as_str())))
+                    .collect();
+                for b in all_bindings {
+                    if let Some(&(title, avatar)) = if b.is_room {
+                        room_map.get(b.wxid.as_str())
+                    } else {
+                        contact_map.get(b.wxid.as_str())
+                    } && bridge
+                        .sync_telegram_binding_metadata(&b, title, avatar, false)
+                        .await
+                    {
+                        tg_synced_cnt += 1;
+                    }
+                }
+            }
             let done_html = [
                 "<b>✅ 微信资料全量同步完成</b>".to_string(),
                 [
                     format!("联系人：<code>{personal_cnt} 位</code>"),
                     format!("公众号：<code>{official_cnt} 个</code>"),
                     format!("微信群：<code>{room_cnt} 个</code>"),
+                    format!("Telegram 群同步：<code>{tg_synced_cnt} 个</code>"),
                 ]
                 .join("\n"),
                 "<i>已刷新本地缓存，可直接通过 /user、/official、/room、/info、/at 查看最新信息。</i>".into(),

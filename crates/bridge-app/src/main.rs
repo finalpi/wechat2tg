@@ -21,6 +21,8 @@ use wechat_pad::{CallbackEvent, WechatPadClient, run_callback_server};
 
 struct AttachedTelegramPort {
     store: Arc<dyn BridgeStore>,
+    bot_token: String,
+    tg_owner_id: i64,
     bot_id: i64,
     bot_username: Option<String>,
     bot_mtproto: Option<BotMtprotoClient>,
@@ -51,10 +53,175 @@ impl TelegramBridgePort for AttachedTelegramPort {
         }
     }
 
+    async fn verify_mini_app_init_data(&self, init_data: &str) -> Result<bool> {
+        let owner_id = if self.tg_owner_id > 0 {
+            self.tg_owner_id
+        } else {
+            self.store
+                .get_v6_bot_config()
+                .await
+                .ok()
+                .flatten()
+                .map(|c| c.chat_id)
+                .unwrap_or(0)
+        };
+        if owner_id <= 0 {
+            return Ok(false);
+        }
+        let now_secs = chrono::Utc::now().timestamp();
+        Ok(verify_telegram_webapp_init_data(
+            init_data,
+            &self.bot_token,
+            owner_id,
+            now_secs,
+        ))
+    }
+
     async fn on_bot_config_updated(&self, cfg: &bridge_core::BotRuntimeConfig) {
         telegram::set_bot_ui_emoji_enabled(cfg.bot_ui_emoji);
         *self.runtime_cfg.write().await = cfg.clone();
     }
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn percent_decode_strict(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let b = hex.as_bytes();
+    for i in 0..32 {
+        let hi = (b[i * 2] as char).to_digit(16)?;
+        let lo = (b[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+/// Exact port of `origin/v6:src/webui/mini-app-auth.ts` `validate()` + owner check.
+fn verify_telegram_webapp_init_data(
+    init_data: &str,
+    bot_token: &str,
+    owner_id: i64,
+    now_secs: i64,
+) -> bool {
+    if bot_token.trim().is_empty()
+        || init_data.is_empty()
+        || init_data.len() > 16 * 1024
+        || owner_id <= 0
+    {
+        return false;
+    }
+    let mut fields: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for part in init_data.split('&') {
+        let Some((raw_k, raw_v)) = part.split_once('=') else {
+            return false;
+        };
+        let (Some(k), Some(v)) = (percent_decode_strict(raw_k), percent_decode_strict(raw_v)) else {
+            return false;
+        };
+        if k.is_empty() || fields.contains_key(&k) {
+            return false;
+        }
+        fields.insert(k, v);
+    }
+    let Some(hash_hex) = fields.get("hash") else {
+        return false;
+    };
+    let Some(provided_hash) = decode_hex_32(hash_hex) else {
+        return false;
+    };
+    let Some(auth_date_str) = fields.get("auth_date") else {
+        return false;
+    };
+    if auth_date_str.is_empty() || !auth_date_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(auth_date) = auth_date_str.parse::<i64>() else {
+        return false;
+    };
+    let age = now_secs - auth_date;
+    if !(-30..=300).contains(&age) {
+        return false;
+    }
+    let Some(raw_user) = fields.get("user") else {
+        return false;
+    };
+
+    let data_check_string = fields
+        .iter()
+        .filter(|(k, _)| k.as_str() != "hash")
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let secret = hmac_sha256(b"WebAppData", bot_token.as_bytes());
+    let expected = hmac_sha256(&secret, data_check_string.as_bytes());
+    let mut diff = 0u8;
+    for (&a, &b) in expected.iter().zip(provided_hash.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return false;
+    }
+
+    let Ok(user_val) = serde_json::from_str::<serde_json::Value>(raw_user) else {
+        return false;
+    };
+    user_val.get("id").and_then(|v| v.as_i64()) == Some(owner_id)
 }
 
 #[tokio::main]
@@ -185,10 +352,39 @@ async fn main() -> Result<()> {
         ..Default::default()
     }));
 
+    // Install Telegram Mini App menu button ("控制台") for owner if WEBUI_MINI_APP_URL is configured.
+    if cfg.webui_enabled
+        && cfg.tg_owner_id > 0
+        && let Some(ref mini_url) = cfg.webui_mini_app_url
+    {
+        match tg
+            .set_chat_menu_button_webapp(cfg.tg_owner_id, "控制台", mini_url)
+            .await
+        {
+            Ok(_) => info!(owner = cfg.tg_owner_id, url = %mini_url, "installed Telegram Mini App menu button"),
+            Err(err) => warn!(%err, "failed to set Telegram Mini App menu button"),
+        }
+    }
+
+    // Ensure primary WeChat folder exists on startup for already-authorized User MTProto sessions.
+    if cfg.auto_organize_folder
+        && let Some(ref u) = user_mtproto
+        && u.is_authorized().await
+    {
+        let u_bg = u.clone();
+        let bid = me.id;
+        let bun = me.username.clone();
+        tokio::spawn(async move {
+            let _ = u_bg.ensure_primary_folder(bid, bun.as_deref()).await;
+        });
+    }
+
     // Coexist mode: mount decoupled WebUI HTTP server alongside Telegram bridge.
     let webui_state = if cfg.webui_enabled {
         let tg_port: Arc<dyn TelegramBridgePort> = Arc::new(AttachedTelegramPort {
             store: Arc::clone(&store),
+            bot_token: cfg.bot_token.clone(),
+            tg_owner_id: cfg.tg_owner_id,
             bot_id: me.id,
             bot_username: me.username.clone(),
             bot_mtproto: bot_mtproto.clone(),
@@ -332,7 +528,50 @@ async fn main() -> Result<()> {
         }
     });
 
+    // 5. Periodic 7-day inactive Telegram group auto-archive sweep (only active when `autoArchive=true`)
+    let archive_bridge = Arc::clone(&bridge);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        loop {
+            archive_bridge.run_auto_archive_sweep().await;
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        }
+    });
+
     tokio::signal::ctrl_c().await?;
     info!("received shutdown signal, exiting cleanly");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn mini_app_init_data_hmac_verification_enforces_owner_and_freshness() {
+        let bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11";
+        let owner_id = 817_471_673_i64;
+        let now = 1_797_000_000_i64;
+        let user_json = format!(r#"{{"id":{owner_id},"first_name":"Leat"}}"#);
+        let dcs = format!("auth_date={now}\nquery_id=AAEAA\nuser={user_json}");
+        let secret = hmac_sha256(b"WebAppData", bot_token.as_bytes());
+        let sig = to_hex(&hmac_sha256(&secret, dcs.as_bytes()));
+        let encoded_user = "%7B%22id%22%3A817471673%2C%22first_name%22%3A%22Leat%22%7D";
+        let init_data = format!("query_id=AAEAA&user={encoded_user}&auth_date={now}&hash={sig}");
+
+        assert!(verify_telegram_webapp_init_data(&init_data, bot_token, owner_id, now + 10));
+        // Wrong owner rejected
+        assert!(!verify_telegram_webapp_init_data(&init_data, bot_token, 999_999, now + 10));
+        // Expired (>5 min) rejected
+        assert!(!verify_telegram_webapp_init_data(&init_data, bot_token, owner_id, now + 301));
+        // Wrong bot token rejected
+        assert!(!verify_telegram_webapp_init_data(&init_data, "999:wrong", owner_id, now + 10));
+        // Tampered hash rejected
+        let bad = format!("query_id=AAEAA&user={encoded_user}&auth_date={now}&hash={}", "0".repeat(64));
+        assert!(!verify_telegram_webapp_init_data(&bad, bot_token, owner_id, now + 10));
+    }
 }

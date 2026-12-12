@@ -21,6 +21,7 @@ chrono.workspace = true
 dotenvy.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 telegram = { path = "../telegram" }
 telegram-mtproto = { path = "../telegram-mtproto" }
 tokio.workspace = true
