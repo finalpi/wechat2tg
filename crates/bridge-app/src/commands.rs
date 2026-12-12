@@ -8,12 +8,13 @@ use bridge_core::{
     Binding, BlacklistEntry, RichTableRow, build_rich_table_card_html, escape_html,
     html_to_rich_html, is_official_verify_flag,
 };
+use bridge_media::{large_wechat_avatar_url, prepare_group_avatar_jpeg};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::sync::Arc;
 use telegram::{
-    InlineButton, InlineKeyboardMarkup, SendOptions, TgCallbackQuery, TgMessage,
-    set_bot_ui_emoji_enabled,
+    InlineButton, InlineKeyboardMarkup, RichMediaAttachment, SendOptions, TgCallbackQuery,
+    TgMessage, set_bot_ui_emoji_enabled,
 };
 
 impl Bridge {
@@ -210,6 +211,17 @@ impl Bridge {
             if rich_res.is_ok() {
                 return;
             }
+            // If editing failed (e.g. returning from a photo profile card), send fresh Rich list and delete old photo.
+            if let Some(old_mid) = edit_msg_id
+                && self
+                    .tg
+                    .send_rich_payload(chat_id, &view.rich_message, &send_opts)
+                    .await
+                    .is_ok()
+            {
+                let _ = self.tg.delete_message(chat_id, old_mid).await;
+                return;
+            }
         }
 
         let compat_opts = SendOptions {
@@ -217,13 +229,18 @@ impl Bridge {
             reply_markup: Some(view.reply_markup),
             ..Default::default()
         };
-        let _ = self
+        if let Ok(new_mid) = self
             .tg
             .deliver_rich_card(chat_id, &view.html, None, None, edit_msg_id, &compat_opts, true)
-            .await;
+            .await
+            && let Some(old_mid) = edit_msg_id
+            && new_mid != old_mid
+        {
+            let _ = self.tg.delete_message(chat_id, old_mid).await;
+        }
     }
 
-    /// Exact `origin/v6` read-only contact/member profile card (`showContactDetails`).
+    /// Exact `origin/v6` read-only contact/member profile card (`showContactDetails`) with avatar photo.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn show_contact_detail_card(
         &self,
@@ -235,7 +252,21 @@ impl Bridge {
         back_token: Option<&str>,
         edit_msg_id: Option<i64>,
     ) {
-        let contact = self.store.get_contact(wxid).await.ok().flatten();
+        let mut contact = self.store.get_contact(wxid).await.ok().flatten();
+        if contact
+            .as_ref()
+            .map(|c| c.avatar_url.trim().is_empty())
+            .unwrap_or(true)
+            && let Some(self_wxid) = self.active_wxid().await
+            && let Ok((contacts, _)) = self
+                .wx
+                .get_contact_details(&self_wxid, &[wxid.to_string()])
+                .await
+            && let Some(fresh) = contacts.into_iter().next()
+        {
+            let _ = self.store.upsert_contact(&fresh).await;
+            contact = Some(fresh);
+        }
         let nickname = contact
             .as_ref()
             .map(|c| c.nickname.trim().to_string())
@@ -317,7 +348,26 @@ impl Bridge {
         ));
         html_lines.push(format!("微信 ID：<code>{}</code>", escape_html(wxid)));
 
-        let rich_html = build_rich_table_card_html(&rows, Some(&title), subtitle, None, None);
+        let avatar_url = contact
+            .as_ref()
+            .map(|c| c.avatar_url.trim().to_string())
+            .unwrap_or_default();
+        let avatar_jpeg = if !avatar_url.is_empty() {
+            let hi_res = large_wechat_avatar_url(&avatar_url);
+            let raw = match self.wx.download_url_bytes(&hi_res).await {
+                Ok(b) if !b.is_empty() => Some(b),
+                _ => self
+                    .wx
+                    .download_url_bytes(&avatar_url)
+                    .await
+                    .ok()
+                    .filter(|b| !b.is_empty()),
+            };
+            raw.map(|b| prepare_group_avatar_jpeg(&b).unwrap_or(b))
+        } else {
+            None
+        };
+
         let html = html_lines.join("\n");
         let reply_markup = back_token.map(|tok| {
             InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
@@ -330,6 +380,45 @@ impl Bridge {
             reply_markup,
             ..Default::default()
         };
+
+        if let Some(bytes) = avatar_jpeg {
+            let rich_with_photo = build_rich_table_card_html(
+                &rows,
+                Some(&title),
+                subtitle,
+                None,
+                Some("img_profile"),
+            );
+            let attach = RichMediaAttachment {
+                id: "profile".into(),
+                file_name: "avatar.jpg".into(),
+                bytes: bytes.clone(),
+            };
+            if self
+                .tg
+                .send_rich_message(chat_id, &rich_with_photo, &[attach], &opts)
+                .await
+                .is_ok()
+            {
+                if let Some(old_mid) = edit_msg_id {
+                    let _ = self.tg.delete_message(chat_id, old_mid).await;
+                }
+                return;
+            }
+            if self
+                .tg
+                .send_photo(chat_id, "avatar.jpg", bytes, Some(&html), &opts)
+                .await
+                .is_ok()
+            {
+                if let Some(old_mid) = edit_msg_id {
+                    let _ = self.tg.delete_message(chat_id, old_mid).await;
+                }
+                return;
+            }
+        }
+
+        let rich_html = build_rich_table_card_html(&rows, Some(&title), subtitle, None, None);
         let _ = self
             .tg
             .deliver_rich_card(chat_id, &html, Some(&rich_html), None, edit_msg_id, &opts, false)

@@ -2,23 +2,44 @@
 
 FROM node:22-alpine AS webui-builder
 WORKDIR /webui
-COPY webui/package.json ./
+COPY webui/package.json webui/package-lock.json* ./
 RUN npm install --no-audit --no-fund
 COPY webui ./
 RUN npm run build
 
-FROM rust:1-alpine3.21 AS rust-builder
-ARG TARGETARCH
+FROM rust:1-alpine3.21 AS rust-deps
 RUN apk add --no-cache musl-dev gcc clang-dev
 ENV RUSTFLAGS="-C target-feature=-crt-static"
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+COPY crates/bridge-core/Cargo.toml crates/bridge-core/Cargo.toml
+COPY crates/bridge-storage/Cargo.toml crates/bridge-storage/Cargo.toml
+COPY crates/wechat-pad/Cargo.toml crates/wechat-pad/Cargo.toml
+COPY crates/telegram/Cargo.toml crates/telegram/Cargo.toml
+COPY crates/telegram-mtproto/Cargo.toml crates/telegram-mtproto/Cargo.toml
+COPY crates/bridge-media/Cargo.toml crates/bridge-media/Cargo.toml
+COPY crates/bridge-automation/Cargo.toml crates/bridge-automation/Cargo.toml
+COPY crates/bridge-mcp/Cargo.toml crates/bridge-mcp/Cargo.toml
+COPY crates/bridge-webui/Cargo.toml crates/bridge-webui/Cargo.toml
+COPY crates/wechat-webui/Cargo.toml crates/wechat-webui/Cargo.toml
+COPY crates/bridge-app/Cargo.toml crates/bridge-app/Cargo.toml
 
-RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry \
-    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/build/target \
-    cargo build --release --bin wechat2tg-rs --bin wechat-webui && \
+# Pre-fetch and compile all third-party crates into this Docker layer so GitHub Actions
+# `type=gha,mode=max` caches both `/usr/local/cargo/registry` and `/build/target`.
+RUN for dir in bridge-core bridge-storage wechat-pad telegram telegram-mtproto bridge-media bridge-automation bridge-mcp bridge-webui; do \
+      mkdir -p "crates/$dir/src" && echo "" > "crates/$dir/src/lib.rs"; \
+    done && \
+    for dir in wechat-webui bridge-app; do \
+      mkdir -p "crates/$dir/src" && echo "fn main() {}" > "crates/$dir/src/main.rs"; \
+    done && \
+    cargo build --release --locked --bin wechat2tg-rs --bin wechat-webui
+
+FROM rust-deps AS rust-builder
+COPY crates ./crates
+RUN rm -rf target/release/.fingerprint/bridge-* target/release/.fingerprint/telegram* target/release/.fingerprint/wechat* && \
+    find crates -name '*.rs' -exec touch {} + && \
+    cargo build --release --locked --offline --bin wechat2tg-rs --bin wechat-webui && \
     cp /build/target/release/wechat2tg-rs /usr/local/bin/wechat2tg-rs && \
     cp /build/target/release/wechat-webui /usr/local/bin/wechat-webui
 
