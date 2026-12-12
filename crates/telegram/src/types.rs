@@ -94,6 +94,32 @@ pub struct TgSticker {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TgAudio {
+    pub file_id: String,
+    pub duration: u32,
+    pub performer: Option<String>,
+    pub title: Option<String>,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TgVideoNote {
+    pub file_id: String,
+    pub length: i32,
+    pub duration: u32,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TgContact {
+    pub phone_number: String,
+    pub first_name: String,
+    pub last_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TgLocation {
     pub latitude: f64,
     pub longitude: f64,
@@ -131,12 +157,16 @@ pub struct TgMessage {
     pub caption_entities: Option<Vec<TgMessageEntity>>,
     pub photo: Option<Vec<TgPhotoSize>>,
     pub voice: Option<TgVoice>,
+    pub audio: Option<TgAudio>,
     pub video: Option<TgVideo>,
+    pub video_note: Option<TgVideoNote>,
     pub animation: Option<TgAnimation>,
     pub sticker: Option<TgSticker>,
     pub document: Option<TgDocument>,
     pub location: Option<TgLocation>,
     pub venue: Option<TgVenue>,
+    pub contact: Option<TgContact>,
+    pub media_group_id: Option<String>,
     #[serde(default, deserialize_with = "parse_telegram_reply")]
     pub reply_to_message: Option<Box<TgMessage>>,
 }

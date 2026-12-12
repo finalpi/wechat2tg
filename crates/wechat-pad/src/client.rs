@@ -287,8 +287,21 @@ impl WechatPadClient {
         wxid: &str,
         target_wxids: &[String],
     ) -> Result<(Vec<Contact>, Vec<Room>)> {
+        let (contacts, rooms, _) = self.get_contact_details_with_ext(wxid, target_wxids).await?;
+        Ok((contacts, rooms))
+    }
+
+    pub async fn get_contact_details_with_ext(
+        &self,
+        wxid: &str,
+        target_wxids: &[String],
+    ) -> Result<(
+        Vec<Contact>,
+        Vec<Room>,
+        Vec<(String, bridge_core::ParsedOfficialExt)>,
+    )> {
         if target_wxids.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         let resp: ApiResponse<Value> = self
             .http
@@ -310,6 +323,7 @@ impl WechatPadClient {
         let now = Utc::now().timestamp();
         let mut contacts = Vec::new();
         let mut rooms = Vec::new();
+        let mut official_exts = Vec::new();
         let list = resp
             .data
             .as_ref()
@@ -368,6 +382,17 @@ impl WechatPadClient {
                     updated_at: now,
                 });
             } else {
+                if bridge_core::is_official_verify_flag(verify_flag) == Some(true)
+                    && let Some(ext_raw) = item
+                        .pointer("/CustomizedInfo/ExternalInfo")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                {
+                    let parsed = bridge_core::parse_official_external_info(ext_raw);
+                    if parsed.service_type.is_some() || parsed.menu_json.is_some() {
+                        official_exts.push((user_name.clone(), parsed));
+                    }
+                }
                 let kind = ContactKind::classify(&user_name, verify_flag);
                 contacts.push(Contact {
                     wxid: user_name,
@@ -381,7 +406,7 @@ impl WechatPadClient {
                 });
             }
         }
-        Ok((contacts, rooms))
+        Ok((contacts, rooms, official_exts))
     }
 
     /// Queries the `wx2tg-server` contact directory (`POST /Directory/Query`, `Kind="contact"`)
@@ -1158,12 +1183,15 @@ impl WechatPadClient {
         refer_content: &str,
     ) -> Result<SendReceipt> {
         let esc = bridge_core::escape_html;
+        let is_room = to_wxid.ends_with("@chatroom") || to_wxid.ends_with("@im.chatroom");
+        let xml_from_usr = if is_room { to_wxid } else { refer_from_usr };
+        let xml_chat_usr = refer_from_usr;
         let xml = format!(
             "<appmsg appid=\"\" sdkver=\"0\"><title>{}</title><type>57</type><refermsg><type>1</type><svrid>{}</svrid><fromusr>{}</fromusr><chatusr>{}</chatusr><displayname>{}</displayname><content>{}</content></refermsg></appmsg>",
             esc(text),
             esc(refer_svrid),
-            esc(refer_from_usr),
-            esc(refer_from_usr),
+            esc(xml_from_usr),
+            esc(xml_chat_usr),
             esc(refer_display_name),
             esc(refer_content),
         );

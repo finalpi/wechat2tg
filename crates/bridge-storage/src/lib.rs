@@ -38,10 +38,22 @@ pub trait BridgeStore: Send + Sync {
     async fn clear_session(&self) -> Result<()>;
 
     async fn upsert_contact(&self, contact: &Contact) -> Result<()>;
+    async fn upsert_contacts_batch(&self, contacts: &[Contact]) -> Result<()> {
+        for c in contacts {
+            self.upsert_contact(c).await?;
+        }
+        Ok(())
+    }
     async fn get_contact(&self, wxid: &str) -> Result<Option<Contact>>;
     async fn list_contacts(&self, query: Option<&str>, limit: i64) -> Result<Vec<Contact>>;
 
     async fn upsert_room(&self, room: &Room) -> Result<()>;
+    async fn upsert_rooms_batch(&self, rooms: &[Room]) -> Result<()> {
+        for r in rooms {
+            self.upsert_room(r).await?;
+        }
+        Ok(())
+    }
     async fn get_room(&self, chatroom_id: &str) -> Result<Option<Room>>;
     async fn list_rooms(&self, query: Option<&str>, limit: i64) -> Result<Vec<Room>>;
 
@@ -213,6 +225,9 @@ pub trait BridgeStore: Send + Sync {
     async fn latest_inbox_id(&self) -> Result<i64>;
     async fn find_inbox_by_request(&self, request_id: &str) -> Result<Option<InboxMessage>>;
     async fn prune_history(&self, before_ts: i64) -> Result<u64>;
+    async fn referenced_attachment_ids(&self) -> Result<std::collections::HashSet<String>> {
+        Ok(std::collections::HashSet::new())
+    }
 
     async fn get_unsynced_counts(&self) -> Result<Vec<(String, i64)>>;
 

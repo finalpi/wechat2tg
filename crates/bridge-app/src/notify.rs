@@ -66,34 +66,55 @@ fn options(uri: &str, client_id: &str) -> Result<MqttOptions> {
     Ok(opts)
 }
 
-fn value(key: &str, default: &str) -> String {
+fn value(
+    saved: &std::collections::BTreeMap<String, String>,
+    key: &str,
+    default: &str,
+) -> String {
     std::env::var(key)
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
+        .or_else(|| {
+            saved
+                .get(key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
         .unwrap_or_else(|| default.to_owned())
 }
 
-pub(crate) fn init() {
+pub(crate) fn init(saved: &std::collections::BTreeMap<String, String>) {
     ALERTS.get_or_init(|| {
-        if !matches!(value("MQTT_ENABLED","false").to_lowercase().as_str(),"true"|"1"|"yes"|"on") {
+        if !matches!(
+            value(saved, "MQTT_ENABLED", "false")
+                .to_lowercase()
+                .as_str(),
+            "true" | "1" | "yes" | "on"
+        ) {
             return None;
         }
-        let topic=value("MQTT_TOPIC","wechat2tg/notify");
-        if topic.contains(['#','+','\0']) || topic.len()>65535 {
+        let topic = value(saved, "MQTT_TOPIC", "wechat2tg/notify");
+        if topic.contains(['#', '+', '\0']) || topic.len() > 65535 {
             warn!("invalid MQTT_TOPIC, alerts disabled");
             return None;
         }
-        let Ok(mut opts)=options(&value("MQTT_BROKER_URL",""),&value("MQTT_CLIENT_ID","wechat2tg")) else {
+        let Ok(mut opts) = options(
+            &value(saved, "MQTT_BROKER_URL", ""),
+            &value(saved, "MQTT_CLIENT_ID", "wechat2tg"),
+        ) else {
             warn!("invalid MQTT broker or certificate store; configure mqtt:// or mqtts:// host and separate credentials");
             return None;
         };
-        let username=value("MQTT_USERNAME","");
+        let username = value(saved, "MQTT_USERNAME", "");
         if !username.is_empty() {
-            opts.set_credentials(username,std::env::var("MQTT_PASSWORD").unwrap_or_default());
+            opts.set_credentials(username, value(saved, "MQTT_PASSWORD", ""));
         }
-        let threshold=value("MQTT_NOTIFY_FAIL_COUNT","3").parse().unwrap_or(3_u32).clamp(1,1000);
-        Some(Alerts::start(opts,topic,threshold))
+        let threshold = value(saved, "MQTT_NOTIFY_FAIL_COUNT", "3")
+            .parse()
+            .unwrap_or(3_u32)
+            .clamp(1, 1000);
+        Some(Alerts::start(opts, topic, threshold))
     });
 }
 

@@ -109,8 +109,8 @@ impl Bridge {
                     .filter(|m| {
                         q_lower.is_empty()
                             || m.wxid.to_ascii_lowercase().contains(&q_lower)
-                            || m.nickname.to_ascii_lowercase().contains(&q_lower)
-                            || m.display_name.to_ascii_lowercase().contains(&q_lower)
+                            || bridge_core::matches_directory_query(&m.nickname, q)
+                            || bridge_core::matches_directory_query(&m.display_name, q)
                     })
                     .map(|m| DirectoryItem {
                         remark: m.best_name().to_string(),

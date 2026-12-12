@@ -214,6 +214,7 @@ impl MediaConverter {
         let status = tokio::time::timeout(
             Duration::from_secs(30),
             Command::new(&self.ffmpeg_bin)
+                .kill_on_drop(true)
                 .args(["-y", "-loglevel", "error", "-i"])
                 .arg(&input)
                 .args(["-ac", "1", "-ar", "24000", "-b:a", "48k"])
@@ -256,6 +257,7 @@ impl MediaConverter {
                 let enc = tokio::time::timeout(
                     Duration::from_secs(30),
                     Command::new(&self.ffmpeg_bin)
+                        .kill_on_drop(true)
                         .args([
                             "-y",
                             "-loglevel",
@@ -286,6 +288,7 @@ impl MediaConverter {
                 let enc = tokio::time::timeout(
                     Duration::from_secs(30),
                     Command::new(&self.ffmpeg_bin)
+                        .kill_on_drop(true)
                         .args(["-y", "-loglevel", "error", "-i"])
                         .arg(&input)
                         .args(["-c:a", "libopus", "-b:a", "32k"])
@@ -305,6 +308,7 @@ impl MediaConverter {
             let enc = tokio::time::timeout(
                 Duration::from_secs(30),
                 Command::new(&self.ffmpeg_bin)
+                    .kill_on_drop(true)
                     .args(["-y", "-loglevel", "error", "-i"])
                     .arg(&input)
                     .args(["-c:a", "libopus", "-ac", "1", "-b:a", "32k"])
@@ -332,6 +336,7 @@ impl MediaConverter {
         let status = tokio::time::timeout(
             Duration::from_secs(30),
             Command::new(&self.ffmpeg_bin)
+                .kill_on_drop(true)
                 .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
                 .arg(video_path)
                 .args([
@@ -363,6 +368,7 @@ impl MediaConverter {
         let status = tokio::time::timeout(
             Duration::from_secs(20),
             Command::new(&self.ffmpeg_bin)
+                .kill_on_drop(true)
                 .args(["-y", "-loglevel", "error", "-i"])
                 .arg(&input)
                 .args(["-vframes", "1", "-vf", "scale=320:-1", "-q:v", "4"])

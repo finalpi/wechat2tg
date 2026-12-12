@@ -24,7 +24,7 @@ use std::time::Duration;
 use telegram::TelegramClient;
 use telegram_mtproto::{BotMtprotoClient, MtprotoConfig, MtprotoEvent, UserMtprotoClient};
 use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 use wechat_pad::{CallbackEvent, WechatPadClient, run_callback_server};
 
@@ -316,6 +316,32 @@ async fn run_prepare_state(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn build_env_filter(default_level: &str) -> EnvFilter {
+    let base = std::env::var("RUST_LOG")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_level.to_owned());
+    let is_verbose_global = matches!(base.to_ascii_lowercase().as_str(), "debug" | "trace");
+    let mut spec = base.clone();
+    if !is_verbose_global {
+        for (prefix, directive) in [
+            (
+                "grammers",
+                "grammers_session=warn,grammers_mtsender=warn,grammers_mtproto=warn,grammers_client=warn",
+            ),
+            ("sqlx", "sqlx::query=warn"),
+            ("rumqttc", "rumqttc=warn"),
+        ] {
+            if !base.contains(prefix) {
+                spec.push(',');
+                spec.push_str(directive);
+            }
+        }
+    }
+    EnvFilter::try_new(&spec).unwrap_or_else(|_| EnvFilter::new(default_level))
+}
+
 /// Standalone WeChat WebUI entrypoint (multicall when invoked as `wechat-webui`).
 async fn run_standalone_webui() -> Result<()> {
     use anyhow::Context;
@@ -323,9 +349,7 @@ async fn run_standalone_webui() -> Result<()> {
     use std::path::PathBuf;
 
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn")),
-        )
+        .with_env_filter(build_env_filter("info"))
         .init();
 
     let database_url = config::database_url();
@@ -515,9 +539,7 @@ async fn run_bridge() -> Result<()> {
         _ => "info",
     };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level)),
-        )
+        .with_env_filter(build_env_filter(level))
         .init();
     let mut cfg = AppConfig::from_settings(&saved)?;
     if is_token_cli {
@@ -604,15 +626,23 @@ async fn run_bridge() -> Result<()> {
     // A viewer may open the database concurrently; only a receiver owns recovery.
     if cfg.tg_enabled || std::env::var_os("V6_SQLITE_DIR").is_some() {
         let summary = store.import_v6_for_mode(&forum_mode).await?;
-        info!(
-            groups = summary.bind_group_imported,
-            topics = summary.chat_topic_imported,
-            official = summary.official_topic_imported,
-            "checked v6 bindings"
-        );
+        if summary.bind_group_imported
+            + summary.chat_topic_imported
+            + summary.official_topic_imported
+            > 0
+        {
+            info!(
+                groups = summary.bind_group_imported,
+                topics = summary.chat_topic_imported,
+                official = summary.official_topic_imported,
+                "imported legacy v6 bindings"
+            );
+        } else {
+            debug!("checked v6 bindings (no new entries)");
+        }
     }
 
-    notify::init();
+    notify::init(&saved);
     let wx = WechatPadClient::new(cfg.wx_server_url.clone(), cfg.wx_proxy.clone())?
         .with_send_settings(&saved);
 
@@ -752,7 +782,7 @@ async fn run_bridge() -> Result<()> {
             .await
         {
             Ok(_) => {
-                info!(owner = cfg.tg_owner_id, url = %mini_url, "installed Telegram Mini App menu button")
+                debug!(owner = cfg.tg_owner_id, url = %mini_url, "installed Telegram Mini App menu button")
             }
             Err(err) => warn!(%err, "failed to set Telegram Mini App menu button"),
         }
@@ -900,7 +930,8 @@ async fn run_bridge() -> Result<()> {
     });
     let moments = Arc::clone(&bridge);
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        // Stagger initial moments sweep past startup contact/room/avatar sync to avoid DB bursts.
+        tokio::time::sleep(Duration::from_secs(240)).await;
         loop {
             moments.sync_saved_moments().await;
             tokio::time::sleep(Duration::from_secs(900)).await;
@@ -908,7 +939,7 @@ async fn run_bridge() -> Result<()> {
     });
     let daily = Arc::clone(&bridge);
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_secs(300)).await;
         loop {
             if bridge_webui::v6_setting(daily.store.as_ref(), "AUTO_DELETE_OLD_MESSAGES")
                 .await
@@ -923,13 +954,14 @@ async fn run_bridge() -> Result<()> {
                     .flatten()
                     .and_then(|v| v.parse::<i64>().ok())
                     .unwrap_or(7);
-                if (1..=36500).contains(&days)
-                    && let Err(e) = daily
-                        .store
-                        .prune_history(chrono::Utc::now().timestamp() - days * 86400)
-                        .await
-                {
-                    warn!(%e,"history retention failed");
+                if (1..=36500).contains(&days) {
+                    let cutoff = chrono::Utc::now().timestamp() - days * 86400;
+                    match daily.store.prune_history(cutoff).await {
+                        Ok(_) => {
+                            prune_orphaned_media_files(daily.store.as_ref(), cutoff).await;
+                        }
+                        Err(e) => warn!(%e, "history retention failed"),
+                    }
                 }
             }
 
@@ -961,6 +993,39 @@ async fn run_bridge() -> Result<()> {
     polling.abort();
     info!("received shutdown signal, exiting cleanly");
     Ok(())
+}
+
+async fn prune_orphaned_media_files(store: &dyn BridgeStore, cutoff_secs: i64) {
+    let Ok(referenced) = store.referenced_attachment_ids().await else {
+        return;
+    };
+    let media_dir = config::storage_root().join("webui-media");
+    let Ok(mut dir) = tokio::fs::read_dir(&media_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = dir.next_entry().await {
+        let Ok(file_name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if referenced.contains(&file_name) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(i64::MAX);
+        if modified_secs < cutoff_secs {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
 }
 
 async fn shutdown() -> std::io::Result<()> {

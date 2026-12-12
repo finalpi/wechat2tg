@@ -496,6 +496,18 @@ pub(crate) async fn handle_v6_contacts(
         .unwrap_or_default()
         .into_iter()
         .collect();
+    let service_types: HashMap<String, i32> = state
+        .store
+        .list_app_settings()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let wxid = k.strip_prefix("official-service-type:")?;
+            let st = v.trim().parse::<i32>().ok()?;
+            Some((wxid.to_string(), st))
+        })
+        .collect();
     let mut all: Vec<Value> = Vec::with_capacity(convs.len());
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
 
@@ -508,7 +520,13 @@ pub(crate) async fn handle_v6_contacts(
             "enterprise"
         } else {
             match bridge_core::is_official_verify_flag(vf) {
-                Some(true) => "official",
+                Some(true) => {
+                    if service_types.get(&c.wxid).copied() == Some(1) {
+                        "service"
+                    } else {
+                        "official"
+                    }
+                }
                 Some(false) => "person",
                 None => "unknown",
             }
@@ -523,10 +541,10 @@ pub(crate) async fn handle_v6_contacts(
         });
 
         if let Some(ref needle) = kw {
-            let matches = name.to_ascii_lowercase().contains(needle)
-                || nickname.to_ascii_lowercase().contains(needle)
+            let matches = bridge_core::matches_directory_query(&name, needle)
+                || bridge_core::matches_directory_query(&nickname, needle)
                 || c.wxid.to_ascii_lowercase().contains(needle)
-                || c.last_body.to_ascii_lowercase().contains(needle);
+                || c.last_body.to_lowercase().contains(needle);
             if !matches {
                 continue;
             }
@@ -537,8 +555,10 @@ pub(crate) async fn handle_v6_contacts(
         let kind_ok = match kind_filter {
             "all" | "" | "recent" => true,
             "group" | "groups" => is_group,
-            "contact" | "contacts" | "person" => category == "person",
+            "contact" | "contacts" => !is_group,
+            "person" => category == "person",
             "official" => category == "official",
+            "service" => category == "service",
             "enterprise" => category == "enterprise",
             other => category == other,
         };
@@ -546,15 +566,9 @@ pub(crate) async fn handle_v6_contacts(
             continue;
         }
 
-        let initial = name
-            .trim()
-            .chars()
-            .next()
-            .filter(char::is_ascii_alphabetic)
-            .map(|c| c.to_ascii_uppercase())
-            .unwrap_or('#');
+        let initial = bridge_core::contact_index_letter(&name);
         all.push(json!({
-            "indexLetter":initial,
+            "indexLetter": initial,
             "wxId": c.wxid,
             "name": name,
             "nickname": nickname,
@@ -572,8 +586,10 @@ pub(crate) async fn handle_v6_contacts(
     if q.order.as_deref() == Some("letter") {
         all.sort_by(|a, b| {
             let key = |v: &Value| {
+                let letter = v["indexLetter"].as_str().unwrap_or("#");
                 (
-                    v["indexLetter"] == "#",
+                    letter == "#",
+                    letter.to_string(),
                     v["name"].as_str().unwrap_or("").to_lowercase(),
                     v["wxId"].as_str().unwrap_or("").to_string(),
                 )
@@ -4162,9 +4178,21 @@ async fn handle_media(
     if q.id.is_empty() || q.id.contains('/') || q.id.contains('\\') || q.id.contains("..") {
         return (StatusCode::BAD_REQUEST, "invalid media id").into_response();
     }
-    let path = PathBuf::from("storage/webui-media").join(&q.id);
+    let Some(path) = resolve_media_file(&q.id) else {
+        return (StatusCode::NOT_FOUND, "media not found").into_response();
+    };
     match tokio::fs::read(&path).await {
-        Ok(bytes) => bytes.into_response(),
+        Ok(bytes) => {
+            let meta_name = read_media_meta(&state, &q.id)
+                .await
+                .and_then(|m| m.get("name").and_then(Value::as_str).map(String::from));
+            let (mime, _) = detect_mime_and_ext(&bytes, meta_name.as_deref());
+            let mut resp = bytes.into_response();
+            if let Ok(hv) = HeaderValue::from_str(mime) {
+                resp.headers_mut().insert(header::CONTENT_TYPE, hv);
+            }
+            resp
+        }
         Err(_) => (StatusCode::NOT_FOUND, "media not found").into_response(),
     }
 }
@@ -4654,7 +4682,11 @@ async fn build_automation_metadata(state: &WebUiState) -> Value {
                                 "id": m.sender_id.unwrap_or_else(|| "unknown".into()),
                                 "name": m.sender_name.unwrap_or_else(|| "成员".into()),
                             },
-                            "timestamp": m.timestamp * 1000,
+                            "timestamp": if m.timestamp > 100_000_000_000 {
+                                m.timestamp
+                            } else {
+                                m.timestamp.saturating_mul(1000)
+                            },
                             "self": m.direction == "outgoing",
                         }));
                     }

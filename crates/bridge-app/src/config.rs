@@ -50,6 +50,13 @@ pub struct AppConfig {
 
 use std::collections::BTreeMap;
 
+pub(crate) fn storage_root() -> std::path::PathBuf {
+    std::env::var_os("STORAGE_DIR")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("./storage"))
+}
+
 pub(crate) fn database_url() -> String {
     ["DATABASE_URL", "BOT_POSTGRES_DSN"]
         .iter()
@@ -199,12 +206,13 @@ impl AppConfig {
             "Invalid FORUM_TOPICS_MODE"
         );
 
+        let root = storage_root();
         let tg_legacy_user_session_dir = std::env::var("TG_LEGACY_USER_SESSION_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
             .or_else(|| {
-                let p = std::path::PathBuf::from("storage/tg-user-session");
+                let p = root.join("tg-user-session");
                 p.is_dir().then_some(p)
             });
         let tg_legacy_bot_session_dir = std::env::var("TG_LEGACY_BOT_SESSION_DIR")
@@ -212,7 +220,7 @@ impl AppConfig {
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
             .or_else(|| {
-                let p = std::path::PathBuf::from("storage/tg-session");
+                let p = root.join("tg-session");
                 p.is_dir().then_some(p)
             });
 

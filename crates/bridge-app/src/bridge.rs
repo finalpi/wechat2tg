@@ -74,6 +74,7 @@ pub struct Bridge {
     pub(crate) started_at: i64,
     archived: Mutex<HashSet<i64>>,
     archive_trigger: Arc<tokio::sync::Notify>,
+    archived_initialized: std::sync::atomic::AtomicBool,
 }
 
 fn auto_archived_state_path() -> std::path::PathBuf {
@@ -164,6 +165,7 @@ impl Bridge {
             started_at: Utc::now().timestamp(),
             archived: Mutex::new(load_auto_archived_state()),
             archive_trigger,
+            archived_initialized: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -179,7 +181,7 @@ impl Bridge {
             loaded.chat_id = self.cfg.tg_owner_id;
             loaded.bot_id = self.bot_id;
             set_bot_ui_emoji_enabled(loaded.bot_ui_emoji);
-            info!(
+            debug!(
                 bot_ui_emoji = loaded.bot_ui_emoji,
                 collapse_sender = loaded.collapse_consecutive_sender,
                 self_message = loaded.self_message,
@@ -224,7 +226,7 @@ impl Bridge {
         };
 
         if let Some(mut session) = candidate {
-            info!(wxid = %session.wxid, "found persisted/configured WeChat session, verifying via HeartBeat/AutoAuth");
+            debug!(wxid = %session.wxid, "found persisted/configured WeChat session, verifying via HeartBeat/AutoAuth");
             // Never call /Msg/Sync here so offline messages are not dropped before handlers start.
             let alive = match self.wx.heartbeat(&session.wxid).await {
                 Ok(resp) if resp.code == 0 && resp.success => true,
@@ -1058,7 +1060,7 @@ impl Bridge {
                     && reauth.code == 0
                     && reauth.success
                 {
-                    info!(wxid = %self_wxid, "recovered -13 session via TwiceAutoAuth, retrying image download");
+                    debug!(wxid = %self_wxid, "recovered -13 session via TwiceAutoAuth, retrying image download");
                     downloaded = self
                         .wx
                         .download_image(self_wxid, &msg.conversation_id, msg.msg_id, *length)
@@ -2508,17 +2510,26 @@ impl Bridge {
         if b.tg_topic_id.is_some() || !self.runtime_cfg.read().await.auto_archive {
             return;
         }
+        let initialized = self
+            .archived_initialized
+            .load(std::sync::atomic::Ordering::Relaxed);
         let was_archived = self.archived.lock().await.remove(&b.tg_chat_id);
-        if was_archived && let Some(user) = &self.user_mtproto {
+        if (was_archived || !initialized)
+            && let Some(user) = &self.user_mtproto
+        {
             match user.archive_chats(&[b.tg_chat_id], false).await {
                 Ok(()) => {
-                    let snapshot = self.archived.lock().await.clone();
-                    save_auto_archived_state(&snapshot);
-                    info!(chat_id = b.tg_chat_id, "auto-unarchived active Telegram chat");
+                    if was_archived {
+                        let snapshot = self.archived.lock().await.clone();
+                        save_auto_archived_state(&snapshot);
+                        info!(chat_id = b.tg_chat_id, "auto-unarchived active Telegram chat");
+                    }
                 }
                 Err(err) => {
-                    self.archived.lock().await.insert(b.tg_chat_id);
-                    warn!(chat_id = b.tg_chat_id, %err, "auto-unarchive failed");
+                    if was_archived {
+                        self.archived.lock().await.insert(b.tg_chat_id);
+                        warn!(chat_id = b.tg_chat_id, %err, "auto-unarchive failed");
+                    }
                 }
             }
         }
@@ -2534,8 +2545,10 @@ impl Bridge {
         if !user.is_authorized().await {
             return;
         }
-        let days = std::env::var("AUTO_ARCHIVE_DAYS")
+        let days = bridge_webui::v6_setting(self.store.as_ref(), "AUTO_ARCHIVE_DAYS")
+            .await
             .ok()
+            .flatten()
             .and_then(|s| s.parse::<i64>().ok())
             .filter(|n| (1..=36500).contains(n))
             .unwrap_or(7);
@@ -2628,6 +2641,8 @@ impl Bridge {
         }
         save_auto_archived_state(&tracked);
         *self.archived.lock().await = tracked;
+        self.archived_initialized
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Downloads the WeChat contact/room avatar (upgrading to `/0` full-res and fetching from
@@ -4045,11 +4060,55 @@ impl Bridge {
                     .await
             {
                 // Native WeChat quote/reply (type=57)
-                let refer_content = reply
-                    .text
-                    .as_deref()
-                    .or(reply.caption.as_deref())
-                    .unwrap_or("[消息]");
+                let refer_sender = if link.wx_sender_id.is_empty() {
+                    binding.wxid.as_str()
+                } else {
+                    link.wx_sender_id.as_str()
+                };
+                let refer_display_name = if binding.is_room && !link.wx_sender_id.is_empty() {
+                    if let Ok(Some(member)) = self
+                        .store
+                        .get_room_member(&binding.wxid, &link.wx_sender_id)
+                        .await
+                    {
+                        member.best_name().to_string()
+                    } else if let Ok(Some(contact)) =
+                        self.store.get_contact(&link.wx_sender_id).await
+                    {
+                        contact.display_name().to_string()
+                    } else {
+                        link.wx_sender_id.clone()
+                    }
+                } else if !link.wx_sender_id.is_empty()
+                    && let Ok(Some(contact)) = self.store.get_contact(&link.wx_sender_id).await
+                {
+                    contact.display_name().to_string()
+                } else {
+                    binding.title.clone()
+                };
+                let inbox_body = self
+                    .store
+                    .get_inbox_by_remote(&binding.wxid, &link.wx_msg_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|m| m.body)
+                    .filter(|b| !b.trim().is_empty());
+                let refer_content = inbox_body.unwrap_or_else(|| {
+                    let raw = reply
+                        .text
+                        .as_deref()
+                        .or(reply.caption.as_deref())
+                        .unwrap_or("[消息]");
+                    if binding.is_room {
+                        raw.strip_prefix(&format!("{refer_display_name}:\n"))
+                            .or_else(|| raw.strip_prefix(&format!("{refer_display_name}: ")))
+                            .unwrap_or(raw)
+                            .to_string()
+                    } else {
+                        raw.to_string()
+                    }
+                });
                 let out_text = format!("{other_prefix}{text}");
                 self.wx
                     .send_quote_reply(
@@ -4057,13 +4116,9 @@ impl Bridge {
                         &binding.wxid,
                         &out_text,
                         &link.wx_msg_id,
-                        if link.wx_sender_id.is_empty() {
-                            &binding.wxid
-                        } else {
-                            &link.wx_sender_id
-                        },
-                        &binding.title,
-                        refer_content,
+                        refer_sender,
+                        &refer_display_name,
+                        &refer_content,
                     )
                     .await
             } else if binding.is_room && text.contains('@') {
@@ -4098,6 +4153,13 @@ impl Bridge {
                 let out_text = format!("{other_prefix}{text}");
                 self.wx.send_text(&wxid, &binding.wxid, &out_text, "").await
             }
+        } else if let Some(contact) = &msg.contact {
+            let full_name = match contact.last_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(last) => format!("{} {}", contact.first_name, last),
+                None => contact.first_name.clone(),
+            };
+            let card_text = format!("[联系人] {}\n电话: {}", full_name.trim(), contact.phone_number);
+            self.wx.send_text(&wxid, &binding.wxid, &card_text, "").await
         } else if let Some(venue) = &msg.venue {
             self.wx
                 .share_location(
@@ -4240,6 +4302,67 @@ impl Bridge {
                 },
                 Err(e) => Err(e),
             }
+        } else if let Some(vnote) = &msg.video_note {
+            match self
+                .download_tg_media(
+                    msg.chat.id,
+                    msg.message_id,
+                    &vnote.file_id,
+                    vnote.file_size,
+                    "video_note.mp4",
+                )
+                .await
+            {
+                Ok((_, bytes)) => {
+                    attachment = self
+                        .cache_inbound_file(&bytes, "video_note.mp4", "video")
+                        .await;
+                    let thumb = self
+                        .media
+                        .extract_video_thumbnail_jpeg(&bytes)
+                        .await
+                        .unwrap_or_default();
+                    self.wx
+                        .send_video(&wxid, &binding.wxid, &bytes, &thumb, vnote.duration.max(1))
+                        .await
+                }
+                Err(e) => Err(e),
+            }
+        } else if let Some(audio) = &msg.audio
+            && let Some(size) = audio.file_size
+            && size > BOT_API_DOWNLOAD_SAFE_BYTES
+            && self.bot_mtproto.is_some()
+        {
+            let fallback = audio
+                .file_name
+                .clone()
+                .or_else(|| audio.title.as_ref().map(|t| format!("{t}.mp3")))
+                .unwrap_or_else(|| "audio.mp3".into());
+            self.send_tg_file(&wxid, &binding.wxid, &msg, &fallback, size)
+                .await
+        } else if let Some(audio) = &msg.audio {
+            let fallback = audio
+                .file_name
+                .clone()
+                .or_else(|| audio.title.as_ref().map(|t| format!("{t}.mp3")))
+                .unwrap_or_else(|| "audio.mp3".into());
+            match self
+                .download_tg_media(
+                    msg.chat.id,
+                    msg.message_id,
+                    &audio.file_id,
+                    audio.file_size,
+                    &fallback,
+                )
+                .await
+            {
+                Ok((resolved_name, bytes)) => {
+                    let fname = audio.file_name.as_deref().unwrap_or(&resolved_name);
+                    attachment = self.cache_inbound_file(&bytes, fname, "file").await;
+                    self.wx.send_file(&wxid, &binding.wxid, fname, bytes).await
+                }
+                Err(e) => Err(e),
+            }
         } else if let Some(doc) = &msg.document
             && let Some(size) = doc.file_size
             && size > BOT_API_DOWNLOAD_SAFE_BYTES
@@ -4276,13 +4399,13 @@ impl Bridge {
             return;
         };
 
-        let kind = if msg.text.is_some() {
+        let kind = if msg.text.is_some() || msg.contact.is_some() {
             "text"
         } else if msg.photo.is_some() {
             "image"
         } else if msg.voice.is_some() {
             "voice"
-        } else if msg.video.is_some() {
+        } else if msg.video.is_some() || msg.video_note.is_some() {
             "video"
         } else if msg.location.is_some() || msg.venue.is_some() {
             "location"
@@ -6864,12 +6987,25 @@ async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn BridgeStore>,
             break;
         }
         for chunk in ids.chunks(20) {
-            if let Ok((contacts, rooms)) = wx.get_contact_details(wxid, chunk).await {
-                for c in contacts {
-                    let _ = store.upsert_contact(&c).await;
-                }
-                for r in rooms {
-                    let _ = store.upsert_room(&r).await;
+            if let Ok((contacts, rooms, official_exts)) =
+                wx.get_contact_details_with_ext(wxid, chunk).await
+            {
+                let _ = store.upsert_contacts_batch(&contacts).await;
+                let _ = store.upsert_rooms_batch(&rooms).await;
+                for (official_wxid, ext) in official_exts {
+                    if let Some(st) = ext.service_type {
+                        let _ = store
+                            .set_app_setting(
+                                &format!("official-service-type:{official_wxid}"),
+                                &st.to_string(),
+                            )
+                            .await;
+                    }
+                    if let Some(menu) = ext.menu_json {
+                        let _ = store
+                            .set_app_setting(&format!("official-menu:{official_wxid}"), &menu)
+                            .await;
+                    }
                 }
             }
         }
@@ -6910,7 +7046,7 @@ async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn BridgeStore>,
             }
         }
     }
-    info!(%wxid, "contact/room/member directory sync finished");
+    debug!(%wxid, "contact/room/member directory sync finished");
 }
 
 /// Resolves direct `@所有人` / `@all` / `@成员名` mentions in outgoing room text into
@@ -7267,12 +7403,16 @@ fn synthetic_tg_message(message_id: i32, chat_id: i64) -> TgMessage {
         caption_entities: None,
         photo: None,
         voice: None,
+        audio: None,
         video: None,
+        video_note: None,
         animation: None,
         sticker: None,
         document: None,
         location: None,
         venue: None,
+        contact: None,
+        media_group_id: None,
         reply_to_message: None,
     }
 }

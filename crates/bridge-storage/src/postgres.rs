@@ -172,14 +172,17 @@ impl PostgresStore {
     }
 
     pub async fn connect(url: &str) -> Result<Self> {
+        // Default 4 pooled sessions + 1 dedicated advisory-lock consumer session = 5 total,
+        // fitting cleanly inside a standard `pool_size = 5` PgBouncer session pool without
+        // triggering PgBouncer's 5s `reserve_pool_timeout`.
         let max_conns: u32 = std::env::var("PG_MAX_CONNECTIONS")
             .ok()
             .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(5)
+            .unwrap_or(4)
             .clamp(1, 50);
         let pool = PgPoolOptions::new()
             .max_connections(max_conns)
-            .idle_timeout(Some(std::time::Duration::from_secs(60)))
+            .idle_timeout(Some(std::time::Duration::from_secs(30)))
             .connect(url)
             .await?;
         for stmt in SCHEMA_SQL.split(';') {
@@ -220,10 +223,33 @@ impl PostgresStore {
         .await?;
         tx.commit().await?;
         durable::migrate(&pool).await?;
-        Ok(Self {
+        let store = Self {
             pool,
             consumer: tokio::sync::Mutex::new(None),
-        })
+        };
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,name TEXT,kind TEXT,mime TEXT,size BIGINT,digest TEXT)",
+        )
+        .execute(&store.pool)
+        .await?;
+        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_media_legacy_id ON media(id)")
+            .execute(&store.pool)
+            .await?;
+        if store.table_exists("moments_contacts").await? {
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_moments_contacts_scope_enabled ON moments_contacts(scope, enabled, target)",
+            )
+            .execute(&store.pool)
+            .await?;
+        }
+        if store.table_exists("moments_posts").await? {
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_moments_posts_scope_target ON moments_posts(scope, target)",
+            )
+            .execute(&store.pool)
+            .await?;
+        }
+        Ok(store)
     }
 
     async fn table_exists(&self, table: &str) -> Result<bool> {
@@ -353,6 +379,44 @@ impl BridgeStore for PostgresStore {
         Ok(())
     }
 
+    async fn upsert_contacts_batch(&self, contacts: &[Contact]) -> Result<()> {
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for chunk in contacts.chunks(100) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(
+                "INSERT INTO wechat2tg_rs.contacts (wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at) ",
+            );
+            qb.push_values(chunk, |mut b, c| {
+                b.push_bind(&c.wxid)
+                    .push_bind(&c.nickname)
+                    .push_bind(&c.remark)
+                    .push_bind(&c.alias)
+                    .push_bind(&c.avatar_url)
+                    .push_bind(c.verify_flag)
+                    .push_bind(c.kind.as_str())
+                    .push_bind(c.updated_at);
+            });
+            qb.push(
+                " ON CONFLICT (wxid) DO UPDATE SET
+                    nickname = CASE WHEN EXCLUDED.nickname <> '' THEN EXCLUDED.nickname ELSE contacts.nickname END,
+                    remark = CASE WHEN EXCLUDED.remark <> '' THEN EXCLUDED.remark ELSE contacts.remark END,
+                    alias = CASE WHEN EXCLUDED.alias <> '' THEN EXCLUDED.alias ELSE contacts.alias END,
+                    avatar_url = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE contacts.avatar_url END,
+                    verify_flag = COALESCE(EXCLUDED.verify_flag, contacts.verify_flag),
+                    kind = CASE
+                        WHEN EXCLUDED.verify_flag IS NOT NULL OR EXCLUDED.kind IN ('enterprise', 'room') THEN EXCLUDED.kind
+                        ELSE contacts.kind
+                    END,
+                    updated_at = EXCLUDED.updated_at",
+            );
+            qb.build().execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn get_contact(&self, wxid: &str) -> Result<Option<Contact>> {
         let row = sqlx::query(
             "SELECT wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at FROM wechat2tg_rs.contacts WHERE wxid = $1",
@@ -373,40 +437,62 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn list_contacts(&self, query: Option<&str>, limit: i64) -> Result<Vec<Contact>> {
-        let rows = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-            let pat = format!("%{}%", q.trim());
-            sqlx::query(
+        let map_contact = |r: sqlx::postgres::PgRow| Contact {
+            wxid: r.get("wxid"),
+            nickname: r.get("nickname"),
+            remark: r.get("remark"),
+            alias: r.get("alias"),
+            avatar_url: r.get("avatar_url"),
+            verify_flag: r.get("verify_flag"),
+            kind: ContactKind::parse(r.get::<String, _>("kind").as_str()),
+            updated_at: r.get("updated_at"),
+        };
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{}%", escape_like(q));
+            let rows = sqlx::query(
                 "SELECT wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at
                  FROM wechat2tg_rs.contacts
-                 WHERE wxid ILIKE $1 OR nickname ILIKE $1 OR remark ILIKE $1 OR alias ILIKE $1
+                 WHERE wxid ILIKE $1 ESCAPE '\\' OR nickname ILIKE $1 ESCAPE '\\'
+                    OR remark ILIKE $1 ESCAPE '\\' OR alias ILIKE $1 ESCAPE '\\'
                  ORDER BY updated_at DESC LIMIT $2",
             )
             .bind(&pat)
             .bind(limit)
             .fetch_all(&self.pool)
-            .await?
+            .await?;
+            let mut out: Vec<Contact> = rows.into_iter().map(map_contact).collect();
+            if (out.len() as i64) < limit && q.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                let seen: std::collections::HashSet<String> =
+                    out.iter().map(|c| c.wxid.clone()).collect();
+                let all_rows = sqlx::query(
+                    "SELECT wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at
+                     FROM wechat2tg_rs.contacts ORDER BY updated_at DESC LIMIT 20000",
+                )
+                .fetch_all(&self.pool)
+                .await?;
+                for c in all_rows.into_iter().map(map_contact) {
+                    if !seen.contains(&c.wxid)
+                        && (bridge_core::matches_directory_query(&c.remark, q)
+                            || bridge_core::matches_directory_query(&c.nickname, q))
+                    {
+                        out.push(c);
+                        if (out.len() as i64) >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(out)
         } else {
-            sqlx::query(
+            let rows = sqlx::query(
                 "SELECT wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at
                  FROM wechat2tg_rs.contacts ORDER BY updated_at DESC LIMIT $1",
             )
             .bind(limit)
             .fetch_all(&self.pool)
-            .await?
-        };
-        Ok(rows
-            .into_iter()
-            .map(|r| Contact {
-                wxid: r.get("wxid"),
-                nickname: r.get("nickname"),
-                remark: r.get("remark"),
-                alias: r.get("alias"),
-                avatar_url: r.get("avatar_url"),
-                verify_flag: r.get("verify_flag"),
-                kind: ContactKind::parse(r.get::<String, _>("kind").as_str()),
-                updated_at: r.get("updated_at"),
-            })
-            .collect())
+            .await?;
+            Ok(rows.into_iter().map(map_contact).collect())
+        }
     }
 
     async fn upsert_room(&self, room: &Room) -> Result<()> {
@@ -431,6 +517,37 @@ impl BridgeStore for PostgresStore {
         Ok(())
     }
 
+    async fn upsert_rooms_batch(&self, rooms: &[Room]) -> Result<()> {
+        if rooms.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for chunk in rooms.chunks(100) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(
+                "INSERT INTO wechat2tg_rs.rooms (chatroom_id, name, remark, avatar_url, member_count, updated_at) ",
+            );
+            qb.push_values(chunk, |mut b, r| {
+                b.push_bind(&r.chatroom_id)
+                    .push_bind(&r.name)
+                    .push_bind(&r.remark)
+                    .push_bind(&r.avatar_url)
+                    .push_bind(r.member_count)
+                    .push_bind(r.updated_at);
+            });
+            qb.push(
+                " ON CONFLICT (chatroom_id) DO UPDATE SET
+                    name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE rooms.name END,
+                    remark = CASE WHEN EXCLUDED.remark <> '' THEN EXCLUDED.remark ELSE rooms.remark END,
+                    avatar_url = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE rooms.avatar_url END,
+                    member_count = CASE WHEN EXCLUDED.member_count > 0 THEN EXCLUDED.member_count ELSE rooms.member_count END,
+                    updated_at = EXCLUDED.updated_at",
+            );
+            qb.build().execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn get_room(&self, chatroom_id: &str) -> Result<Option<Room>> {
         let row = sqlx::query(
             "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at FROM wechat2tg_rs.rooms WHERE chatroom_id = $1",
@@ -449,55 +566,82 @@ impl BridgeStore for PostgresStore {
     }
 
     async fn list_rooms(&self, query: Option<&str>, limit: i64) -> Result<Vec<Room>> {
-        let rows = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-            let pat = format!("%{}%", q.trim());
-            sqlx::query(
+        let map_room = |r: sqlx::postgres::PgRow| Room {
+            chatroom_id: r.get("chatroom_id"),
+            name: r.get("name"),
+            remark: r.get("remark"),
+            avatar_url: r.get("avatar_url"),
+            member_count: r.get("member_count"),
+            updated_at: r.get("updated_at"),
+        };
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{}%", escape_like(q));
+            let rows = sqlx::query(
                 "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at
-                 FROM wechat2tg_rs.rooms WHERE chatroom_id ILIKE $1 OR name ILIKE $1 OR remark ILIKE $1
+                 FROM wechat2tg_rs.rooms
+                 WHERE chatroom_id ILIKE $1 ESCAPE '\\' OR name ILIKE $1 ESCAPE '\\' OR remark ILIKE $1 ESCAPE '\\'
                  ORDER BY updated_at DESC LIMIT $2",
             )
             .bind(&pat)
             .bind(limit)
             .fetch_all(&self.pool)
-            .await?
+            .await?;
+            let mut out: Vec<Room> = rows.into_iter().map(map_room).collect();
+            if (out.len() as i64) < limit && q.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                let seen: std::collections::HashSet<String> =
+                    out.iter().map(|r| r.chatroom_id.clone()).collect();
+                let all_rows = sqlx::query(
+                    "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at
+                     FROM wechat2tg_rs.rooms ORDER BY updated_at DESC LIMIT 20000",
+                )
+                .fetch_all(&self.pool)
+                .await?;
+                for r in all_rows.into_iter().map(map_room) {
+                    if !seen.contains(&r.chatroom_id)
+                        && (bridge_core::matches_directory_query(&r.remark, q)
+                            || bridge_core::matches_directory_query(&r.name, q))
+                    {
+                        out.push(r);
+                        if (out.len() as i64) >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(out)
         } else {
-            sqlx::query(
+            let rows = sqlx::query(
                 "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at
                  FROM wechat2tg_rs.rooms ORDER BY updated_at DESC LIMIT $1",
             )
             .bind(limit)
             .fetch_all(&self.pool)
-            .await?
-        };
-        Ok(rows
-            .into_iter()
-            .map(|r| Room {
-                chatroom_id: r.get("chatroom_id"),
-                name: r.get("name"),
-                remark: r.get("remark"),
-                avatar_url: r.get("avatar_url"),
-                member_count: r.get("member_count"),
-                updated_at: r.get("updated_at"),
-            })
-            .collect())
+            .await?;
+            Ok(rows.into_iter().map(map_room).collect())
+        }
     }
 
     async fn upsert_room_members(&self, members: &[RoomMember]) -> Result<()> {
+        if members.is_empty() {
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await?;
-        for m in members {
-            sqlx::query(
-                "INSERT INTO wechat2tg_rs.room_members (chatroom_id, wxid, nickname, display_name)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (chatroom_id, wxid) DO UPDATE SET
+        for chunk in members.chunks(100) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(
+                "INSERT INTO wechat2tg_rs.room_members (chatroom_id, wxid, nickname, display_name) ",
+            );
+            qb.push_values(chunk, |mut b, m| {
+                b.push_bind(&m.chatroom_id)
+                    .push_bind(&m.wxid)
+                    .push_bind(&m.nickname)
+                    .push_bind(&m.display_name);
+            });
+            qb.push(
+                " ON CONFLICT (chatroom_id, wxid) DO UPDATE SET
                     nickname = EXCLUDED.nickname,
                     display_name = EXCLUDED.display_name",
-            )
-            .bind(&m.chatroom_id)
-            .bind(&m.wxid)
-            .bind(&m.nickname)
-            .bind(&m.display_name)
-            .execute(&mut *tx)
-            .await?;
+            );
+            qb.build().execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -622,15 +766,18 @@ impl BridgeStore for PostgresStore {
         size: i64,
         digest: &str,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,name TEXT,kind TEXT,mime TEXT,size BIGINT,digest TEXT)").execute(&mut *tx).await?;
-        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_media_legacy_id ON media(id)")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT INTO media(id,name,kind,mime,size,digest) VALUES ($1,$2,$3,$4,$5,$6)
-            ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,mime=excluded.mime,size=excluded.size,digest=excluded.digest")
-            .bind(id).bind(name).bind(kind).bind(mime).bind(size).bind(digest).execute(&mut *tx).await?;
-        tx.commit().await?;
+        sqlx::query(
+            "INSERT INTO media(id,name,kind,mime,size,digest) VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,mime=excluded.mime,size=excluded.size,digest=excluded.digest",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(kind)
+        .bind(mime)
+        .bind(size)
+        .bind(digest)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
     async fn get_legacy_media(&self, id: &str) -> Result<Option<serde_json::Value>> {
@@ -1374,6 +1521,10 @@ impl BridgeStore for PostgresStore {
 
     async fn prune_history(&self, before_ts: i64) -> Result<u64> {
         durable::prune(&self.pool, before_ts).await
+    }
+
+    async fn referenced_attachment_ids(&self) -> Result<std::collections::HashSet<String>> {
+        durable::referenced_attachments(&self.pool).await
     }
 
     async fn get_unsynced_counts(&self) -> Result<Vec<(String, i64)>> {

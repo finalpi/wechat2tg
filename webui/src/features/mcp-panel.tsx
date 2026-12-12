@@ -1,6 +1,7 @@
 import {useEffect, useState} from 'react'
 import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'
+import {Textarea} from '@/components/ui/textarea'
 import {Label} from '@/components/ui/label'
 import {Switch} from '@/components/ui/switch'
 import {Card, CardContent, CardDescription, CardHeader, CardTitle} from '@/components/ui/card'
@@ -9,13 +10,13 @@ import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Spinner} from '@/components/ui/spinner'
 import {api, type McpMetadata} from '@/lib/api'
 
-function TokenRow({role, configured, envOverride, onAction}: {
-  role: 'read' | 'write'
+function TokenRow({scope, configured, envOverride, onAction}: {
+  scope: 'read' | 'write'
   configured: boolean
   envOverride?: boolean
   onAction: (action: 'reveal' | 'rotate') => void
 }) {
-  const label = role === 'write' ? '读写 Token' : '只读 Token'
+  const label = scope === 'write' ? '读写 Token' : '只读 Token'
   return (
     <div className="flex items-center justify-between rounded-xl border border-border/70 bg-background/45 p-3">
       <div className="flex items-center gap-2">
@@ -126,8 +127,8 @@ export function McpPanel({token}: {token: string}) {
           <Input value={scriptPath} onChange={e => setScriptPath(e.target.value)} />
         </div>
 
-        <TokenRow role="write" configured={meta.writeConfigured} envOverride={meta.envOverridden?.includes('MCP_TOKEN')} onAction={action => tokenAction('write', action)} />
-        <TokenRow role="read" configured={meta.readConfigured} envOverride={meta.envOverridden?.includes('MCP_READ_TOKEN')} onAction={action => tokenAction('read', action)} />
+        <TokenRow scope="write" configured={meta.writeConfigured} envOverride={meta.envOverridden?.includes('MCP_TOKEN')} onAction={action => tokenAction('write', action)} />
+        <TokenRow scope="read" configured={meta.readConfigured} envOverride={meta.envOverridden?.includes('MCP_READ_TOKEN')} onAction={action => tokenAction('read', action)} />
 
         {revealed && (
           <Alert>
@@ -136,6 +137,54 @@ export function McpPanel({token}: {token: string}) {
             </AlertDescription>
           </Alert>
         )}
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <Label>客户端配置示例（Claude Desktop / Cursor）</Label>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                const resolvedUrl = endpoint.trim() || `${window.location.origin}/mcp`
+                const tokenPlaceholder = revealed?.token || '<粘贴上方读写或只读 Token>'
+                const snippet = JSON.stringify({
+                  mcpServers: {
+                    wechat2tg: {
+                      command: 'node',
+                      args: [scriptPath.trim() || '/absolute/path/to/wechat2tg/scripts/wechat-mcp.cjs'],
+                      env: {
+                        WECHAT_MCP_URL: resolvedUrl,
+                        WECHAT_MCP_TOKEN: tokenPlaceholder,
+                      },
+                    },
+                  },
+                }, null, 2)
+                void navigator.clipboard?.writeText(snippet).then(
+                  () => setToast('已复制 MCP 客户端配置 JSON。'),
+                  () => setError('复制失败，请手动复制下方配置。'),
+                )
+              }}
+            >
+              复制 JSON
+            </Button>
+          </div>
+          <Textarea
+            readOnly
+            aria-label="MCP 客户端配置 JSON"
+            className="min-h-40 font-mono text-xs"
+            value={JSON.stringify({
+              mcpServers: {
+                wechat2tg: {
+                  command: 'node',
+                  args: [scriptPath.trim() || '/absolute/path/to/wechat2tg/scripts/wechat-mcp.cjs'],
+                  env: {
+                    WECHAT_MCP_URL: endpoint.trim() || `${window.location.origin}/mcp`,
+                    WECHAT_MCP_TOKEN: revealed?.token || '<粘贴上方读写或只读 Token>',
+                  },
+                },
+              },
+            }, null, 2)}
+          />
+        </div>
         {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
         {toast && <p className="text-sm text-muted-foreground">{toast}</p>}
 

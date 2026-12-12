@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "scripts": {
     "dev": "vite --config vite.config.ts",
-    "build": "tsc -p tsconfig.json && vite build --config vite.config.ts"
+    "build": "tsc -p tsconfig.json && vite build --config vite.config.ts && node scripts/pwa-build.mjs"
   },
   "dependencies": {
     "@radix-ui/react-collapsible": "^1.2.1",

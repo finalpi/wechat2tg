@@ -1,4 +1,5 @@
 pub mod cards;
+pub mod directory;
 pub mod html;
 pub mod model;
 pub mod streak;
@@ -6,6 +7,9 @@ pub mod wechat_emoji;
 pub mod xml;
 
 pub use cards::*;
+pub use directory::{
+    ParsedOfficialExt, contact_index_letter, matches_directory_query, parse_official_external_info,
+};
 pub use html::{
     RenderedRecord, RichTableRow, build_rich_status_card_html, build_rich_table_card_html,
     escape_html, format_quote_html, html_to_rich_html, render_record_compat_html,

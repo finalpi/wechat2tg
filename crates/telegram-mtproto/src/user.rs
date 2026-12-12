@@ -623,7 +623,7 @@ impl UserMtprotoClient {
 
         match result {
             Ok(updates) => {
-                info!(chat_id, bytes = size, "updated Telegram group avatar");
+                debug!(chat_id, bytes = size, "updated Telegram group avatar");
                 Ok(extract_service_notice_ids(&updates))
             }
             Err(err) => {
@@ -772,7 +772,7 @@ impl UserMtprotoClient {
                     .await
                 {
                     Ok(_) => {
-                        info!(folder = %folder_title, "placed bound group in Telegram folder");
+                        debug!(folder = %folder_title, "placed bound group in Telegram folder");
                         return Ok(());
                     }
                     Err(err)

@@ -410,8 +410,25 @@ pub(super) async fn prune(pool: &Pool<DB>, before_ts: i64) -> Result<u64> {
     ] {
         count+=sqlx::query(&sql(stmt)).bind(before_ts).execute(&mut *tx).await?.rows_affected();
     }
+    count += sqlx::query(
+        "DELETE FROM media WHERE NOT EXISTS (SELECT 1 FROM inbox WHERE inbox.attachmentid = media.id)",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     tx.commit().await?;
     Ok(count)
+}
+
+pub(super) async fn referenced_attachments(
+    pool: &Pool<DB>,
+) -> Result<std::collections::HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT attachmentid FROM inbox WHERE attachmentid IS NOT NULL AND attachmentid <> ''",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
 }
 
 async fn sync_status(tx: &mut Tx<'_>, id: i64, status: &str) -> Result<()> {

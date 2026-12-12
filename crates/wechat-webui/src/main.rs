@@ -15,10 +15,18 @@ use wechat_pad::WechatPadClient;
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
+    let base = std::env::var("RUST_LOG")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "info".into());
+    let spec = if matches!(base.to_ascii_lowercase().as_str(), "debug" | "trace") {
+        base
+    } else {
+        format!("{base},sqlx::query=warn,grammers_session=warn")
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn")),
-        )
+        .with_env_filter(EnvFilter::try_new(&spec).unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
     let database_url = std::env::var("DATABASE_URL")

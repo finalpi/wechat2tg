@@ -266,7 +266,30 @@ impl SqliteStore {
         if let Some(source) = source {
             split::import(&pool, &source).await?;
         }
-        Ok(Self { pool })
+        let store = Self { pool };
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,name TEXT,kind TEXT,mime TEXT,size BIGINT,digest TEXT)",
+        )
+        .execute(&store.pool)
+        .await?;
+        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_media_legacy_id ON media(id)")
+            .execute(&store.pool)
+            .await?;
+        if store.table_exists("moments_contacts").await? {
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_moments_contacts_scope_enabled ON moments_contacts(scope, enabled, target)",
+            )
+            .execute(&store.pool)
+            .await?;
+        }
+        if store.table_exists("moments_posts").await? {
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_moments_posts_scope_target ON moments_posts(scope, target)",
+            )
+            .execute(&store.pool)
+            .await?;
+        }
+        Ok(store)
     }
 }
 
@@ -347,6 +370,44 @@ impl BridgeStore for SqliteStore {
         Ok(())
     }
 
+    async fn upsert_contacts_batch(&self, contacts: &[Contact]) -> Result<()> {
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for chunk in contacts.chunks(100) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                "INSERT INTO contacts (wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at) ",
+            );
+            qb.push_values(chunk, |mut b, c| {
+                b.push_bind(&c.wxid)
+                    .push_bind(&c.nickname)
+                    .push_bind(&c.remark)
+                    .push_bind(&c.alias)
+                    .push_bind(&c.avatar_url)
+                    .push_bind(c.verify_flag)
+                    .push_bind(c.kind.as_str())
+                    .push_bind(c.updated_at);
+            });
+            qb.push(
+                " ON CONFLICT(wxid) DO UPDATE SET
+                    nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE contacts.nickname END,
+                    remark = CASE WHEN excluded.remark != '' THEN excluded.remark ELSE contacts.remark END,
+                    alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE contacts.alias END,
+                    avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE contacts.avatar_url END,
+                    verify_flag = COALESCE(excluded.verify_flag, contacts.verify_flag),
+                    kind = CASE
+                        WHEN excluded.verify_flag IS NOT NULL OR excluded.kind IN ('enterprise', 'room') THEN excluded.kind
+                        ELSE contacts.kind
+                    END,
+                    updated_at = excluded.updated_at",
+            );
+            qb.build().execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn backfill_contact_verify_flags(&self, flags: &[(String, i32)]) -> Result<usize> {
         if flags.is_empty() {
             return Ok(0);
@@ -396,12 +457,23 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn list_contacts(&self, query: Option<&str>, limit: i64) -> Result<Vec<Contact>> {
-        let rows = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-            let pat = format!("%{}%", q.trim());
-            sqlx::query(
+        let map_contact = |r: sqlx::sqlite::SqliteRow| Contact {
+            wxid: r.get("wxid"),
+            nickname: r.get("nickname"),
+            remark: r.get("remark"),
+            alias: r.get("alias"),
+            avatar_url: r.get("avatar_url"),
+            verify_flag: r.get("verify_flag"),
+            kind: ContactKind::parse(r.get::<String, _>("kind").as_str()),
+            updated_at: r.get("updated_at"),
+        };
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{}%", escape_like(q));
+            let rows = sqlx::query(
                 "SELECT wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at
                  FROM contacts
-                 WHERE wxid LIKE ? OR nickname LIKE ? OR remark LIKE ? OR alias LIKE ?
+                 WHERE wxid LIKE ? ESCAPE '\\' OR nickname LIKE ? ESCAPE '\\'
+                    OR remark LIKE ? ESCAPE '\\' OR alias LIKE ? ESCAPE '\\'
                  ORDER BY updated_at DESC LIMIT ?",
             )
             .bind(&pat)
@@ -410,29 +482,40 @@ impl BridgeStore for SqliteStore {
             .bind(&pat)
             .bind(limit)
             .fetch_all(&self.pool)
-            .await?
+            .await?;
+            let mut out: Vec<Contact> = rows.into_iter().map(map_contact).collect();
+            if (out.len() as i64) < limit && q.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                let seen: std::collections::HashSet<String> =
+                    out.iter().map(|c| c.wxid.clone()).collect();
+                let all_rows = sqlx::query(
+                    "SELECT wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at
+                     FROM contacts ORDER BY updated_at DESC LIMIT 20000",
+                )
+                .fetch_all(&self.pool)
+                .await?;
+                for c in all_rows.into_iter().map(map_contact) {
+                    if !seen.contains(&c.wxid)
+                        && (bridge_core::matches_directory_query(&c.remark, q)
+                            || bridge_core::matches_directory_query(&c.nickname, q))
+                    {
+                        out.push(c);
+                        if (out.len() as i64) >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(out)
         } else {
-            sqlx::query(
+            let rows = sqlx::query(
                 "SELECT wxid, nickname, remark, alias, avatar_url, verify_flag, kind, updated_at
                  FROM contacts ORDER BY updated_at DESC LIMIT ?",
             )
             .bind(limit)
             .fetch_all(&self.pool)
-            .await?
-        };
-        Ok(rows
-            .into_iter()
-            .map(|r| Contact {
-                wxid: r.get("wxid"),
-                nickname: r.get("nickname"),
-                remark: r.get("remark"),
-                alias: r.get("alias"),
-                avatar_url: r.get("avatar_url"),
-                verify_flag: r.get("verify_flag"),
-                kind: ContactKind::parse(r.get::<String, _>("kind").as_str()),
-                updated_at: r.get("updated_at"),
-            })
-            .collect())
+            .await?;
+            Ok(rows.into_iter().map(map_contact).collect())
+        }
     }
 
     async fn upsert_room(&self, room: &Room) -> Result<()> {
@@ -457,6 +540,37 @@ impl BridgeStore for SqliteStore {
         Ok(())
     }
 
+    async fn upsert_rooms_batch(&self, rooms: &[Room]) -> Result<()> {
+        if rooms.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for chunk in rooms.chunks(100) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                "INSERT INTO rooms (chatroom_id, name, remark, avatar_url, member_count, updated_at) ",
+            );
+            qb.push_values(chunk, |mut b, r| {
+                b.push_bind(&r.chatroom_id)
+                    .push_bind(&r.name)
+                    .push_bind(&r.remark)
+                    .push_bind(&r.avatar_url)
+                    .push_bind(r.member_count)
+                    .push_bind(r.updated_at);
+            });
+            qb.push(
+                " ON CONFLICT(chatroom_id) DO UPDATE SET
+                    name = CASE WHEN excluded.name != '' THEN excluded.name ELSE rooms.name END,
+                    remark = CASE WHEN excluded.remark != '' THEN excluded.remark ELSE rooms.remark END,
+                    avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE rooms.avatar_url END,
+                    member_count = CASE WHEN excluded.member_count > 0 THEN excluded.member_count ELSE rooms.member_count END,
+                    updated_at = excluded.updated_at",
+            );
+            qb.build().execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn get_room(&self, chatroom_id: &str) -> Result<Option<Room>> {
         let row = sqlx::query(
             "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at FROM rooms WHERE chatroom_id = ?",
@@ -475,11 +589,20 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn list_rooms(&self, query: Option<&str>, limit: i64) -> Result<Vec<Room>> {
-        let rows = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-            let pat = format!("%{}%", q.trim());
-            sqlx::query(
+        let map_room = |r: sqlx::sqlite::SqliteRow| Room {
+            chatroom_id: r.get("chatroom_id"),
+            name: r.get("name"),
+            remark: r.get("remark"),
+            avatar_url: r.get("avatar_url"),
+            member_count: r.get("member_count"),
+            updated_at: r.get("updated_at"),
+        };
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{}%", escape_like(q));
+            let rows = sqlx::query(
                 "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at
-                 FROM rooms WHERE chatroom_id LIKE ? OR name LIKE ? OR remark LIKE ?
+                 FROM rooms
+                 WHERE chatroom_id LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\' OR remark LIKE ? ESCAPE '\\'
                  ORDER BY updated_at DESC LIMIT ?",
             )
             .bind(&pat)
@@ -487,45 +610,63 @@ impl BridgeStore for SqliteStore {
             .bind(&pat)
             .bind(limit)
             .fetch_all(&self.pool)
-            .await?
+            .await?;
+            let mut out: Vec<Room> = rows.into_iter().map(map_room).collect();
+            if (out.len() as i64) < limit && q.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                let seen: std::collections::HashSet<String> =
+                    out.iter().map(|r| r.chatroom_id.clone()).collect();
+                let all_rows = sqlx::query(
+                    "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at
+                     FROM rooms ORDER BY updated_at DESC LIMIT 20000",
+                )
+                .fetch_all(&self.pool)
+                .await?;
+                for r in all_rows.into_iter().map(map_room) {
+                    if !seen.contains(&r.chatroom_id)
+                        && (bridge_core::matches_directory_query(&r.remark, q)
+                            || bridge_core::matches_directory_query(&r.name, q))
+                    {
+                        out.push(r);
+                        if (out.len() as i64) >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(out)
         } else {
-            sqlx::query(
+            let rows = sqlx::query(
                 "SELECT chatroom_id, name, remark, avatar_url, member_count, updated_at
                  FROM rooms ORDER BY updated_at DESC LIMIT ?",
             )
             .bind(limit)
             .fetch_all(&self.pool)
-            .await?
-        };
-        Ok(rows
-            .into_iter()
-            .map(|r| Room {
-                chatroom_id: r.get("chatroom_id"),
-                name: r.get("name"),
-                remark: r.get("remark"),
-                avatar_url: r.get("avatar_url"),
-                member_count: r.get("member_count"),
-                updated_at: r.get("updated_at"),
-            })
-            .collect())
+            .await?;
+            Ok(rows.into_iter().map(map_room).collect())
+        }
     }
 
     async fn upsert_room_members(&self, members: &[RoomMember]) -> Result<()> {
+        if members.is_empty() {
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await?;
-        for m in members {
-            sqlx::query(
-                "INSERT INTO room_members (chatroom_id, wxid, nickname, display_name)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT(chatroom_id, wxid) DO UPDATE SET
+        for chunk in members.chunks(100) {
+            let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+                "INSERT INTO room_members (chatroom_id, wxid, nickname, display_name) ",
+            );
+            qb.push_values(chunk, |mut b, m| {
+                b.push_bind(&m.chatroom_id)
+                    .push_bind(&m.wxid)
+                    .push_bind(&m.nickname)
+                    .push_bind(&m.display_name);
+            });
+            qb.push(
+                " ON CONFLICT(chatroom_id, wxid) DO UPDATE SET
                     nickname = excluded.nickname,
                     display_name = excluded.display_name",
-            )
-            .bind(&m.chatroom_id)
-            .bind(&m.wxid)
-            .bind(&m.nickname)
-            .bind(&m.display_name)
-            .execute(&mut *tx)
-            .await?;
+            );
+            qb.build().execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -650,15 +791,18 @@ impl BridgeStore for SqliteStore {
         size: i64,
         digest: &str,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,name TEXT,kind TEXT,mime TEXT,size BIGINT,digest TEXT)").execute(&mut *tx).await?;
-        sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_media_legacy_id ON media(id)")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT INTO media(id,name,kind,mime,size,digest) VALUES ($1,$2,$3,$4,$5,$6)
-            ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,mime=excluded.mime,size=excluded.size,digest=excluded.digest")
-            .bind(id).bind(name).bind(kind).bind(mime).bind(size).bind(digest).execute(&mut *tx).await?;
-        tx.commit().await?;
+        sqlx::query(
+            "INSERT INTO media(id,name,kind,mime,size,digest) VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,mime=excluded.mime,size=excluded.size,digest=excluded.digest",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(kind)
+        .bind(mime)
+        .bind(size)
+        .bind(digest)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
     async fn get_legacy_media(&self, id: &str) -> Result<Option<serde_json::Value>> {
@@ -1274,6 +1418,10 @@ impl BridgeStore for SqliteStore {
 
     async fn prune_history(&self, before_ts: i64) -> Result<u64> {
         durable::prune(&self.pool, before_ts).await
+    }
+
+    async fn referenced_attachment_ids(&self) -> Result<std::collections::HashSet<String>> {
+        durable::referenced_attachments(&self.pool).await
     }
 
     async fn get_unsynced_counts(&self) -> Result<Vec<(String, i64)>> {

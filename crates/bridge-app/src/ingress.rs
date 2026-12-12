@@ -128,10 +128,17 @@ pub(crate) async fn run(b: Arc<Bridge>) -> Result<()> {
         tokio::select! {
             Some(out)=workers.join_next(), if !workers.is_empty()=>{
                 let (lane,id,result)=out?;
-                result?;
                 active.remove(&lane);
-                pending.remove(&id);
-                dirty=true;
+                match result {
+                    Ok(()) => {
+                        pending.remove(&id);
+                        dirty = true;
+                    }
+                    Err(err) => {
+                        warn!(update_id = id, %err, "transient error delivering Telegram update; will retry");
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
             }
             Some(batch)=polling.join_next(),if !polling.is_empty()=>match batch?{
                 Ok(items)=>{

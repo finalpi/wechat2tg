@@ -25,7 +25,7 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use wechat_pad::WechatPadClient;
 
 /// Runtime status reported by an attached Telegram bridge (only present in coexist mode).
@@ -125,9 +125,9 @@ impl WebUiState {
         telegram: Option<Arc<dyn TelegramBridgePort>>,
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(256);
-        let ffmpeg_bin = std::env::var("FFMPEG_PATH")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let ffmpeg_bin = ["FFMPEG_BIN", "FFMPEG_PATH"]
+            .into_iter()
+            .find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| "ffmpeg".into());
         Arc::new(Self {
             store,
@@ -225,10 +225,13 @@ impl WebUiState {
                 .flatten()
                 .filter(|s| !s.trim().is_empty()),
         };
-        let legacy_path = std::path::Path::new("storage/automations.json");
+        let storage_root = std::env::var_os("STORAGE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("storage"));
+        let legacy_path = storage_root.join("automations.json");
         match self
             .automation
-            .hydrate_from_db_or_file(db_raw.as_deref(), legacy_path)
+            .hydrate_from_db_or_file(db_raw.as_deref(), &legacy_path)
         {
             Ok(Some(migrated_json)) => {
                 if let Err(err) = self
@@ -251,7 +254,7 @@ impl WebUiState {
             Ok(None) => {
                 let snap = self.automation.snapshot();
                 if !snap.scripts.is_empty() || !snap.rules.is_empty() {
-                    info!(
+                    debug!(
                         scripts = snap.scripts.len(),
                         rules = snap.rules.len(),
                         claims = snap.claims.len(),
@@ -647,6 +650,7 @@ fn is_secret(key: &str) -> bool {
             | "telegram-display-v1"
     ) || key.starts_with("telegram-display:")
         || key.starts_with("official-menu:")
+        || key.starts_with("official-service-type:")
     {
         return true;
     }
@@ -933,8 +937,19 @@ async fn handle_static_fallback(
             return StatusCode::NOT_FOUND.into_response();
         }
     }
+    let is_asset_request = !rel_path.is_empty()
+        && (rel_path == "sw.js"
+            || rel_path.starts_with("assets/")
+            || rel_path.starts_with("emoji/")
+            || rel_path.starts_with("icons/")
+            || Path::new(rel_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| !ext.eq_ignore_ascii_case("html")));
     let file_path = if candidate.is_file() {
         candidate
+    } else if is_asset_request {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
     } else {
         root.join("index.html")
     };
@@ -961,6 +976,7 @@ fn guess_static_mime(path: &Path) -> &'static str {
         Some("js" | "mjs") => "application/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
+        Some("webmanifest") => "application/manifest+json; charset=utf-8",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
