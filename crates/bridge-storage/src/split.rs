@@ -61,7 +61,7 @@ async fn exists(db: &mut SqliteConnection, schema: &str, table: &str) -> Result<
     .await?)
 }
 
-pub(super) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
+pub(crate) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
     let mut db = pool.acquire().await?.detach();
     // Force a database write lock before checking the marker, so two simultaneous
     // starts cannot both import. Close this connection to detach all snapshots.
@@ -211,5 +211,287 @@ pub(super) async fn import(pool: &SqlitePool, dir: &Path) -> Result<()> {
         files,
         "v6 SQLite snapshots imported; archived legacy operations are not replayed"
     );
+    Ok(())
+}
+
+async fn table_cols(db: &mut SqliteConnection, schema: &str, table: &str) -> Result<Vec<String>> {
+    let rows: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT name FROM pragma_table_info('{table}','{schema}')"
+    ))
+    .fetch_all(db)
+    .await?;
+    Ok(rows)
+}
+
+async fn overwrite_projection(
+    tx: &mut SqliteConnection,
+    table: &str,
+    schema: &str,
+) -> Result<()> {
+    let dst_cols = table_cols(tx, "main", table).await?;
+    let src_cols = table_cols(tx, schema, table).await?;
+    let src_lower: std::collections::HashSet<String> =
+        src_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let mut common: Vec<String> = dst_cols
+        .into_iter()
+        .filter(|c| src_lower.contains(&c.to_ascii_lowercase()))
+        .collect();
+    common.sort();
+    ensure!(
+        !common.is_empty()
+            && common
+                .iter()
+                .all(|c| c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')),
+        "incompatible table columns for {table}"
+    );
+    let quoted = common
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    sqlx::query(&format!("DELETE FROM main.\"{table}\""))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(&format!(
+        "INSERT INTO main.\"{table}\" ({quoted}) SELECT {quoted} FROM {schema}.\"{table}\""
+    ))
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Refreshes an existing Rust SQLite database from a checkpointed v6 `storage/db` snapshot
+/// after a v6 -> rs -> v6 -> rs round-trip, preserving Rust-only sessions and receipts.
+pub(crate) async fn refresh(pool: &SqlitePool, dir: &Path) -> Result<()> {
+    let mut db = pool.acquire().await?.detach();
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    ensure!(
+        dir.join("wx2tg.db").is_file(),
+        "v6 snapshot must contain wx2tg.db"
+    );
+
+    let mut attached = Vec::new();
+    for &(schema, file) in FILES {
+        let path = dir.join(file);
+        if !path.is_file() {
+            continue;
+        }
+        for suffix in ["-wal", "-journal"] {
+            let side = dir.join(format!("{file}{suffix}"));
+            ensure!(
+                !side.try_exists()? || side.metadata()?.len() == 0,
+                "checkpoint the stopped v6 snapshot before refresh ({file}{suffix})"
+            );
+        }
+        sqlx::query(&format!("ATTACH DATABASE $1 AS {schema}"))
+            .bind(uri(&path)?)
+            .execute(&mut *tx)
+            .await?;
+        attached.push(schema);
+    }
+
+    // 1. Refresh mutable v6 config/settings/blacklist tables
+    if attached.contains(&"legacy") {
+        for table in ["configuration", "app_settings", "blacklist"] {
+            if exists(&mut tx, "legacy", table).await? {
+                if exists(&mut tx, "main", table).await? {
+                    overwrite_projection(&mut tx, table, "legacy").await?;
+                } else {
+                    sqlx::query(&format!(
+                        "CREATE TABLE main.\"{table}\" AS SELECT * FROM legacy.\"{table}\""
+                    ))
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+        for table in [
+            "bind_group",
+            "chat_topic",
+            "official_account_topic",
+            "chat_forum",
+            "official_account_forum",
+            "message",
+        ] {
+            sqlx::query(&format!("DROP TABLE IF EXISTS main.\"{table}\""))
+                .execute(&mut *tx)
+                .await?;
+            if exists(&mut tx, "legacy", table).await? {
+                sqlx::query(&format!(
+                    "CREATE TABLE main.\"{table}\" AS SELECT * FROM legacy.\"{table}\""
+                ))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        if exists(&mut tx, "main", "message").await? {
+            for idx in [
+                "CREATE INDEX main.idx_v6_wx ON message(wxMsgId)",
+                "CREATE INDEX main.idx_v6_tg ON message(chatId,tgBotMsgId)",
+            ] {
+                sqlx::query(idx).execute(&mut *tx).await?;
+            }
+        }
+    }
+
+    // 2. Refresh WebUI inbox and auxiliary media tables
+    if attached.contains(&"history") {
+        if exists(&mut tx, "history", "inbox").await? {
+            overwrite_projection(&mut tx, "inbox", "history").await?;
+            sqlx::query("UPDATE main.inbox SET hidden = COALESCE(hidden, 0)")
+                .execute(&mut *tx)
+                .await?;
+        }
+        for table in ["media", "transcript_media", "telegram_recalls"] {
+            sqlx::query(&format!("DROP TABLE IF EXISTS main.\"{table}\""))
+                .execute(&mut *tx)
+                .await?;
+            if exists(&mut tx, "history", table).await? {
+                sqlx::query(&format!(
+                    "CREATE TABLE main.\"{table}\" AS SELECT * FROM history.\"{table}\""
+                ))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+
+    // 3. Refresh legacy archive tables (outbox, red_packets, transfers, moments)
+    for &(schema, table) in &[
+        ("jobs", "outbox"),
+        ("payments", "red_packets"),
+        ("transfers_db", "transfers"),
+    ] {
+        if attached.contains(&schema) && exists(&mut tx, schema, table).await? {
+            sqlx::query(&format!("DROP TABLE IF EXISTS main.\"{table}\""))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(&format!(
+                "CREATE TABLE main.\"{table}\" AS SELECT * FROM {schema}.\"{table}\""
+            ))
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    if attached.contains(&"moments_db") {
+        for table in ["moments_contacts", "moments_daily", "moments_posts"] {
+            if exists(&mut tx, "moments_db", table).await? {
+                sqlx::query(&format!("DROP TABLE IF EXISTS main.\"{table}\""))
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(&format!(
+                    "CREATE TABLE main.\"{table}\" AS SELECT * FROM moments_db.\"{table}\""
+                ))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        sqlx::query(
+            "DELETE FROM main.app_kv WHERE key LIKE 'moments-daily:%' OR key LIKE 'moments:%'
+             OR key LIKE 'moments-imported:%' OR key LIKE 'moments-cursor:%' OR key LIKE 'moments-daily-cursor:%'",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // 4. Retire old Rust routes and clear tombstones for wxIds currently active in v6
+    // so `import_v6_for_mode` rebuilds exact v6 routes while keeping deleted routes retired.
+    sqlx::query(
+        "INSERT OR REPLACE INTO main.retired_bindings (wxid,tg_chat_id,tg_topic_id,reason)
+         SELECT wxid,tg_chat_id,tg_topic_id,'v6 removed' FROM main.bindings",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM main.bindings")
+        .execute(&mut *tx)
+        .await?;
+    for table in ["bind_group", "chat_topic", "official_account_topic"] {
+        if exists(&mut tx, "main", table).await? {
+            sqlx::query(&format!(
+                "DELETE FROM main.retired_bindings WHERE wxid IN (SELECT \"wxId\" FROM main.\"{table}\" WHERE \"wxId\" <> '' AND \"chatId\" <> 0)"
+            ))
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    sqlx::query(
+        "DELETE FROM main.app_kv WHERE key LIKE 'forum:%' OR key LIKE 'active-topic:%' OR key = 'official_forum_chat_id'",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    // 5. Refresh directory and wxid from puppet.db
+    if attached.contains(&"puppet") {
+        if exists(&mut tx, "puppet", "config").await? {
+            sqlx::query(
+                "INSERT INTO main.app_kv (key,value,updated_at)
+                 SELECT 'v6-wxid',wxid,unixepoch() FROM puppet.config WHERE wxid<>'' LIMIT 1
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        if exists(&mut tx, "puppet", "contact").await? {
+            sqlx::query(
+                "DELETE FROM main.contacts WHERE NOT EXISTS (SELECT 1 FROM puppet.contact WHERE userName=main.contacts.wxid)",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM main.app_settings WHERE name LIKE 'official-menu:%'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "INSERT OR REPLACE INTO main.contacts (wxid,nickname,remark,alias,avatar_url,verify_flag,kind,updated_at)
+                 SELECT userName,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(alias,''),
+                 COALESCE(NULLIF(bigHeadImgUrl,''),smallHeadImgUrl,''),verifyFlag,
+                 CASE WHEN userName LIKE '%@openim' THEN 'enterprise'
+                      WHEN (verifyFlag & 8) <> 0 THEN 'official' ELSE 'personal' END,unixepoch()
+                 FROM puppet.contact WHERE userName<>'' AND userName NOT LIKE '%@chatroom'",
+            )
+            .execute(&mut *tx)
+            .await?;
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('contact','puppet') WHERE name='officialMenu')",
+            )
+            .fetch_one(&mut *tx)
+            .await?
+            {
+                sqlx::query(
+                    "INSERT OR REPLACE INTO main.app_settings(name,value)
+                     SELECT 'official-menu:' || userName,officialMenu
+                     FROM puppet.contact WHERE userName<>'' AND officialMenu<>''",
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        if exists(&mut tx, "puppet", "room").await? {
+            sqlx::query(
+                "DELETE FROM main.rooms WHERE NOT EXISTS (SELECT 1 FROM puppet.room WHERE chatroomId=main.rooms.chatroom_id)",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "DELETE FROM main.room_members WHERE chatroom_id NOT IN (SELECT chatroom_id FROM main.rooms)",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT OR REPLACE INTO main.rooms (chatroom_id,name,remark,avatar_url,updated_at)
+                 SELECT chatroomId,COALESCE(nickName,''),COALESCE(remark,''),COALESCE(smallHeadImgUrl,''),unixepoch()
+                 FROM puppet.room WHERE chatroomId<>''",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    sqlx::query(
+        "INSERT INTO main.app_kv(key,value,updated_at) VALUES ('v6-split-import-v1','done',unixepoch())
+         ON CONFLICT(key) DO UPDATE SET value='done', updated_at=unixepoch()",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }

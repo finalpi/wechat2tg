@@ -4,7 +4,7 @@ use crate::{BridgeStore, NewOutboxItem, SendReservation};
 #[path = "durable.rs"]
 mod durable;
 #[path = "split.rs"]
-mod split;
+pub(crate) mod split;
 type DB = sqlx::Sqlite;
 type Store = SqliteStore;
 const PREFIX: &str = "";
@@ -166,6 +166,33 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    pub(crate) async fn connect_for_handoff(path: &Path) -> Result<Self> {
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(5))
+            .pragma("cache_size", "-8000")
+            .pragma("temp_store", "MEMORY");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await?;
+        for stmt in SCHEMA_SQL.split(';') {
+            let trimmed = stmt.trim();
+            if !trimmed.is_empty() {
+                sqlx::query(trimmed).execute(&pool).await?;
+            }
+        }
+        durable::migrate(&pool).await?;
+        Ok(Self { pool })
+    }
+
     /// Called only on the private staging copy before the offline command
     /// publishes a new storage directory.
     pub async fn checkpoint_offline(self) -> Result<()> {

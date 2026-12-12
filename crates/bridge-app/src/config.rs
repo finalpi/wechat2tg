@@ -54,7 +54,15 @@ pub(crate) fn database_url() -> String {
     ["DATABASE_URL", "BOT_POSTGRES_DSN"]
         .iter()
         .find_map(|k| std::env::var(k).ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| "sqlite://./storage/wechat2tg.db?mode=rwc".into())
+        .unwrap_or_else(|| {
+            let dir = std::env::var("STORAGE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "./storage".into());
+            let clean = dir.replace('\\', "/");
+            let clean = clean.trim_end_matches('/');
+            format!("sqlite://{clean}/wechat2tg.db?mode=rwc")
+        })
 }
 
 struct Values<'a>(&'a BTreeMap<String, String>);

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use bridge_storage::BridgeStore;
 use std::{fs::File, sync::Arc, time::Duration};
 
@@ -10,19 +10,24 @@ pub struct Consumer {
 }
 
 impl Consumer {
+    #[allow(dead_code)]
     pub async fn acquire(url: &str, store: Arc<dyn BridgeStore>) -> Result<Self> {
+        Self::acquire_with_sqlite_lock(url, store, None).await
+    }
+
+    pub async fn acquire_with_sqlite_lock(
+        url: &str,
+        store: Arc<dyn BridgeStore>,
+        prelocked_sqlite: Option<File>,
+    ) -> Result<Self> {
         if url.starts_with("sqlite:") {
-            let path = bridge_storage::sqlite_path(url)?;
-            let mut p = path.canonicalize()?.into_os_string();
-            p.push(".consumer.lock");
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(p)?;
-            file.try_lock()
-                .context("another bridge is already consuming this SQLite database")?;
+            let file = match prelocked_sqlite {
+                Some(file) => file,
+                None => {
+                    let path = bridge_storage::sqlite_path(url)?;
+                    bridge_storage::handoff::acquire_sqlite_consumer_lock(&path)?
+                }
+            };
             return Ok(Self {
                 _file: Some(file),
                 watch: None,

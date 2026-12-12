@@ -1,3 +1,4 @@
+pub mod handoff;
 pub mod postgres;
 pub mod sqlite;
 

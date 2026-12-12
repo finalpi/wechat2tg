@@ -459,6 +459,39 @@ fn main() -> Result<()> {
 
 async fn run_bridge() -> Result<()> {
     let database_url = config::database_url();
+    let is_token_cli = std::env::args().any(|arg| arg == "--webui-token");
+    let explicit_viewer = std::env::var("TG_ENABLED").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    });
+    let env_forum_override = std::env::var("FORUM_TOPICS_MODE")
+        .ok()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty());
+    let official_topics_env = [
+        "OFFICIAL_ACCOUNT_FORUM_ENABLED",
+        "OFFICIAL_ACCOUNT_TOPICS_ENABLED",
+    ]
+    .iter()
+    .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+    .map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    let (prelocked_sqlite, handoff_outcome) = if !is_token_cli && !explicit_viewer {
+        bridge_storage::handoff::prepare_sqlite_auto_handoff(
+            &database_url,
+            env_forum_override.as_deref(),
+            official_topics_env,
+        )
+        .await?
+    } else {
+        (None, bridge_storage::handoff::HandoffOutcome::NotApplicable)
+    };
     let store = bridge_storage::connect(&database_url).await?;
     let saved = bridge_webui::v6_environment(store.as_ref()).await?;
     let level = std::env::var("LOG_LEVEL")
@@ -478,12 +511,37 @@ async fn run_bridge() -> Result<()> {
         )
         .init();
     let mut cfg = AppConfig::from_settings(&saved)?;
-    if std::env::args().any(|arg| arg == "--webui-token") {
+    if is_token_cli {
         let token = bridge_webui::resolve_auth_token(cfg.webui_token.clone(), store.as_ref())
             .await
             .ok_or_else(|| anyhow::anyhow!("WebUI token unavailable"))?;
         println!("{token}");
         return Ok(());
+    }
+    match &handoff_outcome {
+        bridge_storage::handoff::HandoffOutcome::MigratedFromV6 {
+            refreshed,
+            generation,
+            forum_mode,
+            bindings_imported,
+            backup_dir,
+        } => {
+            info!(
+                refreshed,
+                generation,
+                forum_mode = %forum_mode,
+                bindings_imported,
+                backup_dir = %backup_dir.display(),
+                "auto-handoff from Node v6 completed"
+            );
+        }
+        bridge_storage::handoff::HandoffOutcome::AlreadyRs { generation } => {
+            info!(generation, "SQLite storage already active on Rust engine");
+        }
+        bridge_storage::handoff::HandoffOutcome::Disabled => {
+            info!("SQLite auto-handoff disabled by environment");
+        }
+        bridge_storage::handoff::HandoffOutcome::NotApplicable => {}
     }
     info!(mode=%cfg.wx_receive_mode,"starting wechat2tg-rs");
     anyhow::ensure!(
@@ -515,10 +573,21 @@ async fn run_bridge() -> Result<()> {
         );
     }
     let _consumer = if cfg.tg_enabled {
-        Some(consumer::Consumer::acquire(&database_url, store.clone()).await?)
+        Some(
+            consumer::Consumer::acquire_with_sqlite_lock(
+                &database_url,
+                store.clone(),
+                prelocked_sqlite,
+            )
+            .await?,
+        )
     } else {
+        drop(prelocked_sqlite);
         None
     };
+    if !explicit_viewer {
+        bridge_storage::handoff::mark_rs_active(&database_url)?;
+    }
     let forum_mode = cfg.forum_mode(&previous.forum_topics_mode);
     if cfg.forum_override.is_some() {
         cfg.official_account_forum_enabled = false;
