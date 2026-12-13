@@ -1338,10 +1338,12 @@ impl Bridge {
                 match downloaded {
                     Ok(bytes) if !bytes.is_empty() => {
                         self.attach_media_to_inbox(inbox_row_id, &bytes).await;
+                        let (data_b64, spool_id) = encode_or_spool_outbox_media(&bytes).await;
                         TelegramDeliveryPayload::Photo {
                             caption_html: (!prefix.is_empty()).then_some(prefix),
                             file_name: format!("{}.jpg", msg.new_msg_id),
-                            data_b64: B64.encode(&bytes),
+                            data_b64,
+                            spool_id,
                             buttons: Vec::new(),
                         }
                     }
@@ -1612,6 +1614,7 @@ impl Bridge {
                                 thumb_b64: thumb_jpeg.or(cover_jpeg).map(|t| B64.encode(t)),
                             }
                         } else {
+                            let (data_b64, spool_id) = encode_or_spool_outbox_media(&bytes).await;
                             TelegramDeliveryPayload::Video {
                                 caption_html: (!prefix.is_empty()).then_some(prefix),
                                 file_name: format!("{}.mp4", msg.new_msg_id),
@@ -1620,7 +1623,8 @@ impl Bridge {
                                 height: final_h,
                                 thumb_b64: thumb_jpeg.map(|t| B64.encode(t)),
                                 cover_b64: cover_jpeg.map(|c| B64.encode(c)),
-                                data_b64: B64.encode(&bytes),
+                                data_b64,
+                                spool_id,
                             }
                         }
                     }
@@ -1748,26 +1752,33 @@ impl Bridge {
                         // animated GIF/WebP render via sendAnimation so group sender headers
                         // appear cleanly above them (`show_caption_above_media`).
                         if let Some(static_png) = prepare_static_sticker_png(&bytes) {
+                            let (data_b64, spool_id) =
+                                encode_or_spool_outbox_media(&static_png).await;
                             TelegramDeliveryPayload::Photo {
                                 caption_html: (!prefix.is_empty()).then_some(prefix),
                                 file_name: format!("{stem}.png"),
-                                data_b64: B64.encode(&static_png),
+                                data_b64,
+                                spool_id,
                                 buttons: Vec::new(),
                             }
                         } else if is_gif {
+                            let (data_b64, spool_id) = encode_or_spool_outbox_media(&bytes).await;
                             TelegramDeliveryPayload::Animation {
                                 caption_html: (!prefix.is_empty()).then_some(prefix),
                                 file_name: format!("{stem}.gif"),
-                                data_b64: B64.encode(&bytes),
+                                data_b64,
+                                spool_id,
                             }
                         } else if is_webp {
                             if let Ok(gif) = self.media.animated_webp_to_gif(&bytes).await
                                 && !gif.is_empty()
                             {
+                                let (data_b64, spool_id) = encode_or_spool_outbox_media(&gif).await;
                                 TelegramDeliveryPayload::Animation {
                                     caption_html: (!prefix.is_empty()).then_some(prefix),
                                     file_name: format!("{stem}.gif"),
-                                    data_b64: B64.encode(&gif),
+                                    data_b64,
+                                    spool_id,
                                 }
                             } else {
                                 TelegramDeliveryPayload::Sticker {
@@ -1781,10 +1792,12 @@ impl Bridge {
                             } else {
                                 "jpg"
                             };
+                            let (data_b64, spool_id) = encode_or_spool_outbox_media(&bytes).await;
                             TelegramDeliveryPayload::Photo {
                                 caption_html: (!prefix.is_empty()).then_some(prefix),
                                 file_name: format!("{stem}.{ext}"),
-                                data_b64: B64.encode(&bytes),
+                                data_b64,
+                                spool_id,
                                 buttons: Vec::new(),
                             }
                         }
@@ -2419,10 +2432,12 @@ impl Bridge {
                     && let Some(bytes) = crate::channels::cover(cover_url).await
                     && !bytes.is_empty()
                 {
+                    let (data_b64, spool_id) = encode_or_spool_outbox_media(&bytes).await;
                     TelegramDeliveryPayload::Photo {
                         caption_html: Some(caption),
                         file_name: format!("ch_{}.jpg", msg.new_msg_id),
-                        data_b64: B64.encode(&bytes),
+                        data_b64,
+                        spool_id,
                         buttons,
                     }
                 } else {
@@ -2521,10 +2536,12 @@ impl Bridge {
                         None
                     };
                     if let Some(jpeg) = normalized_cover {
+                        let (data_b64, spool_id) = encode_or_spool_outbox_media(&jpeg).await;
                         TelegramDeliveryPayload::Photo {
                             caption_html: Some(caption),
                             file_name: format!("rp_{}.jpg", msg.new_msg_id),
-                            data_b64: B64.encode(&jpeg),
+                            data_b64,
+                            spool_id,
                             buttons,
                         }
                     } else {
@@ -2725,10 +2742,12 @@ impl Bridge {
                     && let Ok(bytes) = self.wx.download_url_bytes(avatar_url).await
                     && !bytes.is_empty()
                 {
+                    let (data_b64, spool_id) = encode_or_spool_outbox_media(&bytes).await;
                     TelegramDeliveryPayload::Photo {
                         caption_html: Some(caption),
                         file_name: "head.png".into(),
-                        data_b64: B64.encode(&bytes),
+                        data_b64,
+                        spool_id,
                         buttons,
                     }
                 } else {
@@ -2867,17 +2886,11 @@ impl Bridge {
             payload_json: serde_json::to_string(&envelope)?,
         };
         let queued = self.store.enqueue_outbox(&item).await;
-        if !matches!(&queued, Ok(Some(_))) {
-            let sid = match &envelope.payload {
-                TelegramDeliveryPayload::SpoolDocument { spool_id, .. }
-                | TelegramDeliveryPayload::SpoolVideo { spool_id, .. } => Some(spool_id.as_str()),
-                _ => None,
-            };
-            if let Some(spool_id) = sid
-                && let Ok(path) = spool_path(spool_id)
-            {
-                let _ = tokio::fs::remove_file(path).await;
-            }
+        if !matches!(&queued, Ok(Some(_)))
+            && let Some(spool_id) = envelope.payload.spool_id()
+            && let Ok(path) = spool_path(spool_id)
+        {
+            let _ = tokio::fs::remove_file(path).await;
         }
         queued?;
         Ok(())

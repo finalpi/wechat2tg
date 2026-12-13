@@ -502,9 +502,11 @@ pub(super) async fn handle_avatar(
                 }
                 _ => (bytes, ct),
             };
-            {
+            if final_bytes.len() <= 256 * 1024 {
                 let mut cache = state.avatar_bytes.write().await;
-                if cache.len() >= 256 {
+                let total_bytes: usize = cache.values().map(|(b, _)| b.len()).sum();
+                if cache.len() >= 64 || total_bytes.saturating_add(final_bytes.len()) > 2 * 1024 * 1024
+                {
                     cache.clear();
                 }
                 cache.insert(q.wx_id.clone(), (final_bytes.clone(), final_ct.to_string()));

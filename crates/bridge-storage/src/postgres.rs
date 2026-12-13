@@ -1750,17 +1750,25 @@ impl BridgeStore for PostgresStore {
         let rows = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
             let pat = format!("%{}%", escape_like(q.trim()));
             sqlx::query(
-                "WITH ranked AS (
-                    SELECT id, wxid, body, type, sendername, direction, timestamp,
-                           ROW_NUMBER() OVER (PARTITION BY wxid ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC) AS rn,
-                           COUNT(*) OVER (PARTITION BY wxid) AS msg_count
-                    FROM inbox
-                    WHERE COALESCE(hidden, 0) = 0
+                "WITH conv_latest AS (
+                    SELECT i.wxid,
+                           COUNT(*) AS msg_count,
+                           (SELECT i2.id
+                            FROM inbox i2
+                            WHERE i2.wxid = i.wxid AND COALESCE(i2.hidden, 0) = 0
+                            ORDER BY i2.timestamp DESC, i2.id DESC
+                            LIMIT 1) AS latest_id
+                    FROM inbox i
+                    WHERE COALESCE(i.hidden, 0) = 0
+                    GROUP BY i.wxid
                  )
-                 SELECT id, wxid, body, type, sendername, direction, timestamp, msg_count
-                 FROM ranked
-                 WHERE rn = 1 AND (wxid ILIKE $1 ESCAPE '\\' OR body ILIKE $1 ESCAPE '\\' OR COALESCE(sendername, '') ILIKE $1 ESCAPE '\\')
-                 ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC
+                 SELECT m.id, m.wxid, m.body, m.type, m.sendername, m.direction, m.timestamp, c.msg_count
+                 FROM conv_latest c
+                 JOIN inbox m ON m.id = c.latest_id
+                 WHERE m.wxid ILIKE $1 ESCAPE '\\'
+                    OR m.body ILIKE $1 ESCAPE '\\'
+                    OR COALESCE(m.sendername, '') ILIKE $1 ESCAPE '\\'
+                 ORDER BY m.timestamp DESC, m.id DESC
                  LIMIT $2",
             )
             .bind(&pat)
@@ -1769,17 +1777,22 @@ impl BridgeStore for PostgresStore {
             .await?
         } else {
             sqlx::query(
-                "WITH ranked AS (
-                    SELECT id, wxid, body, type, sendername, direction, timestamp,
-                           ROW_NUMBER() OVER (PARTITION BY wxid ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC) AS rn,
-                           COUNT(*) OVER (PARTITION BY wxid) AS msg_count
-                    FROM inbox
-                    WHERE COALESCE(hidden, 0) = 0
+                "WITH conv_latest AS (
+                    SELECT i.wxid,
+                           COUNT(*) AS msg_count,
+                           (SELECT i2.id
+                            FROM inbox i2
+                            WHERE i2.wxid = i.wxid AND COALESCE(i2.hidden, 0) = 0
+                            ORDER BY i2.timestamp DESC, i2.id DESC
+                            LIMIT 1) AS latest_id
+                    FROM inbox i
+                    WHERE COALESCE(i.hidden, 0) = 0
+                    GROUP BY i.wxid
                  )
-                 SELECT id, wxid, body, type, sendername, direction, timestamp, msg_count
-                 FROM ranked
-                 WHERE rn = 1
-                 ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC
+                 SELECT m.id, m.wxid, m.body, m.type, m.sendername, m.direction, m.timestamp, c.msg_count
+                 FROM conv_latest c
+                 JOIN inbox m ON m.id = c.latest_id
+                 ORDER BY m.timestamp DESC, m.id DESC
                  LIMIT $1",
             )
             .bind(limit)

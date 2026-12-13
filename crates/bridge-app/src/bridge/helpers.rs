@@ -418,6 +418,8 @@ pub(super) fn clip_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
+pub(super) const OUTBOX_SPOOL_THRESHOLD_BYTES: usize = 1024 * 1024;
+
 pub(super) fn spool_path(id: &str) -> Result<std::path::PathBuf> {
     let uuid = uuid::Uuid::parse_str(id)?;
     Ok(std::path::PathBuf::from(
@@ -425,6 +427,39 @@ pub(super) fn spool_path(id: &str) -> Result<std::path::PathBuf> {
     )
     .join("transfer")
     .join(uuid.to_string()))
+}
+
+/// Spools media payloads larger than 1 MiB to disk (`storage/transfer/<uuid>`) instead of
+/// Base64-encoding them into `rs_outbox.payload_json`, avoiding 3x-4x transient heap spikes.
+pub(super) async fn encode_or_spool_outbox_media(bytes: &[u8]) -> (String, Option<String>) {
+    if bytes.len() > OUTBOX_SPOOL_THRESHOLD_BYTES {
+        let sid = uuid::Uuid::new_v4().to_string();
+        if let Ok(path) = spool_path(&sid)
+            && let Some(parent) = path.parent()
+            && tokio::fs::create_dir_all(parent).await.is_ok()
+            && tokio::fs::write(&path, bytes).await.is_ok()
+        {
+            return (String::new(), Some(sid));
+        }
+    }
+    (B64.encode(bytes), None)
+}
+
+pub(super) async fn load_outbox_media_bytes(
+    data_b64: &str,
+    spool_id: Option<&str>,
+) -> std::result::Result<(Vec<u8>, Option<std::path::PathBuf>), telegram::TelegramError> {
+    if let Some(sid) = spool_id.filter(|s| !s.trim().is_empty()) {
+        let path = spool_path(sid).map_err(|e| telegram::TelegramError::Api {
+            code: 400,
+            description: e.to_string(),
+        })?;
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| telegram::TelegramError::Preparation(e.to_string()))?;
+        return Ok((bytes, Some(path)));
+    }
+    Ok((B64.decode(data_b64).unwrap_or_default(), None))
 }
 
 pub(super) fn inbox_msg_type_to_wx_refer_type(msg_type: &str) -> Option<i32> {

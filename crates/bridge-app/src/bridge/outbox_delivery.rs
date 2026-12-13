@@ -462,7 +462,9 @@ impl Bridge {
                         });
                     }
                     if let Ok(parsed_payload) =
-                        serde_json::from_str::<TelegramDeliveryPayload>(&item.payload_json)
+                        serde_json::from_str::<bridge_core::OutboxPayloadEnvelope>(&item.payload_json)
+                            .map(|e| e.payload)
+                            .or_else(|_| serde_json::from_str::<TelegramDeliveryPayload>(&item.payload_json))
                     {
                         let spool_meta = match &parsed_payload {
                             TelegramDeliveryPayload::SpoolDocument {
@@ -477,34 +479,36 @@ impl Bridge {
                             } => Some((spool_id.as_str(), file_name.as_str(), "wmr:row:")),
                             _ => None,
                         };
-                        if let Some((spool_id, file_name, retry_prefix)) = spool_meta {
-                            if let Ok(path) = spool_path(spool_id) {
-                                let _ = tokio::fs::remove_file(path).await;
-                            }
-                            if let Some(row) = row_opt {
-                                let notice_opts = SendOptions {
-                                    topic_id: item.tg_topic_id,
-                                    reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
-                                        InlineButton::callback(
-                                            "🔄 重试下载",
-                                            format!("{retry_prefix}{}", row.id),
-                                        )
-                                        .with_style("primary"),
-                                    ])),
-                                    ..Default::default()
-                                };
-                                let _ = self
-                                    .tg
-                                    .send_message(
-                                        item.tg_chat_id,
-                                        &format!(
-                                            "⚠️ <b>大文件上传状态未确认</b>（{}），请核对后再决定是否重试。",
-                                            escape_html(file_name)
-                                        ),
-                                        &notice_opts,
+                        if let Some(sid) = parsed_payload.spool_id()
+                            && let Ok(path) = spool_path(sid)
+                        {
+                            let _ = tokio::fs::remove_file(path).await;
+                        }
+                        if let Some((_spool_id, file_name, retry_prefix)) = spool_meta
+                            && let Some(row) = row_opt
+                        {
+                            let notice_opts = SendOptions {
+                                topic_id: item.tg_topic_id,
+                                reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
+                                    InlineButton::callback(
+                                        "🔄 重试下载",
+                                        format!("{retry_prefix}{}", row.id),
                                     )
-                                    .await;
-                            }
+                                    .with_style("primary"),
+                                ])),
+                                ..Default::default()
+                            };
+                            let _ = self
+                                .tg
+                                .send_message(
+                                    item.tg_chat_id,
+                                    &format!(
+                                        "⚠️ <b>大文件上传状态未确认</b>（{}），请核对后再决定是否重试。",
+                                        escape_html(file_name)
+                                    ),
+                                    &notice_opts,
+                                )
+                                .await;
                         }
                     }
                 }
@@ -550,7 +554,9 @@ impl Bridge {
                         });
                     }
                     if let Ok(parsed_payload) =
-                        serde_json::from_str::<TelegramDeliveryPayload>(&item.payload_json)
+                        serde_json::from_str::<bridge_core::OutboxPayloadEnvelope>(&item.payload_json)
+                            .map(|e| e.payload)
+                            .or_else(|_| serde_json::from_str::<TelegramDeliveryPayload>(&item.payload_json))
                     {
                         let spool_meta = match &parsed_payload {
                             TelegramDeliveryPayload::SpoolDocument {
@@ -565,34 +571,36 @@ impl Bridge {
                             } => Some((spool_id.as_str(), file_name.as_str(), "wmr:row:")),
                             _ => None,
                         };
-                        if let Some((spool_id, file_name, retry_prefix)) = spool_meta {
-                            if let Ok(path) = spool_path(spool_id) {
-                                let _ = tokio::fs::remove_file(path).await;
-                            }
-                            if let Some(row) = row_opt {
-                                let notice_opts = SendOptions {
-                                    topic_id: item.tg_topic_id,
-                                    reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
-                                        InlineButton::callback(
-                                            "🔄 重试下载",
-                                            format!("{retry_prefix}{}", row.id),
-                                        )
-                                        .with_style("primary"),
-                                    ])),
-                                    ..Default::default()
-                                };
-                                let _ = self
-                                    .tg
-                                    .send_message(
-                                        item.tg_chat_id,
-                                        &format!(
-                                            "⚠️ <b>大文件上传失败</b>（{}），可点击下方按钮重新下载发送。",
-                                            escape_html(file_name)
-                                        ),
-                                        &notice_opts,
+                        if let Some(sid) = parsed_payload.spool_id()
+                            && let Ok(path) = spool_path(sid)
+                        {
+                            let _ = tokio::fs::remove_file(path).await;
+                        }
+                        if let Some((_spool_id, file_name, retry_prefix)) = spool_meta
+                            && let Some(row) = row_opt
+                        {
+                            let notice_opts = SendOptions {
+                                topic_id: item.tg_topic_id,
+                                reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
+                                    InlineButton::callback(
+                                        "🔄 重试下载",
+                                        format!("{retry_prefix}{}", row.id),
                                     )
-                                    .await;
-                            }
+                                    .with_style("primary"),
+                                ])),
+                                ..Default::default()
+                            };
+                            let _ = self
+                                .tg
+                                .send_message(
+                                    item.tg_chat_id,
+                                    &format!(
+                                        "⚠️ <b>大文件上传失败</b>（{}），可点击下方按钮重新下载发送。",
+                                        escape_html(file_name)
+                                    ),
+                                    &notice_opts,
+                                )
+                                .await;
                         }
                     }
                 }
@@ -614,11 +622,12 @@ impl Bridge {
                 .flatten()
                 .is_some_and(|row| row.telegram_status.as_deref() == Some("synced"))
         {
-            if let Ok(
-                TelegramDeliveryPayload::SpoolDocument { spool_id, .. }
-                | TelegramDeliveryPayload::SpoolVideo { spool_id, .. },
-            ) = serde_json::from_str(&item.payload_json)
-                && let Ok(path) = spool_path(&spool_id)
+            if let Ok(parsed_payload) =
+                serde_json::from_str::<bridge_core::OutboxPayloadEnvelope>(&item.payload_json)
+                    .map(|e| e.payload)
+                    .or_else(|_| serde_json::from_str::<TelegramDeliveryPayload>(&item.payload_json))
+                && let Some(spool_id) = parsed_payload.spool_id()
+                && let Ok(path) = spool_path(spool_id)
             {
                 let _ = tokio::fs::remove_file(path).await;
             }
@@ -999,13 +1008,18 @@ impl Bridge {
                 caption_html,
                 file_name,
                 data_b64,
+                spool_id,
                 buttons,
             } => {
                 let mut opts = base_opts.clone();
                 opts.reply_markup = outbox_buttons_to_markup(&buttons);
                 let (caption_rendered, overflow_caption) =
                     split_long_caption(render_caption(caption_html));
-                let bytes = B64.decode(data_b64).unwrap_or_default();
+                let (bytes, sp_path) =
+                    load_outbox_media_bytes(&data_b64, spool_id.as_deref()).await?;
+                if sp_path.is_some() {
+                    delivered_path = sp_path;
+                }
                 let sent_msg = if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
                     && let Some(bot_mtp) = &self.bot_mtproto
                 {
@@ -1376,10 +1390,15 @@ impl Bridge {
                 thumb_b64,
                 cover_b64,
                 data_b64,
+                spool_id,
             } => {
                 let (caption_rendered, overflow_caption) =
                     split_long_caption(render_caption(caption_html));
-                let bytes = B64.decode(data_b64).unwrap_or_default();
+                let (bytes, sp_path) =
+                    load_outbox_media_bytes(&data_b64, spool_id.as_deref()).await?;
+                if sp_path.is_some() {
+                    delivered_path = sp_path;
+                }
                 let thumb_bytes = thumb_b64.and_then(|s| B64.decode(s).ok());
                 let cover_bytes = cover_b64.and_then(|s| B64.decode(s).ok());
                 let sent_msg = if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
@@ -1499,10 +1518,15 @@ impl Bridge {
                 caption_html,
                 file_name,
                 data_b64,
+                spool_id,
             } => {
                 let (caption_rendered, overflow_caption) =
                     split_long_caption(render_caption(caption_html));
-                let bytes = B64.decode(data_b64).unwrap_or_default();
+                let (bytes, sp_path) =
+                    load_outbox_media_bytes(&data_b64, spool_id.as_deref()).await?;
+                if sp_path.is_some() {
+                    delivered_path = sp_path;
+                }
                 let sent_msg = match self
                     .tg
                     .send_animation(
@@ -1598,10 +1622,15 @@ impl Bridge {
                 caption_html,
                 file_name,
                 data_b64,
+                spool_id,
             } => {
                 let (caption_rendered, overflow_caption) =
                     split_long_caption(render_caption(caption_html));
-                let bytes = B64.decode(data_b64).unwrap_or_default();
+                let (bytes, sp_path) =
+                    load_outbox_media_bytes(&data_b64, spool_id.as_deref()).await?;
+                if sp_path.is_some() {
+                    delivered_path = sp_path;
+                }
                 let sent_msg = if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
                     && let Some(bot_mtp) = &self.bot_mtproto
                 {

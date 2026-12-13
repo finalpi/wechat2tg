@@ -278,12 +278,13 @@ impl SqliteStore {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(5))
-            .pragma("cache_size", "-8000")
-            .pragma("temp_store", "MEMORY");
+            // Keep per-connection SQLite page cache compact (2 MiB x 3 conns = 6 MiB max)
+            // and rely on OS page cache rather than pinning 40+ MiB in process RSS.
+            .pragma("cache_size", "-2000");
 
         let source = split::source_dir(opts.get_filename())?;
         let pool = SqlitePoolOptions::new()
-            .max_connections(5)
+            .max_connections(3)
             .connect_with(opts)
             .await?;
 
@@ -1714,20 +1715,31 @@ impl BridgeStore for SqliteStore {
         query: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ConversationSummary>> {
+        // Use the partial covering index `idx_inbox_visible_wxid_ts` to compute per-conversation
+        // counts and latest row IDs without scanning the full `inbox` table or building a giant
+        // window-function temp B-tree in memory.
         let rows = if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
             let pat = format!("%{}%", escape_like(q.trim()));
             sqlx::query(
-                "WITH ranked AS (
-                    SELECT id, wxid, body, type, sendername, direction, timestamp,
-                           ROW_NUMBER() OVER (PARTITION BY wxid ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC) AS rn,
-                           COUNT(*) OVER (PARTITION BY wxid) AS msg_count
-                    FROM inbox
-                    WHERE COALESCE(hidden, 0) = 0
+                "WITH conv_latest AS (
+                    SELECT i.wxid,
+                           COUNT(*) AS msg_count,
+                           (SELECT i2.id
+                            FROM inbox i2
+                            WHERE i2.wxid = i.wxid AND COALESCE(i2.hidden, 0) = 0
+                            ORDER BY i2.timestamp DESC, i2.id DESC
+                            LIMIT 1) AS latest_id
+                    FROM inbox i
+                    WHERE COALESCE(i.hidden, 0) = 0
+                    GROUP BY i.wxid
                  )
-                 SELECT id, wxid, body, type, sendername, direction, timestamp, msg_count
-                 FROM ranked
-                 WHERE rn = 1 AND (wxid LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\' OR COALESCE(sendername, '') LIKE ? ESCAPE '\\')
-                 ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC
+                 SELECT m.id, m.wxid, m.body, m.type, m.sendername, m.direction, m.timestamp, c.msg_count
+                 FROM conv_latest c
+                 JOIN inbox m ON m.id = c.latest_id
+                 WHERE m.wxid LIKE ? ESCAPE '\\'
+                    OR m.body LIKE ? ESCAPE '\\'
+                    OR COALESCE(m.sendername, '') LIKE ? ESCAPE '\\'
+                 ORDER BY m.timestamp DESC, m.id DESC
                  LIMIT ?",
             )
             .bind(&pat)
@@ -1738,17 +1750,22 @@ impl BridgeStore for SqliteStore {
             .await?
         } else {
             sqlx::query(
-                "WITH ranked AS (
-                    SELECT id, wxid, body, type, sendername, direction, timestamp,
-                           ROW_NUMBER() OVER (PARTITION BY wxid ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC) AS rn,
-                           COUNT(*) OVER (PARTITION BY wxid) AS msg_count
-                    FROM inbox
-                    WHERE COALESCE(hidden, 0) = 0
+                "WITH conv_latest AS (
+                    SELECT i.wxid,
+                           COUNT(*) AS msg_count,
+                           (SELECT i2.id
+                            FROM inbox i2
+                            WHERE i2.wxid = i.wxid AND COALESCE(i2.hidden, 0) = 0
+                            ORDER BY i2.timestamp DESC, i2.id DESC
+                            LIMIT 1) AS latest_id
+                    FROM inbox i
+                    WHERE COALESCE(i.hidden, 0) = 0
+                    GROUP BY i.wxid
                  )
-                 SELECT id, wxid, body, type, sendername, direction, timestamp, msg_count
-                 FROM ranked
-                 WHERE rn = 1
-                 ORDER BY CASE WHEN timestamp>100000000000 THEN timestamp/1000 ELSE timestamp END DESC, id DESC
+                 SELECT m.id, m.wxid, m.body, m.type, m.sendername, m.direction, m.timestamp, c.msg_count
+                 FROM conv_latest c
+                 JOIN inbox m ON m.id = c.latest_id
+                 ORDER BY m.timestamp DESC, m.id DESC
                  LIMIT ?",
             )
             .bind(limit)
@@ -1921,11 +1938,15 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn prune_history(&self, before_ts: i64) -> Result<u64> {
-        durable::prune(&self.pool, before_ts).await
+        let deleted = durable::prune(&self.pool, before_ts).await?;
+        let _ = sqlx::query("PRAGMA shrink_memory").execute(&self.pool).await;
+        Ok(deleted)
     }
 
     async fn prune_outbox(&self, before_ts: i64) -> Result<u64> {
-        durable::prune_outbox(&self.pool, before_ts).await
+        let deleted = durable::prune_outbox(&self.pool, before_ts).await?;
+        let _ = sqlx::query("PRAGMA shrink_memory").execute(&self.pool).await;
+        Ok(deleted)
     }
     async fn prune_links_and_reservations(&self, before_ts: i64) -> Result<u64> {
         durable::prune_links_and_reservations(&self.pool, before_ts).await

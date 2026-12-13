@@ -15,6 +15,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+const MAX_PERSISTED_PEERS: usize = 2048;
+const PEER_PRUNE_WATERMARK: usize = MAX_PERSISTED_PEERS + 256;
+const MAX_CHANNEL_STATES: usize = 512;
+
 /// Serializable mirror of `grammers_session::SessionData` so MTProto auth keys,
 /// DC options, peer access hashes, and update pts/qts persist seamlessly in
 /// either SQLite or PostgreSQL via `BridgeStore`.
@@ -150,6 +154,16 @@ impl BridgeMtprotoSession {
             }
         }
 
+        let pruned_on_load = prune_peer_infos(&mut initial);
+        if pruned_on_load > 0 {
+            info!(
+                %role,
+                pruned = pruned_on_load,
+                kept = initial.peer_infos.len(),
+                "compacted oversized MTProto peer cache"
+            );
+        }
+
         let session = Self {
             role: role.to_string(),
             store,
@@ -157,7 +171,7 @@ impl BridgeMtprotoSession {
             last_flushed: Mutex::new(None),
         };
 
-        if import_stats.is_some() {
+        if import_stats.is_some() || pruned_on_load > 0 {
             session.save_now().await?;
         }
 
@@ -301,6 +315,9 @@ impl Session for BridgeMtprotoSession {
                 let entry = guard.peer_infos.entry(id).or_insert_with(|| peer.clone());
                 entry.extend_info(&peer);
                 let changed = before.as_ref() != Some(entry);
+                if guard.peer_infos.len() > PEER_PRUNE_WATERMARK {
+                    prune_peer_infos(&mut guard);
+                }
                 (changed, guard.peer_infos.len())
             };
             if changed && self.should_flush_background(peer_count) {
@@ -344,6 +361,10 @@ impl Session for BridgeMtprotoSession {
                     UpdateState::Channel { id, pts } => {
                         guard.updates_state.channels.retain(|c| c.id != id);
                         guard.updates_state.channels.push(ChannelState { id, pts });
+                        if guard.updates_state.channels.len() > MAX_CHANNEL_STATES {
+                            let excess = guard.updates_state.channels.len() - MAX_CHANNEL_STATES;
+                            guard.updates_state.channels.drain(..excess);
+                        }
                     }
                 }
                 guard.peer_infos.len()
@@ -366,6 +387,45 @@ fn session_has_auth_key(data: &SessionData) -> bool {
         .and_then(|d| d.auth_key)
         .is_some()
         || data.dc_options.values().any(|d| d.auth_key.is_some())
+}
+
+/// Bounds `peer_infos` to `MAX_PERSISTED_PEERS` so legacy GramJS imports with tens of thousands
+/// of historical strangers do not bloat heap RAM or produce multi-MB JSON serialization spikes.
+/// Always preserves all groups/supergroups/channels, self, and bot peers.
+fn prune_peer_infos(data: &mut SessionData) -> usize {
+    let before = data.peer_infos.len();
+    if before <= MAX_PERSISTED_PEERS {
+        return 0;
+    }
+    let mut keep_always = Vec::new();
+    let mut regular_users = Vec::new();
+    for (id, info) in data.peer_infos.drain() {
+        match &info {
+            PeerInfo::Chat { .. } | PeerInfo::Channel { .. } => keep_always.push((id, info)),
+            PeerInfo::User {
+                is_self: Some(true),
+                ..
+            }
+            | PeerInfo::User {
+                bot: Some(true), ..
+            } => keep_always.push((id, info)),
+            PeerInfo::User { id: uid, auth, .. } => {
+                regular_users.push((auth.is_some(), *uid, id, info));
+            }
+        }
+    }
+    let user_budget = MAX_PERSISTED_PEERS.saturating_sub(keep_always.len());
+    // Prefer users with valid access hashes and higher (newer) Telegram IDs.
+    regular_users.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut next = HashMap::with_capacity(keep_always.len() + user_budget.min(regular_users.len()));
+    for (id, info) in keep_always {
+        next.insert(id, info);
+    }
+    for (_, _, id, info) in regular_users.into_iter().take(user_budget) {
+        next.insert(id, info);
+    }
+    data.peer_infos = next;
+    before.saturating_sub(data.peer_infos.len())
 }
 
 #[cfg(test)]
@@ -397,5 +457,65 @@ mod tests {
             .expect("peer persisted");
         assert_eq!(peer.auth(), Some(PeerAuth::from_hash(987654321)));
         Ok(())
+    }
+
+    #[test]
+    fn prune_peer_infos_caps_users_while_preserving_groups_self_and_bots() {
+        let mut data = SessionData::default();
+        // 1 self + 1 bot + 50 chats + 50 channels + 3000 regular users
+        let self_id = PeerId::user(10).unwrap();
+        data.peer_infos.insert(
+            self_id,
+            PeerInfo::User {
+                id: 10,
+                auth: Some(PeerAuth::from_hash(1)),
+                bot: Some(false),
+                is_self: Some(true),
+            },
+        );
+        let bot_id = PeerId::user(20).unwrap();
+        data.peer_infos.insert(
+            bot_id,
+            PeerInfo::User {
+                id: 20,
+                auth: Some(PeerAuth::from_hash(2)),
+                bot: Some(true),
+                is_self: Some(false),
+            },
+        );
+        for i in 1..=50i64 {
+            let cid = PeerId::chat(i).unwrap();
+            data.peer_infos.insert(cid, PeerInfo::Chat { id: i });
+            let chid = PeerId::channel(i).unwrap();
+            data.peer_infos.insert(
+                chid,
+                PeerInfo::Channel {
+                    id: i,
+                    auth: Some(PeerAuth::from_hash(i)),
+                    kind: None,
+                },
+            );
+        }
+        for i in 100..3100i64 {
+            let uid = PeerId::user(i).unwrap();
+            data.peer_infos.insert(
+                uid,
+                PeerInfo::User {
+                    id: i,
+                    auth: Some(PeerAuth::from_hash(i)),
+                    bot: Some(false),
+                    is_self: Some(false),
+                },
+            );
+        }
+        let pruned = prune_peer_infos(&mut data);
+        assert!(pruned > 900);
+        assert_eq!(data.peer_infos.len(), MAX_PERSISTED_PEERS);
+        assert!(data.peer_infos.contains_key(&self_id));
+        assert!(data.peer_infos.contains_key(&bot_id));
+        for i in 1..=50i64 {
+            assert!(data.peer_infos.contains_key(&PeerId::chat(i).unwrap()));
+            assert!(data.peer_infos.contains_key(&PeerId::channel(i).unwrap()));
+        }
     }
 }

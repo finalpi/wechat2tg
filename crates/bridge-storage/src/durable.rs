@@ -62,6 +62,8 @@ pub(super) async fn migrate(pool: &Pool<DB>) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_rs_message_state ON rs.rs_outbox(wx_conversation_id,wx_msg_id,status)",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_rs_destination ON rs.bindings (tg_chat_id,COALESCE(tg_topic_id,0))",
         "UPDATE rs.rs_outbox SET payload_json = '' WHERE status = 'sent' AND payload_json <> ''",
+        "UPDATE inbox SET timestamp = timestamp / 1000 WHERE timestamp > 100000000000",
+        "CREATE INDEX IF NOT EXISTS idx_inbox_visible_wxid_ts ON inbox (wxid, timestamp DESC, id DESC) WHERE COALESCE(hidden, 0) = 0",
     ] {
         let affected = sqlx::query(&sql(stmt)).execute(&mut *tx).await?.rows_affected();
         if stmt.starts_with("INSERT INTO rs.retired_bindings") && affected != 0 {

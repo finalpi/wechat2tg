@@ -546,7 +546,10 @@ pub enum TelegramDeliveryPayload {
     Photo {
         caption_html: Option<String>,
         file_name: String,
+        #[serde(default)]
         data_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spool_id: Option<String>,
         #[serde(default)]
         buttons: Vec<Vec<OutboxButton>>,
     },
@@ -566,7 +569,10 @@ pub enum TelegramDeliveryPayload {
         caption_html: Option<String>,
         file_name: String,
         duration_sec: Option<u32>,
+        #[serde(default)]
         data_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spool_id: Option<String>,
         #[serde(default)]
         width: Option<u32>,
         #[serde(default)]
@@ -579,7 +585,10 @@ pub enum TelegramDeliveryPayload {
     Animation {
         caption_html: Option<String>,
         file_name: String,
+        #[serde(default)]
         data_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spool_id: Option<String>,
     },
     Sticker {
         file_name: String,
@@ -614,7 +623,10 @@ pub enum TelegramDeliveryPayload {
     Document {
         caption_html: Option<String>,
         file_name: String,
+        #[serde(default)]
         data_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spool_id: Option<String>,
     },
     /// In-place Telegram recall edit (spoiler-masked original content, zero extra bubble),
     /// with silent compact italic reply fallback if the original cannot be edited.
@@ -626,6 +638,21 @@ pub enum TelegramDeliveryPayload {
         #[serde(default)]
         en: bool,
     },
+}
+
+impl TelegramDeliveryPayload {
+    pub fn spool_id(&self) -> Option<&str> {
+        match self {
+            Self::SpoolDocument { spool_id, .. } | Self::SpoolVideo { spool_id, .. } => {
+                Some(spool_id.as_str())
+            }
+            Self::Photo { spool_id, .. }
+            | Self::Video { spool_id, .. }
+            | Self::Animation { spool_id, .. }
+            | Self::Document { spool_id, .. } => spool_id.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

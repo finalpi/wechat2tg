@@ -576,9 +576,13 @@ fn main() -> Result<()> {
     }
 
     let _ = dotenvy::dotenv();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
         .enable_all()
-        .thread_stack_size(8 * 1024 * 1024)
+        .thread_stack_size(4 * 1024 * 1024)
         .build()?;
     if bin_name == "wechat-webui" {
         rt.block_on(run_standalone_webui())

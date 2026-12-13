@@ -1650,6 +1650,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
         resolved_att = Some(fetched);
     }
     use bridge_core::TelegramDeliveryPayload as Payload;
+    let mut spooled_path: Option<PathBuf> = None;
     let payload = if let Some(att) = resolved_att.as_deref() {
         use base64::Engine;
         let Some(path) = resolve_media_file(att) else {
@@ -1665,7 +1666,32 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
             Ok(data) => data,
             Err(e) => return internal_err(e.into()),
         };
-        let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let is_voice = matches!(msg.msg_type.as_deref(), Some("voice"));
+        let (data_b64, spool_id) = if !is_voice && bytes.len() > 1024 * 1024 {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let sp = PathBuf::from(
+                std::env::var_os("STORAGE_DIR").unwrap_or_else(|| "storage".into()),
+            )
+            .join("transfer")
+            .join(&sid);
+            if let Some(parent) = sp.parent()
+                && tokio::fs::create_dir_all(parent).await.is_ok()
+                && tokio::fs::write(&sp, &bytes).await.is_ok()
+            {
+                spooled_path = Some(sp);
+                (String::new(), Some(sid))
+            } else {
+                (
+                    base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    None,
+                )
+            }
+        } else {
+            (
+                base64::engine::general_purpose::STANDARD.encode(&bytes),
+                None,
+            )
+        };
         let file_name = read_media_meta(state, att)
             .await
             .and_then(|v| v["name"].as_str().map(str::to_string))
@@ -1676,6 +1702,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
                 caption_html,
                 file_name,
                 data_b64,
+                spool_id,
                 buttons: Vec::new(),
             },
             Some("emoji" | "sticker") => {
@@ -1684,12 +1711,14 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
                         caption_html,
                         file_name,
                         data_b64,
+                        spool_id,
                     }
                 } else {
                     Payload::Photo {
                         caption_html,
                         file_name,
                         data_b64,
+                        spool_id,
                         buttons: Vec::new(),
                     }
                 }
@@ -1698,6 +1727,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
                 caption_html,
                 file_name,
                 data_b64,
+                spool_id,
                 duration_sec: None,
                 width: None,
                 height: None,
@@ -1717,6 +1747,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
                 caption_html,
                 file_name,
                 data_b64,
+                spool_id,
             },
         }
     } else if is_wechat_file_notice {
@@ -2041,7 +2072,12 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
     };
     let payload_json = match serde_json::to_string(&payload) {
         Ok(s) => s,
-        Err(e) => return internal_err(e.into()),
+        Err(e) => {
+            if let Some(sp) = spooled_path {
+                let _ = tokio::fs::remove_file(sp).await;
+            }
+            return internal_err(e.into());
+        }
     };
     let outbox = bridge_storage::NewOutboxItem {
         dedup_key: format!(
@@ -2061,8 +2097,18 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
     };
     match state.store.enqueue_manual_outbox(&outbox, confirm).await {
         Ok(Some(_)) => Json(json!({"id":id,"telegramStatus":"syncing"})).into_response(),
-        Ok(None) => error(StatusCode::CONFLICT, "telegramQueued"),
-        Err(e) => internal_err(e),
+        Ok(None) => {
+            if let Some(sp) = spooled_path {
+                let _ = tokio::fs::remove_file(sp).await;
+            }
+            error(StatusCode::CONFLICT, "telegramQueued")
+        }
+        Err(e) => {
+            if let Some(sp) = spooled_path {
+                let _ = tokio::fs::remove_file(sp).await;
+            }
+            internal_err(e)
+        }
     }
 }
 
