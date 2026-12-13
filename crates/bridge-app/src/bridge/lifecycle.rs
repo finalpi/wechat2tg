@@ -1426,6 +1426,9 @@ impl Bridge {
 pub(super) async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn BridgeStore>, wxid: &str) {
     let mut wx_seq = 0i64;
     let mut room_seq = 0i64;
+    let mut authoritative_contacts: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut completed_full_contact_list = false;
     for page in 0..500 {
         let Ok(resp) = wx.get_contact_list(wxid, wx_seq, room_seq).await else {
             break;
@@ -1439,12 +1442,20 @@ pub(super) async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn Br
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
                     .collect()
             })
             .unwrap_or_default();
         if ids.is_empty() {
+            if !authoritative_contacts.is_empty() {
+                completed_full_contact_list = true;
+            }
             break;
+        }
+        for id in &ids {
+            if !id.ends_with("@chatroom") && !id.ends_with("@im.chatroom") {
+                authoritative_contacts.insert(id.clone());
+            }
         }
         for chunk in ids.chunks(20) {
             if let Ok((contacts, rooms, official_exts)) =
@@ -1491,18 +1502,26 @@ pub(super) async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn Br
             "contact sync batch done"
         );
         if cont == 0 || (next_wx == wx_seq && next_room == room_seq) {
+            completed_full_contact_list = !authoritative_contacts.is_empty();
             break;
         }
         wx_seq = next_wx;
         room_seq = next_room;
     }
-    // Merge bound contacts/rooms that might not have appeared in GetContactList (`v6` parity).
+    // Merge bound contacts/rooms that might not have appeared in GetContactList (`v6` parity),
+    // e.g. @openim enterprise DM bindings.
     if let Ok(bindings) = store.list_bindings().await {
-        let extra_ids: Vec<String> = bindings
-            .iter()
-            .map(|b| b.wxid.clone())
-            .filter(|id| !id.trim().is_empty() && id != "app")
-            .collect();
+        let mut extra_ids = Vec::new();
+        for b in &bindings {
+            let id = b.wxid.trim();
+            if id.is_empty() || id == "app" {
+                continue;
+            }
+            if !b.is_room && !id.ends_with("@chatroom") && !id.ends_with("@im.chatroom") {
+                authoritative_contacts.insert(id.to_string());
+            }
+            extra_ids.push(id.to_string());
+        }
         for chunk in extra_ids.chunks(20) {
             if let Ok((contacts, rooms, official_exts)) =
                 wx.get_contact_details_with_ext(wxid, chunk).await
@@ -1527,7 +1546,31 @@ pub(super) async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn Br
             }
         }
     }
-    // Sync members for all known rooms (both bound and unbound) and seed missing member contacts.
+    // Prune non-friend / stale contact rows (e.g. non-friend group members previously seeded
+    // into `contacts`) once we have a complete authoritative `GetContactList` snapshot.
+    if completed_full_contact_list
+        && !authoritative_contacts.is_empty()
+        && let Ok(stored) = store.list_contacts(None, 50_000).await
+    {
+        let mut pruned = 0usize;
+        for c in stored {
+            if !authoritative_contacts.contains(&c.wxid)
+                && store.delete_contact(&c.wxid).await.unwrap_or(false)
+            {
+                pruned += 1;
+            }
+        }
+        if pruned > 0 {
+            info!(
+                pruned,
+                kept = authoritative_contacts.len(),
+                "pruned non-friend/stale entries from contacts table during directory sync"
+            );
+        }
+    }
+    // Sync members for all known rooms (both bound and unbound) into `room_members` ONLY.
+    // Never insert non-friend group members into `contacts`, otherwise `/user`, `/contacts`,
+    // `/creategroup`, `/invite`, and the WebUI address book are polluted with group strangers.
     let mut room_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Ok(bindings) = store.list_bindings().await {
         for b in bindings {
@@ -1543,47 +1586,169 @@ pub(super) async fn sync_directory_task(wx: &WechatPadClient, store: &Arc<dyn Br
             }
         }
     }
-    let existing_contacts: std::collections::HashSet<String> = store
-        .list_contacts(None, 50_000)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| c.wxid)
-        .collect();
-    let mut seen_member_contacts: std::collections::HashSet<String> = std::collections::HashSet::new();
     for rid in room_ids {
-        if let Ok((members, avatars)) = wx.get_chatroom_members_with_avatars(wxid, &rid).await {
+        if let Ok((members, _avatars)) = wx.get_chatroom_members_with_avatars(wxid, &rid).await {
             let _ = store.upsert_room_members(&members).await;
-            let mut new_contacts = Vec::new();
-            for m in &members {
-                if !m.wxid.is_empty()
-                    && !existing_contacts.contains(&m.wxid)
-                    && seen_member_contacts.insert(m.wxid.clone())
-                {
-                    let nick = m.best_name();
-                    if !nick.is_empty() && nick != m.wxid {
-                        new_contacts.push(Contact {
-                            wxid: m.wxid.clone(),
-                            nickname: nick.to_string(),
-                            remark: String::new(),
-                            alias: String::new(),
-                            avatar_url: avatars.get(&m.wxid).cloned().unwrap_or_default(),
-                            kind: if m.wxid.ends_with("@openim") {
-                                ContactKind::Enterprise
-                            } else {
-                                ContactKind::Personal
-                            },
-                            verify_flag: Some(0),
-                            updated_at: Utc::now().timestamp(),
-                        });
-                    }
-                }
-            }
-            if !new_contacts.is_empty() {
-                let _ = store.upsert_contacts_batch(&new_contacts).await;
-            }
         }
     }
     debug!(%wxid, "contact/room/member directory sync finished");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn directory_sync_prunes_non_friend_group_members_and_never_seeds_them_into_contacts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body_json = if first_line.contains("/Friend/GetContractList") {
+                        serde_json::json!({
+                            "Code": 0,
+                            "Success": true,
+                            "Message": "ok",
+                            "Data": {
+                                "ContactUsernameList": ["wxid_friend1", "1001@chatroom"],
+                                "CurrentWxcontactSeq": 1,
+                                "CurrentChatRoomContactSeq": 1,
+                                "CountinueFlag": 0
+                            }
+                        })
+                    } else if first_line.contains("/Friend/GetContractDetail") {
+                        let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let mut list = Vec::new();
+                        if req_body.contains("wxid_friend1") {
+                            list.push(serde_json::json!({
+                                "UserName": { "string": "wxid_friend1" },
+                                "NickName": { "string": "真实好友" },
+                                "Remark": { "string": "" },
+                                "VerifyFlag": 0
+                            }));
+                        }
+                        if req_body.contains("1001@chatroom") {
+                            list.push(serde_json::json!({
+                                "UserName": { "string": "1001@chatroom" },
+                                "NickName": { "string": "测试群" },
+                                "Remark": { "string": "" },
+                                "VerifyFlag": 0
+                            }));
+                        }
+                        if req_body.contains("259849@openim") {
+                            list.push(serde_json::json!({
+                                "UserName": { "string": "259849@openim" },
+                                "NickName": { "string": "企微绑定好友" },
+                                "Remark": { "string": "" },
+                                "VerifyFlag": 0
+                            }));
+                        }
+                        serde_json::json!({
+                            "Code": 0,
+                            "Success": true,
+                            "Message": "ok",
+                            "Data": { "ContactList": list }
+                        })
+                    } else if first_line.contains("/Group/GetChatRoomMemberDetail") {
+                        serde_json::json!({
+                            "Code": 0,
+                            "Success": true,
+                            "Message": "ok",
+                            "Data": {
+                                "NewChatroomData": {
+                                    "ChatRoomMember": [
+                                        {
+                                            "UserName": "wxid_friend1",
+                                            "NickName": "真实好友",
+                                            "DisplayName": ""
+                                        },
+                                        {
+                                            "UserName": "wxid_stranger_member",
+                                            "NickName": "群里陌生人",
+                                            "DisplayName": "陌生群友"
+                                        }
+                                    ]
+                                }
+                            }
+                        })
+                    } else {
+                        serde_json::json!({ "Code": 0, "Success": true, "Data": {} })
+                    };
+                    let body = body_json.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let store: Arc<dyn BridgeStore> = bridge_storage::connect("sqlite::memory:").await.unwrap();
+        // Pre-populate a previously polluted non-friend group member and a bound @openim DM contact.
+        store
+            .upsert_contact(&Contact {
+                wxid: "wxid_old_stranger".into(),
+                nickname: "旧群陌生人".into(),
+                remark: String::new(),
+                alias: String::new(),
+                avatar_url: String::new(),
+                verify_flag: Some(0),
+                kind: ContactKind::Personal,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_binding(&Binding {
+                wxid: "259849@openim".into(),
+                tg_chat_id: -1001,
+                tg_topic_id: None,
+                title: "企微绑定好友".into(),
+                is_room: false,
+                enabled: true,
+                forward_others: false,
+                avatar_hash: String::new(),
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+
+        let wx = WechatPadClient::new(format!("http://{addr}"), None).unwrap();
+        sync_directory_task(&wx, &store, "wxid_self").await;
+        server.abort();
+
+        let contacts = store.list_contacts(None, 100).await.unwrap();
+        let contact_ids: std::collections::HashSet<String> =
+            contacts.into_iter().map(|c| c.wxid).collect();
+        assert!(contact_ids.contains("wxid_friend1"));
+        assert!(contact_ids.contains("259849@openim"));
+        assert!(
+            !contact_ids.contains("wxid_stranger_member"),
+            "non-friend group members must never be seeded into contacts"
+        );
+        assert!(
+            !contact_ids.contains("wxid_old_stranger"),
+            "previously polluted non-friend group members must be pruned on full sync"
+        );
+
+        let members = store.list_room_members("1001@chatroom").await.unwrap();
+        assert!(
+            members.iter().any(|m| m.wxid == "wxid_stranger_member"),
+            "group members must still be persisted in room_members"
+        );
+    }
 }
 

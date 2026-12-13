@@ -279,6 +279,7 @@ impl Bridge {
     ) {
         let en = self.is_en().await;
         let mut contact = self.store.get_contact(wxid).await.ok().flatten();
+        let was_stored_contact = contact.is_some();
         let profile = if let Some(self_wxid) = self.active_wxid().await {
             self.wx.get_contact_profile(&self_wxid, wxid).await.ok().flatten()
         } else {
@@ -295,7 +296,11 @@ impl Bridge {
                 .await
             && let Some(fresh) = contacts.into_iter().next()
         {
-            let _ = self.store.upsert_contact(&fresh).await;
+            // Only update already-stored address-book contacts; viewing a non-friend
+            // group member via `/members` must never insert them into `contacts`.
+            if was_stored_contact {
+                let _ = self.store.upsert_contact(&fresh).await;
+            }
             contact = Some(fresh);
         }
         let nickname = contact

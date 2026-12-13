@@ -459,7 +459,14 @@ pub(super) async fn handle_avatar(
                 && !c.avatar_url.is_empty()
             {
                 url = Some(c.avatar_url.clone());
-                let _ = state.store.upsert_contact(&c).await;
+                state
+                    .avatar_urls
+                    .write()
+                    .await
+                    .insert(q.wx_id.clone(), c.avatar_url.clone());
+                if state.store.get_contact(&c.wxid).await.ok().flatten().is_some() {
+                    let _ = state.store.upsert_contact(&c).await;
+                }
             } else if let Some(r) = rooms.into_iter().next()
                 && !r.avatar_url.is_empty()
             {

@@ -670,7 +670,7 @@ impl Bridge {
                     .len() as usize;
                 let (caption_rendered, overflow_caption) =
                     split_long_caption(render_caption(caption_html));
-                let caption_fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                let caption_fb = caption_rendered.as_deref().map(render_caption_fallback);
                 let (id, emoji_stripped) = bot
                     .send_large_stream_checked(
                         item.tg_chat_id,
@@ -734,7 +734,7 @@ impl Bridge {
                 let thumb = thumb_b64.and_then(|s| B64.decode(s).ok());
                 let (caption_rendered, overflow_caption) =
                     split_long_caption(render_caption(caption_html));
-                let caption_fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                let caption_fb = caption_rendered.as_deref().map(render_caption_fallback);
                 let (id, emoji_stripped) = bot
                     .send_large_stream_checked(
                         item.tg_chat_id,
@@ -903,7 +903,7 @@ impl Bridge {
                 let sent_msg = if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
                     && let Some(bot_mtp) = &self.bot_mtproto
                 {
-                    let caption_fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                    let caption_fb = caption_rendered.as_deref().map(render_caption_fallback);
                     let (msg_id, emoji_stripped) = bot_mtp
                         .send_large_file_checked(
                             item.tg_chat_id,
@@ -965,7 +965,7 @@ impl Bridge {
                             self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                             let cache_json = self.tg.export_custom_emoji_cache().to_string();
                             let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                            let fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                            let fb = caption_rendered.as_deref().map(render_caption_fallback);
                             self.tg
                                 .send_document(
                                     item.tg_chat_id,
@@ -1013,7 +1013,7 @@ impl Bridge {
                             self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                             let cache_json = self.tg.export_custom_emoji_cache().to_string();
                             let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                            let fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                            let fb = caption_rendered.as_deref().map(render_caption_fallback);
                             self.tg
                                 .send_photo(
                                     item.tg_chat_id,
@@ -1091,7 +1091,7 @@ impl Bridge {
                         self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                         let cache_json = self.tg.export_custom_emoji_cache().to_string();
                         let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                        let fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                        let fb = caption_rendered.as_deref().map(render_caption_fallback);
                         self.tg
                             .send_voice(
                                 item.tg_chat_id,
@@ -1288,7 +1288,7 @@ impl Bridge {
                     let file = tokio::fs::File::open(&tmp_path)
                         .await
                         .map_err(|e| TelegramError::Preparation(e.to_string()))?;
-                    let caption_fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                    let caption_fb = caption_rendered.as_deref().map(render_caption_fallback);
                     let res = bot_mtp
                         .send_large_stream_checked(
                             item.tg_chat_id,
@@ -1361,7 +1361,7 @@ impl Bridge {
                             self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                             let cache_json = self.tg.export_custom_emoji_cache().to_string();
                             let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                            let fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                            let fb = caption_rendered.as_deref().map(render_caption_fallback);
                             self.tg
                                 .send_video_full(
                                     item.tg_chat_id,
@@ -1431,7 +1431,7 @@ impl Bridge {
                         self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                         let cache_json = self.tg.export_custom_emoji_cache().to_string();
                         let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                        let fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                        let fb = caption_rendered.as_deref().map(render_caption_fallback);
                         self.tg
                             .send_animation(
                                 item.tg_chat_id,
@@ -1499,7 +1499,7 @@ impl Bridge {
                 let sent_msg = if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES
                     && let Some(bot_mtp) = &self.bot_mtproto
                 {
-                    let caption_fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                    let caption_fb = caption_rendered.as_deref().map(render_caption_fallback);
                     let (msg_id, emoji_stripped) = bot_mtp
                         .send_large_file_checked(
                             item.tg_chat_id,
@@ -1560,7 +1560,7 @@ impl Bridge {
                             self.tg.mark_custom_emoji_rejected(item.tg_chat_id);
                             let cache_json = self.tg.export_custom_emoji_cache().to_string();
                             let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
-                            let fb = caption_rendered.as_deref().map(&render_caption_fallback);
+                            let fb = caption_rendered.as_deref().map(render_caption_fallback);
                             self.tg
                                 .send_document(
                                     item.tg_chat_id,
