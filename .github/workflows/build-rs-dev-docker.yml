@@ -168,9 +168,9 @@ jobs:
           export "BINDGEN_EXTRA_CLANG_ARGS_${TU}=-isystem ${MUSL_INC}"
           if [ -n "$LLD_BIN" ]; then
             LLD_DIR="$(dirname "$LLD_BIN")"
-            RFLAGS="-C link-arg=-B${LLD_DIR} -C link-arg=-fuse-ld=lld"
+            RFLAGS="-C force-unwind-tables=no -C link-arg=-B${LLD_DIR} -C link-arg=-fuse-ld=lld"
           else
-            RFLAGS="-C link-arg=-fuse-ld=lld"
+            RFLAGS="-C force-unwind-tables=no -C link-arg=-fuse-ld=lld"
           fi
           export "CARGO_TARGET_${TU}_RUSTFLAGS=${RFLAGS}"
 

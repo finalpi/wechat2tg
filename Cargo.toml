@@ -57,7 +57,7 @@ debug = false
 [profile.release]
 opt-level = "z"
 lto = "thin"
-codegen-units = 16
+codegen-units = 1
 panic = "abort"
 strip = true
 

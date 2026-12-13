@@ -97,7 +97,13 @@ impl Bridge {
                             if !page.flags.is_empty() {
                                 let _ = self.store.backfill_contact_verify_flags(&page.flags).await;
                                 let mut st = self.classifier_state.lock().await;
+                                const MAX_DIRECTORY_FLAGS: usize = 8192;
                                 for (id, f) in page.flags {
+                                    if !st.directory_flags.contains_key(&id)
+                                        && st.directory_flags.len() >= MAX_DIRECTORY_FLAGS
+                                    {
+                                        break;
+                                    }
                                     st.directory_flags.insert(id, f);
                                 }
                             }
@@ -143,18 +149,38 @@ impl Bridge {
             {
                 let vf = c.verify_flag;
                 let _ = self.store.upsert_contact(&c).await;
-                self.classifier_state
-                    .lock()
-                    .await
-                    .completed
-                    .insert(wxid.to_string(), (vf, now2));
+                {
+                    let mut st = self.classifier_state.lock().await;
+                    if st.completed.len() >= 4096 {
+                        st.completed.retain(|_, (v, at)| v.is_some() || now2 - *at < 30);
+                        if st.completed.len() >= 4096 {
+                            let drop_n = st.completed.len() / 2;
+                            let victims: Vec<String> =
+                                st.completed.keys().take(drop_n).cloned().collect();
+                            for v in victims {
+                                st.completed.remove(&v);
+                            }
+                        }
+                    }
+                    st.completed.insert(wxid.to_string(), (vf, now2));
+                }
                 return is_official_verify_flag(vf);
             }
-            self.classifier_state
-                .lock()
-                .await
-                .completed
-                .insert(wxid.to_string(), (None, now2));
+            {
+                let mut st = self.classifier_state.lock().await;
+                if st.completed.len() >= 4096 {
+                    st.completed.retain(|_, (v, at)| v.is_some() || now2 - *at < 30);
+                    if st.completed.len() >= 4096 {
+                        let drop_n = st.completed.len() / 2;
+                        let victims: Vec<String> =
+                            st.completed.keys().take(drop_n).cloned().collect();
+                        for v in victims {
+                            st.completed.remove(&v);
+                        }
+                    }
+                }
+                st.completed.insert(wxid.to_string(), (None, now2));
+            }
         }
 
         // Unknown (`None`): caller MUST fail closed on filtering and refrain from creating unverified topics/groups.
