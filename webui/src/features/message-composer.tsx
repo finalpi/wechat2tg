@@ -1,4 +1,4 @@
-import {useEffect, useId, useLayoutEffect, useRef, useState} from 'react'
+import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {createRequestId} from '@/lib/request-id'
 import {AtSign, Paperclip, Send, Smile, X} from 'lucide-react'
 import {Button} from '@/components/ui/button'
@@ -13,10 +13,32 @@ import {EmojiPicker} from './emoji-picker'
 import {MessageEditor, type MessageEditorHandle} from './message-editor'
 import {composerMentions, editMentions, insertMention, mentionQuery, replaceMentionRange, type InlineMention, type MentionQuery} from '@/lib/composer-mentions'
 
+const MAX_FILES_PER_BATCH = 9
+const MAX_FILE_BYTES = 50 * 1024 * 1024
+
+function formatFileSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function DraftFileThumb({file}: {file: File}) {
+  const isImage = file.type.startsWith('image/')
+  const url = useMemo(() => (isImage ? URL.createObjectURL(file) : ''), [file, isImage])
+  useEffect(() => {
+    if (!url) return
+    return () => URL.revokeObjectURL(url)
+  }, [url])
+  if (url) {
+    return <img src={url} alt={file.name} className="size-10 shrink-0 rounded-lg object-cover" />
+  }
+  return <Paperclip />
+}
+
 export interface ComposerDraft {
   body?: string
   quote?: ChatMessage | null
-  file?: File | null
+  files?: File[]
   voice?: boolean
   selected?: Member[]
   all?: boolean
@@ -26,12 +48,13 @@ export interface ComposerDraft {
   error?: string
 }
 
-export function MessageComposer({token, contact, online, quote, draft, onClearQuote, onSent, onAuthError, offlineReason}: {
-  token: string; contact: Contact; online: boolean; quote: ChatMessage | null; draft: ComposerDraft; offlineReason?:string
+export function MessageComposer({token, contact, online, quote, draft, droppedBatch, onClearQuote, onSent, onAuthError, offlineReason}: {
+  token: string; contact: Contact; online: boolean; quote: ChatMessage | null; draft: ComposerDraft; droppedBatch?: {id: number; files: File[]} | null; offlineReason?:string
   onClearQuote: () => void; onSent: (row: ChatMessage) => void; onAuthError: (error: unknown) => void
 }) {
   const [body, setBody] = useState(draft.body || '')
-  const [file, setFile] = useState<File | null>(draft.file || null)
+  const [files, setFiles] = useState<File[]>(draft.files || [])
+  const hasFiles = files.length > 0
   const [voice, setVoice] = useState(draft.voice || false)
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
@@ -79,14 +102,14 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
   const memberGeneration = useRef(0)
   const mounted = useRef(true)
   useEffect(() => {mounted.current = true; return () => {mounted.current = false}}, [])
-  useEffect(() => {if (!draft.inFlight) Object.assign(draft, {body, file, voice, selected, all, inlineMentions, attempt: attempt.current})}, [draft, body, file, voice, selected, all, inlineMentions, pending])
+  useEffect(() => {if (!draft.inFlight) Object.assign(draft, {body, files, voice, selected, all, inlineMentions, attempt: attempt.current})}, [draft, body, files, voice, selected, all, inlineMentions, pending])
   useEffect(() => {
-    const warn = (event: BeforeUnloadEvent) => {if (draft.body?.trim() || draft.file || draft.attempt || draft.inFlight) {event.preventDefault(); event.returnValue = ''}}
+    const warn = (event: BeforeUnloadEvent) => {if (draft.body?.trim() || draft.files?.length || draft.attempt || draft.inFlight) {event.preventDefault(); event.returnValue = ''}}
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
   }, [draft])
   useEffect(() => {
-    if (quote && !draft.inFlight && !attempt.current) {setFile(null); setSelected([]); setAll(false); setInlineMentions([]); setShowMembers(false); setMentionTarget(null)}
+    if (quote && !draft.inFlight && !attempt.current) {setFiles([]); setVoice(false); setSelected([]); setAll(false); setInlineMentions([]); setShowMembers(false); setMentionTarget(null)}
   }, [quote, draft])
 
   const closeMembers = () => {
@@ -134,7 +157,7 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
 
   const updateMentionQuery = (value: string, start: number, end: number, tokens = inlineMentions) => {
     selection.current = {start, end}
-    if (contact.kind !== 'group' || quote || file || composing.current || locked || !online || dismissedMention.current === `${value}:${start}`) return
+    if (contact.kind !== 'group' || quote || hasFiles || composing.current || locked || !online || dismissedMention.current === `${value}:${start}`) return
     const target = mentionQuery(value, start, end, tokens)
     setMentionTarget(target); setShowMembers(Boolean(target))
     if (target) {
@@ -160,7 +183,7 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
     ...(canMentionAll ? [{wxId: 'notify@all', name: '所有人', displayName: '所有人', hasAvatar: false}] : []), ...members,
   ]
   const chooseMember = (member: Pick<Member, 'wxId' | 'name' | 'displayName'>) => {
-    if (!mentionTarget || locked || !online || quote || file) return
+    if (!mentionTarget || locked || !online || quote || hasFiles) return
     const ids = new Set([...selected.map(item => item.wxId), ...inlineMentions.map(item => item.wxId)].filter(id => id !== 'notify@all'))
     if (member.wxId !== 'notify@all' && !ids.has(member.wxId) && ids.size >= 20) {setMemberError('每条消息最多 @ 20 位成员。'); return}
     const result = insertMention(body, mentionTarget, member, inlineMentions)
@@ -171,20 +194,28 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
   }
 
   const submit = async () => {
-    if (busyRef.current || draft.inFlight || !online || (!attempt.current && !body.trim() && !file)) return
+    if (busyRef.current || draft.inFlight || !online || (!attempt.current && !body.trim() && !hasFiles)) return
     busyRef.current = true; draft.inFlight = true; draft.error = ''; setBusy(true); setError('')
     setFocusAfterSend(false)
     try {
       if (!attempt.current) {
         const id = createRequestId()
-        const attachment = file ? await messagesApi.upload(token, file, voice) : undefined
         const parts: SendMessage[] = []
         const content = composerMentions(body, selected, all, inlineMentions)
         if (body.trim()) parts.push({wxId: contact.wxId, body: content.body, requestId: `${id}-text`,
           ...(quote ? {replyToId: quote.id} : {}),
           ...(content.mentions ? {mentions: content.mentions} : {}),
         })
-        if (attachment) parts.push({wxId: contact.wxId, body: '', attachmentId: attachment.id, requestId: `${id}-file`})
+        const sendAsVoice = files.length === 1 && voice
+        for (let idx = 0; idx < files.length; idx++) {
+          const attachment = await messagesApi.upload(token, files[idx], sendAsVoice)
+          parts.push({
+            wxId: contact.wxId,
+            body: '',
+            attachmentId: attachment.id,
+            requestId: files.length === 1 ? `${id}-file` : `${id}-file-${idx}`,
+          })
+        }
         attempt.current = {parts, next: 0}
         draft.attempt = attempt.current
       }
@@ -195,11 +226,11 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
         onSent(row)
       }
       attempt.current = null
-      Object.assign(draft, {body: '', quote: null, file: null, voice: false, selected: [], all: false, inlineMentions: [], attempt: null, error: ''})
+      Object.assign(draft, {body: '', quote: null, files: [], voice: false, selected: [], all: false, inlineMentions: [], attempt: null, error: ''})
       if (!mounted.current) return
       selection.current = {start: 0, end: 0}
       setFocusAfterSend(true)
-      setPending(false); setBody(''); setFile(null); setVoice(false); setSelected([]); setAll(false); setInlineMentions([]); setShowMembers(false); setMentionTarget(null); setShowEmoji(false); onClearQuote()
+      setPending(false); setBody(''); setFiles([]); setVoice(false); setSelected([]); setAll(false); setInlineMentions([]); setShowMembers(false); setMentionTarget(null); setShowEmoji(false); onClearQuote()
     } catch (e) {
       const text = messageError(e)
       draft.error = text
@@ -215,7 +246,7 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
     const timer = window.setInterval(() => {
       if (draft.inFlight) return
       attempt.current = draft.attempt
-      setPending(Boolean(draft.attempt)); setBody(draft.body || ''); setFile(draft.file || null)
+      setPending(Boolean(draft.attempt)); setBody(draft.body || ''); setFiles(draft.files || [])
       setSelected(draft.selected || []); setAll(draft.all || false); setVoice(draft.voice || false)
       setInlineMentions(draft.inlineMentions || []); setError(draft.error || '')
       if (!draft.quote) onClearQuote()
@@ -236,17 +267,55 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
     if (!element.textContent) editor.setSelectionRange(0, 0)
   }, [locked, focusAfterSend])
   useEffect(() => {
-    if (locked || !online || quote || file) {setShowMembers(false); setMentionTarget(null)}
+    if (locked || !online || quote || hasFiles) {setShowMembers(false); setMentionTarget(null)}
     if (locked) setShowEmoji(false)
-  }, [locked, online, quote, file])
-  const chooseFile = (candidate?: File) => {
-    if (!candidate) return
-    if (!candidate.size || candidate.size > 50 * 1024 * 1024) {setError('请选择 0～50 MB 的非空文件。'); return}
+  }, [locked, online, quote, hasFiles])
+  const addFiles = useCallback((incoming: Iterable<File>) => {
+    const candidates = Array.from(incoming).filter(Boolean)
+    if (!candidates.length) return
+    if (locked) return
+    if (!online) {setError(offlineReason || '微信未连接，暂时无法添加文件。'); return}
     if (quote || all || selected.length || inlineMentions.length) {setError('引用或 @ 消息仅支持文字，请先取消。'); return}
-    setError(''); setFile(candidate)
-  }
+    const valid: File[] = []
+    let skippedSize = 0
+    for (const candidate of candidates) {
+      if (!candidate.size || candidate.size > MAX_FILE_BYTES) {
+        skippedSize++
+        continue
+      }
+      valid.push(candidate)
+    }
+    if (!valid.length) {
+      setError('请选择 0～50 MB 的非空文件。')
+      return
+    }
+    let truncated = false
+    setFiles(prev => {
+      const next = [...prev]
+      for (const item of valid) {
+        if (next.length >= MAX_FILES_PER_BATCH) {
+          truncated = true
+          break
+        }
+        next.push(item)
+      }
+      if (next.length !== 1) setVoice(false)
+      return next
+    })
+    const notes: string[] = []
+    if (skippedSize > 0) notes.push(`已跳过 ${skippedSize} 个空文件或超过 50 MB 的文件`)
+    if (truncated) notes.push(`单次最多添加 ${MAX_FILES_PER_BATCH} 个文件`)
+    setError(notes.length ? `${notes.join('；')}。` : '')
+  }, [locked, online, offlineReason, quote, all, selected.length, inlineMentions.length])
 
-  const canSend = !(busy || Boolean(draft.inFlight) || !online || (!pending && !body.trim() && !file))
+  const lastDropId = useRef(0)
+  useEffect(() => {
+    if (!droppedBatch || droppedBatch.id === lastDropId.current) return
+    lastDropId.current = droppedBatch.id
+    addFiles(droppedBatch.files)
+  }, [droppedBatch, addFiles])
+
+  const canSend = !(busy || Boolean(draft.inFlight) || !online || (!pending && !body.trim() && !hasFiles))
 
   return <div ref={composer} className="relative shrink-0 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 md:px-4 md:pb-4">
     {showEmoji && <EmojiPicker onClose={() => {setShowEmoji(false); textarea.current?.focus()}} onPick={text => {insertText(text); setShowEmoji(false)}} />}
@@ -274,11 +343,11 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
 
       {/* Top lightweight toolbar + closable quote preview */}
       <div className="flex flex-wrap items-center gap-1">
-        <input ref={input} type="file" className="hidden" aria-label="选择附件" onChange={e => {chooseFile(e.target.files?.[0]); e.target.value = ''}} />
+        <input ref={input} type="file" multiple className="hidden" aria-label="选择附件" onChange={e => {if (e.target.files?.length) addFiles(e.target.files); e.target.value = ''}} />
         <Button variant="ghost" size="icon" className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="微信表情" title="微信表情" aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}><Smile className="size-[18px]" /></Button>
-        <Button variant="ghost" size="icon" className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="附件" title="发送文件或图片" disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}><Paperclip className="size-[18px]" /></Button>
+        <Button variant="ghost" size="icon" className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="附件" title="发送文件或图片（支持拖拽/多选）" disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}><Paperclip className="size-[18px]" /></Button>
         {contact.kind === 'group' && (
-          <Button variant="ghost" size="icon" className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="提及群成员" title="@ 群成员" disabled={locked || !online || Boolean(quote) || Boolean(file)} onClick={() => {setShowEmoji(false); insertText('@')}}><AtSign className="size-[18px]" /></Button>
+          <Button variant="ghost" size="icon" className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="提及群成员" title="@ 群成员" disabled={locked || !online || Boolean(quote) || hasFiles} onClick={() => {setShowEmoji(false); insertText('@')}}><AtSign className="size-[18px]" /></Button>
         )}
         {quote && (
           <div className="ml-1 flex min-w-0 max-w-full flex-1 items-center justify-between gap-2 rounded-xl border border-border/70 bg-background/45 py-1 pl-2.5 pr-1 text-xs text-muted-foreground">
@@ -295,13 +364,33 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
         {all ? <Button size="sm" variant="secondary" className="h-6 rounded-lg px-2 text-xs" disabled={locked} onClick={() => setAll(false)}>@所有人 <X className="size-3" /></Button>
           : selected.map(member => <Button key={member.wxId} size="sm" variant="secondary" className="h-6 rounded-lg px-2 text-xs" disabled={locked} onClick={() => setSelected(rows => rows.filter(row => row.wxId !== member.wxId))}>@{member.displayName || member.name} <X className="size-3" /></Button>)}
       </div>}
-      {file && <div className="flex flex-col gap-2">
-        <Attachment state={busy ? 'uploading' : 'idle'}>
-          <AttachmentMedia><Paperclip /></AttachmentMedia>
-          <AttachmentContent><AttachmentTitle>{file.name}</AttachmentTitle><AttachmentDescription className="tabular-nums">{(file.size / 1024 / 1024).toFixed(1)} MB</AttachmentDescription></AttachmentContent>
-          <AttachmentActions><Button variant="ghost" size="icon" aria-label="移除附件" disabled={locked} onClick={() => setFile(null)}><X /></Button></AttachmentActions>
-        </Attachment>
-        <Field orientation="horizontal"><Switch id="send-as-voice" checked={voice} disabled={locked} onCheckedChange={setVoice} /><FieldLabel htmlFor="send-as-voice">作为语音发送</FieldLabel></Field>
+      {hasFiles && <div className="flex flex-col gap-2">
+        <div className="flex max-h-40 flex-col gap-1.5 overflow-y-auto pr-0.5">
+          {files.map((item, idx) => (
+            <Attachment key={`${item.name}-${item.size}-${item.lastModified}-${idx}`} state={busy ? 'uploading' : 'idle'}>
+              <AttachmentMedia><DraftFileThumb file={item} /></AttachmentMedia>
+              <AttachmentContent>
+                <AttachmentTitle>{item.name}</AttachmentTitle>
+                <AttachmentDescription className="tabular-nums">{formatFileSize(item.size)}</AttachmentDescription>
+              </AttachmentContent>
+              <AttachmentActions>
+                <Button variant="ghost" size="icon" aria-label={`移除附件 ${item.name}`} disabled={locked} onClick={() => setFiles(prev => {const next = prev.filter((_, i) => i !== idx); if (next.length !== 1) setVoice(false); return next})}><X /></Button>
+              </AttachmentActions>
+            </Attachment>
+          ))}
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {files.length === 1 ? (
+            <Field orientation="horizontal"><Switch id="send-as-voice" checked={voice} disabled={locked} onCheckedChange={setVoice} /><FieldLabel htmlFor="send-as-voice">作为语音发送</FieldLabel></Field>
+          ) : (
+            <span className="text-xs text-muted-foreground">已选择 {files.length} 个附件（最多 {MAX_FILES_PER_BATCH} 个）</span>
+          )}
+          {files.length > 1 && (
+            <Button variant="ghost" size="sm" className="h-7 rounded-lg px-2 text-xs text-muted-foreground hover:text-foreground" disabled={locked} onClick={() => {setFiles([]); setVoice(false)}}>
+              清空附件
+            </Button>
+          )}
+        </div>
       </div>}
       {error && <Alert variant="destructive"><AlertDescription>{error}{pending && ' 重试会使用同一请求，不会重新提交已受理的部分。'}</AlertDescription></Alert>}
       {pending && <Button variant="outline" size="sm" className="self-start rounded-xl" disabled={busy} onClick={() => {if (window.confirm('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？')) {attempt.current = null; draft.attempt = null; setPending(false); setError('')}}}>放弃重试</Button>}
@@ -314,7 +403,7 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
           onSelect={updateMentionQuery}
           onCompositionStart={() => {composing.current = true; setShowMembers(false)}}
           onCompositionEnd={() => {composing.current = false}}
-          onPaste={e => {const pasted = e.clipboardData.files[0]; if (pasted && !locked) {e.preventDefault(); chooseFile(pasted)}}}
+          onPaste={e => {if (e.clipboardData.files.length && !locked) {e.preventDefault(); addFiles(e.clipboardData.files)}}}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing || composing.current || e.keyCode === 229) return
             if (showMembers) {
@@ -341,7 +430,7 @@ export function MessageComposer({token, contact, online, quote, draft, onClearQu
       {/* Bottom row: hint + rounded-xl send button */}
       <div className="flex items-center justify-between gap-2 pt-0.5">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="hidden text-[11px] text-muted-foreground md:inline">Enter 发送 · Shift+Enter 换行</span>
+          <span className="hidden text-[11px] text-muted-foreground md:inline">Enter 发送 · Shift+Enter 换行 · 支持拖拽或粘贴文件</span>
           {body.length > 3600 && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{body.length}/4000</span>}
         </div>
         <Button

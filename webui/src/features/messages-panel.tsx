@@ -1,6 +1,6 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {AlertCircle, ArrowDown, ArrowLeft, Command, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRight, Users, Settings, Sun, Moon, LogOut, QrCode, Send} from 'lucide-react'
+import {AlertCircle, ArrowDown, ArrowLeft, Command, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRight, Users, Settings, Sun, Moon, LogOut, QrCode, Send, Upload} from 'lucide-react'
 import {AccountConnectDialog} from './account-connect-dialog'
 import {NotificationSettingsDialog} from './notification-settings'
 import {ChatInfoDialog, CreateGroupDialog} from './chat-management-dialogs'
@@ -49,6 +49,7 @@ const StableMessageComposer = memo(MessageComposer, (prev, next) =>
   && prev.offlineReason === next.offlineReason
   && prev.quote === next.quote
   && prev.draft === next.draft
+  && prev.droppedBatch === next.droppedBatch
   && prev.onClearQuote === next.onClearQuote
   && prev.onSent === next.onSent
   && prev.onAuthError === next.onAuthError,
@@ -380,8 +381,59 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
   const clearQuote = useCallback(() => setQuote(null), [])
   const publication = contact.category==='official' || contact.category==='service'
   const messageGroups = useMemo(()=>groupChatMessages(rows,publication,contact.kind==='group'),[rows,publication,contact.kind])
+  const dragDepth = useRef(0)
+  const dropSeq = useRef(0)
+  const [draggingFiles, setDraggingFiles] = useState(false)
+  const [droppedBatch, setDroppedBatch] = useState<{id: number; files: File[]} | null>(null)
+  const hasDraggedFiles = (e: React.DragEvent) => Array.from(e.dataTransfer?.types || []).includes('Files')
 
-  return <section className="chat-stage-ambient relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background" aria-label={`与 ${contact.name} 的会话`}>
+  return <section
+    className="chat-stage-ambient relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background"
+    aria-label={`与 ${contact.name} 的会话`}
+    onDragEnter={e => {
+      if (!hasDraggedFiles(e)) return
+      e.preventDefault()
+      dragDepth.current += 1
+      setDraggingFiles(true)
+    }}
+    onDragOver={e => {
+      if (!hasDraggedFiles(e)) return
+      e.preventDefault()
+      e.dataTransfer.dropEffect = online && networkOnline ? 'copy' : 'none'
+    }}
+    onDragLeave={e => {
+      if (!hasDraggedFiles(e)) return
+      e.preventDefault()
+      dragDepth.current = Math.max(0, dragDepth.current - 1)
+      if (dragDepth.current === 0) setDraggingFiles(false)
+    }}
+    onDrop={e => {
+      if (!hasDraggedFiles(e)) return
+      e.preventDefault()
+      dragDepth.current = 0
+      setDraggingFiles(false)
+      const list = Array.from(e.dataTransfer?.files || [])
+      if (list.length) {
+        dropSeq.current += 1
+        setDroppedBatch({id: dropSeq.current, files: list})
+      }
+    }}
+  >
+    {draggingFiles && (
+      <div className="pointer-events-none absolute inset-3 z-30 flex flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed border-primary/70 bg-background/88 p-6 text-center shadow-lg backdrop-blur-sm">
+        <div className="flex size-14 items-center justify-center rounded-2xl bg-primary/15 text-primary">
+          <Upload className="size-7" />
+        </div>
+        <div className="flex flex-col gap-1">
+          <p className="text-base font-semibold text-foreground">
+            松开鼠标添加到发送区 · {contact.name || contact.wxId}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            支持拖拽图片、视频或任意文件（单文件最大 50 MB，可一次拖入最多 9 个）
+          </p>
+        </div>
+      </div>
+    )}
     <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border/75 bg-card/75 px-3 backdrop-blur-md md:gap-3 md:px-5">
       {focused && <div className="hidden md:block">{controls}</div>}
       <Button variant="ghost" size="icon" className="rounded-xl md:hidden" aria-label="返回会话列表" onClick={onBack}><ArrowLeft /></Button>
@@ -539,7 +591,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
       </MessageScrollerProvider>
     )}
     <OfficialAccountMenu token={token} contact={contact} events={events} onAuthError={onAuthError} />
-    <StableMessageComposer token={token} contact={contact} online={online && networkOnline} offlineReason={networkOnline?undefined:'网络已断开，草稿已保留；恢复后请手动发送。'} draft={draft} quote={quote} onClearQuote={clearQuote} onSent={sent} onAuthError={onAuthError} />
+    <StableMessageComposer token={token} contact={contact} online={online && networkOnline} offlineReason={networkOnline?undefined:'网络已断开，草稿已保留；恢复后请手动发送。'} draft={draft} droppedBatch={droppedBatch} quote={quote} onClearQuote={clearQuote} onSent={sent} onAuthError={onAuthError} />
   </section>
 }
 

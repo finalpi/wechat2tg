@@ -185,7 +185,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
 
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
-      if (busy || Object.keys(draft).length || [...messageDrafts.values()].some(draft => draft.body?.trim() || draft.file || draft.attempt || draft.inFlight || draft.quote || draft.selected?.length || draft.all || draft.voice)) {event.preventDefault(); event.returnValue = ''}
+      if (busy || Object.keys(draft).length || [...messageDrafts.values()].some(draft => draft.body?.trim() || draft.files?.length || draft.attempt || draft.inFlight || draft.quote || draft.selected?.length || draft.all || draft.voice)) {event.preventDefault(); event.returnValue = ''}
     }
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
