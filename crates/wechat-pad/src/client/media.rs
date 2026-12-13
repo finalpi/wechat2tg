@@ -501,7 +501,8 @@ impl WechatPadClient {
             let wait_secs = if resp.code == -8
                 && !resp.success
                 && (resp.message.contains("未找到唯一的本地语音消息")
-                    || resp.message.contains("微信响应缺少最终语音结果"))
+                    || resp.message.contains("微信响应缺少最终语音结果")
+                    || resp.message.contains("微信未确认语音上传进度"))
             {
                 if grace_idx >= grace_secs.len() {
                     bail!("voiceTranscriptionNotReady");

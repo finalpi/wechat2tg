@@ -1256,7 +1256,7 @@ impl Bridge {
                         .await
                         .ok()
                         .flatten()
-                        .unwrap_or_else(|| "wechat".into())
+                        .unwrap_or_else(|| "auto".into())
                         .trim()
                         .to_ascii_lowercase();
                         let tencent_id = bridge_webui::v6_setting(

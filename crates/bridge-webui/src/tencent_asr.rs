@@ -74,8 +74,11 @@ pub async fn transcribe_tencent_asr(
     .to_string();
 
     let hashed_payload = hex_lower(&Sha256::digest(payload.as_bytes()));
-    let canonical_headers = format!("content-type:application/json; charset=utf-8\nhost:{host}\n");
-    let signed_headers = "content-type;host";
+    let action_lower = action.to_ascii_lowercase();
+    let canonical_headers = format!(
+        "content-type:application/json; charset=utf-8\nhost:{host}\nx-tc-action:{action_lower}\n"
+    );
+    let signed_headers = "content-type;host;x-tc-action";
     let canonical_request = format!(
         "POST\n/\n\n{canonical_headers}\n{signed_headers}\n{hashed_payload}"
     );

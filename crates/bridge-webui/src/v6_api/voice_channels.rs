@@ -328,7 +328,7 @@ pub(super) async fn handle_message_transcribe(
         .await
         .ok()
         .flatten()
-        .unwrap_or_else(|| "wechat".into())
+        .unwrap_or_else(|| "auto".into())
         .trim()
         .to_ascii_lowercase();
     let tencent_id = crate::v6_setting(state.store.as_ref(), "TENCENT_SECRET_ID")

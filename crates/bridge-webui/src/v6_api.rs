@@ -410,7 +410,7 @@ mod switching_tests {
     }
 
     #[test]
-    fn voice_transcript_provider_defaults_to_wechat() {
+    fn voice_transcript_provider_defaults_to_auto() {
         let mut fields = json!([]);
         let mut values = json!({});
         let mut secrets = json!({});
@@ -422,6 +422,6 @@ mod switching_tests {
             &mut secrets,
             &mut overrides,
         );
-        assert_eq!(values["VOICE_TRANSCRIPT_PROVIDER"], "wechat");
+        assert_eq!(values["VOICE_TRANSCRIPT_PROVIDER"], "auto");
     }
 }

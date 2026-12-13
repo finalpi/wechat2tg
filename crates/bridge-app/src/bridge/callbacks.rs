@@ -2447,6 +2447,8 @@ impl Bridge {
                         .await;
                     // Preserve any non-`wvt:` inline buttons on this message when clearing the button.
                     let remaining_kb = remaining_markup_without_prefix(m.reply_markup.as_ref(), "wvt:");
+                    let orig_cap_html =
+                        rebuild_voice_caption_html(m.caption.as_deref(), m.caption_entities.as_deref());
                     let service = self.clone();
                     let chat_id = m.chat.id;
                     let msg_id = m.message_id;
@@ -2460,25 +2462,97 @@ impl Bridge {
                         .edit_message_reply_markup(chat_id, msg_id, Some(&busy_kb))
                         .await;
                     tokio::spawn(async move {
-                        match service.wx.voice_to_text(&wxid, &talker, &new_msg_id).await {
+                        let provider = bridge_webui::v6_setting(
+                            service.store.as_ref(),
+                            "VOICE_TRANSCRIPT_PROVIDER",
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "auto".into())
+                        .trim()
+                        .to_ascii_lowercase();
+                        let tencent_id = bridge_webui::v6_setting(
+                            service.store.as_ref(),
+                            "TENCENT_SECRET_ID",
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                        let tencent_key = bridge_webui::v6_setting(
+                            service.store.as_ref(),
+                            "TENCENT_SECRET_KEY",
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                        let has_tencent =
+                            !tencent_id.trim().is_empty() && !tencent_key.trim().is_empty();
+
+                        let mut result: anyhow::Result<String> =
+                            Err(anyhow::anyhow!("no transcript provider"));
+                        if (provider == "tencent" || (provider == "auto" && has_tencent))
+                            && let Some(id) = inbox_row_id
+                            && let Ok(Some(row)) = service.store.get_inbox_message(id).await
+                            && let Some((audio_bytes, fmt)) =
+                                load_cached_voice_audio(row.attachment_id.as_deref()).await
+                        {
+                            result = crate::tencent_asr::transcribe_tencent_asr(
+                                tencent_id.trim(),
+                                tencent_key.trim(),
+                                &audio_bytes,
+                                fmt,
+                            )
+                            .await;
+                        }
+                        if result.is_err() && provider != "tencent" {
+                            result = service.wx.voice_to_text(&wxid, &talker, &new_msg_id).await;
+                        }
+
+                        match result {
                             Ok(text) if !text.trim().is_empty() => {
                                 let cleaned = text.trim();
-                                let opts = SendOptions {
-                                    topic_id,
-                                    reply_to_message_id: Some(msg_id),
-                                    reply_markup: None,
-                                    disable_link_preview: Some(true),
-                                    raw_wechat_content: true,
-                                    ..Default::default()
+                                let next_cap = if orig_cap_html.trim().is_empty() {
+                                    escape_html(cleaned)
+                                } else {
+                                    format!("{}\n{}", orig_cap_html.trim(), escape_html(cleaned))
                                 };
-                                let _ = service
-                                    .tg
-                                    .send_message(chat_id, &escape_html(cleaned), &opts)
-                                    .await;
-                                let _ = service
-                                    .tg
-                                    .edit_message_reply_markup(chat_id, msg_id, Some(&remaining_kb))
-                                    .await;
+                                let edited = bridge_core::visible_utf16_len(&next_cap) <= 1024
+                                    && service
+                                        .tg
+                                        .edit_message_caption_with_pos(
+                                            chat_id,
+                                            msg_id,
+                                            &next_cap,
+                                            &SendOptions {
+                                                reply_markup: Some(remaining_kb.clone()),
+                                                raw_wechat_content: true,
+                                                ..Default::default()
+                                            },
+                                            false,
+                                        )
+                                        .await
+                                        .is_ok();
+                                if !edited {
+                                    let opts = SendOptions {
+                                        topic_id,
+                                        reply_to_message_id: Some(msg_id),
+                                        reply_markup: None,
+                                        disable_link_preview: Some(true),
+                                        raw_wechat_content: true,
+                                        ..Default::default()
+                                    };
+                                    let _ = service
+                                        .tg
+                                        .send_message(chat_id, &escape_html(cleaned), &opts)
+                                        .await;
+                                    let _ = service
+                                        .tg
+                                        .edit_message_reply_markup(chat_id, msg_id, Some(&remaining_kb))
+                                        .await;
+                                }
                                 if let Some(id) = inbox_row_id
                                     && let Ok(Some(mut row)) =
                                         service.store.get_inbox_message(id).await
@@ -4273,5 +4347,103 @@ pub(super) fn remaining_markup_without_prefixes(
         }
     }
     InlineKeyboardMarkup { rows }
+}
+
+fn rebuild_voice_caption_html(
+    caption: Option<&str>,
+    entities: Option<&[telegram::TgMessageEntity]>,
+) -> String {
+    let raw = caption.unwrap_or("").trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Some(ent) = entities
+        .unwrap_or(&[])
+        .iter()
+        .find(|e| e.kind == "text_link" && e.offset == 0 && e.length > 0 && e.url.is_some())
+        && let Some(url) = ent.url.as_deref()
+    {
+        let mut utf16 = 0usize;
+        let mut split_byte = None;
+        for (idx, ch) in raw.char_indices() {
+            if utf16 == ent.length {
+                split_byte = Some(idx);
+                break;
+            }
+            utf16 += ch.len_utf16();
+            if utf16 == ent.length {
+                split_byte = Some(idx + ch.len_utf8());
+                break;
+            }
+        }
+        if let Some(cut) = split_byte {
+            let head = &raw[..cut];
+            let tail = &raw[cut..];
+            return format!(
+                "<a href=\"{}\">{}</a>{}",
+                escape_html(url),
+                escape_html(head),
+                escape_html(tail)
+            );
+        }
+    }
+    escape_html(raw)
+}
+
+async fn load_cached_voice_audio(attachment_id: Option<&str>) -> Option<(Vec<u8>, &'static str)> {
+    let att_id = attachment_id?.trim();
+    if att_id.len() != 36
+        || !att_id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        || uuid::Uuid::parse_str(att_id).is_err()
+    {
+        return None;
+    }
+    let storage_root = std::env::var("STORAGE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("storage"));
+    let path = storage_root.join("webui-media").join(att_id);
+    let bytes = tokio::fs::read(&path).await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let fmt = if bytes.starts_with(b"OggS") {
+        "ogg-opus"
+    } else if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        "mp3"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        "wav"
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        "m4a"
+    } else {
+        "ogg-opus"
+    };
+    Some((bytes, fmt))
+}
+
+#[cfg(test)]
+mod voice_caption_tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_voice_caption_preserves_sender_link_and_utf16_emoji() {
+        let ent = vec![telegram::TgMessageEntity {
+            kind: "text_link".into(),
+            offset: 0,
+            length: 5, // "小"(1) + "号"(1) + " "(1) + "🎙"(2) = 5 UTF-16 code units
+            url: Some("https://wx.invalid".into()),
+            custom_emoji_id: None,
+        }];
+        let html = rebuild_voice_caption_html(Some("小号 🎙\n旧字幕"), Some(&ent));
+        assert_eq!(html, "<a href=\"https://wx.invalid\">小号 🎙</a>\n旧字幕");
+
+        let plain = rebuild_voice_caption_html(Some("a < b"), None);
+        assert_eq!(plain, "a &lt; b");
+    }
 }
 
