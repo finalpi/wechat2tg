@@ -1,16 +1,8 @@
-# wechat2tg-rs (`rs-v6`)
+# wechat2tg (`rs-v6`)
 
 [中文](README_zh.md) | English
 
-A lightweight, self-hosted **Rust** bridge for sending and receiving WeChat messages through Telegram — pairing directly with the Go Pad server (`wx2tg-server`) with full feature parity and seamless state handoff with the Node.js `v6` branch.
-
-## Why `rs-v6` (Rust Edition)
-
-- **Tiny footprint**: single stripped static musl binary (~19 MB), **~40 MB** Alpine 3.21 Docker image (custom slim FFmpeg, native `linux/amd64` & `linux/arm64`), and **~5–10 MiB** steady-state `docker stats` memory (~16–22 MB `VmRSS`).
-- **No glue package**: `wx2tg-puppet` is absorbed directly into `crates/wechat-pad`, and SILK v3 voice transcoding (`silk-codec`), TGS/WebP sticker rasterization (`rasterlottie` + `image`), and Bot/User MTProto (`grammers 0.12`) all run natively in-process.
-- **Unified durable storage**: a single schema supporting both **SQLite (WAL)** and **PostgreSQL** (`sqlx`), with automatic WAL-safe handoff for switching cleanly between `v6` and `rs-v6` using the same `./config:/app/storage` volume.
-- **Anti-risk-control device stability**: never fabricates random `DeviceID` / `DeviceName`; preserves exact server-cached device fingerprints across restarts and supports zero-rescan attachment.
-- **Full `v6` parity + extras**: native Telegram Bot API 10.1+ rich messages, full Forum Topics mode with per-chat `/fold` & `/popout`, blacklist manager, in-place spoiler recall (text & media), Telegraph Instant View, WeChat-style WebUI & Telegram Mini App, 11 enhanced MCP tools, Open API, and embedded JS automations.
+A self-hosted bridge for sending and receiving WeChat messages through Telegram.
 
 ## Warnings
 
@@ -27,7 +19,7 @@ A lightweight, self-hosted **Rust** bridge for sending and receiving WeChat mess
 |---|---|
 | A Telegram bot and its `BOT_TOKEN` | Create the bot with [@BotFather](https://t.me/BotFather). The token authenticates the bot. |
 | Telegram `API_ID` and `API_HASH` | Create an application at [my.telegram.org](https://my.telegram.org/). Both `API_ID`/`API_HASH` and `TG_API_ID`/`TG_API_HASH` are accepted. These credentials identify the application, not a personal login session. |
-| A personal Telegram account | The `/login` flow signs in to this account via pure-Rust MTProto if no usable session exists (existing `v6` `storage/tg-user-session` and `tg-session` are imported automatically). Used for creating groups, adding the bot, organizing chat folders, auto-archiving, and Forum Topics. |
+| A personal Telegram account | The `/login` flow signs in to this account via MTProto if no usable session exists. Used for creating groups, adding the bot, organizing chat folders, auto-archiving, and Forum Topics. |
 | A WeChat account and your main device | Keep the WeChat client available to scan or confirm login after Telegram sign-in. `DEVICE_TYPE` (`WX_DEVICE_TYPE`) selects the server protocol and is independent of your main device. |
 | A host with Docker Compose v2 (or Rust 1.85+ & Node.js 22+ for local dev) | Standard stack includes `wechat2tg-rs`, `wx2tg-server`, and Redis. `BASE_API` (`WX_SERVER_URL`) points to the WeChat service API. |
 
@@ -66,13 +58,13 @@ If you cannot sign in, please submit a [WeChat login compatibility report](https
 - [x] Enterprise WeChat (WeCom) messages
 - [x] WeChat stickers (static & animated WebP/GIF; TGS/WebP rasterized in-process)
 - [x] Image messages & Video messages (HD cover extraction & rotation metadata support)
-- [x] Voice messages (in-process SILK v3 ↔ OGG/Opus transcoding + one-tap native **微信语音转文字** updating the caption in-place)
+- [x] Voice messages (in-process SILK v3 ↔ OGG/Opus transcoding + one-tap native **Voice-to-Text** button updating the caption in-place)
 - [x] File messages (disk-streamed large transfers: up to 1 GiB Telegram → WeChat; >50 MB WeChat → Telegram via Bot MTProto with real-time progress bar; >1 MiB outbox media spooled to disk)
 - [x] Merged chat histories (Plan 3 rich HTML rendering, nested history expansion, custom `datatype=37` stickers, and streaming attachment downloads with progress)
 - [x] WeChat Channels videos (cover preview card with on-demand video decryption & forwarding)
 - [x] Link & Official Account article messages (with optional Telegraph Instant View preview)
 - [x] Group chat messages & native `@mentions` (`@everyone` / `@you` mapped to Telegram `@you`; Telegram → WeChat supports reply `@ text`, inline `@nickname text` / `@all` with disambiguation picker, and `/at` multi-select picker, confirmed with `👌`)
-- [x] Friend requests & new-friend contact cards (avatar card with one-tap **✏️ 修改备注**)
+- [x] Friend requests & new-friend contact cards (avatar card with one-tap **Edit remark** button)
 - [x] Location messages (native Telegram venue; `/location` restores a forwardable venue)
 - [x] Message recall (edits text in-place with `<tg-spoiler>` and blurs photos/videos/animations in-place with native `has_spoiler: true` + `↶` label)
 - [x] Red packet messages (manual owner claim with confirmation; no auto-claiming)
@@ -103,7 +95,7 @@ Optional modes configurable via `/forum` or `/settings`:
 
 ### Inline WeChat custom emoji
 
-`WECHAT_CUSTOM_EMOJI_ENABLED=true` (enabled by default in auto mode) renders `[微笑]` / `[Facepalm]` tokens inline using [WeChatPack](https://t.me/addemoji/WeChatPack) when the bot owner has Telegram Premium or an eligible Fragment username, and falls back gracefully otherwise. Use `/display` or WebUI to inspect or override display modes (`auto` / `enhanced` / `compatible`).
+`WECHAT_CUSTOM_EMOJI_ENABLED=true` (enabled by default in auto mode) renders native WeChat emoji tokens (such as `[Smile]` / `[Facepalm]`) inline using [WeChatPack](https://t.me/addemoji/WeChatPack) when the bot owner has Telegram Premium or an eligible Fragment username, and falls back gracefully otherwise. Use `/display` or WebUI to inspect or override display modes (`auto` / `enhanced` / `compatible`).
 
 ### WebUI, PWA & Telegram Mini App
 
@@ -123,7 +115,7 @@ The embedded React WebUI starts automatically alongside the bridge on TCP `17863
 
 ### MCP access (`/mcp`)
 
-Manage MCP enablement and separate **read-only** (`MCP_READ_TOKEN`) and **read/send** (`MCP_TOKEN`) credentials in WebUI **MCP access**. All 11 tools are supported with `rs-v6` ergonomics enhancements (`limit`, `after` incremental cursor, `compact` mode omitting null/default fields, structured `mentions` / `mentionsMe`, `wechat_status` account nickname, and local-time timestamps):
+Manage MCP enablement and separate **read-only** (`MCP_READ_TOKEN`) and **read/send** (`MCP_TOKEN`) credentials in WebUI **MCP access**. All 11 tools support pagination (`limit`, `before`, `after`), `compact` mode (omitting null/default fields), structured `mentions` / `mentionsMe`, logged-in account nickname in `wechat_status`, and local-time timestamps:
 
 | Tool | Purpose |
 |---|---|
@@ -245,12 +237,12 @@ services:
 - **SQLite (default, zero extra setup)**: stores all state in a single unified WAL database at `./config/wechat2tg.db` (mounted to `/app/storage/wechat2tg.db`).
 - **PostgreSQL (optional)**: set `DATABASE_URL` or `BOT_POSTGRES_DSN` to a PostgreSQL URI (`DATABASE_URL` takes precedence). Tune pool size with `PG_MAX_CONNECTIONS` (default `4`; consumer holds 1 extra session for `pg_advisory_lock`).
 
-### Switching between `v6` and `rs-v6`
+### Migrating from `v6`
 
-`rs-v6` is designed for clean coexistence and round-trip switching with the Node.js `v6` branch:
+If you are migrating from the Node.js `v6` branch (or switching back):
 
-- **Direct SQLite image swap (same `./config:/app/storage`)**: stop the previous container cleanly (never run `v6` and `rs-v6` against the same WeChat account simultaneously), switch the image between `finalpi/wechat2tg:latest` and `finalpi/wechat2tg:rs-dev`, and start the container. Built-in auto-handoff safely flushes WAL checkpoints, imports sessions/bindings/contacts/history/MTProto sessions, and preserves compatibility in both directions.
-- **Manual / snapshot / PostgreSQL cutover**: follow the [offline switch guide](docs/offline-switch.md). Always back up `./config` and `.env` before switching.
+- **Direct SQLite image swap (same `./config:/app/storage`)**: stop the previous container cleanly (never run two instances against the same WeChat account simultaneously), switch the image between `finalpi/wechat2tg:latest` (`v6`) and `finalpi/wechat2tg:rs-v6` / `finalpi/wechat2tg:rs-dev`, and start the container. Built-in auto-handoff safely flushes WAL checkpoints and imports sessions, bindings, contacts, message history, and MTProto sessions automatically.
+- **Manual / snapshot / PostgreSQL migration**: follow the [offline switch guide](docs/offline-switch.md). Always back up `./config` and `.env` before migrating.
 
 ### Disable Bot Privacy Mode
 
@@ -367,7 +359,7 @@ See [.env.example](.env.example) for the complete template. **Precedence: non-em
 ## Voice-to-Text
 
 1. Point `BASE_API` (`WX_SERVER_URL`) at a logged-in `wx2tg-server` (`v6.0.44+` strongly recommended — fixes multi-chunk long voice uploads, self-sent outgoing voice transcription, and chunked download).
-2. Tap **微信语音转文字** below any forwarded voice message (owner only). The recognized text updates the voice message's caption **in-place** without spamming an extra reply bubble.
+2. Tap the **Voice-to-Text** button below any forwarded voice message (owner only). The recognized text updates the voice message's caption **in-place** without posting an extra reply bubble.
 3. Optional Tencent Cloud ASR remains available by configuring `TENCENT_SECRET_ID` / `TENCENT_SECRET_KEY`.
 
 ## Obtaining `API_ID` and `API_HASH`

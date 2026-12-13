@@ -1,16 +1,8 @@
-# wechat2tg-rs（`rs-v6`）
+# wechat2tg（`rs-v6`）
 
 中文 | [English](README.md)
 
-轻量级、自托管的 **Rust** 微信与 Telegram 双向消息桥接工具 —— 直接对接 Go 版协议服务端（`wx2tg-server`），与 Node.js `v6` 分支保持完整功能对齐，并支持零丢失双向平滑切换。
-
-## 为什么选择 `rs-v6`（Rust 版）
-
-- **极致轻量**：单个裁剪静态 musl 二进制（约 19 MB），**约 40 MB** Alpine 3.21 多架构镜像（自编译精简 FFmpeg，原生支持 `linux/amd64` 与 `linux/arm64`），常驻 `docker stats` 内存仅 **~5–10 MiB**（`VmRSS` 约 16–22 MB）。
-- **无中间胶水层**：将 `wx2tg-puppet` 直接吸收进 `crates/wechat-pad`；SILK v3 语音编解码（`silk-codec`）、TGS/WebP 贴纸光栅化（`rasterlottie` + `image`）以及 Bot/User 双 MTProto 会话（`grammers 0.12`）全部进程内原生运行。
-- **统一持久化存储**：单库模式同时支持 **SQLite（WAL）** 与 **PostgreSQL**（`sqlx`），挂载同一 `./config:/app/storage` 目录即可在 `v6` 与 `rs-v6` 之间自动安全交接数据与会话。
-- **抗风控设备指纹稳定**：绝不随机伪造 `DeviceID` / `DeviceName`，跨重启完整保留服务端缓存的真实设备信息，并支持免重复扫码恢复。
-- **功能对齐 `v6` 并持续增强**：原生 Telegram Bot API 10.1+ 富媒体卡片、完整话题群（Forum Topics）模式及单聊双向 `/fold` / `/popout` 迁移、黑名单管理、文字/图片/视频原位防剧透撤回、Telegraph Instant View、类微信风格 WebUI 与 Telegram Mini App、11 个增强版 MCP 工具、Open API 以及内嵌 JS 自动化引擎。
+自托管的微信与 Telegram 双向消息桥接工具。
 
 ## 警告信息
 
@@ -27,7 +19,7 @@
 |---|---|
 | Telegram 机器人及 `BOT_TOKEN` | 通过 [@BotFather](https://t.me/BotFather) 创建，用于认证机器人。 |
 | Telegram `API_ID` 和 `API_HASH` | 在 [my.telegram.org](https://my.telegram.org/) 创建应用获取（`API_ID`/`API_HASH` 与 `TG_API_ID`/`TG_API_HASH` 两种变量名均兼容）。这两个值用于标识应用，不等于个人账号已登录。 |
-| Telegram 个人账号 | `/login` 会在没有可用会话时通过纯 Rust MTProto 先登录个人账号（若目录中已有旧版 `v6` 的 `storage/tg-user-session` 与 `tg-session` 会自动导入），用于建群、拉 Bot 进群、整理文件夹、自动归档及话题群管理。 |
+| Telegram 个人账号 | `/login` 会在没有可用会话时通过 MTProto 先登录个人账号，用于建群、拉 Bot 进群、整理文件夹、自动归档及话题群管理。 |
 | 微信账号和主力设备 | 完成 Telegram 登录后，用微信扫码或确认登录。`DEVICE_TYPE`（`WX_DEVICE_TYPE`）是服务端协议类型，与主力设备型号/版本无关。 |
 | 部署主机 | 推荐 Docker Compose v2；本地开发需 Rust 1.85+ 与 Node.js 22+。标准部署包含 `wechat2tg-rs`、`wx2tg-server` 和 Redis，`BASE_API`（`WX_SERVER_URL`）指向微信服务端 API。 |
 
@@ -123,7 +115,7 @@ WebUI 随程序默认启动在 TCP `17863`（`http://<服务器地址>:17863/`�
 
 ### MCP 接入（`/mcp`）
 
-可在 WebUI **MCP 接入**页面即时开关 MCP，并分别查看或轮换只读令牌（`MCP_READ_TOKEN`）和读写令牌（`MCP_TOKEN`）。全部 11 个工具在 `rs-v6` 中均已做上下文效率优化（支持 `limit`、`after` 增量拉取、`compact` 精简模式、入站结构化 `mentions`/`mentionsMe`、`wechat_status` 返回自身昵称以及本地可读时间戳）：
+可在 WebUI **MCP 接入**页面即时开关 MCP，并分别查看或轮换只读令牌（`MCP_READ_TOKEN`）和读写令牌（`MCP_TOKEN`）。全部 11 个工具支持分页（`limit`/`before`/`after`）、`compact` 精简模式、入站结构化 `mentions`/`mentionsMe`、`wechat_status` 返回自身昵称以及本地可读时间戳：
 
 | 工具 | 用途 |
 |---|---|
@@ -245,10 +237,12 @@ services:
 - **SQLite（默认，开箱即用）**：所有数据统一保存在 `./config/wechat2tg.db`（WAL 模式）。
 - **PostgreSQL（可选）**：设置 `DATABASE_URL` 或 `BOT_POSTGRES_DSN`（`DATABASE_URL` 优先），可通过 `PG_MAX_CONNECTIONS` 调整连接池大小（默认 `4`，另占 1 条会话用于 `pg_advisory_lock`）。
 
-### 在 `v6` 与 `rs-v6` 之间平滑切换
+### 从 `v6` 迁移
 
-- **同目录直接换镜像（共用 `./config:/app/storage`）**：先正常停止旧容器（切勿同时运行 `v6` 与 `rs-v6` 消费同一微信账号），将镜像在 `finalpi/wechat2tg:latest` 与 `finalpi/wechat2tg:rs-dev` 之间替换后启动即可。内置自动交接逻辑会安全执行 WAL checkpoint、迁移会话/绑定/通讯录/历史消息及 MTProto 会话，支持往返切换。
-- **离线快照 / PostgreSQL 切换**：参见 [离线切换与迁移指南](docs/offline-switch.md)。切换前建议先备份 `./config` 与 `.env`。
+如果你当前在运行 Node.js `v6` 分支，可直接按以下方式迁移到 `rs-v6`（或需要时切回）：
+
+- **同目录直接换镜像（共用 `./config:/app/storage`）**：先正常停止旧容器（切勿同时运行两个实例消费同一微信账号），将镜像切换为 `finalpi/wechat2tg:rs-v6` 或 `finalpi/wechat2tg:rs-dev` 后启动即可。内置自动交接逻辑会安全执行 WAL checkpoint，并自动导入会话、绑定、通讯录、历史消息及 MTProto 会话。
+- **离线快照 / PostgreSQL 迁移**：参见 [离线切换与迁移指南](docs/offline-switch.md)。迁移前建议先备份 `./config` 与 `.env`。
 
 ### 关闭机器人隐私模式
 
