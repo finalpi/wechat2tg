@@ -1893,199 +1893,461 @@ impl Bridge {
                 title,
                 description,
                 url,
-                ..
+                cover_url,
             } => {
-                // Match `v6:src/webui/articles.ts:articleText`
-                let label = if title.trim().is_empty() {
-                    url.as_str()
-                } else {
-                    title.as_str()
-                };
-                let title_html = if starts_with_http_url(url) {
-                    format!(
-                        "<a href=\"{}\">{}</a>",
-                        escape_html(url.trim()),
-                        escape_html(label)
-                    )
-                } else {
-                    escape_html(label)
-                };
+                // Match `v6:src/webui/articles.ts:articleText`; for WeChat articles (`mp.weixin.qq.com`),
+                // proactively resolve a Telegraph Instant View link so Telegram shows a native preview.
                 let desc = if description.trim().is_empty() {
                     String::new()
                 } else {
                     format!("\n<blockquote>{}</blockquote>", escape_html(description.trim()))
                 };
-                TelegramDeliveryPayload::HtmlText {
-                    html: with_prefix(&format!("{title_html}{desc}")),
-                    buttons: Vec::new(),
-                    enable_link_preview: true,
-                    raw_wechat_content: true,
+                if crate::channels::telegraph::is_wechat_article_url(url) {
+                    let article_item = bridge_core::OfficialArticleItem {
+                        title: title.clone(),
+                        digest: description.clone(),
+                        url: url.clone(),
+                        cover_url: cover_url.clone(),
+                    };
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        self.resolve_article_telegraph_preview(&article_item, &sender_display),
+                    )
+                    .await
+                    {
+                        Ok(Ok(page)) => {
+                            let label = if !title.trim().is_empty() {
+                                title.trim()
+                            } else if !page.title.trim().is_empty() {
+                                page.title.trim()
+                            } else {
+                                url.trim()
+                            };
+                            TelegramDeliveryPayload::HtmlText {
+                                html: with_prefix(&format!(
+                                    "<a href=\"{}\">{}</a>{desc}",
+                                    escape_html(&page.url),
+                                    escape_html(label)
+                                )),
+                                buttons: vec![vec![OutboxButton {
+                                    text: "🔗 打开微信原文".into(),
+                                    callback_data: None,
+                                    url: Some(url.trim().to_string()),
+                                    copy_text: None,
+                                    style: None,
+                                }]],
+                                enable_link_preview: true,
+                                raw_wechat_content: true,
+                            }
+                        }
+                        other => {
+                            match other {
+                                Ok(Err(err)) => {
+                                    warn!(%err, "failed to auto-publish Telegraph preview for link article; falling back to button");
+                                }
+                                Err(_) => {
+                                    warn!("timed out auto-publishing Telegraph preview for link article; falling back to button");
+                                }
+                                Ok(Ok(_)) => {}
+                            }
+                            let label = if title.trim().is_empty() {
+                                url.as_str()
+                            } else {
+                                title.as_str()
+                            };
+                            let title_html = format!(
+                                "<a href=\"{}\">{}</a>",
+                                escape_html(url.trim()),
+                                escape_html(label)
+                            );
+                            let cb_data = if let Some(row_id) = inbox_row_id {
+                                format!("wap:{row_id}:0")
+                            } else {
+                                let tok = self.interactions.lock().await.register_callback(
+                                    PendingCallbackAction::ArticlePreview {
+                                        conversation: msg.conversation_id.clone(),
+                                        url: url.trim().to_string(),
+                                        title: title.clone(),
+                                        digest: description.clone(),
+                                        cover_url: cover_url.clone(),
+                                        fallback_author: sender_display.clone(),
+                                    },
+                                );
+                                format!("wap:tok:{tok}")
+                            };
+                            TelegramDeliveryPayload::HtmlText {
+                                html: with_prefix(&format!("{title_html}{desc}")),
+                                buttons: vec![vec![
+                                    OutboxButton {
+                                        text: "⚡ 即时预览".into(),
+                                        callback_data: Some(cb_data),
+                                        url: None,
+                                        copy_text: None,
+                                        style: Some("primary".into()),
+                                    },
+                                    OutboxButton {
+                                        text: "🔗 微信原文".into(),
+                                        callback_data: None,
+                                        url: Some(url.trim().to_string()),
+                                        copy_text: None,
+                                        style: None,
+                                    },
+                                ]],
+                                enable_link_preview: true,
+                                raw_wechat_content: true,
+                            }
+                        }
+                    }
+                } else {
+                    let label = if title.trim().is_empty() {
+                        url.as_str()
+                    } else {
+                        title.as_str()
+                    };
+                    let title_html = if starts_with_http_url(url) {
+                        format!(
+                            "<a href=\"{}\">{}</a>",
+                            escape_html(url.trim()),
+                            escape_html(label)
+                        )
+                    } else {
+                        escape_html(label)
+                    };
+                    TelegramDeliveryPayload::HtmlText {
+                        html: with_prefix(&format!("{title_html}{desc}")),
+                        buttons: Vec::new(),
+                        enable_link_preview: true,
+                        raw_wechat_content: true,
+                    }
                 }
             }
             MessageContent::OfficialArticles { articles } => {
                 let shown: Vec<&bridge_core::OfficialArticleItem> = articles.iter().take(20).collect();
-                let compat_blocks: Vec<String> = shown
-                    .iter()
-                    .map(|a| {
-                        let label = if a.title.trim().is_empty() {
-                            a.url.as_str()
-                        } else {
-                            a.title.as_str()
-                        };
-                        let head = if starts_with_http_url(&a.url) {
-                            format!(
-                                "<a href=\"{}\">{}</a>",
-                                escape_html(a.url.trim()),
-                                escape_html(label)
-                            )
-                        } else {
-                            escape_html(label)
-                        };
-                        if a.digest.trim().is_empty() {
-                            head
-                        } else {
-                            format!("{head}\n<blockquote>{}</blockquote>", escape_html(a.digest.trim()))
-                        }
-                    })
-                    .collect();
-                let compat_html = with_prefix(&compat_blocks.join("\n\n"));
-                let mut rich_blocks: Vec<serde_json::Value> = Vec::new();
-                let mut inline_photos = Vec::new();
-                if self.cfg.rich_messages_enabled
-                    && !self.compatible_display(binding.tg_chat_id).await
-                    && !self.tg.is_rich_rejected(binding.tg_chat_id)
+                // Single WeChat article push: directly render a native Telegram Instant View
+                // preview via Telegraph, falling back cleanly to the rich card + retry button.
+                let single_instant_view = if shown.len() == 1
+                    && crate::channels::telegraph::is_wechat_article_url(&shown[0].url)
                 {
-                    let mut pending = tokio::task::JoinSet::new();
-                    for (idx, article) in shown.iter().take(10).enumerate() {
-                        let url = article.cover_url.clone();
-                        pending.spawn(async move { (idx, crate::channels::article_cover(&url).await) });
-                    }
-                    while let Some(result) = pending.join_next().await {
-                        let Ok((idx, Some(bytes))) = result else {
-                            continue;
-                        };
-                        inline_photos.push(InlinePhotoPayload {
-                            id: format!("article_cover_{idx}"),
-                            file_name: format!("article-{idx}.jpg"),
-                            data_b64: B64.encode(bytes),
-                        });
-                    }
-                    let has_photo = |idx: usize| {
-                        let expected = format!("article_cover_{idx}");
-                        inline_photos.iter().any(|p| p.id == expected)
-                    };
-                    // Exact `origin/v6:src/util/TelegramArticleMessage.ts` Bot API 10.1+ Rich JSON schema:
-                    // `RichText = string | { type: "url", text, url } | RichText[]`
-                    // `Photo = { type: "photo", photo: { type: "photo", media: "attach://article_cover_N" }, caption: { text: RichText } }`
-                    // `Collage = { type: "collage", blocks: Photo[] }`
-                    let build_title_node =
-                        |article: &bridge_core::OfficialArticleItem| -> serde_json::Value {
-                            let label = if article.title.trim().is_empty() {
-                                article.url.as_str()
+                    let article = shown[0];
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        self.resolve_article_telegraph_preview(article, &sender_display),
+                    )
+                    .await
+                    {
+                        Ok(Ok(page)) => {
+                            let label = if !article.title.trim().is_empty() {
+                                article.title.trim()
+                            } else if !page.title.trim().is_empty() {
+                                page.title.trim()
                             } else {
-                                article.title.as_str()
+                                article.url.trim()
                             };
-                            if starts_with_http_url(&article.url) {
-                                serde_json::json!({
-                                    "type": "url",
-                                    "text": label,
-                                    "url": article.url.trim()
-                                })
+                            let desc = if article.digest.trim().is_empty() {
+                                String::new()
                             } else {
-                                serde_json::json!(label)
-                            }
-                        };
-                    let build_photo_block = |idx: usize| -> serde_json::Value {
-                        let article = shown[idx];
-                        let title_node = build_title_node(article);
-                        let caption_text = if article.digest.trim().is_empty() {
-                            title_node
-                        } else {
-                            serde_json::json!([title_node, "\n", article.digest.trim()])
-                        };
-                        serde_json::json!({
-                            "type": "photo",
-                            "photo": {
-                                "type": "photo",
-                                "media": format!("attach://article_cover_{idx}")
-                            },
-                            "caption": {
-                                "text": caption_text
-                            }
-                        })
-                    };
-                    if !inline_photos.is_empty() {
-                        if !prefix.is_empty() {
-                            let plain_prefix = strip_html_for_plain(&prefix);
-                            let label_src = if !plain_prefix.is_empty() {
-                                plain_prefix
-                            } else {
-                                sender_display.trim().to_string()
+                                format!(
+                                    "\n<blockquote>{}</blockquote>",
+                                    escape_html(article.digest.trim())
+                                )
                             };
-                            if !label_src.is_empty() {
-                                let clipped_sender: String = label_src.chars().take(200).collect();
-                                rich_blocks.push(serde_json::json!({
-                                    "type": "paragraph",
-                                    "text": clipped_sender
-                                }));
-                            }
+                            Some(TelegramDeliveryPayload::HtmlText {
+                                html: with_prefix(&format!(
+                                    "<a href=\"{}\">{}</a>{desc}",
+                                    escape_html(&page.url),
+                                    escape_html(label)
+                                )),
+                                buttons: vec![vec![OutboxButton {
+                                    text: "🔗 打开微信原文".into(),
+                                    callback_data: None,
+                                    url: Some(article.url.trim().to_string()),
+                                    copy_text: None,
+                                    style: None,
+                                }]],
+                                enable_link_preview: true,
+                                raw_wechat_content: true,
+                            })
                         }
-                        let mut collage: Vec<serde_json::Value> = Vec::new();
-                        let flush_collage =
-                            |blocks: &mut Vec<serde_json::Value>,
-                             col: &mut Vec<serde_json::Value>| {
-                                if col.len() == 1 {
-                                    blocks.push(col.remove(0));
-                                } else if !col.is_empty() {
-                                    blocks.push(serde_json::json!({
-                                        "type": "collage",
-                                        "blocks": std::mem::take(col)
-                                    }));
-                                }
-                            };
-                        for (i, article) in shown.iter().enumerate() {
-                            if i == 0 || !has_photo(i) {
-                                flush_collage(&mut rich_blocks, &mut collage);
-                                if has_photo(i) {
-                                    rich_blocks.push(build_photo_block(i));
-                                } else {
-                                    rich_blocks.push(serde_json::json!({
-                                        "type": "paragraph",
-                                        "text": build_title_node(article)
-                                    }));
-                                    if !article.digest.trim().is_empty() {
-                                        rich_blocks.push(serde_json::json!({
-                                            "type": "paragraph",
-                                            "text": article.digest.trim()
-                                        }));
-                                    }
-                                }
-                            } else {
-                                collage.push(build_photo_block(i));
-                            }
+                        Ok(Err(err)) => {
+                            warn!(%err, "failed to auto-publish Telegraph preview for official article; falling back to card");
+                            None
                         }
-                        flush_collage(&mut rich_blocks, &mut collage);
-                    }
-                }
-                if !inline_photos.is_empty() && !rich_blocks.is_empty() {
-                    let blocks_json = serde_json::json!({
-                        "blocks": rich_blocks,
-                        "skip_entity_detection": true
-                    })
-                    .to_string();
-                    TelegramDeliveryPayload::RichRecord {
-                        rich_html: blocks_json,
-                        compat_html,
-                        inline_photos,
-                        buttons: Vec::new(),
-                        fallback_buttons: Vec::new(),
+                        Err(_) => {
+                            warn!("timed out auto-publishing Telegraph preview for official article; falling back to card");
+                            None
+                        }
                     }
                 } else {
-                    TelegramDeliveryPayload::HtmlText {
-                        html: compat_html,
-                        buttons: Vec::new(),
-                        enable_link_preview: true,
-                        raw_wechat_content: true,
+                    None
+                };
+
+                if let Some(payload) = single_instant_view {
+                    payload
+                } else {
+                    let previewable: Vec<(usize, &bridge_core::OfficialArticleItem)> = shown
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| crate::channels::telegraph::is_wechat_article_url(&a.url))
+                        .take(8)
+                        .map(|(idx, a)| (idx, *a))
+                        .collect();
+                    let mut article_buttons: Vec<Vec<OutboxButton>> = Vec::new();
+                    if shown.len() == 1
+                        && let Some((orig_idx, article)) = previewable.first()
+                    {
+                        let cb_data = if let Some(row_id) = inbox_row_id {
+                            format!("wap:{row_id}:{orig_idx}")
+                        } else {
+                            let tok = self.interactions.lock().await.register_callback(
+                                PendingCallbackAction::ArticlePreview {
+                                    conversation: msg.conversation_id.clone(),
+                                    url: article.url.trim().to_string(),
+                                    title: article.title.clone(),
+                                    digest: article.digest.clone(),
+                                    cover_url: article.cover_url.clone(),
+                                    fallback_author: sender_display.clone(),
+                                },
+                            );
+                            format!("wap:tok:{tok}")
+                        };
+                        article_buttons.push(vec![
+                            OutboxButton {
+                                text: "⚡ 即时预览".into(),
+                                callback_data: Some(cb_data),
+                                url: None,
+                                copy_text: None,
+                                style: Some("primary".into()),
+                            },
+                            OutboxButton {
+                                text: "🔗 微信原文".into(),
+                                callback_data: None,
+                                url: Some(article.url.trim().to_string()),
+                                copy_text: None,
+                                style: None,
+                            },
+                        ]);
+                    } else if !previewable.is_empty() {
+                        let max_title_chars = if previewable.len() <= 3 { 18 } else { 10 };
+                        let mut flat: Vec<OutboxButton> = Vec::with_capacity(previewable.len());
+                        for (pos, (orig_idx, article)) in previewable.iter().enumerate() {
+                            let cb_data = if let Some(row_id) = inbox_row_id {
+                                format!("wap:{row_id}:{orig_idx}")
+                            } else {
+                                let tok = self.interactions.lock().await.register_callback(
+                                    PendingCallbackAction::ArticlePreview {
+                                        conversation: msg.conversation_id.clone(),
+                                        url: article.url.trim().to_string(),
+                                        title: article.title.clone(),
+                                        digest: article.digest.clone(),
+                                        cover_url: article.cover_url.clone(),
+                                        fallback_author: sender_display.clone(),
+                                    },
+                                );
+                                format!("wap:tok:{tok}")
+                            };
+                            let cleaned: String = article
+                                .title
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let short_title = if cleaned.is_empty() {
+                                format!("第 {} 篇", orig_idx + 1)
+                            } else {
+                                let mut chars = cleaned.chars();
+                                let head: String = chars.by_ref().take(max_title_chars).collect();
+                                if chars.next().is_some() {
+                                    format!("{head}…")
+                                } else {
+                                    head
+                                }
+                            };
+                            flat.push(OutboxButton {
+                                text: format!("⚡ {}. {}", orig_idx + 1, short_title),
+                                callback_data: Some(cb_data),
+                                url: None,
+                                copy_text: None,
+                                style: (pos == 0).then(|| "primary".into()),
+                            });
+                        }
+                        if flat.len() <= 3 {
+                            for b in flat {
+                                article_buttons.push(vec![b]);
+                            }
+                        } else {
+                            for chunk in flat.chunks(2) {
+                                article_buttons.push(chunk.to_vec());
+                            }
+                        }
+                    }
+
+                    let compat_blocks: Vec<String> = shown
+                        .iter()
+                        .map(|a| {
+                            let label = if a.title.trim().is_empty() {
+                                a.url.as_str()
+                            } else {
+                                a.title.as_str()
+                            };
+                            let head = if starts_with_http_url(&a.url) {
+                                format!(
+                                    "<a href=\"{}\">{}</a>",
+                                    escape_html(a.url.trim()),
+                                    escape_html(label)
+                                )
+                            } else {
+                                escape_html(label)
+                            };
+                            if a.digest.trim().is_empty() {
+                                head
+                            } else {
+                                format!(
+                                    "{head}\n<blockquote>{}</blockquote>",
+                                    escape_html(a.digest.trim())
+                                )
+                            }
+                        })
+                        .collect();
+                    let compat_html = with_prefix(&compat_blocks.join("\n\n"));
+                    let mut rich_blocks: Vec<serde_json::Value> = Vec::new();
+                    let mut inline_photos = Vec::new();
+                    if self.cfg.rich_messages_enabled
+                        && !self.compatible_display(binding.tg_chat_id).await
+                        && !self.tg.is_rich_rejected(binding.tg_chat_id)
+                    {
+                        let mut pending = tokio::task::JoinSet::new();
+                        for (idx, article) in shown.iter().take(10).enumerate() {
+                            let url = article.cover_url.clone();
+                            pending
+                                .spawn(async move { (idx, crate::channels::article_cover(&url).await) });
+                        }
+                        while let Some(result) = pending.join_next().await {
+                            let Ok((idx, Some(bytes))) = result else {
+                                continue;
+                            };
+                            inline_photos.push(InlinePhotoPayload {
+                                id: format!("article_cover_{idx}"),
+                                file_name: format!("article-{idx}.jpg"),
+                                data_b64: B64.encode(bytes),
+                            });
+                        }
+                        let has_photo = |idx: usize| {
+                            let expected = format!("article_cover_{idx}");
+                            inline_photos.iter().any(|p| p.id == expected)
+                        };
+                        // Exact `origin/v6:src/util/TelegramArticleMessage.ts` Bot API 10.1+ Rich JSON schema:
+                        // `RichText = string | { type: "url", text, url } | RichText[]`
+                        // `Photo = { type: "photo", photo: { type: "photo", media: "attach://article_cover_N" }, caption: { text: RichText } }`
+                        // `Collage = { type: "collage", blocks: Photo[] }`
+                        let build_title_node =
+                            |article: &bridge_core::OfficialArticleItem| -> serde_json::Value {
+                                let label = if article.title.trim().is_empty() {
+                                    article.url.as_str()
+                                } else {
+                                    article.title.as_str()
+                                };
+                                if starts_with_http_url(&article.url) {
+                                    serde_json::json!({
+                                        "type": "url",
+                                        "text": label,
+                                        "url": article.url.trim()
+                                    })
+                                } else {
+                                    serde_json::json!(label)
+                                }
+                            };
+                        let build_photo_block = |idx: usize| -> serde_json::Value {
+                            let article = shown[idx];
+                            let title_node = build_title_node(article);
+                            let caption_text = if article.digest.trim().is_empty() {
+                                title_node
+                            } else {
+                                serde_json::json!([title_node, "\n", article.digest.trim()])
+                            };
+                            serde_json::json!({
+                                "type": "photo",
+                                "photo": {
+                                    "type": "photo",
+                                    "media": format!("attach://article_cover_{idx}")
+                                },
+                                "caption": {
+                                    "text": caption_text
+                                }
+                            })
+                        };
+                        if !inline_photos.is_empty() {
+                            if !prefix.is_empty() {
+                                let plain_prefix = strip_html_for_plain(&prefix);
+                                let label_src = if !plain_prefix.is_empty() {
+                                    plain_prefix
+                                } else {
+                                    sender_display.trim().to_string()
+                                };
+                                if !label_src.is_empty() {
+                                    let clipped_sender: String =
+                                        label_src.chars().take(200).collect();
+                                    rich_blocks.push(serde_json::json!({
+                                        "type": "paragraph",
+                                        "text": clipped_sender
+                                    }));
+                                }
+                            }
+                            let mut collage: Vec<serde_json::Value> = Vec::new();
+                            let flush_collage =
+                                |blocks: &mut Vec<serde_json::Value>,
+                                 col: &mut Vec<serde_json::Value>| {
+                                    if col.len() == 1 {
+                                        blocks.push(col.remove(0));
+                                    } else if !col.is_empty() {
+                                        blocks.push(serde_json::json!({
+                                            "type": "collage",
+                                            "blocks": std::mem::take(col)
+                                        }));
+                                    }
+                                };
+                            for (i, article) in shown.iter().enumerate() {
+                                if i == 0 || !has_photo(i) {
+                                    flush_collage(&mut rich_blocks, &mut collage);
+                                    if has_photo(i) {
+                                        rich_blocks.push(build_photo_block(i));
+                                    } else {
+                                        rich_blocks.push(serde_json::json!({
+                                            "type": "paragraph",
+                                            "text": build_title_node(article)
+                                        }));
+                                        if !article.digest.trim().is_empty() {
+                                            rich_blocks.push(serde_json::json!({
+                                                "type": "paragraph",
+                                                "text": article.digest.trim()
+                                            }));
+                                        }
+                                    }
+                                } else {
+                                    collage.push(build_photo_block(i));
+                                }
+                            }
+                            flush_collage(&mut rich_blocks, &mut collage);
+                        }
+                    }
+                    if !inline_photos.is_empty() && !rich_blocks.is_empty() {
+                        let blocks_json = serde_json::json!({
+                            "blocks": rich_blocks,
+                            "skip_entity_detection": true
+                        })
+                        .to_string();
+                        TelegramDeliveryPayload::RichRecord {
+                            rich_html: blocks_json,
+                            compat_html,
+                            inline_photos,
+                            buttons: article_buttons,
+                            fallback_buttons: Vec::new(),
+                        }
+                    } else {
+                        TelegramDeliveryPayload::HtmlText {
+                            html: compat_html,
+                            buttons: article_buttons,
+                            enable_link_preview: true,
+                            raw_wechat_content: true,
+                        }
                     }
                 }
             }

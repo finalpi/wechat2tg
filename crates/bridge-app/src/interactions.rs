@@ -95,6 +95,14 @@ pub enum PendingCallbackAction {
         att: bridge_core::RecordAttachmentRef,
         conversation: String,
     },
+    ArticlePreview {
+        conversation: String,
+        url: String,
+        title: String,
+        digest: String,
+        cover_url: String,
+        fallback_author: String,
+    },
     StatusAlert {
         text: String,
     },
@@ -401,6 +409,8 @@ pub struct InteractionStore {
     pub wmr_active: std::collections::HashSet<String>,
     /// In-flight red-packet claim keys (`wxid:send_id`) to prevent concurrent double claims.
     pub rp_in_flight: std::collections::HashSet<String>,
+    /// In-flight Telegraph article preview callbacks (`row:<id>:<idx>` or `tok:<tok>`) to deduplicate double-taps.
+    pub wap_active: std::collections::HashSet<String>,
 }
 
 impl InteractionStore {

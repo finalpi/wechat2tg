@@ -6,6 +6,7 @@ use telegram::{SendOptions, TgCallbackQuery};
 mod covers;
 mod finder;
 mod record_items;
+pub(crate) mod telegraph;
 pub(crate) use covers::{article_cover, cover, red_packet_cover};
 
 fn decode_prefix(bytes: &mut [u8], key: u64) {

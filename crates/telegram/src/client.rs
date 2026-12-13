@@ -833,6 +833,21 @@ fn link_preview_options_for_html(html: &str, disable_preview: bool) -> Value {
         return json!({ "is_disabled": true });
     }
     if !html.contains("https://wx.invalid") {
+        if let Some(start) = html.find("https://telegra.ph/") {
+            let tail = &html[start..];
+            let end = tail
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+                .unwrap_or(tail.len());
+            if end > "https://telegra.ph/".len() {
+                let url = tail[..end].replace("&amp;", "&");
+                return json!({
+                    "is_disabled": false,
+                    "url": url,
+                    "prefer_large_media": true,
+                    "show_above_text": false
+                });
+            }
+        }
         return json!({ "is_disabled": false });
     }
     // Strip synthetic `<a href="https://wx.invalid">...</a>` sender headers so Telegram
@@ -881,6 +896,14 @@ fn link_preview_options_for_html(html: &str, disable_preview: bool) -> Value {
             .unwrap_or(tail.len());
         if end > "http://".len() {
             let url = tail[..end].replace("&amp;", "&");
+            if url.starts_with("https://telegra.ph/") {
+                return json!({
+                    "is_disabled": false,
+                    "url": url,
+                    "prefer_large_media": true,
+                    "show_above_text": false
+                });
+            }
             return json!({ "url": url });
         }
     }
@@ -1212,6 +1235,30 @@ mod tests {
                 true
             ),
             json!({ "is_disabled": true })
+        );
+        assert_eq!(
+            link_preview_options_for_html(
+                r#"<a href="https://wx.invalid">公众号</a>\n<a href="https://telegra.ph/Demo-12-13">标题</a>"#,
+                false
+            ),
+            json!({
+                "is_disabled": false,
+                "url": "https://telegra.ph/Demo-12-13",
+                "prefer_large_media": true,
+                "show_above_text": false
+            })
+        );
+        assert_eq!(
+            link_preview_options_for_html(
+                r#"⚡ <b>即时预览</b>\n<a href="https://telegra.ph/Demo-12-13">标题</a>"#,
+                false
+            ),
+            json!({
+                "is_disabled": false,
+                "url": "https://telegra.ph/Demo-12-13",
+                "prefer_large_media": true,
+                "show_above_text": false
+            })
         );
     }
 

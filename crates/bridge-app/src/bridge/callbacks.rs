@@ -2196,6 +2196,175 @@ impl Bridge {
             return;
         }
 
+        // 1f. WeChat Official Account Telegraph Instant View preview (`wap:<row_id>:<idx>` or `wap:tok:<tok>`)
+        if let Some(rest) = data.strip_prefix("wap:") {
+            let Some(m) = msg else {
+                let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+                return;
+            };
+            let resolved: Option<(String, bridge_core::OfficialArticleItem, String, String)> =
+                if let Some(tok) = rest.strip_prefix("tok:") {
+                    match self.interactions.lock().await.callbacks.get(tok).cloned() {
+                        Some(PendingCallbackAction::ArticlePreview {
+                            conversation,
+                            url,
+                            title,
+                            digest,
+                            cover_url,
+                            fallback_author,
+                        }) => Some((
+                            conversation,
+                            bridge_core::OfficialArticleItem {
+                                title,
+                                digest,
+                                url,
+                                cover_url,
+                            },
+                            fallback_author,
+                            format!("tok:{tok}"),
+                        )),
+                        _ => None,
+                    }
+                } else if let Some((row_s, idx_s)) = rest.split_once(':')
+                    && let (Ok(row_id), Ok(idx)) = (row_s.parse::<i64>(), idx_s.parse::<usize>())
+                    && let Ok(Some(row)) = self.store.get_inbox_message(row_id).await
+                    && let Some(raw_xml) = bridge_webui::extract_source_xml(row.source.as_deref())
+                {
+                    let articles = bridge_core::parse_official_articles_xml(&raw_xml);
+                    let picked = articles.get(idx).cloned().or_else(|| {
+                        if idx == 0 {
+                            bridge_core::parse_app_msg(&raw_xml).and_then(|app| {
+                                (!app.url.trim().is_empty()).then_some(
+                                    bridge_core::OfficialArticleItem {
+                                        title: app.title,
+                                        digest: app.des,
+                                        url: app.url,
+                                        cover_url: app.thumb_url,
+                                    },
+                                )
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    let fallback_author = row.sender_name.unwrap_or_default();
+                    picked.map(|item| {
+                        (row.wxid, item, fallback_author, format!("row:{row_id}:{idx}"))
+                    })
+                } else {
+                    None
+                };
+            let Some((conversation, article, fallback_author, dedup_key)) = resolved else {
+                let _ = self
+                    .tg
+                    .answer_callback_query(
+                        &cb.id,
+                        Some("该文章预览按钮已失效，请直接打开微信原文。"),
+                        true,
+                    )
+                    .await;
+                return;
+            };
+            if m.chat.id < 0
+                && !conversation.is_empty()
+                && self
+                    .store
+                    .get_binding_by_tg(m.chat.id, m.message_thread_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|b| b.wxid != conversation)
+            {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some("当前绑定已更改。"), true)
+                    .await;
+                return;
+            }
+            {
+                let mut inter = self.interactions.lock().await;
+                if !inter.wap_active.insert(dedup_key.clone()) {
+                    drop(inter);
+                    let _ = self
+                        .tg
+                        .answer_callback_query(&cb.id, Some("正在生成即时预览，请稍候…"), false)
+                        .await;
+                    return;
+                }
+            }
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some("⚡ 正在生成即时预览…"), false)
+                .await;
+            let service = self.clone();
+            let chat_id = m.chat.id;
+            let msg_id = m.message_id;
+            let topic_id = m.message_thread_id;
+            tokio::spawn(async move {
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    service.resolve_article_telegraph_preview(&article, &fallback_author),
+                )
+                .await;
+                service.interactions.lock().await.wap_active.remove(&dedup_key);
+                let orig_btn = InlineKeyboardMarkup::single_row(vec![InlineButton::url(
+                    "🔗 查看微信原文",
+                    article.url.trim(),
+                )]);
+                match result {
+                    Ok(Ok(page)) => {
+                        let author_badge = if page.author.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", escape_html(page.author.trim()))
+                        };
+                        let display_title = if !article.title.trim().is_empty() {
+                            article.title.trim()
+                        } else {
+                            page.title.trim()
+                        };
+                        let html = format!(
+                            "⚡ <b>即时预览</b>{author_badge}\n<a href=\"{}\">{}</a>",
+                            escape_html(&page.url),
+                            escape_html(display_title),
+                        );
+                        let opts = SendOptions {
+                            topic_id,
+                            reply_to_message_id: Some(msg_id),
+                            disable_link_preview: Some(false),
+                            raw_wechat_content: true,
+                            reply_markup: Some(orig_btn),
+                            ..Default::default()
+                        };
+                        if let Err(err) = service.tg.send_message(chat_id, &html, &opts).await {
+                            warn!(%err, chat_id, msg_id, "failed to send Telegraph Instant View reply");
+                        }
+                    }
+                    other => {
+                        let reason = match other {
+                            Ok(Err(err)) => clip_utf8(&err.to_string(), 80),
+                            Err(_) => "抓取超时".to_string(),
+                            Ok(Ok(_)) => String::new(),
+                        };
+                        warn!(%reason, chat_id, msg_id, "Telegraph article preview callback failed");
+                        let html = format!(
+                            "⚠️ 暂无法生成即时预览（{}），请直接打开微信原文。",
+                            escape_html(&reason)
+                        );
+                        let opts = SendOptions {
+                            topic_id,
+                            reply_to_message_id: Some(msg_id),
+                            disable_link_preview: Some(true),
+                            reply_markup: Some(orig_btn),
+                            ..Default::default()
+                        };
+                        let _ = service.tg.send_message(chat_id, &html, &opts).await;
+                    }
+                }
+            });
+            return;
+        }
+
         // 2. WeChat native Voice-to-Text (`wvt:<inbox_row_id_or_token>`)
         if let Some(tok) = data.strip_prefix("wvt:") {
             let mut resolved = if let Ok(row_id) = tok.parse::<i64>()
