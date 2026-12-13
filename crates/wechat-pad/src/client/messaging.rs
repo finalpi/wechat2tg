@@ -487,18 +487,27 @@ impl WechatPadClient {
     ) -> Result<SendReceipt> {
         let (gcj_lat, gcj_lon) = bridge_core::wgs84_to_gcj02(latitude, longitude);
         let esc = bridge_core::escape_html;
-        let label = if address.trim().is_empty() {
-            title.trim()
+        let name = title.trim();
+        let street = address.trim();
+        let named_title = (!name.is_empty() && name != "位置" && name != "[位置]").then_some(name);
+        let poiname = named_title
+            .or_else(|| (!street.is_empty()).then_some(street))
+            .unwrap_or("位置");
+        let coords_fallback = format!("{gcj_lat:.6}, {gcj_lon:.6}");
+        let label = if !street.is_empty() {
+            street
+        } else if let Some(t) = named_title {
+            t
         } else {
-            address.trim()
+            coords_fallback.as_str()
         };
-        let poiname = if title.trim().is_empty() {
-            "[位置]"
+        let named_attr = if named_title.is_some() || !street.is_empty() {
+            " isFromPoiList=\"true\""
         } else {
-            title.trim()
+            ""
         };
         let xml = format!(
-            "<msg><location x=\"{gcj_lat:.6}\" y=\"{gcj_lon:.6}\" scale=\"16\" label=\"{}\" maptype=\"0\" poiname=\"{}\" fromusername=\"{}\" /></msg>",
+            "<msg><location x=\"{gcj_lat:.6}\" y=\"{gcj_lon:.6}\" scale=\"16\" label=\"{}\" maptype=\"0\" poiname=\"{}\" infourl=\"\" fromusername=\"{}\" poiid=\"\"{named_attr} /></msg>",
             esc(label),
             esc(poiname),
             esc(wxid),

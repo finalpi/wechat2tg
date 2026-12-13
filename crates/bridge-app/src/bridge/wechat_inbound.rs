@@ -818,7 +818,7 @@ impl Bridge {
             .await;
         // Match `v6:TelegramSenderStreak`: evaluate and update consecutive sender collapsing at
         // actual Telegram delivery time (not ingest time), exclude rich/card payloads (`ChatRecord`,
-        // `OfficialArticles`, `RedPacket`), and reset streak on headerless/boundary payloads (`Sticker`,
+        // `OfficialArticles`), and reset streak on headerless/boundary payloads (`Sticker`,
         // `FriendCard`, `Location`, `Pat`, `Revoke`).
         let resets_streak = matches!(
             msg.content,
@@ -836,7 +836,6 @@ impl Bridge {
                 MessageContent::FriendRequest { .. }
                     | MessageContent::ChatRecord { .. }
                     | MessageContent::OfficialArticles { .. }
-                    | MessageContent::RedPacket { .. }
             );
         let streak_meta = bridge_core::DeliveryStreakMeta {
             sender_id: msg.sender_id.clone(),
@@ -2323,13 +2322,16 @@ impl Bridge {
                 };
                 let payer_matches_envelope = payer_username.trim().is_empty()
                     || payer_username.trim() == envelope_payer;
-                let label = match *pay_sub_type {
-                    3 => "收款通知",
-                    4 => "请在微信查看",
-                    1 if msg.is_self => "已转出",
-                    1 if msg.is_room && !is_explicit_receiver => "群内转账",
-                    1 => "收到转账",
-                    _ => "请在微信查看",
+                let label = if parsed_tf.is_received_receipt() {
+                    "收款通知"
+                } else if !parsed_tf.is_claimable() {
+                    "请在微信查看"
+                } else if msg.is_self {
+                    "已转出"
+                } else if msg.is_room && !is_explicit_receiver {
+                    "群内转账"
+                } else {
+                    "收到转账"
                 };
                 let mut text = if !fee_norm.is_empty() {
                     format!(

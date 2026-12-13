@@ -829,7 +829,7 @@ pub fn parse_record_time_with_unix(
                 && (1..=31).contains(&d)
             {
                 let day = format!("{y:04}/{m:02}/{d:02}");
-                let (time, hm_pair) = parts
+                let time = parts
                     .next()
                     .and_then(|t| {
                         let hm: Vec<&str> = t.split(':').collect();
@@ -838,21 +838,15 @@ pub fn parse_record_time_with_unix(
                             let min: u32 = hm[1].parse().ok()?;
                             let sec: u32 = hm.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
                             if h < 24 && min < 60 && sec < 60 {
-                                return Some((format!("{h:02}:{min:02}"), Some((h, min, sec))));
+                                return Some(format!("{h:02}:{min:02}"));
                             }
                         }
                         None
                     })
-                    .unwrap_or_else(|| (String::new(), None));
-                if parsed_unix.is_none()
-                    && let Some((h, min, sec)) = hm_pair
-                    && let Some(naive_d) = chrono::NaiveDate::from_ymd_opt(y as i32, m, d)
-                    && let Some(naive_dt) = naive_d.and_hms_opt(h, min, sec)
-                    && let chrono::LocalResult::Single(dt) =
-                        chrono::TimeZone::from_local_datetime(&offset, &naive_dt)
-                {
-                    parsed_unix = Some(dt.timestamp());
-                }
+                    .unwrap_or_default();
+                // Match `v6:RecordTime.ts`: unzoned WeChat wall-clock strings are NOT UTC instants;
+                // only populate `parsed_unix` from an actual epoch/zoned timestamp so `<tg-time>`
+                // never shifts wall-clock chat-record times across client timezones.
                 return (day, time, parsed_unix);
             }
         }
@@ -901,6 +895,11 @@ mod tests {
         assert_eq!(rec.entries.len(), 2);
         assert_eq!(rec.entries[0].body_html, "hello &lt;world&gt;");
         assert_eq!(rec.entries[0].time, "09:10");
+        assert_eq!(rec.entries[0].unix_ts, None);
+        assert_eq!(
+            parse_record_time_with_unix("2026-12-03 09:10:11", "1796260211").2,
+            Some(1796260211)
+        );
         assert_eq!(rec.attachments.len(), 1);
         assert_eq!(rec.attachments[0].file_name, "2.jpg");
     }

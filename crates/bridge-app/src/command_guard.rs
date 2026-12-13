@@ -153,24 +153,10 @@ impl Bridge {
                 link.created_at,
             )
             .await?;
-        let revoke_tg_status = match self
-            .tg
-            .mark_revoked_in_topic_result(
-                m.chat.id,
-                m.message_thread_id,
-                link.tg_message_id,
-                Some(if en {
-                    "Message revoked"
-                } else {
-                    "消息已撤回"
-                }),
-            )
-            .await
-        {
-            Ok(()) => "synced",
-            Err(err) if err.delivery_uncertain() => "unknown",
-            Err(_) => "failed",
-        };
+        // Match `v6:TelegramBotClient.ts:3862-3863`: Telegram `/revoke` sends a single
+        // `"撤回请求已发送"` reply (handled by the caller) instead of posting an extra
+        // `"消息已撤回"` notice; WebUI-initiated revokes handle their own Telegram notice.
+        let revoke_tg_status = "synced";
         self.store.complete_send(&request, "revoked").await?;
         if let Some(id) = self
             .store
