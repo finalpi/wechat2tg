@@ -171,6 +171,123 @@ pub(crate) fn help_for(lang: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
+pub(crate) fn help_rich_blocks(lang: &str) -> serde_json::Value {
+    let en = lang.starts_with("en");
+    let mut blocks: Vec<serde_json::Value> = Vec::new();
+    let sections: Vec<(&str, Vec<(&str, &str)>)> = if !en {
+        crate::interactions::v6_command_sections()
+            .iter()
+            .map(|(title, items)| (*title, items.to_vec()))
+            .collect()
+    } else {
+        vec![
+            (
+                "Read-only lookup",
+                ["info", "contacts", "members"]
+                    .into_iter()
+                    .map(|c| (c, english(c)))
+                    .collect(),
+            ),
+            (
+                "Find and bind",
+                ["user", "room", "official", "sync"]
+                    .into_iter()
+                    .map(|c| (c, english(c)))
+                    .collect(),
+            ),
+            (
+                "Message forwarding",
+                ["message", "blacklist", "forward", "revoke", "location"]
+                    .into_iter()
+                    .map(|c| (c, english(c)))
+                    .collect(),
+            ),
+            (
+                "Interactions and tools",
+                [
+                    "add",
+                    "creategroup",
+                    "group",
+                    "invite",
+                    "announce",
+                    "quitgroup",
+                    "remark",
+                    "nick",
+                    "at",
+                    "follow",
+                    "getqr",
+                    "ai",
+                    "solitaire",
+                    "join",
+                    "moments",
+                    "savemoments",
+                ]
+                .into_iter()
+                .map(|c| (c, english(c)))
+                .collect(),
+            ),
+            (
+                "Login, settings and help",
+                [
+                    "start", "login", "relogin", "settings", "forum", "popout", "fold", "display",
+                    "help",
+                ]
+                .into_iter()
+                .map(|c| (c, english(c)))
+                .collect(),
+            ),
+            (
+                "Unbind, delete or log out",
+                ["unbind", "quit", "orphans", "logout"]
+                    .into_iter()
+                    .map(|c| (c, english(c)))
+                    .collect(),
+            ),
+        ]
+    };
+    for (title, items) in sections {
+        blocks.push(serde_json::json!({
+            "type": "heading",
+            "size": 4,
+            "text": { "type": "bold", "text": title }
+        }));
+        let cells: Vec<Vec<serde_json::Value>> = items
+            .into_iter()
+            .map(|(cmd, desc)| {
+                let slash = format!("/{cmd}");
+                vec![
+                    serde_json::json!({
+                        "is_header": true,
+                        "align": "left",
+                        "valign": "middle",
+                        "text": {
+                            "type": "bot_command",
+                            "text": slash,
+                            "bot_command": slash
+                        }
+                    }),
+                    serde_json::json!({
+                        "align": "left",
+                        "valign": "middle",
+                        "text": desc
+                    }),
+                ]
+            })
+            .collect();
+        blocks.push(serde_json::json!({
+            "type": "table",
+            "is_bordered": true,
+            "is_striped": true,
+            "is_compact": true,
+            "cells": cells
+        }));
+    }
+    serde_json::json!({
+        "blocks": blocks,
+        "skip_entity_detection": true
+    })
+}
+
 fn mode_short(mode: &str, en: bool) -> &'static str {
     if en {
         match mode {
@@ -959,6 +1076,18 @@ impl Bridge {
             let lang = self.runtime_cfg.read().await.language.clone();
             let help = help_for(&lang);
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
+            let compat = self.is_compat_mode(m.chat.id).await;
+            if !compat {
+                let rich = help_rich_blocks(&lang);
+                if self
+                    .tg
+                    .send_rich_payload(m.chat.id, &rich, &SendOptions::default())
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+            }
             let _ = self
                 .tg
                 .send_message(m.chat.id, &help, &SendOptions::default())
@@ -1463,5 +1592,11 @@ mod tests {
         );
         assert!(help_for("en-US").contains("/blacklist"));
         assert!(!help_for("en-US").contains("/collect"));
+        let rich = help_rich_blocks("zh-CN");
+        let blocks = rich["blocks"].as_array().unwrap();
+        assert!(blocks.iter().any(|b| b["type"] == "table"));
+        let first_table = blocks.iter().find(|b| b["type"] == "table").unwrap();
+        assert_eq!(first_table["cells"][0][0]["text"]["type"], "bot_command");
+        assert_eq!(first_table["cells"][0][0]["text"]["bot_command"], "/info");
     }
 }

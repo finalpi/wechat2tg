@@ -36,7 +36,27 @@ impl Bridge {
                 if cmd == "/start" && self.welcome(msg).await {
                     return;
                 }
-                crate::commands::welcome::help_for(&self.runtime_cfg.read().await.language)
+                let lang = self.runtime_cfg.read().await.language.clone();
+                let compat = self.is_compat_mode(msg.chat.id).await;
+                if !compat {
+                    let rich = crate::commands::welcome::help_rich_blocks(&lang);
+                    if self
+                        .tg
+                        .send_rich_payload(
+                            msg.chat.id,
+                            &rich,
+                            &SendOptions {
+                                topic_id: msg.message_thread_id,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                crate::commands::welcome::help_for(&lang)
             }
             "/collect" | "/收藏表情" => {
                 let text = match self.collect_reply(msg).await {

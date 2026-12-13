@@ -543,8 +543,8 @@ impl InteractionStore {
             escape_html(&meta),
         ];
         let mut blocks: Vec<Value> = vec![
-            json!({ "type": "paragraph", "text": { "type": "bold", "text": title } }),
-            json!({ "type": "paragraph", "text": meta }),
+            json!({ "type": "heading", "size": 4, "text": { "type": "bold", "text": title } }),
+            json!({ "type": "footer", "text": format!("{meta} · {prompt}") }),
         ];
 
         if !query.is_empty() {
@@ -559,12 +559,12 @@ impl InteractionStore {
             && !n.trim().is_empty()
         {
             html_lines.push(escape_html(n));
-            blocks.push(json!({ "type": "paragraph", "text": n }));
+            blocks.push(json!({ "type": "footer", "text": n }));
         }
         html_lines.push(escape_html(prompt));
-        blocks.push(json!({ "type": "paragraph", "text": prompt }));
 
         let mut item_buttons: Vec<InlineButton> = Vec::with_capacity(visible.len());
+        let mut table_rows: Vec<Vec<Value>> = Vec::with_capacity(visible.len().div_ceil(2));
         for (idx, item) in visible.iter().enumerate() {
             let label = if item.remark.trim().is_empty() {
                 item.action.as_str()
@@ -572,27 +572,42 @@ impl InteractionStore {
                 item.remark.as_str()
             };
             let cb = format!("dl:{token}:s:{idx}");
-            let num = start + idx + 1;
-            let rich_btn = json!({
-                "type": "button",
-                "button": {
-                    "text": truncate_chars(label, 140),
-                    "callback_data": cb,
-                    "style": "link"
-                }
+            let rich_cell = json!({
+                "text": {
+                    "type": "button",
+                    "button": {
+                        "text": truncate_chars(label, 140),
+                        "callback_data": cb,
+                        "style": "link"
+                    }
+                },
+                "align": "left",
+                "valign": "middle"
             });
             if idx % 2 == 0 {
-                blocks.push(json!({
-                    "type": "paragraph",
-                    "text": [format!("{num}. "), rich_btn]
-                }));
-            } else if let Some(last) = blocks.last_mut()
-                && let Some(arr) = last.get_mut("text").and_then(Value::as_array_mut)
-            {
-                arr.push(json!(format!("    {num}. ")));
-                arr.push(rich_btn);
+                table_rows.push(vec![rich_cell]);
+            } else if let Some(last_row) = table_rows.last_mut() {
+                last_row.push(rich_cell);
             }
             item_buttons.push(InlineButton::callback(truncate_chars(label, 48), cb));
+        }
+        if table_rows.len() > 1
+            && let Some(last_row) = table_rows.last_mut()
+            && last_row.len() == 1
+        {
+            last_row.push(json!({
+                "align": "left",
+                "valign": "middle"
+            }));
+        }
+        if !table_rows.is_empty() {
+            blocks.push(json!({
+                "type": "table",
+                "is_bordered": true,
+                "is_striped": table_rows.len() >= 3,
+                "is_compact": true,
+                "cells": table_rows
+            }));
         }
 
         if visible.is_empty()
@@ -643,6 +658,10 @@ impl InteractionStore {
             })
             .unwrap_or_default();
 
+        let has_controls = !nav.is_empty() || !shortcuts.is_empty() || !parent_row.is_empty();
+        if has_controls {
+            blocks.push(json!({ "type": "divider" }));
+        }
         for ctrl_row in [&nav, &shortcuts, &parent_row] {
             if ctrl_row.is_empty() {
                 continue;
@@ -653,21 +672,20 @@ impl InteractionStore {
                     .map(|(text, cb)| InlineButton::callback(text.clone(), cb.clone()))
                     .collect(),
             );
-            let mut rich_row: Vec<Value> = Vec::new();
-            for (i, (text, cb)) in ctrl_row.iter().enumerate() {
-                if i > 0 {
-                    rich_row.push(json!("    "));
-                }
-                rich_row.push(json!({
-                    "type": "button",
-                    "button": {
+            let rich_btns: Vec<Value> = ctrl_row
+                .iter()
+                .map(|(text, cb)| {
+                    json!({
                         "text": text,
-                        "callback_data": cb,
-                        "style": "link"
-                    }
-                }));
-            }
-            blocks.push(json!({ "type": "paragraph", "text": rich_row }));
+                        "callback_data": cb
+                    })
+                })
+                .collect();
+            blocks.push(json!({
+                "type": "buttons",
+                "align": "left",
+                "buttons": rich_btns
+            }));
         }
 
         self.directories.insert(token.clone(), state.clone());
@@ -803,6 +821,10 @@ const V6_COMMAND_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
 ];
+
+pub fn v6_command_sections() -> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
+    V6_COMMAND_SECTIONS
+}
 
 pub fn v6_bot_commands() -> Vec<BotCommand> {
     V6_COMMAND_SECTIONS
@@ -1092,5 +1114,58 @@ mod callback_tests {
         state.prune_callbacks();
         assert!(!state.callbacks.contains_key(&expired));
         assert!(state.callbacks.contains_key(&valid));
+    }
+
+    #[test]
+    fn directory_rich_uses_aligned_table_without_numbers_and_divides_action_buttons() {
+        let mut store = InteractionStore::default();
+        let items: Vec<DirectoryItem> = (1..=35)
+            .map(|i| DirectoryItem {
+                remark: format!("好友{i}"),
+                action: format!("wxid_{i}"),
+                avatar_url: String::new(),
+            })
+            .collect();
+        let view = store.render_directory(
+            DirectoryScope {
+                chat_id: 100,
+                user_id: 200,
+                thread_id: None,
+                account_id: Some("self".into()),
+            },
+            DirectoryKind::Us,
+            "好友",
+            2,
+            false,
+            &items,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        );
+        let blocks = view.rich_message["blocks"].as_array().unwrap();
+        let table_idx = blocks
+            .iter()
+            .position(|b| b["type"] == "table")
+            .expect("directory list must render as a table block");
+        let divider_idx = blocks
+            .iter()
+            .position(|b| b["type"] == "divider")
+            .expect("action controls must be separated from the table by a divider");
+        let buttons_idx = blocks
+            .iter()
+            .position(|b| b["type"] == "buttons")
+            .expect("action controls must render as a buttons block");
+        assert!(table_idx < divider_idx && divider_idx < buttons_idx);
+
+        // Page 2 has 5 items -> 3 rows, last row padded with empty aligned cell, no numeric prefixes.
+        let cells = blocks[table_idx]["cells"].as_array().unwrap();
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells[2].as_array().unwrap().len(), 2);
+        assert!(cells[2][1].get("text").is_none());
+        let first_text = cells[0][0]["text"]["button"]["text"].as_str().unwrap();
+        assert_eq!(first_text, "好友31");
     }
 }

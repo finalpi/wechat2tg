@@ -300,13 +300,66 @@ impl Bridge {
             InlineButton::callback("🔄 重新扫描", "orp:rescan"),
             InlineButton::callback("取消", format!("orp:cancel:{token}")),
         ]);
+        let mut rich_blocks = vec![
+            format!("<h4><b>🧹 发现 {} 个孤儿群</b></h4>", orphans.len()),
+            format!(
+                "<footer>主列表未归档 {} 个 · 已归档 {} 个 · 可安全清理（你是群主）{} 个</footer>",
+                unarchived_count,
+                orphans.len() - unarchived_count,
+                deletable_count
+            ),
+        ];
+        if let Some(wait) = flood_wait_secs {
+            rich_blocks.push(format!(
+                "<p>⚠️ 扫描触发 Telegram 频率限制（FloodWait {wait}s），仅展示已校验的部分结果。</p>"
+            ));
+        }
+        if truncated {
+            rich_blocks.push("<p>⚠️ 候选群数量较多，本次仅展示前 100 个已实时校验的结果。</p>".to_string());
+        }
+        let mut table_trs = String::from("<tr><th>群名称</th><th>Chat ID</th><th>状态 / 时间</th></tr>");
+        for item in orphans.iter().take(20) {
+            let mut meta_parts = Vec::new();
+            if let Some(dt) = item
+                .date_ts
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+            {
+                meta_parts.push(dt.format("%Y-%m-%d").to_string());
+            } else {
+                meta_parts.push("未知时间".into());
+            }
+            if item.archived {
+                meta_parts.push("已归档".into());
+            }
+            if !item.is_owner_creator {
+                meta_parts.push("非群主".into());
+            }
+            table_trs.push_str(&format!(
+                "<tr><td><b>{}</b></td><td><code>{}</code></td><td>{}</td></tr>",
+                escape_html(&item.title),
+                item.chat_id,
+                escape_html(&meta_parts.join(" · "))
+            ));
+        }
+        rich_blocks.push(format!("<table bordered striped compact>{table_trs}</table>"));
+        if orphans.len() > 20 {
+            rich_blocks.push(format!(
+                "<footer>…及其他 {} 个孤儿群未展开</footer>",
+                orphans.len() - 20
+            ));
+        }
+        rich_blocks.push("<hr/>".to_string());
+        rich_blocks.push(
+            "<footer>⚠️ 提示：选择「清理并删除」会进入二次确认，确认后将永久解散群组并删除聊天记录；如只想收起，可先点「仅归档」。</footer>".to_string(),
+        );
+        let rich_html = rich_blocks.join("\n");
         let html = lines.join("\n");
         let _ = self
             .tg
             .deliver_rich_card_ref(
                 chat_id,
                 &html,
-                None,
+                Some(&rich_html),
                 None,
                 edit_ref,
                 &SendOptions {

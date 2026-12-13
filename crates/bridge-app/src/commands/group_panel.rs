@@ -135,29 +135,49 @@ impl Bridge {
                 format!("我的群昵称：<code>{}</code>", escape_html(my_nick)),
                 format!("我的身份：<code>{role}</code>"),
             ];
+            let mut table_rows = vec![
+                RichTableRow::raw("群实际名称", format!("<code>{}</code>", escape_html(actual_name))),
+                RichTableRow::raw("群备注", format!("<code>{}</code>", escape_html(remark))),
+                RichTableRow::raw("我的群昵称", format!("<code>{}</code>", escape_html(my_nick))),
+                RichTableRow::raw("我的身份", format!("<code>{role}</code>")),
+            ];
             if let Some(meta) = &live {
                 let raw_ann = meta.announcement.trim();
                 if !raw_ann.is_empty() {
                     let preview: String = raw_ann.chars().take(120).collect();
                     let suffix = if raw_ann.chars().count() > 120 { "…" } else { "" };
                     meta_lines.push(format!("群公告：{}{suffix}", escape_html(&preview)));
+                    table_rows.push(RichTableRow::plain("群公告", format!("{preview}{suffix}")));
                 }
             }
             meta_lines.push(format!("微信群 ID：<code>{}</code>", escape_html(&b.wxid)));
+            table_rows.push(RichTableRow::raw(
+                "微信群 ID",
+                format!("<code>{}</code>", escape_html(&b.wxid)),
+            ));
             sections.push(meta_lines.join("\n"));
             if live.is_none() {
                 sections.push("未能读取最新群权限，请刷新后再试。".into());
             }
-            sections.push(
-                if is_admin {
-                    "<i>你是群主/管理员，可修改群名和群公告；所有成员均可 @ 成员、改群备注/群昵称或邀请好友进群。</i>"
-                } else {
-                    "<i>改群名和群公告仅限群主或群管理员操作；你仍可 @ 成员、改群备注/群昵称或邀请好友进群。</i>"
-                }
-                .into(),
-            );
+            let footer_note = if is_admin {
+                "你是群主/管理员，可修改群名和群公告；所有成员均可 @ 成员、改群备注/群昵称或邀请好友进群。"
+            } else {
+                "改群名和群公告仅限群主或群管理员操作；你仍可 @ 成员、改群备注/群昵称或邀请好友进群。"
+            };
+            sections.push(format!("<i>{footer_note}</i>"));
             let html = sections.join("\n\n");
-            let rich_html = html_to_rich_html(&html);
+            let mut rich_html = build_rich_table_card_html(
+                &table_rows,
+                Some(&format!("{display_title} · 微信群管理")),
+                live.is_none().then_some("未能读取最新群权限，请刷新后再试。"),
+                Some(footer_note),
+                None,
+            );
+            if let Some(banner) = status_banner
+                && !banner.trim().is_empty()
+            {
+                rich_html = format!("<blockquote>{}</blockquote>\n{rich_html}", banner.replace('\n', "<br>"));
+            }
             let mut rows = vec![
                 vec![
                     InlineButton::callback("👥 点选 @ 群成员", format!("gm:at:{menu}")),
@@ -245,9 +265,25 @@ impl Bridge {
                 ]
                 .join("\n"),
             );
-            sections.push("<i>点击下方按钮可修改好友备注，或在二次确认后删除该微信好友。</i>".into());
+            let friend_footer = "点击下方按钮可修改好友备注，或在二次确认后删除该微信好友。";
+            sections.push(format!("<i>{friend_footer}</i>"));
             let html = sections.join("\n\n");
-            let rich_html = html_to_rich_html(&html);
+            let friend_rows = vec![
+                RichTableRow::raw("当前备注", format!("<code>{}</code>", escape_html(remark))),
+                RichTableRow::raw("微信 ID", format!("<code>{}</code>", escape_html(&b.wxid))),
+            ];
+            let mut rich_html = build_rich_table_card_html(
+                &friend_rows,
+                Some(&format!("{display_name} · 好友管理")),
+                None,
+                Some(friend_footer),
+                None,
+            );
+            if let Some(banner) = status_banner
+                && !banner.trim().is_empty()
+            {
+                rich_html = format!("<blockquote>{}</blockquote>\n{rich_html}", banner.replace('\n', "<br>"));
+            }
             let kb = InlineKeyboardMarkup::single_row(vec![
                 InlineButton::callback("✏️ 修改好友备注", format!("gm:fremark:{menu}")),
                 InlineButton::callback("🗑 删除好友", format!("df:{menu}")).with_style("danger"),

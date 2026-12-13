@@ -358,6 +358,34 @@ impl Bridge {
                 total
             ));
         }
+        if !page_items.is_empty() {
+            let mut trs = String::from("<tr><th>类型</th><th>名称</th><th>备注</th></tr>");
+            for item in &page_items {
+                let kind_label = match item.kind {
+                    1 => "群聊",
+                    2 => "公众号",
+                    _ => "好友",
+                };
+                let label = if item.name.trim().is_empty() {
+                    item.wxid.as_str()
+                } else {
+                    item.name.as_str()
+                };
+                let note = if item.note.trim().is_empty() {
+                    "—"
+                } else {
+                    item.note.trim()
+                };
+                trs.push_str(&format!(
+                    "<tr><th>{}</th><td>{}</td><td>{}</td></tr>",
+                    kind_label,
+                    escape_html(label),
+                    escape_html(note)
+                ));
+            }
+            let striped = if page_items.len() >= 3 { " striped" } else { "" };
+            rich_blocks.push(format!("<table bordered{striped} compact>{trs}</table>"));
+        }
         rich_blocks.push("<hr/>".to_string());
         rich_blocks.push(format!("<footer>{}</footer>", escape_html(footer)));
         let rich_html = rich_blocks.join("\n");
@@ -465,13 +493,31 @@ impl Bridge {
             "<b>选择要拉黑的会话</b>\n\n关键词：<code>{}</code>（共 {total} 项）\n点击下方候选条目确认加入黑名单：",
             escape_html(&sess.query)
         );
+        let mut rich_trs = String::from("<tr><th>类型</th><th>名称</th></tr>");
+        for (_id, name, kind) in slice {
+            let kind_label = match kind {
+                1 => "群聊",
+                2 => "公众号",
+                _ => "好友",
+            };
+            rich_trs.push_str(&format!(
+                "<tr><th>{}</th><td>{}</td></tr>",
+                kind_label,
+                escape_html(name)
+            ));
+        }
+        let striped = if slice.len() >= 3 { " striped" } else { "" };
+        let rich_html = format!(
+            "<h4><b>选择要拉黑的会话</b></h4>\n<footer>关键词：{} · 共 {total} 项 · 第 {cur_page}/{total_pages} 页</footer>\n<table bordered{striped} compact>{rich_trs}</table>\n<hr/>\n<footer>点击下方候选条目确认加入黑名单</footer>",
+            escape_html(&sess.query)
+        );
         let compat = self.compatible_display(chat_id).await || !self.cfg.rich_messages_enabled;
         let _ = self
             .tg
             .deliver_rich_card(
                 chat_id,
                 &html,
-                None,
+                Some(&rich_html),
                 None,
                 edit_msg_id,
                 &SendOptions {
@@ -902,6 +948,34 @@ impl Bridge {
                     pages
                 )
             };
+            let rich_html = if candidates.is_empty() {
+                None
+            } else {
+                let mut trs = String::from("<tr><th>类型</th><th>名称</th><th>状态</th></tr>");
+                for (_wxid, name, tag, blocked) in
+                    candidates.iter().skip(page * PAGE_SIZE).take(PAGE_SIZE)
+                {
+                    let kind_label = match *tag {
+                        "[群]" => "群聊",
+                        "[公]" => "公众号",
+                        _ => "好友",
+                    };
+                    let state_label = if *blocked { "已拉黑" } else { "未拉黑" };
+                    trs.push_str(&format!(
+                        "<tr><th>{}</th><td>{}</td><td>{}</td></tr>",
+                        kind_label,
+                        escape_html(name),
+                        state_label
+                    ));
+                }
+                let page_len = candidates.iter().skip(page * PAGE_SIZE).take(PAGE_SIZE).count();
+                let striped = if page_len >= 3 { " striped" } else { "" };
+                Some(format!(
+                    "<h4><b>通讯录搜索</b></h4>\n<footer>关键词：{} · 命中 {total} 项 · 第 {}/{pages} 页</footer>\n<table bordered{striped} compact>{trs}</table>\n<hr/>\n<footer>点击下方未拉黑条目直接加入黑名单，或点击已拉黑条目查看详情</footer>",
+                    escape_html(&query),
+                    page + 1
+                ))
+            };
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             let compat = self.is_compat_mode(m.chat.id).await;
             let _ = self
@@ -909,7 +983,7 @@ impl Bridge {
                 .deliver_rich_card(
                     m.chat.id,
                     &html,
-                    None,
+                    rich_html.as_deref(),
                     None,
                     Some(m.message_id),
                     &SendOptions {
@@ -1090,6 +1164,28 @@ impl Bridge {
                     pages
                 )
             };
+            let rich_html = if total == 0 {
+                None
+            } else {
+                let mut trs = String::from("<tr><th>名称</th><th>状态</th></tr>");
+                let page_slice: Vec<_> = candidates
+                    .iter()
+                    .skip(page * PAGE_SIZE)
+                    .take(PAGE_SIZE)
+                    .collect();
+                for (_wxid, name, blocked) in &page_slice {
+                    trs.push_str(&format!(
+                        "<tr><td>{}</td><td>{}</td></tr>",
+                        escape_html(name),
+                        if *blocked { "已拉黑" } else { "未拉黑" }
+                    ));
+                }
+                let striped = if page_slice.len() >= 3 { " striped" } else { "" };
+                Some(format!(
+                    "<h4><b>浏览{cat_label}</b></h4>\n<footer>共 {total} 个 · 第 {}/{pages} 页</footer>\n<table bordered{striped} compact>{trs}</table>\n<hr/>\n<footer>点击下方条目直接加入黑名单或查看详情</footer>",
+                    page + 1
+                ))
+            };
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             let compat = self.is_compat_mode(m.chat.id).await;
             let _ = self
@@ -1097,7 +1193,7 @@ impl Bridge {
                 .deliver_rich_card(
                     m.chat.id,
                     &html,
-                    None,
+                    rich_html.as_deref(),
                     None,
                     Some(m.message_id),
                     &SendOptions {

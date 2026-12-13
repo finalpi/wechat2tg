@@ -125,25 +125,37 @@ impl Bridge {
                 let tg_synced = self
                     .sync_telegram_binding_metadata_opts(&bound, &target_title, &avatar_url, false, true)
                     .await;
+                let tg_sync_label = if tg_synced {
+                    "已同步头像与群名"
+                } else {
+                    "已更新本地绑定资料"
+                };
+                let remark_label = if remark.is_empty() { "未设置" } else { &remark };
+                let sync_tip = "提示：在机器人私聊发送 /sync 或群内发送 /sync all 可全量同步全部联系人、群组及所有群成员。";
                 let done_html = [
                     "<b>✅ 微信群信息同步完成</b>".to_string(),
                     [
                         format!("群实际名称：<code>{}</code>", escape_html(&actual_name)),
-                        format!(
-                            "群备注：<code>{}</code>",
-                            escape_html(if remark.is_empty() { "未设置" } else { &remark })
-                        ),
+                        format!("群备注：<code>{}</code>", escape_html(remark_label)),
                         format!("群成员资料：<code>共 {member_count} 人</code>"),
-                        format!(
-                            "Telegram 群同步：<code>{}</code>",
-                            if tg_synced { "已同步头像与群名" } else { "已更新本地绑定资料" }
-                        ),
+                        format!("Telegram 群同步：<code>{tg_sync_label}</code>"),
                     ]
                     .join("\n"),
-                    "<i>提示：在机器人私聊发送 /sync 或群内发送 /sync all 可全量同步全部联系人、群组及所有群成员。</i>".into(),
+                    format!("<i>{sync_tip}</i>"),
                 ]
                 .join("\n\n");
-                let done_rich = html_to_rich_html(&done_html);
+                let done_rich = build_rich_table_card_html(
+                    &[
+                        RichTableRow::raw("群实际名称", format!("<code>{}</code>", escape_html(&actual_name))),
+                        RichTableRow::raw("群备注", format!("<code>{}</code>", escape_html(remark_label))),
+                        RichTableRow::raw("群成员资料", format!("<code>共 {member_count} 人</code>")),
+                        RichTableRow::raw("Telegram 群同步", format!("<code>{tg_sync_label}</code>")),
+                    ],
+                    Some("✅ 微信群信息同步完成"),
+                    None,
+                    Some(sync_tip),
+                    None,
+                );
                 let _ = self
                     .tg
                     .deliver_rich_card(
@@ -160,7 +172,7 @@ impl Bridge {
             }
 
             // 1-on-1 contact / official account sync
-            let done_html = match self
+            let (done_html, done_rich) = match self
                 .wx
                 .get_contact_details_with_ext(&wxid, std::slice::from_ref(&bound.wxid))
                 .await
@@ -197,28 +209,53 @@ impl Bridge {
                                 true,
                             )
                             .await;
+                        let remark_label = if c.remark.is_empty() { "未设置" } else { &c.remark };
+                        let tg_sync_label = if tg_synced {
+                            "已同步头像与群名"
+                        } else {
+                            "已更新本地绑定资料"
+                        };
                         let mut lines = vec![
                             format!("昵称：<code>{}</code>", escape_html(&c.nickname)),
-                            format!(
-                                "备注：<code>{}</code>",
-                                escape_html(if c.remark.is_empty() { "未设置" } else { &c.remark })
-                            ),
+                            format!("备注：<code>{}</code>", escape_html(remark_label)),
+                        ];
+                        let mut rows = vec![
+                            RichTableRow::raw("昵称", format!("<code>{}</code>", escape_html(&c.nickname))),
+                            RichTableRow::raw("备注", format!("<code>{}</code>", escape_html(remark_label))),
                         ];
                         if !c.alias.is_empty() {
                             lines.push(format!("微信号：<code>{}</code>", escape_html(&c.alias)));
+                            rows.push(RichTableRow::raw(
+                                "微信号",
+                                format!("<code>{}</code>", escape_html(&c.alias)),
+                            ));
                         }
-                        lines.push(format!(
-                            "Telegram 群同步：<code>{}</code>",
-                            if tg_synced { "已同步头像与群名" } else { "已更新本地绑定资料" }
+                        lines.push(format!("Telegram 群同步：<code>{tg_sync_label}</code>"));
+                        rows.push(RichTableRow::raw(
+                            "Telegram 群同步",
+                            format!("<code>{tg_sync_label}</code>"),
                         ));
-                        format!("<b>✅ 微信联系人同步完成</b>\n\n{}", lines.join("\n"))
+                        let html = format!("<b>✅ 微信联系人同步完成</b>\n\n{}", lines.join("\n"));
+                        let rich = build_rich_table_card_html(
+                            &rows,
+                            Some("✅ 微信联系人同步完成"),
+                            None,
+                            None,
+                            None,
+                        );
+                        (html, rich)
                     } else {
-                        "<b>❌ 同步失败</b>\n\n未能从微信接口获取到该联系人的最新资料。".into()
+                        let html = "<b>❌ 同步失败</b>\n\n未能从微信接口获取到该联系人的最新资料。".to_string();
+                        let rich = html_to_rich_html(&html);
+                        (html, rich)
                     }
                 }
-                Err(e) => format!("<b>❌ 同步失败</b>\n\n{}", escape_html(&e.to_string())),
+                Err(e) => {
+                    let html = format!("<b>❌ 同步失败</b>\n\n{}", escape_html(&e.to_string()));
+                    let rich = html_to_rich_html(&html);
+                    (html, rich)
+                }
             };
-            let done_rich = html_to_rich_html(&done_html);
             let _ = self
                 .tg
                 .deliver_rich_card(
@@ -363,6 +400,7 @@ impl Bridge {
             if let Some(ref wui) = bridge.webui_state {
                 wui.publish_event(bridge_webui::WebUiEvent::Contacts);
             }
+            let sync_done_footer = "已刷新本地缓存，可直接通过 /user、/official、/room、/info、/at 查看最新信息。";
             let done_html = [
                 "<b>✅ 微信资料全量同步完成</b>".to_string(),
                 [
@@ -373,10 +411,22 @@ impl Bridge {
                     format!("耗时：<code>{elapsed_s:.1}s</code>"),
                 ]
                 .join("\n"),
-                "<i>已刷新本地缓存，可直接通过 /user、/official、/room、/info、/at 查看最新信息。</i>".into(),
+                format!("<i>{sync_done_footer}</i>"),
             ]
             .join("\n\n");
-            let done_rich = html_to_rich_html(&done_html);
+            let done_rich = build_rich_table_card_html(
+                &[
+                    RichTableRow::raw("个人联系人", format!("<code>{personal_cnt} 位</code>")),
+                    RichTableRow::raw("公众号", format!("<code>{official_cnt} 个</code>")),
+                    RichTableRow::raw("微信群聊", format!("<code>{room_cnt} 个</code>")),
+                    RichTableRow::raw("Telegram 绑定群更新", format!("<code>{tg_synced_cnt} 个</code>")),
+                    RichTableRow::raw("耗时", format!("<code>{elapsed_s:.1}s</code>")),
+                ],
+                Some("✅ 微信资料全量同步完成"),
+                None,
+                Some(sync_done_footer),
+                None,
+            );
             let _ = bridge
                 .tg
                 .deliver_rich_card(

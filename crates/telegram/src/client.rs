@@ -754,10 +754,38 @@ fn format_rich_payload_json(value: &Value, raw_wechat_content: bool) -> Value {
                     out.insert("button".into(), Value::Object(out_btn));
                     return Value::Object(out);
                 }
+                if map.get("type").and_then(Value::as_str) == Some("buttons")
+                    && let Some(btns) = map.get("buttons").and_then(Value::as_array)
+                {
+                    let formatted_btns = btns
+                        .iter()
+                        .map(|item| {
+                            if let Some(btn) = item.as_object() {
+                                let cb = btn.get("callback_data").and_then(Value::as_str);
+                                let mut out_btn = btn.clone();
+                                if let Some(t) = btn.get("text").and_then(Value::as_str) {
+                                    out_btn.insert(
+                                        "text".into(),
+                                        Value::String(
+                                            crate::bot_ui_emoji::format_bot_ui_button_text(t, cb),
+                                        ),
+                                    );
+                                }
+                                Value::Object(out_btn)
+                            } else {
+                                walk(item, buttons_only)
+                            }
+                        })
+                        .collect();
+                    let mut out = map.clone();
+                    out.insert("buttons".into(), Value::Array(formatted_btns));
+                    return Value::Object(out);
+                }
                 let mut out = serde_json::Map::with_capacity(map.len());
                 for (k, val) in map {
                     let next = match k.as_str() {
-                        "type" | "style" | "url" | "callback_data" | "id" | "media" => val.clone(),
+                        "type" | "style" | "url" | "callback_data" | "id" | "media" | "align"
+                        | "valign" | "bot_command" => val.clone(),
                         _ => walk(val, buttons_only),
                     };
                     out.insert(k.clone(), next);
