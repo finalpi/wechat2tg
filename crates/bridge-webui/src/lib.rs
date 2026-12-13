@@ -274,6 +274,30 @@ impl WebUiState {
         })
     }
 
+    pub async fn cache_avatar_url(&self, wxid: String, url: String) {
+        if url.trim().is_empty() {
+            return;
+        }
+        let mut map = self.avatar_urls.write().await;
+        if map.len() >= 2048 && !map.contains_key(&wxid) {
+            map.clear();
+        }
+        map.insert(wxid, url);
+    }
+
+    pub async fn cache_avatar_urls(&self, entries: impl IntoIterator<Item = (String, String)>) {
+        let mut map = self.avatar_urls.write().await;
+        for (wxid, url) in entries {
+            if url.trim().is_empty() {
+                continue;
+            }
+            if map.len() >= 2048 && !map.contains_key(&wxid) {
+                map.clear();
+            }
+            map.insert(wxid, url);
+        }
+    }
+
     pub fn issue_mini_app_session(&self) -> (String, i64) {
         let owner = self.telegram.as_ref().and_then(|tg| tg.mini_app_owner_id());
         self.issue_mini_app_session_for(owner)

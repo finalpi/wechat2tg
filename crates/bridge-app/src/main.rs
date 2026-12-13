@@ -576,11 +576,14 @@ fn main() -> Result<()> {
     }
 
     let _ = dotenvy::dotenv();
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 4))
+    let workers = std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 32))
         .unwrap_or(2);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
+        .max_blocking_threads(8)
         .enable_all()
         .thread_stack_size(4 * 1024 * 1024)
         .build()?;

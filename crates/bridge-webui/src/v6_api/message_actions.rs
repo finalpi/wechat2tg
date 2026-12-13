@@ -370,7 +370,7 @@ pub(super) async fn submit_with_options(
                     && !fetched.is_empty()
                 {
                     if !avatars.is_empty() {
-                        state.avatar_urls.write().await.extend(avatars);
+                        state.cache_avatar_urls(avatars).await;
                     }
                     let _ = state.store.upsert_room_members(&fetched).await;
                     member_opt = fetched.into_iter().find(|m| m.wxid == *id);

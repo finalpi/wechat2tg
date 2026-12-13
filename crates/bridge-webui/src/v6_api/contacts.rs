@@ -447,7 +447,7 @@ pub(super) async fn handle_avatar(
                 .await
         {
             url = avatars.get(&q.wx_id).cloned();
-            state.avatar_urls.write().await.extend(avatars);
+            state.cache_avatar_urls(avatars).await;
         }
         if url.is_none()
             && let Ok((contacts, rooms)) = state
@@ -460,10 +460,8 @@ pub(super) async fn handle_avatar(
             {
                 url = Some(c.avatar_url.clone());
                 state
-                    .avatar_urls
-                    .write()
-                    .await
-                    .insert(q.wx_id.clone(), c.avatar_url.clone());
+                    .cache_avatar_url(q.wx_id.clone(), c.avatar_url.clone())
+                    .await;
                 if state.store.get_contact(&c.wxid).await.ok().flatten().is_some() {
                     let _ = state.store.upsert_contact(&c).await;
                 }

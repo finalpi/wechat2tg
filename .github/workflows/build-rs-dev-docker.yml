@@ -101,7 +101,7 @@ jobs:
         id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: musl-${{ matrix.arch }}-dev-release-v2
+          shared-key: musl-${{ matrix.arch }}-release-v1
 
       - name: Login to DockerHub
         uses: docker/login-action@v4
@@ -135,7 +135,7 @@ jobs:
           LLD_BIN="$(
             find "$SYSROOT" -name ld.lld 2>/dev/null | head -n1 || true
           )"
-          DEPS_DIR="target/${RUST_TARGET}/dev-release/deps"
+          DEPS_DIR="target/${RUST_TARGET}/release/deps"
           HAVE_C_DEPS=false
           if [ "${RUST_CACHE_HIT}" = "true" ] &&
             compgen -G "${DEPS_DIR}/liblibsqlite3_sys-*.rlib" >/dev/null &&
@@ -174,7 +174,7 @@ jobs:
           fi
           export "CARGO_TARGET_${TU}_RUSTFLAGS=${RFLAGS}"
 
-          cargo build --locked --profile dev-release \
+          cargo build --locked --release \
             --target "${RUST_TARGET}" --bin wechat2tg-rs
 
           wait "$WEBUI_PID"
@@ -183,7 +183,7 @@ jobs:
           CTX=/tmp/docker-ctx
           rm -rf "$CTX"
           mkdir -p "$CTX/bin"
-          cp "target/${RUST_TARGET}/dev-release/wechat2tg-rs" \
+          cp "target/${RUST_TARGET}/release/wechat2tg-rs" \
             "$CTX/bin/wechat2tg-rs"
           chmod 0755 "$CTX/bin/wechat2tg-rs"
           ln "$CTX/bin/wechat2tg-rs" "$CTX/bin/wechat-webui"

@@ -12,9 +12,23 @@ use wechat_pad::WechatPadClient;
 /// Runs completely independently of Telegram (`BOT_TOKEN`, `API_ID`, `API_HASH` are
 /// never required), while sharing the exact same `wx2tg-server` and SQLite/PostgreSQL
 /// database so it can also coexist alongside `wechat2tg-rs` (or `v6`).
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
+    let workers = std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 32))
+        .unwrap_or(2);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(8)
+        .enable_all()
+        .thread_stack_size(4 * 1024 * 1024)
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let base = std::env::var("RUST_LOG")
         .or_else(|_| std::env::var("LOG_LEVEL"))
         .ok()

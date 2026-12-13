@@ -78,10 +78,8 @@ pub(super) async fn handle_group_info(
         if let Ok(fetched_meta) = state.wx.get_chatroom_meta(&self_wxid, &q.wx_id).await {
             if !fetched_meta.avatar_url.is_empty() {
                 state
-                    .avatar_urls
-                    .write()
-                    .await
-                    .insert(q.wx_id.clone(), fetched_meta.avatar_url.clone());
+                    .cache_avatar_url(q.wx_id.clone(), fetched_meta.avatar_url.clone())
+                    .await;
             }
             meta = fetched_meta;
         }
@@ -94,10 +92,8 @@ pub(super) async fn handle_group_info(
         {
             if !r.avatar_url.is_empty() {
                 state
-                    .avatar_urls
-                    .write()
-                    .await
-                    .insert(q.wx_id.clone(), r.avatar_url.clone());
+                    .cache_avatar_url(q.wx_id.clone(), r.avatar_url.clone())
+                    .await;
             }
             let _ = state.store.upsert_room(&r).await;
             room = Some(r);
@@ -110,7 +106,7 @@ pub(super) async fn handle_group_info(
             && !fetched.is_empty()
         {
             if !avatars.is_empty() {
-                state.avatar_urls.write().await.extend(avatars);
+                state.cache_avatar_urls(avatars).await;
             }
             let _ = state.store.upsert_room_members(&fetched).await;
             members = fetched;
@@ -202,7 +198,7 @@ pub(super) async fn handle_group_members(
         && !fetched.is_empty()
     {
         if !avatars.is_empty() {
-            state.avatar_urls.write().await.extend(avatars);
+            state.cache_avatar_urls(avatars).await;
         }
         let _ = state.store.upsert_room_members(&fetched).await;
         members = fetched;
@@ -474,7 +470,7 @@ pub(super) async fn handle_group_create(
                 && !fetched.is_empty()
             {
                 if !avatars.is_empty() {
-                    state.avatar_urls.write().await.extend(avatars);
+                    state.cache_avatar_urls(avatars).await;
                 }
                 let _ = state.store.upsert_room_members(&fetched).await;
             }
@@ -562,7 +558,7 @@ pub(super) async fn handle_group_invite(
                 && !fetched.is_empty()
             {
                 if !avatars.is_empty() {
-                    state.avatar_urls.write().await.extend(avatars);
+                    state.cache_avatar_urls(avatars).await;
                 }
                 let _ = state.store.upsert_room_members(&fetched).await;
             }
