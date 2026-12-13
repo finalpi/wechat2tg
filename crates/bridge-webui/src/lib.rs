@@ -1,9 +1,11 @@
 pub use v6_api::{cache_telegram_media, extract_source_xml, select_transcript};
 mod compat;
+mod tencent_asr;
 pub use compat::{
     display_policy, is_legacy_default_template, migrate_legacy_message_templates,
     save_display_policy, v6_environment, v6_setting,
 };
+pub use tencent_asr::transcribe_tencent_asr;
 mod v6_api;
 
 use anyhow::Result;

@@ -108,12 +108,21 @@ function FieldControl({field, value, onChange, disabled}: {
     return <Textarea id={field.key} value={String(value ?? '')} disabled={disabled} onChange={e => onChange(e.target.value)} />
   }
   if (field.type === 'select') {
+    const optionLabel = (option: string) => {
+      if (!option) return '直连'
+      if (field.key === 'VOICE_TRANSCRIPT_PROVIDER') {
+        if (option === 'wechat') return '微信原生（默认，无需 API Key）'
+        if (option === 'tencent') return '腾讯云 ASR'
+        if (option === 'auto') return '自动（优先腾讯云，回退微信原生）'
+      }
+      return option
+    }
     return (
       <Select value={String(value ?? '') || '__direct__'} disabled={disabled} onValueChange={value => onChange(value === '__direct__' ? '' : value)}>
         <SelectTrigger id={field.key} className="w-full"><SelectValue /></SelectTrigger>
         <SelectContent><SelectGroup>
           {(field.options || []).map(option => (
-            <SelectItem key={option} value={option || '__direct__'}>{option || '直连'}</SelectItem>
+            <SelectItem key={option} value={option || '__direct__'}>{optionLabel(option)}</SelectItem>
           ))}
         </SelectGroup></SelectContent>
       </Select>

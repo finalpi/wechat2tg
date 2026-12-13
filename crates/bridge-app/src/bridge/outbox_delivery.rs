@@ -1112,15 +1112,35 @@ impl Bridge {
                         .deliver_text_parts(item, &over, &text_opts, use_custom_emoji)
                         .await;
                 }
-                if auto_transcript_talker.is_some() {
+                if let Some(talker) = auto_transcript_talker {
                     let tg = self.tg.clone();
+                    let wx = self.wx.clone();
+                    let wxid_opt = self.active_wxid().await;
+                    let new_msg_id = item.wx_msg_id.clone();
                     let store = self.store.clone();
                     let webui = self.webui_state.clone();
                     let chat_id = item.tg_chat_id;
                     let topic_id = item.tg_topic_id;
                     let voice_msg_id = sent_voice.message_id;
                     let orig_cap_html = caption_rendered.clone().unwrap_or_default();
-                    let orig_kb = opts.reply_markup.clone();
+                    let filtered_buttons: Vec<Vec<bridge_core::OutboxButton>> = buttons
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .filter(|btn| {
+                                    !btn.callback_data
+                                        .as_deref()
+                                        .is_some_and(|cb| cb.starts_with("wvt:"))
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|row| !row.is_empty())
+                        .collect();
+                    let remaining_kb = Some(
+                        outbox_buttons_to_markup(&filtered_buttons)
+                            .unwrap_or(telegram::InlineKeyboardMarkup { rows: Vec::new() }),
+                    );
                     let ogg_bytes = bytes;
                     tokio::spawn(async move {
                         let provider = bridge_webui::v6_setting(
@@ -1130,14 +1150,9 @@ impl Bridge {
                         .await
                         .ok()
                         .flatten()
-                        .unwrap_or_else(|| "auto".into())
+                        .unwrap_or_else(|| "wechat".into())
                         .trim()
                         .to_ascii_lowercase();
-                        // Never auto-call WeChat voice_to_text on every inbound voice (`v6` risk-control rule);
-                        // automatic transcription uses Tencent Cloud ASR only, while WeChat native remains manual via button.
-                        if provider == "wechat" {
-                            return;
-                        }
                         let tencent_id = bridge_webui::v6_setting(
                             store.as_ref(),
                             "TENCENT_SECRET_ID",
@@ -1154,17 +1169,29 @@ impl Bridge {
                         .ok()
                         .flatten()
                         .unwrap_or_default();
-                        if tencent_id.trim().is_empty() || tencent_key.trim().is_empty() {
-                            return;
+                        let has_tencent =
+                            !tencent_id.trim().is_empty() && !tencent_key.trim().is_empty();
+
+                        let mut result: anyhow::Result<String> =
+                            Err(anyhow::anyhow!("no transcript provider"));
+                        if provider == "tencent" || (provider == "auto" && has_tencent) {
+                            result = crate::tencent_asr::transcribe_tencent_asr(
+                                tencent_id.trim(),
+                                tencent_key.trim(),
+                                &ogg_bytes,
+                                "ogg-opus",
+                            )
+                            .await;
                         }
-                        match crate::tencent_asr::transcribe_tencent_asr(
-                            tencent_id.trim(),
-                            tencent_key.trim(),
-                            &ogg_bytes,
-                            "ogg-opus",
-                        )
-                        .await
+                        if result.is_err()
+                            && provider != "tencent"
+                            && let Some(ref wxid) = wxid_opt
+                            && !new_msg_id.trim().is_empty()
                         {
+                            result = wx.voice_to_text(wxid, &talker, &new_msg_id).await;
+                        }
+
+                        match result {
                             Ok(text) if !text.trim().is_empty() => {
                                 let cleaned = text.trim();
                                 let next_cap = if orig_cap_html.trim().is_empty() {
@@ -1179,7 +1206,7 @@ impl Bridge {
                                             voice_msg_id,
                                             &next_cap,
                                             &SendOptions {
-                                                reply_markup: orig_kb.clone(),
+                                                reply_markup: remaining_kb.clone(),
                                                 raw_wechat_content: true,
                                                 ..Default::default()
                                             },
@@ -1202,6 +1229,15 @@ impl Bridge {
                                             &reply_opts,
                                         )
                                         .await;
+                                    if let Some(ref kb) = remaining_kb {
+                                        let _ = tg
+                                            .edit_message_reply_markup(
+                                                chat_id,
+                                                voice_msg_id,
+                                                Some(kb),
+                                            )
+                                            .await;
+                                    }
                                 }
                                 if let Some(id) = auto_transcript_inbox_id
                                     && let Ok(Some(mut row)) =
@@ -1218,7 +1254,7 @@ impl Bridge {
                             }
                             Ok(_) => {}
                             Err(err) => {
-                                warn!(%err, "Tencent ASR auto-transcript failed; manual WeChat voice button remains available");
+                                warn!(%err, provider = %provider, "auto-transcript failed; manual WeChat voice button remains available");
                             }
                         }
                     });

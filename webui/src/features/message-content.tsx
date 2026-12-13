@@ -4,6 +4,8 @@ import {messagesApi, type ChatMessage, type Transcript} from '@/lib/messages-api
 import {ArticleCards} from './article-cards'
 import {MediaAttachment} from './media-attachment'
 import {RedPacket} from './red-packet'
+import {VideoAccountCard} from './video-account-card'
+import {VoiceMessage} from './voice-message'
 import {wechatEmojiByText} from '@/lib/wechat-emoji'
 
 function emojiText(text: string): ReactNode {
@@ -150,7 +152,7 @@ function TranscriptView({token, messageId, transcript}: {token: string; messageI
 export function isFramelessMessage(message: ChatMessage): boolean {
   const articles = message.details?.articles?.length ? message.details.articles : (message.details?.url || message.type === 'link' && message.details?.title ? [message.details!] : [])
   if (articles.length > 0 || message.transcript || message.details?.attachmentUnavailable) return false
-  if (message.type === 'red_packet') return true
+  if (message.type === 'red_packet' || message.type === 'video_account' || message.type === 'video_channel') return true
   if (['image', 'emoji', 'video'].includes(message.type) && !message.body?.trim()) return true
   return false
 }
@@ -174,24 +176,29 @@ export function MessageQuoteChip({quote, onLocate}: {quote: NonNullable<ChatMess
 export const MessageBody = memo(function MessageBody({token, message, onLocate, hideQuote = false}: {token: string; message: ChatMessage; onLocate: (target: {id?: number; remoteId?: string}) => void; hideQuote?: boolean}) {
   const mediaLabels: Record<string, string> = {
     image: '图片', emoji: '表情', video: '视频', voice: '语音', audio: '音频', file: '文件',
+    video_account: '视频号', video_channel: '视频号',
     location: '位置', link: '链接', card: '名片', miniapp: '小程序', transfer: '转账',
     voip: '音视频通话', app: '应用消息', quote: '引用消息',
   }
   const quote = hideQuote ? undefined : message.details?.replyTo
   const articles = message.details?.articles?.length ? message.details.articles : (message.details?.url || message.type==='link' && message.details?.title ? [message.details!] : [])
   const hasRedPacket = message.type === 'red_packet'
-  const hasText = Boolean(message.body) && !hasRedPacket && !message.transcript && !(['link', 'official_account', 'article'].includes(message.type) && articles.length)
+  const hasVideoAccount = message.type === 'video_account' || message.type === 'video_channel'
+  const hasVoice = message.type === 'voice' && !message.details?.attachmentUnavailable
+  const hasText = Boolean(message.body) && !hasRedPacket && !hasVideoAccount && !hasVoice && !message.transcript && !(['link', 'official_account', 'article'].includes(message.type) && articles.length)
   const hasArticles = articles.length > 0
   const hasTranscript = Boolean(message.transcript) || message.type === 'chat_histroy'
-  const hasMedia = ['image', 'emoji', 'video', 'voice', 'audio', 'file'].includes(message.type) && !message.details?.attachmentUnavailable
+  const hasMedia = ['image', 'emoji', 'video', 'audio', 'file'].includes(message.type) && !message.details?.attachmentUnavailable
   const hasUnavailable = Boolean(message.details?.attachmentUnavailable)
   const hasTranscriptAttachments = !message.transcript && Boolean(message.transcriptAttachments?.length)
-  const hasAnyContent = Boolean(quote || hasRedPacket || hasText || hasArticles || hasTranscript || hasMedia || hasUnavailable || hasTranscriptAttachments)
+  const hasAnyContent = Boolean(quote || hasRedPacket || hasVideoAccount || hasVoice || hasText || hasArticles || hasTranscript || hasMedia || hasUnavailable || hasTranscriptAttachments)
   const fallbackLabel = message.details?.title || mediaLabels[message.type] || (message.type && message.type !== 'text' ? message.type : '空消息')
 
   return <div className="flex min-w-0 flex-col gap-1.5">
     {quote && <MessageQuoteChip quote={quote} onLocate={onLocate} />}
     {hasRedPacket && <RedPacket key={message.id} token={token} message={message} />}
+    {hasVideoAccount && <VideoAccountCard key={message.id} token={token} message={message} />}
+    {hasVoice && <VoiceMessage key={message.id} token={token} message={message} />}
     {hasText && <MessageText body={message.body} format={message.bodyFormat} />}
     {hasArticles && <ArticleCards token={token} articles={articles} />}
     {message.transcript ? <TranscriptView token={token} messageId={message.id} transcript={message.transcript} />

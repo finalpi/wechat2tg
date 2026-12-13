@@ -17,6 +17,7 @@ mod media;
 mod message_actions;
 mod messages;
 mod red_packets;
+mod voice_channels;
 use ai_automation::*;
 use auth::*;
 use config::*;
@@ -68,6 +69,10 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         .route("/messages/{id}/revoke", post(handle_message_revoke))
         .route("/messages/{id}/sync", post(handle_message_sync))
         .route(
+            "/messages/{id}/transcribe",
+            post(voice_channels::handle_message_transcribe),
+        )
+        .route(
             "/messages/{id}/red-packet",
             get(handle_red_packet_info).post(handle_red_packet_open),
         )
@@ -107,6 +112,10 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         .route("/media/message/{id}", get(handle_media_message))
         .route("/media/transcript/{id}", get(handle_media_transcript))
         .route("/media/red-packet/{id}", get(handle_media_red_packet))
+        .route(
+            "/media/video-account/{id}/cover",
+            get(voice_channels::handle_media_video_account_cover),
+        )
         .route("/media/{id}", get(handle_media_by_id))
         .route("/media/{id}/thumbnail", get(handle_media_thumbnail))
         .route("/moments", get(handle_moments_list))
@@ -338,5 +347,81 @@ mod switching_tests {
             parse_revoked_tg_details(Some(legacy), "wxid_alice", Some(-99)),
             None
         );
+    }
+
+    #[test]
+    fn voice_and_video_account_messages_format_details_and_clear_placeholders() {
+        let base_row = |id: i64, msg_type: &str, body: &str| InboxMessage {
+            id,
+            request_id: None,
+            wxid: "room@chatroom".into(),
+            remote_id: Some(format!("9000{id}")),
+            sender_id: Some("sender_1".into()),
+            sender_name: Some("Alice".into()),
+            body: body.into(),
+            direction: "incoming".into(),
+            msg_type: Some(msg_type.into()),
+            status: "received".into(),
+            timestamp: 1_700_000_000 + id,
+            attachment_id: None,
+            telegram_status: None,
+            source: None,
+            details: None,
+            body_format: None,
+            hidden: 0,
+            revoke_status: None,
+            revoked_at: None,
+            revoke_telegram_status: None,
+        };
+
+        let mut voice_row = base_row(101, "voice", "[语音]");
+        voice_row.source = Some(
+            r#"{"Content":"<msg><voicemsg voicelength=\"3200\" length=\"4096\" /></msg>"}"#.into(),
+        );
+        let voice_json = inbox_to_chat_message(voice_row);
+        assert_eq!(voice_json["type"], "voice");
+        assert_eq!(voice_json["body"], "");
+        assert_eq!(voice_json["details"]["durationMs"], 3200);
+        assert_eq!(voice_json["details"]["durationSec"], 3);
+        assert_eq!(voice_json["details"]["canTranscribe"], true);
+        assert!(voice_json["details"]["transcriptText"].is_null());
+
+        let transcribed_row = base_row(102, "voice", "你好世界");
+        let tr_json = inbox_to_chat_message(transcribed_row);
+        assert_eq!(tr_json["details"]["transcriptText"], "你好世界");
+
+        let va_xml = r#"<msg><appmsg><finderFeed><objectId>123456</objectId><objectNonceId>nonce_abc</objectNonceId><nickname>科技前沿</nickname><desc>新品实测体验</desc><mediaList><media><videoPlayDuration>85</videoPlayDuration><coverUrl>https://finder.video.qq.com/cover.jpg</coverUrl></media></mediaList></finderFeed></appmsg></msg>"#;
+        let mut va_row = base_row(201, "video_channel", "[video_account]");
+        va_row.direction = "outgoing".into();
+        va_row.status = "sent".into();
+        va_row.source = Some(json!({ "xml": va_xml }).to_string());
+        let va_json = inbox_to_chat_message(va_row);
+        assert_eq!(va_json["type"], "video_account");
+        assert_eq!(va_json["body"], "");
+        assert_eq!(va_json["details"]["videoAccount"]["nickname"], "科技前沿");
+        assert_eq!(va_json["details"]["videoAccount"]["description"], "新品实测体验");
+        assert_eq!(va_json["details"]["videoAccount"]["durationSec"], 85);
+        assert_eq!(va_json["details"]["videoAccount"]["isLive"], false);
+        assert_eq!(va_json["details"]["videoAccount"]["canPlay"], true);
+        assert_eq!(
+            va_json["details"]["videoAccount"]["coverPath"],
+            "/api/media/video-account/201/cover"
+        );
+    }
+
+    #[test]
+    fn voice_transcript_provider_defaults_to_wechat() {
+        let mut fields = json!([]);
+        let mut values = json!({});
+        let mut secrets = json!({});
+        let mut overrides = Vec::new();
+        crate::compat::add_fields(
+            &BTreeMap::new(),
+            &mut fields,
+            &mut values,
+            &mut secrets,
+            &mut overrides,
+        );
+        assert_eq!(values["VOICE_TRANSCRIPT_PROVIDER"], "wechat");
     }
 }

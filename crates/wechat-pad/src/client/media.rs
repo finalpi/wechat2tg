@@ -433,6 +433,38 @@ impl WechatPadClient {
         Ok(written)
     }
 
+    /// Fetches WeChat Channels (`Finder`) feed detail including playable URLs, specs, and decode keys.
+    pub async fn finder_get_comment_detail(
+        &self,
+        wxid: &str,
+        object_id: &str,
+        object_nonce_id: &str,
+    ) -> Result<Value> {
+        let resp = self
+            .http
+            .post(self.url("/Finder/GetCommentDetail"))
+            .timeout(Duration::from_secs(30))
+            .json(&json!({
+                "Wxid": wxid,
+                "ObjectId": object_id,
+                "ObjectNonceId": object_nonce_id,
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        let detail: Value = resp.json().await?;
+        if detail.get("Code").and_then(Value::as_i64).unwrap_or(0) != 0 {
+            bail!(
+                "Finder/GetCommentDetail rejected: {}",
+                detail
+                    .get("Message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+            );
+        }
+        Ok(detail)
+    }
+
     /// Transcribes a WeChat voice message via WeChat's native `/Tools/VoiceToText` endpoint
     /// (mirrors `v6` `WechatVoiceTranscript.ts` with unquoted int64 `NewMsgID` & pending polling).
     pub async fn voice_to_text(

@@ -67,6 +67,8 @@ const MEDIA_PREVIEW_LABELS: Record<string, string> = {
   image: '[图片]',
   emoji: '[表情]',
   video: '[视频]',
+  video_account: '[视频号]',
+  video_channel: '[视频号]',
   voice: '[语音]',
   audio: '[音频]',
   file: '[文件]',

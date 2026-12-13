@@ -65,6 +65,11 @@ export interface ChatMessage {
     title?: string; description?: string; url?: string; coverPath?:string; mime?: string; size?: number
     articles?: Article[]
     redPacket?: {title:string;coverPath?:string;canOpen:boolean}
+    videoAccount?: {nickname?: string; description?: string; durationSec?: number; isLive?: boolean; coverPath?: string; canPlay?: boolean}
+    durationSec?: number
+    durationMs?: number
+    canTranscribe?: boolean
+    transcriptText?: string
     replyTo?: {id?: number; remoteId: string; wxId?: string; name?: string; preview?: string; type?: string}
     attachmentUnavailable?: boolean
   } | null
@@ -157,6 +162,7 @@ export const messagesApi = {
   redPacket: (token:string,id:number) => request<RedPacketResult>(`/api/messages/${id}/red-packet`,token),
   openRedPacket: (token:string,id:number,confirmation:string) => request<RedPacketResult>(`/api/messages/${id}/red-packet`,token,{method:'POST',body:JSON.stringify({confirm:true,confirmation})}),
   sync: (token: string, id: number, confirm = false) => request<{id: number; telegramStatus: string; revokeTelegramStatus?: string}>(`/api/messages/${id}/sync`, token, {method: 'POST', body: JSON.stringify({confirm})}),
+  transcribe: (token: string, id: number, force = false) => request<{id: number; text: string; provider: string}>(`/api/messages/${id}/transcribe`, token, {method: 'POST', body: JSON.stringify({force})}),
   revoke: (token: string, id: number, requestId: string, confirmUncertain = false) =>
     request<{id: number; revokeStatus: string; revokeTelegramStatus: string}>(`/api/messages/${id}/revoke`, token, {method: 'POST', body: JSON.stringify({requestId, confirm: true, confirmUncertain})}),
   media: (token: string, id: number, signal?: AbortSignal) => request<MediaFile>(`/api/media/message/${id}`, token, {signal}),
@@ -223,6 +229,10 @@ const errors: Record<string, string> = {
   redPacketConfirmationExpired:'确认已过期，请重新查看红包后确认。',
   coverUnavailable: '封面图暂不可用。',
   avatarUnavailable: '头像暂不可用。',
+  voiceTranscribeFailed: '语音转文字失败，请稍后重试。',
+  voiceTranscribeUnavailable: '当前语音暂不支持转文字或原消息已过期。',
+  tencentAsrNotConfigured: '未配置腾讯云 ASR 密钥，可在设置中改用微信原生引擎或填写密钥。',
+  videoAccountUnavailable: '视频号内容暂不可用，请在微信客户端查看。',
   demoReadOnly: '演示模式不支持上传附件或修改服务配置；可以预览示例附件、模拟发送文字。', demoLimit: '本次演示消息已达上限，请重启 dev:webui 重置。',
   wechatOffline: '微信未连接，暂时无法发送。', messagesUnavailable: '消息服务未连接。', telegramOffline: 'Telegram 未连接。',
   sendQueueFull: '发送队列已满，请稍后重试。', mediaMissing: '附件暂不可用。', downloadTooLarge: '附件超过下载限制。',

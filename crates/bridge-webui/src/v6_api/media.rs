@@ -276,7 +276,7 @@ pub(super) async fn try_download_inbox_media_on_demand(
 ) -> Option<(String, Vec<u8>, String)> {
     let session = state.store.get_session().await.ok()??;
     let src_str = msg.source.as_deref()?;
-    let src: Value = serde_json::from_str(src_str).ok()?;
+    let src: Value = serde_json::from_str(src_str).unwrap_or(Value::Null);
     let xml = extract_source_xml(Some(src_str))?;
     let raw_msg_id = src
         .get("MsgId")
@@ -285,7 +285,14 @@ pub(super) async fn try_download_inbox_media_on_demand(
                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
         })
         .unwrap_or(0);
-    let kind = msg.msg_type.as_deref().unwrap_or("file");
+    let raw_kind = msg.msg_type.as_deref().unwrap_or("file");
+    let kind = if matches!(raw_kind, "app" | "unknown" | "text")
+        && (xml.contains("<finderFeed") || xml.contains("<finderLive"))
+    {
+        "video_account"
+    } else {
+        raw_kind
+    };
 
     let (bytes, suggested_name) = match kind {
         "image" => {
@@ -519,6 +526,10 @@ pub(super) async fn try_download_inbox_media_on_demand(
             };
             (bytes, name)
         }
+        "video_account" | "video_channel" => {
+            voice_channels::download_video_account_media_on_demand(state, msg, &xml, &session.wxid)
+                .await?
+        }
         _ => return None,
     };
 
@@ -594,6 +605,7 @@ pub(super) async fn handle_media_message(
     }
     let kind = match msg.msg_type.as_deref().unwrap_or("file") {
         "sticker" => "emoji",
+        "video_channel" => "video_account",
         other => other,
     };
     if let Some(att_id) = msg

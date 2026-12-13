@@ -892,6 +892,260 @@ pub fn format_channels_duration(seconds: u32) -> String {
     }
 }
 
+/// Decrypts the first up-to-131,072 bytes (64 * 2048) of an obfuscated WeChat Channels MP4
+/// using WeChat Pad's ISAAC-64 keystream (`v6:WechatChannels.ts` parity).
+pub fn decode_channels_prefix(bytes: &mut [u8], key: u64) {
+    if key == 0 {
+        return;
+    }
+    fn mix(state: &mut [u64; 8]) {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        a = a.wrapping_sub(e);
+        f ^= h >> 9;
+        h = h.wrapping_add(a);
+        b = b.wrapping_sub(f);
+        g ^= a << 9;
+        a = a.wrapping_add(b);
+        c = c.wrapping_sub(g);
+        h ^= b >> 23;
+        b = b.wrapping_add(c);
+        d = d.wrapping_sub(h);
+        a ^= c << 15;
+        c = c.wrapping_add(d);
+        e = e.wrapping_sub(a);
+        b ^= d >> 14;
+        d = d.wrapping_add(e);
+        f = f.wrapping_sub(b);
+        c ^= e << 20;
+        e = e.wrapping_add(f);
+        g = g.wrapping_sub(c);
+        d ^= f >> 17;
+        f = f.wrapping_add(g);
+        h = h.wrapping_sub(d);
+        e ^= g << 14;
+        g = g.wrapping_add(h);
+        *state = [a, b, c, d, e, f, g, h];
+    }
+    let mut m = [0u64; 256];
+    m[0] = key;
+    let mut state = [0x9e3779b97f4a7c13u64; 8];
+    for _ in 0..4 {
+        mix(&mut state);
+    }
+    for _ in 0..2 {
+        for row in m.as_chunks_mut::<8>().0 {
+            for (s, value) in state.iter_mut().zip(row.iter()) {
+                *s = s.wrapping_add(*value);
+            }
+            mix(&mut state);
+            row.copy_from_slice(&state);
+        }
+    }
+    let (mut a, mut b) = (0u64, 0u64);
+    for (index, block) in bytes.chunks_mut(2048).take(64).enumerate() {
+        b = b.wrapping_add(index as u64 + 1);
+        let mut result = [0u64; 256];
+        for i in 0..256 {
+            a = match i % 4 {
+                0 => !(a ^ (a << 21)),
+                1 => a ^ (a >> 5),
+                2 => a ^ (a << 12),
+                _ => a ^ (a >> 33),
+            };
+            a = a.wrapping_add(m[(i + 128) & 255]);
+            let x = m[i];
+            let y = m[((x >> 3) & 255) as usize].wrapping_add(a).wrapping_add(b);
+            m[i] = y;
+            b = m[((y >> 11) & 255) as usize].wrapping_add(x);
+            result[i] = b;
+        }
+        for (slice, word) in block.chunks_mut(8).zip(result.iter().rev()) {
+            for (byte, mask) in slice.iter_mut().zip(word.to_be_bytes()) {
+                *byte ^= mask;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectedChannelsTarget {
+    pub url: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration: Option<u32>,
+}
+
+fn channels_json_num_f64(v: &serde_json::Value) -> f64 {
+    v.as_f64()
+        .or_else(|| v.as_u64().map(|n| n as f64))
+        .or_else(|| v.as_i64().map(|n| n as f64))
+        .unwrap_or(0.0)
+}
+
+fn estimate_channels_spec_bytes(spec: &serde_json::Value, duration_sec: f64) -> u64 {
+    let file_size = spec.get("fileSize").and_then(|v| v.as_u64()).unwrap_or(0);
+    if file_size > 0 {
+        return file_size;
+    }
+    let dur_ms = spec.get("durationMs").map(channels_json_num_f64).unwrap_or(0.0);
+    let dur = if dur_ms > 0.0 {
+        dur_ms / 1000.0
+    } else {
+        duration_sec
+    };
+    let v_br = spec.get("videoBitrate").map(channels_json_num_f64).unwrap_or(0.0);
+    let br = spec.get("bitRate").map(channels_json_num_f64).unwrap_or(0.0);
+    let kbps = if v_br > 0.0 {
+        v_br
+    } else if br > 0.0 {
+        br * 8.0
+    } else {
+        0.0
+    };
+    if dur <= 0.0 || kbps <= 0.0 {
+        return 0;
+    }
+    ((kbps * 1000.0 / 8.0) * dur * 1.15).ceil() as u64
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Port of `v6:WechatChannels.ts:selectChannelsDownloadTarget` (H.264 priority, resolution + bitrate
+/// scoring, bitrate/duration byte estimation, and spec dimension/duration fallback).
+pub fn select_channels_download_target(
+    media: &serde_json::Value,
+    max_bytes: u64,
+) -> Option<SelectedChannelsTarget> {
+    let mut base = media["url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    if let Some(tok) = media["urlToken"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !base.contains(*v))
+    {
+        let clean = tok.trim_start_matches(['?', '&']);
+        if !clean.is_empty() {
+            base.push(if base.contains('?') { '&' } else { '?' });
+            base.push_str(clean);
+        }
+    }
+    let media_dur = channels_json_num_f64(&media["videoPlayLen"]).round().max(0.0);
+    let media_w = channels_json_num_f64(&media["width"]).round().max(0.0) as u32;
+    let media_h = channels_json_num_f64(&media["height"]).round().max(0.0) as u32;
+
+    let specs = media
+        .get("specs")
+        .or_else(|| media.get("spec"))
+        .and_then(|v| v.as_array());
+    if let Some(arr) = specs {
+        let score_spec = |s: &serde_json::Value| -> i128 {
+            let w = channels_json_num_f64(&s["width"]).round().max(0.0) as i128;
+            let h = channels_json_num_f64(&s["height"]).round().max(0.0) as i128;
+            let v_br = channels_json_num_f64(&s["videoBitrate"]).round().max(0.0) as i128;
+            let br = channels_json_num_f64(&s["bitRate"]).round().max(0.0) as i128;
+            let rate = if v_br > 0 { v_br } else { br };
+            let order_bonus = -s.get("levelOrder").and_then(|v| v.as_i64()).unwrap_or(0) as i128;
+            w * h * 1000 + rate * 10 + order_bonus
+        };
+        let mut h264: Vec<&serde_json::Value> = Vec::new();
+        let mut h265: Vec<&serde_json::Value> = Vec::new();
+        for s in arr {
+            if s.get("fileFormat")
+                .and_then(|v| v.as_str())
+                .is_none_or(|f| f.trim().is_empty())
+            {
+                continue;
+            }
+            let coding = s
+                .get("codingFormat")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let flag = s
+                .get("fileFormat")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if coding == "h264" || (coding.is_empty() && flag.contains("h264")) {
+                h264.push(s);
+            } else {
+                h265.push(s);
+            }
+        }
+        h264.sort_by_key(|s| std::cmp::Reverse(score_spec(s)));
+        h265.sort_by_key(|s| std::cmp::Reverse(score_spec(s)));
+        fn pick_from<'a>(
+            list: &[&'a serde_json::Value],
+            media_dur: f64,
+            max_bytes: u64,
+        ) -> Option<&'a serde_json::Value> {
+            if list.is_empty() {
+                return None;
+            }
+            const PREFERRED_BOT_API_MAX: u64 = 48 * 1024 * 1024;
+            let preferred_cap = max_bytes.min(PREFERRED_BOT_API_MAX);
+            list.iter()
+                .copied()
+                .find(|s| {
+                    let est = estimate_channels_spec_bytes(s, media_dur);
+                    est == 0 || est <= preferred_cap
+                })
+                .or_else(|| {
+                    list.iter().copied().find(|s| {
+                        let est = estimate_channels_spec_bytes(s, media_dur);
+                        est == 0 || est <= max_bytes
+                    })
+                })
+                .or_else(|| list.last().copied())
+        }
+        if let Some(chosen) =
+            pick_from(&h264, media_dur, max_bytes).or_else(|| pick_from(&h265, media_dur, max_bytes))
+        {
+            let flag = chosen["fileFormat"].as_str().unwrap_or("").trim();
+            let url = if !flag.is_empty() && !base.contains("X-snsvideoflag=") {
+                let sep = if base.contains('?') { '&' } else { '?' };
+                format!("{base}{sep}X-snsvideoflag={}", percent_encode_query_value(flag))
+            } else {
+                base
+            };
+            let w = channels_json_num_f64(&chosen["width"]).round().max(0.0) as u32;
+            let h = channels_json_num_f64(&chosen["height"]).round().max(0.0) as u32;
+            let dur_ms = channels_json_num_f64(&chosen["durationMs"]);
+            let dur = if dur_ms > 0.0 {
+                (dur_ms / 1000.0).round() as u32
+            } else {
+                media_dur as u32
+            };
+            return Some(SelectedChannelsTarget {
+                url,
+                width: (w > 0).then_some(w).or((media_w > 0).then_some(media_w)),
+                height: (h > 0).then_some(h).or((media_h > 0).then_some(media_h)),
+                duration: (dur > 0).then_some(dur),
+            });
+        }
+    }
+
+    Some(SelectedChannelsTarget {
+        url: base,
+        width: (media_w > 0).then_some(media_w),
+        height: (media_h > 0).then_some(media_h),
+        duration: (media_dur as u32 > 0).then_some(media_dur as u32),
+    })
+}
+
 /// Clean Telegram HTML caption for WeChat Channels cards, matching `v6:WechatChannels.ts:511-549`.
 pub fn format_channels_body_html(
     nickname: &str,

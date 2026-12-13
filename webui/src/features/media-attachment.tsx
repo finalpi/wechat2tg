@@ -25,10 +25,11 @@ export function MediaAttachment({token, messageId, title, kind, transcriptPath, 
   const [error, setError] = useState('')
   const [previewFailed, setPreviewFailed] = useState(false)
   const lastAction = useRef<'preview' | 'open' | 'download'>('preview')
-  const visual = ['image', 'emoji', 'video'].includes(kind || '')
+  const visual = ['image', 'emoji', 'video', 'voice'].includes(kind || '')
   const image = media ? media.mime.startsWith('image/') && media.mime !== 'image/svg+xml' : kind === 'image' || kind === 'emoji'
   const video = media ? media.mime.startsWith('video/') : kind === 'video'
-  const previewable = image || video || (media ? media.mime.startsWith('audio/') : ['audio', 'voice'].includes(kind || ''))
+  const audio = media ? media.mime.startsWith('audio/') : ['audio', 'voice'].includes(kind || '')
+  const previewable = image || video || audio
 
   const load = useCallback(async (action: 'preview' | 'open' | 'download') => {
     if (controller.current) return
@@ -46,7 +47,8 @@ export function MediaAttachment({token, messageId, title, kind, transcriptPath, 
         info.current = file; setMedia(file)
         const videoPreview = action === 'preview' && file.mime.startsWith('video/')
         const imagePreview = file.mime.startsWith('image/') && file.mime !== 'image/svg+xml'
-        if (action === 'preview' && !videoPreview && !imagePreview) return
+        const audioPreview = file.mime.startsWith('audio/')
+        if (action === 'preview' && !videoPreview && !imagePreview && !audioPreview) return
         const target = videoPreview ? 'poster' : 'file'
         if (!urls.current[target]) {
           const path = `/api/media/${encodeURIComponent(file.id)}${videoPreview ? '/thumbnail' : ''}`
@@ -108,13 +110,17 @@ export function MediaAttachment({token, messageId, title, kind, transcriptPath, 
         {previewFailed && !playing && <p className="px-3 pb-2 text-xs text-muted-foreground">缩略图暂不可用，可点击播放或下载。</p>}
       </div>
       : image && !error ? <div role="status" aria-label="正在加载图片" className="flex h-40 w-48 max-w-full items-center justify-center rounded-xl bg-muted/60 ring-1 ring-border/70"><Spinner /></div>
+      : audio && url && !error ? <div className="flex items-center gap-2 rounded-xl border border-border/70 bg-background/50 px-2.5 py-1.5">
+        <audio src={url} controls preload="metadata" className="h-9 max-w-full flex-1" />
+        {download}
+      </div>
+      : audio && busy && !error ? <div role="status" aria-label="正在加载语音" className="flex h-11 w-48 max-w-full items-center gap-2 rounded-xl border border-border/70 bg-muted/50 px-3 text-xs text-muted-foreground"><Spinner className="size-4" />加载语音…</div>
       : <Attachment state={busy ? 'processing' : error ? 'error' : 'done'} className="rounded-xl border-border/70 bg-background/45">
         <AttachmentMedia className="rounded-xl bg-primary/15 text-primary"><FileText /></AttachmentMedia>
         <AttachmentContent><AttachmentTitle>{media?.name || title || '附件'}</AttachmentTitle>
           <AttachmentDescription className="tabular-nums">{media ? `${(media.size / 1024 / 1024).toFixed(1)} MB` : previewable ? '点击查看或下载' : '点击下载附件'}</AttachmentDescription></AttachmentContent>
         <AttachmentActions>{download}{previewable && !url && !error && <Button variant="ghost" size="sm" disabled={busy} onClick={() => void load('open')}>{busy ? <Spinner /> : <ImageIcon />} 查看</Button>}</AttachmentActions>
       </Attachment>}
-    {url && media?.mime.startsWith('audio/') && <audio src={url} controls preload="metadata" className="max-w-full" />}
     {error && <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center gap-2"><span>{error}</span>
       <Button variant="ghost" size="sm" disabled={busy} onClick={() => {
         const retryAction = video ? (lastAction.current === 'download' ? 'download' : 'open') : lastAction.current || (visual ? 'preview' : 'open')

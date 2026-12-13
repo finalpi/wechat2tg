@@ -405,6 +405,7 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
         "revoke" => "revoke_notice".to_string(),
         "mini_app" => "miniapp".to_string(),
         "sticker" => "emoji".to_string(),
+        "video_channel" | "video_account" => "video_account".to_string(),
         _ => raw_type,
     };
     if body.contains("<revokemsg>")
@@ -427,6 +428,12 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
     }
 
     let source_xml = extract_source_xml(m.source.as_deref());
+    if matches!(msg_type.as_str(), "app" | "unknown" | "text")
+        && let Some(ref xml) = source_xml
+        && (xml.contains("<finderFeed") || xml.contains("<finderLive"))
+    {
+        msg_type = "video_account".to_string();
+    }
     // Mark unrecoverable legacy rows (no cached attachmentId and no XML source) as unavailable
     // so WebUI displays a clean notice instead of firing doomed 404 requests.
     if is_media_type
@@ -553,6 +560,109 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
                     }));
                 }
             }
+            "voice" => {
+                let mut obj = details
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                let dur_ms: u64 = media::extract_xml_attr(xml, "voicelength")
+                    .parse()
+                    .unwrap_or(0);
+                if dur_ms > 0 {
+                    obj.insert("durationMs".into(), json!(dur_ms));
+                    obj.insert("durationSec".into(), json!((dur_ms / 1000).max(1)));
+                }
+                if let Some(tr) = voice_channels::extract_existing_voice_transcript(&body) {
+                    obj.insert("transcriptText".into(), json!(tr));
+                }
+                let can_transcribe = !article_revoked
+                    && (m.remote_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "0")
+                        || m.attachment_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty()));
+                obj.insert("canTranscribe".into(), json!(can_transcribe));
+                details = Some(Value::Object(obj));
+                if voice_channels::extract_existing_voice_transcript(&body).is_none() {
+                    body.clear();
+                }
+            }
+            "video_account" => {
+                let mut obj = details
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if let Some(ch) = bridge_core::parse_channels_xml(xml) {
+                    let nickname = if !ch.nickname.is_empty() {
+                        ch.nickname
+                    } else {
+                        obj.get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let description = if !ch.description.is_empty() {
+                        ch.description
+                    } else {
+                        obj.get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let has_cached = m
+                        .attachment_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let can_play = !article_revoked
+                        && !ch.is_live
+                        && (has_cached || (ctx.wechat_online && !ch.object_id.is_empty()));
+                    let mut va = json!({
+                        "nickname": nickname,
+                        "description": description,
+                        "durationSec": ch.duration_sec,
+                        "isLive": ch.is_live,
+                        "canPlay": can_play,
+                    });
+                    if (!ch.cover_url.is_empty() || !ch.object_id.is_empty())
+                        && !article_revoked
+                        && let Some(va_map) = va.as_object_mut()
+                    {
+                        va_map.insert(
+                            "coverPath".into(),
+                            json!(format!("/api/media/video-account/{}/cover", m.id)),
+                        );
+                    }
+                    obj.insert("videoAccount".into(), va);
+                } else if !obj.contains_key("videoAccount") {
+                    let fallback_desc = if matches!(
+                        body.trim().to_ascii_lowercase().as_str(),
+                        "" | "[video_account]" | "[视频号]"
+                    ) {
+                        obj.get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    } else {
+                        body.trim().to_string()
+                    };
+                    let fallback_nick = obj
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    obj.insert(
+                        "videoAccount".into(),
+                        json!({
+                            "nickname": fallback_nick,
+                            "description": fallback_desc,
+                            "durationSec": 0,
+                            "isLive": false,
+                            "canPlay": false,
+                        }),
+                    );
+                }
+                details = Some(Value::Object(obj));
+                body.clear();
+            }
             "red_packet" => {
                 let parsed_rp = bridge_core::parse_red_packet_xml(xml);
                 let has_rp = details.as_ref().and_then(|d| d.get("redPacket")).is_some();
@@ -606,6 +716,59 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
             }
             _ => {}
         }
+    } else if msg_type == "voice" {
+        let mut obj = details
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let Some(tr) = voice_channels::extract_existing_voice_transcript(&body) {
+            obj.insert("transcriptText".into(), json!(tr));
+        }
+        let can_transcribe = !article_revoked
+            && (m.remote_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && s.trim() != "0")
+                || m.attachment_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()));
+        obj.insert("canTranscribe".into(), json!(can_transcribe));
+        details = Some(Value::Object(obj));
+        if voice_channels::extract_existing_voice_transcript(&body).is_none() {
+            body.clear();
+        }
+    } else if msg_type == "video_account" {
+        let mut obj = details
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if !obj.contains_key("videoAccount") {
+            let fallback_desc = if matches!(
+                body.trim().to_ascii_lowercase().as_str(),
+                "" | "[video_account]" | "[视频号]"
+            ) {
+                obj.get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                body.trim().to_string()
+            };
+            let fallback_nick = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            obj.insert(
+                "videoAccount".into(),
+                json!({
+                    "nickname": fallback_nick,
+                    "description": fallback_desc,
+                    "durationSec": 0,
+                    "isLive": false,
+                    "canPlay": m.attachment_id.as_deref().is_some_and(|s| !s.trim().is_empty()) && !article_revoked,
+                }),
+            );
+        }
+        details = Some(Value::Object(obj));
+        body.clear();
     } else if msg_type == "red_packet" {
         let has_rp = details.as_ref().and_then(|d| d.get("redPacket")).is_some();
         if !has_rp {
