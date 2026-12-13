@@ -1859,7 +1859,7 @@ export class TelegramBotClient extends AbstractClient {
         }
         solitaireJoins.setPending(ownerId, ctx.chat?.id, this.currentThread(ctx), target)
         await ctx.reply(this.i18n.t('solitaire.custom_prompt'), {
-            reply_markup: {force_reply: true, selective: true},
+            reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'pc:cancel', style: 'danger'} as any]]},
             reply_parameters: ctx.callbackQuery?.message ? {message_id: ctx.callbackQuery.message.message_id} : undefined,
         })
     }
@@ -2108,6 +2108,37 @@ export class TelegramBotClient extends AbstractClient {
                     parse_mode: 'HTML',
                 })
             }
+        })
+
+        bot.action('pc:cancel', async ctx => {
+            const ownerId = ctx.from?.id
+            const cfg = await this.configurationService.getConfig()
+            if (!ownerId || ownerId !== cfg.chatId) {
+                await ctx.answerCbQuery('无权限', {show_alert: true}).catch(() => undefined)
+                return
+            }
+            const key = this.followPromptKey(ctx)
+            const threadId = this.currentThread(ctx)
+            const hadRemark = Boolean(this.pendingRemarkPrompts?.delete(key))
+            const hadNick = Boolean(this.pendingGroupNickPrompts?.delete(key))
+            const hadGroup = Boolean(this.pendingGroupManagePrompts?.delete(key))
+            const hadFollow = Boolean(this.pendingFollowPrompts?.delete(key))
+            const hadSolitaire = Boolean(solitaireJoins.takePending(ownerId, ctx.chat?.id, threadId))
+            const toast = hadRemark
+                ? '已取消修改备注。'
+                : hadNick
+                    ? '已取消修改群内昵称。'
+                    : hadFollow
+                        ? '已取消扫码关注。'
+                        : hadSolitaire
+                            ? '已取消接龙输入。'
+                            : hadGroup
+                                ? '已取消群管理操作。'
+                                : '已取消当前操作。'
+            await ctx.deleteMessage().catch(async () => {
+                await ctx.editMessageText(`<i>${FormatUtils.escapeHtml(toast)}</i>`, {parse_mode: 'HTML'}).catch(() => undefined)
+            })
+            await ctx.answerCbQuery(toast).catch(() => undefined)
         })
 
         bot.action(/^gm:(at|remark|name|announce|nick|invite|quit|quit_confirm|refresh|cancel)$/, async ctx => {
@@ -3721,7 +3752,10 @@ export class TelegramBotClient extends AbstractClient {
             }
             if (!content) {
                 solitaireJoins.setPending(ownerId, ctx.chat?.id, threadId, target)
-                await replyDirectoryText(ctx, this.i18n.t('solitaire.custom_prompt'))
+                await ctx.reply(this.i18n.t('solitaire.custom_prompt'), {
+                    ...(threadId ? {message_thread_id: threadId} : {}),
+                    reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'pc:cancel', style: 'danger'} as any]]},
+                })
                 return
             }
             await this.submitSolitaireContent(ctx, target, content)
@@ -3988,7 +4022,7 @@ export class TelegramBotClient extends AbstractClient {
             : `共 ${state.members.length} 人 · 支持多选`
         const header = `<b>选择要 @ 的群成员</b>（${FormatUtils.escapeHtml(metaText)}）`
         const selectedLine = chosenNames.length
-            ? `\n已选 ${chosenNames.length} 人：<b>${FormatUtils.escapeHtml(chosenNames.join('、'))}</b>\n直接发消息即可发出，或点下方按钮继续（发送 /cancel 取消）。`
+            ? `\n已选 ${chosenNames.length} 人：<b>${FormatUtils.escapeHtml(chosenNames.join('、'))}</b>\n直接发消息即可发出，或点下方按钮继续。`
             : '\n点选 1 位或多位成员后，直接发送消息内容即可。'
         const richBlocks = [
             '<h4><b>选择要 @ 的群成员</b></h4>',
@@ -4621,8 +4655,12 @@ export class TelegramBotClient extends AbstractClient {
             expiresAt: Date.now() + 10 * 60 * 1000,
         })
         await ctx.reply(
-            `请直接发送给 <b>${FormatUtils.escapeHtml(displayName)}</b> 设置的新备注（发送 <code>-</code> 清空备注，发送 <code>/cancel</code> 取消）。`,
-            {...replyOpts, parse_mode: 'HTML'},
+            `请直接发送给 <b>${FormatUtils.escapeHtml(displayName)}</b> 设置的新备注（发送 <code>-</code> 清空备注）。`,
+            {
+                ...replyOpts,
+                parse_mode: 'HTML',
+                reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'pc:cancel', style: 'danger'} as any]]},
+            },
         )
     }
 
@@ -4808,8 +4846,12 @@ export class TelegramBotClient extends AbstractClient {
             expiresAt: Date.now() + 10 * 60 * 1000,
         })
         await ctx.reply(
-            `请直接发送你在群 <b>${FormatUtils.escapeHtml(groupName)}</b> 内的新昵称（发送 <code>-</code> 清空自定义昵称，发送 <code>/cancel</code> 取消）。`,
-            {...replyOpts, parse_mode: 'HTML'},
+            `请直接发送你在群 <b>${FormatUtils.escapeHtml(groupName)}</b> 内的新昵称（发送 <code>-</code> 清空自定义昵称）。`,
+            {
+                ...replyOpts,
+                parse_mode: 'HTML',
+                reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'pc:cancel', style: 'danger'} as any]]},
+            },
         )
     }
 
@@ -5218,7 +5260,7 @@ export class TelegramBotClient extends AbstractClient {
                         '请直接发送新的群公告内容（发送 <code>-</code> 清空，仅群主/管理员可操作）。',
                         `<i>目标群：${FormatUtils.escapeHtml(bound.alias || bound.name || bound.wxId)}</i>`,
                     ].join('\n\n'),
-                    reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'gm:cancel'}]]},
+                    reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'pc:cancel', style: 'danger'}]]},
                 }, {threadId})
                 return
             }
@@ -5407,7 +5449,7 @@ export class TelegramBotClient extends AbstractClient {
                 kindMap.hint,
                 `<i>目标群：${FormatUtils.escapeHtml(groupTitle)}</i>`,
             ].join('\n\n'),
-            reply_markup: {inline_keyboard: [[{text: '❌ 取消并返回', callback_data: 'gm:cancel'}]]},
+            reply_markup: {inline_keyboard: [[{text: '❌ 取消并返回', callback_data: 'gm:cancel', style: 'danger'}]]},
         }, {edit: true, threadId})
         await ctx.answerCbQuery('请在输入框发送新内容').catch(() => undefined)
     }
@@ -5505,7 +5547,10 @@ export class TelegramBotClient extends AbstractClient {
                 this.pendingFollowPrompts.delete(key)
                 return false
             }
-            await ctx.reply('请发送公众号二维码图片或二维码链接（发送 /cancel 取消）。', replyOpts)
+            await ctx.reply('请发送公众号二维码图片或二维码链接。', {
+                ...replyOpts,
+                reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'pc:cancel', style: 'danger'} as any]]},
+            })
             return true
         }
 
@@ -5543,8 +5588,12 @@ export class TelegramBotClient extends AbstractClient {
             this.prunePendingOfficialFollows()
             this.pendingFollowPrompts.set(this.followPromptKey(ctx), Date.now() + 10 * 60 * 1000)
             await ctx.reply(
-                '请直接发送公众号二维码图片或二维码链接（支持截图，发送 /cancel 取消）。\n也可以回复已有二维码图片并发送 /follow，或直接发送 <code>/follow 二维码链接</code>。',
-                {...replyOpts, parse_mode: 'HTML'},
+                '请直接发送公众号二维码图片或二维码链接（支持截图）。\n也可以回复已有二维码图片并发送 /follow，或直接发送 <code>/follow 二维码链接</code>。',
+                {
+                    ...replyOpts,
+                    parse_mode: 'HTML',
+                    reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'pc:cancel', style: 'danger'} as any]]},
+                },
             )
             return
         }

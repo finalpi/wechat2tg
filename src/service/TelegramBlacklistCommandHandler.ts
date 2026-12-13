@@ -624,7 +624,7 @@ export class TelegramBlacklistCommandHandler {
             })
             await deliverRichCard(ctx, {
                 html: '<b>搜索黑名单</b>\n请直接发送关键词（支持按名称、微信 ID 或备注搜索）：',
-                reply_markup: {inline_keyboard: [[{text: '取消', callback_data: 'bl:cancel'}]]},
+                reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'bl:cancel', style: 'danger'} as any]]},
             }, {edit: true, threadId})
             await ctx.answerCbQuery().catch(() => undefined)
             return
@@ -785,7 +785,7 @@ export class TelegramBlacklistCommandHandler {
                 ].join('\n')
             await deliverRichCard(ctx, {
                 html: promptHtml,
-                reply_markup: {inline_keyboard: [[{text: '取消', callback_data: 'bl:cancel'}]]},
+                reply_markup: {inline_keyboard: [[{text: '❌ 取消', callback_data: 'bl:cancel', style: 'danger'} as any]]},
             }, {edit: true, threadId})
             await ctx.answerCbQuery().catch(() => undefined)
             return
