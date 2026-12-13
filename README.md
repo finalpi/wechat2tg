@@ -1,4 +1,4 @@
-# wechat2tg-rs (`wechat2tg-rs-v6`)
+# wechat2tg-rs (`rs-v6`)
 
 Clean-slate Rust rewrite of `wechat2tg` + `wx2tg-puppet`, pairing directly with the existing Go Pad server (`wx2tg-server` / `fk-zhang`).
 

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - 'wechat2tg-rs-v6'
+      - 'rs-v6'
     paths-ignore:
       - '**.md'
       - 'docs/**'
