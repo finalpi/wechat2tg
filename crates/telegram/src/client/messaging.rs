@@ -97,12 +97,10 @@ impl TelegramClient {
             "parse_mode": "HTML",
             "link_preview_options": link_preview_options_for_html(&text, disable_preview)
         });
-        if let Some(markup) = opts
-            .reply_markup
-            .as_ref()
-            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
-        {
-            body["reply_markup"] = markup;
+        if let Some(m) = opts.reply_markup.as_ref() {
+            body["reply_markup"] = m
+                .to_telegram_json_with_style(!opts.strip_button_styles)
+                .unwrap_or_else(|| json!({ "inline_keyboard": [] }));
         }
         self.post_json("editMessageText", &body).await
     }
@@ -139,12 +137,10 @@ impl TelegramClient {
         if above_media {
             body["show_caption_above_media"] = json!(true);
         }
-        if let Some(markup) = opts
-            .reply_markup
-            .as_ref()
-            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
-        {
-            body["reply_markup"] = markup;
+        if let Some(m) = opts.reply_markup.as_ref() {
+            body["reply_markup"] = m
+                .to_telegram_json_with_style(!opts.strip_button_styles)
+                .unwrap_or_else(|| json!({ "inline_keyboard": [] }));
         }
         self.post_json("editMessageCaption", &body).await
     }

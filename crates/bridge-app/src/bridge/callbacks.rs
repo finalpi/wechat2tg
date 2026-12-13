@@ -2514,13 +2514,16 @@ impl Bridge {
                         match result {
                             Ok(text) if !text.trim().is_empty() => {
                                 let cleaned = text.trim();
+                                let escaped = escape_html(cleaned);
                                 let next_cap = if orig_cap_html.trim().is_empty() {
-                                    escape_html(cleaned)
+                                    escaped.clone()
+                                } else if orig_cap_html.trim().ends_with(&escaped) {
+                                    orig_cap_html.trim().to_string()
                                 } else {
-                                    format!("{}\n{}", orig_cap_html.trim(), escape_html(cleaned))
+                                    format!("{}\n{}", orig_cap_html.trim(), escaped)
                                 };
-                                let edited = bridge_core::visible_utf16_len(&next_cap) <= 1024
-                                    && service
+                                let edited = if bridge_core::visible_utf16_len(&next_cap) <= 1024 {
+                                    match service
                                         .tg
                                         .edit_message_caption_with_pos(
                                             chat_id,
@@ -2534,7 +2537,32 @@ impl Bridge {
                                             false,
                                         )
                                         .await
-                                        .is_ok();
+                                    {
+                                        Ok(_) => true,
+                                        Err(err)
+                                            if err
+                                                .to_string()
+                                                .to_ascii_lowercase()
+                                                .contains("message is not modified") =>
+                                        {
+                                            let _ = service
+                                                .tg
+                                                .edit_message_reply_markup(
+                                                    chat_id,
+                                                    msg_id,
+                                                    Some(&remaining_kb),
+                                                )
+                                                .await;
+                                            true
+                                        }
+                                        Err(err) => {
+                                            warn!(%err, chat_id, msg_id, "manual voice transcript edit_message_caption failed");
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    false
+                                };
                                 if !edited {
                                     let opts = SendOptions {
                                         topic_id,
