@@ -725,4 +725,80 @@ mod tests {
         assert_eq!(r_voice.client_msg_id, Some(1759149513));
         assert_eq!(r_voice.new_msg_id, "666555444333222");
     }
+
+    #[tokio::test]
+    async fn send_file_path_with_progress_reports_real_stream_position() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let seen_during_upload = Arc::new(AtomicU64::new(0));
+        let counter = Arc::new(AtomicU64::new(0));
+        let counter_srv = Arc::clone(&counter);
+        let seen_srv = Arc::clone(&seen_during_upload);
+
+        let app = Router::new()
+            .route(
+                "/Tools/UploadFileBinary",
+                post(move |body: axum::body::Bytes| {
+                    let counter_srv = Arc::clone(&counter_srv);
+                    let seen_srv = Arc::clone(&seen_srv);
+                    async move {
+                        let _ = body.len();
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        seen_srv.store(counter_srv.load(Ordering::Relaxed), Ordering::Relaxed);
+                        Json(json!({
+                            "Code": 0,
+                            "Success": true,
+                            "Message": "ok",
+                            "Data": { "mediaId": "m_123", "totalLen": 262144 }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/Msg/SendApp",
+                post(|| async {
+                    Json(json!({
+                        "Code": 0,
+                        "Success": true,
+                        "Message": "ok",
+                        "Data": {
+                            "BaseResponse": { "ret": 0 },
+                            "msgId": 99,
+                            "newMsgId": 123456789u64,
+                            "toUserName": { "string": "peer_1" }
+                        }
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("wx-pad-prog-{}.bin", std::process::id()));
+        let payload = vec![0xABu8; 262_144];
+        tokio::fs::write(&tmp, &payload).await.unwrap();
+
+        let client = WechatPadClient::new(format!("http://{addr}"), None).unwrap();
+        let receipt = client
+            .send_file_path_with_progress(
+                "self_1",
+                "peer_1",
+                "demo.bin",
+                &tmp,
+                Some(Arc::clone(&counter)),
+            )
+            .await
+            .unwrap();
+        let _ = tokio::fs::remove_file(&tmp).await;
+        srv.abort();
+
+        assert_eq!(receipt.new_msg_id, "123456789");
+        assert_eq!(seen_during_upload.load(Ordering::Relaxed), payload.len() as u64);
+        assert_eq!(counter.load(Ordering::Relaxed), payload.len() as u64);
+    }
 }

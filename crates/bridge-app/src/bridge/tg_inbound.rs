@@ -484,6 +484,12 @@ impl Bridge {
         name: &str,
         size: u64,
     ) -> Result<wechat_pad::SendReceipt> {
+        use crate::transfer_progress::{
+            ProgressPollerGuard, TransferProgressTracker, build_transfer_progress_html,
+            calc_percent,
+        };
+        use std::sync::atomic::AtomicU64;
+
         anyhow::ensure!(size <= 1024 * 1024 * 1024, "微信文件上限 1 GiB");
         let path = spool_path(&uuid::Uuid::new_v4().to_string())?;
         tokio::fs::create_dir_all(path.parent().unwrap()).await?;
@@ -493,48 +499,100 @@ impl Bridge {
             disable_notification: true,
             ..Default::default()
         };
-        let size_lbl = format_byte_size(size);
-        let progress_msg_id = self
-            .tg
-            .send_message(
-                msg.chat.id,
-                &format!(
-                    "⏳ 正在从 Telegram 下载大文件…\n<code>{}</code> ({})",
-                    escape_html(name),
-                    escape_html(&size_lbl)
-                ),
-                &progress_opts,
-            )
-            .await
-            .ok()
-            .map(|m| m.message_id);
+        let tracker = TransferProgressTracker::new_standalone(
+            self.tg.clone(),
+            msg.chat.id,
+            progress_opts,
+            "tg-to-wx-file",
+        );
         let result = async {
-            self.bot_mtproto
+            let dl_bytes = Arc::new(AtomicU64::new(0));
+            let name_dl = name.to_string();
+            let dl_poller = ProgressPollerGuard::spawn(
+                tracker.clone(),
+                Arc::clone(&dl_bytes),
+                Duration::from_millis(500),
+                move |done| {
+                    let pct = calc_percent(done, size);
+                    let html = build_transfer_progress_html(
+                        None,
+                        "正在从 Telegram 下载…",
+                        Some(pct),
+                        done,
+                        (size > 0).then_some(size),
+                        Some(&name_dl),
+                    );
+                    Some(("tg-download", Some(pct), html, None))
+                },
+            );
+            let dl_res = self
+                .bot_mtproto
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("MTProto unavailable"))?
-                .download_doc_to(msg.chat.id, msg.message_id as i32, &path, size)
-                .await?;
-            if let Some(pid) = progress_msg_id {
-                let _ = self
-                    .tg
-                    .edit_message_text(
-                        msg.chat.id,
-                        pid,
-                        &format!(
-                            "⏳ 正在上传文件到微信…\n<code>{}</code> ({})",
-                            escape_html(name),
-                            escape_html(&size_lbl)
-                        ),
-                        &SendOptions::default(),
-                    )
-                    .await;
-            }
-            self.wx.send_file_path(wxid, to, name, &path).await
+                .download_doc_to_with_progress(
+                    msg.chat.id,
+                    msg.message_id as i32,
+                    &path,
+                    size,
+                    Some(dl_bytes),
+                )
+                .await;
+            dl_poller.stop().await;
+            dl_res?;
+
+            tracker.update(
+                "wx-upload",
+                Some(0),
+                build_transfer_progress_html(
+                    None,
+                    "正在发送到微信…",
+                    Some(0),
+                    0,
+                    (size > 0).then_some(size),
+                    Some(name),
+                ),
+                None,
+                false,
+            );
+            let ul_bytes = Arc::new(AtomicU64::new(0));
+            let name_ul = name.to_string();
+            let ul_poller = ProgressPollerGuard::spawn(
+                tracker.clone(),
+                Arc::clone(&ul_bytes),
+                Duration::from_millis(500),
+                move |uploaded| {
+                    let committing = size > 0 && uploaded >= size;
+                    let (phase, stage_label, pct) = if committing {
+                        ("wx-commit", "正在提交微信服务器…", 90u8)
+                    } else {
+                        let scaled = if size > 0 {
+                            (((uploaded.min(size) as f64 / size as f64) * 85.0).round() as u8)
+                                .min(85)
+                        } else {
+                            0
+                        };
+                        ("wx-upload", "正在发送到微信…", scaled)
+                    };
+                    let html = build_transfer_progress_html(
+                        None,
+                        stage_label,
+                        Some(pct),
+                        uploaded,
+                        (size > 0).then_some(size),
+                        Some(&name_ul),
+                    );
+                    Some((phase, Some(pct), html, None))
+                },
+            );
+            let ul_res = self
+                .wx
+                .send_file_path_with_progress(wxid, to, name, &path, Some(ul_bytes))
+                .await;
+            ul_poller.stop().await;
+            ul_res
         }
         .await;
-        if let Some(pid) = progress_msg_id {
-            let _ = self.tg.delete_message(msg.chat.id, pid).await;
-        }
+        let _ = tracker.finish_success().await;
         let _ = tokio::fs::remove_file(path).await;
         result
     }

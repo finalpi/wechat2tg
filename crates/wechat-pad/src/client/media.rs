@@ -335,6 +335,27 @@ impl WechatPadClient {
         dest_path: &std::path::Path,
         max_bytes: u64,
     ) -> Result<u64> {
+        self.cdn_download_record_item_to_file_with_progress(
+            wxid, data_type, cdn_key, cdn_url, data_id, data_len, full_md5, dest_path, max_bytes,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cdn_download_record_item_to_file_with_progress(
+        &self,
+        wxid: &str,
+        data_type: i32,
+        cdn_key: &str,
+        cdn_url: &str,
+        data_id: &str,
+        data_len: u64,
+        full_md5: &str,
+        dest_path: &std::path::Path,
+        max_bytes: u64,
+        progress: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<u64> {
         use tokio::io::AsyncWriteExt;
         let mut resp = self
             .http
@@ -386,6 +407,9 @@ impl WechatPadClient {
                 "invalid record item length"
             );
             tokio::fs::write(dest_path, &bytes).await?;
+            if let Some(counter) = &progress {
+                counter.store(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok(bytes.len() as u64);
         }
         let mut file = tokio::fs::File::create(dest_path).await?;
@@ -400,6 +424,9 @@ impl WechatPadClient {
                 bail!("record item exceeds limit");
             }
             file.write_all(&chunk).await?;
+            if let Some(counter) = &progress {
+                counter.store(written, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         file.flush().await?;
         anyhow::ensure!(written > 0, "empty record item stream");
@@ -876,6 +903,26 @@ impl WechatPadClient {
         use_cbc: bool,
         dest: &std::path::Path,
     ) -> Result<u64> {
+        self.download_tp_media_to_file_with_progress(
+            tp_url,
+            tp_auth_key,
+            aes_key,
+            use_cbc,
+            dest,
+            None,
+        )
+        .await
+    }
+
+    pub async fn download_tp_media_to_file_with_progress(
+        &self,
+        tp_url: &str,
+        tp_auth_key: &str,
+        aes_key: &str,
+        use_cbc: bool,
+        dest: &std::path::Path,
+        progress: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<u64> {
         const MAX_TP_FILE_BYTES: u64 = 1024 * 1024 * 1024;
         let parsed = validate_tp_url(tp_url).await?;
         let workers: usize = std::env::var("WECHAT_TP_DOWNLOAD_WORKERS")
@@ -934,6 +981,7 @@ impl WechatPadClient {
                 let auth = tp_auth_key.trim().to_string();
                 let path = raw_tmp.clone();
                 let expected_len = (end - start + 1) as usize;
+                let part_progress = progress.clone();
                 handles.push(tokio::spawn(async move {
                     let _permit = permit;
                     let mut req = http
@@ -957,6 +1005,9 @@ impl WechatPadClient {
                             bail!("tp_media range chunk overflow");
                         }
                         buf.extend_from_slice(&part);
+                        if let Some(counter) = &part_progress {
+                            counter.fetch_add(part.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                     if buf.len() != expected_len {
                         bail!("tp_media range short read ({}/{})", buf.len(), expected_len);
@@ -1006,6 +1057,9 @@ impl WechatPadClient {
                     bail!("tp_media exceeded 1 GiB limit");
                 }
                 f.write_all(&chunk).await?;
+                if let Some(counter) = &progress {
+                    counter.store(written, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             f.flush().await?;
         }
@@ -1035,6 +1089,23 @@ impl WechatPadClient {
         new_msg_id: &str,
         xml: &str,
         dest: &std::path::Path,
+    ) -> Result<u64> {
+        self.download_file_message_to_file_with_progress(
+            wxid, talker, msg_id, new_msg_id, xml, dest, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_file_message_to_file_with_progress(
+        &self,
+        wxid: &str,
+        talker: &str,
+        msg_id: i64,
+        new_msg_id: &str,
+        xml: &str,
+        dest: &std::path::Path,
+        progress: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> Result<u64> {
         let new_msg_num: u64 = new_msg_id
             .trim()
@@ -1076,6 +1147,9 @@ impl WechatPadClient {
             while let Some(chunk) = resp.chunk().await? {
                 f.write_all(&chunk).await?;
                 written += chunk.len() as u64;
+                if let Some(counter) = &progress {
+                    counter.store(written, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             f.flush().await?;
             if written == 0 {
@@ -1103,6 +1177,9 @@ impl WechatPadClient {
             bail!("DownloadFileMessage empty payload");
         }
         tokio::fs::write(dest, &bytes).await?;
+        if let Some(counter) = &progress {
+            counter.store(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(bytes.len() as u64)
     }
 

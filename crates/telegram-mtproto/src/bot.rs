@@ -302,6 +302,18 @@ impl BotMtprotoClient {
         path: &std::path::Path,
         expected: u64,
     ) -> Result<()> {
+        self.download_doc_to_with_progress(chat_id, message_id, path, expected, None)
+            .await
+    }
+
+    pub async fn download_doc_to_with_progress(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        path: &std::path::Path,
+        expected: u64,
+        progress: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<()> {
         use tokio::io::AsyncWriteExt;
         let peer = self.resolve_peer_ref(chat_id).await?;
         let msg = self
@@ -329,6 +341,9 @@ impl BotMtprotoClient {
                 bail!("invalid file length");
             }
             file.write_all(&chunk).await?;
+            if let Some(counter) = &progress {
+                counter.store(len, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if len != expected {
             bail!("truncated Telegram file");

@@ -538,7 +538,49 @@ impl Bridge {
             .context("missing URL")?;
         let url = reqwest::Url::parse(&selected.url)?;
         ensure!(is_allowed_channels_host(&url), "invalid media host");
-        update_progress("⏳ 正在下载并解密视频…").await;
+
+        use crate::transfer_progress::{
+            CountingReader, ProgressPollerGuard, TransferProgressTracker,
+            build_transfer_progress_html, calc_percent,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
+        let card_prefix = {
+            let base = if self.tg.is_custom_emoji_rejected(msg.chat.id) {
+                base_caption_fb.as_str()
+            } else {
+                base_caption_html.as_str()
+            };
+            if base.is_empty() {
+                String::new()
+            } else {
+                format!("{base}\n")
+            }
+        };
+        let card_prefix_opt = (!card_prefix.is_empty()).then_some(card_prefix.as_str());
+        let tracker = TransferProgressTracker::new_existing(
+            self.tg.clone(),
+            msg.chat.id,
+            msg.message_id,
+            is_photo_card,
+            true,
+            "channels-video",
+        );
+        tracker.update(
+            "channels-download",
+            Some(0),
+            build_transfer_progress_html(
+                card_prefix_opt,
+                "正在下载并解密视频…",
+                Some(0),
+                0,
+                None,
+                None,
+            ),
+            None,
+            true,
+        );
         // Stream video directly to a temp file to avoid holding 512 MiB in RAM (`v6` parity).
         let tmp_path = std::env::temp_dir().join(format!("wx-channels-{}.mp4", uuid::Uuid::new_v4()));
         struct TempCleanup(std::path::PathBuf);
@@ -551,8 +593,6 @@ impl Bridge {
         let mut resp = http_media.get(url).send().await?.error_for_status()?;
         let total_size = resp.content_length().unwrap_or(0) as usize;
         let mut written: usize = 0;
-        let mut last_pct: usize = 0;
-        let mut last_tick = std::time::Instant::now();
         {
             use tokio::io::AsyncWriteExt;
             let mut file = tokio::fs::File::create(&tmp_path).await?;
@@ -560,20 +600,17 @@ impl Bridge {
                 ensure!(written + chunk.len() <= max, "video too large");
                 file.write_all(&chunk).await?;
                 written += chunk.len();
-                if total_size > 0 && last_tick.elapsed() >= Duration::from_secs(2) {
-                    let pct = ((written * 100) / total_size).min(99);
-                    if pct >= last_pct + 15 {
-                        last_pct = pct;
-                        last_tick = std::time::Instant::now();
-                        let filled = (pct / 10).min(10);
-                        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
-                        let mb_done = written as f64 / (1024.0 * 1024.0);
-                        let mb_all = total_size as f64 / (1024.0 * 1024.0);
-                        update_progress(&format!(
-                            "⏳ 下载中 <code>[{bar}] {pct}% ({mb_done:.1} / {mb_all:.1} MB)</code>"
-                        ))
-                        .await;
-                    }
+                if total_size > 0 {
+                    let pct = calc_percent(written as u64, total_size as u64);
+                    let html = build_transfer_progress_html(
+                        card_prefix_opt,
+                        "正在下载视频…",
+                        Some(pct),
+                        written as u64,
+                        Some(total_size as u64),
+                        None,
+                    );
+                    tracker.update("channels-download", Some(pct), html, None, false);
                 }
             }
             file.flush().await?;
@@ -607,7 +644,28 @@ impl Bridge {
                 file.flush().await?;
             }
         }
-        update_progress("⏳ 正在上传到 Telegram…").await;
+        tracker.update(
+            "tg-upload",
+            if written > 48 * 1024 * 1024 {
+                Some(0)
+            } else {
+                None
+            },
+            build_transfer_progress_html(
+                card_prefix_opt,
+                "正在上传到 Telegram…",
+                if written > 48 * 1024 * 1024 {
+                    Some(0)
+                } else {
+                    None
+                },
+                0,
+                Some(written as u64),
+                None,
+            ),
+            None,
+            false,
+        );
         let duration = selected
             .duration
             .filter(|&d| d > 0)
@@ -818,7 +876,27 @@ impl Bridge {
         };
         if written > 48 * 1024 * 1024 {
             let file = tokio::fs::File::open(&tmp_path).await?;
-            let (sent_mid, emoji_stripped) = self
+            let upload_total = written as u64;
+            let ul_bytes = Arc::new(AtomicU64::new(0));
+            let ul_prefix = card_prefix.clone();
+            let ul_poller = ProgressPollerGuard::spawn(
+                tracker.clone(),
+                Arc::clone(&ul_bytes),
+                Duration::from_millis(500),
+                move |done| {
+                    let pct = calc_percent(done, upload_total);
+                    let html = build_transfer_progress_html(
+                        (!ul_prefix.is_empty()).then_some(ul_prefix.as_str()),
+                        "正在上传到 Telegram…",
+                        Some(pct),
+                        done,
+                        Some(upload_total),
+                        None,
+                    );
+                    Some(("tg-upload", Some(pct), html, None))
+                },
+            );
+            let upload_res = self
                 .bot_mtproto
                 .as_ref()
                 .context("MTProto offline")?
@@ -827,7 +905,7 @@ impl Bridge {
                     msg.message_thread_id.map(|id| id as i32),
                     Some(msg.message_id as i32),
                     "channels.mp4",
-                    file,
+                    CountingReader::new(file, ul_bytes),
                     written,
                     final_caption.as_deref(),
                     final_caption_fb.as_deref(),
@@ -838,7 +916,10 @@ impl Bridge {
                     height,
                     thumb_bytes.clone(),
                 )
-                .await?;
+                .await;
+            ul_poller.stop().await;
+            tracker.stop_without_delete().await;
+            let (sent_mid, emoji_stripped) = upload_res?;
             if emoji_stripped {
                 self.tg.mark_custom_emoji_rejected(msg.chat.id);
                 let _ = self
@@ -859,6 +940,7 @@ impl Bridge {
             }
             restore_base_card.await;
         } else if is_photo_card {
+            tracker.stop_without_delete().await;
             let bytes = tokio::fs::read(&tmp_path).await?;
             // Exact `origin/v6` UX: replace cover preview in-place via `editMessageMedia`
             // with `width`/`height`/`thumbnail` (<=320px) / `cover` (HD) and `show_caption_above_media: true`.
@@ -1013,6 +1095,7 @@ impl Bridge {
                 restore_base_card.await;
             }
         } else {
+            tracker.stop_without_delete().await;
             let bytes = tokio::fs::read(&tmp_path).await?;
             let sent = match self
                 .tg

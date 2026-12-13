@@ -115,18 +115,67 @@ impl WechatPadClient {
         file_name: &str,
         path: &std::path::Path,
     ) -> Result<SendReceipt> {
+        self.send_file_path_with_progress(wxid, to_wxid, file_name, path, None)
+            .await
+    }
+
+    pub async fn send_file_path_with_progress(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        file_name: &str,
+        path: &std::path::Path,
+        progress: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<SendReceipt> {
         const LARGE_FILE_THRESHOLD: u64 = 25 * 1024 * 1024 - 16;
-        let size = tokio::fs::metadata(path).await?.len();
-        let part = Part::file(path)
-            .await?
+        let file = tokio::fs::File::open(path).await?;
+        let size = file.metadata().await?.len();
+
+        struct ProbeGuard(Option<tokio::task::JoinHandle<()>>);
+        impl Drop for ProbeGuard {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+
+        let progress_end = progress.clone();
+        let _probe_guard = if let Some(counter) = progress {
+            let mut probe = file.try_clone().await?.into_std().await;
+            Some(ProbeGuard(Some(tokio::spawn(async move {
+                use std::io::Seek;
+                let mut ticker = tokio::time::interval(Duration::from_millis(250));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    if let Ok(pos) = probe.stream_position() {
+                        counter.store(pos.min(size), std::sync::atomic::Ordering::Relaxed);
+                        if pos >= size {
+                            break;
+                        }
+                    }
+                }
+            }))))
+        } else {
+            None
+        };
+
+        let part = Part::stream_with_length(reqwest::Body::from(file), size)
             .file_name(file_name.to_string())
             .mime_str("application/octet-stream")?;
-        if size >= LARGE_FILE_THRESHOLD {
-            return self
-                .send_large_file_part(wxid, to_wxid, file_name, part, size)
-                .await;
+        let res = if size >= LARGE_FILE_THRESHOLD {
+            self.send_large_file_part(wxid, to_wxid, file_name, part, size)
+                .await
+        } else {
+            self.send_file_part(wxid, to_wxid, file_name, part).await
+        };
+        if res.is_ok()
+            && let Some(counter) = progress_end
+        {
+            counter.store(size, std::sync::atomic::Ordering::Relaxed);
         }
-        self.send_file_part(wxid, to_wxid, file_name, part).await
+        res
     }
 
     /// Streams files >= 25 MiB - 16 via `/Msg/SendLargeFileBinary` (matching `v6:WechatLargeFile.ts`).

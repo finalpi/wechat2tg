@@ -746,31 +746,63 @@ impl Bridge {
                 let service = self.clone();
                 let tok_owned = tok.to_string();
                 tokio::spawn(async move {
+                    use crate::transfer_progress::{
+                        CountingReader, CountingWriter, ProgressPollerGuard,
+                        TransferProgressTracker, build_transfer_progress_html, calc_percent,
+                    };
+                    use std::sync::atomic::{AtomicU64, Ordering};
+
                     let file_name = if title.trim().is_empty() {
                         format!("{new_msg_id}.bin")
                     } else {
                         title.clone()
                     };
                     let size_str = format_byte_size(total_len);
-                    let render_card_status = |status_html: &str| -> String {
-                        if prefix_html.is_empty() {
-                            format!(
-                                "{}<b>{}</b>\n大小：<code>{}</code>\n\n{}",
-                                telegram::bot_ui_prefix("📄 "),
-                                escape_html(&file_name),
-                                escape_html(&size_str),
-                                status_html
-                            )
-                        } else {
-                            format!(
-                                "{prefix_html}\n{}<b>{}</b>\n大小：<code>{}</code>\n\n{}",
-                                telegram::bot_ui_prefix("📄 "),
-                                escape_html(&file_name),
-                                escape_html(&size_str),
-                                status_html
-                            )
-                        }
+                    let card_header_html = if prefix_html.is_empty() {
+                        format!(
+                            "{}<b>{}</b>\n大小：<code>{}</code>\n",
+                            telegram::bot_ui_prefix("📄 "),
+                            escape_html(&file_name),
+                            escape_html(&size_str),
+                        )
+                    } else {
+                        format!(
+                            "{prefix_html}\n{}<b>{}</b>\n大小：<code>{}</code>\n",
+                            telegram::bot_ui_prefix("📄 "),
+                            escape_html(&file_name),
+                            escape_html(&size_str),
+                        )
                     };
+                    let tracker = TransferProgressTracker::new_existing(
+                        service.tg.clone(),
+                        m.chat.id,
+                        m.message_id,
+                        false,
+                        true,
+                        "wx-to-tg-file",
+                    );
+                    let init_kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
+                        if total_len > 0 {
+                            "⏳ 下载中 0%"
+                        } else {
+                            "⏳ 正在下载…"
+                        },
+                        "noop",
+                    )]);
+                    tracker.update(
+                        "wx-download",
+                        (total_len > 0).then_some(0),
+                        build_transfer_progress_html(
+                            Some(&card_header_html),
+                            "正在从微信下载…",
+                            (total_len > 0).then_some(0),
+                            0,
+                            (total_len > 0).then_some(total_len),
+                            None,
+                        ),
+                        Some(init_kb),
+                        true,
+                    );
                     let cap = (!prefix_html.is_empty()).then_some(prefix_html.as_str());
                     let send_opts = SendOptions {
                         topic_id: m.message_thread_id,
@@ -785,97 +817,43 @@ impl Bridge {
                             && let Ok(path) = spool_path(&uuid::Uuid::new_v4().to_string())
                         {
                             let _ = tokio::fs::create_dir_all(path.parent().unwrap()).await;
-                            // Background progress bar poller while streaming large files to disk (`v6` parity).
-                            let prog_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                            let prog_flag = std::sync::Arc::clone(&prog_done);
-                            let prog_svc = service.clone();
-                            let prog_path = path.clone();
-                            let prog_chat = m.chat.id;
-                            let prog_mid = m.message_id;
-                            let prog_name = file_name.clone();
-                            let prog_size_str = size_str.clone();
-                            let prog_prefix = prefix_html.clone();
-                            let prog_handle = tokio::spawn(async move {
-                                let mut last_pct: usize = 0;
-                                while !prog_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                                    tokio::time::sleep(Duration::from_secs(2)).await;
-                                    if prog_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                                        break;
+                            let dl_bytes = Arc::new(AtomicU64::new(0));
+                            let header_dl = card_header_html.clone();
+                            let dl_poller = ProgressPollerGuard::spawn(
+                                tracker.clone(),
+                                Arc::clone(&dl_bytes),
+                                Duration::from_millis(500),
+                                move |done| {
+                                    if done == 0 {
+                                        return None;
                                     }
-                                    let raw_tmp = prog_path.with_extension("tp.enc");
-                                    let written = tokio::fs::metadata(&prog_path)
-                                        .await
-                                        .map(|md| md.len())
-                                        .unwrap_or(0)
-                                        .max(
-                                            tokio::fs::metadata(&raw_tmp)
-                                                .await
-                                                .map(|md| md.len())
-                                                .unwrap_or(0),
-                                        );
-                                    if total_len > 0 && written > 0 {
-                                        let pct = ((written * 100) / total_len).min(99) as usize;
-                                        if pct >= last_pct + 10 {
-                                            last_pct = pct;
-                                            let filled = (pct / 10).min(10);
-                                            let bar = format!(
-                                                "{}{}",
-                                                "█".repeat(filled),
-                                                "░".repeat(10 - filled)
-                                            );
-                                            let mb_done = written as f64 / (1024.0 * 1024.0);
-                                            let mb_all = total_len as f64 / (1024.0 * 1024.0);
-                                            let status_line = format!(
-                                                "⏳ 下载中 <code>[{bar}] {pct}% ({mb_done:.1} / {mb_all:.1} MB)</code>"
-                                            );
-                                            let body = if prog_prefix.is_empty() {
-                                                format!(
-                                                    "{}<b>{}</b>\n大小：<code>{}</code>\n\n{status_line}",
-                                                    telegram::bot_ui_prefix("📄 "),
-                                                    escape_html(&prog_name),
-                                                    escape_html(&prog_size_str),
-                                                )
-                                            } else {
-                                                format!(
-                                                    "{prog_prefix}\n{}<b>{}</b>\n大小：<code>{}</code>\n\n{status_line}",
-                                                    telegram::bot_ui_prefix("📄 "),
-                                                    escape_html(&prog_name),
-                                                    escape_html(&prog_size_str),
-                                                )
-                                            };
-                                            let kb = InlineKeyboardMarkup::single_row(vec![
-                                                InlineButton::callback(
-                                                    format!("⏳ 下载中 {pct}%"),
-                                                    "noop",
-                                                ),
-                                            ]);
-                                            let _ = prog_svc
-                                                .tg
-                                                .edit_message_text(
-                                                    prog_chat,
-                                                    prog_mid,
-                                                    &body,
-                                                    &SendOptions {
-                                                        reply_markup: Some(kb),
-                                                        raw_wechat_content: true,
-                                                        ..Default::default()
-                                                    },
-                                                )
-                                                .await;
-                                        }
-                                    }
-                                }
-                            });
+                                    let pct = calc_percent(done, total_len);
+                                    let html = build_transfer_progress_html(
+                                        Some(&header_dl),
+                                        "正在从微信下载…",
+                                        Some(pct),
+                                        done,
+                                        Some(total_len),
+                                        None,
+                                    );
+                                    let kb = InlineKeyboardMarkup::single_row(vec![
+                                        InlineButton::callback(format!("⏳ 下载中 {pct}%"), "noop"),
+                                    ]);
+                                    Some(("wx-download", Some(pct), html, Some(kb)))
+                                },
+                            );
                             let mut streamed = false;
                             if !tp_url.is_empty() && !tp_auth_key.is_empty() {
+                                dl_bytes.store(0, Ordering::Relaxed);
                                 match service
                                     .wx
-                                    .download_tp_media_to_file(
+                                    .download_tp_media_to_file_with_progress(
                                         &tp_url,
                                         &tp_auth_key,
                                         &aes_key,
                                         false,
                                         &path,
+                                        Some(Arc::clone(&dl_bytes)),
                                     )
                                     .await
                                 {
@@ -885,15 +863,17 @@ impl Bridge {
                                 }
                             }
                             if !streamed && !xml.trim().is_empty() {
+                                dl_bytes.store(0, Ordering::Relaxed);
                                 match service
                                     .wx
-                                    .download_file_message_to_file(
+                                    .download_file_message_to_file_with_progress(
                                         &wxid,
                                         &conversation,
                                         raw_msg_id,
                                         &new_msg_id,
                                         &xml,
                                         &path,
+                                        Some(Arc::clone(&dl_bytes)),
                                     )
                                     .await
                                 {
@@ -903,8 +883,11 @@ impl Bridge {
                                 }
                             }
                             if !streamed {
+                                dl_bytes.store(0, Ordering::Relaxed);
                                 let _ = tokio::fs::remove_file(&path).await;
-                                if let Ok(mut f) = tokio::fs::File::create_new(&path).await {
+                                if let Ok(f) = tokio::fs::File::create_new(&path).await {
+                                    let mut counting_f =
+                                        CountingWriter::new(f, Arc::clone(&dl_bytes));
                                     let parsed_app = bridge_core::parse_app_msg(&xml);
                                     let app_id = parsed_app
                                         .as_ref()
@@ -927,7 +910,7 @@ impl Bridge {
                                             effective_msg_id,
                                             &attach_id,
                                             total_len,
-                                            &mut f,
+                                            &mut counting_f,
                                         )
                                         .await
                                     {
@@ -936,43 +919,69 @@ impl Bridge {
                                     }
                                 }
                             }
-                            prog_done.store(true, std::sync::atomic::Ordering::Relaxed);
-                            let _ = prog_handle.await;
+                            dl_poller.stop().await;
                             let sent_id = if streamed
                                 && let Ok(f) = tokio::fs::File::open(&path).await
                                 && let Ok(meta) = f.metadata().await
                                 && meta.len() > 0
                             {
+                                let upload_total = meta.len();
                                 let uploading_kb = InlineKeyboardMarkup::single_row(vec![
-                                    InlineButton::callback("⏳ 正在上传到 Telegram…", "noop"),
+                                    InlineButton::callback("⏳ 上传中 0%", "noop"),
                                 ]);
-                                let uploading_text = render_card_status("⏳ 正在上传到 Telegram…");
-                                let _ = service
-                                    .tg
-                                    .edit_message_text(
-                                        m.chat.id,
-                                        m.message_id,
-                                        &uploading_text,
-                                        &SendOptions {
-                                            reply_markup: Some(uploading_kb),
-                                            raw_wechat_content: true,
-                                            ..Default::default()
-                                        },
-                                    )
-                                    .await;
-                                match bot_mtp
+                                tracker.update(
+                                    "tg-upload",
+                                    Some(0),
+                                    build_transfer_progress_html(
+                                        Some(&card_header_html),
+                                        "正在上传到 Telegram…",
+                                        Some(0),
+                                        0,
+                                        Some(upload_total),
+                                        None,
+                                    ),
+                                    Some(uploading_kb),
+                                    false,
+                                );
+                                let ul_bytes = Arc::new(AtomicU64::new(0));
+                                let header_ul = card_header_html.clone();
+                                let ul_poller = ProgressPollerGuard::spawn(
+                                    tracker.clone(),
+                                    Arc::clone(&ul_bytes),
+                                    Duration::from_millis(500),
+                                    move |done| {
+                                        let pct = calc_percent(done, upload_total);
+                                        let html = build_transfer_progress_html(
+                                            Some(&header_ul),
+                                            "正在上传到 Telegram…",
+                                            Some(pct),
+                                            done,
+                                            Some(upload_total),
+                                            None,
+                                        );
+                                        let kb = InlineKeyboardMarkup::single_row(vec![
+                                            InlineButton::callback(
+                                                format!("⏳ 上传中 {pct}%"),
+                                                "noop",
+                                            ),
+                                        ]);
+                                        Some(("tg-upload", Some(pct), html, Some(kb)))
+                                    },
+                                );
+                                let upload_res = bot_mtp
                                     .send_large_stream(
                                         m.chat.id,
                                         m.message_thread_id.map(|v| v as i32),
                                         Some(m.message_id as i32),
                                         &file_name,
-                                        f,
-                                        meta.len() as usize,
+                                        CountingReader::new(f, ul_bytes),
+                                        upload_total as usize,
                                         cap,
                                         false,
                                     )
-                                    .await
-                                {
+                                    .await;
+                                ul_poller.stop().await;
+                                match upload_res {
                                     Ok(id) => Some(i64::from(id)),
                                     Err(e) => {
                                         fail_reason = e.to_string();
@@ -994,7 +1003,84 @@ impl Bridge {
                         }
                     } else {
                         let mut downloaded: Result<Vec<u8>> = Err(anyhow::anyhow!("not downloaded"));
-                        if !tp_url.is_empty() && !tp_auth_key.is_empty() {
+                        // Stream medium-sized files (>= 2 MiB) to disk so download progress bar updates live.
+                        if total_len >= 2 * 1024 * 1024
+                            && let Ok(tmp_path) = spool_path(&uuid::Uuid::new_v4().to_string())
+                        {
+                            let _ = tokio::fs::create_dir_all(tmp_path.parent().unwrap()).await;
+                            let dl_bytes = Arc::new(AtomicU64::new(0));
+                            let header_dl = card_header_html.clone();
+                            let dl_poller = ProgressPollerGuard::spawn(
+                                tracker.clone(),
+                                Arc::clone(&dl_bytes),
+                                Duration::from_millis(500),
+                                move |done| {
+                                    if done == 0 {
+                                        return None;
+                                    }
+                                    let pct = calc_percent(done, total_len);
+                                    let html = build_transfer_progress_html(
+                                        Some(&header_dl),
+                                        "正在从微信下载…",
+                                        Some(pct),
+                                        done,
+                                        Some(total_len),
+                                        None,
+                                    );
+                                    let kb = InlineKeyboardMarkup::single_row(vec![
+                                        InlineButton::callback(format!("⏳ 下载中 {pct}%"), "noop"),
+                                    ]);
+                                    Some(("wx-download", Some(pct), html, Some(kb)))
+                                },
+                            );
+                            let mut streamed = false;
+                            if !tp_url.is_empty() && !tp_auth_key.is_empty() {
+                                dl_bytes.store(0, Ordering::Relaxed);
+                                if let Ok(n) = service
+                                    .wx
+                                    .download_tp_media_to_file_with_progress(
+                                        &tp_url,
+                                        &tp_auth_key,
+                                        &aes_key,
+                                        false,
+                                        &tmp_path,
+                                        Some(Arc::clone(&dl_bytes)),
+                                    )
+                                    .await
+                                    && n > 0
+                                {
+                                    streamed = true;
+                                }
+                            }
+                            if !streamed && !xml.trim().is_empty() {
+                                dl_bytes.store(0, Ordering::Relaxed);
+                                if let Ok(n) = service
+                                    .wx
+                                    .download_file_message_to_file_with_progress(
+                                        &wxid,
+                                        &conversation,
+                                        raw_msg_id,
+                                        &new_msg_id,
+                                        &xml,
+                                        &tmp_path,
+                                        Some(Arc::clone(&dl_bytes)),
+                                    )
+                                    .await
+                                    && n > 0
+                                {
+                                    streamed = true;
+                                }
+                            }
+                            dl_poller.stop().await;
+                            if streamed
+                                && let Ok(b) = tokio::fs::read(&tmp_path).await
+                                && !b.is_empty()
+                            {
+                                downloaded = Ok(b);
+                            }
+                            let _ = tokio::fs::remove_file(&tmp_path).await;
+                        }
+                        if downloaded.is_err() && !tp_url.is_empty() && !tp_auth_key.is_empty() {
                             downloaded = service
                                 .wx
                                 .download_tp_media(&tp_url, &tp_auth_key, &aes_key, false)
@@ -1035,32 +1121,69 @@ impl Bridge {
                                 {
                                     service.attach_media_to_inbox(Some(row.id), &bytes).await;
                                 }
-                                let uploading_kb = InlineKeyboardMarkup::single_row(vec![
-                                    InlineButton::callback("⏳ 正在上传到 Telegram…", "noop"),
-                                ]);
-                                let _ = service
-                                    .tg
-                                    .edit_message_reply_markup(
-                                        m.chat.id,
-                                        m.message_id,
-                                        Some(&uploading_kb),
-                                    )
-                                    .await;
+                                let upload_total = bytes.len() as u64;
                                 // Route >45 MiB files through Bot MTProto even when XML `totallen == 0` (`v6` parity).
                                 if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES {
                                     if let Some(bot_mtp) = &service.bot_mtproto {
-                                        match bot_mtp
-                                            .send_large_file(
+                                        let uploading_kb = InlineKeyboardMarkup::single_row(vec![
+                                            InlineButton::callback("⏳ 上传中 0%", "noop"),
+                                        ]);
+                                        tracker.update(
+                                            "tg-upload",
+                                            Some(0),
+                                            build_transfer_progress_html(
+                                                Some(&card_header_html),
+                                                "正在上传到 Telegram…",
+                                                Some(0),
+                                                0,
+                                                Some(upload_total),
+                                                None,
+                                            ),
+                                            Some(uploading_kb),
+                                            false,
+                                        );
+                                        let ul_bytes = Arc::new(AtomicU64::new(0));
+                                        let header_ul = card_header_html.clone();
+                                        let ul_poller = ProgressPollerGuard::spawn(
+                                            tracker.clone(),
+                                            Arc::clone(&ul_bytes),
+                                            Duration::from_millis(500),
+                                            move |done| {
+                                                let pct = calc_percent(done, upload_total);
+                                                let html = build_transfer_progress_html(
+                                                    Some(&header_ul),
+                                                    "正在上传到 Telegram…",
+                                                    Some(pct),
+                                                    done,
+                                                    Some(upload_total),
+                                                    None,
+                                                );
+                                                let kb = InlineKeyboardMarkup::single_row(vec![
+                                                    InlineButton::callback(
+                                                        format!("⏳ 上传中 {pct}%"),
+                                                        "noop",
+                                                    ),
+                                                ]);
+                                                Some(("tg-upload", Some(pct), html, Some(kb)))
+                                            },
+                                        );
+                                        let upload_res = bot_mtp
+                                            .send_large_stream(
                                                 m.chat.id,
                                                 m.message_thread_id.map(|v| v as i32),
                                                 Some(m.message_id as i32),
                                                 &file_name,
-                                                bytes,
+                                                CountingReader::new(
+                                                    std::io::Cursor::new(bytes),
+                                                    ul_bytes,
+                                                ),
+                                                upload_total as usize,
                                                 cap,
                                                 false,
                                             )
-                                            .await
-                                        {
+                                            .await;
+                                        ul_poller.stop().await;
+                                        match upload_res {
                                             Ok(id) => Some(i64::from(id)),
                                             Err(e) => {
                                                 fail_reason = e.to_string();
@@ -1072,6 +1195,23 @@ impl Bridge {
                                         None
                                     }
                                 } else {
+                                    let uploading_kb = InlineKeyboardMarkup::single_row(vec![
+                                        InlineButton::callback("⏳ 正在上传到 Telegram…", "noop"),
+                                    ]);
+                                    tracker.update(
+                                        "tg-upload",
+                                        None,
+                                        build_transfer_progress_html(
+                                            Some(&card_header_html),
+                                            "正在上传到 Telegram…",
+                                            None,
+                                            0,
+                                            Some(upload_total),
+                                            None,
+                                        ),
+                                        Some(uploading_kb),
+                                        false,
+                                    );
                                     match service
                                         .tg
                                         .send_document(m.chat.id, &file_name, bytes, cap, &send_opts)
@@ -1105,14 +1245,25 @@ impl Bridge {
                         if !tok_owned.starts_with("row:") {
                             service.interactions.lock().await.callbacks.remove(&tok_owned);
                         }
-                        if service.tg.delete_message(m.chat.id, m.message_id).await.is_err() {
+                        if !tracker.finish_success().await {
                             let empty_kb = InlineKeyboardMarkup { rows: Vec::new() };
+                            let done_html = format!("{card_header_html}\n✅ 文件已发送");
                             let _ = service
                                 .tg
-                                .edit_message_reply_markup(m.chat.id, m.message_id, Some(&empty_kb))
+                                .edit_message_text(
+                                    m.chat.id,
+                                    m.message_id,
+                                    &done_html,
+                                    &SendOptions {
+                                        reply_markup: Some(empty_kb),
+                                        raw_wechat_content: true,
+                                        ..Default::default()
+                                    },
+                                )
                                 .await;
                         }
                     } else {
+                        tracker.stop_without_delete().await;
                         let retry_kb = InlineKeyboardMarkup::single_row(vec![
                             InlineButton::callback("🔄 重试下载", format!("wfd:{tok_owned}"))
                                 .with_style("primary"),
@@ -1678,6 +1829,13 @@ impl Bridge {
                                 if b.len() > BOT_API_UPLOAD_SAFE_BYTES
                                     && let Some(bot_mtp) = &service.bot_mtproto
                                 {
+                                    use crate::transfer_progress::{
+                                        CountingReader, ProgressPollerGuard,
+                                        TransferProgressTracker, build_transfer_progress_html,
+                                        calc_percent,
+                                    };
+                                    use std::sync::atomic::AtomicU64;
+
                                     let tmp = std::env::temp_dir().join(format!(
                                         "wx-wmr-vid-{}.mp4",
                                         uuid::Uuid::new_v4()
@@ -1685,13 +1843,43 @@ impl Bridge {
                                     if tokio::fs::write(&tmp, &b).await.is_ok()
                                         && let Ok(file) = tokio::fs::File::open(&tmp).await
                                     {
+                                        let upload_total = b.len() as u64;
+                                        let tracker = TransferProgressTracker::new_standalone(
+                                            service.tg.clone(),
+                                            chat_id,
+                                            SendOptions {
+                                                topic_id,
+                                                reply_to_message_id: Some(msg_id),
+                                                disable_notification: true,
+                                                ..Default::default()
+                                            },
+                                            "wmr-video",
+                                        );
+                                        let ul_bytes = Arc::new(AtomicU64::new(0));
+                                        let ul_poller = ProgressPollerGuard::spawn(
+                                            tracker.clone(),
+                                            Arc::clone(&ul_bytes),
+                                            Duration::from_millis(500),
+                                            move |done| {
+                                                let pct = calc_percent(done, upload_total);
+                                                let html = build_transfer_progress_html(
+                                                    None,
+                                                    "正在上传到 Telegram…",
+                                                    Some(pct),
+                                                    done,
+                                                    Some(upload_total),
+                                                    Some("retry.mp4"),
+                                                );
+                                                Some(("tg-upload", Some(pct), html, None))
+                                            },
+                                        );
                                         sent_mid = bot_mtp
                                             .send_large_stream_with_video_meta(
                                                 chat_id,
                                                 topic_id.map(|v| v as i32),
                                                 Some(msg_id as i32),
                                                 "retry.mp4",
-                                                file,
+                                                CountingReader::new(file, ul_bytes),
                                                 b.len(),
                                                 cap,
                                                 false,
@@ -1703,6 +1891,8 @@ impl Bridge {
                                             .await
                                             .ok()
                                             .map(i64::from);
+                                        ul_poller.stop().await;
+                                        let _ = tracker.finish_success().await;
                                     }
                                     let _ = tokio::fs::remove_file(&tmp).await;
                                 } else {

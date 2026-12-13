@@ -535,6 +535,7 @@ impl Bridge {
         att: &bridge_core::RecordAttachmentRef,
         parent_ctx: Option<(&str, i64, &str)>,
         dest_path: &std::path::Path,
+        progress: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> Result<u64> {
         let Some((conv, msg_id, new_msg_id)) = parent_ctx else {
             bail!("missing parent context for chunk fallback");
@@ -546,20 +547,34 @@ impl Bridge {
                 att.cdn_url.as_str()
             };
             if !attach_id.is_empty() {
-                let mut file = tokio::fs::File::create(dest_path).await?;
-                if self
-                    .wx
-                    .stream_attachment_with_meta(
-                        wxid,
-                        conv,
-                        new_msg_id,
-                        attach_id,
-                        att.data_len,
-                        &mut file,
-                    )
-                    .await
-                    .is_ok()
-                {
+                let file = tokio::fs::File::create(dest_path).await?;
+                let res = if let Some(counter) = &progress {
+                    let mut counting =
+                        crate::transfer_progress::CountingWriter::new(file, std::sync::Arc::clone(counter));
+                    self.wx
+                        .stream_attachment_with_meta(
+                            wxid,
+                            conv,
+                            new_msg_id,
+                            attach_id,
+                            att.data_len,
+                            &mut counting,
+                        )
+                        .await
+                } else {
+                    let mut file = file;
+                    self.wx
+                        .stream_attachment_with_meta(
+                            wxid,
+                            conv,
+                            new_msg_id,
+                            attach_id,
+                            att.data_len,
+                            &mut file,
+                        )
+                        .await
+                };
+                if res.is_ok() {
                     let len = tokio::fs::metadata(dest_path).await?.len();
                     if len > 0 {
                         return Ok(len);
@@ -572,6 +587,9 @@ impl Bridge {
                 .fallback_record_item_bytes(wxid, att, Some((conv, msg_id, new_msg_id)))
                 .await?;
             tokio::fs::write(dest_path, &bytes).await?;
+            if let Some(counter) = &progress {
+                counter.store(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok(bytes.len() as u64);
         }
         bail!("record item file chunk fallback failed")
@@ -583,6 +601,13 @@ impl Bridge {
         att: &bridge_core::RecordAttachmentRef,
         parent_ctx: Option<(&str, i64, &str)>,
     ) -> Result<()> {
+        use crate::transfer_progress::{
+            CountingReader, ProgressPollerGuard, TransferProgressTracker,
+            build_transfer_progress_html, calc_percent, format_transfer_bytes,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
         let msg = cb.message.as_ref().context("missing callback")?;
         const BOT_API_LIMIT: u64 = 45 * 1024 * 1024;
         const MTPROTO_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
@@ -602,181 +627,321 @@ impl Bridge {
             "video" => 4,
             _ => 8,
         };
-        // Large (>45 MiB) record attachments stream to disk and upload via Bot MTProto (`v6` parity).
-        if att.data_len > BOT_API_LIMIT {
-            let bot_mtp = self.bot_mtproto.as_ref().context("MTProto offline")?;
-            let tmp_path = std::env::temp_dir().join(format!("wx-rec-{}", uuid::Uuid::new_v4()));
-            struct TempCleanup(std::path::PathBuf);
-            impl Drop for TempCleanup {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_file(&self.0);
+        let display_name = if att.file_name.trim().is_empty() {
+            "合并消息附件"
+        } else {
+            att.file_name.as_str()
+        };
+        let prefix_html = if att.data_len > 0 {
+            format!(
+                "<b>{}</b> ({})",
+                bridge_core::escape_html(display_name),
+                bridge_core::escape_html(&format_transfer_bytes(att.data_len))
+            )
+        } else {
+            format!("<b>{}</b>", bridge_core::escape_html(display_name))
+        };
+        let status_opts = SendOptions {
+            topic_id: msg.message_thread_id,
+            reply_to_message_id: Some(msg.message_id),
+            disable_notification: true,
+            ..Default::default()
+        };
+        let tracker = TransferProgressTracker::new_standalone(
+            self.tg.clone(),
+            msg.chat.id,
+            status_opts,
+            "record-item",
+        );
+
+        let transfer_res: Result<()> = async {
+            // Large (>45 MiB) record attachments stream to disk and upload via Bot MTProto (`v6` parity).
+            if att.data_len > BOT_API_LIMIT {
+                let bot_mtp = self.bot_mtproto.as_ref().context("MTProto offline")?;
+                let tmp_path =
+                    std::env::temp_dir().join(format!("wx-rec-{}", uuid::Uuid::new_v4()));
+                struct TempCleanup(std::path::PathBuf);
+                impl Drop for TempCleanup {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_file(&self.0);
+                    }
                 }
-            }
-            let _cleanup = TempCleanup(tmp_path.clone());
-            let written: u64 = if !att.tp_url.is_empty() {
-                match self
-                    .wx
-                    .download_tp_media_to_file(
-                        &att.tp_url,
-                        &att.auth_key,
-                        &att.cdn_key,
-                        false,
-                        &tmp_path,
-                    )
-                    .await
-                {
-                    Ok(n) if n > 0 => n,
-                    _ => {
-                        match self
-                            .wx
-                            .cdn_download_record_item_to_file(
-                                &wxid,
-                                kind,
-                                &att.cdn_key,
-                                &att.cdn_url,
-                                &att.data_id,
-                                att.data_len,
-                                &att.full_md5,
-                                &tmp_path,
-                                max_allowed,
-                            )
-                            .await
-                        {
-                            Ok(n) if n > 0 => n,
-                            Err(cdn_err) => {
-                                self.fallback_record_item_to_file(
+                let _cleanup = TempCleanup(tmp_path.clone());
+                let dl_bytes = Arc::new(AtomicU64::new(0));
+                let total_dl = att.data_len;
+                let prefix_dl = prefix_html.clone();
+                let dl_poller = ProgressPollerGuard::spawn(
+                    tracker.clone(),
+                    Arc::clone(&dl_bytes),
+                    Duration::from_millis(500),
+                    move |done| {
+                        let pct = calc_percent(done, total_dl);
+                        let html = build_transfer_progress_html(
+                            Some(&prefix_dl),
+                            "正在从微信下载…",
+                            Some(pct),
+                            done,
+                            (total_dl > 0).then_some(total_dl),
+                            None,
+                        );
+                        Some(("wx-download", Some(pct), html, None))
+                    },
+                );
+                let written_res: Result<u64> = if !att.tp_url.is_empty() {
+                    dl_bytes.store(0, Ordering::Relaxed);
+                    match self
+                        .wx
+                        .download_tp_media_to_file_with_progress(
+                            &att.tp_url,
+                            &att.auth_key,
+                            &att.cdn_key,
+                            false,
+                            &tmp_path,
+                            Some(Arc::clone(&dl_bytes)),
+                        )
+                        .await
+                    {
+                        Ok(n) if n > 0 => Ok(n),
+                        _ => {
+                            dl_bytes.store(0, Ordering::Relaxed);
+                            match self
+                                .wx
+                                .cdn_download_record_item_to_file_with_progress(
                                     &wxid,
-                                    att,
-                                    parent_ctx,
+                                    kind,
+                                    &att.cdn_key,
+                                    &att.cdn_url,
+                                    &att.data_id,
+                                    att.data_len,
+                                    &att.full_md5,
                                     &tmp_path,
+                                    max_allowed,
+                                    Some(Arc::clone(&dl_bytes)),
                                 )
                                 .await
-                                .map_err(|_| cdn_err)?
+                            {
+                                Ok(n) if n > 0 => Ok(n),
+                                Err(cdn_err) => {
+                                    dl_bytes.store(0, Ordering::Relaxed);
+                                    self.fallback_record_item_to_file(
+                                        &wxid,
+                                        att,
+                                        parent_ctx,
+                                        &tmp_path,
+                                        Some(Arc::clone(&dl_bytes)),
+                                    )
+                                    .await
+                                    .map_err(|_| cdn_err)
+                                }
+                                Ok(_) => Err(anyhow::anyhow!("empty record item")),
                             }
-                            Ok(_) => bail!("empty record item"),
                         }
                     }
-                }
-            } else {
-                match self
-                    .wx
-                    .cdn_download_record_item_to_file(
-                        &wxid,
-                        kind,
-                        &att.cdn_key,
-                        &att.cdn_url,
-                        &att.data_id,
-                        att.data_len,
-                        &att.full_md5,
-                        &tmp_path,
-                        max_allowed,
-                    )
-                    .await
-                {
-                    Ok(n) if n > 0 => n,
-                    Err(cdn_err) => {
-                        self.fallback_record_item_to_file(&wxid, att, parent_ctx, &tmp_path)
-                            .await
-                            .map_err(|_| cdn_err)?
-                    }
-                    Ok(_) => bail!("empty record item"),
-                }
-            };
-            ensure!(written > 0 && written <= max_allowed, "invalid length");
-            if att.kind == "video" {
-                let (width, height, duration) =
-                    match self.media.probe_video_info_from_file(&tmp_path).await {
-                        Some((w, h, d)) => (Some(w), Some(h), d),
-                        None => (None, None, None),
-                    };
-                let thumb = self
-                    .media
-                    .extract_video_thumbnail_jpeg_from_file(&tmp_path)
-                    .await
-                    .ok()
-                    .and_then(|raw| bridge_media::prepare_video_thumb_jpeg(&raw));
-                let file = tokio::fs::File::open(&tmp_path).await?;
-                bot_mtp
-                    .send_large_stream_with_video_meta(
-                        msg.chat.id,
-                        msg.message_thread_id.map(|id| id as i32),
-                        Some(msg.message_id as i32),
-                        &att.file_name,
-                        file,
-                        written as usize,
-                        None,
-                        false,
-                        duration,
-                        width,
-                        height,
-                        thumb,
-                    )
-                    .await?;
-            } else {
-                let file = tokio::fs::File::open(&tmp_path).await?;
-                bot_mtp
-                    .send_large_stream(
-                        msg.chat.id,
-                        msg.message_thread_id.map(|id| id as i32),
-                        Some(msg.message_id as i32),
-                        &att.file_name,
-                        file,
-                        written as usize,
-                        None,
-                        false,
-                    )
-                    .await?;
-            }
-            return Ok(());
-        }
-        let bytes = if att.kind == "emoji" {
-            let mut res = Vec::new();
-            if !att.cdn_url.is_empty()
-                && !att.cdn_key.is_empty()
-                && !att.cdn_url.starts_with("http://")
-                && !att.cdn_url.starts_with("https://")
-                && let Ok(b) = self
-                    .wx
-                    .cdn_download_record_item(
-                        &wxid,
-                        kind,
-                        &att.cdn_key,
-                        &att.cdn_url,
-                        &att.data_id,
-                        att.data_len,
-                        &att.full_md5,
-                    )
-                    .await
-                && wechat_pad::aes128::has_plain_image_magic(&b)
-            {
-                res = b;
-            }
-            if res.is_empty() {
-                res = self
-                    .wx
-                    .download_emoji_candidates(
-                        &wxid,
-                        &att.full_md5,
-                        &att.cdn_url,
-                        &att.encrypt_url,
-                        &att.cdn_key,
-                        &att.tp_url,
-                        &att.auth_key,
-                        &att.extern_url,
-                        &att.thumb_url,
-                    )
-                    .await?;
-            }
-            res
-        } else if !att.tp_url.is_empty() {
-            match self
-                .wx
-                .download_tp_media(&att.tp_url, &att.auth_key, &att.cdn_key, false)
-                .await
-            {
-                Ok(b) if !b.is_empty() => b,
-                _ => {
+                } else {
+                    dl_bytes.store(0, Ordering::Relaxed);
                     match self
+                        .wx
+                        .cdn_download_record_item_to_file_with_progress(
+                            &wxid,
+                            kind,
+                            &att.cdn_key,
+                            &att.cdn_url,
+                            &att.data_id,
+                            att.data_len,
+                            &att.full_md5,
+                            &tmp_path,
+                            max_allowed,
+                            Some(Arc::clone(&dl_bytes)),
+                        )
+                        .await
+                    {
+                        Ok(n) if n > 0 => Ok(n),
+                        Err(cdn_err) => {
+                            dl_bytes.store(0, Ordering::Relaxed);
+                            self.fallback_record_item_to_file(
+                                &wxid,
+                                att,
+                                parent_ctx,
+                                &tmp_path,
+                                Some(Arc::clone(&dl_bytes)),
+                            )
+                            .await
+                            .map_err(|_| cdn_err)
+                        }
+                        Ok(_) => Err(anyhow::anyhow!("empty record item")),
+                    }
+                };
+                dl_poller.stop().await;
+                let written = written_res?;
+                ensure!(written > 0 && written <= max_allowed, "invalid length");
+
+                tracker.update(
+                    "tg-upload",
+                    Some(0),
+                    build_transfer_progress_html(
+                        Some(&prefix_html),
+                        "正在上传到 Telegram…",
+                        Some(0),
+                        0,
+                        Some(written),
+                        None,
+                    ),
+                    None,
+                    false,
+                );
+                let ul_bytes = Arc::new(AtomicU64::new(0));
+                let prefix_ul = prefix_html.clone();
+                let ul_poller = ProgressPollerGuard::spawn(
+                    tracker.clone(),
+                    Arc::clone(&ul_bytes),
+                    Duration::from_millis(500),
+                    move |done| {
+                        let pct = calc_percent(done, written);
+                        let html = build_transfer_progress_html(
+                            Some(&prefix_ul),
+                            "正在上传到 Telegram…",
+                            Some(pct),
+                            done,
+                            Some(written),
+                            None,
+                        );
+                        Some(("tg-upload", Some(pct), html, None))
+                    },
+                );
+                let upload_res = if att.kind == "video" {
+                    let (width, height, duration) =
+                        match self.media.probe_video_info_from_file(&tmp_path).await {
+                            Some((w, h, d)) => (Some(w), Some(h), d),
+                            None => (None, None, None),
+                        };
+                    let thumb = self
+                        .media
+                        .extract_video_thumbnail_jpeg_from_file(&tmp_path)
+                        .await
+                        .ok()
+                        .and_then(|raw| bridge_media::prepare_video_thumb_jpeg(&raw));
+                    let file = tokio::fs::File::open(&tmp_path).await?;
+                    bot_mtp
+                        .send_large_stream_with_video_meta(
+                            msg.chat.id,
+                            msg.message_thread_id.map(|id| id as i32),
+                            Some(msg.message_id as i32),
+                            &att.file_name,
+                            CountingReader::new(file, ul_bytes),
+                            written as usize,
+                            None,
+                            false,
+                            duration,
+                            width,
+                            height,
+                            thumb,
+                        )
+                        .await
+                } else {
+                    let file = tokio::fs::File::open(&tmp_path).await?;
+                    bot_mtp
+                        .send_large_stream(
+                            msg.chat.id,
+                            msg.message_thread_id.map(|id| id as i32),
+                            Some(msg.message_id as i32),
+                            &att.file_name,
+                            CountingReader::new(file, ul_bytes),
+                            written as usize,
+                            None,
+                            false,
+                        )
+                        .await
+                };
+                ul_poller.stop().await;
+                upload_res?;
+                return Ok(());
+            }
+
+            let mut bytes_opt: Option<Vec<u8>> = None;
+            // Stream medium attachments (>= 2 MiB, non-emoji) to temp file for real-time download progress.
+            if att.kind != "emoji" && att.data_len >= 2 * 1024 * 1024 {
+                let tmp_path =
+                    std::env::temp_dir().join(format!("wx-rec-mid-{}", uuid::Uuid::new_v4()));
+                let dl_bytes = Arc::new(AtomicU64::new(0));
+                let total_dl = att.data_len;
+                let prefix_dl = prefix_html.clone();
+                let dl_poller = ProgressPollerGuard::spawn(
+                    tracker.clone(),
+                    Arc::clone(&dl_bytes),
+                    Duration::from_millis(500),
+                    move |done| {
+                        let pct = calc_percent(done, total_dl);
+                        let html = build_transfer_progress_html(
+                            Some(&prefix_dl),
+                            "正在从微信下载…",
+                            Some(pct),
+                            done,
+                            Some(total_dl),
+                            None,
+                        );
+                        Some(("wx-download", Some(pct), html, None))
+                    },
+                );
+                let mut streamed = false;
+                if !att.tp_url.is_empty() {
+                    dl_bytes.store(0, Ordering::Relaxed);
+                    if let Ok(n) = self
+                        .wx
+                        .download_tp_media_to_file_with_progress(
+                            &att.tp_url,
+                            &att.auth_key,
+                            &att.cdn_key,
+                            false,
+                            &tmp_path,
+                            Some(Arc::clone(&dl_bytes)),
+                        )
+                        .await
+                        && n > 0
+                    {
+                        streamed = true;
+                    }
+                }
+                if !streamed {
+                    dl_bytes.store(0, Ordering::Relaxed);
+                    if let Ok(n) = self
+                        .wx
+                        .cdn_download_record_item_to_file_with_progress(
+                            &wxid,
+                            kind,
+                            &att.cdn_key,
+                            &att.cdn_url,
+                            &att.data_id,
+                            att.data_len,
+                            &att.full_md5,
+                            &tmp_path,
+                            max_allowed,
+                            Some(Arc::clone(&dl_bytes)),
+                        )
+                        .await
+                        && n > 0
+                    {
+                        streamed = true;
+                    }
+                }
+                dl_poller.stop().await;
+                if streamed
+                    && let Ok(b) = tokio::fs::read(&tmp_path).await
+                    && !b.is_empty()
+                {
+                    bytes_opt = Some(b);
+                }
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+            }
+
+            let bytes = if let Some(b) = bytes_opt {
+                b
+            } else if att.kind == "emoji" {
+                let mut res = Vec::new();
+                if !att.cdn_url.is_empty()
+                    && !att.cdn_key.is_empty()
+                    && !att.cdn_url.starts_with("http://")
+                    && !att.cdn_url.starts_with("https://")
+                    && let Ok(b) = self
                         .wx
                         .cdn_download_record_item(
                             &wxid,
@@ -788,177 +953,287 @@ impl Bridge {
                             &att.full_md5,
                         )
                         .await
-                    {
-                        Ok(b) if !b.is_empty() => b,
-                        Err(cdn_err) => self
-                            .fallback_record_item_bytes(&wxid, att, parent_ctx)
+                    && wechat_pad::aes128::has_plain_image_magic(&b)
+                {
+                    res = b;
+                }
+                if res.is_empty() {
+                    res = self
+                        .wx
+                        .download_emoji_candidates(
+                            &wxid,
+                            &att.full_md5,
+                            &att.cdn_url,
+                            &att.encrypt_url,
+                            &att.cdn_key,
+                            &att.tp_url,
+                            &att.auth_key,
+                            &att.extern_url,
+                            &att.thumb_url,
+                        )
+                        .await?;
+                }
+                res
+            } else if !att.tp_url.is_empty() {
+                match self
+                    .wx
+                    .download_tp_media(&att.tp_url, &att.auth_key, &att.cdn_key, false)
+                    .await
+                {
+                    Ok(b) if !b.is_empty() => b,
+                    _ => {
+                        match self
+                            .wx
+                            .cdn_download_record_item(
+                                &wxid,
+                                kind,
+                                &att.cdn_key,
+                                &att.cdn_url,
+                                &att.data_id,
+                                att.data_len,
+                                &att.full_md5,
+                            )
                             .await
-                            .map_err(|_| cdn_err)?,
-                        Ok(_) => bail!("empty record item"),
+                        {
+                            Ok(b) if !b.is_empty() => b,
+                            Err(cdn_err) => self
+                                .fallback_record_item_bytes(&wxid, att, parent_ctx)
+                                .await
+                                .map_err(|_| cdn_err)?,
+                            Ok(_) => bail!("empty record item"),
+                        }
                     }
                 }
-            }
-        } else {
-            match self
-                .wx
-                .cdn_download_record_item(
-                    &wxid,
-                    kind,
-                    &att.cdn_key,
-                    &att.cdn_url,
-                    &att.data_id,
-                    att.data_len,
-                    &att.full_md5,
-                )
-                .await
-            {
-                Ok(b) if !b.is_empty() => b,
-                Err(cdn_err) => self
-                    .fallback_record_item_bytes(&wxid, att, parent_ctx)
-                    .await
-                    .map_err(|_| cdn_err)?,
-                Ok(_) => bail!("empty record item"),
-            }
-        };
-        ensure!(
-            !bytes.is_empty() && (bytes.len() as u64) <= max_allowed,
-            "invalid length"
-        );
-        let reply_opts = SendOptions {
-            topic_id: msg.message_thread_id,
-            reply_to_message_id: Some(msg.message_id),
-            ..Default::default()
-        };
-        if (bytes.len() as u64) > BOT_API_LIMIT {
-            let bot_mtp = self.bot_mtproto.as_ref().context("MTProto offline")?;
-            if att.kind == "video" {
-                let (width, height, duration) = match self.media.probe_video_info(&bytes).await {
-                    Some((w, h, d)) => (Some(w), Some(h), d),
-                    None => (None, None, None),
-                };
-                let thumb = self
-                    .media
-                    .extract_video_thumbnail_jpeg(&bytes)
-                    .await
-                    .ok()
-                    .and_then(|raw| bridge_media::prepare_video_thumb_jpeg(&raw));
-                let tmp_path =
-                    std::env::temp_dir().join(format!("wx-rec-vid-{}.mp4", uuid::Uuid::new_v4()));
-                let written = bytes.len();
-                tokio::fs::write(&tmp_path, &bytes).await?;
-                let file = tokio::fs::File::open(&tmp_path).await?;
-                let res = bot_mtp
-                    .send_large_stream_with_video_meta(
-                        msg.chat.id,
-                        msg.message_thread_id.map(|id| id as i32),
-                        Some(msg.message_id as i32),
-                        &att.file_name,
-                        file,
-                        written,
-                        None,
-                        false,
-                        duration,
-                        width,
-                        height,
-                        thumb,
-                    )
-                    .await;
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                res?;
             } else {
-                bot_mtp
-                    .send_large_file(
-                        msg.chat.id,
-                        msg.message_thread_id.map(|id| id as i32),
-                        Some(msg.message_id as i32),
-                        &att.file_name,
-                        bytes,
-                        None,
-                        false,
+                match self
+                    .wx
+                    .cdn_download_record_item(
+                        &wxid,
+                        kind,
+                        &att.cdn_key,
+                        &att.cdn_url,
+                        &att.data_id,
+                        att.data_len,
+                        &att.full_md5,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(b) if !b.is_empty() => b,
+                    Err(cdn_err) => self
+                        .fallback_record_item_bytes(&wxid, att, parent_ctx)
+                        .await
+                        .map_err(|_| cdn_err)?,
+                    Ok(_) => bail!("empty record item"),
+                }
+            };
+            ensure!(
+                !bytes.is_empty() && (bytes.len() as u64) <= max_allowed,
+                "invalid length"
+            );
+            let reply_opts = SendOptions {
+                topic_id: msg.message_thread_id,
+                reply_to_message_id: Some(msg.message_id),
+                ..Default::default()
+            };
+            let upload_total = bytes.len() as u64;
+            if upload_total > BOT_API_LIMIT {
+                let bot_mtp = self.bot_mtproto.as_ref().context("MTProto offline")?;
+                tracker.update(
+                    "tg-upload",
+                    Some(0),
+                    build_transfer_progress_html(
+                        Some(&prefix_html),
+                        "正在上传到 Telegram…",
+                        Some(0),
+                        0,
+                        Some(upload_total),
+                        None,
+                    ),
+                    None,
+                    false,
+                );
+                let ul_bytes = Arc::new(AtomicU64::new(0));
+                let prefix_ul = prefix_html.clone();
+                let ul_poller = ProgressPollerGuard::spawn(
+                    tracker.clone(),
+                    Arc::clone(&ul_bytes),
+                    Duration::from_millis(500),
+                    move |done| {
+                        let pct = calc_percent(done, upload_total);
+                        let html = build_transfer_progress_html(
+                            Some(&prefix_ul),
+                            "正在上传到 Telegram…",
+                            Some(pct),
+                            done,
+                            Some(upload_total),
+                            None,
+                        );
+                        Some(("tg-upload", Some(pct), html, None))
+                    },
+                );
+                let upload_res = if att.kind == "video" {
+                    let (width, height, duration) = match self.media.probe_video_info(&bytes).await {
+                        Some((w, h, d)) => (Some(w), Some(h), d),
+                        None => (None, None, None),
+                    };
+                    let thumb = self
+                        .media
+                        .extract_video_thumbnail_jpeg(&bytes)
+                        .await
+                        .ok()
+                        .and_then(|raw| bridge_media::prepare_video_thumb_jpeg(&raw));
+                    let tmp_path = std::env::temp_dir()
+                        .join(format!("wx-rec-vid-{}.mp4", uuid::Uuid::new_v4()));
+                    let written = bytes.len();
+                    tokio::fs::write(&tmp_path, &bytes).await?;
+                    let file = tokio::fs::File::open(&tmp_path).await?;
+                    let res = bot_mtp
+                        .send_large_stream_with_video_meta(
+                            msg.chat.id,
+                            msg.message_thread_id.map(|id| id as i32),
+                            Some(msg.message_id as i32),
+                            &att.file_name,
+                            CountingReader::new(file, ul_bytes),
+                            written,
+                            None,
+                            false,
+                            duration,
+                            width,
+                            height,
+                            thumb,
+                        )
+                        .await;
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    res
+                } else {
+                    bot_mtp
+                        .send_large_stream(
+                            msg.chat.id,
+                            msg.message_thread_id.map(|id| id as i32),
+                            Some(msg.message_id as i32),
+                            &att.file_name,
+                            CountingReader::new(std::io::Cursor::new(bytes), ul_bytes),
+                            upload_total as usize,
+                            None,
+                            false,
+                        )
+                        .await
+                };
+                ul_poller.stop().await;
+                upload_res?;
+                return Ok(());
             }
-            return Ok(());
-        }
-        match att.kind.as_str() {
-            "emoji" => {
-                if let Some(png) = bridge_media::prepare_static_sticker_png(&bytes) {
-                    self.tg
-                        .send_photo(msg.chat.id, "emoji.png", png, None, &reply_opts)
-                        .await?;
-                } else if bytes.starts_with(b"GIF8") {
-                    self.tg
-                        .send_animation(msg.chat.id, "emoji.gif", bytes, None, &reply_opts)
-                        .await?;
-                } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-                    if let Ok(gif) = self.media.animated_webp_to_gif(&bytes).await && !gif.is_empty() {
+            tracker.update(
+                "tg-upload",
+                None,
+                build_transfer_progress_html(
+                    Some(&prefix_html),
+                    "正在上传到 Telegram…",
+                    None,
+                    0,
+                    Some(upload_total),
+                    None,
+                ),
+                None,
+                false,
+            );
+            match att.kind.as_str() {
+                "emoji" => {
+                    if let Some(png) = bridge_media::prepare_static_sticker_png(&bytes) {
                         self.tg
-                            .send_animation(msg.chat.id, "emoji.gif", gif, None, &reply_opts)
+                            .send_photo(msg.chat.id, "emoji.png", png, None, &reply_opts)
+                            .await?;
+                    } else if bytes.starts_with(b"GIF8") {
+                        self.tg
+                            .send_animation(msg.chat.id, "emoji.gif", bytes, None, &reply_opts)
+                            .await?;
+                    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                        if let Ok(gif) = self.media.animated_webp_to_gif(&bytes).await && !gif.is_empty() {
+                            self.tg
+                                .send_animation(msg.chat.id, "emoji.gif", gif, None, &reply_opts)
+                                .await?;
+                        } else {
+                            self.tg
+                                .send_sticker(msg.chat.id, "emoji.webp", bytes, &reply_opts)
+                                .await?;
+                        }
+                    } else {
+                        self.tg
+                            .send_photo(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
+                            .await?;
+                    }
+                }
+                "image" => {
+                    if bytes.starts_with(b"GIF8") {
+                        self.tg
+                            .send_animation(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
+                            .await?;
+                    } else if bytes.len() <= 5 * 1024 * 1024 {
+                        self.tg
+                            .send_photo(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
                             .await?;
                     } else {
                         self.tg
-                            .send_sticker(msg.chat.id, "emoji.webp", bytes, &reply_opts)
+                            .send_document(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
                             .await?;
                     }
-                } else {
+                }
+                "video" => {
+                    let (width, height, duration) = match self.media.probe_video_info(&bytes).await {
+                        Some((w, h, d)) => (Some(w), Some(h), d),
+                        None => (None, None, None),
+                    };
+                    let raw_thumb = self
+                        .media
+                        .extract_video_thumbnail_jpeg(&bytes)
+                        .await
+                        .ok();
+                    let cover = raw_thumb
+                        .as_deref()
+                        .and_then(bridge_media::prepare_video_cover_jpeg);
+                    let thumb = raw_thumb
+                        .as_deref()
+                        .and_then(bridge_media::prepare_video_thumb_jpeg);
                     self.tg
-                        .send_photo(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
+                        .send_video_full(
+                            msg.chat.id,
+                            &att.file_name,
+                            bytes,
+                            duration,
+                            width,
+                            height,
+                            thumb,
+                            cover,
+                            None,
+                            &reply_opts,
+                        )
                         .await?;
                 }
-            }
-            "image" => {
-                if bytes.starts_with(b"GIF8") {
-                    self.tg
-                        .send_animation(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
-                        .await?;
-                } else if bytes.len() <= 5 * 1024 * 1024 {
-                    self.tg
-                        .send_photo(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
-                        .await?;
-                } else {
+                _ => {
                     self.tg
                         .send_document(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
                         .await?;
                 }
             }
-            "video" => {
-                let (width, height, duration) = match self.media.probe_video_info(&bytes).await {
-                    Some((w, h, d)) => (Some(w), Some(h), d),
-                    None => (None, None, None),
-                };
-                let raw_thumb = self
-                    .media
-                    .extract_video_thumbnail_jpeg(&bytes)
-                    .await
-                    .ok();
-                let cover = raw_thumb
-                    .as_deref()
-                    .and_then(bridge_media::prepare_video_cover_jpeg);
-                let thumb = raw_thumb
-                    .as_deref()
-                    .and_then(bridge_media::prepare_video_thumb_jpeg);
-                self.tg
-                    .send_video_full(
-                        msg.chat.id,
-                        &att.file_name,
-                        bytes,
-                        duration,
-                        width,
-                        height,
-                        thumb,
-                        cover,
-                        None,
-                        &reply_opts,
-                    )
-                    .await?;
+            Ok(())
+        }
+        .await;
+
+        match transfer_res {
+            Ok(()) => {
+                let _ = tracker.finish_success().await;
+                Ok(())
             }
-            _ => {
-                self.tg
-                    .send_document(msg.chat.id, &att.file_name, bytes, None, &reply_opts)
-                    .await?;
+            Err(err) => {
+                let err_short: String = err.to_string().chars().take(160).collect();
+                let err_html = format!(
+                    "{prefix_html}\n下载失败：{}",
+                    bridge_core::escape_html(&err_short)
+                );
+                tracker.finish_failure(&err_html, None).await;
+                Err(err)
             }
         }
-        Ok(())
     }
 
 }

@@ -12,6 +12,7 @@ mod notify;
 mod routing;
 mod templates;
 mod tencent_asr;
+mod transfer_progress;
 
 use anyhow::Result;
 use async_trait::async_trait;
