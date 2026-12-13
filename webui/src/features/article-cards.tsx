@@ -1,18 +1,31 @@
-import {useEffect,useRef,useState} from 'react'
+import {useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {Card,CardHeader,CardTitle,CardDescription,CardContent} from '@/components/ui/card'
 import {Separator} from '@/components/ui/separator'
 import {Spinner} from '@/components/ui/spinner'
 import {messagesApi,type Article} from '@/lib/messages-api'
+import {captureScrollAnchor,compensateScrollAnchorDelta,findMessageViewport,type ScrollAnchorSnapshot} from '@/lib/scroll-anchor'
 import {cn} from '@/lib/utils'
 
 function Cover({token,path,hero}:{token:string;path?:string;hero:boolean}) {
   const host = useRef<HTMLDivElement>(null)
+  const collapseAnchor = useRef<ScrollAnchorSnapshot | null>(null)
   const [visible,setVisible] = useState(false),[url,setUrl] = useState(''),[failed,setFailed] = useState(false)
   const valid = Boolean(path && /^\/api\/media\/article\/[1-9]\d*\/\d{1,2}$/.test(path))
+  const markFailed = ()=>{
+    if(hero)collapseAnchor.current = captureScrollAnchor(host.current)
+    setFailed(true)
+  }
+  useLayoutEffect(()=>{
+    if(!failed || !collapseAnchor.current)return
+    const snap = collapseAnchor.current
+    collapseAnchor.current = null
+    compensateScrollAnchorDelta(snap, -snap.height)
+  },[failed])
   useEffect(()=>{
     if(!valid || !host.current)return
     if(!('IntersectionObserver' in window)){setVisible(true);return}
-    const observer = new IntersectionObserver(entries=>{if(entries.some(entry=>entry.isIntersecting)){setVisible(true);observer.disconnect()}},{rootMargin:'200px'})
+    const viewport = findMessageViewport(host.current)
+    const observer = new IntersectionObserver(entries=>{if(entries.some(entry=>entry.isIntersecting)){setVisible(true);observer.disconnect()}},{root:viewport,rootMargin:'600px 0px 400px 0px'})
     observer.observe(host.current)
     return()=>observer.disconnect()
   },[valid,path])
@@ -20,16 +33,16 @@ function Cover({token,path,hero}:{token:string;path?:string;hero:boolean}) {
     if(!valid || !visible)return
     const controller = new AbortController()
     let objectUrl = ''
-    setUrl('');setFailed(false)
+    setUrl('');setFailed(false);collapseAnchor.current = null
     messagesApi.blob(token,path!,controller.signal).then(blob=>{
       if(controller.signal.aborted)return
       objectUrl = URL.createObjectURL(blob);setUrl(objectUrl)
-    }).catch(()=>{if(!controller.signal.aborted)setFailed(true)})
+    }).catch(()=>{if(!controller.signal.aborted)markFailed()})
     return()=>{controller.abort();if(objectUrl)URL.revokeObjectURL(objectUrl)}
   },[token,path,valid,visible])
   if(!valid || failed)return null
   return <div ref={host} data-article-cover={hero?'hero':'thumbnail'} aria-busy={!url} className={cn('flex items-center justify-center overflow-hidden bg-muted',hero?'aspect-[2.35/1] w-full':'size-20 shrink-0 rounded-lg')}>
-    {url?<img src={url} alt="" className="size-full object-cover" onError={()=>setFailed(true)} />:<Spinner />}
+    {url?<img src={url} alt="" decoding="async" className="size-full object-cover" onError={markFailed} />:<Spinner />}
   </div>
 }
 function link(value?:string) {

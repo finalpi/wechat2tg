@@ -3,14 +3,18 @@ import {Download, Maximize, RotateCw, X, ZoomIn, ZoomOut} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger} from '@/components/ui/dialog'
 import {clampImagePan, imageLayout} from '@/lib/image-viewer'
+import {fitPreviewDimensions, type MediaDimensions} from '@/lib/scroll-anchor'
 import {cn} from '@/lib/utils'
 
-export function ImagePreview({url, name, emoji = false, onError}: {url: string; name: string; emoji?: boolean; onError?: () => void}) {
+export function ImagePreview({url, name, emoji = false, intrinsicSize, onError}: {
+  url: string; name: string; emoji?: boolean; intrinsicSize?: MediaDimensions | null; onError?: () => void
+}) {
   const [open, setOpen] = useState(false)
   const [zoom, setZoom] = useState(1)
   const [rotation, setRotation] = useState(0)
   const [pan, setPan] = useState({x: 0, y: 0})
-  const [size, setSize] = useState({width: 1, height: 1})
+  const [size, setSize] = useState(() => intrinsicSize && intrinsicSize.width > 0 && intrinsicSize.height > 0 ? intrinsicSize : {width: 1, height: 1})
+  const fitted = intrinsicSize ? fitPreviewDimensions(intrinsicSize.width, intrinsicSize.height, emoji) : null
   const [viewport, setViewport] = useState({width: 1, height: 1})
   const [stage, setStage] = useState<HTMLDivElement | null>(null)
   const drag = useRef<{x: number; y: number; left: number; top: number} | null>(null)
@@ -35,8 +39,17 @@ export function ImagePreview({url, name, emoji = false, onError}: {url: string; 
   return <Dialog open={open} onOpenChange={value => {setOpen(value); if (value) reset()}}>
     <DialogTrigger asChild>
       <button type="button" className={cn('block w-fit max-w-full cursor-zoom-in overflow-hidden rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', !emoji && 'ring-1 ring-border/70')} aria-label={`预览 ${name}`}>
-        <img src={url} alt={name} onError={onError} onLoad={event => setSize({width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight})}
-          className={cn('block h-auto max-h-80 max-w-full object-contain', emoji ? 'max-h-40 max-w-40' : 'max-w-[min(100%,24rem)]')} />
+        <img
+          src={url}
+          alt={name}
+          width={fitted?.width}
+          height={fitted?.height}
+          decoding="async"
+          style={intrinsicSize && intrinsicSize.width > 0 && intrinsicSize.height > 0 ? {aspectRatio: `${intrinsicSize.width} / ${intrinsicSize.height}`} : undefined}
+          onError={onError}
+          onLoad={event => setSize({width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight})}
+          className={cn('block h-auto max-h-80 max-w-full object-contain', emoji ? 'max-h-40 max-w-40' : 'max-w-[min(100%,24rem)]')}
+        />
       </button>
     </DialogTrigger>
     <DialogContent showCloseButton={false} aria-describedby={undefined} data-slot="image-viewer"

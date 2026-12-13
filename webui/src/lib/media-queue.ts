@@ -1,7 +1,8 @@
 /** Keep automatic previews from starting every attachment download at once. */
-export function createMediaQueue(concurrency = 3) {
+export function createMediaQueue(concurrency = 3, options?: {lifo?: boolean}) {
   let active = 0
   const pending: (() => void)[] = []
+  const lifo = Boolean(options?.lifo)
   return function schedule<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
     return new Promise((resolve, reject) => {
       const abort = () => {
@@ -15,7 +16,8 @@ export function createMediaQueue(concurrency = 3) {
         active++
         void Promise.resolve().then(operation).then(resolve, reject).finally(() => {
           active--
-          pending.shift()?.()
+          const next = lifo ? pending.pop() : pending.shift()
+          next?.()
         })
       }
       if (signal.aborted) {abort(); return}

@@ -5,6 +5,7 @@ import {Spinner} from '@/components/ui/spinner'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {messagesApi, messageError, type ChatMessage, type MediaFile} from '@/lib/messages-api'
 import {createMediaQueue} from '@/lib/media-queue'
+import {findMessageViewport} from '@/lib/scroll-anchor'
 import {ImagePreview} from './image-preview'
 
 const scheduleChannels = createMediaQueue()
@@ -71,12 +72,13 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
     if (coverPath && host.current) {
       if (!('IntersectionObserver' in window)) fetchCover()
       else {
+        const viewport = findMessageViewport(host.current)
         observer = new IntersectionObserver(entries => {
           if (entries.some(entry => entry.isIntersecting)) {
             observer?.disconnect()
             fetchCover()
           }
-        }, {rootMargin: '180px'})
+        }, {root: viewport, rootMargin: '600px 0px 400px 0px'})
         observer.observe(host.current)
       }
     }
@@ -162,6 +164,7 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
             <img
               src={coverUrl}
               alt={description || nickname}
+              decoding="async"
               className="size-full object-cover"
               onError={() => {
                 if (urls.current.cover) {

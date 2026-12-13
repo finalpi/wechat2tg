@@ -19,6 +19,7 @@ import {messagesApi, mergeMessages, messageError, type Contact, type ChatMessage
 import {cn} from '@/lib/utils'
 import {fillMessageGap} from '@/lib/message-history'
 import {findLoadedMessage, revealMessage, type MessageLocation} from '@/lib/message-location'
+import {trackViewportScrollDirection} from '@/lib/scroll-anchor'
 import {createMessageEventHub, createRefreshQueue, startMessageEvents, type MessageEventHub, type MessageConnectionState} from '@/lib/message-events'
 import {Button} from '@/components/ui/button'
 import {Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogTrigger} from '@/components/ui/dialog'
@@ -163,6 +164,15 @@ function GroupReadingPosition({viewport,capture,rows}:{viewport:{current:HTMLDiv
     const frame=requestAnimationFrame(()=>scrollToMessage(position.id,{align:'start',scrollMargin:position.margin,behavior:'auto'}))
     return()=>cancelAnimationFrame(frame)
   },[rows,scrollToMessage])
+  return null
+}
+
+function ScrollDirectionTracker({viewport}: {viewport: {current: HTMLDivElement | null}}) {
+  useEffect(() => {
+    const el = viewport.current
+    if (!el) return
+    return trackViewportScrollDirection(el)
+  }, [viewport])
   return null
 }
 
@@ -317,7 +327,8 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
     finally {if (mounted.current && generation.current === currentGeneration) setMoreBusy(false)}
   }
 
-  const locate = async (target: {id?: number; remoteId?: string}) => {
+  const locateImpl = useRef<(target: {id?: number; remoteId?: string}) => Promise<void>>(async () => {})
+  locateImpl.current = async (target: {id?: number; remoteId?: string}) => {
     if (locatePending.current) return
     const currentGeneration = generation.current
     const currentContext = ++contextGeneration.current
@@ -337,6 +348,9 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
       locatePending.current = false; refreshHistory.current()
     } catch (e) {if (!signal?.aborted && mounted.current && generation.current === currentGeneration && contextGeneration.current === currentContext) {locating.current = located; locatePending.current = false; setError(messageError(e)); onAuthError(e); refreshHistory.current()}}
   }
+  const locate = useCallback((target: {id?: number; remoteId?: string}) => {
+    void locateImpl.current(target)
+  }, [])
 
   const action = async (row: ChatMessage, kind: 'sync' | 'revoke') => {
     if (actionIds.current.has(row.id)) return
@@ -587,6 +601,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
             onClick={() => {setQuery(''); setReload(value => value + 1)}}><ArrowDown className="size-4" />返回最新</Button>}
           <JumpToMessage location={location} viewport={messageViewport} />
           <GroupReadingPosition viewport={messageViewport} capture={captureReadingPosition} rows={rows} />
+          <ScrollDirectionTracker viewport={messageViewport} />
         </MessageScroller>
       </MessageScrollerProvider>
     )}
