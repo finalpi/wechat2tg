@@ -122,6 +122,18 @@ pub struct SyncData {
     pub continue_flag: i32,
 }
 
+fn de_opt_u64_or_string<'de, D>(de: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(de)?;
+    Ok(match val {
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct QrLoginInfo {
     #[serde(rename = "Uuid", alias = "uuid", default)]
@@ -130,7 +142,12 @@ pub struct QrLoginInfo {
     pub qr_url: String,
     #[serde(rename = "QrBase64", alias = "qrBase64", default)]
     pub qr_base64: String,
-    #[serde(rename = "ExpiredTime", alias = "expiredTime", default)]
+    #[serde(
+        rename = "ExpiredTime",
+        alias = "expiredTime",
+        default,
+        deserialize_with = "de_opt_u64_or_string"
+    )]
     pub expired_time: u64,
 }
 

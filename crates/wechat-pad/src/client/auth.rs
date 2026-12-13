@@ -43,7 +43,8 @@ impl WechatPadClient {
             .await?
             .json()
             .await?;
-        if resp.code != 0 || !resp.success {
+        // wx2tg-server LoginGetQR* endpoints return Code=1 with Success=true (and some versions return Code=0).
+        if !resp.success || !matches!(resp.code, 0 | 1) {
             bail!("get_qr failed ({}): {}", resp.code, resp.message);
         }
         resp.data.context("get_qr missing Data payload")
