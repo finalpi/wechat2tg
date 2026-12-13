@@ -15,8 +15,8 @@ impl Bridge {
         for key in ["contact","room","official","unified"]{
             if let Ok(Some(raw))=self.store.get_kv(&format!("forum:{key}")).await && let Ok(id)=raw.parse::<i64>() {forum_ids.insert(id);}
         }
-        let forum_count=forum_ids.len();
-        let forum_labels=if forum_count==0 {"未创建".into()}else{forum_ids.into_iter().map(|v|v.to_string()).collect::<Vec<_>>().join(", ")};
+        let forum_count = forum_ids.len();
+        let migrated_count = topic_count;
 
         let mode_label = match effective_mode {
             "official_only" => "仅公众号/服务号话题（好友与群聊保持独立群）",
@@ -37,25 +37,9 @@ impl Bridge {
                 "话题总群",
                 format!("{forum_count} 个 · 已建 {topic_count} 个话题"),
             ),
-            RichTableRow::plain("独立群组", format!("{legacy_count} 个")),
             RichTableRow::plain(
-                "公众号消息",
-                if rt.receive_public_account {
-                    if rt.only_receive_official_notify {
-                        "开启（仅通知消息）"
-                    } else {
-                        "开启"
-                    }
-                } else {
-                    "关闭"
-                },
-            ),
-            RichTableRow::raw(
-                "Forum 群 ID",
-                format!(
-                    "<code>{}</code>",
-                    forum_labels
-                ),
+                "独立群组",
+                format!("{legacy_count} 个（已迁移 {migrated_count} 个）"),
             ),
         ];
         if mig_running {
@@ -65,11 +49,9 @@ impl Bridge {
             ));
         }
         let footer = if env_locked {
-            "当前模式由环境变量 FORUM_TOPICS_MODE 锁定；如需在 Bot 内切换请清空该环境变量。"
-        } else if mig_running {
-            "批量迁移正在后台运行；如需变更模式，请先等待完成或点击停止。"
+            "当前由环境变量 FORUM_TOPICS_MODE 锁定；为防 TG 群频控，批量推荐「仅归档旧群」，同步默认仅搬运最近 50 条并附带原发送时间。"
         } else {
-            "切换后新会话按新模式创建。已有会话可在主人私聊中预览迁移。"
+            "为防 TG 群频控（~20条/分），批量推荐零复制「仅归档旧群」并保留直达链接；同步默认仅搬运最近 50 条并附带原发送时间。"
         };
         let rich_html = build_rich_table_card_html(
             &rows,
@@ -93,7 +75,7 @@ impl Bridge {
             };
             html_lines.push(format!("{}：{v}", escape_html(&r.label)));
         }
-        html_lines.push(format!("<i>{}</i>", escape_html(footer)));
+        html_lines.push(escape_html(footer));
         let html = html_lines.join("\n");
 
         let mark = |m: &str, label: &str| {
@@ -122,16 +104,16 @@ impl Bridge {
         } else {
             if effective_mode != "off" && legacy_count > 0 {
                 kb_rows.push(vec![
-                    InlineButton::callback("📦 仅归档旧群（零风控推荐）", "fm:archive_only")
+                    InlineButton::callback("仅归档旧群（零风控推荐）", "fm:archive_only")
                         .with_style("primary"),
                 ]);
                 kb_rows.push(vec![
-                    InlineButton::callback("🚀 同步最近50条 → 话题", "fm:migrate"),
-                    InlineButton::callback("🚀 同步50条并归档", "fm:migrate_archive"),
+                    InlineButton::callback("同步最近50条 → 话题", "fm:migrate"),
+                    InlineButton::callback("同步50条并归档", "fm:migrate_archive"),
                 ]);
             }
             if topic_count > 0 {
-                let mut t2g = InlineButton::callback("🔄 话题批量还原为独立群", "fm:migrate_t2g");
+                let mut t2g = InlineButton::callback("同步最近50条 → 独立群", "fm:migrate_t2g");
                 if effective_mode == "off" {
                     t2g = t2g.with_style("primary");
                 }
@@ -142,7 +124,6 @@ impl Bridge {
                 done_btn = done_btn.with_style("primary");
             }
             kb_rows.push(vec![
-                InlineButton::callback("预览迁移", "fm:preview"),
                 InlineButton::callback("刷新状态", "fm:refresh"),
                 done_btn,
             ]);

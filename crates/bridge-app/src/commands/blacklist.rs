@@ -56,20 +56,21 @@ impl Bridge {
         };
         let mut lines = vec![
             "<b>当前会话黑名单状态</b>".to_string(),
-            format!("会话：<b>{}</b> · {kind_tag}", escape_html(display_name)),
-            format!("微信 ID：<code>{}</code>", escape_html(&bound.wxid)),
+            format!("{} · {kind_tag}", escape_html(display_name)),
+            String::new(),
             format!("当前状态：<b>{status}</b>"),
+            format!("微信 ID：<code>{}</code>", escape_html(&bound.wxid)),
         ];
         let mut rich_rows = vec![
             RichTableRow::plain("会话", format!("{display_name} · {kind_tag}")),
-            RichTableRow::raw("微信 ID", format!("<code>{}</code>", escape_html(&bound.wxid))),
             RichTableRow::plain("当前状态", status),
+            RichTableRow::raw("微信 ID", format!("<code>{}</code>", escape_html(&bound.wxid))),
         ];
         if let Some(e) = entry
             && !e.note.trim().is_empty()
         {
-            lines.push(format!("备注：{}", escape_html(e.note.trim())));
-            rich_rows.push(RichTableRow::plain("备注", e.note.trim()));
+            lines.push(format!("屏蔽备注：{}", escape_html(e.note.trim())));
+            rich_rows.push(RichTableRow::plain("屏蔽备注", e.note.trim()));
         }
         let html = lines.join("\n");
         let rich_html = build_rich_table_card_html(
@@ -267,6 +268,7 @@ impl Bridge {
             };
             html_lines.push(format!("<i>{empty_msg}</i>"));
         } else {
+            html_lines.push(String::new());
             html_lines.push("点击条目查看详情、编辑备注或移出黑名单：".to_string());
             let mut inter = self.interactions.lock().await;
             for item in &page_items {

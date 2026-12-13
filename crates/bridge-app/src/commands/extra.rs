@@ -128,7 +128,6 @@ fn button(title: impl Into<String>, token: &str, op: &str) -> InlineButton {
 fn reply_opts(msg: &TgMessage) -> SendOptions {
     SendOptions {
         topic_id: msg.message_thread_id,
-        reply_to_message_id: Some(msg.message_id),
         ..Default::default()
     }
 }

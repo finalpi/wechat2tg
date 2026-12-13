@@ -128,10 +128,14 @@ impl Bridge {
                     .list_contacts((!q.is_empty()).then_some(q), 50000)
                     .await
                     .unwrap_or_default();
+                let self_wxid = self.active_wxid().await;
                 let mut unknown_count = 0usize;
                 let mut filtered = Vec::new();
                 for c in all {
-                    if c.wxid.ends_with("@chatroom") || c.wxid.ends_with("@im.chatroom") {
+                    if c.wxid.ends_with("@chatroom")
+                        || c.wxid.ends_with("@im.chatroom")
+                        || self_wxid.as_deref() == Some(c.wxid.as_str())
+                    {
                         continue;
                     }
                     let official = if c.wxid.ends_with("@openim") {
@@ -471,7 +475,7 @@ impl Bridge {
 
         let compatible = self.is_compat_mode(chat_id).await;
         if let Some(photo_bytes) = avatar_jpeg {
-            if !compatible {
+            if !compatible && !self.tg.is_rich_rejected(chat_id) {
                 let rich_bytes = banner_jpeg.unwrap_or_else(|| photo_bytes.clone());
                 let rich_with_photo = build_rich_table_card_html(
                     &rows,

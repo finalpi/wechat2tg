@@ -62,9 +62,7 @@ impl Bridge {
     }
 
     pub(crate) async fn is_compat_mode(&self, chat_id: i64) -> bool {
-        self.compatible_display(chat_id).await
-            || !self.cfg.rich_messages_enabled
-            || self.tg.is_rich_rejected(chat_id)
+        self.compatible_display(chat_id).await || !self.cfg.rich_messages_enabled
     }
 
     pub(crate) async fn is_en(&self) -> bool {

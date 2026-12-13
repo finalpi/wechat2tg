@@ -745,7 +745,7 @@ impl BridgeStore for SqliteStore {
 
     async fn list_room_members(&self, chatroom_id: &str) -> Result<Vec<RoomMember>> {
         let rows = sqlx::query(
-            "SELECT chatroom_id, wxid, nickname, display_name FROM room_members WHERE chatroom_id = ? ORDER BY display_name, nickname, wxid",
+            "SELECT chatroom_id, wxid, nickname, display_name FROM room_members WHERE chatroom_id = ? ORDER BY rowid",
         )
         .bind(chatroom_id)
         .fetch_all(&self.pool)

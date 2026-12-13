@@ -7,7 +7,6 @@ impl Bridge {
         let arg = parts.next().unwrap_or("").trim();
         let opts = SendOptions {
             topic_id: msg.message_thread_id,
-            reply_to_message_id: Some(msg.message_id),
             ..Default::default()
         };
 
@@ -725,14 +724,44 @@ impl Bridge {
             "/quit" | "/unbind" => {
                 let en = self.runtime_cfg.read().await.language.starts_with("en");
                 let delete = cmd == "/quit" || arg.eq_ignore_ascii_case("delete");
-                match self.unbind_chat(msg, delete).await {
-                    Ok(Some(reply)) => reply,
-                    Ok(None) => return,
-                    Err(e) => if en {
-                        format!("Unbind failed: {}", escape_html(&e.to_string()))
+                if delete {
+                    let user_ok = match &self.user_mtproto {
+                        Some(u) => u.is_authorized().await,
+                        None => false,
+                    };
+                    if !user_ok {
+                        let _ = self
+                            .tg
+                            .send_message(
+                                msg.chat.id,
+                                if en {
+                                    "Please log in to user bot first"
+                                } else {
+                                    "请先登录 user bot"
+                                },
+                                &opts,
+                            )
+                            .await;
+                        return;
+                    }
+                }
+                if msg.chat.id >= 0 {
+                    if en {
+                        "Only supported in groups"
                     } else {
-                        format!("未完成解绑：{}", escape_html(&e.to_string()))
-                    },
+                        "仅支持群组中使用"
+                    }
+                    .into()
+                } else {
+                    match self.unbind_chat(msg, delete).await {
+                        Ok(Some(reply)) => reply,
+                        Ok(None) => return,
+                        Err(e) => if en {
+                            format!("Unbind failed: {}", escape_html(&e.to_string()))
+                        } else {
+                            format!("未完成解绑：{}", escape_html(&e.to_string()))
+                        },
+                    }
                 }
             }
             "/popout" | "/fold" => {
@@ -787,65 +816,85 @@ impl Bridge {
                         .unwrap_or_else(|e| format!("切换未完成：{}", escape_html(&e.to_string())))
                 }
             }
-            "/add" | "/follow" | "/location" | "/creategroup" | "/invite" | "/remark" | "/nick"
-            | "/at" => {
+            "/add" | "/follow" | "/location" | "/creategroup" | "/remark" | "/nick" | "/at" => {
                 self.run_extra(msg, cmd, arg, false).await;
                 return;
             }
-            "/rename" | "/announce" => {
-                self.run_extra(msg, cmd, arg, false).await;
-                return;
-            }
-            "/quitgroup" => {
+            "/invite" | "/rename" | "/announce" | "/quitgroup" => {
                 if self.active_wxid().await.is_none() {
                     if self.is_en().await {
                         "Please log in to WeChat first".into()
                     } else {
                         "请先登录微信".into()
                     }
-                } else if let Ok(Some(b)) = self
-                    .store
-                    .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
-                    .await
-                    && b.is_room
-                    && (b.wxid.ends_with("@chatroom") || b.wxid.ends_with("@im.chatroom"))
-                {
-                    let token = self.interactions.lock().await.register_callback(
-                        PendingCallbackAction::QuitGroupConfirm {
-                            room_wxid: b.wxid.clone(),
-                            title: b.title.clone(),
-                        },
-                    );
-                    let kb = InlineKeyboardMarkup::single_row(vec![
-                        InlineButton::callback("⚠️ 确认退出群聊", format!("qg:{token}"))
-                            .with_style("danger"),
-                        InlineButton::callback("取消", "gm:cancel"),
-                    ]);
-                    let confirm_html = format!(
-                        "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
-                        escape_html(&b.title),
-                        escape_html(&b.wxid)
-                    );
-                    let compat = self.is_compat_mode(msg.chat.id).await;
-                    let _ = self
-                        .tg
-                        .deliver_rich_card_ref(
-                            msg.chat.id,
-                            &confirm_html,
-                            None,
-                            None,
-                            None,
-                            &SendOptions {
-                                topic_id: msg.message_thread_id,
-                                reply_markup: Some(kb),
-                                ..Default::default()
-                            },
-                            compat,
-                        )
-                        .await;
-                    return;
                 } else {
-                    "当前会话尚未绑定微信群。".into()
+                    match self
+                        .store
+                        .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
+                        .await
+                        .ok()
+                        .flatten()
+                    {
+                        None => {
+                            "请在已绑定的微信群或好友聊天中使用 /group（创建新群请使用 /creategroup）。"
+                                .into()
+                        }
+                        Some(b) if !b.is_room => {
+                            self.show_group_panel_card(
+                                msg.chat.id,
+                                msg.message_thread_id,
+                                None,
+                                None,
+                            )
+                            .await;
+                            return;
+                        }
+                        Some(b)
+                            if cmd == "/quitgroup"
+                                && (b.wxid.ends_with("@chatroom")
+                                    || b.wxid.ends_with("@im.chatroom")) =>
+                        {
+                            let token = self.interactions.lock().await.register_callback(
+                                PendingCallbackAction::QuitGroupConfirm {
+                                    room_wxid: b.wxid.clone(),
+                                    title: b.title.clone(),
+                                },
+                            );
+                            let kb = InlineKeyboardMarkup::single_row(vec![
+                                InlineButton::callback("⚠️ 确认退出群聊", format!("qg:{token}"))
+                                    .with_style("danger"),
+                                InlineButton::callback("取消", "gm:cancel"),
+                            ]);
+                            let confirm_html = format!(
+                                "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
+                                escape_html(&b.title),
+                                escape_html(&b.wxid)
+                            );
+                            let compat = self.is_compat_mode(msg.chat.id).await;
+                            let _ = self
+                                .tg
+                                .deliver_rich_card_ref(
+                                    msg.chat.id,
+                                    &confirm_html,
+                                    None,
+                                    None,
+                                    None,
+                                    &SendOptions {
+                                        topic_id: msg.message_thread_id,
+                                        reply_markup: Some(kb),
+                                        ..Default::default()
+                                    },
+                                    compat,
+                                )
+                                .await;
+                            return;
+                        }
+                        Some(_) if cmd == "/quitgroup" => "当前会话尚未绑定微信群。".into(),
+                        Some(_) => {
+                            self.run_extra(msg, cmd, arg, false).await;
+                            return;
+                        }
+                    }
                 }
             }
             "/solitaire" => {
@@ -872,9 +921,9 @@ impl Bridge {
                 };
                 if title.is_empty() || first.is_empty() {
                     if en {
-                        "Usage: <code>/solitaire Title | First entry | Footer</code>"
+                        "Usage: /solitaire Title | First entry | Footer"
                     } else {
-                        "用法：<code>/solitaire 标题 | 首条 | 尾注</code>"
+                        "用法：/solitaire 标题 | 首条 | 尾注"
                     }
                     .into()
                 } else if let Ok(Some(b)) = self
@@ -1214,22 +1263,22 @@ impl Bridge {
                         [
                             "<b>AI</b>",
                             "<code>/ai status</code>",
-                            "<code>/ai [extra instruction]</code> — Generate reply suggestions from the current chat context",
-                            "<code>/ai -n &lt;count&gt; [extra instruction]</code> / <code>--context &lt;count&gt;</code> — Use a custom context message count (1-200)",
-                            "<code>/ai context &lt;count&gt;</code> — Save the default context message count (1-200)",
+                            "/ai [extra instruction]  Generate reply suggestions from the current chat context",
+                            "/ai -n &lt;count&gt; [extra instruction]  Specify context message count for this request",
+                            "/ai context &lt;count&gt;  Save default context message count",
                             "",
-                            "<i>Configure API URL / Key / Model in WebUI Settings → AI &amp; Voice or .env.</i>",
+                            "<i>Configure in .env: AI_API_KEY, AI_API_URL, AI_MODEL, AI_CONTEXT_LIMIT</i>",
                         ]
                         .join("\n")
                     } else {
                         [
                             "<b>AI</b>",
                             "<code>/ai status</code>",
-                            "<code>/ai 你的要求</code> — 结合当前聊天上下文生成回复建议",
-                            "<code>/ai -n 20 你的要求</code> / <code>--context 20</code> — 本次临时指定参考上下文条数（1-200）",
-                            "<code>/ai context 20</code> — 保存默认参考上下文条数（1-200）",
+                            "/ai [额外要求]  根据当前聊天上下文生成回复建议",
+                            "/ai -n &lt;条数&gt; [额外要求]  指定本次使用的上下文消息条数",
+                            "/ai context &lt;条数&gt;  保存默认上下文消息条数",
                             "",
-                            "<i>可在 WebUI「设置 → AI 与语音」或 .env 中配置 API URL / Key / Model。</i>",
+                            "<i>配置项请写入 .env：AI_API_KEY、AI_API_URL、AI_MODEL、AI_CONTEXT_LIMIT</i>",
                         ]
                         .join("\n")
                     };

@@ -198,11 +198,16 @@ impl Bridge {
                 } else {
                     binding.clone()
                 };
-                let target = target.context(if cmd == "/nick" {
-                    "请在微信群聊对应的 Telegram 群组/话题中使用 <code>/nick 新昵称</code>（传 <code>-</code> 清空），或直接发送 <code>/nick</code> 进入输入模式；\n也可在私聊中使用 <code>/nick 群ID@chatroom 新昵称</code>。"
-                } else {
-                    "请在好友对应的 Telegram 群组中使用 <code>/remark 新备注</code>（传 <code>-</code> 清空），或直接发送 <code>/remark</code> 进入输入模式；\n也可在私聊中使用 <code>/remark 好友wxid 新备注</code>。"
-                })?;
+                let Some(target) = target else {
+                    return Ok(Some(
+                        if cmd == "/nick" {
+                            "请在微信群聊对应的 Telegram 群组/话题中使用 <code>/nick 新昵称</code>（传 <code>-</code> 清空），或直接发送 <code>/nick</code> 进入输入模式；\n也可在私聊中使用 <code>/nick 群ID@chatroom 新昵称</code>。"
+                        } else {
+                            "请在好友对应的 Telegram 群组中使用 <code>/remark 新备注</code>（传 <code>-</code> 清空），或直接发送 <code>/remark</code> 进入输入模式；\n也可在私聊中使用 <code>/remark 好友wxid 新备注</code>。"
+                        }
+                        .to_string(),
+                    ));
+                };
                 if cmd == "/nick" && !target.ends_with("@chatroom") {
                     bail!("仅支持在微信群聊对应的 Telegram 群组/话题中修改自己在群内的昵称。");
                 }

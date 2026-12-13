@@ -215,7 +215,7 @@ impl Bridge {
                 && target
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@')),
-            "请在好友会话中使用，或在私聊中指定微信 ID"
+            "当前聊天未绑定单个微信联系人，请在已绑定该联系人的聊天或话题里使用此命令。"
         );
         let contact = self.store.get_contact(&target).await?;
         ensure!(
@@ -893,6 +893,7 @@ impl Bridge {
         if !is_photo_flip
             && self.cfg.rich_messages_enabled
             && !self.is_compat_mode(m.chat.id).await
+            && !self.tg.is_rich_rejected(m.chat.id)
         {
             let mut blocks = vec![
                 format!("<h4><b>{}</b></h4>", escape_html(&post_title)),

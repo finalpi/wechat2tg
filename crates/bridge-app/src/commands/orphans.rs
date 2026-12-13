@@ -31,9 +31,9 @@ impl Bridge {
                 .send_message(
                     chat_id,
                     if en {
-                        "Please log in to your Telegram user account first."
+                        "Please log in to user bot first"
                     } else {
-                        "请先登录 Telegram 个人账号。"
+                        "请先登录 user bot"
                     },
                     &SendOptions::default(),
                 )
