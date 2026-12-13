@@ -25,9 +25,9 @@ A self-hosted bridge for sending and receiving WeChat messages through Telegram.
 
 **Login order:** configure the bot → send `/login` in its private chat → complete Telegram user sign-in if prompted → scan or confirm the WeChat login. A Telegram verification code prompt does not mean `BOT_TOKEN` or `API_ID`/`API_HASH` is wrong. Large-file transfers (>20 MiB / >50 MiB, up to 2 GiB) use the bot's own MTProto session, not your personal account.
 
-Image channels (`linux/amd64` & `linux/arm64`):
-- **Stable release** (Git tag `rs-v6.<minor>.<patch>`, e.g. `rs-v6.1.0`): `finalpi/wechat2tg:rs-v6.1.0`, `finalpi/wechat2tg:rs-v6`, `finalpi/wechat2tg:rs-latest` (+ GitHub Release)
-- **Dev preview** (Git tag `rs-v6.<minor>.<patch>-dev.<n>`, e.g. `rs-v6.1.0-dev.1`, or pushes to `rs-v6`): `finalpi/wechat2tg:rs-v6-dev`, `finalpi/wechat2tg:rs-dev` (tagged builds also publish `rs-v6.<minor>.<patch>-dev.<n>` + GitHub Pre-release)
+Current stable release: **`rs-v6.0.0`**. Image channels (`linux/amd64` & `linux/arm64`):
+- **Stable release** (Git tag `rs-v6.<minor>.<patch>`, e.g. `rs-v6.0.0`): `finalpi/wechat2tg:rs-v6.0.0`, `finalpi/wechat2tg:rs-v6`, `finalpi/wechat2tg:rs-latest` (+ GitHub Release)
+- **Dev preview** (Git tag `rs-v6.<minor>.<patch>-dev.<n>`, e.g. `rs-v6.0.1-dev.1`): `finalpi/wechat2tg:rs-v6.0.1-dev.1`, `finalpi/wechat2tg:rs-v6-dev`, `finalpi/wechat2tg:rs-dev` (+ GitHub Pre-release)
 
 Recommended server image: **`finalpi/wx2tg-server:v6-latest`** (`v6.0.44+`). Community: [Telegram group](https://t.me/+AD02MEZa-og3ZGY1).
 
@@ -146,7 +146,7 @@ Configure a dedicated `OPEN_API_KEY` (minimum 16 characters; hot-reloads when sa
 
 ### Docker Compose (Recommended)
 
-`finalpi/wechat2tg:rs-v6` (stable) / `finalpi/wechat2tg:rs-dev` (dev) and `finalpi/wx2tg-server:v6-latest` natively publish multi-architecture **`linux/amd64`** and **`linux/arm64`** images.
+`finalpi/wechat2tg:rs-v6` and `finalpi/wx2tg-server:v6-latest` natively publish multi-architecture **`linux/amd64`** and **`linux/arm64`** images.
 
 ```bash
 test -e .env || cp .env.example .env
@@ -161,7 +161,7 @@ Example `docker-compose.yml` (see also the repo's [docker-compose.yml](docker-co
 ```yaml
 services:
   wechat2tg-rs:
-    image: finalpi/wechat2tg:rs-dev
+    image: finalpi/wechat2tg:rs-v6
     container_name: wechat2tg-rs
     networks:
       default:
@@ -241,7 +241,7 @@ services:
 
 If you are migrating from the Node.js `v6` branch (or switching back):
 
-- **Direct SQLite image swap (same `./config:/app/storage`)**: stop the previous container cleanly (never run two instances against the same WeChat account simultaneously), switch the image between `finalpi/wechat2tg:latest` (`v6`) and `finalpi/wechat2tg:rs-v6` / `finalpi/wechat2tg:rs-dev`, and start the container. Built-in auto-handoff safely flushes WAL checkpoints and imports sessions, bindings, contacts, message history, and MTProto sessions automatically.
+- **Direct SQLite image swap (same `./config:/app/storage`)**: stop the previous container cleanly (never run two instances against the same WeChat account simultaneously), switch the image between `finalpi/wechat2tg:latest` (`v6`) and `finalpi/wechat2tg:rs-v6`, and start the container. Built-in auto-handoff safely flushes WAL checkpoints and imports sessions, bindings, contacts, message history, and MTProto sessions automatically.
 - **Manual / snapshot / PostgreSQL migration**: follow the [offline switch guide](docs/offline-switch.md). Always back up `./config` and `.env` before migrating.
 
 ### Disable Bot Privacy Mode

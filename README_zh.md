@@ -25,9 +25,9 @@
 
 **登录顺序：** 配好 Bot → 在机器人私聊发送 `/login` → 按提示完成 Telegram 个人账号登录（已有可用会话会自动跳过）→ 扫码或确认微信登录。Telegram 要求输入验证码不代表 `BOT_TOKEN` 或 `API_ID`/`API_HASH` 填错了。大文件收发（超 20 MiB / 50 MiB，最高 2 GiB）走 Bot 自己的 MTProto 会话，不消耗个人账号通道。
 
-镜像发布通道（原生支持 `linux/amd64` 与 `linux/arm64`）：
-- **正式版**（推送标签 `rs-v6.<minor>.<patch>`，如 `rs-v6.1.0`）：`finalpi/wechat2tg:rs-v6.1.0`、`finalpi/wechat2tg:rs-v6`、`finalpi/wechat2tg:rs-latest`（自动创建 GitHub Release）
-- **开发预览版**（推送标签 `rs-v6.<minor>.<patch>-dev.<n>`，如 `rs-v6.1.0-dev.1`，或推送 `rs-v6` 分支）：`finalpi/wechat2tg:rs-v6-dev`、`finalpi/wechat2tg:rs-dev`（打标签时同步发布版本标签与 GitHub Pre-release）
+当前正式版：**`rs-v6.0.0`**。镜像发布通道（原生支持 `linux/amd64` 与 `linux/arm64`）：
+- **正式版**（推送标签 `rs-v6.<minor>.<patch>`，如 `rs-v6.0.0`）：`finalpi/wechat2tg:rs-v6.0.0`、`finalpi/wechat2tg:rs-v6`、`finalpi/wechat2tg:rs-latest`（自动创建 GitHub Release）
+- **开发预览版**（推送标签 `rs-v6.<minor>.<patch>-dev.<n>`，如 `rs-v6.0.1-dev.1`）：`finalpi/wechat2tg:rs-v6.0.1-dev.1`、`finalpi/wechat2tg:rs-v6-dev`、`finalpi/wechat2tg:rs-dev`（自动创建 GitHub Pre-release）
 
 推荐搭配服务端：**`finalpi/wx2tg-server:v6-latest`**（`v6.0.44+`）。交流群：[Telegram 用户群](https://t.me/+AD02MEZa-og3ZGY1)。
 
@@ -146,7 +146,7 @@ WebUI 随程序默认启动在 TCP `17863`（`http://<服务器地址>:17863/`�
 
 ### Docker Compose（推荐）
 
-`finalpi/wechat2tg:rs-v6`（正式版）/ `finalpi/wechat2tg:rs-dev`（开发版）与 `finalpi/wx2tg-server:v6-latest` 均原生发布 **`linux/amd64`** 与 **`linux/arm64`** 多架构镜像。
+`finalpi/wechat2tg:rs-v6` 与 `finalpi/wx2tg-server:v6-latest` 均原生发布 **`linux/amd64`** 与 **`linux/arm64`** 多架构镜像。
 
 ```bash
 test -e .env || cp .env.example .env
@@ -161,7 +161,7 @@ docker compose up -d
 ```yaml
 services:
   wechat2tg-rs:
-    image: finalpi/wechat2tg:rs-dev
+    image: finalpi/wechat2tg:rs-v6
     container_name: wechat2tg-rs
     networks:
       default:
@@ -241,7 +241,7 @@ services:
 
 如果你当前在运行 Node.js `v6` 分支，可直接按以下方式迁移到 `rs-v6`（或需要时切回）：
 
-- **同目录直接换镜像（共用 `./config:/app/storage`）**：先正常停止旧容器（切勿同时运行两个实例消费同一微信账号），将镜像切换为 `finalpi/wechat2tg:rs-v6` 或 `finalpi/wechat2tg:rs-dev` 后启动即可。内置自动交接逻辑会安全执行 WAL checkpoint，并自动导入会话、绑定、通讯录、历史消息及 MTProto 会话。
+- **同目录直接换镜像（共用 `./config:/app/storage`）**：先正常停止旧容器（切勿同时运行两个实例消费同一微信账号），将镜像切换为 `finalpi/wechat2tg:rs-v6` 后启动即可。内置自动交接逻辑会安全执行 WAL checkpoint，并自动导入会话、绑定、通讯录、历史消息及 MTProto 会话。
 - **离线快照 / PostgreSQL 迁移**：参见 [离线切换与迁移指南](docs/offline-switch.md)。迁移前建议先备份 `./config` 与 `.env`。
 
 ### 关闭机器人隐私模式
