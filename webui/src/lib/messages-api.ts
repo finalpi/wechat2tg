@@ -26,6 +26,7 @@ export interface Contact {
   unsyncedCount: number
 }
 export interface MediaFile {id: string; name: string; kind: string; mime: string; size: number}
+export interface TransferProgress {loaded: number; total: number | null; percent: number | null}
 export interface TranscriptAttachment {path: string; id: string; type: string; name?: string; title?: string; size?: number}
 export interface Transcript {
   path: string
@@ -229,30 +230,84 @@ export const messagesApi = {
   media: (token: string, id: number, signal?: AbortSignal) => request<MediaFile>(`/api/media/message/${id}`, token, {signal}),
   transcriptMedia: (token: string, id: number, path: string, attachment: string, signal?: AbortSignal) =>
     request<MediaFile>(`/api/media/transcript/${id}?${query({path, id: attachment})}`, token, {signal}),
-  upload: async (token: string, file: File, voice: boolean): Promise<MediaFile> => {
-    if (!file.size) throw new Error('文件为空。')
-    if (file.size > 50 * 1024 * 1024) throw new Error('文件不能超过 50 MB。')
-    let response: Response
-    try {
-      response = await fetch(`/api/media?${query({name: file.name, type: voice ? 'voice' : 'auto'})}`, {
-        method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream'}, body: file,
-      })
-    } catch {
-      throw new ApiError('无法连接服务，请检查网络。', 'networkError', 0)
-    }
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}))
-      const fallback = response.status === 401 ? 'unauthorized' : response.status === 413 ? 'mediaTooLarge' : 'uploadFailed'
-      const code = typeof body?.error === 'string' && body.error ? body.error : fallback
-      throw new ApiError(code, code, response.status)
-    }
-    try {
-      return await response.json()
-    } catch {
-      throw new ApiError('uploadFailed', 'uploadFailed', response.status)
-    }
+  upload: (
+    token: string,
+    file: File,
+    voice: boolean,
+    options?: {onProgress?: (progress: TransferProgress) => void; signal?: AbortSignal},
+  ): Promise<MediaFile> => {
+    if (!file.size) return Promise.reject(new Error('文件为空。'))
+    if (file.size > 50 * 1024 * 1024) return Promise.reject(new Error('文件不能超过 50 MB。'))
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      const signal = options?.signal
+      const onProgress = options?.onProgress
+      let lastEmit = 0
+      const emit = (loaded: number, total: number, force = false) => {
+        if (!onProgress) return
+        const now = performance.now()
+        if (!force && now - lastEmit < 50 && loaded < total) return
+        lastEmit = now
+        const effectiveTotal = total > 0 ? total : file.size
+        const percent = effectiveTotal > 0 ? Math.min(100, Math.round((loaded / effectiveTotal) * 100)) : null
+        onProgress({loaded, total: effectiveTotal > 0 ? effectiveTotal : null, percent})
+      }
+      const onAbort = () => xhr.abort()
+      if (signal) {
+        if (signal.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'))
+          return
+        }
+        signal.addEventListener('abort', onAbort, {once: true})
+      }
+      const cleanup = () => signal?.removeEventListener('abort', onAbort)
+      xhr.open('POST', `/api/media?${query({name: file.name, type: voice ? 'voice' : 'auto'})}`)
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+      xhr.responseType = 'text'
+      xhr.upload.onprogress = event => {
+        const total = event.lengthComputable && event.total > 0 ? event.total : file.size
+        emit(event.loaded, total, event.loaded >= total)
+      }
+      xhr.upload.onload = () => emit(file.size, file.size, true)
+      xhr.onabort = () => {
+        cleanup()
+        reject(new DOMException('Aborted', 'AbortError'))
+      }
+      xhr.onerror = () => {
+        cleanup()
+        reject(new ApiError('无法连接服务，请检查网络。', 'networkError', 0))
+      }
+      xhr.onload = () => {
+        cleanup()
+        let body: Record<string, unknown> = {}
+        try {
+          body = xhr.responseText ? JSON.parse(xhr.responseText) : {}
+        } catch {
+          body = {}
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          const fallback = xhr.status === 401 ? 'unauthorized' : xhr.status === 413 ? 'mediaTooLarge' : 'uploadFailed'
+          const code = typeof body?.error === 'string' && body.error ? body.error : fallback
+          reject(new ApiError(code, code, xhr.status))
+          return
+        }
+        if (!body || typeof body.id !== 'string') {
+          reject(new ApiError('uploadFailed', 'uploadFailed', xhr.status))
+          return
+        }
+        resolve(body as unknown as MediaFile)
+      }
+      emit(0, file.size, true)
+      xhr.send(file)
+    })
   },
-  blob: async (token: string, path: string, signal?: AbortSignal) => {
+  blob: async (
+    token: string,
+    path: string,
+    signal?: AbortSignal,
+    options?: {onProgress?: (progress: TransferProgress) => void; totalHint?: number},
+  ) => {
     let response: Response
     try {
       response = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, signal})
@@ -266,7 +321,41 @@ export const messagesApi = {
       const code = typeof body?.error === 'string' && body.error ? body.error : fallback
       throw new ApiError(code, code, response.status)
     }
-    return response.blob()
+    const onProgress = options?.onProgress
+    if (!onProgress || !response.body) {
+      return response.blob()
+    }
+    const headerLen = Number(response.headers.get('Content-Length') || 0)
+    const total = headerLen > 0 ? headerLen : (options?.totalHint && options.totalHint > 0 ? options.totalHint : null)
+    const contentType = response.headers.get('Content-Type') || ''
+    const reader = response.body.getReader()
+    const chunks: BlobPart[] = []
+    let loaded = 0
+    let lastEmit = 0
+    const emit = (force = false) => {
+      const now = performance.now()
+      if (!force && now - lastEmit < 50) return
+      lastEmit = now
+      const percent = total ? Math.min(100, Math.round((loaded / total) * 100)) : null
+      onProgress({loaded, total, percent})
+    }
+    emit(true)
+    try {
+      for (;;) {
+        const {done, value} = await reader.read()
+        if (done) break
+        if (value) {
+          chunks.push(value as unknown as BlobPart)
+          loaded += value.byteLength
+          emit(false)
+        }
+      }
+    } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') throw e
+      throw new ApiError('无法连接服务，请检查网络。', 'networkError', 0)
+    }
+    emit(true)
+    return new Blob(chunks, contentType ? {type: contentType} : undefined)
   },
 }
 

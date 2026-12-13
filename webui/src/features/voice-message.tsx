@@ -1,9 +1,10 @@
 import {useCallback, useEffect, useRef, useState} from 'react'
-import {Download, FileText, Pause, Play, RefreshCw, Volume2} from 'lucide-react'
+import {Check, Download, FileText, Pause, Play, RefreshCw, Volume2} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Spinner} from '@/components/ui/spinner'
+import {Progress} from '@/components/ui/progress'
 import {Alert, AlertDescription} from '@/components/ui/alert'
-import {messagesApi, messageError, type ChatMessage, type MediaFile} from '@/lib/messages-api'
+import {messagesApi, messageError, type ChatMessage, type MediaFile, type TransferProgress} from '@/lib/messages-api'
 import {createMediaQueue} from '@/lib/media-queue'
 import {cn} from '@/lib/utils'
 
@@ -28,6 +29,9 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
   const [media, setMedia] = useState<MediaFile | null>(null)
   const [url, setUrl] = useState('')
   const [loading, setLoading] = useState(false)
+  const [loadProgress, setLoadProgress] = useState<TransferProgress | null>(null)
+  const [saved, setSaved] = useState(false)
+  const savedTimer = useRef<number | null>(null)
   const [error, setError] = useState('')
   const [playing, setPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
@@ -60,6 +64,7 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
     const request = new AbortController()
     controller.current = request
     setLoading(true)
+    setLoadProgress(null)
     setError('')
     try {
       await scheduleVoice(async () => {
@@ -68,7 +73,13 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
         if (request.signal.aborted) return
         info.current = file
         setMedia(file)
-        const blob = await messagesApi.blob(token, `/api/media/${encodeURIComponent(file.id)}`, request.signal)
+        setLoadProgress({loaded: 0, total: file.size || null, percent: file.size ? 0 : null})
+        const blob = await messagesApi.blob(token, `/api/media/${encodeURIComponent(file.id)}`, request.signal, {
+          totalHint: file.size,
+          onProgress: p => {
+            if (!request.signal.aborted) setLoadProgress(p)
+          },
+        })
         if (request.signal.aborted) return
         const objectUrl = URL.createObjectURL(blob)
         fileUrlRef.current = objectUrl
@@ -87,6 +98,7 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
       if (controller.current === request) {
         controller.current = null
         setLoading(false)
+        setLoadProgress(null)
       }
     }
   }, [token, message.id])
@@ -119,6 +131,10 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
       observer?.disconnect()
       controller.current?.abort()
       controller.current = null
+      if (savedTimer.current !== null) {
+        window.clearTimeout(savedTimer.current)
+        savedTimer.current = null
+      }
       if (fileUrlRef.current) {
         URL.revokeObjectURL(fileUrlRef.current)
         fileUrlRef.current = ''
@@ -150,6 +166,12 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
     document.body.append(link)
     link.click()
     link.remove()
+    if (savedTimer.current !== null) window.clearTimeout(savedTimer.current)
+    setSaved(true)
+    savedTimer.current = window.setTimeout(() => {
+      savedTimer.current = null
+      setSaved(false)
+    }, 2500)
   }
 
   const handleTranscribe = async () => {
@@ -243,9 +265,16 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
           <div className="flex items-center justify-between text-[11px] leading-none text-muted-foreground tabular-nums">
             <span className="inline-flex items-center gap-1">
               <Volume2 className="size-3" />
-              {playing || currentTime > 0 ? `${formatVoiceDuration(currentTime)} / ${formatVoiceDuration(duration)}` : formatVoiceDuration(duration)}
+              {loading
+                ? (loadProgress?.percent !== null && loadProgress?.percent !== undefined ? `加载中 ${loadProgress.percent}%` : '加载中…')
+                : playing || currentTime > 0
+                  ? `${formatVoiceDuration(currentTime)} / ${formatVoiceDuration(duration)}`
+                  : formatVoiceDuration(duration)}
             </span>
           </div>
+          {loading && (
+            <Progress value={loadProgress?.percent ?? null} indeterminate={!loadProgress} className="h-1" label="语音加载进度" />
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
@@ -269,10 +298,11 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
             size="icon"
             disabled={loading}
             aria-label="下载语音"
+            title={saved ? '已开始保存' : '下载语音'}
             onClick={() => void handleDownload()}
             className="size-7"
           >
-            <Download className="size-3.5" />
+            {saved ? <Check className="size-3.5 text-success" /> : <Download className="size-3.5" />}
           </Button>
         </div>
       </div>

@@ -1,9 +1,10 @@
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {AtSign, Paperclip, Send, Smile, X} from 'lucide-react'
+import {AtSign, CheckCircle2, Paperclip, Send, Smile, X} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Switch} from '@/components/ui/switch'
 import {Spinner} from '@/components/ui/spinner'
+import {Progress, formatTransferProgress, formatTransferSize} from '@/components/ui/progress'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Field, FieldGroup, FieldLabel} from '@/components/ui/field'
 import {Attachment, AttachmentMedia, AttachmentContent, AttachmentTitle, AttachmentDescription, AttachmentActions} from '@/components/ui/attachment'
@@ -16,10 +17,24 @@ import {composerMentions, editMentions, insertMention, mentionQuery, replaceMent
 const MAX_FILES_PER_BATCH = 9
 const MAX_FILE_BYTES = 50 * 1024 * 1024
 
-function formatFileSize(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+type FileUploadPhase = 'queued' | 'uploading' | 'processing' | 'uploaded' | 'sending' | 'done' | 'error'
+interface FileUploadState {
+  phase: FileUploadPhase
+  loaded: number
+  total: number
+  percent: number | null
+}
+
+function fileUploadLabel(state: FileUploadState): string {
+  switch (state.phase) {
+    case 'queued': return '等待上传…'
+    case 'uploading': return `上传中 ${formatTransferProgress(state.loaded, state.total, state.percent)}`
+    case 'processing': return '上传完成，服务端处理中…'
+    case 'uploaded': return '已上传，等待发送到微信…'
+    case 'sending': return '正在发送到微信…'
+    case 'done': return '已发送'
+    case 'error': return '发送失败'
+  }
 }
 
 function DraftFileThumb({file}: {file: File}) {
@@ -58,6 +73,8 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
   const [voice, setVoice] = useState(draft.voice || false)
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
+  const [fileProgress, setFileProgress] = useState<Record<number, FileUploadState>>({})
+  const [sendSummary, setSendSummary] = useState('')
   const [focusAfterSend, setFocusAfterSend] = useState(false)
   const [error, setError] = useState(draft.error || '')
   const [pending, setPending] = useState(Boolean(draft.attempt))
@@ -197,18 +214,64 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     if (busyRef.current || draft.inFlight || !online || (!attempt.current && !body.trim() && !hasFiles)) return
     busyRef.current = true; draft.inFlight = true; draft.error = ''; setBusy(true); setError('')
     setFocusAfterSend(false)
+    const totalFiles = files.length
+    const hasTextPart = Boolean(body.trim())
+    const setOneFile = (idx: number, next: FileUploadState) => {
+      if (!mounted.current) return
+      setFileProgress(prev => ({...prev, [idx]: next}))
+    }
+    let activeFileIdx = -1
+    if (totalFiles > 0) {
+      const initial: Record<number, FileUploadState> = {}
+      const alreadyUploaded = Boolean(attempt.current)
+      files.forEach((f, idx) => {
+        initial[idx] = {
+          phase: alreadyUploaded ? 'uploaded' : 'queued',
+          loaded: alreadyUploaded ? f.size : 0,
+          total: f.size,
+          percent: alreadyUploaded ? 100 : 0,
+        }
+      })
+      setFileProgress(initial)
+      setSendSummary(alreadyUploaded ? '准备重试发送…' : totalFiles > 1 ? `准备上传 ${totalFiles} 个文件…` : '准备上传文件…')
+    } else {
+      setFileProgress({})
+      setSendSummary('正在发送…')
+    }
     try {
       if (!attempt.current) {
         const id = createRequestId()
         const parts: SendMessage[] = []
         const content = composerMentions(body, selected, all, inlineMentions)
-        if (body.trim()) parts.push({wxId: contact.wxId, body: content.body, requestId: `${id}-text`,
+        if (hasTextPart) parts.push({wxId: contact.wxId, body: content.body, requestId: `${id}-text`,
           ...(quote ? {replyToId: quote.id} : {}),
           ...(content.mentions ? {mentions: content.mentions} : {}),
         })
         const sendAsVoice = files.length === 1 && voice
         for (let idx = 0; idx < files.length; idx++) {
-          const attachment = await messagesApi.upload(token, files[idx], sendAsVoice)
+          activeFileIdx = idx
+          const currentFile = files[idx]
+          const fileTag = totalFiles > 1 ? ` (${idx + 1}/${totalFiles})` : ''
+          setOneFile(idx, {phase: 'uploading', loaded: 0, total: currentFile.size, percent: 0})
+          if (mounted.current) setSendSummary(`上传中${fileTag} · 0%`)
+          const attachment = await messagesApi.upload(token, currentFile, sendAsVoice, {
+            onProgress: p => {
+              const total = p.total ?? currentFile.size
+              const finishedUpload = total > 0 && p.loaded >= total
+              setOneFile(idx, {
+                phase: finishedUpload ? 'processing' : 'uploading',
+                loaded: p.loaded,
+                total,
+                percent: p.percent,
+              })
+              if (mounted.current) {
+                setSendSummary(finishedUpload
+                  ? `服务端处理中${fileTag}…`
+                  : `上传中${fileTag} · ${p.percent ?? 0}%`)
+              }
+            },
+          })
+          setOneFile(idx, {phase: 'uploaded', loaded: currentFile.size, total: currentFile.size, percent: 100})
           parts.push({
             wxId: contact.wxId,
             body: '',
@@ -220,8 +283,24 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         draft.attempt = attempt.current
       }
       const current = attempt.current
+      const textOffset = current.parts.some(p => !p.attachmentId) ? 1 : 0
       while (current.next < current.parts.length) {
-        const row = await messagesApi.send(token, current.parts[current.next])
+        const part = current.parts[current.next]
+        const fileIdx = part.attachmentId ? current.next - textOffset : -1
+        activeFileIdx = fileIdx
+        if (fileIdx >= 0 && fileIdx < totalFiles) {
+          const f = files[fileIdx]
+          const fileTag = totalFiles > 1 ? ` (${fileIdx + 1}/${totalFiles})` : ''
+          setOneFile(fileIdx, {phase: 'sending', loaded: f.size, total: f.size, percent: 100})
+          if (mounted.current) setSendSummary(`正在发送到微信${fileTag}…`)
+        } else if (mounted.current) {
+          setSendSummary('正在发送文字…')
+        }
+        const row = await messagesApi.send(token, part)
+        if (fileIdx >= 0 && fileIdx < totalFiles) {
+          const f = files[fileIdx]
+          setOneFile(fileIdx, {phase: 'done', loaded: f.size, total: f.size, percent: 100})
+        }
         current.next++
         onSent(row)
       }
@@ -230,13 +309,20 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       if (!mounted.current) return
       selection.current = {start: 0, end: 0}
       setFocusAfterSend(true)
+      setFileProgress({}); setSendSummary('')
       setPending(false); setBody(''); setFiles([]); setVoice(false); setSelected([]); setAll(false); setInlineMentions([]); setShowMembers(false); setMentionTarget(null); setShowEmoji(false); onClearQuote()
     } catch (e) {
       const text = messageError(e)
       draft.error = text
       onAuthError(e)
-      if (mounted.current) {setError(text); setPending(Boolean(attempt.current))}
-    } finally {busyRef.current = false; draft.inFlight = false; if (mounted.current) setBusy(false)}
+      if (mounted.current) {
+        if (activeFileIdx >= 0 && activeFileIdx < totalFiles) {
+          const f = files[activeFileIdx]
+          setOneFile(activeFileIdx, {phase: 'error', loaded: 0, total: f.size, percent: null})
+        }
+        setError(text); setPending(Boolean(attempt.current)); setSendSummary('')
+      }
+    } finally {busyRef.current = false; draft.inFlight = false; if (mounted.current) {setBusy(false); setSendSummary('')}}
   }
 
   const [, update] = useState(0)
@@ -365,19 +451,40 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           : selected.map(member => <Button key={member.wxId} size="sm" variant="secondary" className="h-6 rounded-lg px-2 text-xs" disabled={locked} onClick={() => setSelected(rows => rows.filter(row => row.wxId !== member.wxId))}>@{member.displayName || member.name} <X className="size-3" /></Button>)}
       </div>}
       {hasFiles && <div className="flex flex-col gap-2">
-        <div className="flex max-h-40 flex-col gap-1.5 overflow-y-auto pr-0.5">
-          {files.map((item, idx) => (
-            <Attachment key={`${item.name}-${item.size}-${item.lastModified}-${idx}`} state={busy ? 'uploading' : 'idle'}>
-              <AttachmentMedia><DraftFileThumb file={item} /></AttachmentMedia>
-              <AttachmentContent>
-                <AttachmentTitle>{item.name}</AttachmentTitle>
-                <AttachmentDescription className="tabular-nums">{formatFileSize(item.size)}</AttachmentDescription>
-              </AttachmentContent>
-              <AttachmentActions>
-                <Button variant="ghost" size="icon" aria-label={`移除附件 ${item.name}`} disabled={locked} onClick={() => setFiles(prev => {const next = prev.filter((_, i) => i !== idx); if (next.length !== 1) setVoice(false); return next})}><X /></Button>
-              </AttachmentActions>
-            </Attachment>
-          ))}
+        <div className="flex max-h-48 flex-col gap-1.5 overflow-y-auto pr-0.5">
+          {files.map((item, idx) => {
+            const st = fileProgress[idx]
+            const attState = st
+              ? (st.phase === 'error' ? 'error' : st.phase === 'done' ? 'done' : st.phase === 'uploading' ? 'uploading' : 'processing')
+              : (busy ? 'uploading' : 'idle')
+            return (
+              <Attachment key={`${item.name}-${item.size}-${item.lastModified}-${idx}`} state={attState} className="w-full">
+                <AttachmentMedia><DraftFileThumb file={item} /></AttachmentMedia>
+                <AttachmentContent>
+                  <AttachmentTitle>{item.name}</AttachmentTitle>
+                  <AttachmentDescription className="tabular-nums">
+                    {st ? fileUploadLabel(st) : formatTransferSize(item.size)}
+                  </AttachmentDescription>
+                  {st && st.phase !== 'error' && (
+                    <Progress
+                      className="mt-1.5"
+                      value={st.phase === 'done' ? 100 : st.phase === 'queued' ? 0 : st.phase === 'uploaded' ? 100 : st.phase === 'uploading' ? st.percent : null}
+                      indeterminate={st.phase === 'processing' || st.phase === 'sending'}
+                      barClassName={st.phase === 'done' ? 'bg-success' : st.phase === 'uploaded' ? 'bg-primary/50' : undefined}
+                      label={`${item.name} ${fileUploadLabel(st)}`}
+                    />
+                  )}
+                </AttachmentContent>
+                <AttachmentActions>
+                  {st?.phase === 'done' ? (
+                    <span className="inline-flex size-8 items-center justify-center text-success" aria-label="已发送"><CheckCircle2 className="size-4" /></span>
+                  ) : (
+                    <Button variant="ghost" size="icon" aria-label={`移除附件 ${item.name}`} disabled={locked} onClick={() => {setFileProgress({}); setFiles(prev => {const next = prev.filter((_, i) => i !== idx); if (next.length !== 1) setVoice(false); return next})}}><X /></Button>
+                  )}
+                </AttachmentActions>
+              </Attachment>
+            )
+          })}
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2">
           {files.length === 1 ? (
@@ -386,14 +493,14 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
             <span className="text-xs text-muted-foreground">已选择 {files.length} 个附件（最多 {MAX_FILES_PER_BATCH} 个）</span>
           )}
           {files.length > 1 && (
-            <Button variant="ghost" size="sm" className="h-7 rounded-lg px-2 text-xs text-muted-foreground hover:text-foreground" disabled={locked} onClick={() => {setFiles([]); setVoice(false)}}>
+            <Button variant="ghost" size="sm" className="h-7 rounded-lg px-2 text-xs text-muted-foreground hover:text-foreground" disabled={locked} onClick={() => {setFileProgress({}); setFiles([]); setVoice(false)}}>
               清空附件
             </Button>
           )}
         </div>
       </div>}
       {error && <Alert variant="destructive"><AlertDescription>{error}{pending && ' 重试会使用同一请求，不会重新提交已受理的部分。'}</AlertDescription></Alert>}
-      {pending && <Button variant="outline" size="sm" className="self-start rounded-xl" disabled={busy} onClick={() => {if (window.confirm('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？')) {attempt.current = null; draft.attempt = null; setPending(false); setError('')}}}>放弃重试</Button>}
+      {pending && <Button variant="outline" size="sm" className="self-start rounded-xl" disabled={busy} onClick={() => {if (window.confirm('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？')) {attempt.current = null; draft.attempt = null; setFileProgress({}); setPending(false); setError('')}}}>放弃重试</Button>}
 
       <FieldGroup className="min-w-0 gap-1"><Field>
         <FieldLabel htmlFor="message-body" className="sr-only">消息内容</FieldLabel>
@@ -430,7 +537,14 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       {/* Bottom row: hint + rounded-xl send button */}
       <div className="flex items-center justify-between gap-2 pt-0.5">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="hidden text-[11px] text-muted-foreground md:inline">Enter 发送 · Shift+Enter 换行 · 支持拖拽或粘贴文件</span>
+          {busy && sendSummary ? (
+            <span role="status" className="inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
+              <Spinner className="size-3 shrink-0" />
+              <span className="truncate">{sendSummary}</span>
+            </span>
+          ) : (
+            <span className="hidden text-[11px] text-muted-foreground md:inline">Enter 发送 · Shift+Enter 换行 · 支持拖拽或粘贴文件</span>
+          )}
           {body.length > 3600 && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{body.length}/4000</span>}
         </div>
         <Button

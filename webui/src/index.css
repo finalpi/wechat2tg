@@ -315,4 +315,19 @@
   .swatch-accent-amber { background: oklch(0.7 0.16 70); }
   .swatch-accent-rose { background: oklch(0.64 0.19 14); }
   .swatch-accent-cyan { background: oklch(0.65 0.135 204); }
+
+  .wx-progress-indeterminate {
+    width: 42%;
+    animation: wx-progress-slide 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    will-change: transform;
+  }
+}
+
+@keyframes wx-progress-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
 }

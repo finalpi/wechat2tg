@@ -1,9 +1,10 @@
 import {useCallback, useEffect, useRef, useState} from 'react'
-import {Clapperboard, Download, Play, Radio, RefreshCw} from 'lucide-react'
+import {Check, Clapperboard, Download, Play, Radio, RefreshCw, X} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Spinner} from '@/components/ui/spinner'
+import {Progress, formatTransferProgress} from '@/components/ui/progress'
 import {Alert, AlertDescription} from '@/components/ui/alert'
-import {messagesApi, messageError, type ChatMessage, type MediaFile} from '@/lib/messages-api'
+import {messagesApi, messageError, type ChatMessage, type MediaFile, type TransferProgress} from '@/lib/messages-api'
 import {createMediaQueue} from '@/lib/media-queue'
 import {findMessageViewport} from '@/lib/scroll-anchor'
 import {ImagePreview} from './image-preview'
@@ -40,14 +41,40 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
   const [mediaUrl, setMediaUrl] = useState('')
   const [media, setMedia] = useState<MediaFile | null>(null)
   const [busy, setBusy] = useState(false)
+  const [stage, setStage] = useState<'idle' | 'fetching' | 'downloading' | 'saved'>('idle')
+  const [progress, setProgress] = useState<TransferProgress | null>(null)
+  const [activeAction, setActiveAction] = useState<'open' | 'download' | null>(null)
   const [playing, setPlaying] = useState(false)
   const [error, setError] = useState('')
+  const savedTimer = useRef<number | null>(null)
+
+  const markSaved = useCallback(() => {
+    if (savedTimer.current !== null) window.clearTimeout(savedTimer.current)
+    setStage('saved')
+    savedTimer.current = window.setTimeout(() => {
+      savedTimer.current = null
+      setStage(prev => prev === 'saved' ? 'idle' : prev)
+    }, 2500)
+  }, [])
+
+  const cancelMedia = useCallback(() => {
+    if (!mediaController.current) return
+    mediaController.current.abort()
+    mediaController.current = null
+    setBusy(false)
+    setStage('idle')
+    setProgress(null)
+    setActiveAction(null)
+  }, [])
 
   useEffect(() => {
     setCoverUrl('')
     setMediaUrl('')
     setMedia(null)
     setBusy(false)
+    setStage('idle')
+    setProgress(null)
+    setActiveAction(null)
     setPlaying(false)
     setError('')
     mediaInfo.current = null
@@ -89,6 +116,10 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
       coverController.current = null
       mediaController.current?.abort()
       mediaController.current = null
+      if (savedTimer.current !== null) {
+        window.clearTimeout(savedTimer.current)
+        savedTimer.current = null
+      }
       if (urls.current.cover) URL.revokeObjectURL(urls.current.cover)
       if (urls.current.file) URL.revokeObjectURL(urls.current.file)
       urls.current = {cover: '', file: ''}
@@ -97,19 +128,41 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
 
   const loadMedia = useCallback(async (action: 'open' | 'download') => {
     if (mediaController.current) return
+    if (action === 'download' && urls.current.file && mediaInfo.current) {
+      const link = document.createElement('a')
+      link.href = urls.current.file
+      link.download = mediaInfo.current.name || `channels-${message.id}.mp4`
+      document.body.append(link)
+      link.click()
+      link.remove()
+      markSaved()
+      return
+    }
     const req = new AbortController()
     mediaController.current = req
     setBusy(true)
     setError('')
+    setActiveAction(action)
+    setStage(mediaInfo.current ? 'downloading' : 'fetching')
+    setProgress(null)
+    let saved = false
     try {
       await scheduleChannels(async () => {
         if (req.signal.aborted) return
+        if (!mediaInfo.current) setStage('fetching')
         const file = mediaInfo.current || await messagesApi.media(token, message.id, req.signal)
         if (req.signal.aborted) return
         mediaInfo.current = file
         setMedia(file)
         if (!urls.current.file) {
-          const blob = await messagesApi.blob(token, `/api/media/${encodeURIComponent(file.id)}`, req.signal)
+          setStage('downloading')
+          setProgress({loaded: 0, total: file.size || null, percent: file.size ? 0 : null})
+          const blob = await messagesApi.blob(token, `/api/media/${encodeURIComponent(file.id)}`, req.signal, {
+            totalHint: file.size,
+            onProgress: p => {
+              if (!req.signal.aborted) setProgress(p)
+            },
+          })
           if (req.signal.aborted) return
           const objectUrl = URL.createObjectURL(blob)
           urls.current.file = objectUrl
@@ -123,6 +176,7 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
           document.body.append(link)
           link.click()
           link.remove()
+          saved = true
         }
       }, req.signal)
     } catch (e) {
@@ -133,11 +187,24 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
       if (mediaController.current === req) {
         mediaController.current = null
         setBusy(false)
+        setActiveAction(null)
+        setProgress(null)
+        if (saved) markSaved()
+        else setStage(prev => prev === 'saved' ? prev : 'idle')
       }
     }
-  }, [token, message.id])
+  }, [token, message.id, markSaved])
 
   const isImagePost = Boolean(media?.mime.startsWith('image/'))
+  const transferVerb = activeAction === 'download' ? '下载中' : '加载中'
+  const transferText = stage === 'fetching'
+    ? '正在从微信拉取…'
+    : stage === 'downloading'
+      ? `${transferVerb} ${progress ? formatTransferProgress(progress.loaded, progress.total, progress.percent) : ''}`.trim()
+      : stage === 'saved'
+        ? '已开始保存'
+        : ''
+  const showProgressBar = busy && (stage === 'fetching' || stage === 'downloading')
 
   return (
     <div
@@ -202,17 +269,38 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
           </div>
 
           {canPlay && (
-            <button
-              type="button"
-              disabled={busy}
-              aria-label={`播放视频号 ${nickname}`}
-              onClick={() => void loadMedia('open')}
-              className="absolute inset-0 flex items-center justify-center bg-black/15 transition-colors hover:bg-black/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            >
-              <span className="flex size-12 items-center justify-center rounded-full bg-black/60 text-white shadow-md ring-1 ring-white/25 backdrop-blur-xs">
-                {busy ? <Spinner className="size-5 text-white" /> : <Play className="ml-0.5 size-5 fill-current" />}
-              </span>
-            </button>
+            busy ? (
+              <div className="absolute inset-0 flex items-center justify-center bg-black/30">
+                <div role="status" className="flex items-center gap-2 rounded-full bg-black/75 px-3.5 py-1.5 text-xs font-medium text-white shadow-md ring-1 ring-white/20 backdrop-blur-xs tabular-nums">
+                  <Spinner className="size-3.5 shrink-0 text-white" />
+                  <span>{transferText || '加载中…'}</span>
+                  <button type="button" onClick={cancelMedia} aria-label="取消" className="ml-0.5 rounded-full p-0.5 text-white/75 hover:bg-white/15 hover:text-white">
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                aria-label={`播放视频号 ${nickname}`}
+                onClick={() => void loadMedia('open')}
+                className="absolute inset-0 flex items-center justify-center bg-black/15 transition-colors hover:bg-black/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              >
+                <span className="flex size-12 items-center justify-center rounded-full bg-black/60 text-white shadow-md ring-1 ring-white/25 backdrop-blur-xs">
+                  <Play className="ml-0.5 size-5 fill-current" />
+                </span>
+              </button>
+            )
+          )}
+          {showProgressBar && (
+            <div className="absolute inset-x-0 bottom-0 bg-black/35">
+              <Progress
+                value={stage === 'downloading' ? progress?.percent : null}
+                indeterminate={stage === 'fetching'}
+                className="h-1 rounded-none bg-transparent"
+                label={transferText}
+              />
+            </div>
           )}
         </div>
       )}
@@ -224,19 +312,41 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
             <span className="truncate" title={nickname}>{nickname}</span>
           </span>
           {canPlay && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              disabled={busy}
-              aria-label="下载视频号视频"
-              onClick={() => void loadMedia('download')}
-              className="size-7 shrink-0"
-            >
-              <Download className="size-3.5" />
-            </Button>
+            busy ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="取消下载"
+                title="取消"
+                onClick={cancelMedia}
+                className="size-7 shrink-0"
+              >
+                <X className="size-3.5" />
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="下载视频号视频"
+                title={stage === 'saved' ? '已开始保存' : '下载视频号视频'}
+                onClick={() => void loadMedia('download')}
+                className="size-7 shrink-0"
+              >
+                {stage === 'saved' ? <Check className="size-3.5 text-success" /> : <Download className="size-3.5" />}
+              </Button>
+            )
           )}
         </div>
+        {((busy && playing) || stage === 'saved') && transferText && (
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] text-muted-foreground tabular-nums">{transferText}</span>
+            {showProgressBar && playing && (
+              <Progress value={stage === 'downloading' ? progress?.percent : null} indeterminate={stage === 'fetching'} className="h-1" label={transferText} />
+            )}
+          </div>
+        )}
         {description && (
           <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground" title={description}>
             {description}
