@@ -1,30 +1,71 @@
 use super::*;
 
+/// Upper bound on WeChat's server-side revoke window (3 hours for files + 5 min clock skew).
+/// Deleting older Telegram history should not spam WeChat `revoke_msg`.
+const MAX_WECHAT_REVOKE_WINDOW_SECS: i64 = 11_100;
+
 impl Bridge {
+    async fn resolve_deleted_link(
+        &self,
+        source: MtprotoRole,
+        chat_id: Option<i64>,
+        msg_id: i32,
+    ) -> Option<MessageLink> {
+        match chat_id {
+            Some(cid) => self
+                .store
+                .find_link_by_tg(cid, i64::from(msg_id))
+                .await
+                .ok()
+                .flatten(),
+            None => {
+                // Telegram `UpdateDeleteMessages` (basic groups & private chats) omits `chat_id`.
+                // Only Bot MTProto IDs share the Bot-side `tg_message_id` sequence stored in
+                // `message_links` (and only arrive when the sender deleted for everyone).
+                if source != MtprotoRole::Bot {
+                    return None;
+                }
+                self.store
+                    .find_unique_non_channel_link_by_tg_msg(i64::from(msg_id))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        }
+    }
+
     pub async fn handle_mtproto_event(&self, event: MtprotoEvent) {
         match event {
             MtprotoEvent::MessagesDeleted {
+                source,
                 chat_id,
                 message_ids,
-                ..
             } => {
-                let Some(chat_id) = chat_id else {
+                debug!(
+                    ?source,
+                    has_chat_id = chat_id.is_some(),
+                    count = message_ids.len(),
+                    "received Telegram MessagesDeleted event"
+                );
+                if chat_id.is_none() && source != MtprotoRole::Bot {
                     return;
-                };
+                }
                 let Some(self_wxid) = self.active_wxid().await else {
                     return;
                 };
+                let now = Utc::now().timestamp();
                 for msg_id in message_ids {
-                    let Ok(Some(link)) =
-                        self.store.find_link_by_tg(chat_id, i64::from(msg_id)).await
+                    let Some(link) = self.resolve_deleted_link(source, chat_id, msg_id).await
                     else {
                         continue;
                     };
+                    let resolved_chat_id = link.tg_chat_id;
                     if link.wx_sender_id != self_wxid
                         || link.wx_msg_id.is_empty()
+                        || !link.wx_msg_id.parse::<u64>().is_ok_and(|id| id > 0)
                         || !self
                             .store
-                            .get_binding_by_tg(chat_id, link.tg_topic_id)
+                            .get_binding_by_tg(resolved_chat_id, link.tg_topic_id)
                             .await
                             .ok()
                             .flatten()
@@ -32,9 +73,23 @@ impl Bridge {
                     {
                         continue;
                     }
+                    if link.created_at > 0
+                        && now.saturating_sub(link.created_at) > MAX_WECHAT_REVOKE_WINDOW_SECS
+                    {
+                        continue;
+                    }
                     let Some(client_msg_id) = link.wx_client_msg_id else {
                         continue;
                     };
+                    let revoke_req = format!("revoke:{self_wxid}:{}", link.wx_msg_id);
+                    if !matches!(
+                        self.store
+                            .reserve_send(&revoke_req, &link.wx_conversation_id)
+                            .await,
+                        Ok(bridge_storage::SendReservation::Fresh)
+                    ) {
+                        continue;
+                    }
                     match self
                         .wx
                         .revoke_msg(
@@ -46,17 +101,42 @@ impl Bridge {
                         )
                         .await
                     {
-                        Ok(()) => info!(
-                            wx_msg_id = %link.wx_msg_id,
-                            tg_chat_id = chat_id,
-                            tg_msg_id = msg_id,
-                            "mirrored Telegram deletion -> WeChat revoke"
-                        ),
-                        Err(err) => warn!(
-                            %err,
-                            wx_msg_id = %link.wx_msg_id,
-                            "WeChat revoke failed for deleted Telegram message"
-                        ),
+                        Ok(()) => {
+                            let _ = self.store.complete_send(&revoke_req, "revoked").await;
+                            if let Ok(Some(id)) = self
+                                .store
+                                .find_inbox_id(&link.wx_conversation_id, &link.wx_msg_id)
+                                .await
+                                && let Ok(Some(mut row)) = self.store.get_inbox_message(id).await
+                            {
+                                row.revoke_status = Some("revoked".into());
+                                row.revoked_at = Some(now);
+                                row.revoke_telegram_status = Some("synced".into());
+                                if self.store.insert_inbox_message(&row).await.is_ok()
+                                    && let Some(ref wui) = self.webui_state
+                                {
+                                    wui.publish_event(WebUiEvent::Message {
+                                        message: Box::new(row),
+                                    });
+                                }
+                            }
+                            info!(
+                                ?source,
+                                wx_msg_id = %link.wx_msg_id,
+                                tg_chat_id = resolved_chat_id,
+                                tg_msg_id = msg_id,
+                                "mirrored Telegram deletion -> WeChat revoke"
+                            );
+                        }
+                        Err(err) => {
+                            let _ = self.store.complete_send(&revoke_req, "failed").await;
+                            warn!(
+                                %err,
+                                ?source,
+                                wx_msg_id = %link.wx_msg_id,
+                                "WeChat revoke failed for deleted Telegram message"
+                            );
+                        }
                     }
                 }
             }

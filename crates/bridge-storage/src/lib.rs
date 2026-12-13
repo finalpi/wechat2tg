@@ -153,6 +153,13 @@ pub trait BridgeStore: Send + Sync {
         tg_chat_id: i64,
         tg_message_id: i64,
     ) -> Result<Option<MessageLink>>;
+    /// Finds a unique non-channel (`tg_chat_id > -1_000_000_000_000`) message link by
+    /// Bot-side `tg_message_id` for Telegram `UpdateDeleteMessages` events that omit `chat_id`.
+    /// Returns `Ok(None)` when missing or ambiguous across multiple chats.
+    async fn find_unique_non_channel_link_by_tg_msg(
+        &self,
+        tg_message_id: i64,
+    ) -> Result<Option<MessageLink>>;
 
     /// Inserts a new outbox entry unless `dedup_key` already exists; returns `Some(id)` if inserted.
     async fn enqueue_outbox(&self, item: &NewOutboxItem) -> Result<Option<i64>>;

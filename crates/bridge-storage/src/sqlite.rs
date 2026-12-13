@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS message_links (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_message_links_tg ON message_links (tg_chat_id, tg_message_id);
+CREATE INDEX IF NOT EXISTS idx_message_links_tg_msg ON message_links (tg_message_id);
 
 CREATE TABLE IF NOT EXISTS tg_mtproto_sessions (
     role TEXT PRIMARY KEY,
@@ -1216,6 +1217,42 @@ impl BridgeStore for SqliteStore {
             .await?;
             if let Some(r) = legacy {
                 return Ok(Some(map_v6_message_link(r)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn find_unique_non_channel_link_by_tg_msg(
+        &self,
+        tg_message_id: i64,
+    ) -> Result<Option<MessageLink>> {
+        let rows = sqlx::query(
+            "SELECT wx_msg_id, wx_conversation_id, wx_sender_id, wx_client_msg_id, tg_chat_id, tg_topic_id, tg_message_id, created_at
+             FROM message_links
+             WHERE tg_chat_id > -1000000000000 AND tg_chat_id <> 0 AND tg_message_id = ?
+             LIMIT 2",
+        )
+        .bind(tg_message_id)
+        .fetch_all(&self.pool)
+        .await?;
+        if rows.len() == 1 {
+            return Ok(rows.into_iter().next().map(map_link));
+        }
+        if rows.len() > 1 {
+            return Ok(None);
+        }
+        if self.table_exists("message").await? {
+            let legacy = sqlx::query(
+                "SELECT \"wxMsgId\", \"conversationWxId\", \"wxSenderId\", \"msgId\", \"chatId\", \"threadId\", \"tgBotMsgId\", \"createTime\"
+                 FROM message
+                 WHERE \"chatId\" > -1000000000000 AND \"chatId\" <> 0 AND \"tgBotMsgId\" = ?
+                 LIMIT 2",
+            )
+            .bind(tg_message_id)
+            .fetch_all(&self.pool)
+            .await?;
+            if legacy.len() == 1 {
+                return Ok(legacy.into_iter().next().map(map_v6_message_link));
             }
         }
         Ok(None)
@@ -2553,5 +2590,54 @@ async fn split_import_is_read_only_and_once() -> Result<()> {
     std::fs::remove_file(path)?;
     std::fs::remove_file(dir.join("puppet.db"))?;
     std::fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_channel_tg_message_lookup_resolves_unique_basic_group_only() -> Result<()> {
+    let store = SqliteStore::connect("sqlite::memory:").await?;
+    let mk = |wx_msg_id: &str, tg_chat_id: i64, tg_message_id: i64| MessageLink {
+        wx_msg_id: wx_msg_id.into(),
+        wx_conversation_id: "wxid_peer".into(),
+        wx_sender_id: "wxid_self".into(),
+        wx_client_msg_id: Some(1001),
+        tg_chat_id,
+        tg_topic_id: None,
+        tg_message_id,
+        created_at: 1_700_000_000,
+    };
+
+    // Unique basic-group link resolves; supergroup/channel link with same msg_id is ignored.
+    store.save_message_link(&mk("wx_basic_1", -545_000_001, 6657)).await?;
+    store
+        .save_message_link(&mk("wx_super_1", -1_001_234_567_890, 6657))
+        .await?;
+    let found = store
+        .find_unique_non_channel_link_by_tg_msg(6657)
+        .await?
+        .expect("unique basic-group link should resolve");
+    assert_eq!(found.wx_msg_id, "wx_basic_1");
+    assert_eq!(found.tg_chat_id, -545_000_001);
+
+    // Supergroup-only msg_id must not resolve through non-channel lookup.
+    store
+        .save_message_link(&mk("wx_super_only", -1_001_234_567_890, 7777))
+        .await?;
+    assert!(
+        store
+            .find_unique_non_channel_link_by_tg_msg(7777)
+            .await?
+            .is_none()
+    );
+
+    // Ambiguous basic-group msg_id across two basic groups must fail closed (None).
+    store.save_message_link(&mk("wx_ambig_1", -545_000_001, 8888)).await?;
+    store.save_message_link(&mk("wx_ambig_2", -545_000_002, 8888)).await?;
+    assert!(
+        store
+            .find_unique_non_channel_link_by_tg_msg(8888)
+            .await?
+            .is_none()
+    );
     Ok(())
 }

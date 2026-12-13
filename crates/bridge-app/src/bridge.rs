@@ -31,7 +31,9 @@ use telegram::{
     TelegramClient, TelegramError, TgCallbackQuery, TgInlineQuery, TgMessage,
     set_bot_ui_emoji_enabled,
 };
-use telegram_mtproto::{BotMtprotoClient, MtprotoEvent, UserAuthStep, UserMtprotoClient};
+use telegram_mtproto::{
+    BotMtprotoClient, MtprotoEvent, MtprotoRole, UserAuthStep, UserMtprotoClient,
+};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info, warn};
 use wechat_pad::{

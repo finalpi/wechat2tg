@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS wechat2tg_rs.message_links (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_message_links_tg ON wechat2tg_rs.message_links (tg_chat_id, tg_message_id);
+CREATE INDEX IF NOT EXISTS idx_message_links_tg_msg ON wechat2tg_rs.message_links (tg_message_id);
 
 CREATE TABLE IF NOT EXISTS wechat2tg_rs.tg_mtproto_sessions (
     role TEXT PRIMARY KEY,
@@ -1223,6 +1224,44 @@ impl BridgeStore for PostgresStore {
             .await?;
             if let Some(r) = legacy {
                 return Ok(Some(map_v6_message_link(r)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn find_unique_non_channel_link_by_tg_msg(
+        &self,
+        tg_message_id: i64,
+    ) -> Result<Option<MessageLink>> {
+        let rows = sqlx::query(
+            "SELECT wx_msg_id, wx_conversation_id, wx_sender_id, wx_client_msg_id, tg_chat_id, tg_topic_id, tg_message_id, created_at
+             FROM wechat2tg_rs.message_links
+             WHERE tg_chat_id > -1000000000000 AND tg_chat_id <> 0 AND tg_message_id = $1
+             LIMIT 2",
+        )
+        .bind(tg_message_id)
+        .fetch_all(&self.pool)
+        .await?;
+        if rows.len() == 1 {
+            return Ok(rows.into_iter().next().map(map_link));
+        }
+        if rows.len() > 1 {
+            return Ok(None);
+        }
+        if self.table_exists("message").await?
+            && let Ok(tg_mid_i32) = i32::try_from(tg_message_id)
+        {
+            let legacy = sqlx::query(
+                "SELECT \"wxMsgId\", \"conversationWxId\", \"wxSenderId\", \"msgId\", \"chatId\", \"threadId\", \"tgBotMsgId\", \"createTime\"
+                 FROM message
+                 WHERE \"chatId\" > -1000000000000 AND \"chatId\" <> 0 AND \"tgBotMsgId\" = $1
+                 LIMIT 2",
+            )
+            .bind(tg_mid_i32)
+            .fetch_all(&self.pool)
+            .await?;
+            if legacy.len() == 1 {
+                return Ok(legacy.into_iter().next().map(map_v6_message_link));
             }
         }
         Ok(None)
