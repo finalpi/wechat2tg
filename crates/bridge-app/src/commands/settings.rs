@@ -419,6 +419,10 @@ impl Bridge {
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             return true;
         }
+        if let Some(action) = data.strip_prefix("dp:") {
+            self.handle_display_callback(cb, m, action).await;
+            return true;
+        }
         if data == "lang:switch" {
             let snapshot = {
                 let mut cfg = self.runtime_cfg.write().await;

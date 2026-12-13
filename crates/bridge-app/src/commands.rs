@@ -31,6 +31,7 @@ use telegram::{
 
 mod blacklist;
 mod directory;
+mod display;
 mod forum;
 mod group_panel;
 mod orphans;
