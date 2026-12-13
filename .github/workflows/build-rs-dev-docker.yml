@@ -1,10 +1,12 @@
-name: Build and Push Rust Dev Docker Image
+name: Build and Push Rust Docker Image (rs-v6)
 
 on:
   workflow_dispatch:
   push:
     branches:
       - 'rs-v6'
+    tags:
+      - 'rs-v6.*'
     paths-ignore:
       - '**.md'
       - 'docs/**'
@@ -12,7 +14,7 @@ on:
       - '.gitignore'
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   IMAGE: finalpi/wechat2tg
@@ -21,12 +23,49 @@ env:
   RUSTC_WRAPPER: "sccache"
 
 concurrency:
-  group: rs-dev-docker-${{ github.ref }}
-  cancel-in-progress: true
+  group: rs-docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
+  meta:
+    name: Resolve channel and validate tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      app_version: ${{ steps.resolve.outputs.app_version }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      is_tagged: ${{ steps.resolve.outputs.is_tagged }}
+    steps:
+      - name: Resolve build metadata
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
+            APP_VERSION="$GITHUB_REF_NAME"
+            if [[ ! "$APP_VERSION" =~ ^rs-v6\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-dev\.[1-9][0-9]*)?$ ]]; then
+              echo "Invalid rs-v6 tag '$APP_VERSION'. Expected rs-v6.<minor>.<patch> or rs-v6.<minor>.<patch>-dev.<n>." >&2
+              exit 1
+            fi
+            IS_TAGGED=true
+            if [[ "$APP_VERSION" == *-dev.* ]]; then
+              CHANNEL=dev
+            else
+              CHANNEL=stable
+            fi
+          else
+            APP_VERSION="rs-dev-${GITHUB_SHA::7}"
+            IS_TAGGED=false
+            CHANNEL=dev
+          fi
+          echo "Resolved: app_version=$APP_VERSION channel=$CHANNEL is_tagged=$IS_TAGGED"
+          echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "is_tagged=$IS_TAGGED" >> "$GITHUB_OUTPUT"
+
   verify:
     name: Test Rust workspace and offline bridge
+    needs: [meta]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -59,6 +98,7 @@ jobs:
 
   build:
     name: Build Rust (${{ matrix.arch }})
+    needs: [meta]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -78,6 +118,7 @@ jobs:
       ARCH: ${{ matrix.arch }}
       RUST_TARGET: ${{ matrix.rust_target }}
       MUSL_ARCH: ${{ matrix.musl_arch }}
+      APP_VERSION: ${{ needs.meta.outputs.app_version }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -115,8 +156,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          SHORT_SHA="${GITHUB_SHA::7}"
-          DEV_TAG="rs-dev-${SHORT_SHA}"
 
           # Build WebUI & pre-pull cached runtime base layer in background
           (
@@ -197,22 +236,26 @@ jobs:
           fi
 
           CACHE_TAG="${IMAGE}:rs-cache-${ARCH}"
-          DEV_ARCH_TAG="${IMAGE}:${DEV_TAG}-${ARCH}"
+          ARCH_TAG="${IMAGE}:${APP_VERSION}-${ARCH}"
           DOCKER_BUILDKIT=1 docker build \
             --target prebuilt \
             --build-arg BUILDKIT_INLINE_CACHE=1 \
             --cache-from "${CACHE_TAG}" \
-            -t "${DEV_ARCH_TAG}" \
+            -t "${ARCH_TAG}" \
             -t "${CACHE_TAG}" \
             -f "$CTX/Dockerfile" \
             "$CTX"
-          docker push "${DEV_ARCH_TAG}"
+          docker push "${ARCH_TAG}"
           docker push "${CACHE_TAG}"
 
   publish:
-    name: Publish multi-arch rs-dev manifest
-    needs: [verify, build]
+    name: Publish multi-arch manifest and release
+    needs: [meta, verify, build]
     runs-on: ubuntu-24.04
+    env:
+      APP_VERSION: ${{ needs.meta.outputs.app_version }}
+      CHANNEL: ${{ needs.meta.outputs.channel }}
+      IS_TAGGED: ${{ needs.meta.outputs.is_tagged }}
     steps:
       - name: Login to DockerHub
         uses: docker/login-action@v4
@@ -221,23 +264,89 @@ jobs:
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Promote verified images and combine multi-arch manifest
+        id: manifest
         shell: bash
         run: |
           set -euo pipefail
-          DEV_TAG="rs-dev-${GITHUB_SHA::7}"
-          docker buildx imagetools create \
-            -t "$IMAGE:rs-dev-amd64" \
-            "$IMAGE:$DEV_TAG-amd64" &
-          P1=$!
-          docker buildx imagetools create \
-            -t "$IMAGE:rs-dev-arm64" \
-            "$IMAGE:$DEV_TAG-arm64" &
-          P2=$!
-          docker buildx imagetools create \
-            -t "$IMAGE:$DEV_TAG" \
-            -t "$IMAGE:rs-dev" \
-            "$IMAGE:$DEV_TAG-amd64" \
-            "$IMAGE:$DEV_TAG-arm64" &
-          P3=$!
-          wait "$P1" "$P2" "$P3"
-          docker buildx imagetools inspect "$IMAGE:rs-dev"
+          AMD64_SRC="$IMAGE:$APP_VERSION-amd64"
+          ARM64_SRC="$IMAGE:$APP_VERSION-arm64"
+
+          if [[ "$IS_TAGGED" == "true" && "$CHANNEL" == "stable" ]]; then
+            docker buildx imagetools create -t "$IMAGE:rs-v6-amd64" "$AMD64_SRC" &
+            P1=$!
+            docker buildx imagetools create -t "$IMAGE:rs-v6-arm64" "$ARM64_SRC" &
+            P2=$!
+            docker buildx imagetools create \
+              -t "$IMAGE:$APP_VERSION" \
+              -t "$IMAGE:rs-v6" \
+              -t "$IMAGE:rs-latest" \
+              "$AMD64_SRC" "$ARM64_SRC" &
+            P3=$!
+            wait "$P1" "$P2" "$P3"
+          else
+            docker buildx imagetools create \
+              -t "$IMAGE:rs-dev-amd64" \
+              -t "$IMAGE:rs-v6-dev-amd64" \
+              "$AMD64_SRC" &
+            P1=$!
+            docker buildx imagetools create \
+              -t "$IMAGE:rs-dev-arm64" \
+              -t "$IMAGE:rs-v6-dev-arm64" \
+              "$ARM64_SRC" &
+            P2=$!
+            docker buildx imagetools create \
+              -t "$IMAGE:$APP_VERSION" \
+              -t "$IMAGE:rs-v6-dev" \
+              -t "$IMAGE:rs-dev" \
+              "$AMD64_SRC" "$ARM64_SRC" &
+            P3=$!
+            wait "$P1" "$P2" "$P3"
+          fi
+
+          INSPECT_OUT="$(docker buildx imagetools inspect "$IMAGE:$APP_VERSION")"
+          echo "$INSPECT_OUT"
+          DIGEST="$(echo "$INSPECT_OUT" | awk '/^Digest:/{print $2; exit}')"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release for tagged build
+        if: needs.meta.outputs.is_tagged == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$CHANNEL" == "stable" ]]; then
+            DOCKER_TAGS="\`$IMAGE:$APP_VERSION\`, \`$IMAGE:rs-v6\`, \`$IMAGE:rs-latest\`"
+            EXTRA_FLAGS=(--latest=false)
+          else
+            DOCKER_TAGS="\`$IMAGE:$APP_VERSION\`, \`$IMAGE:rs-v6-dev\`, \`$IMAGE:rs-dev\`"
+            EXTRA_FLAGS=(--prerelease)
+          fi
+
+          BODY=$(cat <<EOF
+          ### Docker Images (\`linux/amd64\` & \`linux/arm64\`)
+
+          - Tags: ${DOCKER_TAGS}
+          - Digest: \`${IMAGE}@${DIGEST}\`
+
+          \`\`\`bash
+          docker pull ${IMAGE}:${APP_VERSION}
+          \`\`\`
+          EOF
+          )
+
+          if gh release view "$APP_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$APP_VERSION" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$APP_VERSION" \
+              --notes "$BODY" \
+              "${EXTRA_FLAGS[@]}"
+          else
+            gh release create "$APP_VERSION" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$APP_VERSION" \
+              --generate-notes \
+              --notes "$BODY" \
+              "${EXTRA_FLAGS[@]}"
+          fi
