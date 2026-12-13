@@ -580,6 +580,7 @@ impl Bridge {
                     InlineButton::callback("0", "num-0"),
                     InlineButton::callback("✅ 提交", "num-#").with_style("primary"),
                 ],
+                vec![prompt_cancel_button(en)],
             ],
         };
         (html, kb)
@@ -648,7 +649,14 @@ impl Bridge {
         };
         let sent_id = self
             .tg
-            .send_message(chat_id, prompt_text, &SendOptions::default())
+            .send_message(
+                chat_id,
+                prompt_text,
+                &SendOptions {
+                    reply_markup: Some(prompt_cancel_markup(en)),
+                    ..Default::default()
+                },
+            )
             .await
             .ok()
             .map(|m| m.message_id);
@@ -781,11 +789,21 @@ impl Bridge {
                             .tg
                             .send_message(
                                 msg.chat.id,
-                                &format!(
-                                    "发送验证码失败：{}，请重新输入手机号（带国家区号）或发送 /cancel 取消。",
-                                    escape_html(&e.to_string())
-                                ),
-                                &SendOptions::default(),
+                                &if en {
+                                    format!(
+                                        "Failed to send verification code: {}. Please re-enter your phone number (with country code).",
+                                        escape_html(&e.to_string())
+                                    )
+                                } else {
+                                    format!(
+                                        "发送验证码失败：{}，请重新输入手机号（带国家区号）。",
+                                        escape_html(&e.to_string())
+                                    )
+                                },
+                                &SendOptions {
+                                    reply_markup: Some(prompt_cancel_markup(en)),
+                                    ..Default::default()
+                                },
                             )
                             .await
                             .ok()
@@ -820,11 +838,21 @@ impl Bridge {
                             .tg
                             .send_message(
                                 msg.chat.id,
-                                &format!(
-                                    "两步验证失败：{}，请重新输入你的二步验证密码（发送 /cancel 取消）：",
-                                    escape_html(&e.to_string())
-                                ),
-                                &SendOptions::default(),
+                                &if en {
+                                    format!(
+                                        "Two-step verification failed: {}. Please re-enter your password:",
+                                        escape_html(&e.to_string())
+                                    )
+                                } else {
+                                    format!(
+                                        "两步验证失败：{}，请重新输入你的二步验证密码：",
+                                        escape_html(&e.to_string())
+                                    )
+                                },
+                                &SendOptions {
+                                    reply_markup: Some(prompt_cancel_markup(en)),
+                                    ..Default::default()
+                                },
                             )
                             .await
                             .ok()
@@ -949,7 +977,14 @@ impl Bridge {
                 };
                 let sent_id = self
                     .tg
-                    .send_message(m.chat.id, &prompt, &SendOptions::default())
+                    .send_message(
+                        m.chat.id,
+                        &prompt,
+                        &SendOptions {
+                            reply_markup: Some(prompt_cancel_markup(en)),
+                            ..Default::default()
+                        },
+                    )
                     .await
                     .ok()
                     .map(|x| x.message_id);

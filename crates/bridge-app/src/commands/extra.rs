@@ -273,7 +273,7 @@ impl Picker {
                 );
                 let selected_line = if !chosen_names.is_empty() {
                     format!(
-                        "\n已选 {} 人：<b>{}</b>\n直接发消息即可发出，或点下方按钮继续（发送 /cancel 取消）。",
+                        "\n已选 {} 人：<b>{}</b>\n直接发消息即可发出，或点下方按钮继续。",
                         chosen_names.len(),
                         escape_html(&chosen_names.join("、"))
                     )

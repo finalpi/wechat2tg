@@ -705,7 +705,7 @@ impl Bridge {
                 },
             );
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
-            let html = "<b>添加黑名单</b>\n\n可直接发送要拉黑的<b>群名 / 好友昵称 / 备注 / 微信 ID</b>，或点击下方按分类浏览通讯录（发送 <code>/cancel</code> 取消）：";
+            let html = "<b>添加黑名单</b>\n\n可直接发送要拉黑的<b>群名 / 好友昵称 / 备注 / 微信 ID</b>，或点击下方按分类浏览通讯录：";
             let kb = InlineKeyboardMarkup {
                 rows: vec![
                     vec![
@@ -713,7 +713,7 @@ impl Bridge {
                         InlineButton::callback("👤 浏览好友", "bl:ab:contact:0"),
                         InlineButton::callback("📰 浏览公众号", "bl:ab:official:0"),
                     ],
-                    vec![InlineButton::callback("‹ 返回列表", "bl:list")],
+                    vec![InlineButton::callback("❌ 取消", "bl:list").with_style("danger")],
                 ],
             };
             let compat = self.is_compat_mode(m.chat.id).await;
@@ -1153,14 +1153,13 @@ impl Bridge {
                 .map(escape_html)
                 .unwrap_or_else(|| "无".to_string());
             let html = format!(
-                "<b>编辑屏蔽备注</b> · {}\n当前备注：{}\n\n请直接发送新的屏蔽备注（发送 <code>-</code> 可清空备注，发送 <code>/cancel</code> 取消）：",
+                "<b>编辑屏蔽备注</b> · {}\n当前备注：{}\n\n请直接发送新的屏蔽备注（发送 <code>-</code> 可清空备注）：",
                 escape_html(display_name),
                 cur_note
             );
-            let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
-                "取消",
-                format!("bl:v:{tok}"),
-            )]);
+            let kb = InlineKeyboardMarkup::single_row(vec![
+                InlineButton::callback("❌ 取消", format!("bl:v:{tok}")).with_style("danger"),
+            ]);
             let compat = self.is_compat_mode(m.chat.id).await;
             let _ = self
                 .tg
@@ -1219,14 +1218,13 @@ impl Bridge {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&wxid);
             let html = format!(
-                "<b>编辑显示名称</b> · <code>{}</code>\n当前名称：{}\n\n请直接发送新的显示名称（发送 <code>/cancel</code> 取消）：",
+                "<b>编辑显示名称</b> · <code>{}</code>\n当前名称：{}\n\n请直接发送新的显示名称：",
                 escape_html(&wxid),
                 escape_html(cur_name)
             );
-            let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
-                "取消",
-                format!("bl:v:{tok}"),
-            )]);
+            let kb = InlineKeyboardMarkup::single_row(vec![
+                InlineButton::callback("❌ 取消", format!("bl:v:{tok}")).with_style("danger"),
+            ]);
             let compat = self.is_compat_mode(m.chat.id).await;
             let _ = self
                 .tg
@@ -1272,10 +1270,9 @@ impl Bridge {
             );
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             let html = "<b>搜索黑名单</b>\n\n请直接发送关键词（支持按名称、微信 ID 或备注搜索；发送 <code>-</code> 清空）：";
-            let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
-                "取消",
-                "bl:list",
-            )]);
+            let kb = InlineKeyboardMarkup::single_row(vec![
+                InlineButton::callback("❌ 取消", "bl:list").with_style("danger"),
+            ]);
             let compat = self.compatible_display(m.chat.id).await || !self.cfg.rich_messages_enabled;
             let _ = self
                 .tg

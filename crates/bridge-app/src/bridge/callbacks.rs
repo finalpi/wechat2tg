@@ -31,6 +31,100 @@ impl Bridge {
             return;
         }
         let msg = cb.message.as_ref();
+        if data == "pc:cancel" {
+            let en = self.runtime_cfg.read().await.language.starts_with("en");
+            let Some(m) = msg else {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some(if en { "Cancelled" } else { "已取消" }), false)
+                    .await;
+                return;
+            };
+            let scope = (m.chat.id, m.message_thread_id);
+            let (removed_auth, removed_at, removed_cmd, removed_prompt) = {
+                let mut g = self.interactions.lock().await;
+                let auth = if m.chat.kind == "private" && m.chat.id == self.owner_id() {
+                    g.tg_auth_state.take()
+                } else {
+                    None
+                };
+                let pending_at = g.pending_mentions.remove(&scope);
+                let cmd_prompt = g.command_prompts.remove(&scope);
+                g.command_cards.retain(|_, card| !card.is_scope(scope));
+                let text_prompt = g.take_pending_prompt(&scope);
+                (auth, pending_at, cmd_prompt, text_prompt)
+            };
+            if let Some(ref at) = removed_at
+                && let Some(ref panel_ref) = at.panel_ref
+            {
+                let _ = self.tg.delete_card_by_ref(panel_ref).await;
+            }
+            if let Some(ref cp) = removed_cmd
+                && let Some(ref panel_ref) = cp.panel_ref
+            {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some(if en { "Cancelled" } else { "已取消" }), false)
+                    .await;
+                self.show_group_panel_card_ref(
+                    m.chat.id,
+                    m.message_thread_id,
+                    Some(panel_ref),
+                    None,
+                )
+                .await;
+                return;
+            }
+            if let Some(
+                PendingTextPrompt::BlacklistAdd { panel_msg_id }
+                | PendingTextPrompt::BlacklistSearch { panel_msg_id }
+                | PendingTextPrompt::BlacklistEditNote { panel_msg_id, .. }
+                | PendingTextPrompt::BlacklistEditName { panel_msg_id, .. },
+            ) = removed_prompt
+            {
+                let _ = self
+                    .tg
+                    .answer_callback_query(&cb.id, Some(if en { "Cancelled" } else { "已取消" }), false)
+                    .await;
+                self.show_blacklist_card(
+                    m.chat.id,
+                    m.message_thread_id,
+                    panel_msg_id.or(Some(m.message_id)),
+                )
+                .await;
+                return;
+            }
+            let status_text = if removed_auth.is_some() {
+                if en { "Telegram login cancelled." } else { "已取消 Telegram 登录。" }
+            } else if removed_at.is_some() {
+                if en { "Cancelled @ mention." } else { "已取消 @ 群成员。" }
+            } else if matches!(removed_prompt, Some(PendingTextPrompt::SolitaireJoinCustom { .. })) {
+                if en { "Solitaire entry cancelled." } else { "已取消接龙输入。" }
+            } else if let Some(cp) = removed_cmd {
+                match cp.command.as_str() {
+                    "/remark" => if en { "Remark edit cancelled." } else { "已取消修改备注。" },
+                    "/nick" => if en { "Nickname edit cancelled." } else { "已取消修改群内昵称。" },
+                    "/announce" => if en { "Announcement edit cancelled." } else { "已取消修改群公告。" },
+                    "/rename" => if en { "Group rename cancelled." } else { "已取消修改群名。" },
+                    "/follow" => if en { "Official follow cancelled." } else { "已取消扫码关注。" },
+                    _ => if en { "Cancelled." } else { "已取消当前操作。" },
+                }
+            } else if en {
+                "Cancelled."
+            } else {
+                "已取消当前操作。"
+            };
+            let fallback_html = format!("<i>{}</i>", escape_html(status_text));
+            let _ = self
+                .tg
+                .dismiss_rich_card(m, Some(cb.from.id), Some(&fallback_html))
+                .await;
+            let _ = self
+                .tg
+                .answer_callback_query(&cb.id, Some(status_text), false)
+                .await;
+            return;
+        }
         if data == "gm:cancel" {
             if let Some(m) = msg {
                 let mut inter = self.interactions.lock().await;
@@ -2756,12 +2850,13 @@ impl Bridge {
                 .send_message(
                     m.chat.id,
                     &format!(
-                        "请直接发送给 <b>{}</b> 设置的新备注（发送 <code>-</code> 清空备注，发送 <code>/cancel</code> 取消）。",
+                        "请直接发送给 <b>{}</b> 设置的新备注（发送 <code>-</code> 清空备注）。",
                         escape_html(&display)
                     ),
                     &SendOptions {
                         topic_id: m.message_thread_id,
                         reply_to_message_id: Some(m.message_id),
+                        reply_markup: Some(prompt_cancel_markup(false)),
                         ..Default::default()
                     },
                 )
@@ -3379,7 +3474,7 @@ impl Bridge {
                         &SendOptions {
                             topic_id: m.message_thread_id,
                             reply_to_message_id: Some(m.message_id),
-                            force_reply: true,
+                            reply_markup: Some(prompt_cancel_markup(en)),
                             ..Default::default()
                         },
                     )
@@ -3687,10 +3782,10 @@ impl Bridge {
                 if binding.is_room { "群" } else { "好友" },
                 escape_html(&target_label)
             );
-            let kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
-                "❌ 取消并返回",
-                format!("gm:cancel:{token}"),
-            )]);
+            let kb = InlineKeyboardMarkup::single_row(vec![
+                InlineButton::callback("❌ 取消并返回", format!("gm:cancel:{token}"))
+                    .with_style("danger"),
+            ]);
             let compat =
                 self.compatible_display(m.chat.id).await || !self.cfg.rich_messages_enabled;
             let _ = self

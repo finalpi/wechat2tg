@@ -610,3 +610,14 @@ pub(super) async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: us
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Unified red inline cancel button (`pc:cancel`) for all interactive text/login prompts.
+pub(crate) fn prompt_cancel_button(en: bool) -> InlineButton {
+    InlineButton::callback(if en { "❌ Cancel" } else { "❌ 取消" }, "pc:cancel")
+        .with_style("danger")
+}
+
+/// Single-row inline keyboard containing the unified cancel button (`pc:cancel`).
+pub(crate) fn prompt_cancel_markup(en: bool) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::single_row(vec![prompt_cancel_button(en)])
+}
+

@@ -1011,7 +1011,7 @@ impl Bridge {
                             &SendOptions {
                                 topic_id: msg.message_thread_id,
                                 reply_to_message_id: Some(msg.message_id),
-                                force_reply: true,
+                                reply_markup: Some(prompt_cancel_markup(en)),
                                 ..Default::default()
                             },
                         )

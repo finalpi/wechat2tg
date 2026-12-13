@@ -83,10 +83,8 @@ impl Bridge {
                         bail!("仅群主或群管理员可以修改群公告。");
                     }
                     self.prompt_for(msg, cmd, &account, binding).await;
-                    let html = "<b>📢 修改群公告</b>\n\n请直接回复新群公告内容（发送 <code>-</code> 清空，发送 <code>/cancel</code> 取消）：";
-                    let kb = InlineKeyboardMarkup::single_row(vec![
-                        InlineButton::callback("❌ 取消", "gm:cancel"),
-                    ]);
+                    let html = "<b>📢 修改群公告</b>\n\n请直接回复新群公告内容（发送 <code>-</code> 清空）：";
+                    let kb = crate::bridge::prompt_cancel_markup(false);
                     let compat = self.is_compat_mode(msg.chat.id).await;
                     let _ = self
                         .tg
@@ -274,18 +272,21 @@ impl Bridge {
                     }
                     let prompt = if cmd == "/nick" {
                         format!(
-                            "请直接发送你在群 <b>{}</b> 内的新昵称（发送 <code>-</code> 清空自定义昵称，发送 <code>/cancel</code> 取消）。",
+                            "请直接发送你在群 <b>{}</b> 内的新昵称（发送 <code>-</code> 清空自定义昵称）。",
                             escape_html(&target_name)
                         )
                     } else if target.ends_with("@chatroom") {
-                        "请直接发送新的群备注（发送 <code>-</code> 清空，仅自己可见，发送 <code>/cancel</code> 取消）。".to_string()
+                        "请直接发送新的群备注（发送 <code>-</code> 清空，仅自己可见）。".to_string()
                     } else {
                         format!(
-                            "请直接发送给 <b>{}</b> 设置的新备注（发送 <code>-</code> 清空备注，发送 <code>/cancel</code> 取消）。",
+                            "请直接发送给 <b>{}</b> 设置的新备注（发送 <code>-</code> 清空备注）。",
                             escape_html(&target_name)
                         )
                     };
-                    return Ok(Some(prompt));
+                    let mut opts = reply_opts(msg);
+                    opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(false));
+                    let _ = self.tg.send_message(msg.chat.id, &prompt, &opts).await;
+                    return Ok(None);
                 }
                 ensure!(!input.is_empty(), "请输入要修改的内容");
                 let value = if input == "-" || input.eq_ignore_ascii_case("clear") {
@@ -392,24 +393,48 @@ impl Bridge {
                                     // Keep pending /follow prompt alive on non-URL text (`v6` parity).
                                     self.prompt_for(msg, cmd, &account, binding.clone()).await;
                                 }
-                                return Ok(Some(
-                                    "请发送公众号二维码图片或有效的二维码链接（支持 http/https/weixin://，发送 /cancel 取消）。".into(),
-                                ));
+                                let mut opts = reply_opts(msg);
+                                opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(false));
+                                let _ = self
+                                    .tg
+                                    .send_message(
+                                        msg.chat.id,
+                                        "请发送公众号二维码图片或有效的二维码链接（支持 http/https/weixin://）。",
+                                        &opts,
+                                    )
+                                    .await;
+                                return Ok(None);
                             }
                             t.to_owned()
                         } else {
                             if prompted {
                                 self.prompt_for(msg, cmd, &account, binding.clone()).await;
                             }
-                            return Ok(Some(
-                                "请发送公众号二维码图片（image/*）或二维码链接（发送 /cancel 取消）。".into(),
-                            ));
+                            let mut opts = reply_opts(msg);
+                            opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(false));
+                            let _ = self
+                                .tg
+                                .send_message(
+                                    msg.chat.id,
+                                    "请发送公众号二维码图片（image/*）或二维码链接。",
+                                    &opts,
+                                )
+                                .await;
+                            return Ok(None);
                         }
                     } else {
                         self.prompt_for(msg, cmd, &account, binding).await;
-                        return Ok(Some(
-                            "请直接发送公众号二维码图片或二维码链接（支持截图，发送 /cancel 取消）。\n也可以回复已有二维码图片并发送 /follow，或直接发送 <code>/follow 二维码链接</code>。".into(),
-                        ));
+                        let mut opts = reply_opts(msg);
+                        opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(false));
+                        let _ = self
+                            .tg
+                            .send_message(
+                                msg.chat.id,
+                                "请直接发送公众号二维码图片或二维码链接（支持截图）。\n也可以回复已有二维码图片并发送 /follow，或直接发送 <code>/follow 二维码链接</code>。",
+                                &opts,
+                            )
+                            .await;
+                        return Ok(None);
                     }
                 } else {
                     arg.to_string()

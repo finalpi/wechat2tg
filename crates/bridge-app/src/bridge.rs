@@ -51,7 +51,7 @@ use automation_exec::*;
 use helpers::*;
 pub(crate) use helpers::{
     MentionDisambigError, is_definite_wechat_send_rejection, is_likely_raw_wxid,
-    resolve_direct_room_mentions_from,
+    prompt_cancel_button, prompt_cancel_markup, resolve_direct_room_mentions_from,
 };
 
 const MAX_RECENT_IDS: usize = 8192;
