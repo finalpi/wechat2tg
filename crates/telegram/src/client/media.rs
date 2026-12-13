@@ -332,6 +332,44 @@ impl TelegramClient {
         self.post_multipart("editMessageMedia", form).await
     }
 
+    /// Edits an existing Telegram photo/video/animation in-place by its `file_id`,
+    /// applying native `has_spoiler: true` and an updated HTML caption (zero re-upload).
+    pub async fn edit_message_media_spoiler(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        media_kind: &str,
+        file_id: &str,
+        caption_html: &str,
+        opts: &SendOptions,
+    ) -> Result<Value, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let mut media = json!({
+            "type": media_kind,
+            "media": file_id,
+            "has_spoiler": true,
+            "caption": format_outgoing_text(caption_html, opts.raw_wechat_content),
+            "parse_mode": "HTML",
+            "show_caption_above_media": true,
+        });
+        if media_kind == "video" {
+            media["supports_streaming"] = json!(true);
+        }
+        let mut body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "media": media,
+        });
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
+        {
+            body["reply_markup"] = markup;
+        }
+        self.post_json("editMessageMedia", &body).await
+    }
+
     pub async fn get_file(&self, file_id: &str) -> Result<TgFile, TelegramError> {
         self.post_json("getFile", &json!({ "file_id": file_id }))
             .await

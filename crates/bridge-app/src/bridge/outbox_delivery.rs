@@ -1,6 +1,109 @@
 use super::*;
 
+const MAX_RECALL_MEDIA_CACHE: usize = 1000;
+
+struct InFlightDeliveryGuard {
+    map: InFlightDeliveryMap,
+    key: (String, String),
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InFlightDeliveryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock()
+            && guard
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.notify))
+        {
+            guard.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+fn extract_tg_spoiler_media(msg: &telegram::TgMessage) -> Option<(&'static str, String)> {
+    if let Some(best) = msg.photo.as_deref().and_then(|p| p.last())
+        && !best.file_id.is_empty()
+    {
+        return Some(("photo", best.file_id.clone()));
+    }
+    if let Some(video) = msg.video.as_ref()
+        && !video.file_id.is_empty()
+    {
+        return Some(("video", video.file_id.clone()));
+    }
+    if let Some(anim) = msg.animation.as_ref()
+        && !anim.file_id.is_empty()
+    {
+        return Some(("animation", anim.file_id.clone()));
+    }
+    None
+}
+
 impl Bridge {
+    fn track_in_flight_delivery(&self, item: &OutboxItem) -> Option<InFlightDeliveryGuard> {
+        if item.dedup_key.starts_with("recall:")
+            || item.wx_msg_id.is_empty()
+            || item.wx_msg_id == "0"
+        {
+            return None;
+        }
+        let key = (item.wx_conversation_id.clone(), item.wx_msg_id.clone());
+        let notify = Arc::new(tokio::sync::Notify::new());
+        if let Ok(mut guard) = self.in_flight_wx_deliveries.lock() {
+            guard.insert(key.clone(), Arc::clone(&notify));
+        }
+        Some(InFlightDeliveryGuard {
+            map: Arc::clone(&self.in_flight_wx_deliveries),
+            key,
+            notify,
+        })
+    }
+
+    async fn wait_in_flight_delivery(&self, wx_conv_id: &str, wx_msg_id: &str) {
+        if wx_conv_id.is_empty() || wx_msg_id.is_empty() || wx_msg_id == "0" {
+            return;
+        }
+        let notified = {
+            let Ok(guard) = self.in_flight_wx_deliveries.lock() else {
+                return;
+            };
+            guard
+                .get(&(wx_conv_id.to_string(), wx_msg_id.to_string()))
+                .map(|n| Arc::clone(n).notified_owned())
+        };
+        if let Some(fut) = notified {
+            let _ = tokio::time::timeout(Duration::from_secs(15), fut).await;
+        }
+    }
+
+    fn remember_recall_media(&self, chat_id: i64, msg: &telegram::TgMessage) {
+        if msg.message_id <= 0 {
+            return;
+        }
+        let Some((kind, file_id)) = extract_tg_spoiler_media(msg) else {
+            return;
+        };
+        let Ok(mut cache) = self.recall_media_cache.lock() else {
+            return;
+        };
+        let key = (chat_id, msg.message_id);
+        cache.retain(|(k, _)| *k != key);
+        if cache.len() >= MAX_RECALL_MEDIA_CACHE {
+            cache.pop_front();
+        }
+        cache.push_back((key, (kind.to_string(), file_id)));
+    }
+
+    fn lookup_recall_media(&self, chat_id: i64, msg_id: i64) -> Option<(String, String)> {
+        let cache = self.recall_media_cache.lock().ok()?;
+        cache
+            .iter()
+            .rev()
+            .find(|((c, m), _)| *c == chat_id && *m == msg_id)
+            .map(|(_, v)| v.clone())
+    }
+
     /// Processes due outbox items with persistent retry & backoff.
     pub async fn drain_outbox_once(self: &Arc<Self>, pool: &mut tokio::task::JoinSet<()>) {
         while let Some(result) = pool.try_join_next() {
@@ -252,6 +355,7 @@ impl Bridge {
     }
 
     pub(super) async fn send_claimed(&self, mut item: OutboxItem) {
+        let _in_flight = self.track_in_flight_delivery(&item);
         let mut outcome = self.deliver_outbox_item(&item).await;
         // If another concurrent item just rebuilt a dead topic/binding, follow the new enabled route once
         // (never rewrite original-route `recall:` items).
@@ -1591,6 +1695,12 @@ impl Bridge {
                 is_room,
                 en,
             } => {
+                // If the original message's upload was already in-flight when recall arrived
+                // (e.g. a photo recalled within 2 seconds), wait briefly for it to finish
+                // saving its `message_links` + `recall_media_cache` before deciding.
+                self.wait_in_flight_delivery(&item.wx_conversation_id, &target_wx_msg_id)
+                    .await;
+
                 let mut target_chat = item.tg_chat_id;
                 let mut target_topic = item.tg_topic_id;
                 let mut target_mid = item.reply_to_tg_msg_id;
@@ -1621,8 +1731,9 @@ impl Bridge {
                     && let Some(ref orig) = orig_row
                 {
                     let orig_type = orig.msg_type.as_deref().unwrap_or("text");
-                    let is_uneditable_kind =
-                        matches!(orig_type, "emoji" | "sticker" | "location" | "chat_histroy");
+                    let cached_spoiler_media = self.lookup_recall_media(target_chat, mid);
+                    let is_uneditable_kind = cached_spoiler_media.is_none()
+                        && matches!(orig_type, "emoji" | "sticker" | "location");
                     if !is_uneditable_kind {
                         let sender_name = orig
                             .sender_name
@@ -1630,32 +1741,58 @@ impl Bridge {
                             .map(str::trim)
                             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("undefined"));
                         let body_text = extract_recall_original_text(orig);
-                        let prefer_caption = matches!(
-                            orig_type,
-                            "image" | "video" | "voice" | "audio"
-                        );
                         let edit_opts = SendOptions {
                             topic_id: target_topic,
                             disable_link_preview: Some(true),
                             reply_markup: None,
                             ..Default::default()
                         };
-                        if prefer_caption {
-                            let cap_html = format_recall_spoiler_html(
-                                is_room,
-                                sender_name,
-                                &body_text,
-                                en,
-                                750,
-                            );
-                            if self
+                        let cap_html = format_recall_spoiler_html(
+                            is_room,
+                            sender_name,
+                            &body_text,
+                            en,
+                            750,
+                        );
+                        if let Some((media_kind, file_id)) = cached_spoiler_media {
+                            // Apply native Telegram media spoiler blur (`has_spoiler: true`) +
+                            // unified recall caption in-place for photos, videos, and GIFs.
+                            edited_ok = self
                                 .tg
-                                .edit_message_caption(target_chat, mid, &cap_html, &edit_opts)
+                                .edit_message_media_spoiler(
+                                    target_chat,
+                                    mid,
+                                    &media_kind,
+                                    &file_id,
+                                    &cap_html,
+                                    &edit_opts,
+                                )
                                 .await
                                 .is_ok()
-                            {
-                                edited_ok = true;
-                            } else {
+                                || self
+                                    .tg
+                                    .edit_message_caption_with_pos(
+                                        target_chat,
+                                        mid,
+                                        &cap_html,
+                                        &edit_opts,
+                                        true,
+                                    )
+                                    .await
+                                    .is_ok();
+                        } else if matches!(orig_type, "image" | "video" | "animation") {
+                            let caption_ok = self
+                                .tg
+                                .edit_message_caption_with_pos(
+                                    target_chat,
+                                    mid,
+                                    &cap_html,
+                                    &edit_opts,
+                                    true,
+                                )
+                                .await
+                                .is_ok();
+                            edited_ok = caption_ok || {
                                 let text_html = format_recall_spoiler_html(
                                     is_room,
                                     sender_name,
@@ -1663,15 +1800,36 @@ impl Bridge {
                                     en,
                                     3400,
                                 );
-                                if self
-                                    .tg
+                                self.tg
                                     .edit_message_text(target_chat, mid, &text_html, &edit_opts)
                                     .await
                                     .is_ok()
-                                {
-                                    edited_ok = true;
-                                }
-                            }
+                            };
+                        } else if matches!(orig_type, "voice" | "audio" | "file" | "document") {
+                            let caption_ok = self
+                                .tg
+                                .edit_message_caption_with_pos(
+                                    target_chat,
+                                    mid,
+                                    &cap_html,
+                                    &edit_opts,
+                                    false,
+                                )
+                                .await
+                                .is_ok();
+                            edited_ok = caption_ok || {
+                                let text_html = format_recall_spoiler_html(
+                                    is_room,
+                                    sender_name,
+                                    &body_text,
+                                    en,
+                                    3400,
+                                );
+                                self.tg
+                                    .edit_message_text(target_chat, mid, &text_html, &edit_opts)
+                                    .await
+                                    .is_ok()
+                            };
                         } else {
                             let text_html = format_recall_spoiler_html(
                                 is_room,
@@ -1680,30 +1838,22 @@ impl Bridge {
                                 en,
                                 3400,
                             );
-                            if self
+                            edited_ok = self
                                 .tg
                                 .edit_message_text(target_chat, mid, &text_html, &edit_opts)
                                 .await
                                 .is_ok()
-                            {
-                                edited_ok = true;
-                            } else {
-                                let cap_html = format_recall_spoiler_html(
-                                    is_room,
-                                    sender_name,
-                                    &body_text,
-                                    en,
-                                    750,
-                                );
-                                if self
+                                || self
                                     .tg
-                                    .edit_message_caption(target_chat, mid, &cap_html, &edit_opts)
+                                    .edit_message_caption_with_pos(
+                                        target_chat,
+                                        mid,
+                                        &cap_html,
+                                        &edit_opts,
+                                        false,
+                                    )
                                     .await
-                                    .is_ok()
-                                {
-                                    edited_ok = true;
-                                }
-                            }
+                                    .is_ok();
                         }
                     }
                 }
@@ -1743,6 +1893,9 @@ impl Bridge {
             ));
         }
         self.remember_sticker(&sent).await;
+        if !in_place_recall_edited {
+            self.remember_recall_media(expected_chat_id, &sent);
+        }
         if sent
             .entities
             .iter()
@@ -1963,7 +2116,12 @@ fn extract_recall_original_text(orig: &bridge_core::InboxMessage) -> String {
     if let Some(raw_details) = orig.details.as_deref()
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_details)
     {
-        for ptr in ["/title", "/redPacket/title", "/videoAccount/description"] {
+        for ptr in [
+            "/title",
+            "/fileName",
+            "/redPacket/title",
+            "/videoAccount/description",
+        ] {
             if let Some(t) = v.pointer(ptr).and_then(|s| s.as_str()).map(str::trim)
                 && !t.is_empty()
             {
@@ -1990,7 +2148,7 @@ fn format_recall_spoiler_html(
             escape_html(name)
         )
     } else {
-        format!("<i>↩ {tag}</i>")
+        format!("<i>↶ {tag}</i>")
     };
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -2009,9 +2167,9 @@ fn format_recall_spoiler_html(
 fn format_recall_fallback_html(has_reply_target: bool, fallback_text: &str, en: bool) -> String {
     if has_reply_target {
         if en {
-            "<i>↩ Recalled this message</i>".to_string()
+            "<i>↶ Recalled this message</i>".to_string()
         } else {
-            "<i>↩ 已撤回该消息</i>".to_string()
+            "<i>↶ 已撤回该消息</i>".to_string()
         }
     } else {
         let cleaned = fallback_text.trim().replace('"', "");
@@ -2024,7 +2182,7 @@ fn format_recall_fallback_html(has_reply_target: bool, fallback_text: &str, en: 
         } else {
             cleaned.as_str()
         };
-        format!("<i>↩ {}</i>", escape_html(text))
+        format!("<i>↶ {}</i>", escape_html(text))
     }
 }
 
@@ -2040,7 +2198,7 @@ mod recall_tests {
             "<a href=\"https://wx.invalid\">Alice</a>  <i>· 已撤回</i>\n<tg-spoiler>hello &lt;world&gt;</tg-spoiler>"
         );
         let dm_html = format_recall_spoiler_html(false, Some("Alice"), "hello", false, 3400);
-        assert_eq!(dm_html, "<i>↩ 已撤回</i>\n<tg-spoiler>hello</tg-spoiler>");
+        assert_eq!(dm_html, "<i>↶ 已撤回</i>\n<tg-spoiler>hello</tg-spoiler>");
         let media_only = format_recall_spoiler_html(true, Some("Alice"), "", false, 750);
         assert_eq!(
             media_only,
@@ -2052,12 +2210,63 @@ mod recall_tests {
     fn recall_fallback_html_is_compact_and_strips_quotes() {
         assert_eq!(
             format_recall_fallback_html(true, "\"Alice\" 撤回了一条消息", false),
-            "<i>↩ 已撤回该消息</i>"
+            "<i>↶ 已撤回该消息</i>"
         );
         assert_eq!(
             format_recall_fallback_html(false, "\"Alice\" 撤回了一条消息", false),
-            "<i>↩ Alice 撤回了一条消息</i>"
+            "<i>↶ Alice 撤回了一条消息</i>"
         );
+    }
+
+    #[test]
+    fn extract_tg_spoiler_media_handles_photo_video_animation_and_ignores_sticker() {
+        let photo_msg: telegram::TgMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 10,
+            "date": 1700000000,
+            "chat": { "id": -100, "type": "group" },
+            "photo": [
+                { "file_id": "small_id", "width": 90, "height": 90 },
+                { "file_id": "large_id", "width": 800, "height": 600 }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_tg_spoiler_media(&photo_msg),
+            Some(("photo", "large_id".into()))
+        );
+
+        let video_msg: telegram::TgMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 11,
+            "date": 1700000000,
+            "chat": { "id": -100, "type": "group" },
+            "video": { "file_id": "vid_id", "width": 640, "height": 480, "duration": 5 }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_tg_spoiler_media(&video_msg),
+            Some(("video", "vid_id".into()))
+        );
+
+        let anim_msg: telegram::TgMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 12,
+            "date": 1700000000,
+            "chat": { "id": -100, "type": "group" },
+            "animation": { "file_id": "gif_id", "width": 200, "height": 200, "duration": 2 }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_tg_spoiler_media(&anim_msg),
+            Some(("animation", "gif_id".into()))
+        );
+
+        let sticker_msg: telegram::TgMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 13,
+            "date": 1700000000,
+            "chat": { "id": -100, "type": "group" },
+            "sticker": { "file_id": "stk_id", "width": 512, "height": 512 }
+        }))
+        .unwrap();
+        assert_eq!(extract_tg_spoiler_media(&sticker_msg), None);
     }
 }
 

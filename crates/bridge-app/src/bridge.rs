@@ -72,6 +72,10 @@ struct AccountClassifierState {
     completed: HashMap<String, (Option<i32>, i64)>,
 }
 
+pub(crate) type InFlightDeliveryMap =
+    Arc<std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Notify>>>>;
+pub(crate) type RecallMediaCache = std::sync::Mutex<VecDeque<((i64, i64), (String, String))>>;
+
 pub struct Bridge {
     pub cfg: AppConfig,
     pub store: Arc<dyn BridgeStore>,
@@ -106,6 +110,12 @@ pub struct Bridge {
     /// Per-conversation outbound echo barrier preventing WeChat self-echo arrival from
     /// racing ahead of `journal_telegram` receipt persistence (`v6` parity).
     outbound_send_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Active non-recall outbox deliveries keyed by `(wx_conversation_id, wx_msg_id)` so a
+    /// rapid `RecallEdit` waits for an already-started upload to persist its link & media ID.
+    pub(crate) in_flight_wx_deliveries: InFlightDeliveryMap,
+    /// Bounded cache of recent spoiler-capable Telegram media `(chat_id, msg_id) -> (kind, file_id)`
+    /// (`photo`/`video`/`animation`) so `RecallEdit` can apply native `has_spoiler: true` in-place.
+    pub(crate) recall_media_cache: RecallMediaCache,
 }
 
 fn auto_archived_state_path() -> std::path::PathBuf {
@@ -203,6 +213,8 @@ impl Bridge {
             recovery_lock: Mutex::new(()),
             recovery_backoff_until: std::sync::atomic::AtomicI64::new(0),
             outbound_send_locks: Mutex::new(HashMap::new()),
+            in_flight_wx_deliveries: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            recall_media_cache: std::sync::Mutex::new(VecDeque::new()),
         })
     }
 
