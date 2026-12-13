@@ -179,6 +179,27 @@ impl TelegramClient {
         })
     }
 
+    /// Creates a non-network disabled client for standalone WebUI/MCP mode (no `BOT_TOKEN`).
+    pub fn disabled() -> Self {
+        Self {
+            token: String::new(),
+            health: Default::default(),
+            api_base: "http://127.0.0.1:0".into(),
+            http: Client::new(),
+            chat_pace: Arc::new(Mutex::new(HashMap::new())),
+            rich_rejected: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            ephemeral_rejected: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            custom_emoji_rejected: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            custom_emoji_confirmed: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            supergroup_emoji_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            probe_receipts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.token.is_empty()
+    }
+
     pub fn is_custom_emoji_rejected(&self, chat_id: i64) -> bool {
         if let Ok(mut map) = self.custom_emoji_rejected.lock()
             && let Some(&at) = map.get(&chat_id)

@@ -318,6 +318,22 @@ impl UserMtprotoClient {
         }
     }
 
+    /// Returns the current interactive auth step (`"idle" | "awaiting_code" | "awaiting_password"`)
+    /// and optional 2FA password hint.
+    pub async fn pending_auth_info(&self) -> (&'static str, Option<String>) {
+        let guard = self.pending_auth.lock().await;
+        match &*guard {
+            PendingAuth::None => ("idle", None),
+            PendingAuth::AwaitingCode(_) => ("awaiting_code", None),
+            PendingAuth::AwaitingPassword(t) => ("awaiting_password", t.hint().map(ToString::to_string)),
+        }
+    }
+
+    /// Cancels any in-progress interactive login attempt.
+    pub async fn cancel_pending_auth(&self) {
+        *self.pending_auth.lock().await = PendingAuth::None;
+    }
+
     /// Signs out and clears the persisted User MTProto session.
     pub async fn sign_out(&self) -> Result<()> {
         self.store.set_kv("tg-user-signed-out", "1").await?;

@@ -47,7 +47,9 @@ impl WechatAutomationExecutor {
                 message: Box::new(msg_row),
             });
         }
-        if let Ok(Some(binding)) = self.store.get_binding_by_wxid(target_wxid).await
+        if self.tg.is_enabled()
+            && self.bot_id > 0
+            && let Ok(Some(binding)) = self.store.get_binding_by_wxid(target_wxid).await
             && binding.enabled
         {
             let payload = bridge_core::OutboxPayloadEnvelope {
@@ -86,6 +88,9 @@ impl WechatAutomationExecutor {
         text: &str,
     ) -> bridge_automation::ActionOutcome {
         use bridge_automation::ActionOutcome;
+        if !self.tg.is_enabled() || self.bot_id == 0 {
+            return ActionOutcome::Rejected("telegramOffline".into());
+        }
         let chat = group.parse::<i64>().unwrap_or_default();
         let thread = topic.and_then(|s| s.parse::<i64>().ok());
         if account != self.bot_id.to_string()

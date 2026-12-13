@@ -19,7 +19,9 @@ use async_trait::async_trait;
 use bridge::Bridge;
 use bridge_media::MediaConverter;
 use bridge_storage::BridgeStore;
-use bridge_webui::{TelegramBridgePort, TelegramBridgeStatus, WebUiState};
+use bridge_webui::{
+    TelegramAuthStatus, TelegramBridgePort, TelegramBridgeStatus, WebUiEvent, WebUiState,
+};
 use config::AppConfig;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,24 +32,62 @@ use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 use wechat_pad::{CallbackEvent, WechatPadClient, run_callback_server_with_active};
 
+#[derive(Default)]
+struct TelegramPortRuntime {
+    bot_connected: bool,
+    bot_id: Option<i64>,
+    bot_username: Option<String>,
+    bot_error: Option<String>,
+    mtproto_configured: bool,
+    bot_mtproto: Option<BotMtprotoClient>,
+    user_mtproto: Option<UserMtprotoClient>,
+}
+
 struct AttachedTelegramPort {
     tg: TelegramClient,
     store: Arc<dyn BridgeStore>,
     bot_token: String,
     tg_owner_id: i64,
-    bot_id: i64,
-    bot_username: Option<String>,
-    bot_mtproto: Option<BotMtprotoClient>,
-    user_mtproto: Option<UserMtprotoClient>,
+    runtime: Arc<tokio::sync::RwLock<TelegramPortRuntime>>,
     runtime_cfg: Arc<tokio::sync::RwLock<bridge_core::BotRuntimeConfig>>,
     archive_trigger: Arc<tokio::sync::Notify>,
-    bridge: Arc<tokio::sync::OnceCell<Arc<Bridge>>>,
+    bridge: Arc<tokio::sync::RwLock<Option<Arc<Bridge>>>>,
+    webui_state: Arc<tokio::sync::OnceCell<Arc<WebUiState>>>,
+}
+
+impl AttachedTelegramPort {
+    async fn finalize_tg_user_signin(&self, user_id: i64) {
+        let bridge_opt = self.bridge.read().await.clone();
+        if let Some(ref b) = bridge_opt {
+            if user_id > 0 && b.owner_id() == 0 {
+                let _ = b.claim_owner(user_id).await;
+            }
+            if b.cfg.auto_organize_folder {
+                let rt = self.runtime.read().await;
+                if let (Some(u), Some(bid)) = (rt.user_mtproto.clone(), rt.bot_id) {
+                    let bun = rt.bot_username.clone();
+                    tokio::spawn(async move {
+                        let _ = u.ensure_primary_folder(bid, bun.as_deref()).await;
+                    });
+                }
+            }
+        }
+        if let Some(wui) = self.webui_state.get() {
+            let wx_on = bridge_opt
+                .as_ref()
+                .is_some_and(|b| b.active_wxid_handle().try_read().ok().is_some_and(|g| g.is_some()));
+            wui.publish_event(WebUiEvent::StatusChanged {
+                wechat_logged_in: wx_on,
+            });
+        }
+    }
 }
 
 #[async_trait]
 impl TelegramBridgePort for AttachedTelegramPort {
     async fn status(&self) -> TelegramBridgeStatus {
-        let user_auth = match &self.user_mtproto {
+        let rt = self.runtime.read().await;
+        let user_auth = match &rt.user_mtproto {
             Some(u) => u.is_authorized().await,
             None => false,
         };
@@ -59,16 +99,18 @@ impl TelegramBridgePort for AttachedTelegramPort {
             .unwrap_or(0);
         TelegramBridgeStatus {
             enabled: true,
-            bot_id: Some(self.bot_id),
-            bot_username: self.bot_username.clone(),
+            bot_id: rt.bot_id,
+            bot_username: rt.bot_username.clone(),
             user_mtproto_authorized: user_auth,
-            bot_mtproto_ready: self.bot_mtproto.is_some(),
+            bot_mtproto_ready: rt.bot_mtproto.is_some(),
             bound_count,
         }
     }
 
     fn mini_app_owner_id(&self) -> Option<i64> {
-        if let Some(b) = self.bridge.get() {
+        if let Ok(guard) = self.bridge.try_read()
+            && let Some(b) = guard.as_ref()
+        {
             let live = b.owner_id();
             if live > 0 {
                 return Some(live);
@@ -78,10 +120,22 @@ impl TelegramBridgePort for AttachedTelegramPort {
     }
 
     fn polling_health(&self) -> serde_json::Value {
+        if let Ok(rt) = self.runtime.try_read()
+            && !rt.bot_connected
+        {
+            return serde_json::json!({
+                "healthy": false,
+                "state": "reconnecting",
+                "lastError": rt.bot_error,
+            });
+        }
         self.tg.polling_health()
     }
 
     async fn probe_custom_emoji(&self) -> Result<bool> {
+        if !self.runtime.read().await.bot_connected {
+            anyhow::bail!("Telegram Bot 尚未连接");
+        }
         let owner = self
             .mini_app_owner_id()
             .ok_or_else(|| anyhow::anyhow!("owner unavailable"))?;
@@ -124,6 +178,9 @@ impl TelegramBridgePort for AttachedTelegramPort {
     }
 
     async fn mark_revoked(&self, chat_id: i64, message_id: i64) -> Result<bool> {
+        if !self.runtime.read().await.bot_connected {
+            return Ok(false);
+        }
         Ok(self.tg.mark_revoked(chat_id, message_id).await)
     }
 
@@ -133,6 +190,9 @@ impl TelegramBridgePort for AttachedTelegramPort {
         topic_id: Option<i64>,
         message_id: i64,
     ) -> Result<bool> {
+        if !self.runtime.read().await.bot_connected {
+            return Ok(false);
+        }
         Ok(self
             .tg
             .mark_revoked_in_topic(chat_id, topic_id, message_id, None)
@@ -145,6 +205,9 @@ impl TelegramBridgePort for AttachedTelegramPort {
         topic_id: Option<i64>,
         message_id: i64,
     ) -> &'static str {
+        if !self.runtime.read().await.bot_connected {
+            return "failed";
+        }
         match self
             .tg
             .mark_revoked_in_topic_result(chat_id, topic_id, message_id, None)
@@ -157,7 +220,11 @@ impl TelegramBridgePort for AttachedTelegramPort {
     }
 
     async fn ensure_binding_for_wxid(&self, wxid: &str) -> Result<Option<bridge_core::Binding>> {
-        let Some(bridge) = self.bridge.get() else {
+        if !self.runtime.read().await.bot_connected {
+            return Ok(None);
+        }
+        let bridge = self.bridge.read().await.clone();
+        let Some(bridge) = bridge else {
             return Ok(None);
         };
         bridge.ensure_binding_for_wxid_webui(wxid).await
@@ -172,13 +239,149 @@ impl TelegramBridgePort for AttachedTelegramPort {
             *guard = cfg.clone();
             (!was_archive && cfg.auto_archive, was_lang != cfg.language)
         };
-        if lang_changed {
+        if lang_changed && self.runtime.read().await.bot_connected {
             let cmds = crate::commands::welcome::commands_for(&cfg.language);
             let _ = self.tg.set_my_commands(&cmds).await;
         }
         if enabled_now {
             self.archive_trigger.notify_one();
         }
+    }
+
+    async fn telegram_auth_status(&self) -> TelegramAuthStatus {
+        let (bot_connected, bot_id, bot_username, bot_error, mtproto_configured, user) = {
+            let rt = self.runtime.read().await;
+            (
+                rt.bot_connected,
+                rt.bot_id,
+                rt.bot_username.clone(),
+                rt.bot_error.clone(),
+                rt.mtproto_configured,
+                rt.user_mtproto.clone(),
+            )
+        };
+        let mtproto_ready = user.is_some();
+        let (user_authorized, user_summary, step, password_hint) = match user {
+            Some(u) => {
+                if u.is_authorized().await {
+                    let summary = u.me_summary().await;
+                    (true, summary, "authorized".to_string(), None)
+                } else {
+                    let (st, hint) = u.pending_auth_info().await;
+                    (false, None, st.to_string(), hint)
+                }
+            }
+            None => (false, None, "idle".to_string(), None),
+        };
+        TelegramAuthStatus {
+            enabled: true,
+            bot_connected,
+            bot_id,
+            bot_username,
+            bot_error,
+            mtproto_configured,
+            mtproto_ready,
+            user_authorized,
+            user_summary,
+            step,
+            password_hint,
+            message: None,
+        }
+    }
+
+    async fn request_tg_login_code(&self, phone: &str) -> Result<TelegramAuthStatus> {
+        let user = self
+            .runtime
+            .read()
+            .await
+            .user_mtproto
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Telegram 个人号客户端尚未就绪（请先配置 API_ID / API_HASH 并确保 Telegram 网络连通）"))?;
+        if user.is_authorized().await {
+            return Ok(self.telegram_auth_status().await);
+        }
+        user.request_login_code(phone).await?;
+        let mut st = self.telegram_auth_status().await;
+        st.message = Some("验证码已发送到你的 Telegram 客户端或手机短信，请输入验证码".into());
+        Ok(st)
+    }
+
+    async fn submit_tg_login_code(&self, code: &str) -> Result<TelegramAuthStatus> {
+        let user = self
+            .runtime
+            .read()
+            .await
+            .user_mtproto
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Telegram 个人号客户端尚未就绪"))?;
+        match user.submit_code(code).await? {
+            telegram_mtproto::UserAuthStep::SignedIn { user_id, .. } => {
+                self.finalize_tg_user_signin(user_id).await;
+                let mut st = self.telegram_auth_status().await;
+                st.message = Some("Telegram 个人号登录成功".into());
+                Ok(st)
+            }
+            telegram_mtproto::UserAuthStep::PasswordRequired { hint } => {
+                let mut st = self.telegram_auth_status().await;
+                st.password_hint = hint;
+                st.message = Some("该账号开启了两步验证，请输入 2FA 云密码".into());
+                Ok(st)
+            }
+            telegram_mtproto::UserAuthStep::CodeSent { .. } => {
+                Ok(self.telegram_auth_status().await)
+            }
+        }
+    }
+
+    async fn submit_tg_2fa_password(&self, password: &str) -> Result<TelegramAuthStatus> {
+        let user = self
+            .runtime
+            .read()
+            .await
+            .user_mtproto
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Telegram 个人号客户端尚未就绪"))?;
+        match user.submit_2fa_password(password).await? {
+            telegram_mtproto::UserAuthStep::SignedIn { user_id, .. } => {
+                self.finalize_tg_user_signin(user_id).await;
+                let mut st = self.telegram_auth_status().await;
+                st.message = Some("Telegram 个人号登录成功".into());
+                Ok(st)
+            }
+            _ => Ok(self.telegram_auth_status().await),
+        }
+    }
+
+    async fn cancel_tg_login(&self) -> Result<TelegramAuthStatus> {
+        if let Some(user) = self.runtime.read().await.user_mtproto.clone() {
+            user.cancel_pending_auth().await;
+        }
+        let mut st = self.telegram_auth_status().await;
+        st.message = Some("已取消 Telegram 登录".into());
+        Ok(st)
+    }
+
+    async fn logout_tg_user(&self) -> Result<TelegramAuthStatus> {
+        let user = self
+            .runtime
+            .read()
+            .await
+            .user_mtproto
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Telegram 个人号未启用"))?;
+        user.sign_out().await?;
+        if let Some(wui) = self.webui_state.get() {
+            let bridge_opt = self.bridge.read().await.clone();
+            let wx_on = bridge_opt
+                .as_ref()
+                .is_some_and(|b| b.active_wxid_handle().try_read().ok().is_some_and(|g| g.is_some()));
+            wui.publish_event(WebUiEvent::StatusChanged {
+                wechat_logged_in: wx_on,
+            });
+        }
+        let mut st = self.telegram_auth_status().await;
+        st.message = Some("已退出 Telegram 个人号登录".into());
+        Ok(st)
     }
 }
 
@@ -597,12 +800,6 @@ fn main() -> Result<()> {
 async fn run_bridge() -> Result<()> {
     let database_url = config::database_url();
     let is_token_cli = std::env::args().any(|arg| arg == "--webui-token");
-    let explicit_viewer = std::env::var("TG_ENABLED").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    });
     let env_forum_override = std::env::var("FORUM_TOPICS_MODE")
         .ok()
         .map(|m| m.trim().to_ascii_lowercase())
@@ -619,7 +816,7 @@ async fn run_bridge() -> Result<()> {
             "1" | "true" | "yes" | "on"
         )
     });
-    let (prelocked_sqlite, handoff_outcome) = if !is_token_cli && !explicit_viewer {
+    let (prelocked_sqlite, handoff_outcome) = if !is_token_cli {
         bridge_storage::handoff::prepare_sqlite_auto_handoff(
             &database_url,
             env_forum_override.as_deref(),
@@ -678,7 +875,12 @@ async fn run_bridge() -> Result<()> {
         }
         bridge_storage::handoff::HandoffOutcome::NotApplicable => {}
     }
-    info!(mode=%cfg.wx_receive_mode,"starting wechat2tg-rs");
+    info!(
+        mode = %cfg.wx_receive_mode,
+        tg_enabled = cfg.tg_enabled,
+        webui_enabled = cfg.webui_enabled,
+        "starting wechat2tg-rs"
+    );
     anyhow::ensure!(
         cfg.tg_enabled || cfg.webui_enabled,
         "TG_ENABLED and WEBUI_ENABLED are both false"
@@ -697,7 +899,7 @@ async fn run_bridge() -> Result<()> {
             "TG_OWNER_ID differs from the stored owner. Use a separate database for a different account."
         );
         if cfg.tg_owner_id == 0 {
-            info!("TG_OWNER_ID unset on fresh install; first private /start or /login will claim owner");
+            info!("TG_OWNER_ID unset on fresh install; first private /start, /login, or WebUI Telegram login will claim owner");
         }
     }
     if let Some(expected) = cfg.wx_wxid.as_deref() {
@@ -710,109 +912,381 @@ async fn run_bridge() -> Result<()> {
             "WX_WXID differs from the account in storage"
         );
     }
-    let (_consumer, _standalone_lock) = if cfg.tg_enabled {
-        (
-            Some(
-                consumer::Consumer::acquire_with_sqlite_lock(
-                    &database_url,
-                    store.clone(),
-                    prelocked_sqlite,
-                )
-                .await?,
-            ),
-            None,
-        )
-    } else if !explicit_viewer {
-        let lock = match prelocked_sqlite {
-            Some(f) => Some(f),
-            None if database_url.trim().starts_with("sqlite:") => {
-                let p = bridge_storage::sqlite_path(&database_url)?;
-                if p.as_os_str() != ":memory:" {
-                    Some(bridge_storage::handoff::acquire_sqlite_consumer_lock(&p)?)
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-        (None, lock)
-    } else {
-        drop(prelocked_sqlite);
-        (None, None)
-    };
-    if !explicit_viewer {
-        bridge_storage::handoff::mark_rs_active(&database_url)?;
-        match bridge_webui::migrate_legacy_message_templates(store.as_ref()).await {
-            Ok(true) => info!("upgraded legacy v6 default message templates to finalized v6 defaults"),
-            Ok(false) => {}
-            Err(err) => warn!(%err, "failed to check/upgrade legacy message templates"),
-        }
+    // Always acquire the consumer lock in run_bridge (both standalone WebUI/MCP + WeChat
+    // and Telegram-enabled modes actively receive WeChat messages and persist to SQLite).
+    let _consumer = consumer::Consumer::acquire_with_sqlite_lock(
+        &database_url,
+        store.clone(),
+        prelocked_sqlite,
+    )
+    .await?;
+    bridge_storage::handoff::mark_rs_active(&database_url)?;
+    match bridge_webui::migrate_legacy_message_templates(store.as_ref()).await {
+        Ok(true) => info!("upgraded legacy v6 default message templates to finalized v6 defaults"),
+        Ok(false) => {}
+        Err(err) => warn!(%err, "failed to check/upgrade legacy message templates"),
     }
     let forum_mode = cfg.forum_mode(&previous.forum_topics_mode);
     if cfg.forum_override.is_some() {
         cfg.official_account_forum_enabled = false;
     }
-    // A viewer may open the database concurrently; only a receiver or lock-holding writer owns recovery.
-    if cfg.tg_enabled || _standalone_lock.is_some() || std::env::var_os("V6_SQLITE_DIR").is_some() {
-        let summary = store.import_v6_for_mode(&forum_mode).await?;
-        if summary.bind_group_imported
-            + summary.chat_topic_imported
-            + summary.official_topic_imported
-            > 0
-        {
-            info!(
-                groups = summary.bind_group_imported,
-                topics = summary.chat_topic_imported,
-                official = summary.official_topic_imported,
-                "imported legacy v6 bindings"
-            );
-        } else {
-            debug!("checked v6 bindings (no new entries)");
-        }
+    let summary = store.import_v6_for_mode(&forum_mode).await?;
+    if summary.bind_group_imported + summary.chat_topic_imported + summary.official_topic_imported
+        > 0
+    {
+        info!(
+            groups = summary.bind_group_imported,
+            topics = summary.chat_topic_imported,
+            official = summary.official_topic_imported,
+            "imported legacy v6 bindings"
+        );
+    } else {
+        debug!("checked v6 bindings (no new entries)");
     }
 
     notify::init(&saved);
     let wx = WechatPadClient::new(cfg.wx_server_url.clone(), cfg.wx_proxy.clone())?
         .with_send_settings(&saved);
 
-    // Standalone WebUI mode when TG_ENABLED=false (or BOT_TOKEN omitted)
-    if !cfg.tg_enabled {
-        info!(
-            bind = %cfg.webui_bind,
-            "TG_ENABLED=false; running bridge-app in standalone WebUI mode"
-        );
-        let webui_token =
-            bridge_webui::resolve_auth_token(cfg.webui_token.clone(), store.as_ref()).await;
-        let (mcp_write, mcp_read) = bridge_webui::resolve_mcp_tokens(store.as_ref()).await;
-        let webui_state = WebUiState::with_mcp_tokens(
-            Arc::clone(&store),
-            Arc::new(wx),
-            webui_token,
-            mcp_write,
-            mcp_read,
-            cfg.webui_static_dir.clone(),
-            None,
-        );
-        return bridge_webui::serve(cfg.webui_bind, webui_state).await;
+    let shared_runtime_cfg = Arc::new(tokio::sync::RwLock::new(bridge_core::BotRuntimeConfig {
+        bot_id: previous.bot_id,
+        chat_id: cfg.tg_owner_id,
+        forum_topics_mode: forum_mode,
+        self_message: cfg.forward_self_messages,
+        ..Default::default()
+    }));
+    let archive_trigger = Arc::new(tokio::sync::Notify::new());
+    let port_bridge_slot: Arc<tokio::sync::RwLock<Option<Arc<Bridge>>>> =
+        Arc::new(tokio::sync::RwLock::new(None));
+    let tg_port_runtime = Arc::new(tokio::sync::RwLock::new(TelegramPortRuntime {
+        mtproto_configured: cfg.tg_api_id.is_some() && cfg.tg_api_hash.is_some(),
+        ..Default::default()
+    }));
+    let port_webui_cell: Arc<tokio::sync::OnceCell<Arc<WebUiState>>> =
+        Arc::new(tokio::sync::OnceCell::new());
+
+    let (tg_client, tg_port): (TelegramClient, Option<Arc<dyn TelegramBridgePort>>) =
+        if cfg.tg_enabled {
+            let tg = TelegramClient::new(
+                cfg.bot_token.clone(),
+                cfg.tg_api_base.as_deref(),
+                cfg.tg_proxy.as_deref(),
+            )?;
+            if let Ok(Some(raw)) = store.get_kv("telegram-emoji-probe").await
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                tg.import_custom_emoji_cache(&val);
+            }
+            let port: Arc<dyn TelegramBridgePort> = Arc::new(AttachedTelegramPort {
+                tg: tg.clone(),
+                store: Arc::clone(&store),
+                bot_token: cfg.bot_token.clone(),
+                tg_owner_id: cfg.tg_owner_id,
+                runtime: Arc::clone(&tg_port_runtime),
+                runtime_cfg: Arc::clone(&shared_runtime_cfg),
+                archive_trigger: Arc::clone(&archive_trigger),
+                bridge: Arc::clone(&port_bridge_slot),
+                webui_state: Arc::clone(&port_webui_cell),
+            });
+            (tg, Some(port))
+        } else {
+            info!(
+                bind = %cfg.webui_bind,
+                "Telegram disabled (BOT_TOKEN unset or TG_ENABLED=false); running full WeChat + WebUI + MCP mode"
+            );
+            (TelegramClient::disabled(), None)
+        };
+
+    // Start WebUI + MCP HTTP server immediately so users can log in to WeChat / Telegram
+    // even if Telegram is disabled or temporarily unreachable.
+    let webui_token =
+        bridge_webui::resolve_auth_token(cfg.webui_token.clone(), store.as_ref()).await;
+    let (mcp_write, mcp_read) = bridge_webui::resolve_mcp_tokens(store.as_ref()).await;
+    let webui_state = WebUiState::with_mcp_tokens(
+        Arc::clone(&store),
+        Arc::new(wx.clone()),
+        webui_token,
+        mcp_write,
+        mcp_read,
+        cfg.webui_static_dir.clone(),
+        tg_port,
+    );
+    let _ = port_webui_cell.set(Arc::clone(&webui_state));
+
+    let media = MediaConverter::new(
+        cfg.ffmpeg_bin.clone(),
+        cfg.silk_decoder_bin.clone(),
+        cfg.silk_encoder_bin.clone(),
+    );
+    let initial_bridge = Bridge::new(
+        cfg.clone(),
+        Arc::clone(&store),
+        wx.clone(),
+        tg_client.clone(),
+        0,
+        None,
+        None,
+        None,
+        media,
+        Some(Arc::clone(&webui_state)),
+        Arc::clone(&shared_runtime_cfg),
+        Arc::clone(&archive_trigger),
+    );
+    let bridge_slot = Arc::new(tokio::sync::RwLock::new(Arc::clone(&initial_bridge)));
+    *port_bridge_slot.write().await = Some(Arc::clone(&initial_bridge));
+    webui_state.set_wechat_auth(Arc::new(bridge::SharedWechatAuthPort {
+        bridge: Arc::clone(&bridge_slot),
+    }));
+
+    if cfg.webui_enabled {
+        let bind_addr = cfg.webui_bind;
+        let state_bg = Arc::clone(&webui_state);
+        tokio::spawn(async move {
+            if let Err(err) = bridge_webui::serve(bind_addr, state_bg).await {
+                error!(%err, "WebUI HTTP server exited");
+            }
+        });
     }
 
-    let tg = TelegramClient::new(
-        cfg.bot_token.clone(),
-        cfg.tg_api_base.as_deref(),
-        cfg.tg_proxy.as_deref(),
-    )?;
-    if let Ok(Some(raw)) = store.get_kv("telegram-emoji-probe").await
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
-        tg.import_custom_emoji_cache(&val);
+    initial_bridge.init_runtime_config().await;
+    initial_bridge.restore_or_prompt_login().await?;
+
+    // 1. WeChat receiver (callback server OR polling) — ALWAYS active, independent of Telegram!
+    if cfg.wx_receive_mode.eq_ignore_ascii_case("callback") {
+        let (tx, mut rx) = mpsc::channel::<CallbackEvent>(256);
+        let bind_addr = cfg.wx_callback_bind;
+        let active_handle = initial_bridge.active_wxid_handle();
+        tokio::spawn(async move {
+            if let Err(err) =
+                run_callback_server_with_active(bind_addr, tx, Some(active_handle)).await
+            {
+                error!(%err, "WeChat callback server stopped");
+            }
+        });
+        let cb_slot = Arc::clone(&bridge_slot);
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                let cb_bridge = Arc::clone(&*cb_slot.read().await);
+                match ev {
+                    CallbackEvent::Messages { wxid, msgs } => {
+                        let active = cb_bridge.active_wxid().await;
+                        if active.as_deref() != Some(wxid.as_str()) {
+                            warn!(
+                                callback_wxid = %wxid,
+                                active_wxid = ?active,
+                                "ignoring WeChat callback batch for non-active/logged-out account"
+                            );
+                            continue;
+                        }
+                        cb_bridge.handle_raw_wechat_batch(&wxid, msgs).await;
+                    }
+                    CallbackEvent::WakeSync { wxid } => {
+                        let active = cb_bridge.active_wxid().await;
+                        if active.as_deref() != Some(wxid.as_str()) {
+                            continue;
+                        }
+                        cb_bridge.sync_once().await;
+                    }
+                }
+            }
+        });
+        // 5-minute fallback sync safety net in callback mode (`v6` parity).
+        let cb_sync_slot = Arc::clone(&bridge_slot);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(300));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let b = Arc::clone(&*cb_sync_slot.read().await);
+                b.sync_once().await;
+            }
+        });
+    } else {
+        let poll_slot = Arc::clone(&bridge_slot);
+        let interval_ms = cfg.wx_poll_interval_ms.max(500);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(interval_ms));
+            loop {
+                tick.tick().await;
+                let b = Arc::clone(&*poll_slot.read().await);
+                b.sync_once().await;
+            }
+        });
     }
-    let me = tg.get_me().await?;
-    anyhow::ensure!(
-        me.is_bot && me.id > 0 && (previous.bot_id == 0 || previous.bot_id == me.id),
-        "BOT_TOKEN does not match the bot associated with this database"
-    );
+
+    // 2. Moments sync (WeChat-only, runs with or without Telegram)
+    let moments_slot = Arc::clone(&bridge_slot);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(240)).await;
+        loop {
+            let b = Arc::clone(&*moments_slot.read().await);
+            b.sync_saved_moments().await;
+            tokio::time::sleep(Duration::from_secs(900)).await;
+        }
+    });
+
+    // 3. Hourly outbox retention + daily history retention
+    let outbox_gc_store = Arc::clone(&store);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let expire_secs =
+                bridge_webui::v6_setting(outbox_gc_store.as_ref(), "MESSAGE_BUFFER_EXPIRE_TIME")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.trim().parse::<i64>().ok())
+                    .map(|ms| (ms / 1000).max(7 * 86400))
+                    .unwrap_or(7 * 86400);
+            let cutoff = chrono::Utc::now().timestamp() - expire_secs;
+            if let Err(e) = outbox_gc_store.prune_outbox(cutoff).await {
+                warn!(%e, "hourly outbox retention failed");
+            }
+        }
+    });
+    let daily_store = Arc::clone(&store);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        loop {
+            if bridge_webui::v6_setting(daily_store.as_ref(), "AUTO_DELETE_OLD_MESSAGES")
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("true")
+            {
+                let days =
+                    bridge_webui::v6_setting(daily_store.as_ref(), "MESSAGE_RETENTION_DAYS")
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .unwrap_or(7);
+                if (1..=36500).contains(&days) {
+                    let cutoff = chrono::Utc::now().timestamp() - days * 86400;
+                    if let Err(e) = daily_store.prune_outbox(cutoff).await {
+                        warn!(%e, "daily outbox retention failed");
+                    }
+                    if let Err(e) = daily_store.prune_links_and_reservations(cutoff).await {
+                        warn!(%e, "history retention failed");
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(86400)).await;
+        }
+    });
+
+    // 4. Periodic WeChat heartbeat watchdog (every 60s, independent of Telegram)
+    let hb_slot = Arc::clone(&bridge_slot);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            let b = Arc::clone(&*hb_slot.read().await);
+            b.wechat_heartbeat_tick().await;
+        }
+    });
+
+    // 5. Periodic directory refresh every 6 hours (contacts & rooms stay up to date)
+    let dir_slot = Arc::clone(&bridge_slot);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            let b = Arc::clone(&*dir_slot.read().await);
+            b.periodic_directory_sync().await;
+        }
+    });
+
+    // 6. Resilient Telegram runtime (only when BOT_TOKEN is configured and TG_ENABLED != false).
+    // Never blocks WebUI, MCP, or WeChat if Telegram is temporarily unreachable at startup.
+    let mut tg_bootstrap_handle = None;
+    if cfg.tg_enabled {
+        let tg_cfg = cfg.clone();
+        let tg_store = Arc::clone(&store);
+        let tg_slot = Arc::clone(&bridge_slot);
+        let tg_port_slot = Arc::clone(&port_bridge_slot);
+        let tg_rt_state = Arc::clone(&tg_port_runtime);
+        let tg_runtime_cfg = Arc::clone(&shared_runtime_cfg);
+        let tg_archive = Arc::clone(&archive_trigger);
+        let tg_wui = Arc::clone(&webui_state);
+        tg_bootstrap_handle = Some(tokio::spawn(async move {
+            run_telegram_runtime(
+                tg_cfg,
+                previous.bot_id,
+                tg_client,
+                tg_store,
+                tg_slot,
+                tg_port_slot,
+                tg_rt_state,
+                tg_runtime_cfg,
+                tg_archive,
+                tg_wui,
+            )
+            .await;
+        }));
+    }
+
+    shutdown().await?;
+    if let Some(h) = tg_bootstrap_handle {
+        h.abort();
+    }
+    info!("received shutdown signal, exiting cleanly");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_telegram_runtime(
+    mut cfg: AppConfig,
+    previous_bot_id: i64,
+    tg: TelegramClient,
+    store: Arc<dyn BridgeStore>,
+    bridge_slot: Arc<tokio::sync::RwLock<Arc<Bridge>>>,
+    port_bridge_slot: Arc<tokio::sync::RwLock<Option<Arc<Bridge>>>>,
+    tg_port_runtime: Arc<tokio::sync::RwLock<TelegramPortRuntime>>,
+    shared_runtime_cfg: Arc<tokio::sync::RwLock<bridge_core::BotRuntimeConfig>>,
+    archive_trigger: Arc<tokio::sync::Notify>,
+    webui_state: Arc<WebUiState>,
+) {
+    let mut backoff_secs = 5u64;
+    let me = loop {
+        match tokio::time::timeout(Duration::from_secs(15), tg.get_me()).await {
+            Ok(Ok(me)) => {
+                if !me.is_bot || me.id <= 0 || (previous_bot_id != 0 && previous_bot_id != me.id) {
+                    let msg = "BOT_TOKEN does not match the bot associated with this database"
+                        .to_string();
+                    error!(%msg);
+                    tg_port_runtime.write().await.bot_error = Some(msg);
+                    return;
+                }
+                tg_port_runtime.write().await.bot_error = None;
+                break me;
+            }
+            Ok(Err(err)) => {
+                let err_str = err.to_string();
+                warn!(
+                    err = %err_str,
+                    retry_in_secs = backoff_secs,
+                    "Telegram Bot API unreachable; WebUI, MCP, and WeChat remain active while retrying Telegram"
+                );
+                tg_port_runtime.write().await.bot_error = Some(err_str);
+            }
+            Err(_) => {
+                warn!(
+                    retry_in_secs = backoff_secs,
+                    "Telegram Bot API get_me timed out; WebUI, MCP, and WeChat remain active while retrying Telegram"
+                );
+                tg_port_runtime.write().await.bot_error =
+                    Some("Telegram Bot API 连接超时，正在后台重试".into());
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(60);
+    };
+
     // Ensure default bot avatar on startup when the bot currently has no profile photo (`v6` parity).
-    // Prefer runtime static file if present, falling back to the bundled 512px PNG so custom CWDs still work.
     {
         const DEFAULT_BOT_AVATAR_PNG: &[u8] = include_bytes!("../assets/icon-512.png");
         let tg_bg = tg.clone();
@@ -844,8 +1318,10 @@ async fn run_bridge() -> Result<()> {
             }
         });
     }
-    let reset_count = store.reset_inflight_outbox().await?;
-    if reset_count > 0 {
+
+    if let Ok(reset_count) = store.reset_inflight_outbox().await
+        && reset_count > 0
+    {
         warn!(
             reset_count,
             "interrupted Telegram sends quarantined for receipt reconciliation"
@@ -857,9 +1333,15 @@ async fn run_bridge() -> Result<()> {
     let (mtp_tx, mut mtp_rx) = mpsc::channel::<MtprotoEvent>(256);
     let (bot_mtproto, user_mtproto) = match (cfg.tg_api_id, cfg.tg_api_hash.as_ref()) {
         (Some(api_id), Some(api_hash)) => {
-            let user_signed_out = store.get_kv("tg-user-signed-out").await?.as_deref() == Some("1");
+            let user_signed_out = store
+                .get_kv("tg-user-signed-out")
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("1");
             if user_signed_out {
-                store.delete_mtproto_session("user").await?;
+                let _ = store.delete_mtproto_session("user").await;
             }
             let mtp_cfg = MtprotoConfig {
                 api_id,
@@ -888,7 +1370,14 @@ async fn run_bridge() -> Result<()> {
             )
             .await
             {
-                Ok(c) => Some(c),
+                Ok(c) => {
+                    if c.bot_id() != me.id {
+                        error!("Bot MTProto session belongs to a different Telegram bot; disabling Bot MTProto");
+                        None
+                    } else {
+                        Some(c)
+                    }
+                }
                 Err(err) => {
                     warn!(%err, "Bot MTProto startup failed (falling back to Bot API only)");
                     None
@@ -916,34 +1405,27 @@ async fn run_bridge() -> Result<()> {
         }
     };
 
-    if let Some(ref bot) = bot_mtproto {
-        anyhow::ensure!(
-            bot.bot_id() == me.id,
-            "Bot MTProto session belongs to a different Telegram bot"
-        );
-    }
+    let mut resolved_owner = None;
     if let Some(ref user) = user_mtproto
-        && user.has_server_authorization().await?
+        && user.has_server_authorization().await.unwrap_or(false)
+        && let Some(uid) = user.self_user_id().await
+        && uid > 0
     {
-        if cfg.tg_owner_id > 0 {
-            anyhow::ensure!(
-                user.self_user_id().await == Some(cfg.tg_owner_id),
-                "User MTProto session does not match TG_OWNER_ID"
-            );
-        } else if let Some(uid) = user.self_user_id().await
-            && uid > 0
-        {
+        if cfg.tg_owner_id > 0 && uid != cfg.tg_owner_id {
+            error!("User MTProto session does not match TG_OWNER_ID");
+        } else if cfg.tg_owner_id == 0 {
             cfg.tg_owner_id = uid;
+            resolved_owner = Some(uid);
         }
     }
-    // Shared live runtime config so WebUI PATCH /api/config updates Bridge immediately.
-    let shared_runtime_cfg = Arc::new(tokio::sync::RwLock::new(bridge_core::BotRuntimeConfig {
-        bot_id: me.id,
-        chat_id: cfg.tg_owner_id,
-        forum_topics_mode: forum_mode,
-        self_message: cfg.forward_self_messages,
-        ..Default::default()
-    }));
+
+    {
+        let mut rt_cfg = shared_runtime_cfg.write().await;
+        rt_cfg.bot_id = me.id;
+        if rt_cfg.chat_id == 0 && cfg.tg_owner_id > 0 {
+            rt_cfg.chat_id = cfg.tg_owner_id;
+        }
+    }
 
     // Install Telegram Mini App menu button ("控制台") for owner if WEBUI_MINI_APP_URL is configured.
     if cfg.webui_enabled
@@ -977,72 +1459,37 @@ async fn run_bridge() -> Result<()> {
         });
     }
 
-    // Coexist mode: mount decoupled WebUI HTTP server alongside Telegram bridge.
-    let archive_trigger = Arc::new(tokio::sync::Notify::new());
-    let bridge_cell = Arc::new(tokio::sync::OnceCell::new());
-    let webui_state = {
-        let tg_port: Arc<dyn TelegramBridgePort> = Arc::new(AttachedTelegramPort {
-            tg: tg.clone(),
-            store: Arc::clone(&store),
-            bot_token: cfg.bot_token.clone(),
-            tg_owner_id: cfg.tg_owner_id,
-            bot_id: me.id,
-            bot_username: me.username.clone(),
-            bot_mtproto: bot_mtproto.clone(),
-            user_mtproto: user_mtproto.clone(),
-            runtime_cfg: Arc::clone(&shared_runtime_cfg),
-            archive_trigger: Arc::clone(&archive_trigger),
-            bridge: Arc::clone(&bridge_cell),
-        });
-        let webui_token =
-            bridge_webui::resolve_auth_token(cfg.webui_token.clone(), store.as_ref()).await;
-        let (mcp_write, mcp_read) = bridge_webui::resolve_mcp_tokens(store.as_ref()).await;
-        let state = WebUiState::with_mcp_tokens(
-            Arc::clone(&store),
-            Arc::new(wx.clone()),
-            webui_token,
-            mcp_write,
-            mcp_read,
-            cfg.webui_static_dir.clone(),
-            Some(tg_port),
-        );
-        if cfg.webui_enabled {
-            let bind_addr = cfg.webui_bind;
-            let state_bg = Arc::clone(&state);
-            tokio::spawn(async move {
-                if let Err(err) = bridge_webui::serve(bind_addr, state_bg).await {
-                    error!(%err, "WebUI HTTP server exited");
-                }
-            });
-        }
-        Some(state)
+    // Hot-swap Bridge with Telegram runtime while preserving all live WeChat/WebUI state.
+    let tg_bridge = {
+        let current = Arc::clone(&*bridge_slot.read().await);
+        current.with_telegram_runtime(
+            tg.clone(),
+            me.id,
+            me.username.clone(),
+            bot_mtproto.clone(),
+            user_mtproto.clone(),
+            resolved_owner,
+        )
     };
+    *bridge_slot.write().await = Arc::clone(&tg_bridge);
+    *port_bridge_slot.write().await = Some(Arc::clone(&tg_bridge));
+    {
+        let mut rt = tg_port_runtime.write().await;
+        rt.bot_connected = true;
+        rt.bot_id = Some(me.id);
+        rt.bot_username = me.username.clone();
+        rt.bot_error = None;
+        rt.bot_mtproto = bot_mtproto;
+        rt.user_mtproto = user_mtproto;
+    }
+    tg_bridge.init_runtime_config().await;
+    let wx_online = tg_bridge.active_wxid().await.is_some();
+    webui_state.publish_event(WebUiEvent::StatusChanged {
+        wechat_logged_in: wx_online,
+    });
 
-    let media = MediaConverter::new(
-        cfg.ffmpeg_bin.clone(),
-        cfg.silk_decoder_bin.clone(),
-        cfg.silk_encoder_bin.clone(),
-    );
-    let bridge = Bridge::new(
-        cfg.clone(),
-        store,
-        wx,
-        tg,
-        me.id,
-        me.username.clone(),
-        bot_mtproto,
-        user_mtproto,
-        media,
-        webui_state,
-        shared_runtime_cfg,
-        Arc::clone(&archive_trigger),
-    );
-    let _ = bridge_cell.set(Arc::clone(&bridge));
-    bridge.init_runtime_config().await;
-    bridge.restore_or_prompt_login().await?;
-
-    // 1. MTProto event consumer (Telegram message delete -> WeChat revoke, forward others)
-    let mtp_bridge = Arc::clone(&bridge);
+    // Spawn Telegram-specific background tasks.
+    let mtp_bridge = Arc::clone(&tg_bridge);
     tokio::spawn(async move {
         while let Some(ev) = mtp_rx.recv().await {
             let b = Arc::clone(&mtp_bridge);
@@ -1052,8 +1499,7 @@ async fn run_bridge() -> Result<()> {
         }
     });
 
-    // 2. Outbox delivery worker
-    let outbox_bridge = Arc::clone(&bridge);
+    let outbox_bridge = Arc::clone(&tg_bridge);
     tokio::spawn(async move {
         let mut delivery_pool = tokio::task::JoinSet::new();
         let mut tick = tokio::time::interval(Duration::from_millis(400));
@@ -1063,141 +1509,15 @@ async fn run_bridge() -> Result<()> {
         }
     });
 
-    // 3. WeChat receiver (callback server OR polling)
-    if cfg.wx_receive_mode.eq_ignore_ascii_case("callback") {
-        let (tx, mut rx) = mpsc::channel::<CallbackEvent>(256);
-        let bind_addr = cfg.wx_callback_bind;
-        let active_handle = bridge.active_wxid_handle();
-        tokio::spawn(async move {
-            if let Err(err) =
-                run_callback_server_with_active(bind_addr, tx, Some(active_handle)).await
-            {
-                error!(%err, "WeChat callback server stopped");
-            }
-        });
-        let cb_bridge = Arc::clone(&bridge);
-        tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    CallbackEvent::Messages { wxid, msgs } => {
-                        let active = cb_bridge.active_wxid().await;
-                        if active.as_deref() != Some(wxid.as_str()) {
-                            warn!(
-                                callback_wxid = %wxid,
-                                active_wxid = ?active,
-                                "ignoring WeChat callback batch for non-active/logged-out account"
-                            );
-                            continue;
-                        }
-                        cb_bridge.handle_raw_wechat_batch(&wxid, msgs).await;
-                    }
-                    CallbackEvent::WakeSync { wxid } => {
-                        let active = cb_bridge.active_wxid().await;
-                        if active.as_deref() != Some(wxid.as_str()) {
-                            continue;
-                        }
-                        cb_bridge.sync_once().await;
-                    }
-                }
-            }
-        });
-        // 5-minute fallback sync safety net in callback mode (`v6` parity).
-        let cb_sync_bridge = Arc::clone(&bridge);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(300));
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                cb_sync_bridge.sync_once().await;
-            }
-        });
-    } else {
-        let poll_bridge = Arc::clone(&bridge);
-        let interval_ms = cfg.wx_poll_interval_ms.max(500);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(interval_ms));
-            loop {
-                tick.tick().await;
-                poll_bridge.sync_once().await;
-            }
-        });
-    }
-
-    // Persist ordinary updates before acknowledging them, then process each chat in order.
-    let mut polling = tokio::spawn(ingress::run(bridge.clone()));
-
-    let reminders = Arc::clone(&bridge);
+    let reminders = Arc::clone(&tg_bridge);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(300)).await;
             notices::retry(&reminders).await;
         }
     });
-    let moments = Arc::clone(&bridge);
-    tokio::spawn(async move {
-        // Stagger initial moments sweep past startup contact/room/avatar sync to avoid DB bursts.
-        tokio::time::sleep(Duration::from_secs(240)).await;
-        loop {
-            moments.sync_saved_moments().await;
-            tokio::time::sleep(Duration::from_secs(900)).await;
-        }
-    });
-    // Hourly outbox/link retention cleanup (preserves WebUI inbox & media, matching `v6`).
-    let outbox_gc = Arc::clone(&bridge);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(600)).await;
-        let mut tick = tokio::time::interval(Duration::from_secs(3600));
-        loop {
-            tick.tick().await;
-            let expire_secs =
-                bridge_webui::v6_setting(outbox_gc.store.as_ref(), "MESSAGE_BUFFER_EXPIRE_TIME")
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|v| v.trim().parse::<i64>().ok())
-                    .map(|ms| (ms / 1000).max(7 * 86400))
-                    .unwrap_or(7 * 86400);
-            let cutoff = chrono::Utc::now().timestamp() - expire_secs;
-            if let Err(e) = outbox_gc.store.prune_outbox(cutoff).await {
-                warn!(%e, "hourly outbox retention failed");
-            }
-        }
-    });
-    let daily = Arc::clone(&bridge);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(300)).await;
-        loop {
-            if bridge_webui::v6_setting(daily.store.as_ref(), "AUTO_DELETE_OLD_MESSAGES")
-                .await
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some("true")
-            {
-                let days = bridge_webui::v6_setting(daily.store.as_ref(), "MESSAGE_RETENTION_DAYS")
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(7);
-                if (1..=36500).contains(&days) {
-                    let cutoff = chrono::Utc::now().timestamp() - days * 86400;
-                    // Prune bridge outbox, link mappings & finalized reservations; preserve WebUI inbox (`v6` parity).
-                    if let Err(e) = daily.store.prune_outbox(cutoff).await {
-                        warn!(%e, "daily outbox retention failed");
-                    }
-                    if let Err(e) = daily.store.prune_links_and_reservations(cutoff).await {
-                        warn!(%e, "history retention failed");
-                    }
-                }
-            }
 
-            tokio::time::sleep(Duration::from_secs(86400)).await;
-        }
-    });
-
-    // 5. Periodic 7-day inactive Telegram group auto-archive sweep (only active when `autoArchive=true`)
-    let archive_bridge = Arc::clone(&bridge);
+    let archive_bridge = Arc::clone(&tg_bridge);
     let archive_wake = Arc::clone(&archive_trigger);
     tokio::spawn(async move {
         tokio::select! {
@@ -1213,33 +1533,18 @@ async fn run_bridge() -> Result<()> {
         }
     });
 
-    // 6. Periodic WeChat heartbeat watchdog (every 60s, triggers auto-recovery & offline alert on loss)
-    let hb_bridge = Arc::clone(&bridge);
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
-        loop {
-            tick.tick().await;
-            hb_bridge.wechat_heartbeat_tick().await;
+    // Resilient Telegram polling loop: never terminates WebUI, MCP, or WeChat on transient faults.
+    loop {
+        match ingress::run(Arc::clone(&tg_bridge)).await {
+            Ok(()) => {
+                warn!("Telegram polling loop exited; restarting in 5s");
+            }
+            Err(err) => {
+                warn!(%err, "Telegram polling loop error; restarting in 5s");
+            }
         }
-    });
-
-    // 7. Periodic directory refresh every 6 hours (contacts & rooms stay up to date)
-    let dir_bridge = Arc::clone(&bridge);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
-            dir_bridge.periodic_directory_sync().await;
-        }
-    });
-
-    tokio::select! {
-        result=&mut polling=>{ result??; anyhow::bail!("Telegram receiver stopped"); }
-        result=shutdown()=>{ result?; }
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
-    polling.abort();
-    info!("received shutdown signal, exiting cleanly");
-    Ok(())
 }
 
 async fn shutdown() -> std::io::Result<()> {

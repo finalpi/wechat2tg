@@ -360,11 +360,11 @@ pub(crate) fn add_fields(
             });
         let mut f = json!({"group":group,"key":key,"label":label,"type":kind,"source":"environment",
         "description":match key{
-            "BOT_TOKEN"=>"Telegram Bot Token，来自 @BotFather。保存后重启应用生效。",
-            "API_ID"=>"Telegram 应用 API ID，登录个人账号时使用。保存后重启应用生效。",
-            "API_HASH"=>"Telegram 应用 API Hash，与 API ID 配套使用。保存后重启应用生效。",
+            "BOT_TOKEN"=>"可选：Telegram Bot Token（来自 @BotFather）。留空时以纯 WebUI / MCP 模式运行，保存后重启应用生效。",
+            "API_ID"=>"可选：Telegram 应用 API ID（仅启用 Telegram 自动建群/个人号功能时需要）。保存后重启应用生效。",
+            "API_HASH"=>"可选：Telegram 应用 API Hash，与 API ID 配套使用。保存后重启应用生效。",
             "BASE_API"=>"wx2tg-server Pad 接口基础地址。保存后重启应用生效。",
-            "DEVICE_TYPE"=>"微信 Pad 协议登录设备类型。保存后重启应用生效。",
+            "DEVICE_TYPE"=>"微信 Pad 协议默认登录设备类型（也可在 WebUI 扫码登录弹窗中直接切换）。",
             "MODE"=>"微信消息接收模式：polling（轮询）或 callback（回调）。保存后重启应用生效。",
             "AUTO_CREATE_GROUPS"=>"收到未绑定会话消息时自动创建 Telegram 群组。保存后重启应用生效。",
             "TELEGRAM_DISPLAY_MODE"=>"全局默认展示模式：auto（自动检测）、compatible（兼容）或 enhanced（增强）。",
@@ -379,9 +379,7 @@ pub(crate) fn add_fields(
             "CALLBACK_API"|"FILE_API"|"TELEGRAM_EMOJI_FALLBACK"|"MESSAGE_BUFFER_EXPIRE_TIME"|"DEBUG_MODE"=>"保留 v6 兼容设置，切回旧版时沿用。",
             _=>"保存后重启应用，环境变量优先。"
         }});
-        if matches!(key, "BOT_TOKEN" | "API_ID" | "API_HASH") {
-            f["required"] = json!(true);
-        }
+        // Telegram credentials are optional so users can run in pure WebUI + MCP mode.
         values[key] = match kind {
             "boolean" => json!(raw == "true" || raw == "1"),
             "password" => {
@@ -428,15 +426,11 @@ pub(crate) fn patch_environment(
             _ => return Err("invalidSetting"),
         };
         if value.is_empty() && kind == "password" {
-            if matches!(key, "BOT_TOKEN" | "API_HASH")
-                && env.get(key).is_none_or(|v| v.trim().is_empty())
-                && read_env(key).is_none()
-            {
-                return Err("invalidSetting");
-            }
             if matches!(
                 key,
-                "OPEN_API_KEY"
+                "BOT_TOKEN"
+                    | "API_HASH"
+                    | "OPEN_API_KEY"
                     | "AI_API_KEY"
                     | "PROXY_PASSWORD"
                     | "WX_PROXY_PASSWORD"
@@ -455,8 +449,7 @@ pub(crate) fn patch_environment(
             }
             continue;
         }
-        if value.is_empty() && matches!(key, "BOT_TOKEN" | "API_ID" | "API_HASH" | "CALLBACK_PORT")
-        {
+        if value.is_empty() && key == "CALLBACK_PORT" {
             return Err("invalidSetting");
         }
         if value.len() > 4096 || value.chars().any(char::is_control) {

@@ -934,3 +934,141 @@ async fn mcp_read_compact_after_mentions_and_status_nickname() -> Result<()> {
     assert!(full["messages"][0]["time"].as_str().is_some());
     Ok(())
 }
+
+#[tokio::test]
+async fn webui_wechat_and_telegram_auth_endpoints_work_with_or_without_telegram() -> Result<()> {
+    struct MockWechatAuth(tokio::sync::Mutex<WechatAuthStatus>);
+    #[async_trait::async_trait]
+    impl WechatAuthPort for MockWechatAuth {
+        async fn auth_status(&self) -> WechatAuthStatus {
+            self.0.lock().await.clone()
+        }
+        async fn start_qr_login(
+            &self,
+            device_type: Option<String>,
+            _force: bool,
+        ) -> Result<WechatAuthStatus> {
+            let mut st = self.0.lock().await;
+            if let Some(dt) = device_type {
+                st.device_type = dt;
+            }
+            st.state = "qr_ready".into();
+            st.qr_data_url = Some("data:image/png;base64,iVBORw0KGgo=".into());
+            st.expires_at = Some(1_800_000_000);
+            Ok(st.clone())
+        }
+        async fn cancel_qr_login(&self) -> Result<WechatAuthStatus> {
+            let mut st = self.0.lock().await;
+            st.state = "cancelled".into();
+            st.qr_data_url = None;
+            Ok(st.clone())
+        }
+        async fn relogin(&self) -> Result<WechatAuthStatus> {
+            let mut st = self.0.lock().await;
+            st.online = true;
+            st.state = "logged_in".into();
+            st.wxid = Some("wxid_demo".into());
+            st.nickname = Some("测试号".into());
+            Ok(st.clone())
+        }
+        async fn logout(&self) -> Result<WechatAuthStatus> {
+            let mut st = self.0.lock().await;
+            st.online = false;
+            st.state = "idle".into();
+            st.wxid = None;
+            st.nickname = None;
+            Ok(st.clone())
+        }
+    }
+
+    let (s, _, c) = setup().await?;
+    s.set_wechat_auth(Arc::new(MockWechatAuth(tokio::sync::Mutex::new(
+        WechatAuthStatus {
+            online: false,
+            wxid: None,
+            nickname: None,
+            device_type: "ipad".into(),
+            device_name: None,
+            supported_device_types: vec!["ipad".into(), "mac".into(), "win".into()],
+            has_saved_session: true,
+            state: "idle".into(),
+            qr_data_url: None,
+            expires_at: None,
+            message: None,
+        },
+    ))));
+    let url = listen(build_router(s.clone())).await?;
+    let tok = "web-test-session-token";
+
+    // 1. Standalone Telegram auth status returns 200 with enabled=false.
+    let resp = c
+        .get(format!("{url}/api/telegram/auth/status"))
+        .bearer_auth(tok)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tg_st: Value = resp.json().await?;
+    assert_eq!(tg_st["enabled"], false);
+    assert_eq!(tg_st["botConnected"], false);
+
+    // 2. WeChat QR login accepts deviceType switch and returns qrDataUrl.
+    let resp = c
+        .post(format!("{url}/api/wechat/auth/qr"))
+        .bearer_auth(tok)
+        .json(&json!({"deviceType": "mac", "force": true}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let qr: Value = resp.json().await?;
+    assert_eq!(qr["deviceType"], "mac");
+    assert_eq!(qr["state"], "qr_ready");
+    assert!(
+        qr["qrDataUrl"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("data:image/png;base64,")
+    );
+
+    // 3. Relogin transitions online=true, logout transitions online=false.
+    let resp = c
+        .post(format!("{url}/api/wechat/auth/relogin"))
+        .bearer_auth(tok)
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let relogin: Value = resp.json().await?;
+    assert_eq!(relogin["online"], true);
+    assert_eq!(relogin["state"], "logged_in");
+
+    let resp = c
+        .post(format!("{url}/api/wechat/auth/logout"))
+        .bearer_auth(tok)
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let out: Value = resp.json().await?;
+    assert_eq!(out["online"], false);
+    assert_eq!(out["state"], "idle");
+
+    // 4. Config endpoint no longer marks BOT_TOKEN / API_ID / API_HASH as required.
+    let resp = c
+        .get(format!("{url}/api/config"))
+        .bearer_auth(tok)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cfg: Value = resp.json().await?;
+    for key in ["BOT_TOKEN", "API_ID", "API_HASH"] {
+        let field = cfg["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == key)
+            .unwrap();
+        assert_ne!(field["required"], json!(true), "{key} must be optional");
+    }
+
+    Ok(())
+}

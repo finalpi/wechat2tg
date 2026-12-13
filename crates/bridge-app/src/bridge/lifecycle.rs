@@ -91,7 +91,7 @@ impl Bridge {
                     "WeChat session restored with preserved device identity"
                 );
                 let owner = self.owner_id();
-                if owner != 0 {
+                if self.is_telegram_ready() && owner != 0 {
                     let en = self
                         .runtime_cfg
                         .read()
@@ -124,7 +124,7 @@ impl Bridge {
             }
         }
         let owner = self.owner_id();
-        if owner != 0 {
+        if self.is_telegram_ready() && owner != 0 {
             let _ = self
                 .tg
                 .send_message(
@@ -143,47 +143,8 @@ impl Bridge {
     /// 3. Empty strings `("", "")` on fresh first login so `wx2tg-server` generates a protocol-native
     ///    device fingerprint (NEVER a fabricated random ID).
     pub(super) async fn resolve_stable_device_identity(&self) -> (String, String) {
-        if self.cfg.wx_device_id.is_some() || self.cfg.wx_device_name.is_some() {
-            return (
-                self.cfg.wx_device_id.clone().unwrap_or_default(),
-                self.cfg.wx_device_name.clone().unwrap_or_default(),
-            );
-        }
-        if let Ok(Some(saved)) = self.store.get_session().await
-            && saved
-                .device_type
-                .eq_ignore_ascii_case(&self.cfg.wx_device_type)
-            && (!saved.device_id.is_empty() || !saved.device_name.is_empty())
-        {
-            return (saved.device_id, saved.device_name);
-        }
-        let kv_type = self
-            .store
-            .get_kv("v6-device-type")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        if !kv_type.trim().is_empty()
-            && !kv_type.trim().eq_ignore_ascii_case(&self.cfg.wx_device_type)
-        {
-            return (String::new(), String::new());
-        }
-        let kv_id = self
-            .store
-            .get_kv("v6-device-id")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let kv_name = self
-            .store
-            .get_kv("v6-device-name")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        (kv_id, kv_name)
+        let dt = self.effective_device_type().await;
+        self.resolve_stable_device_identity_for(&dt).await
     }
 
     /// Initiates QR login flow reusing the exact persisted DeviceID/DeviceName and sends QR PNG.
@@ -214,9 +175,10 @@ impl Bridge {
             inter.active_qr_chat = Some((notify_chat_id, 0, std::time::Instant::now()));
         }
         let (device_id, device_name) = self.resolve_stable_device_identity().await;
+        let device_type = self.effective_device_type().await;
         let qr = match self
             .wx
-            .get_qr(&self.cfg.wx_device_type, &device_id, &device_name)
+            .get_qr(&device_type, &device_id, &device_name)
             .await
         {
             Ok(q) => q,
@@ -381,96 +343,38 @@ impl Bridge {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        // Immediately fetch and persist server-cached Deviceid_str & DeviceName
-                        // matching wx2tg-puppet's loginSuccess() behavior.
-                        let (cached_id, cached_name) = bridge
-                            .wx
-                            .get_cache_info(wxid)
+                        let device_type = bridge.effective_device_type().await;
+                        if let Err(err) = bridge
+                            .finalize_wechat_login(
+                                wxid,
+                                nickname,
+                                &device_type,
+                                &device_id,
+                                &device_name,
+                            )
                             .await
-                            .ok()
-                            .flatten()
-                            .unwrap_or((device_id.clone(), device_name.clone()));
-                        let session = AccountSession {
-                            wxid: wxid.to_string(),
-                            nickname: nickname.clone(),
-                            device_type: bridge.cfg.wx_device_type.clone(),
-                            device_id: cached_id,
-                            device_name: cached_name,
-                            updated_at: Utc::now().timestamp(),
-                        };
-                        if bridge
-                            .cfg
-                            .wx_wxid
-                            .as_deref()
-                            .is_some_and(|expected| expected != wxid)
-                            || bridge
-                                .store
-                                .get_kv("account-owner")
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some_and(|old| old != wxid)
-                            || bridge
-                                .store
-                                .get_kv("v6-wxid")
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some_and(|old| old != wxid)
                         {
                             let _ = bridge.tg.delete_message(notify_chat_id, qr_msg_id).await;
                             let _ = bridge
                                 .tg
                                 .send_message(
                                     notify_chat_id,
-                                    "扫码账号和原有会话不同，已停止接管。请使用原微信账号。",
+                                    &err.to_string(),
                                     &SendOptions::default(),
                                 )
                                 .await;
                             return;
                         }
-                        if bridge.store.set_kv("account-owner", wxid).await.is_err()
-                            || bridge.store.save_session(&session).await.is_err()
                         {
-                            return;
+                            let mut st = bridge.webui_qr_auth.lock().await;
+                            st.state = "logged_in".into();
+                            st.qr_data_url = None;
+                            st.expires_at = None;
+                            st.message = None;
                         }
-                        if bridge.store.set_kv("wx-signed-out", "0").await.is_err() {
-                            return;
-                        }
-                        *bridge.interactions.lock().await = InteractionStore::default();
-                        *bridge.active_wxid.write().await = Some(wxid.to_string());
-                        bridge.wechat_connected_at.store(
-                            Utc::now().timestamp(),
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        bridge
-                            .offline_alerted
-                            .store(false, std::sync::atomic::Ordering::Relaxed);
-                        bridge
-                            .hb_failures
-                            .store(0, std::sync::atomic::Ordering::Relaxed);
-                        bridge
-                            .sync_failures
-                            .store(0, std::sync::atomic::Ordering::Relaxed);
-                        crate::notify::wechat_online(true);
-                        if let Some(ref wui) = bridge.webui_state {
-                            wui.publish_event(WebUiEvent::StatusChanged {
-                                wechat_logged_in: true,
-                            });
-                        }
-                        let _ = bridge.wx.enable_auto_heartbeat(wxid).await;
+                        bridge.publish_wechat_auth_event();
                         let _ = bridge.tg.delete_message(notify_chat_id, qr_msg_id).await;
-                        {
-                            let mut cfg = bridge.runtime_cfg.write().await;
-                            if !cfg.onboarding_completed {
-                                cfg.onboarding_completed = true;
-                                let snapshot = cfg.clone();
-                                drop(cfg);
-                                let _ = bridge.store.save_v6_bot_config(&snapshot).await;
-                            }
-                        }
                         bridge.send_wechat_login_ready_card(notify_chat_id).await;
-                        bridge.spawn_background_directory_sync(wxid.to_string());
                         return;
                     } else if status == 4 {
                         let _ = bridge.tg.delete_message(notify_chat_id, qr_msg_id).await;
@@ -489,10 +393,11 @@ impl Bridge {
                 }
             }
             if need_refresh {
+                let device_type = bridge.effective_device_type().await;
                 if refreshes < 3
                     && let Ok(next_qr) = bridge
                         .wx
-                        .get_qr(&bridge.cfg.wx_device_type, &device_id, &device_name)
+                        .get_qr(&device_type, &device_id, &device_name)
                         .await
                 {
                     let next_png = if let Some(inner_link) = extract_qr_link(&next_qr.qr_url) {
@@ -1190,6 +1095,7 @@ impl Bridge {
         if !self
             .offline_alerted
             .swap(true, std::sync::atomic::Ordering::Relaxed)
+            && self.is_telegram_ready()
             && owner != 0
         {
             let _ = self
@@ -1306,7 +1212,7 @@ impl Bridge {
                 let _ = self.wx.enable_auto_heartbeat(&session.wxid).await;
                 info!(wxid = %session.wxid, "WeChat session auto-recovered in background watchdog");
                 let owner = self.owner_id();
-                if owner != 0 {
+                if self.is_telegram_ready() && owner != 0 {
                     let en = self.runtime_cfg.read().await.language.starts_with("en");
                     let _ = self
                         .tg

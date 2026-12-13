@@ -49,8 +49,10 @@ mod outbox_delivery;
 mod slash_commands;
 mod tg_inbound;
 mod wechat_inbound;
+mod webui_auth;
 use automation_exec::*;
 use helpers::*;
+pub(crate) use webui_auth::{SharedWechatAuthPort, WebuiQrAuthState};
 pub(crate) use helpers::{
     MentionDisambigError, is_definite_wechat_send_rejection, is_likely_raw_wxid,
     prompt_cancel_button, prompt_cancel_markup, resolve_direct_room_mentions_from,
@@ -90,23 +92,26 @@ pub struct Bridge {
     pub(crate) runtime_cfg: Arc<RwLock<BotRuntimeConfig>>,
     pub(crate) sender_streak: TelegramSenderStreak,
     pub(crate) interactions: Arc<Mutex<InteractionStore>>,
-    owner_id: std::sync::atomic::AtomicI64,
+    pub(crate) tg_ready: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) effective_device_type: Arc<RwLock<String>>,
+    pub(crate) webui_qr_auth: Arc<Mutex<WebuiQrAuthState>>,
+    owner_id: Arc<std::sync::atomic::AtomicI64>,
     active_wxid: Arc<RwLock<Option<String>>>,
-    recent_ids: Mutex<(HashSet<String>, VecDeque<String>)>,
+    recent_ids: Arc<Mutex<(HashSet<String>, VecDeque<String>)>>,
     pub(crate) group_create_lock: Arc<RwLock<()>>,
     classifier_state: Mutex<AccountClassifierState>,
     directory_backfill_lock: Mutex<()>,
     pub(crate) started_at: i64,
-    pub(crate) wechat_connected_at: std::sync::atomic::AtomicI64,
+    pub(crate) wechat_connected_at: Arc<std::sync::atomic::AtomicI64>,
     archived: Mutex<HashSet<i64>>,
     archive_trigger: Arc<tokio::sync::Notify>,
     archived_initialized: std::sync::atomic::AtomicBool,
     archive_flood_until: std::sync::atomic::AtomicI64,
-    hb_failures: std::sync::atomic::AtomicU32,
-    sync_failures: std::sync::atomic::AtomicU32,
-    offline_alerted: std::sync::atomic::AtomicBool,
+    hb_failures: Arc<std::sync::atomic::AtomicU32>,
+    sync_failures: Arc<std::sync::atomic::AtomicU32>,
+    offline_alerted: Arc<std::sync::atomic::AtomicBool>,
     recovery_lock: Mutex<()>,
-    recovery_backoff_until: std::sync::atomic::AtomicI64,
+    recovery_backoff_until: Arc<std::sync::atomic::AtomicI64>,
     /// Per-conversation outbound echo barrier preventing WeChat self-echo arrival from
     /// racing ahead of `journal_telegram` receipt persistence (`v6` parity).
     outbound_send_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -181,6 +186,8 @@ impl Bridge {
         archive_trigger: Arc<tokio::sync::Notify>,
     ) -> Arc<Self> {
         let initial_owner = cfg.tg_owner_id;
+        let initial_dt = cfg.wx_device_type.clone();
+        let initial_tg_ready = tg.is_enabled() && bot_id > 0;
         Arc::new(Self {
             cfg,
             store,
@@ -195,25 +202,95 @@ impl Bridge {
             runtime_cfg,
             sender_streak: TelegramSenderStreak::default(),
             interactions: Arc::new(Mutex::new(InteractionStore::default())),
-            owner_id: std::sync::atomic::AtomicI64::new(initial_owner),
+            tg_ready: Arc::new(std::sync::atomic::AtomicBool::new(initial_tg_ready)),
+            effective_device_type: Arc::new(RwLock::new(initial_dt.clone())),
+            webui_qr_auth: Arc::new(Mutex::new(WebuiQrAuthState {
+                device_type: initial_dt,
+                ..Default::default()
+            })),
+            owner_id: Arc::new(std::sync::atomic::AtomicI64::new(initial_owner)),
             active_wxid: Arc::new(RwLock::new(None)),
-            recent_ids: Mutex::new((HashSet::new(), VecDeque::new())),
+            recent_ids: Arc::new(Mutex::new((HashSet::new(), VecDeque::new()))),
             group_create_lock: Arc::new(RwLock::new(())),
             classifier_state: Mutex::new(AccountClassifierState::default()),
             directory_backfill_lock: Mutex::new(()),
             started_at: Utc::now().timestamp(),
-            wechat_connected_at: std::sync::atomic::AtomicI64::new(Utc::now().timestamp()),
+            wechat_connected_at: Arc::new(std::sync::atomic::AtomicI64::new(Utc::now().timestamp())),
             archived: Mutex::new(load_auto_archived_state()),
             archive_trigger,
             archived_initialized: std::sync::atomic::AtomicBool::new(false),
             archive_flood_until: std::sync::atomic::AtomicI64::new(0),
-            hb_failures: std::sync::atomic::AtomicU32::new(0),
-            sync_failures: std::sync::atomic::AtomicU32::new(0),
-            offline_alerted: std::sync::atomic::AtomicBool::new(false),
+            hb_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sync_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            offline_alerted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             recovery_lock: Mutex::new(()),
-            recovery_backoff_until: std::sync::atomic::AtomicI64::new(0),
+            recovery_backoff_until: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             outbound_send_locks: Mutex::new(HashMap::new()),
             in_flight_wx_deliveries: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            recall_media_cache: std::sync::Mutex::new(VecDeque::new()),
+        })
+    }
+
+    pub fn is_telegram_ready(&self) -> bool {
+        self.tg.is_enabled() && self.tg_ready.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Creates a Telegram-attached `Bridge` sharing all live WeChat/WebUI runtime state from `self`.
+    /// Used when Telegram Bot API becomes reachable after startup in resilient degraded mode.
+    pub fn with_telegram_runtime(
+        &self,
+        tg: TelegramClient,
+        bot_id: i64,
+        bot_username: Option<String>,
+        bot_mtproto: Option<BotMtprotoClient>,
+        user_mtproto: Option<UserMtprotoClient>,
+        resolved_owner_id: Option<i64>,
+    ) -> Arc<Self> {
+        if let Some(uid) = resolved_owner_id
+            && uid > 0
+            && self.owner_id() == 0
+        {
+            self.owner_id
+                .store(uid, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.tg_ready
+            .store(tg.is_enabled() && bot_id > 0, std::sync::atomic::Ordering::SeqCst);
+        Arc::new(Self {
+            cfg: self.cfg.clone(),
+            store: Arc::clone(&self.store),
+            wx: self.wx.clone(),
+            tg,
+            bot_id,
+            bot_username,
+            bot_mtproto,
+            user_mtproto,
+            media: self.media.clone(),
+            webui_state: self.webui_state.clone(),
+            runtime_cfg: Arc::clone(&self.runtime_cfg),
+            sender_streak: TelegramSenderStreak::default(),
+            interactions: Arc::clone(&self.interactions),
+            tg_ready: Arc::clone(&self.tg_ready),
+            effective_device_type: Arc::clone(&self.effective_device_type),
+            webui_qr_auth: Arc::clone(&self.webui_qr_auth),
+            owner_id: Arc::clone(&self.owner_id),
+            active_wxid: Arc::clone(&self.active_wxid),
+            recent_ids: Arc::clone(&self.recent_ids),
+            group_create_lock: Arc::new(RwLock::new(())),
+            classifier_state: Mutex::new(AccountClassifierState::default()),
+            directory_backfill_lock: Mutex::new(()),
+            started_at: self.started_at,
+            wechat_connected_at: Arc::clone(&self.wechat_connected_at),
+            archived: Mutex::new(load_auto_archived_state()),
+            archive_trigger: Arc::clone(&self.archive_trigger),
+            archived_initialized: std::sync::atomic::AtomicBool::new(false),
+            archive_flood_until: std::sync::atomic::AtomicI64::new(0),
+            hb_failures: Arc::clone(&self.hb_failures),
+            sync_failures: Arc::clone(&self.sync_failures),
+            offline_alerted: Arc::clone(&self.offline_alerted),
+            recovery_lock: Mutex::new(()),
+            recovery_backoff_until: Arc::clone(&self.recovery_backoff_until),
+            outbound_send_locks: Mutex::new(HashMap::new()),
+            in_flight_wx_deliveries: Arc::clone(&self.in_flight_wx_deliveries),
             recall_media_cache: std::sync::Mutex::new(VecDeque::new()),
         })
     }
@@ -239,6 +316,7 @@ impl Bridge {
         };
         if let Some((chat_id, msg_id, _)) = old
             && msg_id > 0
+            && self.is_telegram_ready()
         {
             let _ = self.tg.delete_message(chat_id, msg_id).await;
         }
@@ -303,9 +381,11 @@ impl Bridge {
         if let Some(wui) = &self.webui_state {
             wui.hydrate_automation().await;
         }
-        let commands =
-            crate::commands::welcome::commands_for(&self.runtime_cfg.read().await.language);
-        let _ = self.tg.set_my_commands(&commands).await;
+        if self.is_telegram_ready() {
+            let commands =
+                crate::commands::welcome::commands_for(&self.runtime_cfg.read().await.language);
+            let _ = self.tg.set_my_commands(&commands).await;
+        }
     }
 
     pub fn active_wxid_handle(&self) -> Arc<tokio::sync::RwLock<Option<String>>> {

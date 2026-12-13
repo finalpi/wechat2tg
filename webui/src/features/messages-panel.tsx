@@ -1,6 +1,7 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {AlertCircle, ArrowDown, ArrowLeft, Command, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRight, Users, Settings, Sun, Moon, LogOut} from 'lucide-react'
+import {AlertCircle, ArrowDown, ArrowLeft, Command, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRight, Users, Settings, Sun, Moon, LogOut, QrCode, Send} from 'lucide-react'
+import {AccountConnectDialog} from './account-connect-dialog'
 import {NotificationSettingsDialog} from './notification-settings'
 import {ChatInfoDialog, CreateGroupDialog} from './chat-management-dialogs'
 import {ChatInfoDrawer} from './chat-info-drawer'
@@ -85,11 +86,11 @@ function MessageActions({children}:{children:ReactNode}) {
   </div>
 }
 
-function ConnectionDetails({state, status}: {state: MessageConnectionState; status: MessageStatus}) {
+function ConnectionDetails({state, status, onOpenAccount}: {state: MessageConnectionState; status: MessageStatus; onOpenAccount?: (tab: 'wechat' | 'telegram') => void}) {
   const tgEnabled = status.telegramEnabled !== false
   const healthy = state === 'connected' && status.wechatOnline && (!tgEnabled || Boolean(status.telegramOnline))
   const polling = status.telegramPolling
-  const pollingLabel = polling && {starting:'等待首次轮询成功',healthy:'更新拉取正常',retrying:'轮询失败，正在重试',stalled:'轮询进度停滞',stopped:'轮询已停止'}[polling.state]
+  const pollingLabel = polling && {starting:'等待首次轮询成功',healthy:'更新拉取正常',retrying:'轮询失败，正在重试',stalled:'轮询进度停滞',stopped:'轮询已停止',reconnecting:'后台重连中'}[polling.state as string]
   const stamp = (value:number|null)=>value === null ? '暂无' : new Date(value).toLocaleString()
   const dotTone = status.demo ? 'bg-info' : healthy ? 'bg-success' : state === 'connected' ? 'bg-warning' : 'bg-destructive'
   return <Dialog><DialogTrigger asChild>
@@ -97,13 +98,23 @@ function ConnectionDetails({state, status}: {state: MessageConnectionState; stat
       <span aria-hidden="true" className={cn('size-2.5 rounded-full', dotTone)} />
     </Button>
   </DialogTrigger><DialogContent>
-    <DialogHeader><DialogTitle>连接状态</DialogTitle><DialogDescription>{status.demo?'本地演示数据，没有连接微信或 Telegram。':tgEnabled?'浏览器实时连接与 Telegram 更新轮询分别检测，连接 WebUI 不代表机器人正在正常收取消息。':'当前处于独立 WebUI 模式（未启用 Telegram 桥接）。'}</DialogDescription></DialogHeader>
+    <DialogHeader><DialogTitle>连接状态</DialogTitle><DialogDescription>{status.demo?'本地演示数据，没有连接微信或 Telegram。':tgEnabled?'浏览器实时连接与 Telegram 更新轮询分别检测；微信与 Telegram 均可直接在 WebUI 登录管理。':'当前处于纯 WebUI / MCP 模式（未启用 Telegram 桥接），可独立收发微信。'}</DialogDescription></DialogHeader>
     <div className="flex flex-wrap gap-2"><ConnectionBadge state={state} />
       <Badge variant={status.wechatOnline ? 'secondary' : 'outline'}>{status.demo ? '模拟微信连接' : status.wechatOnline ? '微信在线' : '微信离线'}</Badge>
       {tgEnabled
         ? <Badge variant={status.telegramOnline ? 'secondary' : 'outline'}>{status.demo ? '模拟 Telegram 连接' : status.telegramOnline ? 'Telegram 在线' : 'Telegram 离线'}</Badge>
         : <Badge variant="secondary">独立模式（未启用 Telegram）</Badge>}
     </div>
+    {!status.demo && onOpenAccount && (
+      <div className="flex flex-wrap gap-2 pt-1">
+        <Button size="sm" variant={status.wechatOnline ? 'outline' : 'default'} onClick={() => onOpenAccount('wechat')}>
+          <QrCode className="size-3.5" /> {status.wechatOnline ? '管理微信账号' : '扫码登录微信'}
+        </Button>
+        <Button size="sm" variant="outline" onClick={() => onOpenAccount('telegram')}>
+          <Send className="size-3.5" /> 管理 / 登录 Telegram
+        </Button>
+      </div>
+    )}
     {polling && <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm" aria-label="Telegram 轮询详情">
       <dt className="text-muted-foreground">轮询状态</dt><dd>{pollingLabel}{polling.inFlight?' · 请求进行中':''}</dd>
       <dt className="text-muted-foreground">最近成功拉取</dt><dd>{polling.lastSuccessAt === null?'尚未成功拉取更新':stamp(polling.lastSuccessAt)}</dd>
@@ -662,6 +673,12 @@ export function MessagesPanel({
   const contactOffset = useRef(0)
   const [events] = useState(createMessageEventHub)
   const [connection, setConnection] = useState<MessageConnectionState>('connecting')
+  const [accountOpen, setAccountOpen] = useState(false)
+  const [accountTab, setAccountTab] = useState<'wechat' | 'telegram'>('wechat')
+  const openAccountDialog = useCallback((nextTab: 'wechat' | 'telegram' = 'wechat') => {
+    setAccountTab(nextTab)
+    setAccountOpen(true)
+  }, [])
   const logout = useRef(onLogout)
   logout.current = onLogout
   const logoutStarted = useRef(false)
@@ -1013,12 +1030,33 @@ export function MessagesPanel({
       onOpenPalette={() => setPaletteOpen(true)}
     />
     <ThemePaletteDialog themeSystem={themeSystem} open={paletteOpen} onOpenChange={setPaletteOpen} trigger={false} />
+    {!status.demo && (
+      <AccountConnectDialog
+        open={accountOpen}
+        onOpenChange={setAccountOpen}
+        initialTab={accountTab}
+        token={token}
+        events={events}
+        onAuthError={onAuthError}
+        onStatusUpdated={() => {
+          events.emit({event: 'change', data: {type: 'status'}})
+          events.emit({event: 'change', data: {type: 'contacts'}})
+        }}
+        onOpenSettings={onManage}
+      />
+    )}
 
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
       {/* Column 1: Slim Icon Rail (w-16, desktop only) */}
       <nav aria-label="主导航" className="hidden w-16 shrink-0 flex-col items-center justify-between border-r border-sidebar-border bg-sidebar py-3.5 select-none md:flex">
         <div className="flex flex-col items-center gap-3">
-          <div className="relative flex size-10 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow-xs" title="wechat2tg">
+          <button
+            type="button"
+            onClick={() => !status.demo && openAccountDialog('wechat')}
+            className="relative flex size-10 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow-xs transition-transform hover:scale-105"
+            title={status.wechatOnline ? '账号与连接管理' : '点击登录微信'}
+            aria-label="账号与连接管理"
+          >
             <MessageSquare className="size-5" />
             <span
               aria-hidden="true"
@@ -1027,7 +1065,7 @@ export function MessagesPanel({
                 connection === 'connected' && status.wechatOnline ? 'bg-success' : 'bg-warning',
               )}
             />
-          </div>
+          </button>
           <div className="mt-1 flex flex-col items-center gap-1.5">
             <Button
               variant="ghost"
@@ -1177,15 +1215,23 @@ export function MessagesPanel({
                   <TabsTrigger value="contact" className="h-7 flex-1 rounded-lg text-xs">私聊</TabsTrigger>
                 </TabsList>
               </Tabs>
-              <ConnectionDetails state={connection} status={status} />
+              <ConnectionDetails state={connection} status={status} onOpenAccount={openAccountDialog} />
             </div>
           ) : (
             <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
               <span className="font-medium text-foreground">通讯录</span>
-              <ConnectionDetails state={connection} status={status} />
+              <ConnectionDetails state={connection} status={status} onOpenAccount={openAccountDialog} />
             </div>
           )}
         </div>
+        {!status.demo && !status.wechatOnline && (
+          <div className="flex items-center justify-between gap-2 border-b border-border/75 bg-warning/10 px-3 py-2 text-xs">
+            <span className="truncate font-medium text-foreground">微信尚未登录</span>
+            <Button size="sm" className="h-7 shrink-0 rounded-lg px-2.5 text-xs" onClick={() => openAccountDialog('wechat')}>
+              <QrCode className="size-3.5" /> 扫码登录
+            </Button>
+          </div>
+        )}
         {(refreshing || refreshFeedback) && <Alert variant={refreshFeedback?.kind==='error'?'destructive':'default'} className="rounded-none border-x-0 py-2" role={refreshFeedback?.kind==='error'?'alert':'status'} aria-label="联系人刷新状态"><AlertDescription>{refreshing?'正在刷新列表与数量…':refreshFeedback?.message}</AlertDescription></Alert>}
         {error && <Alert variant="destructive" className="rounded-none border-x-0"><AlertDescription>{error}</AlertDescription></Alert>}
         <div className="wx-scroll flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-2" aria-label="会话列表">
@@ -1297,8 +1343,30 @@ export function MessagesPanel({
           )}
         </>
       ) : (
-        <div className="chat-stage-ambient hidden flex-1 bg-background md:flex">
-          <Placeholder title="wechat2tg" detail="从左侧选择会话，或按 ⌘K 快速搜索联系人与快捷操作。" />
+        <div className="chat-stage-ambient hidden flex-1 flex-col items-center justify-center gap-4 bg-background p-6 md:flex">
+          {!status.demo && !status.wechatOnline ? (
+            <div className="flex max-w-sm flex-col items-center gap-4 rounded-2xl border border-border/80 bg-card/90 p-6 text-center shadow-xs">
+              <div className="flex size-12 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+                <QrCode className="size-6" />
+              </div>
+              <div className="flex flex-col gap-1">
+                <h2 className="text-base font-semibold">登录微信开始使用</h2>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  无需登录 Telegram，扫码登录微信后即可直接在 WebUI 与 MCP 中收发微信消息。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button className="rounded-xl" onClick={() => openAccountDialog('wechat')}>
+                  <QrCode className="size-4" /> 扫码登录微信
+                </Button>
+                <Button variant="outline" className="rounded-xl" onClick={() => openAccountDialog('telegram')}>
+                  <Send className="size-4" /> Telegram 连接
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <Placeholder title="wechat2tg" detail="从左侧选择会话，或按 ⌘K 快速搜索联系人与快捷操作。" />
+          )}
         </div>
       )}
     </div>

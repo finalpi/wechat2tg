@@ -1,4 +1,4 @@
-export interface MessageChange {type: 'messages' | 'contacts' | 'status'; wxId?: string; ids?: number[]}
+export interface MessageChange {type: 'messages' | 'contacts' | 'status' | 'wechat_auth'; wxId?: string; ids?: number[]}
 export type MessageEvent = {event: 'ready'} | {event: 'change'; data: MessageChange}
 export type MessageConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected'
 export interface SSEEvent {event: string; data: string}
@@ -41,7 +41,7 @@ export function decodeMessageEvent(frame: SSEEvent): MessageEvent | undefined {
     const value: unknown = JSON.parse(frame.data)
     if (!value || typeof value !== 'object') return
     const change = value as MessageChange
-    if (!['messages', 'contacts', 'status'].includes(change.type)) return
+    if (!['messages', 'contacts', 'status', 'wechat_auth'].includes(change.type)) return
     if (change.wxId !== undefined && typeof change.wxId !== 'string') return
     if (change.ids !== undefined && !Array.isArray(change.ids)) return
     return {event: 'change', data: {

@@ -351,7 +351,9 @@ impl Bridge {
                         state["feeDesc"] = serde_json::json!(fee_norm);
                     }
                     let _ = self.store.set_kv(&tf_key, &state.to_string()).await;
-                    if let Some((cid, mid)) = target_tg {
+                    if self.is_telegram_ready()
+                        && let Some((cid, mid)) = target_tg
+                    {
                         let cb_data = if 7 + tid_trim.len() <= 64 {
                             format!("tfs:kv:{tid_trim}")
                         } else {
@@ -451,7 +453,9 @@ impl Bridge {
                     }
                     None => None,
                 };
-                if let Some((target_chat, target_topic)) = target_route {
+                if self.is_telegram_ready()
+                    && let Some((target_chat, target_topic)) = target_route
+                {
                     let sent = self
                         .send_new_friend_card(
                             target_chat,
@@ -517,7 +521,7 @@ impl Bridge {
             } else {
                 rt_cfg.chat_id
             };
-            if owner_chat != 0 {
+            if self.is_telegram_ready() && owner_chat != 0 {
                 let en = rt_cfg.language.starts_with("en");
                 let token = self.interactions.lock().await.register_callback(
                     PendingCallbackAction::FriendRequest {
@@ -755,6 +759,12 @@ impl Bridge {
                 ?official,
                 "skipping official/unclassified account message per receivePublicAccount/onlyReceiveOfficialNotify"
             );
+            return Ok(());
+        }
+
+        // In standalone WebUI/MCP mode (or while Telegram is reconnecting), inbox persistence,
+        // live SSE events, and WeChat-side automations have already completed above.
+        if !self.is_telegram_ready() {
             return Ok(());
         }
 

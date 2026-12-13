@@ -84,7 +84,34 @@ interface TelegramPollingStatus {
   lastAttemptAt:number|null; lastSuccessAt:number|null; lastFailureAt:number|null
   lastError:string|null; consecutiveFailures:number; lastDurationMs:number|null; requestTimeoutMs:number
 }
-export interface MessageStatus {available: boolean; wechatOnline: boolean; telegramOnline?: boolean; telegramEnabled?: boolean; mode?: string; telegramPolling?:TelegramPollingStatus; directoryAvailable: boolean; demo?: boolean}
+export interface MessageStatus {available: boolean; wechatOnline: boolean; wechatAuthAvailable?: boolean; telegramOnline?: boolean; telegramEnabled?: boolean; mode?: string; telegramPolling?:TelegramPollingStatus; directoryAvailable: boolean; demo?: boolean}
+export interface WechatAuthStatus {
+  online: boolean
+  wxid?: string | null
+  nickname?: string | null
+  deviceType: string
+  deviceName?: string | null
+  supportedDeviceTypes: string[]
+  hasSavedSession: boolean
+  state: 'idle' | 'qr_ready' | 'scanned' | 'logged_in' | 'expired' | 'cancelled' | 'error' | string
+  qrDataUrl?: string | null
+  expiresAt?: number | null
+  message?: string | null
+}
+export interface TelegramAuthStatus {
+  enabled: boolean
+  botConnected: boolean
+  botId?: number | null
+  botUsername?: string | null
+  botError?: string | null
+  mtprotoConfigured: boolean
+  mtprotoReady: boolean
+  userAuthorized: boolean
+  userSummary?: string | null
+  step: 'idle' | 'awaiting_code' | 'awaiting_password' | 'authorized' | string
+  passwordHint?: string | null
+  message?: string | null
+}
 export interface Member {wxId: string; name: string; nickname: string; displayName: string; hasAvatar: boolean}
 export interface MembersPage {members: Member[]; hasMore: boolean; offset: number; total: number}
 export interface RoomManagementInfo {
@@ -158,6 +185,40 @@ export const messagesApi = {
       method: 'POST',
       body: JSON.stringify({wxId, confirm: true}),
     }),
+  wechatAuthStatus: (token: string, signal?: AbortSignal) =>
+    request<WechatAuthStatus>('/api/wechat/auth/status', token, {signal, cache: 'no-store'}),
+  wechatStartQr: (token: string, options?: {deviceType?: string; force?: boolean}) =>
+    request<WechatAuthStatus>('/api/wechat/auth/qr', token, {
+      method: 'POST',
+      body: JSON.stringify(options || {}),
+    }),
+  wechatCancelQr: (token: string) =>
+    request<WechatAuthStatus>('/api/wechat/auth/cancel', token, {method: 'POST', body: '{}'}),
+  wechatRelogin: (token: string) =>
+    request<WechatAuthStatus>('/api/wechat/auth/relogin', token, {method: 'POST', body: '{}'}),
+  wechatLogout: (token: string) =>
+    request<WechatAuthStatus>('/api/wechat/auth/logout', token, {method: 'POST', body: '{}'}),
+  telegramAuthStatus: (token: string, signal?: AbortSignal) =>
+    request<TelegramAuthStatus>('/api/telegram/auth/status', token, {signal, cache: 'no-store'}),
+  telegramRequestCode: (token: string, phone: string) =>
+    request<TelegramAuthStatus>('/api/telegram/auth/code', token, {
+      method: 'POST',
+      body: JSON.stringify({phone}),
+    }),
+  telegramSubmitCode: (token: string, code: string) =>
+    request<TelegramAuthStatus>('/api/telegram/auth/verify', token, {
+      method: 'POST',
+      body: JSON.stringify({code}),
+    }),
+  telegramSubmitPassword: (token: string, password: string) =>
+    request<TelegramAuthStatus>('/api/telegram/auth/password', token, {
+      method: 'POST',
+      body: JSON.stringify({password}),
+    }),
+  telegramCancelLogin: (token: string) =>
+    request<TelegramAuthStatus>('/api/telegram/auth/cancel', token, {method: 'POST', body: '{}'}),
+  telegramLogout: (token: string) =>
+    request<TelegramAuthStatus>('/api/telegram/auth/logout', token, {method: 'POST', body: '{}'}),
   send: (token: string, body: SendMessage) => request<ChatMessage>('/api/messages', token, {method: 'POST', body: JSON.stringify(body)}),
   redPacket: (token:string,id:number) => request<RedPacketResult>(`/api/messages/${id}/red-packet`,token),
   openRedPacket: (token:string,id:number,confirmation:string) => request<RedPacketResult>(`/api/messages/${id}/red-packet`,token,{method:'POST',body:JSON.stringify({confirm:true,confirmation})}),

@@ -18,6 +18,7 @@ pub(super) async fn handle_capabilities(
         "standalone": state.telegram.is_none(),
         "features": {
             "wechatDirect": true,
+            "wechatWebLogin": state.wechat_auth().is_some(),
             "sseEvents": true,
             "moments": true,
             "aiReply": true,
@@ -386,6 +387,7 @@ pub(super) async fn handle_messages_status(
     let mut payload = json!({
         "available": true,
         "wechatOnline": wechat_online,
+        "wechatAuthAvailable": state.wechat_auth().is_some(),
         "telegramOnline": tg_online,
         "directoryAvailable": true,
         "mode": state.mode(),
@@ -394,6 +396,7 @@ pub(super) async fn handle_messages_status(
             "online": wechat_online,
             "wxid": session.as_ref().map(|s| &s.wxid),
             "nickname": session.as_ref().map(|s| &s.nickname),
+            "deviceType": session.as_ref().map(|s| &s.device_type),
         },
         "telegram": tg,
     });
@@ -403,5 +406,234 @@ pub(super) async fn handle_messages_status(
         obj.insert("telegramPolling".into(), health);
     }
     Json(payload).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WechatAuthQrBody {
+    device_type: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+pub(super) async fn handle_wechat_auth_status(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Some(port) = state.wechat_auth() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "wechatAuthUnavailable");
+    };
+    Json(port.auth_status().await).into_response()
+}
+
+pub(super) async fn handle_wechat_auth_qr(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    body: Option<Json<WechatAuthQrBody>>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Some(port) = state.wechat_auth() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "wechatAuthUnavailable");
+    };
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    match port.start_qr_login(req.device_type, req.force).await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &err.to_string()),
+    }
+}
+
+pub(super) async fn handle_wechat_auth_cancel(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Some(port) = state.wechat_auth() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "wechatAuthUnavailable");
+    };
+    match port.cancel_qr_login().await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => internal_err(err),
+    }
+}
+
+pub(super) async fn handle_wechat_auth_relogin(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Some(port) = state.wechat_auth() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "wechatAuthUnavailable");
+    };
+    match port.relogin().await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &err.to_string()),
+    }
+}
+
+pub(super) async fn handle_wechat_auth_logout(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Some(port) = state.wechat_auth() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "wechatAuthUnavailable");
+    };
+    match port.logout().await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => internal_err(err),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(super) struct TgPhoneBody {
+    phone: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(super) struct TgCodeBody {
+    code: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(super) struct TgPasswordBody {
+    password: Option<String>,
+}
+
+fn disabled_telegram_auth_status() -> crate::TelegramAuthStatus {
+    crate::TelegramAuthStatus {
+        enabled: false,
+        bot_connected: false,
+        bot_id: None,
+        bot_username: None,
+        bot_error: None,
+        mtproto_configured: false,
+        mtproto_ready: false,
+        user_authorized: false,
+        user_summary: None,
+        step: "idle".into(),
+        password_hint: None,
+        message: Some("当前未启用 Telegram（纯 WebUI / MCP 模式）".into()),
+    }
+}
+
+pub(super) async fn handle_telegram_auth_status(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    match &state.telegram {
+        Some(port) => Json(port.telegram_auth_status().await).into_response(),
+        None => Json(disabled_telegram_auth_status()).into_response(),
+    }
+}
+
+pub(super) async fn handle_telegram_auth_code(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<TgPhoneBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Some(port) = &state.telegram else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "telegramDisabled");
+    };
+    let phone = body.phone.unwrap_or_default();
+    match port.request_tg_login_code(&phone).await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &err.to_string()),
+    }
+}
+
+pub(super) async fn handle_telegram_auth_verify(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<TgCodeBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Some(port) = &state.telegram else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "telegramDisabled");
+    };
+    let code = body.code.unwrap_or_default();
+    match port.submit_tg_login_code(&code).await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &err.to_string()),
+    }
+}
+
+pub(super) async fn handle_telegram_auth_password(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<TgPasswordBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Some(port) = &state.telegram else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "telegramDisabled");
+    };
+    let password = body.password.unwrap_or_default();
+    match port.submit_tg_2fa_password(&password).await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &err.to_string()),
+    }
+}
+
+pub(super) async fn handle_telegram_auth_cancel(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    match &state.telegram {
+        Some(port) => match port.cancel_tg_login().await {
+            Ok(status) => Json(status).into_response(),
+            Err(err) => internal_err(err),
+        },
+        None => Json(disabled_telegram_auth_status()).into_response(),
+    }
+}
+
+pub(super) async fn handle_telegram_auth_logout(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let Some(port) = &state.telegram else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "telegramDisabled");
+    };
+    match port.logout_tg_user().await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, &err.to_string()),
+    }
 }
 

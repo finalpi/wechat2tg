@@ -97,6 +97,25 @@ pub enum MiniAppAuthVerdict {
     Forbidden,
 }
 
+/// Live Telegram Bot + User MTProto authentication snapshot exposed to WebUI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramAuthStatus {
+    pub enabled: bool,
+    pub bot_connected: bool,
+    pub bot_id: Option<i64>,
+    pub bot_username: Option<String>,
+    pub bot_error: Option<String>,
+    pub mtproto_configured: bool,
+    pub mtproto_ready: bool,
+    pub user_authorized: bool,
+    pub user_summary: Option<String>,
+    /// `"idle" | "awaiting_code" | "awaiting_password" | "authorized"`
+    pub step: String,
+    pub password_hint: Option<String>,
+    pub message: Option<String>,
+}
+
 /// Optional integration hook injected by `bridge-app` when WebUI coexists with the Telegram bridge.
 /// In standalone WebUI mode (`wechat-webui`), this port is `None` and the binary has zero
 /// compile-time or runtime dependency on Telegram.
@@ -164,6 +183,81 @@ pub trait TelegramBridgePort: Send + Sync {
 
     /// Notifies the attached Telegram bridge when runtime config (e.g. `botUiEmoji`) changes via WebUI.
     async fn on_bot_config_updated(&self, _cfg: &BotRuntimeConfig) {}
+
+    /// Live Telegram Bot + User MTProto login status for WebUI.
+    async fn telegram_auth_status(&self) -> TelegramAuthStatus {
+        let st = self.status().await;
+        TelegramAuthStatus {
+            enabled: st.enabled,
+            bot_connected: st.enabled && st.bot_id.is_some_and(|id| id > 0),
+            bot_id: st.bot_id,
+            bot_username: st.bot_username,
+            bot_error: None,
+            mtproto_configured: st.user_mtproto_authorized || st.bot_mtproto_ready,
+            mtproto_ready: st.user_mtproto_authorized || st.bot_mtproto_ready,
+            user_authorized: st.user_mtproto_authorized,
+            user_summary: None,
+            step: if st.user_mtproto_authorized {
+                "authorized".into()
+            } else {
+                "idle".into()
+            },
+            password_hint: None,
+            message: None,
+        }
+    }
+
+    async fn request_tg_login_code(&self, _phone: &str) -> Result<TelegramAuthStatus> {
+        anyhow::bail!("Telegram 个人号登录不可用（请先配置 BOT_TOKEN、API_ID 和 API_HASH）")
+    }
+
+    async fn submit_tg_login_code(&self, _code: &str) -> Result<TelegramAuthStatus> {
+        anyhow::bail!("Telegram 个人号登录不可用")
+    }
+
+    async fn submit_tg_2fa_password(&self, _password: &str) -> Result<TelegramAuthStatus> {
+        anyhow::bail!("Telegram 个人号登录不可用")
+    }
+
+    async fn cancel_tg_login(&self) -> Result<TelegramAuthStatus> {
+        Ok(self.telegram_auth_status().await)
+    }
+
+    async fn logout_tg_user(&self) -> Result<TelegramAuthStatus> {
+        anyhow::bail!("Telegram 个人号未启用")
+    }
+}
+
+/// Live WeChat authentication & QR login snapshot exposed to WebUI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WechatAuthStatus {
+    pub online: bool,
+    pub wxid: Option<String>,
+    pub nickname: Option<String>,
+    pub device_type: String,
+    pub device_name: Option<String>,
+    pub supported_device_types: Vec<String>,
+    pub has_saved_session: bool,
+    /// `"idle" | "qr_ready" | "scanned" | "logged_in" | "expired" | "cancelled" | "error"`
+    pub state: String,
+    pub qr_data_url: Option<String>,
+    pub expires_at: Option<i64>,
+    pub message: Option<String>,
+}
+
+/// WeChat login / relogin / logout controller injected by `bridge-app` into `WebUiState`.
+#[async_trait]
+pub trait WechatAuthPort: Send + Sync {
+    async fn auth_status(&self) -> WechatAuthStatus;
+    async fn start_qr_login(
+        &self,
+        device_type: Option<String>,
+        force: bool,
+    ) -> Result<WechatAuthStatus>;
+    async fn cancel_qr_login(&self) -> Result<WechatAuthStatus>;
+    async fn relogin(&self) -> Result<WechatAuthStatus>;
+    async fn logout(&self) -> Result<WechatAuthStatus>;
 }
 
 /// Live events fanned out to connected WebUI SSE clients (works with or without Telegram).
@@ -173,6 +267,7 @@ pub enum WebUiEvent {
     Message { message: Box<InboxMessage> },
     StatusChanged { wechat_logged_in: bool },
     Contacts,
+    WechatAuth,
 }
 
 pub struct WebUiState {
@@ -184,6 +279,7 @@ pub struct WebUiState {
     pub static_dir: Option<PathBuf>,
     pub events_tx: broadcast::Sender<WebUiEvent>,
     pub telegram: Option<Arc<dyn TelegramBridgePort>>,
+    pub wechat_auth: std::sync::RwLock<Option<Arc<dyn WechatAuthPort>>>,
     pub automation: Arc<AutomationEngine>,
     pub media: MediaConverter,
     config_write: tokio::sync::Mutex<()>,
@@ -249,6 +345,7 @@ impl WebUiState {
             static_dir: static_dir.filter(|p| p.is_dir()),
             events_tx,
             telegram,
+            wechat_auth: std::sync::RwLock::new(None),
             automation: Arc::new(AutomationEngine::default()),
             media: MediaConverter::new(
                 ffmpeg_bin,
@@ -272,6 +369,16 @@ impl WebUiState {
             thumbnail_locks: tokio::sync::Mutex::new(HashMap::new()),
             revoke_in_flight: tokio::sync::Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    pub fn set_wechat_auth(&self, port: Arc<dyn WechatAuthPort>) {
+        if let Ok(mut guard) = self.wechat_auth.write() {
+            *guard = Some(port);
+        }
+    }
+
+    pub fn wechat_auth(&self) -> Option<Arc<dyn WechatAuthPort>> {
+        self.wechat_auth.read().ok().and_then(|g| g.clone())
     }
 
     pub async fn cache_avatar_url(&self, wxid: String, url: String) {
@@ -1276,6 +1383,7 @@ fn async_stream_from_broadcast(
         let mut pending_msgs: BTreeMap<String, Vec<i64>> = BTreeMap::new();
         let mut pending_status = false;
         let mut pending_contacts = false;
+        let mut pending_wechat_auth = false;
         let mut flush_deadline: Option<tokio::time::Instant> = None;
 
         async fn flush_pending(
@@ -1283,6 +1391,7 @@ fn async_stream_from_broadcast(
             pending_msgs: &mut BTreeMap<String, Vec<i64>>,
             pending_status: &mut bool,
             pending_contacts: &mut bool,
+            pending_wechat_auth: &mut bool,
         ) -> bool {
             let msgs = std::mem::take(pending_msgs);
             for (wx_id, ids) in msgs {
@@ -1309,6 +1418,15 @@ fn async_stream_from_broadcast(
             }
             if std::mem::take(pending_contacts)
                 && let Ok(payload) = serde_json::to_string(&json!({ "type": "contacts" }))
+                && tx
+                    .send(Ok(Event::default().event("change").data(payload)))
+                    .await
+                    .is_err()
+            {
+                return false;
+            }
+            if std::mem::take(pending_wechat_auth)
+                && let Ok(payload) = serde_json::to_string(&json!({ "type": "wechat_auth" }))
                 && tx
                     .send(Ok(Event::default().event("change").data(payload)))
                     .await
@@ -1343,6 +1461,7 @@ fn async_stream_from_broadcast(
                             &mut pending_msgs,
                             &mut pending_status,
                             &mut pending_contacts,
+                            &mut pending_wechat_auth,
                         )
                         .await
                     {
@@ -1363,9 +1482,14 @@ fn async_stream_from_broadcast(
                         }
                         WebUiEvent::StatusChanged { .. } => {
                             pending_status = true;
+                            force_flush = true;
                         }
                         WebUiEvent::Contacts => {
                             pending_contacts = true;
+                        }
+                        WebUiEvent::WechatAuth => {
+                            pending_wechat_auth = true;
+                            force_flush = true;
                         }
                     }
                     if force_flush {
@@ -1375,6 +1499,7 @@ fn async_stream_from_broadcast(
                             &mut pending_msgs,
                             &mut pending_status,
                             &mut pending_contacts,
+                            &mut pending_wechat_auth,
                         )
                         .await
                         {

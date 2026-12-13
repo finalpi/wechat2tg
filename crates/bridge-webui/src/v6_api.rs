@@ -54,6 +54,17 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         .route("/open/capabilities", get(handle_capabilities))
         .route("/auth/telegram", post(handle_auth_telegram))
         .route("/auth/logout", post(handle_auth_logout))
+        .route("/wechat/auth/status", get(handle_wechat_auth_status))
+        .route("/wechat/auth/qr", post(handle_wechat_auth_qr))
+        .route("/wechat/auth/cancel", post(handle_wechat_auth_cancel))
+        .route("/wechat/auth/relogin", post(handle_wechat_auth_relogin))
+        .route("/wechat/auth/logout", post(handle_wechat_auth_logout))
+        .route("/telegram/auth/status", get(handle_telegram_auth_status))
+        .route("/telegram/auth/code", post(handle_telegram_auth_code))
+        .route("/telegram/auth/verify", post(handle_telegram_auth_verify))
+        .route("/telegram/auth/password", post(handle_telegram_auth_password))
+        .route("/telegram/auth/cancel", post(handle_telegram_auth_cancel))
+        .route("/telegram/auth/logout", post(handle_telegram_auth_logout))
         .route(
             "/telegram/emoji-capability",
             get(handle_emoji_capability).post(handle_emoji_probe),

@@ -12,6 +12,7 @@ import {Spinner} from '@/components/ui/spinner'
 import {api, request, ApiError, type ConfigSnapshot, type Field} from '@/lib/api'
 import {cn} from '@/lib/utils'
 import {McpPanel} from '@/features/mcp-panel'
+import {AccountConnectCard} from '@/features/account-connect-dialog'
 import {AutomationPanel} from '@/features/automation-panel'
 import {AITools} from '@/features/ai-tools'
 import {TelegramEmojiStatus} from '@/features/telegram-emoji-status'
@@ -390,6 +391,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
                 )}
               </CardHeader>
               <CardContent className="flex flex-col gap-6">
+                {active === 'connection' && !snapshot.demo && <AccountConnectCard token={token} onAuthError={onLogout} />}
                 {active === 'forward' && !snapshot.demo && <TelegramEmojiStatus token={token} />}
                 {environment.length > 0 && (
                   <Section title={active === 'templates' ? '消息样式（实时生效）' : active === 'ai' ? 'AI 接口配置（实时生效）' : '应用配置（重启生效）'} fields={environment} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} envOverridden={snapshot.envOverridden} />
