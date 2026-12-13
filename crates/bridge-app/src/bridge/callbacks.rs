@@ -804,9 +804,10 @@ impl Bridge {
                         true,
                     );
                     let cap = (!prefix_html.is_empty()).then_some(prefix_html.as_str());
+                    // Do not reply to the placeholder file card because it is deleted right after delivery.
                     let send_opts = SendOptions {
                         topic_id: m.message_thread_id,
-                        reply_to_message_id: Some(m.message_id),
+                        reply_to_message_id: None,
                         raw_wechat_content: true,
                         ..Default::default()
                     };
@@ -972,7 +973,7 @@ impl Bridge {
                                     .send_large_stream(
                                         m.chat.id,
                                         m.message_thread_id.map(|v| v as i32),
-                                        Some(m.message_id as i32),
+                                        None,
                                         &file_name,
                                         CountingReader::new(f, ul_bytes),
                                         upload_total as usize,
@@ -1171,7 +1172,7 @@ impl Bridge {
                                             .send_large_stream(
                                                 m.chat.id,
                                                 m.message_thread_id.map(|v| v as i32),
-                                                Some(m.message_id as i32),
+                                                None,
                                                 &file_name,
                                                 CountingReader::new(
                                                     std::io::Cursor::new(bytes),
@@ -1539,9 +1540,10 @@ impl Bridge {
                     let is_room =
                         conversation.ends_with("@chatroom") || conversation.ends_with("@im.chatroom");
                     let cap = (!prefix_html.is_empty()).then_some(prefix_html.as_str());
+                    // Do not reply to the retry placeholder card because it is deleted right after delivery.
                     let send_opts = SendOptions {
                         topic_id,
-                        reply_to_message_id: Some(msg_id),
+                        reply_to_message_id: None,
                         raw_wechat_content: true,
                         ..Default::default()
                     };
@@ -1668,7 +1670,7 @@ impl Bridge {
                                         .send_large_file(
                                             chat_id,
                                             topic_id.map(|v| v as i32),
-                                            Some(msg_id as i32),
+                                            None,
                                             "retry.jpg",
                                             b,
                                             cap,
@@ -1730,7 +1732,7 @@ impl Bridge {
                                 downloaded_for_inbox = Some(ogg.clone());
                                 let voice_opts = SendOptions {
                                     topic_id,
-                                    reply_to_message_id: Some(msg_id),
+                                    reply_to_message_id: None,
                                     raw_wechat_content: true,
                                     reply_markup: row_id_opt.map(|rid| {
                                         InlineKeyboardMarkup::single_row(vec![
@@ -1877,7 +1879,7 @@ impl Bridge {
                                             .send_large_stream_with_video_meta(
                                                 chat_id,
                                                 topic_id.map(|v| v as i32),
-                                                Some(msg_id as i32),
+                                                None,
                                                 "retry.mp4",
                                                 CountingReader::new(file, ul_bytes),
                                                 b.len(),
