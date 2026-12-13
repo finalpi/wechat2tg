@@ -538,6 +538,52 @@ impl WechatPadClient {
         }))
     }
 
+    /// Fetches the logged-in account's own nickname via `/User/GetContractProfile`,
+    /// falling back to `/Friend/GetContractDetail` when needed.
+    pub async fn get_self_nickname(&self, wxid: &str) -> Result<Option<String>> {
+        if wxid.trim().is_empty() {
+            return Ok(None);
+        }
+        if let Ok(http_resp) = self
+            .http
+            .post(self.url("/User/GetContractProfile"))
+            .timeout(Duration::from_secs(5))
+            .json(&json!({ "Wxid": wxid }))
+            .send()
+            .await
+            && let Ok(resp) = http_resp.json::<ApiResponse<Value>>().await
+            && resp.code == 0
+            && let Some(data) = resp.data
+        {
+            let candidates = [
+                data.pointer("/userInfo/nickName/string"),
+                data.pointer("/userInfo/NickName/string"),
+                data.pointer("/UserInfo/NickName/string"),
+                data.pointer("/UserInfo/nickName/string"),
+                data.pointer("/userInfo/nickName"),
+                data.pointer("/NickName/string"),
+                data.pointer("/nickName/string"),
+                data.get("NickName"),
+                data.get("nickName"),
+            ];
+            for cand in candidates.into_iter().flatten() {
+                if let Some(s) = cand.as_str().map(str::trim)
+                    && !s.is_empty()
+                    && s != wxid
+                {
+                    return Ok(Some(s.to_string()));
+                }
+            }
+        }
+        if let Ok(Some(profile)) = self.get_contact_profile(wxid, wxid).await {
+            let nick = profile.nickname.trim();
+            if !nick.is_empty() && nick != wxid {
+                return Ok(Some(nick.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Fetches own personal QR code (`/User/GetQRCode`).
     pub async fn get_user_qrcode(&self, wxid: &str, style: i32) -> Result<Vec<u8>> {
         let resp: ApiResponse<Value> = self

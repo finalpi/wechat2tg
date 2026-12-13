@@ -278,6 +278,12 @@ pub trait BridgeStore: Send + Sync {
         before_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<InboxMessage>>;
+    async fn list_inbox_messages_after(
+        &self,
+        wxid: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<InboxMessage>>;
     async fn find_inbox_id(&self, wxid: &str, remote: &str) -> Result<Option<i64>>;
     async fn get_inbox_message(&self, id: i64) -> Result<Option<InboxMessage>>;
     async fn insert_inbox_message(&self, msg: &InboxMessage) -> Result<i64>;

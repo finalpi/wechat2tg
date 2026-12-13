@@ -343,7 +343,7 @@ pub(super) async fn handle_messages_status(
     if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
         return resp;
     }
-    let session = state.store.get_session().await.ok().flatten();
+    let mut session = state.store.get_session().await.ok().flatten();
     let tg = match &state.telegram {
         Some(p) => Some(p.status().await),
         None => None,
@@ -356,6 +356,33 @@ pub(super) async fn handle_messages_status(
     let tg_enabled = tg.as_ref().is_some_and(|t| t.enabled);
     let tg_online = tg_enabled && health["healthy"].as_bool().unwrap_or(true);
     let wechat_online = state.is_wechat_online(session.is_some());
+    if let Some(ref mut s) = session
+        && s.nickname.trim().is_empty()
+        && !s.wxid.trim().is_empty()
+    {
+        let mut resolved = state
+            .store
+            .get_contact(&s.wxid)
+            .await
+            .ok()
+            .flatten()
+            .map(|c| c.nickname)
+            .filter(|n| !n.trim().is_empty() && n.trim() != s.wxid);
+        if resolved.is_none()
+            && wechat_online
+            && let Ok(Ok(Some(nick))) = tokio::time::timeout(
+                std::time::Duration::from_millis(2500),
+                state.wx.get_self_nickname(&s.wxid),
+            )
+            .await
+        {
+            resolved = Some(nick);
+        }
+        if let Some(nick) = resolved {
+            s.nickname = nick;
+            let _ = state.store.save_session(s).await;
+        }
+    }
     let mut payload = json!({
         "available": true,
         "wechatOnline": wechat_online,

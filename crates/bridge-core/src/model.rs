@@ -447,6 +447,8 @@ pub struct CanonicalMessage {
     pub is_self: bool,
     pub create_time: i64,
     pub push_content: Option<String>,
+    #[serde(default)]
+    pub msg_source: Option<String>,
     pub raw_content: String,
     pub content: MessageContent,
 }

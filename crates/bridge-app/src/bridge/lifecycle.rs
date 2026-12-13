@@ -57,6 +57,11 @@ impl Bridge {
                         session.device_name = dev_name;
                     }
                 }
+                if session.nickname.trim().is_empty()
+                    && let Ok(Some(nick)) = self.wx.get_self_nickname(&session.wxid).await
+                {
+                    session.nickname = nick;
+                }
                 session.updated_at = Utc::now().timestamp();
                 let previous = self
                     .store
@@ -1274,6 +1279,11 @@ impl Bridge {
                     if !dev_name.is_empty() {
                         session.device_name = dev_name;
                     }
+                }
+                if session.nickname.trim().is_empty()
+                    && let Ok(Some(nick)) = self.wx.get_self_nickname(&session.wxid).await
+                {
+                    session.nickname = nick;
                 }
                 session.updated_at = now_ts;
                 let _ = self.store.set_kv("account-owner", &session.wxid).await;

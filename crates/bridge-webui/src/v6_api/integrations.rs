@@ -21,6 +21,134 @@ fn parse_strict_limit(args: &Value, default: i64, max: i64) -> Result<i64, Strin
     }
 }
 
+fn parse_optional_bool(args: &Value, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v.as_bool().ok_or_else(|| "invalidRequest".to_string()),
+    }
+}
+
+fn parse_optional_nonneg_i64(args: &Value, key: &str) -> Result<Option<i64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .map(Some)
+            .ok_or_else(|| "invalidRequest".to_string()),
+    }
+}
+
+/// Normalizes a message object for MCP output:
+/// - Always maps legacy `"chat_histroy"` typo -> `"chat_history"` (leaving WebUI untouched).
+/// - Always ensures local readable `"time"` accompanies `"timestamp"`.
+/// - When `compact` is true (MCP default), strips null/default WebUI-only fields (`revoke*`,
+///   `telegram*`, `senderHasAvatar`, `bodyFormat`, etc.) to save 70%+ context tokens.
+fn normalize_mcp_message(mut msg: Value, compact: bool, include_wx_id: bool) -> Value {
+    let Some(map) = msg.as_object_mut() else {
+        return msg;
+    };
+    if map.get("type").and_then(Value::as_str) == Some("chat_histroy") {
+        map.insert("type".into(), json!("chat_history"));
+    }
+    if map.get("time").is_none_or(Value::is_null)
+        && let Some(ts) = map.get("timestamp").and_then(Value::as_i64)
+        && let Some(iso) = bridge_core::format_local_time_iso(ts)
+    {
+        map.insert("time".into(), json!(iso));
+    }
+    if !compact {
+        return msg;
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(v) = map.get("id") {
+        out.insert("id".into(), v.clone());
+    }
+    if include_wx_id
+        && let Some(v) = map.get("wxId").filter(|v| !v.is_null())
+    {
+        out.insert("wxId".into(), v.clone());
+    }
+    if let Some(v) = map.get("time").filter(|v| !v.is_null()) {
+        out.insert("time".into(), v.clone());
+    }
+    if let Some(v) = map.get("timestamp") {
+        out.insert("timestamp".into(), v.clone());
+    }
+    if let Some(v) = map.get("direction").filter(|v| !v.is_null()) {
+        out.insert("direction".into(), v.clone());
+    }
+    if let Some(v) = map.get("senderId").filter(|v| !v.is_null()) {
+        out.insert("senderId".into(), v.clone());
+    }
+    if let Some(v) = map
+        .get("senderName")
+        .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+        .or_else(|| map.get("senderDisplayName").filter(|v| !v.is_null()))
+    {
+        out.insert("senderName".into(), v.clone());
+    }
+    if let Some(v) = map.get("type").filter(|v| !v.is_null()) {
+        out.insert("type".into(), v.clone());
+    }
+    if let Some(v) = map.get("body").filter(|v| !v.is_null()) {
+        out.insert("body".into(), v.clone());
+    }
+    if let Some(v) = map.get("details").filter(|v| !v.is_null()) {
+        out.insert("details".into(), v.clone());
+    }
+    if let Some(v) = map.get("attachmentId").filter(|v| !v.is_null()) {
+        out.insert("attachmentId".into(), v.clone());
+    }
+    if let Some(v) = map.get("transcript").filter(|v| !v.is_null()) {
+        out.insert("transcript".into(), v.clone());
+    }
+    if let Some(v) = map.get("transcriptAttachments").filter(|v| !v.is_null()) {
+        out.insert("transcriptAttachments".into(), v.clone());
+    }
+    if let Some(rs) = map
+        .get("revokeStatus")
+        .and_then(Value::as_str)
+        .filter(|s| *s != "none" && !s.is_empty())
+    {
+        out.insert("revokeStatus".into(), json!(rs));
+    }
+    if let Some(st) = map
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !matches!(*s, "received" | "submitted"))
+    {
+        out.insert("status".into(), json!(st));
+    }
+    Value::Object(out)
+}
+
+fn normalize_mcp_conversation(mut conv: Value, compact: bool) -> Value {
+    let Some(map) = conv.as_object_mut() else {
+        return conv;
+    };
+    if let Some(ts) = map
+        .get("lastTimestamp")
+        .or_else(|| map.get("lastActiveAt"))
+        .and_then(Value::as_i64)
+        && let Some(iso) = bridge_core::format_local_time_iso(ts)
+    {
+        map.insert("lastTime".into(), json!(iso));
+    }
+    if !compact {
+        return conv;
+    }
+    map.retain(|k, v| {
+        !v.is_null()
+            && !matches!(
+                k.as_str(),
+                "hasAvatar" | "avatar" | "avatarUrl" | "smallHeadImgUrl" | "bigHeadImgUrl"
+            )
+            && !v.as_str().is_some_and(|s| s.is_empty())
+    });
+    conv
+}
+
 fn valid_transcript_path(p: &str) -> bool {
     if p == "root" {
         return true;
@@ -140,7 +268,12 @@ impl bridge_mcp::MessageCenter for Center {
             }
             "wechat_search_contacts" | "wechat_list_conversations" => {
                 let recent = name == "wechat_list_conversations";
-                let limit = parse_strict_limit(args, if recent { 60 } else { 50 }, 100)?;
+                let limit = parse_strict_limit(args, if recent { 20 } else { 50 }, 100)?;
+                let compact = if recent {
+                    parse_optional_bool(args, "compact", true)?
+                } else {
+                    false
+                };
                 let kind = if recent {
                     Some("recent".into())
                 } else {
@@ -168,8 +301,12 @@ impl bridge_mcp::MessageCenter for Center {
                     let convs = page
                         .as_object_mut()
                         .and_then(|m| m.remove("contacts"))
-                        .unwrap_or_else(|| json!([]));
-                    page["conversations"] = convs;
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|c| normalize_mcp_conversation(c, compact))
+                        .collect::<Vec<_>>();
+                    page["conversations"] = json!(convs);
                 }
                 Ok(page)
             }
@@ -194,25 +331,81 @@ impl bridge_mcp::MessageCenter for Center {
                 Ok(page)
             }
             "wechat_read_messages" if !wx.is_empty() => {
-                let limit = parse_strict_limit(args, 50, 100)?;
-                as_json(
+                let limit = parse_strict_limit(args, 20, 100)?;
+                let before = parse_optional_nonneg_i64(args, "before")?.filter(|&b| b > 0);
+                let after = parse_optional_nonneg_i64(args, "after")?.filter(|&a| a > 0);
+                if before.is_some() && after.is_some() {
+                    return Err("invalidRequest".into());
+                }
+                let compact = parse_optional_bool(args, "compact", true)?;
+                let mentions_me = parse_optional_bool(args, "mentionsMe", false)?;
+                let fetch_limit = if mentions_me { 200 } else { limit };
+                let mut page = as_json(
                     handle_v6_messages_get(
                         st(),
                         h,
                         Query(V6MessagesQuery {
                             wx_id: Some(wx.into()),
-                            before: args["before"].as_i64(),
-                            limit: Some(limit),
+                            before,
+                            after,
+                            limit: Some(fetch_limit),
                             q: query,
                             token: None,
                         }),
                     )
                     .await,
                 )
-                .await
+                .await?;
+                let raw_msgs = page
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut filtered: Vec<Value> = if mentions_me {
+                    raw_msgs
+                        .into_iter()
+                        .filter(|m| {
+                            m.pointer("/details/mentions/mentionsMe")
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                        })
+                        .collect()
+                } else {
+                    raw_msgs
+                };
+                if mentions_me && filtered.len() > limit as usize {
+                    if after.is_some() {
+                        filtered.truncate(limit as usize);
+                    } else {
+                        let start = filtered.len() - limit as usize;
+                        filtered = filtered.split_off(start);
+                    }
+                    page["hasMore"] = json!(true);
+                }
+                if mentions_me {
+                    let next_before = filtered
+                        .first()
+                        .and_then(|m| m.get("id"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let next_after = filtered
+                        .last()
+                        .and_then(|m| m.get("id"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(after.unwrap_or(0));
+                    page["before"] = json!(next_before);
+                    page["after"] = json!(next_after);
+                }
+                let normalized: Vec<Value> = filtered
+                    .into_iter()
+                    .map(|m| normalize_mcp_message(m, compact, false))
+                    .collect();
+                page["messages"] = json!(normalized);
+                Ok(page)
             }
             "wechat_get_new_messages" => {
-                let limit = parse_strict_limit(args, 50, 100)?;
+                let limit = parse_strict_limit(args, 20, 100)?;
+                let compact = parse_optional_bool(args, "compact", true)?;
                 let max = s.store.latest_inbox_id().await.map_err(|_| "readFailed")?;
                 let mut cursor = match args.get("cursor") {
                     None | Some(Value::Null) => max,
@@ -224,7 +417,7 @@ impl bridge_mcp::MessageCenter for Center {
                         v
                     }
                 };
-                let mut messages = Vec::new();
+                let mut raw_rows = Vec::new();
                 let mut next = max;
                 'pages: while cursor < max {
                     let rows = s
@@ -243,13 +436,31 @@ impl bridge_mcp::MessageCenter for Center {
                         if m.direction != "incoming" || (!wx.is_empty() && m.wxid != wx) {
                             continue;
                         }
-                        if messages.len() == limit as usize {
+                        if raw_rows.len() == limit as usize {
                             next = cursor - 1;
                             break 'pages;
                         }
-                        messages.push(inbox_to_chat_message(m));
+                        raw_rows.push(m);
                     }
                 }
+                let (_, wechat_online, self_wxid) =
+                    load_message_format_context(s, &raw_rows).await;
+                let fmt_ctx = MessageFormatCtx {
+                    known_avatars: None,
+                    wechat_online,
+                    self_wxid: self_wxid.as_deref(),
+                };
+                let include_wx = wx.is_empty();
+                let messages: Vec<Value> = raw_rows
+                    .into_iter()
+                    .map(|m| {
+                        normalize_mcp_message(
+                            inbox_to_chat_message_with_ctx(m, &fmt_ctx),
+                            compact,
+                            include_wx,
+                        )
+                    })
+                    .collect();
                 Ok(json!({"messages":messages,"cursor":next,"hasMore":next<max}))
             }
             "wechat_get_send_status" => {

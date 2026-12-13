@@ -2672,7 +2672,7 @@ impl Bridge {
         attachment_id: Option<String>,
         telegram_status: &str,
     ) -> Option<i64> {
-        let (msg_type, body, details_val) = match &msg.content {
+        let (msg_type, body, mut details_val) = match &msg.content {
             MessageContent::Text { text } => ("text", text.clone(), None),
             MessageContent::Quote {
                 text,
@@ -2910,12 +2910,36 @@ impl Bridge {
             MessageContent::Unsupported { label, .. } => ("system", label.clone(), None),
             _ => ("other", msg.raw_content.chars().take(200).collect(), None),
         };
+        if msg.is_room
+            && let Some(src) = msg.msg_source.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            let det = bridge_core::detect_wechat_self_mention(Some(src), self_wxid);
+            if !det.at_user_list.is_empty() {
+                let member_ids: Vec<String> = det
+                    .at_user_list
+                    .into_iter()
+                    .filter(|id| !id.eq_ignore_ascii_case("notify@all"))
+                    .collect();
+                let mut obj = details_val
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                obj.insert(
+                    "mentions".into(),
+                    serde_json::json!({
+                        "memberIds": member_ids,
+                        "all": det.mentioned_all,
+                        "mentionsMe": det.mentioned_self || det.mentioned_all,
+                    }),
+                );
+                details_val = Some(serde_json::Value::Object(obj));
+            }
+        }
         let raw_to_username = if msg.is_self || msg.is_room {
             msg.conversation_id.as_str()
         } else {
             self_wxid
         };
-        let source_json = serde_json::json!({
+        let mut source_obj = serde_json::json!({
             "MsgId": msg.msg_id.to_string(),
             "NewMsgId": msg.new_msg_id,
             "FromUserName": msg.sender_id,
@@ -2923,8 +2947,13 @@ impl Bridge {
             "SelfWxid": self_wxid,
             "CreateTime": msg.create_time,
             "xml": msg.raw_content,
-        })
-        .to_string();
+        });
+        if let Some(src) = msg.msg_source.as_deref().filter(|s| !s.trim().is_empty())
+            && let Some(map) = source_obj.as_object_mut()
+        {
+            map.insert("MsgSource".into(), serde_json::json!(src));
+        }
+        let source_json = source_obj.to_string();
         let inbox_remote_id = match &msg.content {
             MessageContent::Revoke { target_msg_id, .. } if !target_msg_id.is_empty() => {
                 Some(format!("revoke:{target_msg_id}"))

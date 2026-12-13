@@ -108,6 +108,7 @@ pub fn normalize_add_msg(self_wxid: &str, raw: &RawAddMsg) -> CanonicalMessage {
         is_self,
         create_time: raw.create_time,
         push_content: raw.push_content.clone(),
+        msg_source: raw.msg_source.clone(),
         raw_content: raw_content_owned,
         content,
     }

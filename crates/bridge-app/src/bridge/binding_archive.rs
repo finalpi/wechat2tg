@@ -188,6 +188,7 @@ impl Bridge {
                 text: String::new(),
             },
             push_content: None,
+            msg_source: None,
             raw_content: String::new(),
         };
         self.resolve_or_create_binding(&self_wxid, &synthetic, official, &rt_cfg)

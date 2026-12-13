@@ -766,6 +766,21 @@ pub fn configured_tz_offset() -> FixedOffset {
     *chrono::Local::now().offset()
 }
 
+/// Formats a Unix timestamp (seconds or milliseconds) as an RFC-3339 / ISO-8601
+/// timestamp in the configured container timezone (e.g. `2026-12-13T11:37:35+08:00`).
+pub fn format_local_time_iso(ts: i64) -> Option<String> {
+    if ts <= 0 {
+        return None;
+    }
+    let secs = if ts > 100_000_000_000 { ts / 1000 } else { ts };
+    let dt = DateTime::from_timestamp(secs, 0)?;
+    Some(
+        dt.with_timezone(&configured_tz_offset())
+            .format("%Y-%m-%dT%H:%M:%S%:z")
+            .to_string(),
+    )
+}
+
 /// Parses WeChat wall-clock strings (`2026-11-13 09:10:11`) or Unix timestamps (s/ms) into (day, HH:mm).
 pub fn parse_record_time(source_time: &str, unix_candidate: &str) -> (String, String) {
     let (d, t, _) = parse_record_time_with_unix(source_time, unix_candidate);

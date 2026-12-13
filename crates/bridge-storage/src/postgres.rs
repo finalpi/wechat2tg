@@ -1836,6 +1836,29 @@ impl BridgeStore for PostgresStore {
         Ok(msgs)
     }
 
+    async fn list_inbox_messages_after(
+        &self,
+        wxid: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<InboxMessage>> {
+        let rows = sqlx::query(
+            "SELECT id, requestid, wxid, remoteid, senderid, sendername, body, direction, type,
+                    status, timestamp, attachmentid, telegramstatus, source, details, bodyformat,
+                    COALESCE(hidden, 0) AS hidden, revokestatus, revokedat, revoketelegramstatus
+             FROM inbox
+             WHERE wxid = $1 AND COALESCE(hidden, 0) = 0 AND id > $2
+             ORDER BY id ASC
+             LIMIT $3",
+        )
+        .bind(wxid)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(map_inbox).collect())
+    }
+
     async fn find_inbox_id(&self, wxid: &str, remote: &str) -> Result<Option<i64>> {
         Ok(sqlx::query_scalar("SELECT id FROM inbox WHERE wxid=$1 AND remoteid=$2 AND COALESCE(hidden,0)=0 ORDER BY id DESC LIMIT 1")
             .bind(wxid).bind(remote).fetch_optional(&self.pool).await?)

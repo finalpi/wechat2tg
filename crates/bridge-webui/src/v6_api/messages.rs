@@ -5,6 +5,8 @@ pub(super) struct V6MessagesQuery {
     #[serde(rename = "wxId", alias = "wxid")]
     pub(super) wx_id: Option<String>,
     pub(super) before: Option<i64>,
+    #[serde(default)]
+    pub(super) after: Option<i64>,
     pub(super) limit: Option<i64>,
     pub(super) q: Option<String>,
     pub(super) token: Option<String>,
@@ -376,9 +378,9 @@ pub(super) fn revoke_receipt(msg: &InboxMessage) -> (i64, i64, i64) {
 }
 
 pub(super) struct MessageFormatCtx<'a> {
-    known_avatars: Option<&'a std::collections::HashSet<String>>,
-    wechat_online: bool,
-    self_wxid: Option<&'a str>,
+    pub(super) known_avatars: Option<&'a std::collections::HashSet<String>>,
+    pub(super) wechat_online: bool,
+    pub(super) self_wxid: Option<&'a str>,
 }
 
 pub(crate) fn inbox_to_chat_message(m: InboxMessage) -> Value {
@@ -836,10 +838,42 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
     if matches!(msg_type.as_str(), "link" | "official_account" | "article") {
         covers::enrich(&mut details, m.source.as_deref(), m.id, article_revoked);
     }
+    if is_room_wx
+        && details.as_ref().and_then(|d| d.get("mentions")).is_none()
+        && let Some(raw_src) = m.source.as_deref()
+        && let Ok(src_json) = serde_json::from_str::<Value>(raw_src)
+        && let Some(msg_source) = src_json.get("MsgSource").and_then(Value::as_str)
+    {
+        let self_ref = ctx
+            .self_wxid
+            .or_else(|| src_json.get("SelfWxid").and_then(Value::as_str))
+            .unwrap_or("");
+        let det = bridge_core::detect_wechat_self_mention(Some(msg_source), self_ref);
+        if !det.at_user_list.is_empty() {
+            let member_ids: Vec<String> = det
+                .at_user_list
+                .into_iter()
+                .filter(|id| !id.eq_ignore_ascii_case("notify@all"))
+                .collect();
+            let mut obj = details
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            obj.insert(
+                "mentions".into(),
+                json!({
+                    "memberIds": member_ids,
+                    "all": det.mentioned_all,
+                    "mentionsMe": det.mentioned_self || det.mentioned_all,
+                }),
+            );
+            details = Some(Value::Object(obj));
+        }
+    }
     let mut flat_tr_attachments = Vec::new();
     if let Some(ref tr) = transcript {
         collect_flat_transcript_attachments(tr, &mut flat_tr_attachments);
     }
+    let time_iso = bridge_core::format_local_time_iso(ts_sec);
     let mut out = json!({
         "id": m.id,
         "requestId": m.request_id,
@@ -855,6 +889,7 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
         "type": msg_type,
         "status": status,
         "timestamp": ts_sec,
+        "time": time_iso,
         "attachmentId": m.attachment_id,
         "telegramStatus": m.telegram_status.as_deref().unwrap_or("skipped"),
         "telegramTracked": matches!(
@@ -917,6 +952,10 @@ pub(super) async fn handle_v6_messages_get(
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let before = q.before.filter(|&b| b > 0);
+    let after = q.after.filter(|&a| a > 0);
+    if before.is_some() && after.is_some() {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
     let server_time = Utc::now().timestamp();
 
     if let Some(wxid) = q.wx_id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -924,7 +963,15 @@ pub(super) async fn handle_v6_messages_get(
         if query.chars().count() > 100 || wxid.chars().count() > 256 {
             return error(StatusCode::BAD_REQUEST, "invalidRequest");
         }
-        let rows_res = if query.is_empty() {
+        let rows_res = if let Some(after_id) = after {
+            if !query.is_empty() {
+                return error(StatusCode::BAD_REQUEST, "invalidRequest");
+            }
+            state
+                .store
+                .list_inbox_messages_after(wxid, after_id, limit + 1)
+                .await
+        } else if query.is_empty() {
             state
                 .store
                 .list_inbox_messages(wxid, before, limit + 1)
@@ -939,7 +986,11 @@ pub(super) async fn handle_v6_messages_get(
             Ok(mut rows) => {
                 let has_more = rows.len() > limit as usize;
                 if has_more {
-                    rows.remove(0);
+                    if after.is_some() {
+                        rows.pop();
+                    } else {
+                        rows.remove(0);
+                    }
                 }
                 // Enrich group sender names from cached contacts remarks & room_members so raw wxids / "undefined" never leak.
                 if wxid.ends_with("@chatroom") || wxid.ends_with("@im.chatroom") {
@@ -971,6 +1022,7 @@ pub(super) async fn handle_v6_messages_get(
                     }
                 }
                 let next_before = rows.first().map(|m| m.id).unwrap_or(0);
+                let next_after = rows.last().map(|m| m.id).unwrap_or(after.unwrap_or(0));
                 let (avatars, wechat_online, self_wxid) =
                     load_message_format_context(&state, &rows).await;
                 let fmt_ctx = MessageFormatCtx {
@@ -987,6 +1039,7 @@ pub(super) async fn handle_v6_messages_get(
                     "serverTime": server_time,
                     "hasMore": has_more,
                     "before": next_before,
+                    "after": next_after,
                 }))
                 .into_response()
             }

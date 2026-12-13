@@ -816,3 +816,121 @@ fn legacy_file_receipts_use_original_window_and_hide_expired_actions() {
     let text = super::v6_api::inbox_to_chat_message(row);
     assert_eq!(text["canRevoke"], false);
 }
+
+#[tokio::test]
+async fn mcp_read_compact_after_mentions_and_status_nickname() -> Result<()> {
+    use bridge_mcp::MessageCenter;
+    let (s, _, _) = setup().await?;
+    // Clear session nickname and seed self contact to verify status nickname backfill.
+    s.store
+        .save_session(&AccountSession {
+            wxid: "wxid_self".into(),
+            nickname: String::new(),
+            device_type: "ipad".into(),
+            device_id: "d".into(),
+            device_name: "n".into(),
+            updated_at: 1,
+        })
+        .await?;
+    s.store
+        .upsert_contact(&Contact {
+            wxid: "wxid_self".into(),
+            nickname: "自用昵称".into(),
+            remark: String::new(),
+            alias: String::new(),
+            avatar_url: String::new(),
+            verify_flag: Some(0),
+            kind: ContactKind::Personal,
+            updated_at: 1,
+        })
+        .await?;
+
+    let room = "10086@chatroom";
+    let mut m1 = incoming("第一条普通消息", 1797133000, "synced");
+    m1.wxid = room.into();
+    m1.sender_id = Some("wxid_other".into());
+    m1.sender_name = Some("同事甲".into());
+    let id1 = s.store.insert_inbox_message(&m1).await?;
+
+    let mut m2 = incoming("@我 看一下这条", 1797133055, "synced");
+    m2.wxid = room.into();
+    m2.sender_id = Some("wxid_other".into());
+    m2.sender_name = Some("同事甲".into());
+    m2.source = Some(
+        json!({
+            "MsgSource": "<msgsource><atuserlist>wxid_self,wxid_third</atuserlist></msgsource>",
+            "SelfWxid": "wxid_self",
+        })
+        .to_string(),
+    );
+    let id2 = s.store.insert_inbox_message(&m2).await?;
+
+    let mut m3 = incoming("群聊的聊天记录", 1797133099, "synced");
+    m3.wxid = room.into();
+    m3.msg_type = Some("chat_histroy".into());
+    m3.sender_id = Some("wxid_other".into());
+    let id3 = s.store.insert_inbox_message(&m3).await?;
+
+    let center = v6_api::Center(s.clone());
+    // 1. wechat_status backfills non-empty nickname from cached contact.
+    let status = center.invoke("wechat_status", &json!({})).await.unwrap();
+    assert_eq!(status["nickname"], "自用昵称");
+    assert_eq!(status["wechat"]["nickname"], "自用昵称");
+
+    // 2. wechat_read_messages defaults to compact=true, normalizes chat_histroy -> chat_history,
+    //    adds readable `time`, derives structured `details.mentions`, and supports `limit` + `after`.
+    let latest2 = center
+        .invoke("wechat_read_messages", &json!({"wxId": room, "limit": 2}))
+        .await
+        .unwrap();
+    let msgs = latest2["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["id"], id2);
+    assert_eq!(msgs[1]["id"], id3);
+    assert_eq!(msgs[1]["type"], "chat_history");
+    assert!(msgs[0]["time"].as_str().unwrap_or("").contains('T'));
+    assert!(msgs[0].get("revokeWindowSeconds").is_none());
+    assert!(msgs[0].get("senderHasAvatar").is_none());
+    assert_eq!(msgs[0]["details"]["mentions"]["mentionsMe"], true);
+    assert_eq!(
+        msgs[0]["details"]["mentions"]["memberIds"],
+        json!(["wxid_self", "wxid_third"])
+    );
+
+    // 3. `after` fetches incremental rows strictly after id1 (ascending).
+    let inc = center
+        .invoke(
+            "wechat_read_messages",
+            &json!({"wxId": room, "after": id1, "limit": 10}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inc["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(inc["messages"][0]["id"], id2);
+    assert_eq!(inc["messages"][1]["id"], id3);
+    assert_eq!(inc["after"], id3);
+
+    // 4. `mentionsMe=true` returns only messages mentioning current account.
+    let at_me = center
+        .invoke(
+            "wechat_read_messages",
+            &json!({"wxId": room, "mentionsMe": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(at_me["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(at_me["messages"][0]["id"], id2);
+
+    // 5. `compact=false` preserves full WebUI metadata fields while keeping readable `time`.
+    let full = center
+        .invoke(
+            "wechat_read_messages",
+            &json!({"wxId": room, "limit": 1, "compact": false}),
+        )
+        .await
+        .unwrap();
+    assert!(full["messages"][0].get("revokeWindowSeconds").is_some());
+    assert!(full["messages"][0].get("telegramTracked").is_some());
+    assert!(full["messages"][0]["time"].as_str().is_some());
+    Ok(())
+}
