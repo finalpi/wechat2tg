@@ -616,6 +616,16 @@ pub enum TelegramDeliveryPayload {
         file_name: String,
         data_b64: String,
     },
+    /// In-place Telegram recall edit (spoiler-masked original content, zero extra bubble),
+    /// with silent compact italic reply fallback if the original cannot be edited.
+    RecallEdit {
+        target_wx_msg_id: String,
+        fallback_text: String,
+        #[serde(default)]
+        is_room: bool,
+        #[serde(default)]
+        en: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -678,7 +688,8 @@ impl OutboxPayloadEnvelope {
             }
             TelegramDeliveryPayload::RichRecord { .. }
             | TelegramDeliveryPayload::Sticker { .. }
-            | TelegramDeliveryPayload::Venue { .. } => {}
+            | TelegramDeliveryPayload::Venue { .. }
+            | TelegramDeliveryPayload::RecallEdit { .. } => {}
         }
     }
 }

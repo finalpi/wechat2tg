@@ -646,6 +646,8 @@ impl Bridge {
         };
 
         let mut delivered_path = None;
+        let mut in_place_recall_edited = false;
+        let mut expected_chat_id = item.tg_chat_id;
         let sent = match payload {
             TelegramDeliveryPayload::SpoolDocument {
                 caption_html,
@@ -1583,9 +1585,159 @@ impl Bridge {
                 }
                 sent_msg
             }
+            TelegramDeliveryPayload::RecallEdit {
+                target_wx_msg_id,
+                fallback_text,
+                is_room,
+                en,
+            } => {
+                let mut target_chat = item.tg_chat_id;
+                let mut target_topic = item.tg_topic_id;
+                let mut target_mid = item.reply_to_tg_msg_id;
+                if !target_wx_msg_id.is_empty()
+                    && target_wx_msg_id != "0"
+                    && let Ok(Some(link)) = self.store.find_link_by_wx_msg_id(&target_wx_msg_id).await
+                    && link.wx_conversation_id == item.wx_conversation_id
+                {
+                    target_chat = link.tg_chat_id;
+                    target_topic = link.tg_topic_id;
+                    target_mid = Some(link.tg_message_id);
+                    expected_chat_id = target_chat;
+                }
+
+                let orig_row = if !target_wx_msg_id.is_empty() && target_wx_msg_id != "0" {
+                    self.store
+                        .get_inbox_by_remote(&item.wx_conversation_id, &target_wx_msg_id)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+
+                let mut edited_ok = false;
+                if let Some(mid) = target_mid
+                    && mid > 0
+                    && let Some(ref orig) = orig_row
+                {
+                    let orig_type = orig.msg_type.as_deref().unwrap_or("text");
+                    let is_uneditable_kind =
+                        matches!(orig_type, "emoji" | "sticker" | "location" | "chat_histroy");
+                    if !is_uneditable_kind {
+                        let sender_name = orig
+                            .sender_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("undefined"));
+                        let body_text = extract_recall_original_text(orig);
+                        let prefer_caption = matches!(
+                            orig_type,
+                            "image" | "video" | "voice" | "audio"
+                        );
+                        let edit_opts = SendOptions {
+                            topic_id: target_topic,
+                            disable_link_preview: Some(true),
+                            reply_markup: None,
+                            ..Default::default()
+                        };
+                        if prefer_caption {
+                            let cap_html = format_recall_spoiler_html(
+                                is_room,
+                                sender_name,
+                                &body_text,
+                                en,
+                                750,
+                            );
+                            if self
+                                .tg
+                                .edit_message_caption(target_chat, mid, &cap_html, &edit_opts)
+                                .await
+                                .is_ok()
+                            {
+                                edited_ok = true;
+                            } else {
+                                let text_html = format_recall_spoiler_html(
+                                    is_room,
+                                    sender_name,
+                                    &body_text,
+                                    en,
+                                    3400,
+                                );
+                                if self
+                                    .tg
+                                    .edit_message_text(target_chat, mid, &text_html, &edit_opts)
+                                    .await
+                                    .is_ok()
+                                {
+                                    edited_ok = true;
+                                }
+                            }
+                        } else {
+                            let text_html = format_recall_spoiler_html(
+                                is_room,
+                                sender_name,
+                                &body_text,
+                                en,
+                                3400,
+                            );
+                            if self
+                                .tg
+                                .edit_message_text(target_chat, mid, &text_html, &edit_opts)
+                                .await
+                                .is_ok()
+                            {
+                                edited_ok = true;
+                            } else {
+                                let cap_html = format_recall_spoiler_html(
+                                    is_room,
+                                    sender_name,
+                                    &body_text,
+                                    en,
+                                    750,
+                                );
+                                if self
+                                    .tg
+                                    .edit_message_caption(target_chat, mid, &cap_html, &edit_opts)
+                                    .await
+                                    .is_ok()
+                                {
+                                    edited_ok = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if edited_ok
+                    && let Some(mid) = target_mid
+                    && let Ok(receipt) = serde_json::from_value::<telegram::TgMessage>(
+                        serde_json::json!({
+                            "message_id": mid,
+                            "date": Utc::now().timestamp(),
+                            "chat": { "id": target_chat, "type": "supergroup" }
+                        }),
+                    )
+                {
+                    in_place_recall_edited = true;
+                    receipt
+                } else {
+                    let mut fb_opts = base_opts.clone();
+                    fb_opts.topic_id = target_topic;
+                    fb_opts.reply_to_message_id = target_mid;
+                    fb_opts.disable_link_preview = Some(true);
+                    fb_opts.disable_notification = true;
+                    fb_opts.raw_wechat_content = false;
+                    let fb_html = format_recall_fallback_html(
+                        target_mid.is_some(),
+                        &fallback_text,
+                        en,
+                    );
+                    self.tg.send_message(target_chat, &fb_html, &fb_opts).await?
+                }
+            }
         };
 
-        if sent.message_id <= 0 || sent.chat.id != item.tg_chat_id {
+        if sent.message_id <= 0 || sent.chat.id != expected_chat_id {
             return Err(TelegramError::Transport(
                 "missing or mismatched Telegram receipt".into(),
             ));
@@ -1652,21 +1804,23 @@ impl Bridge {
         } else {
             raw_created
         };
-        self.store
-            .save_message_link(&MessageLink {
-                wx_msg_id: item.wx_msg_id.clone(),
-                wx_conversation_id: item.wx_conversation_id.clone(),
-                wx_sender_id,
-                wx_client_msg_id,
-                tg_chat_id: item.tg_chat_id,
-                tg_topic_id: item.tg_topic_id,
-                tg_message_id: sent.message_id,
-                created_at,
-            })
-            .await
-            .map_err(|_| {
-                TelegramError::Transport("failed to persist Telegram message link".into())
-            })?;
+        if !in_place_recall_edited {
+            self.store
+                .save_message_link(&MessageLink {
+                    wx_msg_id: item.wx_msg_id.clone(),
+                    wx_conversation_id: item.wx_conversation_id.clone(),
+                    wx_sender_id,
+                    wx_client_msg_id,
+                    tg_chat_id: item.tg_chat_id,
+                    tg_topic_id: item.tg_topic_id,
+                    tg_message_id: sent.message_id,
+                    created_at,
+                })
+                .await
+                .map_err(|_| {
+                    TelegramError::Transport("failed to persist Telegram message link".into())
+                })?;
+        }
         self.store
             .mark_outbox_sent(item.id)
             .await
@@ -1800,4 +1954,111 @@ pub(super) fn classify_mtproto_upload_error(err: &anyhow::Error) -> TelegramErro
     }
     TelegramError::Transport(desc)
 }
+
+fn extract_recall_original_text(orig: &bridge_core::InboxMessage) -> String {
+    let body = orig.body.trim();
+    if !body.is_empty() {
+        return body.to_string();
+    }
+    if let Some(raw_details) = orig.details.as_deref()
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_details)
+    {
+        for ptr in ["/title", "/redPacket/title", "/videoAccount/description"] {
+            if let Some(t) = v.pointer(ptr).and_then(|s| s.as_str()).map(str::trim)
+                && !t.is_empty()
+            {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn format_recall_spoiler_html(
+    is_room: bool,
+    sender_name: Option<&str>,
+    body: &str,
+    en: bool,
+    max_body_chars: usize,
+) -> String {
+    let tag = if en { "Recalled" } else { "已撤回" };
+    let header = if is_room
+        && let Some(name) = sender_name.map(str::trim).filter(|s| !s.is_empty())
+    {
+        format!(
+            "<a href=\"https://wx.invalid\">{}</a>  <i>· {tag}</i>",
+            escape_html(name)
+        )
+    } else {
+        format!("<i>↩ {tag}</i>")
+    };
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return header;
+    }
+    let truncated: String = if trimmed.chars().count() > max_body_chars {
+        let mut s: String = trimmed.chars().take(max_body_chars).collect();
+        s.push('…');
+        s
+    } else {
+        trimmed.to_string()
+    };
+    format!("{header}\n<tg-spoiler>{}</tg-spoiler>", escape_html(&truncated))
+}
+
+fn format_recall_fallback_html(has_reply_target: bool, fallback_text: &str, en: bool) -> String {
+    if has_reply_target {
+        if en {
+            "<i>↩ Recalled this message</i>".to_string()
+        } else {
+            "<i>↩ 已撤回该消息</i>".to_string()
+        }
+    } else {
+        let cleaned = fallback_text.trim().replace('"', "");
+        let text = if cleaned.is_empty() {
+            if en {
+                "Message recalled"
+            } else {
+                "消息已撤回"
+            }
+        } else {
+            cleaned.as_str()
+        };
+        format!("<i>↩ {}</i>", escape_html(text))
+    }
+}
+
+#[cfg(test)]
+mod recall_tests {
+    use super::*;
+
+    #[test]
+    fn recall_spoiler_html_formats_room_and_dm_cleanly() {
+        let room_html = format_recall_spoiler_html(true, Some("Alice"), "hello <world>", false, 3400);
+        assert_eq!(
+            room_html,
+            "<a href=\"https://wx.invalid\">Alice</a>  <i>· 已撤回</i>\n<tg-spoiler>hello &lt;world&gt;</tg-spoiler>"
+        );
+        let dm_html = format_recall_spoiler_html(false, Some("Alice"), "hello", false, 3400);
+        assert_eq!(dm_html, "<i>↩ 已撤回</i>\n<tg-spoiler>hello</tg-spoiler>");
+        let media_only = format_recall_spoiler_html(true, Some("Alice"), "", false, 750);
+        assert_eq!(
+            media_only,
+            "<a href=\"https://wx.invalid\">Alice</a>  <i>· 已撤回</i>"
+        );
+    }
+
+    #[test]
+    fn recall_fallback_html_is_compact_and_strips_quotes() {
+        assert_eq!(
+            format_recall_fallback_html(true, "\"Alice\" 撤回了一条消息", false),
+            "<i>↩ 已撤回该消息</i>"
+        );
+        assert_eq!(
+            format_recall_fallback_html(false, "\"Alice\" 撤回了一条消息", false),
+            "<i>↩ Alice 撤回了一条消息</i>"
+        );
+    }
+}
+
 

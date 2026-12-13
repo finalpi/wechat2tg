@@ -2554,17 +2554,25 @@ impl Bridge {
                     raw_wechat_content: false,
                 }
             }
-            MessageContent::Revoke { replace_text, .. } => {
+            MessageContent::Revoke {
+                target_msg_id,
+                replace_text,
+            } => {
+                let en = rt_cfg.language.starts_with("en");
                 let text = if replace_text.trim().is_empty() {
-                    "消息已撤回"
+                    if en {
+                        "Message recalled"
+                    } else {
+                        "消息已撤回"
+                    }
                 } else {
                     replace_text.trim()
                 };
-                TelegramDeliveryPayload::HtmlText {
-                    html: escape_html(text),
-                    buttons: Vec::new(),
-                    enable_link_preview: false,
-                    raw_wechat_content: true,
+                TelegramDeliveryPayload::RecallEdit {
+                    target_wx_msg_id: target_msg_id.clone(),
+                    fallback_text: text.to_string(),
+                    is_room: msg.is_room,
+                    en,
                 }
             }
             MessageContent::Unsupported { label, .. } => TelegramDeliveryPayload::HtmlText {
