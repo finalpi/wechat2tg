@@ -209,6 +209,13 @@ fn to_proxy_path(sid: &str, url: &reqwest::Url) -> Option<String> {
         out.push('?');
         out.push_str(q);
     }
+    if let Some(frag) = url.fragment()
+        && !frag.is_empty()
+        && !frag.eq_ignore_ascii_case("wechat_redirect")
+    {
+        out.push('#');
+        out.push_str(frag);
+    }
     Some(out)
 }
 
@@ -472,7 +479,9 @@ async fn proxy_inner(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let is_html = content_type.to_ascii_lowercase().contains("text/html");
+    let ct_lower = content_type.to_ascii_lowercase();
+    let is_html = ct_lower.contains("text/html");
+    let is_css = ct_lower.contains("text/css");
 
     let mut resp_headers = Vec::new();
     for (k, v) in upstream.headers() {
@@ -514,6 +523,9 @@ async fn proxy_inner(
     let out_bytes = if is_html {
         let html = String::from_utf8_lossy(&raw_bytes);
         transform_wechat_h5_html(&html, &sid, &scheme_lc, &authority).into_bytes()
+    } else if is_css {
+        let css = String::from_utf8_lossy(&raw_bytes);
+        transform_wechat_h5_css(&css, &sid, &scheme_lc, &authority).into_bytes()
     } else {
         raw_bytes
     };
@@ -535,11 +547,25 @@ async fn proxy_inner(
     with_sandbox_cors(resp)
 }
 
+fn transform_wechat_h5_css(css: &str, sid: &str, scheme: &str, authority: &str) -> String {
+    let origin_prefix = format!("/api/h5/s/{sid}/{scheme}/{authority}");
+    let scheme_prefix = format!("/api/h5/s/{sid}/{scheme}/");
+    css.replace("url(//", "url(\x00H5S\x00")
+        .replace("url(\"//", "url(\"\x00H5S\x00")
+        .replace("url('//", "url('\x00H5S\x00")
+        .replace("url(/", &format!("url({origin_prefix}/"))
+        .replace("url(\"/", &format!("url(\"{origin_prefix}/"))
+        .replace("url('/", &format!("url('{origin_prefix}/"))
+        .replace("url(\x00H5S\x00", &format!("url({scheme_prefix}"))
+        .replace("url(\"\x00H5S\x00", &format!("url(\"{scheme_prefix}"))
+        .replace("url('\x00H5S\x00", &format!("url('{scheme_prefix}"))
+}
+
 fn transform_wechat_h5_html(html: &str, sid: &str, scheme: &str, authority: &str) -> String {
     let origin_prefix = format!("/api/h5/s/{sid}/{scheme}/{authority}");
     let scheme_prefix = format!("/api/h5/s/{sid}/{scheme}/");
 
-    let mut rewritten = html.to_string();
+    let mut rewritten = transform_wechat_h5_css(html, sid, scheme, authority);
     for attr in ["href", "src", "action"] {
         rewritten = rewritten
             .replace(&format!("{attr}=\"//"), &format!("{attr}=\"\x00H5S\x00"))
@@ -623,8 +649,8 @@ fn build_wechat_h5_shim(sid: &str, scheme: &str, authority: &str) -> String {
     if (u.indexOf(BASE + '/') === 0 || u.indexOf('data:') === 0 || u.indexOf('blob:') === 0 || u.indexOf('javascript:') === 0 || u.charAt(0) === '#') return u;
     if (u.indexOf('//') === 0) return BASE + '/' + CUR_SCHEME + '/' + u.slice(2);
     if (u.charAt(0) === '/') return ORIGIN_ROOT + u;
-    var m = /^(https?):\/\/([^\/]+)(\/.*)?$/i.exec(u);
-    if (m) return BASE + '/' + m[1].toLowerCase() + '/' + m[2] + (m[3] || '/');
+    var m = /^(https?):\/\/([^\/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/i.exec(u);
+    if (m) return BASE + '/' + m[1].toLowerCase() + '/' + m[2] + (m[3] || '/') + (m[4] || '') + (m[5] || '');
     return u;
   }}
 
@@ -646,6 +672,53 @@ fn build_wechat_h5_shim(sid: &str, scheme: &str, authority: &str) -> String {
       return origOpen.apply(this, args);
     }};
   }}
+
+  var origSetAttr = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function(name, value) {{
+    var n = String(name || '').toLowerCase();
+    if ((n === 'src' || n === 'href' || n === 'action') && typeof value === 'string') {{
+      return origSetAttr.call(this, name, rewriteUrl(value));
+    }}
+    return origSetAttr.apply(this, arguments);
+  }};
+  function hookProp(Proto, prop) {{
+    if (!Proto) return;
+    var desc = Object.getOwnPropertyDescriptor(Proto.prototype, prop);
+    if (!desc || !desc.set || !desc.get || !desc.configurable) return;
+    Object.defineProperty(Proto.prototype, prop, {{
+      configurable: true,
+      enumerable: desc.enumerable,
+      get: function() {{ return desc.get.call(this); }},
+      set: function(v) {{ desc.set.call(this, typeof v === 'string' ? rewriteUrl(v) : v); }}
+    }});
+  }}
+  hookProp(window.HTMLScriptElement, 'src');
+  hookProp(window.HTMLLinkElement, 'href');
+  hookProp(window.HTMLImageElement, 'src');
+  hookProp(window.HTMLAnchorElement, 'href');
+  hookProp(window.HTMLFormElement, 'action');
+  hookProp(window.HTMLIFrameElement, 'src');
+
+  document.addEventListener('click', function(e) {{
+    var el = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (el) {{
+      var raw = origSetAttr && el.getAttribute('href');
+      if (raw) {{
+        var rw = rewriteUrl(raw);
+        if (rw !== raw) origSetAttr.call(el, 'href', rw);
+      }}
+    }}
+  }}, true);
+  document.addEventListener('submit', function(e) {{
+    var f = e.target;
+    if (f && f.getAttribute) {{
+      var raw = f.getAttribute('action');
+      if (raw) {{
+        var rw = rewriteUrl(raw);
+        if (rw !== raw) origSetAttr.call(f, 'action', rw);
+      }}
+    }}
+  }}, true);
 
   function showPayNotice() {{
     var el = document.createElement('div');
@@ -726,5 +799,73 @@ mod tests {
         assert!(out.contains("WeixinJSBridge"));
         assert!(out.contains(r#"href="/api/h5/s/sid123/https/hall.water.com/static/app.css""#));
         assert!(out.contains(r#"src="/api/h5/s/sid123/https/cdn.example.com/v.js""#));
+
+        let hash_url = reqwest::Url::parse("https://hall.water.com/h5/?code=abc#/pages/bill").unwrap();
+        assert_eq!(
+            to_proxy_path("sid123", &hash_url).as_deref(),
+            Some("/api/h5/s/sid123/https/hall.water.com/h5/?code=abc#/pages/bill")
+        );
+    }
+
+    #[tokio::test]
+    async fn h5_sandbox_route_allows_same_origin_iframe_and_capability_sid_without_bearer() {
+        let store = Arc::new(
+            bridge_storage::sqlite::SqliteStore::connect("sqlite::memory:")
+                .await
+                .unwrap(),
+        );
+        let wx = Arc::new(wechat_pad::WechatPadClient::new("http://127.0.0.1:9", None).unwrap());
+        let state = WebUiState::new(store, wx, Some("secret-token".into()), None, None);
+        let sid = "a".repeat(64);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        state
+            .h5_sessions
+            .write()
+            .unwrap()
+            .insert(sid.clone(), H5SandboxSession::new(now_ms, "example.com", vec![], &[]));
+
+        let app = crate::build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // 1. Without Authorization header, `/api/h5/s/{sid}/...` must NOT be blocked by WebUI Bearer middleware
+        //    (blocks SSRF to 127.0.0.1 with 403 Forbidden from `proxy_inner` instead of 401 Unauthorized)
+        //    AND must emit `Content-Security-Policy: frame-ancestors 'self'` so the iframe can render!
+        let resp = client
+            .get(format!("http://{addr}/api/h5/s/{sid}/http/127.0.0.1/test"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("frame-ancestors 'self'")
+        );
+
+        // 2. Normal WebUI API routes still enforce Bearer auth and `frame-ancestors 'none'`.
+        let normal_resp = client
+            .get(format!("http://{addr}/api/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(normal_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let normal_csp = normal_resp
+            .headers()
+            .get(reqwest::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(normal_csp.contains("frame-ancestors 'none'"));
+        assert!(normal_csp.contains("frame-src 'self'"));
     }
 }

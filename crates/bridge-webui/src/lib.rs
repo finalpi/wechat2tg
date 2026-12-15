@@ -662,7 +662,9 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
                     let path = req.uri().path();
                     let skip = matches!(path, "/health" | "/api/health" | "/auth/telegram" | "/api/auth/telegram")
                         || path.starts_with("/open/")
-                        || path.starts_with("/api/open/");
+                        || path.starts_with("/api/open/")
+                        || path.starts_with("/h5/s/")
+                        || path.starts_with("/api/h5/s/");
                     if !skip {
                         let peer_key = req
                             .extensions()
@@ -697,7 +699,25 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
             move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
                 let csp_store = Arc::clone(&csp_store);
                 async move {
+                    let is_h5_sandbox = req.uri().path().starts_with("/api/h5/s/");
                     let mut resp = next.run(req).await;
+                    if is_h5_sandbox {
+                        resp.headers_mut().insert(
+                            axum::http::header::CONTENT_SECURITY_POLICY,
+                            HeaderValue::from_static("frame-ancestors 'self'"),
+                        );
+                        resp.headers_mut().insert(
+                            axum::http::header::REFERRER_POLICY,
+                            HeaderValue::from_static("no-referrer"),
+                        );
+                        if !resp.headers().contains_key(axum::http::header::CACHE_CONTROL) {
+                            resp.headers_mut().insert(
+                                axum::http::header::CACHE_CONTROL,
+                                HeaderValue::from_static("no-store"),
+                            );
+                        }
+                        return resp;
+                    }
                     // Read merged env + DB-saved `WEBUI_MINI_APP_URL` with strict https origin validation.
                     let mini_app_enabled = std::env::var("WEBUI_MINI_APP_URL")
                         .ok()
@@ -718,7 +738,7 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
                         ("script-src 'self'", "frame-ancestors 'none'")
                     };
                     let csp = format!(
-                        "default-src 'self'; {script_src}; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'; {frame_ancestors}"
+                        "default-src 'self'; {script_src}; frame-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'; {frame_ancestors}"
                     );
                     if let Ok(val) = axum::http::HeaderValue::from_str(&csp) {
                         resp.headers_mut()
