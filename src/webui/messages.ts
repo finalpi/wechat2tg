@@ -32,7 +32,7 @@ import {OfficialAccountTopic} from '../entity/OfficialAccountTopic'
 import {ChatTopic} from '../entity/ChatTopic'
 import {conversationMessages, originalTelegramMessage, telegramConversationRecents} from './telegram-history'
 import {isSameTelegramDestination} from '../util/TelegramTopicUtils'
-import {formatMessageIdentity, formatMessageQuote, formatMessageText, messageIdentityTemplate, messageIdentityKind, templateUsesMemberName} from '../util/MessageTemplates'
+import {formatMessageIdentity, formatMessageQuote, formatMessageText, isFallbackSelfIdentity, messageIdentityTemplate, messageIdentityKind, templateUsesMemberName} from '../util/MessageTemplates'
 import {createGroupMemberNameResolver} from '../service/GroupMemberNameService'
 import {getChatHistory} from '../util/handleMsg'
 import {decodeHTML} from 'entities'
@@ -324,7 +324,7 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                 }
                 const senderId = row.senderId || (row.direction === 'outgoing' ? self?.wxid || '' : room ? '' : row.wxId)
                 const identity = await identityFor(senderId,row.direction === 'outgoing' ? ownName : row.senderName,row.bodyFormat === 'telegram_html')
-                const message:BaseMessage = {id:row.remoteId,wxId:row.wxId,conversationWxId:row.wxId,chatId:binding.chatId,threadId:binding.threadId,senderId,sender:formatMessageIdentity(config,identity),memberName:identity.memberName,content:escape(row.body),type:0,createTime:row.timestamp,toWxid:row.wxId,msgId:String(source?.ClientMsgId || source?.MsgId || row.remoteId)}
+                const message:BaseMessage = {id:row.remoteId,wxId:row.wxId,conversationWxId:row.wxId,chatId:binding.chatId,threadId:binding.threadId,senderId,sender:formatMessageIdentity(config,identity),preserveSenderHeader:isFallbackSelfIdentity(config,identity),memberName:identity.memberName,content:escape(row.body),type:0,createTime:row.timestamp,toWxid:row.wxId,msgId:String(source?.ClientMsgId || source?.MsgId || row.remoteId)}
                 if(row.type === 'red_packet')await decorateRedPacketMessage(message,row.source || '',redPacketOwnedBy(row.source,self?.wxid || '') ? self.wxid : '',row.direction === 'outgoing')
                 if (row.type === 'solitaire' || row.type === 'quote') {
                     message.source_type = row.type

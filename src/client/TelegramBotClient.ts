@@ -646,6 +646,7 @@ export class TelegramBotClient extends AbstractClient {
     }
 
     private shouldCollapseSender(message: BaseMessage): boolean {
+        if (message.preserveSenderHeader) return false
         const streak = this.getSenderStreak()
         if (!streak || !message.chatId) return false
         return streak.shouldCollapse({
@@ -660,6 +661,10 @@ export class TelegramBotClient extends AbstractClient {
     private recordDeliveredSender(message: BaseMessage): void {
         const streak = this.getSenderStreak()
         if (!streak || !message.chatId) return
+        if (message.preserveSenderHeader) {
+            streak.reset(message.chatId, message.threadId)
+            return
+        }
         streak.record({
             chatId: message.chatId,
             threadId: message.threadId,

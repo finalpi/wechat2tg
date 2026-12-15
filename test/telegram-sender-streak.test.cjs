@@ -172,6 +172,65 @@ test('TelegramBotClient hides repeated sender names on consecutive messages whil
       `${senderA}\nfirst`,
       `${senderA}\nafter mid-wait reply`,
     ])
+
+    // Issue #95: 1-on-1 private chat with default empty CONTACT_MESSAGE_GROUP keeps fallback self tag
+    // on every self message so switching from self (A1..A3) to peer (B1..B3) remains unambiguous.
+    const {
+      MESSAGE_TEMPLATE_DEFAULTS,
+      formatMessageIdentity,
+      isFallbackSelfIdentity,
+    } = require('../dist/util/MessageTemplates')
+    const runPrivateSequence = async (templateValues, chatId) => {
+      sentTexts.length = 0
+      client.sendTelegramRequest = async (_chatId, fn) => fn()
+      const seq = [
+        {id: 'p1', senderId: 'wx_me', name: '我', self: true, text: 'A1'},
+        {id: 'p2', senderId: 'wx_me', name: '我', self: true, text: 'A2'},
+        {id: 'p3', senderId: 'wx_me', name: '我', self: true, text: 'A3'},
+        {id: 'p4', senderId: 'wx_peer', name: '对方', self: false, text: 'B1'},
+        {id: 'p5', senderId: 'wx_peer', name: '对方', self: false, text: 'B2'},
+        {id: 'p6', senderId: 'wx_peer', name: '对方', self: false, text: 'B3'},
+        {id: 'p7', senderId: 'wx_me', name: '我', self: true, text: 'A4'},
+      ]
+      for (const item of seq) {
+        const identity = {kind: 'contact', name: item.name, self: item.self}
+        const msg = {
+          ...makeMsg(item.id, item.senderId, formatMessageIdentity(templateValues, identity), item.text),
+          chatId,
+          preserveSenderHeader: isFallbackSelfIdentity(templateValues, identity),
+        }
+        await client.sendTextMsgSynchronously(msg)
+      }
+      return [...sentTexts]
+    }
+
+    const selfTag = '<a href="https://wx.invalid">我</a>'
+    const peerTag = '<a href="https://wx.invalid">对方</a>'
+    const defaultPrivate = await runPrivateSequence(MESSAGE_TEMPLATE_DEFAULTS, -100951)
+    assert.deepEqual(defaultPrivate, [
+      `${selfTag}\nA1`,
+      `${selfTag}\nA2`,
+      `${selfTag}\nA3`,
+      'B1',
+      'B2',
+      'B3',
+      `${selfTag}\nA4`,
+    ])
+
+    // Explicit non-empty CONTACT_MESSAGE_GROUP still collapses both sides and shows peer name on switch.
+    const customPrivate = await runPrivateSequence(
+      {...MESSAGE_TEMPLATE_DEFAULTS, CONTACT_MESSAGE_GROUP: '<a href="https://wx.invalid">#[name]</a>'},
+      -100952,
+    )
+    assert.deepEqual(customPrivate, [
+      `${selfTag}\nA1`,
+      'A2',
+      'A3',
+      `${peerTag}\nB1`,
+      'B2',
+      'B3',
+      `${selfTag}\nA4`,
+    ])
   } finally {
     setCollapseConsecutiveSenderEnabled(true)
   }

@@ -12,6 +12,8 @@ export default interface BaseMessage {
     wxId: string,
     // 发送者描述
     sender: string,
+    // Keep sender header visible on consecutive sends (e.g. 1-on-1 fallback self tag when peer has no prefix, Issue #95).
+    preserveSenderHeader?: boolean,
     // Plain group display name, independent of the owner's contact remark.
     memberName?: string,
     articles?: PublicArticle[],

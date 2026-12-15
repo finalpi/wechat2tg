@@ -11,7 +11,7 @@ import {BlacklistService} from '../service/BlacklistService'
 import {UserMTProtoClient} from './UserMTProtoClient'
 import {BindGroup} from '../entity/BindGroup'
 import {FormatUtils} from '../util/FormatUtils'
-import {formatMessageIdentity, formatMessageQuote, messageIdentityTemplate, messageIdentityKind, templateUsesMemberName} from '../util/MessageTemplates'
+import {formatMessageIdentity, formatMessageQuote, isFallbackSelfIdentity, messageIdentityTemplate, messageIdentityKind, templateUsesMemberName} from '../util/MessageTemplates'
 import {AbstractClient} from '../base/BaseClient'
 import BaseMessage from '../base/BaseMessage'
 import {ClientFactory} from './factory/ClientFactory'
@@ -775,14 +775,16 @@ export class WeChatClient extends AbstractClient {
         const senderAlias = wxId !== 'app' ? usable(fromContact?._alias) : ''
         const resolvedName = rawSenderName || resolvedMemberName || senderAlias || fallbackSenderId
         const memberName = resolvedMemberName || rawSenderName || senderAlias || fallbackSenderId
-        const identity = formatMessageIdentity(config, {kind:identityKind,
+        const identityInput = {kind:identityKind,
             alias:senderAlias && senderAlias !== resolvedName ? senderAlias : '',
-            name:wxId === 'app' ? '服务通知' : resolvedName, topic, memberName, self: isSelf})
+            name:wxId === 'app' ? '服务通知' : resolvedName, topic, memberName, self: isSelf}
+        const identity = formatMessageIdentity(config, identityInput)
         const messageParam: BaseMessage = {
             id: effectiveMsgId,
             senderId: payRedPacket ? (payRedPacket.fromUserName || msg.fromId) : (contact?._wxid || msg.fromId),
             wxId: wxId,
             sender: identity,
+            preserveSenderHeader: isFallbackSelfIdentity(config, identityInput),
             memberName,
             chatId: bindGroup.chatId,
             threadId: bindGroup.threadId,

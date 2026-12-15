@@ -50,12 +50,18 @@ export function messageIdentityTemplate(values: Record<string, unknown>, kind: M
     return resolveMessageTemplates(values)[key]
 }
 
+export function isFallbackSelfIdentity(values: Record<string, unknown>, identity: MessageIdentity): boolean {
+    return !messageIdentityTemplate(values, identity.kind, identity.bound)
+        && identity.kind === 'contact'
+        && Boolean(identity.self)
+}
+
 export function formatMessageIdentity(values: Record<string, unknown>, identity: MessageIdentity): string {
     const html = (value = '') => FormatUtils.escapeHtml(value)
     const template = messageIdentityTemplate(values, identity.kind, identity.bound)
     // In 1-on-1 contact chats where the prefix is omitted by default, still tag
     // own (self-sent) messages so they remain distinguishable from the peer's.
-    if (!template && identity.kind === 'contact' && identity.self) {
+    if (isFallbackSelfIdentity(values, identity)) {
         return `<a href="${SENDER_LINK_URL}">${html(identity.name || '我')}</a>`
     }
     return FormatUtils.transformTitleStr(template,
