@@ -14,7 +14,7 @@ use std::time::Duration;
 const WECHAT_H5_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x18003237) NetType/WIFI Language/zh_CN";
 const SESSION_TTL_MS: i64 = 30 * 60 * 1000;
 const MAX_H5_SESSIONS: usize = 32;
-const MAX_BODY_BYTES: usize = 15 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct H5SandboxSession {
     pub expires_at_ms: std::sync::atomic::AtomicI64,
@@ -564,14 +564,30 @@ fn transform_wechat_h5_css(css: &str, sid: &str, scheme: &str, authority: &str) 
 fn transform_wechat_h5_html(html: &str, sid: &str, scheme: &str, authority: &str) -> String {
     let origin_prefix = format!("/api/h5/s/{sid}/{scheme}/{authority}");
     let scheme_prefix = format!("/api/h5/s/{sid}/{scheme}/");
+    let https_prefix = format!("/api/h5/s/{sid}/https/");
+    let http_prefix = format!("/api/h5/s/{sid}/http/");
 
-    let mut rewritten = transform_wechat_h5_css(html, sid, scheme, authority);
+    let mut rewritten = transform_wechat_h5_css(html, sid, scheme, authority)
+        .replace("http-equiv=\"Content-Security-Policy\"", "data-disabled-csp=\"1\"")
+        .replace("http-equiv='Content-Security-Policy'", "data-disabled-csp='1'")
+        .replace("http-equiv=\"content-security-policy\"", "data-disabled-csp=\"1\"")
+        .replace("http-equiv='content-security-policy'", "data-disabled-csp='1'")
+        .replace(" integrity=\"sha", " data-orig-integrity=\"sha")
+        .replace(" integrity='sha", " data-orig-integrity='sha");
     for attr in ["href", "src", "action"] {
         rewritten = rewritten
+            .replace(&format!("{attr}=\"https://"), &format!("{attr}=\"\x00H5HTTPS\x00"))
+            .replace(&format!("{attr}='https://"), &format!("{attr}='\x00H5HTTPS\x00"))
+            .replace(&format!("{attr}=\"http://"), &format!("{attr}=\"\x00H5HTTP\x00"))
+            .replace(&format!("{attr}='http://"), &format!("{attr}='\x00H5HTTP\x00"))
             .replace(&format!("{attr}=\"//"), &format!("{attr}=\"\x00H5S\x00"))
             .replace(&format!("{attr}='//"), &format!("{attr}='\x00H5S\x00"))
             .replace(&format!("{attr}=\"/"), &format!("{attr}=\"{origin_prefix}/"))
             .replace(&format!("{attr}='/"), &format!("{attr}='{origin_prefix}/"))
+            .replace(&format!("{attr}=\"\x00H5HTTPS\x00"), &format!("{attr}=\"{https_prefix}"))
+            .replace(&format!("{attr}='\x00H5HTTPS\x00"), &format!("{attr}='{https_prefix}"))
+            .replace(&format!("{attr}=\"\x00H5HTTP\x00"), &format!("{attr}=\"{http_prefix}"))
+            .replace(&format!("{attr}='\x00H5HTTP\x00"), &format!("{attr}='{http_prefix}"))
             .replace(&format!("{attr}=\"\x00H5S\x00"), &format!("{attr}=\"{scheme_prefix}"))
             .replace(&format!("{attr}='\x00H5S\x00"), &format!("{attr}='{scheme_prefix}"));
     }
@@ -606,6 +622,9 @@ fn build_wechat_h5_shim(sid: &str, scheme: &str, authority: &str) -> String {
     Object.defineProperty(navigator, 'appVersion', {{ get: function() {{ return UA.slice(8); }}, configurable: true }});
   }} catch (_e) {{}}
   window.__wxjs_environment = 'browser';
+  if (!window.__wxWebEnv) {{
+    window.__wxWebEnv = {{ getEnv: function() {{ return JSON.stringify({{ fontScale: 100 }}); }} }};
+  }}
 
   function memStore() {{
     var d = Object.create(null);
@@ -658,6 +677,7 @@ fn build_wechat_h5_shim(sid: &str, scheme: &str, authority: &str) -> String {
     var origFetch = window.fetch.bind(window);
     window.fetch = function(input, init) {{
       if (typeof input === 'string') return origFetch(rewriteUrl(input), init);
+      if (typeof URL !== 'undefined' && input instanceof URL) return origFetch(rewriteUrl(input.href), init);
       if (input && typeof input.url === 'string') {{
         try {{ return origFetch(new Request(rewriteUrl(input.url), input), init); }} catch (_e) {{}}
       }}
@@ -754,12 +774,31 @@ fn build_wechat_h5_shim(sid: &str, scheme: &str, authority: &str) -> String {
       hideAllNonBaseMenuItem: function() {{}}
     }};
   }}
+  function hydrateMpArticle() {{
+    try {{
+      var jc = document.getElementById('js_content');
+      if (jc) {{
+        jc.style.visibility = 'visible';
+        jc.style.opacity = '1';
+      }}
+      var imgs = document.querySelectorAll('img[data-src]');
+      for (var i = 0; i < imgs.length; i++) {{
+        var img = imgs[i];
+        var ds = img.getAttribute('data-src');
+        if (ds && (!img.getAttribute('src') || img.getAttribute('src').indexOf('data:image/svg') === 0 || img.getAttribute('src').indexOf('data:image/gif') === 0)) {{
+          img.src = ds;
+        }}
+      }}
+    }} catch (_e) {{}}
+  }}
   function fireReady() {{
     try {{
       var ev = document.createEvent('Event');
       ev.initEvent('WeixinJSBridgeReady', false, false);
       document.dispatchEvent(ev);
     }} catch (_e) {{}}
+    hydrateMpArticle();
+    setTimeout(hydrateMpArticle, 600);
   }}
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fireReady);
   else setTimeout(fireReady, 0);

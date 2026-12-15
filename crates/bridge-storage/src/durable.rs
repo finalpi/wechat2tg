@@ -412,6 +412,16 @@ pub(super) async fn complete(pool: &Pool<DB>, request_id: &str, response: &str) 
     Ok(())
 }
 
+pub(super) async fn release_pending(pool: &Pool<DB>, request_id: &str) -> Result<()> {
+    sqlx::query(&sql(
+        "DELETE FROM rs.send_reservations WHERE request_id=$1 AND response IS NULL",
+    ))
+    .bind(request_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn inbox_after(pool: &Pool<DB>, id: i64, limit: i64) -> Result<Vec<InboxMessage>> {
     let rows = sqlx::query(
         "SELECT * FROM inbox WHERE id > $1 AND COALESCE(hidden,0)=0 ORDER BY id LIMIT $2",

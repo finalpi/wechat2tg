@@ -105,15 +105,51 @@ impl WechatPadClient {
         self
     }
 
-    // Replay JSON only on pre-connect failures. An error after writing or
-    // receiving any HTTP response is not proof that WeChat rejected the send.
+    // Replay JSON only on pre-connect failures or explicit CGI -13 session-key expiry
+    // (which rejects the request before message dispatch and recovers via TwiceAutoAuth).
     async fn submit_message(&self, request: reqwest::RequestBuilder) -> Result<ApiResponse<Value>> {
         let mut request = request.build()?;
+        let req_wxid = request
+            .body()
+            .and_then(|b| b.as_bytes())
+            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+            .and_then(|v| v.get("Wxid").and_then(Value::as_str).map(str::to_string));
         let mut failures = 0u32;
+        let mut tried_reauth = false;
         loop {
             let retry = request.try_clone();
             match self.http.execute(request).await {
-                Ok(resp) => return Ok(resp.error_for_status()?.json().await?),
+                Ok(resp) => {
+                    let parsed: ApiResponse<Value> = resp.error_for_status()?.json().await?;
+                    let needs_reauth = !tried_reauth
+                        && req_wxid.as_deref().is_some_and(|w| !w.is_empty())
+                        && retry.is_some()
+                        && (parsed.code == -13
+                            || (!parsed.success && parsed.message.contains("-13"))
+                            || parsed
+                                .data
+                                .as_ref()
+                                .and_then(|d| {
+                                    d.pointer("/BaseResponse/Ret")
+                                        .or_else(|| d.pointer("/BaseResponse/ret"))
+                                        .or_else(|| d.pointer("/List/0/Ret"))
+                                        .or_else(|| d.pointer("/list/0/ret"))
+                                        .and_then(Value::as_i64)
+                                })
+                                == Some(-13));
+                    if needs_reauth
+                        && let Some(ref wxid) = req_wxid
+                        && let Ok(reauth) = self.twice_auto_auth(wxid).await
+                        && reauth.code == 0
+                        && reauth.success
+                    {
+                        tried_reauth = true;
+                        tracing::info!(%wxid, "recovered WeChat CGI -13 session via TwiceAutoAuth, retrying outbound send");
+                        request = retry.expect("clonable JSON request");
+                        continue;
+                    }
+                    return Ok(parsed);
+                }
                 Err(err)
                     if err.is_connect()
                         && (self.connect_retries == 0 || failures < self.connect_retries)

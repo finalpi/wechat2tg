@@ -1178,11 +1178,18 @@ async fn run_bridge() -> Result<()> {
         }
     });
 
-    // 4. Periodic WeChat heartbeat watchdog (every 60s, independent of Telegram)
+    // 4. Periodic WeChat heartbeat watchdog (every 60s, independent of Telegram; first recovery check at 10s)
     let hb_slot = Arc::clone(&bridge_slot);
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        {
+            let b = Arc::clone(&*hb_slot.read().await);
+            if b.active_wxid().await.is_none() {
+                b.wechat_heartbeat_tick().await;
+            }
+        }
         let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.tick().await;
         loop {
             tick.tick().await;
             let b = Arc::clone(&*hb_slot.read().await);

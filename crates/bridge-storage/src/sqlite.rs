@@ -1923,6 +1923,10 @@ impl BridgeStore for SqliteStore {
         durable::complete(&self.pool, request_id, response).await
     }
 
+    async fn release_send(&self, request_id: &str) -> Result<()> {
+        durable::release_pending(&self.pool, request_id).await
+    }
+
     async fn latest_inbox_id(&self) -> Result<i64> {
         Ok(sqlx::query_scalar("SELECT COALESCE(MAX(id),0) FROM inbox")
             .fetch_one(&self.pool)

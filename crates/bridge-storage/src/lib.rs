@@ -305,6 +305,11 @@ pub trait BridgeStore: Send + Sync {
         Ok(None)
     }
     async fn complete_send(&self, request_id: &str, response: &str) -> Result<()>;
+    /// Releases an unfinalized (`response IS NULL`) send reservation when an attempt is
+    /// definitively rejected before delivery so the user can retry cleanly.
+    async fn release_send(&self, _request_id: &str) -> Result<()> {
+        Ok(())
+    }
     async fn list_inbox_after(&self, id: i64, limit: i64) -> Result<Vec<InboxMessage>>;
     async fn latest_inbox_id(&self) -> Result<i64>;
     async fn find_inbox_by_request(&self, request_id: &str) -> Result<Option<InboxMessage>>;

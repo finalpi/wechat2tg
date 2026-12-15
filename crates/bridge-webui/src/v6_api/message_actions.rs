@@ -184,28 +184,59 @@ pub(super) async fn submit_with_options(
         if !same_payload {
             return error(StatusCode::CONFLICT, "requestConflict");
         }
-        if prev.hidden == 0 {
-            return Json(inbox_to_chat_message(prev)).into_response();
+        // Allow retrying a previously rejected (`status == "failed"`, `remote_id == None`) send!
+        if prev.status != "failed" || prev.remote_id.is_some() {
+            if prev.hidden == 0 {
+                return Json(inbox_to_chat_message(prev)).into_response();
+            }
+            return error(StatusCode::CONFLICT, "requestAlreadyProcessed");
         }
-        return error(StatusCode::CONFLICT, "requestAlreadyProcessed");
     }
     let session = match state.require_live_wechat_session().await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
     let is_room = target_wxid.ends_with("@chatroom") || target_wxid.ends_with("@im.chatroom");
-    let recipient_known = if is_room {
+    let mut recipient_known = if is_room {
         state.store.get_room(target_wxid).await.ok().flatten().is_some()
             || state.store.get_contact(target_wxid).await.ok().flatten().is_some()
             || state.store.get_binding_by_wxid(target_wxid).await.ok().flatten().is_some()
+            || !state
+                .store
+                .list_inbox_messages(target_wxid, None, 1)
+                .await
+                .unwrap_or_default()
+                .is_empty()
     } else {
         target_wxid == "filehelper"
             || target_wxid == session.wxid
+            || target_wxid.starts_with("gh_")
+            || target_wxid.ends_with("@openim")
             || (allow_uncached_official && target_wxid.starts_with("gh_"))
             || state.store.get_contact(target_wxid).await.ok().flatten().is_some()
             || state.store.get_binding_by_wxid(target_wxid).await.ok().flatten().is_some()
             || state.store.is_official_topic_wxid(target_wxid).await.unwrap_or(false)
+            || !state
+                .store
+                .list_inbox_messages(target_wxid, None, 1)
+                .await
+                .unwrap_or_default()
+                .is_empty()
     };
+    if !recipient_known
+        && let Ok((contacts, rooms)) = state
+            .wx
+            .get_contact_details(&session.wxid, &[target_wxid.to_string()])
+            .await
+    {
+        if let Some(r) = rooms.into_iter().find(|r| r.chatroom_id == target_wxid) {
+            recipient_known = true;
+            let _ = state.store.upsert_room(&r).await;
+        } else if let Some(c) = contacts.into_iter().find(|c| c.wxid == target_wxid) {
+            recipient_known = true;
+            let _ = state.store.upsert_contact(&c).await;
+        }
+    }
     if !recipient_known {
         return error(StatusCode::NOT_FOUND, "recipientMissing");
     }
@@ -587,13 +618,18 @@ pub(super) async fn submit_with_options(
                 || em.contains("502")
                 || em.contains("503")
                 || em.contains("504");
-            let rejected = !uncertain && em.contains("failed (");
+            let rejected = !uncertain
+                && (em.contains("failed (") || em.contains("rejected by "));
             tracing::warn!(
                 error = %e,
                 rejected,
                 "Pad submission returned no confirmed receipt"
             );
-            (wechat_pad::types::SendReceipt::default(), rejected)
+            if rejected {
+                let _ = state.store.release_send(&request_id).await;
+                return error(StatusCode::BAD_GATEWAY, "wechatSendRejected");
+            }
+            (wechat_pad::types::SendReceipt::default(), false)
         }
     };
     let confirmed = receipt.new_msg_id.parse::<u64>().is_ok_and(|n| n != 0);
@@ -734,7 +770,13 @@ pub(super) async fn submit_with_options(
             });
             Json(inbox_to_chat_message(msg)).into_response()
         }
-        Err(e) => internal_err(e),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to save outbound message to inbox");
+            if !confirmed {
+                let _ = state.store.release_send(&request_id).await;
+            }
+            internal_err(e)
+        }
     }
 }
 

@@ -166,6 +166,10 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             any(h5_sandbox::handle_h5_proxy_root),
         )
         .route(
+            "/h5/s/{sid}/{scheme}/{authority}/",
+            any(h5_sandbox::handle_h5_proxy_root),
+        )
+        .route(
             "/h5/s/{sid}/{scheme}/{authority}/{*rest}",
             any(h5_sandbox::handle_h5_proxy_path),
         )

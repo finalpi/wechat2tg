@@ -534,6 +534,7 @@ const errors: Record<string, string> = {
   aiResponseTooLarge: 'AI 返回内容过长，请缩小上下文后重试。',
   aiInvalidResponse: 'AI 返回格式异常，请稍后重试。',
   qrcodeUnavailable: '获取微信二维码名片失败，请稍后重试。',
+  wechatSendRejected: '微信未受理本次发送（会话刚重连或当前对象不支持发言），请点击重试。',
   invalidUrl: '网页链接格式无效。',
   blockedTargetUrl: '不支持访问内网或受限地址。',
   blockedResolvedUrl: '目标跳转地址受限，请直接复制链接打开。',

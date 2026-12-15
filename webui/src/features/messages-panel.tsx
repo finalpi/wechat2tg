@@ -356,7 +356,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
     void locateImpl.current(target)
   }, [])
 
-  const action = async (row: ChatMessage, kind: 'sync' | 'revoke') => {
+  const action = async (row: ChatMessage, kind: 'sync' | 'revoke' | 'resend') => {
     if (actionIds.current.has(row.id)) return
     const uncertain = ['unknown', 'unverified'].includes(row.revokeStatus === 'revoked' ? (row.revokeTelegramStatus || 'none') : row.telegramStatus)
     const uncertainRecall = row.revokeStatus === 'unknown'
@@ -364,7 +364,17 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
     if (kind === 'sync' && uncertain && !window.confirm('上次同步结果未知，重试可能产生重复消息。继续？')) return
     actionIds.current.add(row.id); setBusyIds(new Set(actionIds.current)); setError('')
     try {
-      if (kind === 'revoke') {
+      if (kind === 'resend') {
+        const nextRow = await messagesApi.send(token, {
+          wxId: contact.wxId,
+          body: row.body,
+          requestId: createRequestId(),
+          ...(row.details?.replyTo?.id ? {replyToId: row.details.replyTo.id} : {}),
+        })
+        if (mounted.current) {
+          updateRows(current => mergeMessages(current.filter(item => item.id !== row.id), [nextRow]))
+        }
+      } else if (kind === 'revoke') {
         const requestId = revokeRequests.current.get(row.id) || createRequestId()
         revokeRequests.current.set(row.id, requestId)
         const result = await messagesApi.revoke(token, row.id, requestId, uncertainRecall)
@@ -558,10 +568,24 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
               const showInlineTime = index > 0 && shouldShowTimeDivider(group.messages[index - 1].timestamp, row.timestamp)
               const frameless = !publication && isFramelessMessage(row)
               const failedSend = outgoing && ['failed', 'unknown'].includes(row.status)
+              const canResend = outgoing && row.status === 'failed' && row.type === 'text' && Boolean(row.body?.trim())
               const failedSync = Boolean(row.telegramTracked) && ['failed', 'unknown'].includes(row.telegramStatus)
               const asideControls = (
                 <>
                   {outgoing && row.status === 'sending' && <Spinner className="size-3.5 text-muted-foreground" aria-label="发送中" />}
+                  {canResend && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 rounded-lg px-1.5 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      disabled={busyIds.has(row.id)}
+                      onClick={() => void action(row, 'resend')}
+                    >
+                      <RefreshCw data-icon="inline-start" className="size-3" />
+                      重发
+                    </Button>
+                  )}
                   {(failedSend || failedSync) && (
                     <span
                       title={failedSend ? (sendLabels[row.status] || row.status) : (syncLabels[row.telegramStatus] || row.telegramStatus)}

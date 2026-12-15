@@ -509,6 +509,39 @@ impl WebUiState {
     pub async fn require_live_wechat_session(&self) -> Result<bridge_core::AccountSession, Response> {
         match self.store.get_session().await {
             Ok(Some(s)) if self.is_wechat_online(true) => Ok(s),
+            Ok(Some(s)) if !s.wxid.trim().is_empty() => {
+                // If `wechat_online_state` was transiently marked offline (e.g. during startup or
+                // brief Pad restart) and user did not explicitly sign out, probe live Pad health!
+                let signed_out = self
+                    .store
+                    .get_kv("wx-signed-out")
+                    .await
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("1");
+                if !signed_out {
+                    let mut alive = self.wx.heartbeat_alive(&s.wxid).await.unwrap_or(false);
+                    if !alive
+                        && let Ok(reauth) = self.wx.twice_auto_auth(&s.wxid).await
+                        && reauth.code == 0
+                        && reauth.success
+                    {
+                        alive = self.wx.heartbeat_alive(&s.wxid).await.unwrap_or(true);
+                    }
+                    if alive {
+                        self.publish_event(WebUiEvent::StatusChanged {
+                            wechat_logged_in: true,
+                        });
+                        return Ok(s);
+                    }
+                }
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "wechatOffline" })),
+                )
+                    .into_response())
+            }
             Ok(_) => Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": "wechatOffline" })),
