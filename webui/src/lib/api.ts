@@ -41,10 +41,12 @@ export type ConfigUpdate = Omit<ConfigSnapshot, 'fields' | 'groups'>
 export class ApiError extends Error {
   code: string
   status: number
-  constructor(message: string, code = 'serverError', status = 500, public issues?: unknown) {
+  detail?: string
+  constructor(message: string, code = 'serverError', status = 500, public issues?: unknown, detail?: string) {
     super(message)
     this.code = code
     this.status = status
+    this.detail = detail
   }
 }
 
@@ -65,7 +67,8 @@ export async function request<T>(path: string, token: string, init?: RequestInit
   if (response.status === 401) throw new ApiError('访问令牌不正确，请重试。', 'unauthorized', 401)
   let body: any = {}
   try { body = await response.json() } catch { /* ignore */ }
-  if (!response.ok) throw new ApiError(body?.error === 'demoReadOnly' ? '演示模式下此功能只读，不会调用真实服务。' : body?.error || 'serverError', body?.error || 'serverError', response.status, body?.issues)
+  const detail = typeof body?.detail === 'string' && body.detail.trim() ? body.detail.trim() : undefined
+  if (!response.ok) throw new ApiError(body?.error === 'demoReadOnly' ? '演示模式下此功能只读，不会调用真实服务。' : body?.error || 'serverError', body?.error || 'serverError', response.status, body?.issues, detail)
   return body as T
 }
 

@@ -627,7 +627,15 @@ pub(super) async fn submit_with_options(
             );
             if rejected {
                 let _ = state.store.release_send(&request_id).await;
-                return error(StatusCode::BAD_GATEWAY, "wechatSendRejected");
+                let detail: String = e.to_string().chars().take(240).collect();
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": "wechatSendRejected",
+                        "detail": detail,
+                    })),
+                )
+                    .into_response();
             }
             (wechat_pad::types::SendReceipt::default(), false)
         }

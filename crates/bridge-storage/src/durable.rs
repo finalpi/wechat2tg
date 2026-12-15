@@ -336,13 +336,23 @@ pub(super) async fn reserve(
         !request_id.trim().is_empty() && !fingerprint.is_empty(),
         "missing request id or fingerprint"
     );
+    let now_ts = Utc::now().timestamp();
     let mut tx = pool.begin().await?;
+    // Clean up orphaned unfinalized (`response IS NULL`) reservations older than 180s
+    // left behind by interrupted container restarts or dropped HTTP connections.
+    sqlx::query(&sql(
+        "DELETE FROM rs.send_reservations WHERE request_id=$1 AND response IS NULL AND created_at < $2",
+    ))
+    .bind(request_id)
+    .bind(now_ts - 180)
+    .execute(&mut *tx)
+    .await?;
     let inserted = sqlx::query(&sql("INSERT INTO rs.send_reservations
         (request_id,fingerprint,created_at) VALUES ($1,$2,$3)
         ON CONFLICT (request_id) DO NOTHING"))
     .bind(request_id)
     .bind(fingerprint)
-    .bind(Utc::now().timestamp())
+    .bind(now_ts)
     .execute(&mut *tx)
     .await?
     .rows_affected();

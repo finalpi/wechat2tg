@@ -398,7 +398,9 @@ export const messagesApi = {
           body = {}
         }
         if (xhr.status < 200 || xhr.status >= 300) {
-          const fallback = xhr.status === 401 ? 'unauthorized' : xhr.status === 413 ? 'mediaTooLarge' : 'uploadFailed'
+          let fallback = 'uploadFailed'
+          if (xhr.status === 401) fallback = 'unauthorized'
+          else if (xhr.status === 413) fallback = 'mediaTooLarge'
           const code = typeof body?.error === 'string' && body.error ? body.error : fallback
           reject(new ApiError(code, code, xhr.status))
           return
@@ -437,7 +439,9 @@ export const messagesApi = {
       return response.blob()
     }
     const headerLen = Number(response.headers.get('Content-Length') || 0)
-    const total = headerLen > 0 ? headerLen : (options?.totalHint && options.totalHint > 0 ? options.totalHint : null)
+    let total: number | null = null
+    if (headerLen > 0) total = headerLen
+    else if (options?.totalHint && options.totalHint > 0) total = options.totalHint
     const contentType = response.headers.get('Content-Type') || ''
     const reader = response.body.getReader()
     const chunks: BlobPart[] = []
@@ -543,7 +547,10 @@ const errors: Record<string, string> = {
   invalidLocation: '坐标无效，请使用：/location 纬度 经度 [名称] [地址]',
 }
 export function messageError(error: unknown) {
-  if (error instanceof ApiError) return errors[error.code] || (error.message && error.message !== error.code ? error.message : `操作失败（${error.code}）。`)
+  if (error instanceof ApiError) {
+    const base = errors[error.code] || (error.message && error.message !== error.code ? error.message : `操作失败（${error.code}）。`)
+    return error.detail ? `${base}（${error.detail}）` : base
+  }
   return error instanceof Error ? error.message : '操作失败，请重试。'
 }
 

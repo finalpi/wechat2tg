@@ -121,22 +121,29 @@ impl WechatPadClient {
             match self.http.execute(request).await {
                 Ok(resp) => {
                     let parsed: ApiResponse<Value> = resp.error_for_status()?.json().await?;
+                    let msg_lc = parsed.message.to_ascii_lowercase();
                     let needs_reauth = !tried_reauth
                         && req_wxid.as_deref().is_some_and(|w| !w.is_empty())
                         && retry.is_some()
-                        && (parsed.code == -13
-                            || (!parsed.success && parsed.message.contains("-13"))
-                            || parsed
-                                .data
-                                .as_ref()
-                                .and_then(|d| {
+                        && (matches!(parsed.code, -13 | -100)
+                            || ((!parsed.success || parsed.code != 0)
+                                && (parsed.message.contains("-13")
+                                    || parsed.message.contains("-100")
+                                    || parsed.message.contains("未登录")
+                                    || parsed.message.contains("已离线")
+                                    || parsed.message.contains("重新登录")
+                                    || msg_lc.contains("session")
+                                    || msg_lc.contains("autoauth")))
+                            || matches!(
+                                parsed.data.as_ref().and_then(|d| {
                                     d.pointer("/BaseResponse/Ret")
                                         .or_else(|| d.pointer("/BaseResponse/ret"))
                                         .or_else(|| d.pointer("/List/0/Ret"))
                                         .or_else(|| d.pointer("/list/0/ret"))
                                         .and_then(Value::as_i64)
-                                })
-                                == Some(-13));
+                                }),
+                                Some(-13 | -100)
+                            ));
                     if needs_reauth
                         && let Some(ref wxid) = req_wxid
                         && let Ok(reauth) = self.twice_auto_auth(wxid).await

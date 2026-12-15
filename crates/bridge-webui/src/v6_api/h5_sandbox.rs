@@ -480,8 +480,14 @@ async fn proxy_inner(
         .unwrap_or("application/octet-stream")
         .to_string();
     let ct_lower = content_type.to_ascii_lowercase();
+    let rest_lower = rest.to_ascii_lowercase();
     let is_html = ct_lower.contains("text/html");
     let is_css = ct_lower.contains("text/css");
+    let is_js = !is_html
+        && (ct_lower.contains("javascript")
+            || ct_lower.contains("ecmascript")
+            || rest_lower.ends_with(".js")
+            || rest_lower.contains(".js,"));
 
     let mut resp_headers = Vec::new();
     for (k, v) in upstream.headers() {
@@ -526,6 +532,9 @@ async fn proxy_inner(
     } else if is_css {
         let css = String::from_utf8_lossy(&raw_bytes);
         transform_wechat_h5_css(&css, &sid, &scheme_lc, &authority).into_bytes()
+    } else if is_js {
+        let js = String::from_utf8_lossy(&raw_bytes);
+        transform_wechat_h5_js(&js).into_bytes()
     } else {
         raw_bytes
     };
@@ -561,13 +570,40 @@ fn transform_wechat_h5_css(css: &str, sid: &str, scheme: &str, authority: &str) 
         .replace("url('\x00H5S\x00", &format!("url('{scheme_prefix}"))
 }
 
+fn transform_wechat_h5_js(js: &str) -> String {
+    js.replace("window.top.window", "window")
+        .replace("window.parent.window", "window")
+        .replace("top.window", "window")
+        .replace("parent.window", "window")
+        .replace("window.top.navigator", "window.navigator")
+        .replace("window.parent.navigator", "window.navigator")
+        .replace("top.navigator", "window.navigator")
+        .replace("parent.navigator", "window.navigator")
+        .replace("window.top.WeixinJSBridge", "window.WeixinJSBridge")
+        .replace("window.parent.WeixinJSBridge", "window.WeixinJSBridge")
+        .replace("top.WeixinJSBridge", "window.WeixinJSBridge")
+        .replace("parent.WeixinJSBridge", "window.WeixinJSBridge")
+        .replace("window.top.location", "window.location")
+        .replace("window.parent.location", "window.location")
+        .replace("window.top.pass_ticket", "window.pass_ticket")
+        .replace("window.top.__fontScale", "window.__fontScale")
+        .replace("top!=window", "false")
+        .replace("top!==window", "false")
+        .replace("window.top!==window", "false")
+        .replace("window.top!=window", "false")
+        .replace("parent!=window", "false")
+        .replace("parent!==window", "false")
+        .replace("window.parent!==window", "false")
+        .replace("window.parent!=window", "false")
+}
+
 fn transform_wechat_h5_html(html: &str, sid: &str, scheme: &str, authority: &str) -> String {
     let origin_prefix = format!("/api/h5/s/{sid}/{scheme}/{authority}");
     let scheme_prefix = format!("/api/h5/s/{sid}/{scheme}/");
     let https_prefix = format!("/api/h5/s/{sid}/https/");
     let http_prefix = format!("/api/h5/s/{sid}/http/");
 
-    let mut rewritten = transform_wechat_h5_css(html, sid, scheme, authority)
+    let mut rewritten = transform_wechat_h5_js(&transform_wechat_h5_css(html, sid, scheme, authority))
         .replace("http-equiv=\"Content-Security-Policy\"", "data-disabled-csp=\"1\"")
         .replace("http-equiv='Content-Security-Policy'", "data-disabled-csp='1'")
         .replace("http-equiv=\"content-security-policy\"", "data-disabled-csp=\"1\"")
@@ -622,6 +658,7 @@ fn build_wechat_h5_shim(sid: &str, scheme: &str, authority: &str) -> String {
     Object.defineProperty(navigator, 'appVersion', {{ get: function() {{ return UA.slice(8); }}, configurable: true }});
   }} catch (_e) {{}}
   window.__wxjs_environment = 'browser';
+  window.withoutIframe = true;
   if (!window.__wxWebEnv) {{
     window.__wxWebEnv = {{ getEnv: function() {{ return JSON.stringify({{ fontScale: 100 }}); }} }};
   }}
@@ -754,6 +791,11 @@ fn build_wechat_h5_shim(sid: &str, scheme: &str, authority: &str) -> String {
       var fn = typeof cb === 'function' ? cb : function() {{}};
       if (api === 'getBrandWCPayRequest') {{ showPayNotice(); setTimeout(function() {{ fn({{ err_msg: 'get_brand_wcpay_request:cancel' }}); }}, 60); return; }}
       if (api === 'getNetworkType') {{ setTimeout(function() {{ fn({{ err_msg: 'network_type:wifi' }}); }}, 0); return; }}
+      if ((api === 'openUrlWithExtraWebview' || api === 'openUrlByExtBrowser') && _args && typeof _args.url === 'string' && _args.url) {{
+        window.location.href = rewriteUrl(_args.url);
+        setTimeout(function() {{ fn({{ err_msg: api + ':ok' }}); }}, 0);
+        return;
+      }}
       setTimeout(function() {{ fn({{ err_msg: api + ':ok' }}); }}, 0);
     }},
     call: function() {{}},
