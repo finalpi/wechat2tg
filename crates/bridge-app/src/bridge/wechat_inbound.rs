@@ -816,8 +816,8 @@ impl Bridge {
             _ => {}
         }
 
-        let raw_prefix = self
-            .sender_label(
+        let sender_label = self
+            .sender_label_with_meta(
                 msg.is_room,
                 official == Some(true),
                 msg.is_self,
@@ -826,10 +826,13 @@ impl Bridge {
                 &msg.sender_id,
             )
             .await;
+        let raw_prefix = sender_label.prefix;
         // Match `v6:TelegramSenderStreak`: evaluate and update consecutive sender collapsing at
         // actual Telegram delivery time (not ingest time), exclude rich/card payloads (`ChatRecord`,
         // `OfficialArticles`), and reset streak on headerless/boundary payloads (`Sticker`,
         // `FriendCard`, `Location`, `Pat`, `Revoke`).
+        // Also never collapse the 1-on-1 fallback self tag when `CONTACT_MESSAGE_GROUP` is empty
+        // (Issue #95), otherwise switching from self to peer loses the sender boundary.
         let resets_streak = matches!(
             msg.content,
             MessageContent::Sticker { .. }
@@ -840,6 +843,7 @@ impl Bridge {
         );
         let has_sender_prefix = !raw_prefix.is_empty();
         let streak_collapsible = has_sender_prefix
+            && !sender_label.is_fallback_self_tag
             && !resets_streak
             && !matches!(
                 msg.content,
@@ -851,8 +855,8 @@ impl Bridge {
             sender_id: msg.sender_id.clone(),
             prefix: raw_prefix.clone(),
             collapsible: streak_collapsible,
-            resets: resets_streak,
-            has_header: has_sender_prefix && !resets_streak,
+            resets: resets_streak || sender_label.is_fallback_self_tag,
+            has_header: has_sender_prefix && !resets_streak && !sender_label.is_fallback_self_tag,
         };
         let prefix = raw_prefix;
         let self_mention_names = if msg.is_room

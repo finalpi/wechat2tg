@@ -116,6 +116,41 @@ fn identity(
     )
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SenderLabel {
+    pub(crate) prefix: String,
+    /// True when the label is the 1-on-1 fallback self tag emitted while
+    /// `CONTACT_MESSAGE_GROUP` is empty (so peer messages have no header).
+    /// Consecutive-sender collapsing must never strip this tag (Issue #95).
+    pub(crate) is_fallback_self_tag: bool,
+}
+
+pub(crate) fn fallback_self_label(
+    template: &str,
+    room: bool,
+    official: bool,
+    own: bool,
+    sender: &str,
+) -> Option<SenderLabel> {
+    if !template.trim().is_empty() {
+        return None;
+    }
+    if !room && !official && own {
+        let escaped = escape_html(sender.trim());
+        let label = if escaped.is_empty() {
+            "我".to_string()
+        } else {
+            escaped
+        };
+        Some(SenderLabel {
+            prefix: format!(r#"<a href="{SENDER_LINK_URL}">{label}</a>"#),
+            is_fallback_self_tag: true,
+        })
+    } else {
+        Some(SenderLabel::default())
+    }
+}
+
 impl Bridge {
     pub(crate) async fn template(&self, key: &str, default: &str) -> String {
         match bridge_webui::v6_setting(self.store.as_ref(), key)
@@ -181,6 +216,20 @@ impl Bridge {
         topic: &str,
         sender_id: &str,
     ) -> String {
+        self.sender_label_with_meta(room, official, own, sender, topic, sender_id)
+            .await
+            .prefix
+    }
+
+    pub(crate) async fn sender_label_with_meta(
+        &self,
+        room: bool,
+        official: bool,
+        own: bool,
+        sender: &str,
+        topic: &str,
+        sender_id: &str,
+    ) -> SenderLabel {
         let key = if room {
             "ROOM_MESSAGE_GROUP"
         } else if official {
@@ -197,20 +246,8 @@ impl Bridge {
         };
         let template = self.template(key, default).await;
         let raw_sender = sender.trim();
-        let escaped_sender = escape_html(raw_sender);
-        if template.is_empty() {
-            // Exact parity with `v6:MessageTemplates.ts:58-60`: in 1-on-1 contact chats where
-            // prefix is omitted by default, still tag own messages with a blue sender link.
-            return if !room && !official && own {
-                let label = if escaped_sender.is_empty() {
-                    "我".to_string()
-                } else {
-                    escaped_sender
-                };
-                format!(r#"<a href="{SENDER_LINK_URL}">{label}</a>"#)
-            } else {
-                String::new()
-            };
+        if let Some(fallback) = fallback_self_label(&template, room, official, own, raw_sender) {
+            return fallback;
         }
 
         let contact = self.store.get_contact(sender_id).await.ok().flatten();
@@ -255,14 +292,17 @@ impl Bridge {
             ""
         };
 
-        identity(
-            &template,
-            &escape_html(resolved_name),
-            &escape_html(effective_alias),
-            &escape_html(topic),
-            &escape_html(resolved_member),
-            &escape_html(sender_id),
-        )
+        SenderLabel {
+            prefix: identity(
+                &template,
+                &escape_html(resolved_name),
+                &escape_html(effective_alias),
+                &escape_html(topic),
+                &escape_html(resolved_member),
+                &escape_html(sender_id),
+            ),
+            is_fallback_self_tag: false,
+        }
     }
 
     pub(crate) async fn format_quote_display(
@@ -332,6 +372,81 @@ mod tests {
                 "wxid_abc123"
             ),
             r#"<b><a href="https://wx.invalid">ac</a></b>"#
+        );
+    }
+
+    #[test]
+    fn private_chat_fallback_self_tag_never_collapses_on_bidirectional_switch() {
+        use bridge_core::TelegramSenderStreak;
+        use std::time::Duration;
+
+        let simulate = |contact_tpl: &str| -> Vec<String> {
+            let streak = TelegramSenderStreak::new(Duration::from_secs(300));
+            let day = (2026, 12, 15);
+            let seq = [
+                ("wxid_me", true, "我", "A1", 1_000),
+                ("wxid_me", true, "我", "A2", 2_000),
+                ("wxid_me", true, "我", "A3", 3_000),
+                ("wxid_peer", false, "张三", "B1", 4_000),
+                ("wxid_peer", false, "张三", "B2", 5_000),
+                ("wxid_peer", false, "张三", "B3", 6_000),
+                ("wxid_me", true, "我", "A4", 7_000),
+            ];
+            let mut rendered = Vec::new();
+            for (sid, own, name, text, ts) in seq {
+                let lbl = if let Some(fb) = fallback_self_label(contact_tpl, false, false, own, name)
+                {
+                    fb
+                } else {
+                    SenderLabel {
+                        prefix: identity(contact_tpl, &escape_html(name), "", "", "", sid),
+                        is_fallback_self_tag: false,
+                    }
+                };
+                let collapsible = !lbl.prefix.is_empty() && !lbl.is_fallback_self_tag;
+                let collapsed = collapsible
+                    && streak.should_collapse_at(-500, None, sid, &lbl.prefix, false, true, ts, day);
+                let visible_prefix = if collapsed { "" } else { lbl.prefix.as_str() };
+                rendered.push(body("#[identity]#[br]#[body]", visible_prefix, text, name));
+                if lbl.is_fallback_self_tag || lbl.prefix.is_empty() {
+                    streak.reset(-500, None);
+                } else {
+                    streak.record_at(-500, None, sid, &lbl.prefix, ts, day);
+                }
+            }
+            rendered
+        };
+
+        // Issue #95: default empty CONTACT_MESSAGE_GROUP keeps self tag on A1..A4 so B1..B3 are clearly the peer.
+        let default_out = simulate("");
+        let me_tag = format!(r#"<a href="{SENDER_LINK_URL}">我</a>"#);
+        assert_eq!(
+            default_out,
+            vec![
+                format!("{me_tag}\nA1"),
+                format!("{me_tag}\nA2"),
+                format!("{me_tag}\nA3"),
+                "B1".to_string(),
+                "B2".to_string(),
+                "B3".to_string(),
+                format!("{me_tag}\nA4"),
+            ]
+        );
+
+        // Explicit non-empty CONTACT_MESSAGE_GROUP collapses both sides symmetrically and tags B1 & A4 on switch.
+        let custom_out = simulate(r#"<a href="https://wx.invalid">#[name]</a>"#);
+        let peer_tag = format!(r#"<a href="{SENDER_LINK_URL}">张三</a>"#);
+        assert_eq!(
+            custom_out,
+            vec![
+                format!("{me_tag}\nA1"),
+                "A2".to_string(),
+                "A3".to_string(),
+                format!("{peer_tag}\nB1"),
+                "B2".to_string(),
+                "B3".to_string(),
+                format!("{me_tag}\nA4"),
+            ]
         );
     }
 }
