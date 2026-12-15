@@ -330,15 +330,60 @@ pub(super) async fn handle_contacts_menu(
     if wx.is_empty() || wx.len() > 256 {
         return error(StatusCode::BAD_REQUEST, "invalidRequest");
     }
-    let contact = state.store.get_contact(wx).await.ok().flatten();
-    let vf = contact.as_ref().and_then(|c| c.verify_flag);
-    let is_official = !wx.ends_with("@chatroom")
+    let mut contact = state.store.get_contact(wx).await.ok().flatten();
+    let mut vf = contact.as_ref().and_then(|c| c.verify_flag);
+    let mut is_official = !wx.ends_with("@chatroom")
         && !wx.ends_with("@openim")
         && bridge_core::is_official_verify_flag(vf) == Some(true);
     let maybe_unsynced_gh = !wx.ends_with("@chatroom")
         && !wx.ends_with("@openim")
         && vf.is_none()
         && wx.starts_with("gh_");
+
+    // Auto-fetch menu on demand when WeChat is online and no menu is cached yet.
+    if (is_official || maybe_unsynced_gh)
+        && state.store.get_official_menu(wx).await.ok().flatten().is_none()
+        && let Ok(Some(session)) = state.store.get_session().await
+        && let Ok((contacts, _, official_exts)) = state
+            .wx
+            .get_contact_details_with_ext(&session.wxid, &[wx.to_string()])
+            .await
+    {
+        if let Some(c) = contacts.into_iter().find(|c| c.wxid == wx) {
+            vf = c.verify_flag;
+            is_official = bridge_core::is_official_verify_flag(vf) == Some(true);
+            let _ = state.store.upsert_contact(&c).await;
+            contact = Some(c);
+        }
+        let mut wrote_menu = false;
+        for (official_wxid, ext) in official_exts {
+            if let Some(st) = ext.service_type {
+                let _ = state
+                    .store
+                    .set_app_setting(
+                        &format!("official-service-type:{official_wxid}"),
+                        &st.to_string(),
+                    )
+                    .await;
+            }
+            if let Some(menu) = ext.menu_json {
+                let _ = state
+                    .store
+                    .set_app_setting(&format!("official-menu:{official_wxid}"), &menu)
+                    .await;
+                if official_wxid == wx {
+                    wrote_menu = true;
+                }
+            }
+        }
+        if is_official && !wrote_menu && contact.is_some() {
+            let _ = state
+                .store
+                .set_app_setting(&format!("official-menu:{wx}"), r#"{"buttons":[]}"#)
+                .await;
+        }
+    }
+
     if is_official
         && let Ok(Some(raw)) = state.store.get_official_menu(wx).await
         && let Some(menu) = safe_menu(&raw)

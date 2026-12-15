@@ -360,24 +360,24 @@ pub(crate) fn add_fields(
             });
         let mut f = json!({"group":group,"key":key,"label":label,"type":kind,"source":"environment",
         "description":match key{
-            "BOT_TOKEN"=>"可选：Telegram Bot Token（来自 @BotFather）。留空时以纯 WebUI / MCP 模式运行，保存后重启应用生效。",
-            "API_ID"=>"可选：Telegram 应用 API ID（仅启用 Telegram 自动建群/个人号功能时需要）。保存后重启应用生效。",
-            "API_HASH"=>"可选：Telegram 应用 API Hash，与 API ID 配套使用。保存后重启应用生效。",
-            "BASE_API"=>"wx2tg-server Pad 接口基础地址。保存后重启应用生效。",
-            "DEVICE_TYPE"=>"微信 Pad 协议默认登录设备类型（也可在 WebUI 扫码登录弹窗中直接切换）。",
-            "MODE"=>"微信消息接收模式：polling（轮询）或 callback（回调）。保存后重启应用生效。",
-            "AUTO_CREATE_GROUPS"=>"收到未绑定会话消息时自动创建 Telegram 群组。保存后重启应用生效。",
-            "TELEGRAM_DISPLAY_MODE"=>"全局默认展示模式：auto（自动检测）、compatible（兼容）或 enhanced（增强）。",
-            "WECHAT_CUSTOM_EMOJI_ENABLED"=>"将微信原生表情 [微笑] 映射为 Telegram 自定义表情。",
-            "OFFICIAL_ACCOUNT_FORUM_CHAT_ID"=>"可选，指定已有 Forum 话题群 ID（-100 开头）承载公众号话题。",
-            "WEBUI_MINI_APP_URL"=>"HTTPS 地址，启用后允许从 Telegram Mini App 嵌入打开 WebUI。",
-            "AUTO_DELETE_OLD_MESSAGES"=>"定时清理超过保留天数的历史缓存消息。保存后重启应用生效。",
-            "MESSAGE_RETENTION_DAYS"=>"自动清理历史消息时保留的天数（1-3650）。保存后重启应用生效。",
-            "VOICE_TRANSCRIPT_PROVIDER"=>"语音转文字引擎：auto（默认，已配置腾讯云 ASR 时优先腾讯云，未配置时回退微信原生）、wechat（仅微信原生转写）或 tencent（仅腾讯云 ASR）。",
-            "TENCENT_SECRET_ID"|"TENCENT_SECRET_KEY"=>"可选，仅在语音转文字引擎选择 tencent 或 auto 时需要配置。",
-            "SEND_TO_WX_MAX_RETRIES"|"SEND_TO_WX_TIMEOUT"=>"仅在确认尚未建立连接时重试。保存后重启应用生效。",
-            "CALLBACK_API"|"FILE_API"|"TELEGRAM_EMOJI_FALLBACK"|"MESSAGE_BUFFER_EXPIRE_TIME"|"DEBUG_MODE"=>"保留 v6 兼容设置，切回旧版时沿用。",
-            _=>"保存后重启应用，环境变量优先。"
+            "BOT_TOKEN"=>"选填。填写后启用 Telegram 转发，留空仅使用 WebUI。",
+            "API_ID"=>"选填。启用 Telegram 自动建群与个人号功能时填写。",
+            "API_HASH"=>"选填。与 Telegram API ID 配套填写。",
+            "BASE_API"=>"wx2tg-server 接口地址。",
+            "DEVICE_TYPE"=>"默认微信登录设备类型（也可在扫码弹窗直接切换）。",
+            "MODE"=>"接收微信消息方式：polling（轮询）或 callback（回调）。",
+            "AUTO_CREATE_GROUPS"=>"新会话来消息时自动在 Telegram 建群。",
+            "TELEGRAM_DISPLAY_MODE"=>"默认消息样式：auto（自动）、compatible（兼容）或 enhanced（增强）。",
+            "WECHAT_CUSTOM_EMOJI_ENABLED"=>"将微信 [微笑] 表情显示为 Telegram 原生自定义表情。",
+            "OFFICIAL_ACCOUNT_FORUM_CHAT_ID"=>"选填。指定承接公众号话题的 Forum 超级群 ID（-100 开头）。",
+            "WEBUI_MINI_APP_URL"=>"填写 HTTPS 地址后可从 Telegram 菜单打开控制台。",
+            "AUTO_DELETE_OLD_MESSAGES"=>"定期自动清理超期历史消息。",
+            "MESSAGE_RETENTION_DAYS"=>"历史消息保留天数（1–3650）。",
+            "VOICE_TRANSCRIPT_PROVIDER"=>"语音转写引擎：auto（自动）、wechat（微信自带）或 tencent（腾讯云）。",
+            "TENCENT_SECRET_ID"|"TENCENT_SECRET_KEY"=>"选填。使用腾讯云语音识别时填写。",
+            "SEND_TO_WX_MAX_RETRIES"|"SEND_TO_WX_TIMEOUT"=>"发送微信消息的网络超时与连接重试次数。",
+            "CALLBACK_API"|"FILE_API"|"TELEGRAM_EMOJI_FALLBACK"|"MESSAGE_BUFFER_EXPIRE_TIME"|"DEBUG_MODE"=>"旧版 v6 兼容项。",
+            _=>"修改后重启生效。"
         }});
         // Telegram credentials are optional so users can run in pure WebUI + MCP mode.
         values[key] = match kind {

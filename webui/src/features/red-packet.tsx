@@ -7,11 +7,11 @@ import {messagesApi,messageError,type ChatMessage,type RedPacketResult} from '@/
 import {cn} from '@/lib/utils'
 
 function resultText(result:RedPacketResult) {
-  if(result.state === 'received')return `已确认领取 ¥${((result.amountFen || 0) / 100).toFixed(2)}`
-  if(result.state === 'opening')return '正在处理，请勿重复打开。'
-  if(result.state === 'unknown')return '领取结果未知，请到微信核实；不会自动重复请求。'
-  if(result.state === 'unavailable')return result.reason === 'routeUnavailable' ? '当前协议未提供可用的红包领取路由，请在微信打开。' : '微信未确认领取成功，红包可能已领完或过期，请在微信查看。'
-  return '打开前需要确认，领取到当前微信账号。'
+  if(result.state === 'received')return `已领取 ¥${((result.amountFen || 0) / 100).toFixed(2)}`
+  if(result.state === 'opening')return '正在领取…'
+  if(result.state === 'unknown')return '领取状态待确认，请在微信查看'
+  if(result.state === 'unavailable')return result.reason === 'routeUnavailable' ? '请在微信客户端领取' : '红包已领完或已过期'
+  return '点击领取到当前微信账号'
 }
 
 export function RedPacket({token,message}:{token:string;message:ChatMessage}) {
@@ -60,7 +60,7 @@ export function RedPacket({token,message}:{token:string;message:ChatMessage}) {
       disabled={busy || !packet?.canOpen || result?.canOpen === false}
       onClick={()=>void inspect(true)}
       className={cn(
-        'flex w-full items-center gap-3 px-3.5 py-3 text-left transition-opacity disabled:cursor-default',
+        'flex w-full cursor-pointer items-center gap-3 px-3.5 py-3 text-left transition-all duration-150 active:scale-[0.985] disabled:pointer-events-none disabled:cursor-default',
         dimmed
           ? 'bg-[#FA9D3B]/35 text-foreground dark:bg-[#F38629]/30 dark:text-foreground'
           : 'bg-[#FA9D3B] text-white hover:bg-[#F38629]',
@@ -86,7 +86,7 @@ export function RedPacket({token,message}:{token:string;message:ChatMessage}) {
     </div>
     {error && <div className="px-2.5 pb-2"><Alert variant="destructive" className="py-1.5"><AlertDescription className="text-xs">{error}</AlertDescription></Alert></div>}
     <Dialog open={open} onOpenChange={value=>{setOpen(value);if(!value)consent.current = ''}}>
-      <DialogContent><DialogHeader><DialogTitle>确认打开红包</DialogTitle><DialogDescription>将尝试领取“{packet?.title || '微信红包'}”到当前登录的微信账号。这不是仅查看封面；结果未知时不会重复请求。确认两分钟内有效。</DialogDescription></DialogHeader>
+      <DialogContent><DialogHeader><DialogTitle>领取微信红包</DialogTitle><DialogDescription>将「{packet?.title || '微信红包'}」领取到当前微信账号。</DialogDescription></DialogHeader>
         <DialogFooter><Button variant="outline" onClick={()=>{consent.current = '';setOpen(false)}}>取消</Button><Button disabled={busy} onClick={()=>void claim()}>确认打开并领取</Button></DialogFooter>
       </DialogContent>
     </Dialog>

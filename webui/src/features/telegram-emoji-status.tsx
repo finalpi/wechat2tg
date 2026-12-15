@@ -54,15 +54,14 @@ export function TelegramEmojiStatus({token}: {token: string}) {
     </header>
     {status && <>
       <p className="text-sm">{reasons[status.reason]}</p>
-      <p className="text-xs text-muted-foreground">{status.checkedAt ? `检测时间 ${new Date(status.checkedAt).toLocaleString()}` : '尚无实际发送记录'} · 按钮预检测在已绑定使用者的机器人私聊完成，正式消息回执继续校验实际能力。</p>
-      <p className="text-xs text-muted-foreground">{!status.enabled ? '运行中的原生表情总开关已关闭。' : status.mode === 'compatible' ? '当前私聊使用手动兼容模式。' : status.effective ? '运行中的配置允许自动使用原生表情。' : '当前按兼容方式展示。'} 修改上方配置后需保存并重启。</p>
-      {status.lastProbeFailed && <Alert><AlertDescription>本次检测未确认，保留最近仍有效的检测结果。请先查看私聊中的消息。</AlertDescription></Alert>}
+      <p className="text-xs text-muted-foreground">{status.checkedAt ? `上次检测：${new Date(status.checkedAt).toLocaleString()}` : '尚未检测'}</p>
+      {status.lastProbeFailed && <Alert><AlertDescription>上次检测超时，请稍后重试。</AlertDescription></Alert>}
     </>}
     {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
     <div className="flex flex-wrap gap-2">
       <Button variant="outline" size="sm" disabled={busy} onClick={refresh}><RefreshCw className="size-3" />刷新状态</Button>
       <Dialog open={open} onOpenChange={setOpen}><DialogTrigger asChild><Button variant="outline" size="sm" disabled={busy || status?.probing || !status?.available}>{busy && <Spinner />}重新检测</Button></DialogTrigger>
-        <DialogContent><DialogHeader><DialogTitle>检测原生表情发送能力</DialogTitle><DialogDescription>将检查当前机器人的自定义表情按钮图标。优先编辑已绑定使用者私聊中的检测控制消息；首次检测会创建一条静音控制消息。每分钟最多一次。</DialogDescription></DialogHeader>
+        <DialogContent><DialogHeader><DialogTitle>检测原生表情能力</DialogTitle><DialogDescription>向机器人私聊发送一条静音测试消息，确认是否支持 Telegram 自定义表情。</DialogDescription></DialogHeader>
           <DialogFooter><DialogClose asChild><Button variant="outline">取消</Button></DialogClose><Button onClick={probe}>开始预检测</Button></DialogFooter>
         </DialogContent></Dialog>
     </div>

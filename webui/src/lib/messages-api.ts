@@ -6,6 +6,7 @@ export interface OfficialMenuButton {
   name: string
   kind: 'group' | 'url' | 'unsupported'
   url?: string
+  copyText?: string
   reason?: 'event' | 'miniapp' | 'wechat' | 'unknown'
   children?: OfficialMenuButton[]
 }

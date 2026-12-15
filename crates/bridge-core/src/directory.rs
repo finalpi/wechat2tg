@@ -63,7 +63,7 @@ pub struct ParsedOfficialExt {
     pub menu_json: Option<String>,
 }
 
-fn is_safe_public_menu_url(raw: &str) -> Result<bool, ()> {
+fn clean_http_url(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 2048
@@ -71,25 +71,46 @@ fn is_safe_public_menu_url(raw: &str) -> Result<bool, ()> {
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
     {
-        return Err(());
+        return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else {
-        return Ok(false);
-    };
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
-        return Err(());
+        return None;
     }
-    // WeChat OAuth silent/explicit authorization links require in-client credentials.
-    if lower.contains("open.weixin.qq.com/connect/oauth2/authorize") {
-        return Ok(false);
+    Some(trimmed)
+}
+
+fn clean_copy_value(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        None
+    } else {
+        Some(trimmed)
     }
-    Ok(true)
+}
+
+fn build_unsupported_item(
+    name: &str,
+    reason: &str,
+    url: Option<&str>,
+    copy_text: Option<&str>,
+) -> Value {
+    let mut obj = json!({
+        "name": name,
+        "kind": "unsupported",
+        "reason": reason,
+    });
+    if let Some(u) = url {
+        obj["url"] = json!(u);
+    }
+    if let Some(c) = copy_text {
+        obj["copyText"] = json!(c);
+    }
+    obj
 }
 
 fn normalize_menu_buttons(list: &[Value], depth: usize) -> Option<Vec<Value>> {
@@ -126,43 +147,60 @@ fn normalize_menu_buttons(list: &[Value], depth: usize) -> Option<Vec<Value>> {
             continue;
         }
 
+        let raw_val = item.get("value").and_then(Value::as_str).unwrap_or("").trim();
+        let alt_url = item
+            .get("url")
+            .or_else(|| item.get("native_url"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let http_url = clean_http_url(raw_val).or_else(|| clean_http_url(alt_url));
+
         match btn_type {
             2 => {
-                let raw_url = item.get("value").and_then(Value::as_str).unwrap_or("").trim();
-                match is_safe_public_menu_url(raw_url) {
-                    Ok(true) => out.push(json!({
-                        "name": name,
-                        "kind": "url",
-                        "url": raw_url,
-                    })),
-                    Ok(false) => out.push(json!({
-                        "name": name,
-                        "kind": "unsupported",
-                        "reason": "wechat",
-                    })),
-                    Err(()) => out.push(json!({
-                        "name": name,
-                        "kind": "unsupported",
-                        "reason": "unknown",
-                    })),
+                if let Some(u) = http_url {
+                    if u.to_ascii_lowercase()
+                        .contains("open.weixin.qq.com/connect/oauth2/authorize")
+                    {
+                        out.push(build_unsupported_item(name, "wechat", Some(u), Some(u)));
+                    } else {
+                        out.push(json!({
+                            "name": name,
+                            "kind": "url",
+                            "url": u,
+                        }));
+                    }
+                } else {
+                    out.push(build_unsupported_item(
+                        name,
+                        "wechat",
+                        None,
+                        clean_copy_value(raw_val).or(Some(name)),
+                    ));
                 }
             }
-            1 => out.push(json!({
-                "name": name,
-                "kind": "unsupported",
-                "reason": "event",
-            })),
-            5 => out.push(json!({
-                "name": name,
-                "kind": "unsupported",
-                "reason": "miniapp",
-            })),
+            1 => {
+                let copy = http_url.or(Some(name));
+                out.push(build_unsupported_item(name, "event", http_url, copy));
+            }
+            5 => {
+                let page_path = item
+                    .get("pagepath")
+                    .and_then(Value::as_str)
+                    .and_then(clean_copy_value);
+                let copy = http_url
+                    .or(page_path)
+                    .or_else(|| clean_copy_value(raw_val))
+                    .or(Some(name));
+                out.push(build_unsupported_item(name, "miniapp", http_url, copy));
+            }
             0 => {}
-            _ => out.push(json!({
-                "name": name,
-                "kind": "unsupported",
-                "reason": "unknown",
-            })),
+            _ => {
+                let copy = http_url
+                    .or_else(|| clean_copy_value(raw_val))
+                    .or(Some(name));
+                out.push(build_unsupported_item(name, "unknown", http_url, copy));
+            }
         }
     }
     Some(out)
@@ -189,15 +227,10 @@ pub fn parse_official_external_info(raw: &str) -> ParsedOfficialExt {
         .and_then(Value::as_array)
     {
         if btn_arr.is_empty() {
-            Some(String::new())
-        } else if let Some(buttons) = normalize_menu_buttons(btn_arr, 0) {
-            if buttons.is_empty() {
-                Some(String::new())
-            } else {
-                serde_json::to_string(&json!({ "buttons": buttons })).ok()
-            }
+            Some(r#"{"buttons":[]}"#.to_string())
         } else {
-            None
+            normalize_menu_buttons(btn_arr, 0)
+                .and_then(|buttons| serde_json::to_string(&json!({ "buttons": buttons })).ok())
         }
     } else {
         None

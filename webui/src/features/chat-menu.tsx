@@ -18,7 +18,7 @@ export function ChatMenu({theme,onToggleTheme,onManage,onLogout,miniApp,pwa}:{
     catch {setError('当前浏览器无法进入全屏，聊天专注模式仍可正常使用。')}
   }
   return <Dialog><DialogTrigger asChild><Button variant="ghost" size="icon" aria-label="聊天菜单"><Menu /></Button></DialogTrigger>
-    <DialogContent><DialogHeader><DialogTitle>聊天</DialogTitle><DialogDescription>聊天与管理共用同一账号。切换页面不会清空当前聊天草稿。</DialogDescription></DialogHeader>
+    <DialogContent><DialogHeader><DialogTitle>快捷菜单</DialogTitle><DialogDescription>主题切换、全屏与应用安装。</DialogDescription></DialogHeader>
       <div className="flex flex-col gap-2">
         <DialogClose asChild><Button variant="outline" onClick={onManage}><Settings data-icon="inline-start" />管理设置</Button></DialogClose>
         <Button variant="outline" aria-label="切换主题" onClick={onToggleTheme}>{theme==='dark'?<Sun data-icon="inline-start" />:<Moon data-icon="inline-start" />}切换主题</Button>

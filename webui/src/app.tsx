@@ -30,9 +30,8 @@ import {usePwa} from '@/lib/use-pwa'
 import {useWorkspaceRoute,useWorkspaceViewport,editorsAllowReload} from '@/lib/workspace'
 import {telegramLaunch, loadTelegramSDK, connectTelegramAppearance, clearLaunchCredentials} from '@/lib/telegram-mini-app'
 import {useThemeSystem, type ThemeSystem} from '@/lib/theme-system'
-import {ThemePaletteDialog} from '@/features/theme-palette'
 import type {ComposerDraft} from '@/features/message-composer'
-import {ArrowLeftRight, LogOut, MessageSquare, Moon, RotateCcw, Sun} from 'lucide-react'
+import {MessageSquare, RotateCcw} from 'lucide-react'
 
 type FieldValue = string | number | boolean
 
@@ -154,11 +153,9 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
   const {theme, toggleTheme: onToggleTheme} = themeSystem
   const [snapshot, setSnapshot] = useState<ConfigSnapshot | null>(null)
   const [draft, setDraft] = useState<Record<string, unknown>>({})
-  const [active, setActive] = useState('runtime')
+  const [active, setActive] = useState('chat-appearance')
   const {chatOnly,navigate} = useWorkspaceRoute()
   useWorkspaceViewport()
-  const [chatMounted,setChatMounted] = useState(chatOnly)
-  useEffect(()=>{if(chatOnly)setChatMounted(true)},[chatOnly])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [toast, setToast] = useState('')
@@ -239,7 +236,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
       const latest = await api.getConfig(token)
       setSnapshot(latest)
       setConflict(false)
-      setToast('已加载最新配置，保留了未保存的输入。请核对后再次保存。')
+      setToast('已刷新最新配置。')
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onLogout()
       setError('重新加载失败，输入已保留，请重试。')
@@ -276,24 +273,24 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
       if (e instanceof ApiError && e.status === 401) onLogout()
       const isConflict = e instanceof ApiError && e.code === 'conflict'
       const fieldErrors: Record<string, string> = {
-        invalidSettingUrl: '服务地址格式不正确，请核对协议、域名和路径。',
-        invalidSetting: '配置值不符合要求，请检查各项的类型和范围。',
-        validation: '配置值不符合要求，请检查各项的类型和范围。',
-        invalidRequest: '请求参数格式不正确，请核对后重试。',
-        proxyIncomplete: '代理配置不完整，请同时填写代理地址、协议与端口。',
-        portConflict: '回调端口与 WebUI 端口冲突，请修改其中一个端口。',
-        runtimeUnavailable: '当前处于独立 WebUI 模式，运行偏好暂不可用。',
-        weakOpenApiKey: '开放接口密钥至少需要 16 个字符。',
-        invalidTemplate: '模板最长 4000 个字符。',
-        missingMessageBody: '正文格式中需要保留 #[body]，否则消息正文会丢失。',
-        envOverridden: '该设置已被环境变量覆盖。',
-        invalidContextLimit: 'AI 上下文条数应为 1 到 200 之间的整数。',
+        invalidSettingUrl: '服务地址格式不正确。',
+        invalidSetting: '配置项格式或范围不正确。',
+        validation: '配置项格式或范围不正确。',
+        invalidRequest: '参数格式不正确。',
+        proxyIncomplete: '请完整填写代理地址、协议与端口。',
+        portConflict: '回调端口不能与 WebUI 端口相同。',
+        runtimeUnavailable: '独立 WebUI 模式下无需配置机器人项。',
+        weakOpenApiKey: '开放接口密钥至少 16 位。',
+        invalidTemplate: '模板最多 4000 个字符。',
+        missingMessageBody: '消息正文模板需包含 #[body]。',
+        envOverridden: '该项已由环境变量锁定。',
+        invalidContextLimit: '上下文条数范围 1–200。',
       }
       setConflict(isConflict)
-      if (savedParts) setToast('部分配置已保存，其余输入已保留。')
+      if (savedParts) setToast('部分配置已保存。')
       setError(isConflict
-        ? '配置已更新，请重新加载配置后核对并保存。未保存的输入已保留。'
-        : e instanceof ApiError ? `保存失败（${fieldErrors[e.code] ?? e.message}），未保存的输入已保留。` : '保存失败，未保存的输入已保留，请重试。')
+        ? '配置已在别处更新，点击重新加载后再保存。'
+        : e instanceof ApiError ? `保存失败：${fieldErrors[e.code] ?? e.message}` : '保存失败，请重试。')
     } finally {
       setBusy(false)
     }
@@ -344,88 +341,130 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
     })
   }
 
-  return (
-    <div className={cn('workspace-shell flex min-h-0 flex-col overflow-hidden', miniApp && 'mini-app-shell')} data-workspace={chatOnly?'chat':'manage'}>
-      {!chatOnly && <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/75 bg-card/80 px-3 backdrop-blur-md md:px-5">
-        <div className="hidden items-center gap-3 md:flex">
-          <div className="flex size-8 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-xs">
-            <ArrowLeftRight className="size-4" />
-          </div>
-          <span className="font-semibold tracking-tight">wechat2tg</span>
-          {snapshot?.runtimeAvailable ? <Badge variant="secondary" className="bg-success/15 text-success">运行中</Badge> : <Badge variant="outline">离线</Badge>}
-        </div>
-        <h1 className="px-2 text-sm font-semibold md:hidden">设置</h1>
-        <div className="flex items-center gap-1">
-          <Button variant="ghost" size="icon" className="rounded-xl" aria-label="返回聊天" title="返回聊天" onClick={()=>navigate(true)}><MessageSquare className="size-[18px]" /></Button>
-          {!miniApp && <NotificationSettingsDialog notifications={notifications} />}
-          <ThemePaletteDialog themeSystem={themeSystem} />
-          <Button variant="ghost" size="icon" className="rounded-xl" aria-label="切换主题" onClick={onToggleTheme}>
-            {theme === 'dark' ? <Sun className="size-[18px]" /> : <Moon className="size-[18px]" />}
-          </Button>
-          <Button variant="ghost" size="sm" className="rounded-xl" aria-label="退出" onClick={onLogout}><LogOut data-icon="inline-start" /><span className="hidden md:inline">退出</span></Button>
-        </div>
-      </header>}
-      {!chatOnly && snapshot?.demo && <Alert className="shrink-0 rounded-none border-x-0 py-2"><AlertDescription>演示预览：服务配置只读，不调用真实服务；「外观与聊天界面」偏好仍可调整。</AlertDescription></Alert>}
-      {!miniApp && pwa.updateReady && <div role="status" className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-b border-border/75 bg-card/80 px-3 py-1.5 text-xs text-muted-foreground"><span className="inline-block size-2 rounded-full bg-success" /><span>{pwa.error || '新版本已就绪，点击更新应用。'}</span><Button size="sm" variant="outline" className="h-6 rounded-lg px-2.5 text-xs" onClick={()=>void pwa.applyUpdate()}>更新应用</Button></div>}
-      <div className="flex min-h-0 flex-1 bg-background">
-        {!chatOnly && <aside className="wx-scroll hidden w-56 shrink-0 overflow-y-auto border-r border-sidebar-border bg-sidebar p-2.5 md:block">
-          <DesktopSettingsNavigation {...navigation} onChat={()=>navigate(true)} />
-        </aside>}
+  const hasDraft = Object.keys(draft).length > 0
+  let envSectionTitle = '服务配置（重启生效）'
+  if (active === 'templates') envSectionTitle = '消息模板（实时生效）'
+  else if (active === 'ai') envSectionTitle = 'AI 接口（实时生效）'
 
-        <main className={cn('wx-scroll min-h-0 min-w-0 flex-1', chatOnly ? 'overflow-hidden' : 'overflow-y-auto p-4 md:p-6')}>
-          <div hidden={!chatOnly} className="h-full min-h-0">
-            {chatMounted && <AvatarCacheProvider key={token} token={token}><MessagesPanel preferences={chatPreferences.preferences} token={token} drafts={messageDrafts} onLogout={onLogout} visible={chatOnly} miniApp={miniApp} notifications={miniApp ? undefined : notifications} themeSystem={themeSystem} onManage={()=>navigate(false)} onEnsureChatView={()=>navigate(true)} controls={<ChatMenu theme={theme} onToggleTheme={onToggleTheme} onManage={()=>navigate(false)} onLogout={onLogout} miniApp={miniApp} pwa={pwa} />} /></AvatarCacheProvider>}
-          </div>
-          <div hidden={chatOnly} className="mx-auto max-w-4xl">
-          {snapshot && <MobileSettingsNavigation {...navigation} />}
-          {!snapshot ? <div className="flex flex-col items-center gap-3">{error?<Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>:<Spinner />}<Button variant="outline" onClick={()=>void reloadConfig()}>重新加载配置</Button></div> : active === 'chat-appearance' ? <ChatAppearance preferences={chatPreferences.preferences} onChange={chatPreferences.update} error={chatPreferences.error} themeSystem={themeSystem} /> : snapshot.demo && ['automation','mcp'].includes(active) ? <Alert><AlertDescription>演示模式未连接外部服务，此功能暂不可用。</AlertDescription></Alert> : active === 'automation' ? <AutomationPanel token={token} /> : active === 'mcp' ? (
-            <McpPanel token={token} />
-          ) : (
-            <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
-              <CardHeader className="flex flex-row items-center justify-between gap-2">
-                <CardTitle>{activeGroup?.label}</CardTitle>
-                {active === 'templates' && !snapshot.demo && (
-                  <Button variant="outline" size="sm" disabled={busy || !canResetTemplates} onClick={resetTemplateDefaults}>
-                    <RotateCcw className="size-3.5" /> 还原默认
-                  </Button>
-                )}
-              </CardHeader>
-              <CardContent className="flex flex-col gap-6">
-                {active === 'connection' && !snapshot.demo && <AccountConnectCard token={token} onAuthError={onLogout} />}
-                {active === 'forward' && !snapshot.demo && <TelegramEmojiStatus token={token} />}
-                {environment.length > 0 && (
-                  <Section title={active === 'templates' ? '消息样式（实时生效）' : active === 'ai' ? 'AI 接口配置（实时生效）' : '应用配置（重启生效）'} fields={environment} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} envOverridden={snapshot.envOverridden} />
-                )}
-                {runtime.length > 0 && (
-                  <Section title={active === 'ai' ? 'AI 运行偏好（实时生效）' : '机器人偏好'} fields={runtime} envOverridden={snapshot.envOverridden} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} />
-                )}
-                {active === 'ai' && aiModelField && !snapshot.demo && (
-                  <AITools token={token} url={aiUrl} model={aiModel} onModel={model => setField(aiModelField, model)} />
-                )}
-                {active === 'templates' && <TemplatePreview values={templateValues} />}
-                {active === 'forward' && !snapshot.demo && <TelegramDisplayOverrides token={token} />}
-                {fields.length === 0 && active !== 'mcp' && <p className="text-sm text-muted-foreground">暂无设置。</p>}
-              </CardContent>
-            </Card>
+  const settingsBody = () => {
+    if (!snapshot) {
+      return (
+        <div className="flex flex-col items-center gap-3 py-12">
+          {error ? <Alert variant="destructive" className="max-w-md"><AlertDescription>{error}</AlertDescription></Alert> : <Spinner />}
+          <Button variant="outline" className="rounded-xl" onClick={() => void reloadConfig()}>重新加载</Button>
+        </div>
+      )
+    }
+    if (active === 'chat-appearance') {
+      return <ChatAppearance preferences={chatPreferences.preferences} onChange={chatPreferences.update} error={chatPreferences.error} themeSystem={themeSystem} />
+    }
+    if (snapshot.demo && ['automation', 'mcp'].includes(active)) {
+      return <Alert><AlertDescription>演示模式下不可用。</AlertDescription></Alert>
+    }
+    if (active === 'automation') return <AutomationPanel token={token} />
+    if (active === 'mcp') return <McpPanel token={token} />
+    return (
+      <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
+        <CardHeader className="flex flex-row items-center justify-between gap-2 pb-4">
+          <CardTitle className="text-base">{activeGroup?.label}</CardTitle>
+          {active === 'templates' && !snapshot.demo && (
+            <Button variant="outline" size="sm" className="rounded-xl" disabled={busy || !canResetTemplates} onClick={resetTemplateDefaults}>
+              <RotateCcw data-icon="inline-start" /> 还原默认
+            </Button>
           )}
-          </div>
-        </main>
-      </div>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-6">
+          {active === 'connection' && !snapshot.demo && <AccountConnectCard token={token} onAuthError={onLogout} />}
+          {active === 'forward' && !snapshot.demo && <TelegramEmojiStatus token={token} />}
+          {environment.length > 0 && (
+            <Section title={envSectionTitle} fields={environment} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} envOverridden={snapshot.envOverridden} />
+          )}
+          {runtime.length > 0 && (
+            <Section title={active === 'ai' ? 'AI 偏好（实时生效）' : '实时开关'} fields={runtime} envOverridden={snapshot.envOverridden} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} />
+          )}
+          {active === 'ai' && aiModelField && !snapshot.demo && (
+            <AITools token={token} url={aiUrl} model={aiModel} onModel={model => setField(aiModelField, model)} />
+          )}
+          {active === 'templates' && <TemplatePreview values={templateValues} />}
+          {active === 'forward' && !snapshot.demo && <TelegramDisplayOverrides token={token} />}
+          {fields.length === 0 && <p className="text-sm text-muted-foreground">暂无配置项。</p>}
+        </CardContent>
+      </Card>
+    )
+  }
 
-      {!chatOnly && snapshot && !snapshot.demo && (fields.length > 0 || Object.keys(draft).length > 0) && <footer className="flex min-h-16 shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border/75 bg-card/80 px-4 py-3 backdrop-blur-md">
-        <div className="flex flex-col">
-          {snapshot.restartRequired && <span className="text-sm text-warning">保存后需重启应用生效</span>}
-          {error && <span className="text-sm text-destructive">{error}</span>}
-          {toast && <span className="text-sm text-muted-foreground">{toast}</span>}
+  const settingsPane = (
+    <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+      <aside aria-label="设置分类侧栏" className="hidden min-h-0 w-64 shrink-0 flex-col border-r border-border/80 bg-sidebar/60 md:flex lg:w-72">
+        <div className="flex h-14 shrink-0 items-center justify-between border-b border-border/75 px-4">
+          <span className="text-sm font-semibold tracking-tight">设置</span>
+          {snapshot?.runtimeAvailable
+            ? <Badge variant="secondary" className="bg-success/15 text-success">TG 已启用</Badge>
+            : <Badge variant="outline">纯 WebUI</Badge>}
         </div>
-        <div className="flex items-center gap-2">
-          {conflict && <Button variant="outline" disabled={busy} onClick={reloadConfig}>重新加载配置</Button>}
-          <Button variant="outline" disabled={busy || !Object.keys(draft).length} onClick={() => {setDraft({}); setToast('')}}>放弃</Button>
-          <Button disabled={busy || conflict || !Object.keys(draft).length} onClick={save}>
-            {busy && <Spinner />} 保存
-          </Button>
+        <div className="wx-scroll flex-1 overflow-y-auto p-2.5">
+          <DesktopSettingsNavigation {...navigation} />
         </div>
-      </footer>}
+      </aside>
+
+      <div className="chat-stage-ambient flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border/75 bg-card/75 px-4 backdrop-blur-md md:px-6">
+          <div className="flex min-w-0 flex-col">
+            <h2 className="truncate text-sm font-semibold tracking-tight">{activeGroup?.label || '设置'}</h2>
+            {activeGroup?.caption && <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">{activeGroup.caption}</span>}
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {!miniApp && <NotificationSettingsDialog notifications={notifications} />}
+            {snapshot && !snapshot.demo && (hasDraft || conflict) && (
+              <>
+                {conflict && <Button variant="outline" size="sm" className="rounded-xl" disabled={busy} onClick={() => void reloadConfig()}>重新加载</Button>}
+                {hasDraft && <Button variant="ghost" size="sm" className="rounded-xl" disabled={busy} onClick={() => {setDraft({}); setToast(''); setError('')}}>放弃</Button>}
+                <Button size="sm" className="rounded-xl" disabled={busy || conflict || !hasDraft} onClick={() => void save()}>
+                  {busy && <Spinner />} 保存更改
+                </Button>
+              </>
+            )}
+          </div>
+        </header>
+        {(error || toast || snapshot?.restartRequired) && !chatOnly && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-card/60 px-4 py-2 text-xs md:px-6">
+            <span className={cn('text-muted-foreground', error && 'text-destructive', !error && snapshot?.restartRequired && 'text-warning')}>
+              {error || toast || (snapshot?.restartRequired ? '部分更改需重启容器后生效' : '')}
+            </span>
+          </div>
+        )}
+        <div className="wx-scroll min-h-0 flex-1 overflow-y-auto p-4 md:p-6">
+          <div className="mx-auto flex max-w-3xl flex-col gap-4">
+            {snapshot && <MobileSettingsNavigation {...navigation} />}
+            {settingsBody()}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+
+  return (
+    <div className={cn('workspace-shell flex min-h-0 flex-col overflow-hidden', miniApp && 'mini-app-shell')} data-workspace={chatOnly ? 'chat' : 'manage'}>
+      {!miniApp && pwa.updateReady && <div role="status" className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-b border-border/75 bg-card/80 px-3 py-1.5 text-xs text-muted-foreground"><span className="inline-block size-2 rounded-full bg-success" /><span>{pwa.error || '新版本已就绪'}</span><Button size="sm" variant="outline" className="h-6 rounded-lg px-2.5 text-xs" onClick={() => void pwa.applyUpdate()}>立即更新</Button></div>}
+      <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
+        <AvatarCacheProvider key={token} token={token}>
+          <MessagesPanel
+            preferences={chatPreferences.preferences}
+            token={token}
+            drafts={messageDrafts}
+            onLogout={onLogout}
+            visible={chatOnly}
+            miniApp={miniApp}
+            notifications={miniApp ? undefined : notifications}
+            themeSystem={themeSystem}
+            settingsOpen={!chatOnly}
+            settingsPane={settingsPane}
+            onManage={() => navigate(false)}
+            onEnsureChatView={() => navigate(true)}
+            controls={<ChatMenu theme={theme} onToggleTheme={onToggleTheme} onManage={() => navigate(false)} onLogout={onLogout} miniApp={miniApp} pwa={pwa} />}
+          />
+        </AvatarCacheProvider>
+      </main>
     </div>
   )
 }

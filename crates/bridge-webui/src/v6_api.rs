@@ -235,31 +235,73 @@ mod tests {
 // Only expose safe, normalized v6 menu buttons. Never copy raw native
 // event payloads, keys or mini program metadata into the browser.
 fn safe_menu(raw: &str) -> Option<Value> {
+    fn valid_http_url(raw: &str) -> Option<&str> {
+        let trimmed = raw.trim();
+        let url = reqwest::Url::parse(trimmed).ok()?;
+        if !matches!(url.scheme(), "https" | "http")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        Some(trimmed)
+    }
     fn buttons(source: &Value, depth: usize) -> Option<Vec<Value>> {
         if depth > 1 {
             return None;
         }
         let input = source.as_array()?;
-        if input.is_empty() || input.len() > 20 {
+        if input.len() > 20 {
             return None;
         }
-        input.iter().map(|row|{
-            let name=row["name"].as_str()?.trim();
-            if name.is_empty()||name.len()>256{return None}
-            match row["kind"].as_str()?{
-                "group"=>Some(json!({"name":name,"kind":"group","children":buttons(&row["children"],depth+1)?})),
-                "url"=>{
-                    let url=reqwest::Url::parse(row["url"].as_str()?).ok()?;
-                    if !matches!(url.scheme(),"https"|"http")||url.host_str().is_none()||!url.username().is_empty()||url.password().is_some(){return None}
-                    Some(json!({"name":name,"kind":"url","url":row["url"]}))
-                },
-                "unsupported"=>{
-                    let reason=row["reason"].as_str().filter(|s|matches!(*s,"event"|"miniapp"|"wechat")).unwrap_or("unknown");
-                    Some(json!({"name":name,"kind":"unsupported","reason":reason}))
-                },
-                _=>None
-            }
-        }).collect()
+        if input.is_empty() {
+            return Some(Vec::new());
+        }
+        input
+            .iter()
+            .map(|row| {
+                let name = row["name"].as_str()?.trim();
+                if name.is_empty() || name.len() > 256 {
+                    return None;
+                }
+                match row["kind"].as_str()? {
+                    "group" => {
+                        let children = buttons(&row["children"], depth + 1)?;
+                        if children.is_empty() {
+                            return None;
+                        }
+                        Some(json!({"name":name,"kind":"group","children":children}))
+                    }
+                    "url" => {
+                        let u = valid_http_url(row["url"].as_str()?)?;
+                        Some(json!({"name":name,"kind":"url","url":u}))
+                    }
+                    "unsupported" => {
+                        let reason = row["reason"]
+                            .as_str()
+                            .filter(|s| matches!(*s, "event" | "miniapp" | "wechat"))
+                            .unwrap_or("unknown");
+                        let mut item = json!({"name":name,"kind":"unsupported","reason":reason});
+                        if let Some(u) = row["url"].as_str().and_then(valid_http_url) {
+                            item["url"] = json!(u);
+                        }
+                        if let Some(copy) = row["copyText"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && s.len() <= 2048 && !s.chars().any(char::is_control))
+                        {
+                            item["copyText"] = json!(copy);
+                        }
+                        Some(item)
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+    if raw.trim().is_empty() {
+        return Some(json!({"buttons": []}));
     }
     if raw.len() > 128 * 1024 {
         return None;
