@@ -1218,6 +1218,18 @@ impl Bridge {
                     let ctx_limit = self.effective_ai_context_limit().await;
                     let unset = if en { "Not configured" } else { "未配置" };
                     let configured = if en { "Configured" } else { "已配置" };
+                    let vision_ok = bridge_webui::model_supports_vision(&api_url, &model);
+                    let vision_label = if en {
+                        if vision_ok {
+                            "Multimodal (images enabled)"
+                        } else {
+                            "Text-only (images skipped)"
+                        }
+                    } else if vision_ok {
+                        "支持多模态（自动附带图片）"
+                    } else {
+                        "仅纯文本（不传图片）"
+                    };
                     let html = [
                         "<b>AI Status</b>".to_string(),
                         format!(
@@ -1233,6 +1245,7 @@ impl Bridge {
                             })
                         ),
                         format!("Model：<code>{}</code>", escape_html(model.trim())),
+                        format!("Vision：<code>{vision_label}</code>"),
                         format!("Context：<code>{ctx_limit}</code>"),
                     ]
                     .join("\n");
@@ -1295,55 +1308,39 @@ impl Bridge {
                     }
                     .into()
                 } else {
-                    let history = if let Ok(Some(b)) = self
+                    let supports_vision = bridge_webui::model_supports_vision(&api_url, &model);
+                    let ctx = if let Ok(Some(b)) = self
                         .store
                         .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
                         .await
                     {
-                        let fetch_limit = (limit.saturating_mul(3)).clamp(1, 600);
-                        let rows = self
-                            .store
-                            .list_inbox_messages(&b.wxid, None, fetch_limit)
-                            .await
-                            .unwrap_or_default();
-                        let mut filtered: Vec<String> = rows
-                            .into_iter()
-                            .filter(|m| !m.body.trim_start().starts_with('/'))
-                            .filter_map(|m| {
-                                let who = if m.direction == "outgoing" {
-                                    if en { "Me" } else { "我" }
-                                } else {
-                                    m.sender_name.as_deref().unwrap_or(&m.direction)
-                                };
-                                let trimmed = m.body.trim();
-                                let content = if !trimmed.is_empty() {
-                                    trimmed.chars().take(1000).collect::<String>()
-                                } else {
-                                    match m.msg_type.as_deref().unwrap_or("") {
-                                        "image" => "[图片]".to_string(),
-                                        "voice" => "[语音]".to_string(),
-                                        "video" => "[视频]".to_string(),
-                                        "emoji" => "[表情]".to_string(),
-                                        "file" => "[文件]".to_string(),
-                                        "location" => "[位置]".to_string(),
-                                        "link" => "[链接]".to_string(),
-                                        "red_packet" => "[红包]".to_string(),
-                                        "transfer" => "[转账]".to_string(),
-                                        "channels" => "[视频号]".to_string(),
-                                        "mini_app" => "[小程序]".to_string(),
-                                        _ => return None,
-                                    }
-                                };
-                                Some(format!("{who}: {content}"))
-                            })
-                            .collect();
-                        let keep = (limit as usize).max(1);
-                        if filtered.len() > keep {
-                            filtered = filtered.split_off(filtered.len() - keep);
-                        }
-                        filtered.join("\n")
+                        bridge_webui::build_chat_ai_context(
+                            self.store.as_ref(),
+                            &self.wx,
+                            &b.wxid,
+                            limit as i32,
+                            supports_vision,
+                            en,
+                        )
+                        .await
                     } else {
-                        String::new()
+                        bridge_webui::AiChatContext::default()
+                    };
+                    let history = ctx.history_text;
+                    let media_hint = if !ctx.image_data_urls.is_empty() {
+                        if en {
+                            " (Images marked [Image #N] are attached in order; read attached images and documents as well.)"
+                        } else {
+                            "（聊天记录中的 [图片 #N] 已按顺序附带真实图片，请结合图片和文档内容理解语境。）"
+                        }
+                    } else if ctx.doc_count > 0 {
+                        if en {
+                            " (Readable text/Markdown document contents are embedded inline.)"
+                        } else {
+                            "（聊天记录中已附带文本/Markdown 文档内容，请结合文档内容理解语境。）"
+                        }
+                    } else {
+                        ""
                     };
                     let sys_prompt = if en {
                         "You are a concise, natural chat reply assistant. Match the style of 'Me' in the chat history."
@@ -1353,21 +1350,21 @@ impl Bridge {
                     let user_prompt = if !history.is_empty() && arg.is_empty() {
                         if en {
                             format!(
-                                "Based on the recent chat history below, give 3 short, natural replies I can send directly, one per line without numbering or quotes:\n\n{history}"
+                                "Based on the recent chat history below{media_hint}, give 3 short, natural replies I can send directly, one per line without numbering or quotes:\n\n{history}"
                             )
                         } else {
                             format!(
-                                "以下是最近的微信聊天记录，请模仿「我」的语气给出 3 条自然、简短可直接发送的回复建议，每条单独一行，不要带编号或引号：\n\n{history}"
+                                "以下是最近的微信聊天记录{media_hint}，请模仿「我」的语气给出 3 条自然、简短可直接发送的回复建议，每条单独一行，不要带编号或引号：\n\n{history}"
                             )
                         }
                     } else if !history.is_empty() {
                         if en {
                             format!(
-                                "{arg}\n\nBased on the recent chat history below, give 3 replies I can send directly, one per line without numbering or quotes:\n{history}"
+                                "{arg}\n\nBased on the recent chat history below{media_hint}, give 3 replies I can send directly, one per line without numbering or quotes:\n{history}"
                             )
                         } else {
                             format!(
-                                "{arg}\n\n以下是最近聊天记录，请给出 3 条可直接发送的回复建议，每条单独一行，不要带编号或引号：\n{history}"
+                                "{arg}\n\n以下是最近聊天记录{media_hint}，请给出 3 条可直接发送的回复建议，每条单独一行，不要带编号或引号：\n{history}"
                             )
                         }
                     } else {
@@ -1387,82 +1384,17 @@ impl Bridge {
                         .await
                         .ok()
                         .map(|m| m.message_id);
-                    let clean_url = api_url.trim().trim_end_matches('/');
-                    let endpoint = if clean_url.ends_with("/chat/completions") {
-                        clean_url.to_string()
-                    } else {
-                        format!("{clean_url}/chat/completions")
-                    };
-                    let http = reqwest::Client::builder()
-                        .timeout(Duration::from_secs(60))
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .unwrap_or_default();
-                    let ai_result: Result<serde_json::Value> = async {
-                        let send_req = |use_completion_tokens: bool| {
-                            let mut payload = serde_json::json!({
-                                "model": model,
-                                "temperature": 0.7,
-                                "messages": [
-                                    { "role": "system", "content": sys_prompt },
-                                    { "role": "user", "content": user_prompt }
-                                ]
-                            });
-                            if use_completion_tokens {
-                                payload["max_completion_tokens"] = serde_json::json!(800);
-                            } else {
-                                payload["max_tokens"] = serde_json::json!(800);
-                            }
-                            http.post(&endpoint)
-                                .bearer_auth(api_key.trim())
-                                .json(&payload)
-                                .send()
-                        };
-                        let mut resp = send_req(false).await?;
-                        if resp.status().as_u16() == 400 {
-                            let err_body = read_bounded_body(resp, 1024 * 1024).await?;
-                            if err_body.contains("max_completion_tokens")
-                                || err_body.contains("max_tokens")
-                            {
-                                resp = send_req(true).await?;
-                            } else {
-                                anyhow::bail!(
-                                    "HTTP 400: {}",
-                                    err_body.chars().take(240).collect::<String>()
-                                );
-                            }
-                        }
-                        let status = resp.status();
-                        let raw_body = read_bounded_body(resp, 1024 * 1024).await?;
-                        if !status.is_success() {
-                            anyhow::bail!(
-                                "HTTP {}: {}",
-                                status.as_u16(),
-                                raw_body.chars().take(240).collect::<String>()
-                            );
-                        }
-                        Ok(serde_json::from_str::<serde_json::Value>(&raw_body)?)
-                    }
+                    let ai_result = bridge_webui::call_ai_chat_completion(
+                        &api_url,
+                        &api_key,
+                        &model,
+                        sys_prompt,
+                        &user_prompt,
+                        &ctx.image_data_urls,
+                    )
                     .await;
                     let final_html = match ai_result {
-                        Ok(v) => {
-                            let content_val = v.pointer("/choices/0/message/content");
-                            let reply_owned = if let Some(s) = content_val.and_then(|c| c.as_str()) {
-                                s.trim().to_string()
-                            } else if let Some(arr) = content_val.and_then(|c| c.as_array()) {
-                                arr.iter()
-                                    .filter_map(|p| {
-                                        p.get("text")
-                                            .and_then(|t| t.as_str())
-                                            .or_else(|| p.as_str())
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                                    .trim()
-                                    .to_string()
-                            } else {
-                                String::new()
-                            };
+                        Ok((reply_owned, _vision_used)) => {
                             let reply = reply_owned.as_str();
                             if reply.is_empty() {
                                 if en {

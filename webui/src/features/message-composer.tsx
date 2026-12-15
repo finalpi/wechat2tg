@@ -280,6 +280,10 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         model: res.model,
         contextLimit: res.contextLimit,
         historyCount: res.historyCount,
+        supportsVision: res.supportsVision,
+        visionUsed: res.visionUsed,
+        imageCount: res.imageCount,
+        docCount: res.docCount,
       })
     } catch (e) {
       if (controller.signal.aborted || !mounted.current) return

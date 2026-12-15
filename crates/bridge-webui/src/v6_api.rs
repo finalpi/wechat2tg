@@ -9,6 +9,7 @@ use bridge_storage::SendReservation;
 use sha2::{Digest, Sha256};
 
 mod ai_automation;
+pub mod ai_context;
 mod auth;
 mod config;
 mod contacts;
@@ -19,6 +20,7 @@ mod messages;
 mod red_packets;
 mod voice_channels;
 use ai_automation::*;
+use ai_context::*;
 use auth::*;
 use config::*;
 use contacts::*;

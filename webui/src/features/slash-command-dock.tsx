@@ -35,6 +35,10 @@ export type SlashDockState =
       model?: string
       contextLimit?: number
       historyCount?: number
+      supportsVision?: boolean
+      visionUsed?: boolean
+      imageCount?: number
+      docCount?: number
       error?: string
       errorCode?: string
     }
@@ -137,7 +141,13 @@ export function SlashCommandDock({
           <span className="hidden text-[11px] text-muted-foreground sm:inline">仅自己可见</span>
           {state.kind === 'ai-reply' && state.model && !state.loading && (
             <Badge variant="secondary" className="hidden h-5 px-1.5 text-[10px] font-normal md:inline-flex">
-              {state.model}{state.historyCount !== undefined ? ` · ${state.historyCount} 条上下文` : ''}
+              {[
+                state.model,
+                state.historyCount !== undefined ? `${state.historyCount} 条上下文` : '',
+                state.imageCount ? `${state.imageCount} 张图` : '',
+                state.docCount ? `${state.docCount} 份文档` : '',
+                state.supportsVision === false ? '纯文本模式' : '',
+              ].filter(Boolean).join(' · ')}
             </Badge>
           )}
         </div>
@@ -328,7 +338,14 @@ export function SlashCommandDock({
                   )}
                 </div>
                 {state.ai?.configured && (
-                  <span className="truncate text-xs font-medium text-foreground">{state.ai.model}</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate text-xs font-medium text-foreground">{state.ai.model}</span>
+                    {state.ai.supportsVision !== undefined && (
+                      <Badge variant="outline" className="h-4 px-1 text-[10px] font-normal">
+                        {state.ai.supportsVision ? '多模态读图' : '仅纯文本'}
+                      </Badge>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

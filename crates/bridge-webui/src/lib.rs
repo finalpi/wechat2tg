@@ -1,3 +1,7 @@
+pub use v6_api::ai_context::{
+    AiChatContext, AiCompletionError, build_chat_ai_context, call_ai_chat_completion,
+    infer_model_supports_vision, model_supports_vision,
+};
 pub use v6_api::{cache_telegram_media, extract_source_xml, select_transcript};
 mod compat;
 mod tencent_asr;

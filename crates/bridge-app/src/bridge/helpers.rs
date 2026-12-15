@@ -633,18 +633,6 @@ pub(super) fn is_control_wechat_message(msg_type: i32, raw_xml: &str) -> bool {
         && lower.contains("<version>")
 }
 
-/// Reads an HTTP response body into UTF-8 text up to `max_bytes`, aborting on oversize responses.
-pub(super) async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<String> {
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            anyhow::bail!("response exceeded {} bytes limit", max_bytes);
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
 /// Unified red inline cancel button (`pc:cancel`) for all interactive text/login prompts.
 pub(crate) fn prompt_cancel_button(en: bool) -> InlineButton {
     InlineButton::callback(if en { "❌ Cancel" } else { "❌ 取消" }, "pc:cancel")

@@ -34,6 +34,10 @@ export interface AiReplyResult {
   model?: string
   contextLimit?: number
   historyCount?: number
+  supportsVision?: boolean
+  visionUsed?: boolean
+  imageCount?: number
+  docCount?: number
 }
 export interface AiStatusResult {
   ok: boolean
@@ -41,6 +45,7 @@ export interface AiStatusResult {
   apiUrl: string
   model: string
   contextLimit: number
+  supportsVision?: boolean
 }
 export interface MomentItem {
   id: string

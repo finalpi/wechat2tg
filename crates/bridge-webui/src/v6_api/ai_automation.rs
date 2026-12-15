@@ -225,12 +225,14 @@ pub(super) async fn handle_ai_status(
     } else {
         model.trim().to_string()
     };
+    let supports_vision = model_supports_vision(&api_url, &effective_model);
     Json(json!({
         "ok": true,
         "configured": !api_url.trim().is_empty() && !api_key.trim().is_empty(),
         "apiUrl": api_url.trim(),
         "model": effective_model,
         "contextLimit": context_limit,
+        "supportsVision": supports_vision,
     }))
     .into_response()
 }
@@ -292,58 +294,34 @@ pub(super) async fn handle_ai_reply(
         .filter(|&n| n > 0)
         .unwrap_or(default_limit)
         .clamp(1, 200);
-    let fetch_limit = i64::from(limit).saturating_mul(3).clamp(1, 600);
-    let recent = state
-        .store
-        .list_inbox_messages(&req.wx_id, None, fetch_limit)
-        .await
-        .unwrap_or_default();
-    let mut filtered: Vec<String> = recent
-        .into_iter()
-        .filter(|m| !m.body.trim_start().starts_with('/'))
-        .filter_map(|m| {
-            let who = if m.direction == "outgoing" {
-                "我"
-            } else {
-                m.sender_name.as_deref().unwrap_or(&m.direction)
-            };
-            let trimmed = m.body.trim();
-            let content = if !trimmed.is_empty() {
-                trimmed.chars().take(1000).collect::<String>()
-            } else {
-                match m.msg_type.as_deref().unwrap_or("") {
-                    "image" => "[图片]".to_string(),
-                    "voice" => "[语音]".to_string(),
-                    "video" => "[视频]".to_string(),
-                    "emoji" => "[表情]".to_string(),
-                    "file" => "[文件]".to_string(),
-                    "location" => "[位置]".to_string(),
-                    "link" => "[链接]".to_string(),
-                    "red_packet" => "[红包]".to_string(),
-                    "transfer" => "[转账]".to_string(),
-                    "channels" | "video_account" | "video_channel" => "[视频号]".to_string(),
-                    "mini_app" | "miniapp" => "[小程序]".to_string(),
-                    _ => return None,
-                }
-            };
-            Some(format!("{who}: {content}"))
-        })
-        .collect();
-    let keep = (limit as usize).max(1);
-    if filtered.len() > keep {
-        filtered = filtered.split_off(filtered.len() - keep);
-    }
-    let history_count = filtered.len();
-    let history = filtered.join("\n");
+    let supports_vision = model_supports_vision(&api_url, &effective_model);
+    let ctx = build_chat_ai_context(
+        state.store.as_ref(),
+        state.wx.as_ref(),
+        &req.wx_id,
+        limit,
+        supports_vision,
+        false,
+    )
+    .await;
 
     let extra = req.prompt.trim();
-    let user_msg = if !history.is_empty() && extra.is_empty() {
+    let media_hint = if !ctx.image_data_urls.is_empty() {
+        "（聊天记录中的 [图片 #N] 已按顺序附带真实图片，请结合图片和文档内容理解语境。）"
+    } else if ctx.doc_count > 0 {
+        "（聊天记录中已附带文本/Markdown 文档内容，请结合文档内容理解语境。）"
+    } else {
+        ""
+    };
+    let user_msg = if !ctx.history_text.is_empty() && extra.is_empty() {
         format!(
-            "以下是最近的微信聊天记录，请模仿「我」的语气给出 3 条自然、简短可直接发送的回复建议，每条单独一行，不要带编号或引号：\n\n{history}"
+            "以下是最近的微信聊天记录{media_hint}，请模仿「我」的语气给出 3 条自然、简短可直接发送的回复建议，每条单独一行，不要带编号或引号：\n\n{}",
+            ctx.history_text
         )
-    } else if !history.is_empty() {
+    } else if !ctx.history_text.is_empty() {
         format!(
-            "{extra}\n\n以下是最近聊天记录，请给出 3 条可直接发送的回复建议，每条单独一行，不要带编号或引号：\n{history}"
+            "{extra}\n\n以下是最近聊天记录{media_hint}，请给出 3 条可直接发送的回复建议（如果用户要求总结、翻译或分析图片/文档，直接给出清晰简明的结果），每条单独一行，不要带编号或引号：\n{}",
+            ctx.history_text
         )
     } else if !extra.is_empty() {
         extra.to_string()
@@ -352,87 +330,49 @@ pub(super) async fn handle_ai_reply(
             .to_string()
     };
 
-    let Ok((endpoint, _, _)) = normalize_ai_endpoints(&api_url) else {
-        return error(StatusCode::BAD_REQUEST, "aiInvalidURL");
-    };
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
+    match call_ai_chat_completion(
+        &api_url,
+        &api_key,
+        &effective_model,
+        "你是一个简洁、自然的中文聊天回复助手，请尽量贴合聊天记录中「我」的说话风格。",
+        &user_msg,
+        &ctx.image_data_urls,
+    )
+    .await
     {
-        Ok(c) => c,
-        Err(e) => return internal_err(e.into()),
-    };
-    let send_req = |use_completion_tokens: bool| {
-        let mut payload = json!({
-            "model": effective_model,
-            "temperature": 0.7,
-            "messages": [
-                { "role": "system", "content": "你是一个简洁、自然的中文聊天回复助手，请尽量贴合聊天记录中「我」的说话风格。" },
-                { "role": "user", "content": user_msg }
-            ]
-        });
-        if use_completion_tokens {
-            payload["max_completion_tokens"] = json!(800);
-        } else {
-            payload["max_tokens"] = json!(800);
-        }
-        client
-            .post(&endpoint)
-            .bearer_auth(api_key.trim())
-            .json(&payload)
-    };
-    let mut resp = match send_req(false).send().await {
-        Ok(r) => r,
-        Err(_) => return error(StatusCode::BAD_GATEWAY, "aiConnectionFailed"),
-    };
-    if resp.status().as_u16() == 400 {
-        let body_txt = resp.text().await.unwrap_or_default();
-        let lower = body_txt.to_ascii_lowercase();
-        if lower.contains("max_tokens") || lower.contains("max_completion_tokens") {
-            resp = match send_req(true).send().await {
-                Ok(r) => r,
-                Err(_) => return error(StatusCode::BAD_GATEWAY, "aiConnectionFailed"),
-            };
-        } else {
-            return error(StatusCode::BAD_GATEWAY, "aiRequestRejected");
-        }
-    }
-    if !resp.status().is_success() {
-        let code = match resp.status().as_u16() {
-            401 | 403 => "aiUnauthorized",
-            404 => "aiEndpointMissing",
-            429 => "aiRateLimited",
-            _ => "aiRequestRejected",
-        };
-        return error(StatusCode::BAD_GATEWAY, code);
-    }
-    let Ok(bytes) = resp.bytes().await else {
-        return error(StatusCode::BAD_GATEWAY, "aiConnectionFailed");
-    };
-    if bytes.len() > 1024 * 1024 {
-        return error(StatusCode::BAD_GATEWAY, "aiResponseTooLarge");
-    }
-    match serde_json::from_slice::<Value>(&bytes) {
-        Ok(v) => {
-            let suggestion = extract_ai_content(&v);
+        Ok((suggestion, vision_used)) => {
             let suggestions: Vec<String> = suggestion
                 .lines()
                 .map(clean_ai_suggestion)
                 .filter(|l| !l.is_empty())
                 .take(6)
                 .collect();
+            let image_count = if vision_used {
+                ctx.image_data_urls.len()
+            } else {
+                0
+            };
             Json(json!({
                 "ok": true,
                 "suggestion": suggestion,
                 "suggestions": suggestions,
                 "model": effective_model,
                 "contextLimit": limit,
-                "historyCount": history_count,
+                "historyCount": ctx.history_count,
+                "supportsVision": model_supports_vision(&api_url, &effective_model),
+                "visionUsed": vision_used,
+                "imageCount": image_count,
+                "docCount": ctx.doc_count,
             }))
             .into_response()
         }
-        Err(_) => error(StatusCode::BAD_GATEWAY, "aiInvalidResponse"),
+        Err(err) => {
+            let status = match err.code {
+                "aiInvalidURL" => StatusCode::BAD_REQUEST,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            error(status, err.code)
+        }
     }
 }
 
