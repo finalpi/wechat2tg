@@ -59,6 +59,7 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         .route("/wechat/auth/cancel", post(handle_wechat_auth_cancel))
         .route("/wechat/auth/relogin", post(handle_wechat_auth_relogin))
         .route("/wechat/auth/logout", post(handle_wechat_auth_logout))
+        .route("/wechat/qrcode", get(handle_wechat_qrcode))
         .route("/telegram/auth/status", get(handle_telegram_auth_status))
         .route("/telegram/auth/code", post(handle_telegram_auth_code))
         .route("/telegram/auth/verify", post(handle_telegram_auth_verify))
@@ -77,6 +78,7 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             "/messages",
             get(handle_v6_messages_get).post(handle_v6_messages_post),
         )
+        .route("/messages/location", post(handle_message_location))
         .route("/messages/{id}/revoke", post(handle_message_revoke))
         .route("/messages/{id}/sync", post(handle_message_sync))
         .route(
@@ -88,6 +90,10 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             get(handle_red_packet_info).post(handle_red_packet_open),
         )
         .route("/contacts/menu", get(handle_contacts_menu))
+        .route(
+            "/contacts/remark",
+            patch(handle_contact_remark).post(handle_contact_remark),
+        )
         .route("/contacts/delete", post(handle_contact_delete))
         .route("/groups/info", get(handle_group_info))
         .route("/groups/members", get(handle_group_members))
@@ -104,6 +110,7 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             "/groups/nickname",
             patch(handle_group_nickname).post(handle_group_nickname),
         )
+        .route("/groups/solitaire", post(handle_group_solitaire))
         .route(
             "/config",
             get(handle_v6_config_get).patch(handle_v6_config_patch),
@@ -131,6 +138,11 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         .route("/media/{id}/thumbnail", get(handle_media_thumbnail))
         .route("/moments", get(handle_moments_list))
         .route("/moments/comment", post(handle_moments_comment))
+        .route("/ai/status", get(handle_ai_status))
+        .route(
+            "/ai/context",
+            patch(handle_ai_context).post(handle_ai_context),
+        )
         .route("/ai/reply", post(handle_ai_reply))
         .route("/ai/models", post(handle_ai_models))
         .route("/ai/test", post(handle_ai_test))

@@ -1072,3 +1072,87 @@ async fn webui_wechat_and_telegram_auth_endpoints_work_with_or_without_telegram(
 
     Ok(())
 }
+
+#[tokio::test]
+async fn standalone_slash_command_endpoints_validate_and_persist_ai_context() -> anyhow::Result<()> {
+    let (s, _hits, c) = setup().await?;
+    let url = listen(build_router(s.clone())).await?;
+    let tok = "web-test-session-token";
+
+    // 1. /api/ai/status works in standalone mode and reports default contextLimit.
+    let resp = c
+        .get(format!("{url}/api/ai/status"))
+        .bearer_auth(tok)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let st: Value = resp.json().await?;
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["configured"], false);
+    assert_eq!(st["contextLimit"], 20);
+
+    // 2. /api/ai/context rejects out-of-range values and persists valid limit.
+    let bad = c
+        .post(format!("{url}/api/ai/context"))
+        .bearer_auth(tok)
+        .json(&json!({"limit": 0}))
+        .send()
+        .await?;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    let ok = c
+        .patch(format!("{url}/api/ai/context"))
+        .bearer_auth(tok)
+        .json(&json!({"limit": 35}))
+        .send()
+        .await?;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let ok_json: Value = ok.json().await?;
+    assert_eq!(ok_json["contextLimit"], 35);
+
+    let st2: Value = c
+        .get(format!("{url}/api/ai/status"))
+        .bearer_auth(tok)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(st2["contextLimit"], 35);
+
+    // 3. /api/groups/solitaire validates room wxId and required fields.
+    let bad_room = c
+        .post(format!("{url}/api/groups/solitaire"))
+        .bearer_auth(tok)
+        .json(&json!({"wxId": "wxid_person", "title": "t", "first": "f"}))
+        .send()
+        .await?;
+    assert_eq!(bad_room.status(), StatusCode::BAD_REQUEST);
+
+    let bad_sol = c
+        .post(format!("{url}/api/groups/solitaire"))
+        .bearer_auth(tok)
+        .json(&json!({"wxId": "123@chatroom", "title": "", "first": "f"}))
+        .send()
+        .await?;
+    assert_eq!(bad_sol.status(), StatusCode::BAD_REQUEST);
+
+    // 4. /api/messages/location validates latitude/longitude ranges.
+    let bad_loc = c
+        .post(format!("{url}/api/messages/location"))
+        .bearer_auth(tok)
+        .json(&json!({"wxId": "wxid_person", "latitude": 120.0, "longitude": 114.0}))
+        .send()
+        .await?;
+    assert_eq!(bad_loc.status(), StatusCode::BAD_REQUEST);
+
+    // 5. /api/contacts/remark rejects empty wxId and overly long remark.
+    let bad_remark = c
+        .patch(format!("{url}/api/contacts/remark"))
+        .bearer_auth(tok)
+        .json(&json!({"wxId": "", "value": "abc"}))
+        .send()
+        .await?;
+    assert_eq!(bad_remark.status(), StatusCode::BAD_REQUEST);
+
+    Ok(())
+}

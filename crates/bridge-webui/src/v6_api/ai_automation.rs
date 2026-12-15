@@ -6,6 +6,63 @@ pub(super) struct AiReplyRequest {
     wx_id: String,
     #[serde(default)]
     prompt: String,
+    #[serde(default)]
+    limit: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct AiContextBody {
+    limit: i32,
+}
+
+fn clean_ai_suggestion(line: &str) -> String {
+    let mut s = line.trim();
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("• "))
+        .or_else(|| s.strip_prefix("* "))
+    {
+        s = rest.trim();
+    } else {
+        let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && digits <= 2 {
+            let after = &s[digits..];
+            if let Some(rest) = after
+                .strip_prefix(". ")
+                .or_else(|| after.strip_prefix("、"))
+                .or_else(|| after.strip_prefix(") "))
+                .or_else(|| after.strip_prefix("）"))
+                .or_else(|| after.strip_prefix('.'))
+            {
+                s = rest.trim();
+            }
+        }
+    }
+    for (open, close) in [('"', '"'), ('\'', '\''), ('“', '”'), ('「', '」')] {
+        if let Some(inner) = s.strip_prefix(open).and_then(|v| v.strip_suffix(close)) {
+            s = inner.trim();
+            break;
+        }
+    }
+    s.to_string()
+}
+
+async fn effective_ai_context_limit(state: &WebUiState) -> i32 {
+    let cfg_limit = state
+        .store
+        .get_v6_bot_config()
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.ai_context_limit)
+        .filter(|&n| n > 0);
+    let env_limit = crate::v6_setting(state.store.as_ref(), "AI_CONTEXT_LIMIT")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|&n| n > 0);
+    cfg_limit.or(env_limit).unwrap_or(20).clamp(1, 200)
 }
 
 pub(super) fn resolve_ai_config_meta(
@@ -153,6 +210,57 @@ pub(super) async fn resolve_ai_credentials(
         .unwrap_or_default()
 }
 
+pub(super) async fn handle_ai_status(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let (api_url, api_key, model) = resolve_ai_credentials(&state, None, None).await;
+    let context_limit = effective_ai_context_limit(&state).await;
+    let effective_model = if model.trim().is_empty() {
+        "gpt-4o-mini".to_string()
+    } else {
+        model.trim().to_string()
+    };
+    Json(json!({
+        "ok": true,
+        "configured": !api_url.trim().is_empty() && !api_key.trim().is_empty(),
+        "apiUrl": api_url.trim(),
+        "model": effective_model,
+        "contextLimit": context_limit,
+    }))
+    .into_response()
+}
+
+pub(super) async fn handle_ai_context(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(req): Json<AiContextBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    if !(1..=200).contains(&req.limit) {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let mut cfg = state
+        .store
+        .get_v6_bot_config()
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    cfg.ai_context_limit = req.limit;
+    if let Err(e) = state.store.save_v6_bot_config(&cfg).await {
+        return internal_err(e);
+    }
+    Json(json!({ "ok": true, "contextLimit": req.limit })).into_response()
+}
+
 pub(super) async fn handle_ai_reply(
     State(state): State<Arc<WebUiState>>,
     headers: HeaderMap,
@@ -173,46 +281,75 @@ pub(super) async fn handle_ai_reply(
         )
             .into_response();
     }
-    if model.is_empty() {
-        return error(StatusCode::BAD_REQUEST, "aiModelRequired");
-    }
-    // Runtime `aiContextLimit` takes precedence over `AI_CONTEXT_LIMIT` fallback default (`v6` parity).
-    let cfg_limit = state
-        .store
-        .get_v6_bot_config()
-        .await
-        .ok()
-        .flatten()
-        .map(|c| c.ai_context_limit)
-        .filter(|&n| n > 0);
-    let env_limit = crate::v6_setting(state.store.as_ref(), "AI_CONTEXT_LIMIT")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .filter(|&n| n > 0);
-    let limit = cfg_limit.or(env_limit).unwrap_or(20).clamp(1, 200);
+    let effective_model = if model.trim().is_empty() {
+        "gpt-4o-mini".to_string()
+    } else {
+        model.trim().to_string()
+    };
+    let default_limit = effective_ai_context_limit(&state).await;
+    let limit = req
+        .limit
+        .filter(|&n| n > 0)
+        .unwrap_or(default_limit)
+        .clamp(1, 200);
+    let fetch_limit = i64::from(limit).saturating_mul(3).clamp(1, 600);
     let recent = state
         .store
-        .list_inbox_messages(&req.wx_id, None, i64::from(limit))
+        .list_inbox_messages(&req.wx_id, None, fetch_limit)
         .await
         .unwrap_or_default();
-    let history: String = recent
-        .iter()
-        .map(|m| {
-            format!(
-                "{}: {}",
-                m.sender_name.as_deref().unwrap_or(&m.direction),
-                m.body
-            )
+    let mut filtered: Vec<String> = recent
+        .into_iter()
+        .filter(|m| !m.body.trim_start().starts_with('/'))
+        .filter_map(|m| {
+            let who = if m.direction == "outgoing" {
+                "我"
+            } else {
+                m.sender_name.as_deref().unwrap_or(&m.direction)
+            };
+            let trimmed = m.body.trim();
+            let content = if !trimmed.is_empty() {
+                trimmed.chars().take(1000).collect::<String>()
+            } else {
+                match m.msg_type.as_deref().unwrap_or("") {
+                    "image" => "[图片]".to_string(),
+                    "voice" => "[语音]".to_string(),
+                    "video" => "[视频]".to_string(),
+                    "emoji" => "[表情]".to_string(),
+                    "file" => "[文件]".to_string(),
+                    "location" => "[位置]".to_string(),
+                    "link" => "[链接]".to_string(),
+                    "red_packet" => "[红包]".to_string(),
+                    "transfer" => "[转账]".to_string(),
+                    "channels" | "video_account" | "video_channel" => "[视频号]".to_string(),
+                    "mini_app" | "miniapp" => "[小程序]".to_string(),
+                    _ => return None,
+                }
+            };
+            Some(format!("{who}: {content}"))
         })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect();
+    let keep = (limit as usize).max(1);
+    if filtered.len() > keep {
+        filtered = filtered.split_off(filtered.len() - keep);
+    }
+    let history_count = filtered.len();
+    let history = filtered.join("\n");
 
-    let user_msg = if req.prompt.trim().is_empty() {
-        format!("以下是最近的微信聊天记录，请给出简短自然的中文回复建议：\n\n{history}")
+    let extra = req.prompt.trim();
+    let user_msg = if !history.is_empty() && extra.is_empty() {
+        format!(
+            "以下是最近的微信聊天记录，请模仿「我」的语气给出 3 条自然、简短可直接发送的回复建议，每条单独一行，不要带编号或引号：\n\n{history}"
+        )
+    } else if !history.is_empty() {
+        format!(
+            "{extra}\n\n以下是最近聊天记录，请给出 3 条可直接发送的回复建议，每条单独一行，不要带编号或引号：\n{history}"
+        )
+    } else if !extra.is_empty() {
+        extra.to_string()
     } else {
-        format!("{}\n\n聊天记录：\n{history}", req.prompt.trim())
+        "当前暂无聊天记录，请给出 3 条简洁自然的中文开场问候语，每条单独一行，不要带编号或引号。"
+            .to_string()
     };
 
     let Ok((endpoint, _, _)) = normalize_ai_endpoints(&api_url) else {
@@ -228,16 +365,17 @@ pub(super) async fn handle_ai_reply(
     };
     let send_req = |use_completion_tokens: bool| {
         let mut payload = json!({
-            "model": model,
+            "model": effective_model,
+            "temperature": 0.7,
             "messages": [
-                { "role": "system", "content": "你是一个简洁、自然的聊天回复助手。" },
+                { "role": "system", "content": "你是一个简洁、自然的中文聊天回复助手，请尽量贴合聊天记录中「我」的说话风格。" },
                 { "role": "user", "content": user_msg }
             ]
         });
         if use_completion_tokens {
-            payload["max_completion_tokens"] = json!(512);
+            payload["max_completion_tokens"] = json!(800);
         } else {
-            payload["max_tokens"] = json!(512);
+            payload["max_tokens"] = json!(800);
         }
         client
             .post(&endpoint)
@@ -278,7 +416,21 @@ pub(super) async fn handle_ai_reply(
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(v) => {
             let suggestion = extract_ai_content(&v);
-            Json(json!({ "ok": true, "suggestion": suggestion })).into_response()
+            let suggestions: Vec<String> = suggestion
+                .lines()
+                .map(clean_ai_suggestion)
+                .filter(|l| !l.is_empty())
+                .take(6)
+                .collect();
+            Json(json!({
+                "ok": true,
+                "suggestion": suggestion,
+                "suggestions": suggestions,
+                "model": effective_model,
+                "contextLimit": limit,
+                "historyCount": history_count,
+            }))
+            .into_response()
         }
         Err(_) => error(StatusCode::BAD_GATEWAY, "aiInvalidResponse"),
     }

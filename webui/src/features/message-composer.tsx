@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {AtSign, CheckCircle2, Paperclip, Send, Smile, X} from 'lucide-react'
+import {AtSign, CheckCircle2, Paperclip, Send, Smile, Sparkles, Terminal, X} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Switch} from '@/components/ui/switch'
 import {Spinner} from '@/components/ui/spinner'
@@ -8,10 +8,22 @@ import {Progress, formatTransferProgress, formatTransferSize} from '@/components
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Field, FieldGroup, FieldLabel} from '@/components/ui/field'
 import {Attachment, AttachmentMedia, AttachmentContent, AttachmentTitle, AttachmentDescription, AttachmentActions} from '@/components/ui/attachment'
+import {ApiError} from '@/lib/api'
 import {messagesApi, messageError, type ChatMessage, type Contact, type Member, type SendMessage} from '@/lib/messages-api'
+import {
+  matchSlashCommands,
+  parseAiCommandArgs,
+  parseLocationArgs,
+  parseSlashCommand,
+  parseSolitaireArgs,
+  type ParsedSlashCommand,
+  type SlashCommandSpec,
+} from '@/lib/slash-commands'
 import {ContactAvatar} from './message-content'
 import {EmojiPicker} from './emoji-picker'
 import {MessageEditor, type MessageEditorHandle} from './message-editor'
+import {MomentsDialog} from './moments-dialog'
+import {SlashCommandDock, type SlashDockState} from './slash-command-dock'
 import {composerMentions, editMentions, insertMention, mentionQuery, replaceMentionRange, type InlineMention, type MentionQuery} from '@/lib/composer-mentions'
 
 const MAX_FILES_PER_BATCH = 9
@@ -63,9 +75,10 @@ export interface ComposerDraft {
   error?: string
 }
 
-export function MessageComposer({token, contact, online, quote, draft, droppedBatch, onClearQuote, onSent, onAuthError, offlineReason}: {
+export function MessageComposer({token, contact, online, quote, draft, droppedBatch, onClearQuote, onSent, onAuthError, onOpenInfo, onOpenSettings, onContactRenamed, offlineReason}: {
   token: string; contact: Contact; online: boolean; quote: ChatMessage | null; draft: ComposerDraft; droppedBatch?: {id: number; files: File[]} | null; offlineReason?:string
   onClearQuote: () => void; onSent: (row: ChatMessage) => void; onAuthError: (error: unknown) => void
+  onOpenInfo?: () => void; onOpenSettings?: () => void; onContactRenamed?: (wxId: string, newName: string) => void
 }) {
   const [body, setBody] = useState(draft.body || '')
   const [files, setFiles] = useState<File[]>(draft.files || [])
@@ -92,6 +105,13 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
   const [mentionTarget, setMentionTarget] = useState<MentionQuery | null>(null)
   const [activeMember, setActiveMember] = useState(0)
   const [showEmoji, setShowEmoji] = useState(false)
+  const [slashDock, setSlashDock] = useState<SlashDockState | null>(null)
+  const [slashDismissed, setSlashDismissed] = useState(false)
+  const [activeSlash, setActiveSlash] = useState(0)
+  const [momentsOpen, setMomentsOpen] = useState(false)
+  const [momentsScope, setMomentsScope] = useState<'contact' | 'all'>('contact')
+  const slashAbortRef = useRef<AbortController | null>(null)
+  const qrUrlRef = useRef('')
   const selection = useRef({start: body.length, end: body.length})
   const composing = useRef(false)
   const dismissedMention = useRef('')
@@ -118,7 +138,15 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
   },[])
   const memberGeneration = useRef(0)
   const mounted = useRef(true)
-  useEffect(() => {mounted.current = true; return () => {mounted.current = false}}, [])
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      slashAbortRef.current?.abort()
+      slashAbortRef.current = null
+      if (qrUrlRef.current) {URL.revokeObjectURL(qrUrlRef.current); qrUrlRef.current = ''}
+    }
+  }, [])
   useEffect(() => {if (!draft.inFlight) Object.assign(draft, {body, files, voice, selected, all, inlineMentions, attempt: attempt.current})}, [draft, body, files, voice, selected, all, inlineMentions, pending])
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {if (draft.body?.trim() || draft.files?.length || draft.attempt || draft.inFlight) {event.preventDefault(); event.returnValue = ''}}
@@ -135,7 +163,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
   }
   useEffect(() => {
     const dismiss = (event: PointerEvent) => {
-      if (!composer.current?.contains(event.target as Node)) {setShowMembers(false); setMentionTarget(null); setShowEmoji(false)}
+      if (!composer.current?.contains(event.target as Node)) {setShowMembers(false); setMentionTarget(null); setShowEmoji(false); setSlashDismissed(true)}
     }
     document.addEventListener('pointerdown', dismiss)
     return () => document.removeEventListener('pointerdown', dismiss)
@@ -185,7 +213,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
   }
   const changeBody = (value: string, start: number, end: number) => {
     const tokens = editMentions(body, value, inlineMentions)
-    setBody(value); setInlineMentions(tokens); updateMentionQuery(value, start, end, tokens)
+    setBody(value); setInlineMentions(tokens); setSlashDismissed(false); setActiveSlash(0); updateMentionQuery(value, start, end, tokens)
   }
   const insertText = (text: string) => {
     const {start, end} = textarea.current ? {start: textarea.current.selectionStart, end: textarea.current.selectionEnd} : selection.current
@@ -210,7 +238,352 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     requestAnimationFrame(() => {textarea.current?.focus(); textarea.current?.setSelectionRange(result.caret, result.caret)})
   }
 
+  const closeSlashDock = useCallback(() => {
+    slashAbortRef.current?.abort()
+    slashAbortRef.current = null
+    if (qrUrlRef.current) {URL.revokeObjectURL(qrUrlRef.current); qrUrlRef.current = ''}
+    setSlashDock(null)
+  }, [])
+
+  const runAiReply = useCallback(async (prompt: string, limit?: number) => {
+    slashAbortRef.current?.abort()
+    const controller = new AbortController()
+    slashAbortRef.current = controller
+    const label = [
+      '/ai',
+      limit ? `-n ${limit}` : '',
+      prompt.trim(),
+    ].filter(Boolean).join(' ')
+    setSlashDock({
+      kind: 'ai-reply',
+      command: label,
+      loading: true,
+      prompt: prompt.trim(),
+      limit,
+      suggestions: [],
+      rawText: '',
+    })
+    try {
+      const res = await messagesApi.aiReply(token, contact.wxId, prompt.trim(), limit, controller.signal)
+      if (!mounted.current || controller.signal.aborted) return
+      const list = (res.suggestions && res.suggestions.length ? res.suggestions : (res.suggestion ? [res.suggestion] : []))
+        .map(s => s.trim())
+        .filter(Boolean)
+      setSlashDock({
+        kind: 'ai-reply',
+        command: label,
+        loading: false,
+        prompt: prompt.trim(),
+        limit,
+        suggestions: list,
+        rawText: res.suggestion || '',
+        model: res.model,
+        contextLimit: res.contextLimit,
+        historyCount: res.historyCount,
+      })
+    } catch (e) {
+      if (controller.signal.aborted || !mounted.current) return
+      onAuthError(e)
+      const errorCode = e instanceof ApiError ? e.code : undefined
+      setSlashDock({
+        kind: 'ai-reply',
+        command: label,
+        loading: false,
+        prompt: prompt.trim(),
+        limit,
+        suggestions: [],
+        rawText: '',
+        error: messageError(e),
+        errorCode,
+      })
+    } finally {
+      if (slashAbortRef.current === controller) slashAbortRef.current = null
+    }
+  }, [token, contact.wxId, onAuthError])
+
+  const executeSlashCommand = useCallback(async (parsed: ParsedSlashCommand) => {
+    const {spec, arg} = parsed
+    const cmdText = arg ? `/${spec.name} ${arg}` : `/${spec.name}`
+    setShowEmoji(false); setShowMembers(false); setMentionTarget(null); setSlashDismissed(true)
+
+    if (spec.groupOnly && contact.kind !== 'group') {
+      setSlashDock({kind: 'notice', command: cmdText, tone: 'error', title: `/${spec.name} 仅支持在微信群聊中使用`})
+      return
+    }
+    if (spec.requiresOnline && !online) {
+      setSlashDock({kind: 'notice', command: cmdText, tone: 'error', title: offlineReason || '微信未连接，暂时无法执行此指令'})
+      return
+    }
+
+    slashAbortRef.current?.abort()
+    const controller = new AbortController()
+    slashAbortRef.current = controller
+
+    switch (spec.name) {
+      case 'help': {
+        setSlashDock({kind: 'help', command: '/help'})
+        return
+      }
+      case 'info': {
+        onOpenInfo?.()
+        setSlashDock({kind: 'notice', command: '/info', tone: 'info', title: '已打开当前会话信息抽屉'})
+        return
+      }
+      case 'moments': {
+        const wantAll = /^all$/i.test(arg.trim())
+        setMomentsScope(wantAll ? 'all' : 'contact')
+        setMomentsOpen(true)
+        return
+      }
+      case 'status': {
+        setSlashDock({kind: 'status', command: '/status', loading: true})
+        try {
+          const [wechat, telegram, ai] = await Promise.all([
+            messagesApi.wechatAuthStatus(token, controller.signal).catch(() => null),
+            messagesApi.telegramAuthStatus(token, controller.signal).catch(() => null),
+            messagesApi.aiStatus(token, controller.signal).catch(() => null),
+          ])
+          if (!mounted.current || controller.signal.aborted) return
+          setSlashDock({kind: 'status', command: '/status', loading: false, wechat, telegram, ai})
+        } catch (e) {
+          if (!mounted.current || controller.signal.aborted) return
+          onAuthError(e)
+          setSlashDock({kind: 'status', command: '/status', loading: false, error: messageError(e)})
+        }
+        return
+      }
+      case 'qrcode': {
+        setSlashDock({kind: 'qrcode', command: '/qrcode', loading: true})
+        try {
+          const blob = await messagesApi.blob(token, '/api/wechat/qrcode', controller.signal)
+          if (!mounted.current || controller.signal.aborted) return
+          if (qrUrlRef.current) URL.revokeObjectURL(qrUrlRef.current)
+          const url = URL.createObjectURL(blob)
+          qrUrlRef.current = url
+          setSlashDock({kind: 'qrcode', command: '/qrcode', loading: false, imageUrl: url})
+        } catch (e) {
+          if (!mounted.current || controller.signal.aborted) return
+          onAuthError(e)
+          setSlashDock({kind: 'qrcode', command: '/qrcode', loading: false, error: messageError(e)})
+        }
+        return
+      }
+      case 'ai': {
+        const aiArg = parseAiCommandArgs(arg)
+        if (aiArg.kind === 'help') {
+          setSlashDock({
+            kind: 'notice',
+            command: '/ai help',
+            tone: 'info',
+            title: '/ai 指令用法',
+            detail: '/ai（默认建议） · /ai 委婉拒绝 · /ai -n 30 总结要点 · /ai status · /ai context 30',
+          })
+          return
+        }
+        if (aiArg.kind === 'error') {
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'error', title: aiArg.message})
+          return
+        }
+        if (aiArg.kind === 'status') {
+          setSlashDock({kind: 'status', command: '/ai status', loading: true})
+          try {
+            const [wechat, telegram, ai] = await Promise.all([
+              messagesApi.wechatAuthStatus(token, controller.signal).catch(() => null),
+              messagesApi.telegramAuthStatus(token, controller.signal).catch(() => null),
+              messagesApi.aiStatus(token, controller.signal),
+            ])
+            if (!mounted.current || controller.signal.aborted) return
+            setSlashDock({kind: 'status', command: '/ai status', loading: false, wechat, telegram, ai})
+          } catch (e) {
+            if (!mounted.current || controller.signal.aborted) return
+            onAuthError(e)
+            setSlashDock({kind: 'status', command: '/ai status', loading: false, error: messageError(e)})
+          }
+          return
+        }
+        if (aiArg.kind === 'context') {
+          setSlashDock({kind: 'notice', command: cmdText, loading: true, tone: 'info', title: `正在保存 AI 上下文条数为 ${aiArg.limit}…`})
+          try {
+            const res = await messagesApi.aiSetContext(token, aiArg.limit)
+            if (!mounted.current) return
+            setSlashDock({kind: 'notice', command: cmdText, tone: 'success', title: `已保存 AI 默认上下文条数为 ${res.contextLimit} 条`})
+          } catch (e) {
+            if (!mounted.current) return
+            onAuthError(e)
+            setSlashDock({kind: 'notice', command: cmdText, tone: 'error', title: messageError(e)})
+          }
+          return
+        }
+        void runAiReply(aiArg.prompt, aiArg.limit)
+        return
+      }
+      case 'remark': {
+        if (!arg) {
+          setSlashDock({kind: 'notice', command: '/remark', tone: 'error', title: '用法：/remark <新备注>（传 - 可清空备注）'})
+          return
+        }
+        const value = arg === '-' ? '' : arg
+        setSlashDock({kind: 'notice', command: cmdText, loading: true, tone: 'info', title: '正在更新备注…'})
+        try {
+          await messagesApi.setRemark(token, contact.wxId, value)
+          if (!mounted.current) return
+          if (value) onContactRenamed?.(contact.wxId, value)
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'success', title: value ? `备注已更新为「${value}」` : '备注已清空'})
+        } catch (e) {
+          if (!mounted.current) return
+          onAuthError(e)
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'error', title: messageError(e)})
+        }
+        return
+      }
+      case 'nick': {
+        if (!arg) {
+          setSlashDock({kind: 'notice', command: '/nick', tone: 'error', title: '用法：/nick <我在本群的昵称>'})
+          return
+        }
+        const value = arg === '-' ? '' : arg
+        setSlashDock({kind: 'notice', command: cmdText, loading: true, tone: 'info', title: '正在修改群内昵称…'})
+        try {
+          await messagesApi.setGroupNickname(token, contact.wxId, value)
+          if (!mounted.current) return
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'success', title: value ? `我在本群的昵称已更新为「${value}」` : '群内昵称已清空'})
+        } catch (e) {
+          if (!mounted.current) return
+          onAuthError(e)
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'error', title: messageError(e)})
+        }
+        return
+      }
+      case 'rename': {
+        if (!arg) {
+          setSlashDock({kind: 'notice', command: '/rename', tone: 'error', title: '用法：/rename <新群名称>'})
+          return
+        }
+        setSlashDock({kind: 'notice', command: cmdText, loading: true, tone: 'info', title: '正在修改群名称…'})
+        try {
+          const res = await messagesApi.renameGroup(token, contact.wxId, arg)
+          if (!mounted.current) return
+          onContactRenamed?.(contact.wxId, res.name)
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'success', title: `群名称已修改为「${res.name}」`})
+        } catch (e) {
+          if (!mounted.current) return
+          onAuthError(e)
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'error', title: messageError(e)})
+        }
+        return
+      }
+      case 'announce': {
+        if (!arg) {
+          setSlashDock({kind: 'notice', command: '/announce', tone: 'error', title: '用法：/announce <群公告内容>（传 - 可清空）'})
+          return
+        }
+        setSlashDock({kind: 'notice', command: cmdText, loading: true, tone: 'info', title: '正在发布群公告…'})
+        try {
+          const res = await messagesApi.setGroupAnnouncement(token, contact.wxId, arg)
+          if (!mounted.current) return
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'success', title: res.announcement ? '群公告已发布' : '群公告已清空', detail: res.announcement || undefined})
+        } catch (e) {
+          if (!mounted.current) return
+          onAuthError(e)
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'error', title: messageError(e)})
+        }
+        return
+      }
+      case 'solitaire': {
+        const parsedSol = parseSolitaireArgs(arg)
+        if (!parsedSol) {
+          setSlashDock({kind: 'notice', command: '/solitaire', tone: 'error', title: '用法：/solitaire 标题 | 首条内容 [| 尾注]'})
+          return
+        }
+        setSlashDock({kind: 'notice', command: cmdText, loading: true, tone: 'info', title: '正在发起微信群接龙…'})
+        try {
+          const res = await messagesApi.createSolitaire(token, contact.wxId, parsedSol.title, parsedSol.first, parsedSol.tail)
+          if (!mounted.current) return
+          setSlashDock({
+            kind: 'notice',
+            command: cmdText,
+            tone: res.outcome === 'joined' ? 'success' : 'info',
+            title: res.outcome === 'joined' ? `已发起接龙「${res.title || parsedSol.title}」` : '已提交接龙请求，请在微信确认',
+          })
+        } catch (e) {
+          if (!mounted.current) return
+          onAuthError(e)
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'error', title: messageError(e)})
+        }
+        return
+      }
+      case 'location': {
+        const loc = parseLocationArgs(arg)
+        if (!loc) {
+          setSlashDock({kind: 'notice', command: '/location', tone: 'error', title: '用法：/location <纬度> <经度> [名称] [地址]', detail: '例如：/location 22.5431 114.0579 市民中心 深圳市福田区'})
+          return
+        }
+        setSlashDock({kind: 'notice', command: cmdText, loading: true, tone: 'info', title: '正在发送位置卡片…'})
+        try {
+          const res = await messagesApi.sendLocation(token, contact.wxId, loc.latitude, loc.longitude, loc.title, loc.address)
+          if (!mounted.current) return
+          if (res.message) onSent(res.message)
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'success', title: `位置已发送（${loc.title || `${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)}`}）`})
+        } catch (e) {
+          if (!mounted.current) return
+          onAuthError(e)
+          setSlashDock({kind: 'notice', command: cmdText, tone: 'error', title: messageError(e)})
+        }
+        return
+      }
+    }
+  }, [contact.kind, contact.wxId, online, offlineReason, token, onOpenInfo, onAuthError, onContactRenamed, onSent, runAiReply])
+
+  const chooseSlashCommand = useCallback((spec: SlashCommandSpec) => {
+    setSlashDismissed(true)
+    if (spec.instant) {
+      setBody('')
+      setInlineMentions([])
+      void executeSlashCommand({spec, rawName: `/${spec.name}`, arg: ''})
+      return
+    }
+    const next = `/${spec.name} `
+    setBody(next)
+    setInlineMentions([])
+    selection.current = {start: next.length, end: next.length}
+    requestAnimationFrame(() => {
+      textarea.current?.focus()
+      textarea.current?.setSelectionRange(next.length, next.length)
+    })
+  }, [executeSlashCommand])
+
+  const sendDirectText = useCallback(async (text: string) => {
+    const trimmed = text.trim()
+    if (!trimmed || busyRef.current || draft.inFlight || !online) return
+    busyRef.current = true; draft.inFlight = true; setBusy(true); setError('')
+    try {
+      const row = await messagesApi.send(token, {
+        wxId: contact.wxId,
+        body: trimmed,
+        requestId: createRequestId(),
+      })
+      onSent(row)
+      if (mounted.current) closeSlashDock()
+    } catch (e) {
+      onAuthError(e)
+      if (mounted.current) setError(messageError(e))
+    } finally {
+      busyRef.current = false; draft.inFlight = false
+      if (mounted.current) setBusy(false)
+    }
+  }, [draft, online, token, contact.wxId, onSent, onAuthError, closeSlashDock])
+
   const submit = async () => {
+    if (!busyRef.current && !draft.inFlight && !attempt.current && !hasFiles && !quote) {
+      const slash = parseSlashCommand(body)
+      if (slash) {
+        setBody('')
+        setInlineMentions([])
+        selection.current = {start: 0, end: 0}
+        void executeSlashCommand(slash)
+        return
+      }
+    }
     if (busyRef.current || draft.inFlight || !online || (!attempt.current && !body.trim() && !hasFiles)) return
     busyRef.current = true; draft.inFlight = true; draft.error = ''; setBusy(true); setError('')
     setFocusAfterSend(false)
@@ -310,6 +683,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       selection.current = {start: 0, end: 0}
       setFocusAfterSend(true)
       setFileProgress({}); setSendSummary('')
+      if (slashDock?.kind === 'ai-reply') closeSlashDock()
       setPending(false); setBody(''); setFiles([]); setVoice(false); setSelected([]); setAll(false); setInlineMentions([]); setShowMembers(false); setMentionTarget(null); setShowEmoji(false); onClearQuote()
     } catch (e) {
       const text = messageError(e)
@@ -401,10 +775,90 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     addFiles(droppedBatch.files)
   }, [droppedBatch, addFiles])
 
-  const canSend = !(busy || Boolean(draft.inFlight) || !online || (!pending && !body.trim() && !hasFiles))
+  const slashOptions = useMemo(() => {
+    if (locked || hasFiles || quote || slashDismissed) return null
+    const matched = matchSlashCommands(body, contact.kind === 'group')
+    return matched && matched.length > 0 ? matched : null
+  }, [body, contact.kind, locked, hasFiles, quote, slashDismissed])
+  const showSlashMenu = Boolean(slashOptions?.length)
+  const parsedDraftSlash = useMemo(() => {
+    if (hasFiles || quote || attempt.current) return null
+    return parseSlashCommand(body)
+  }, [body, hasFiles, quote])
+  const canSend = parsedDraftSlash
+    ? !(busy || Boolean(draft.inFlight) || (parsedDraftSlash.spec.requiresOnline && !online))
+    : !(busy || Boolean(draft.inFlight) || !online || (!pending && !body.trim() && !hasFiles))
 
   return <div ref={composer} className="relative shrink-0 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 md:px-4 md:pb-4">
+    <MomentsDialog
+      open={momentsOpen}
+      onOpenChange={setMomentsOpen}
+      token={token}
+      contact={contact}
+      initialScope={momentsScope}
+      onAuthError={onAuthError}
+    />
+    {slashDock && (
+      <SlashCommandDock
+        state={slashDock}
+        isGroup={contact.kind === 'group'}
+        online={online}
+        onClose={closeSlashDock}
+        onFillInput={text => {
+          setBody(text)
+          setInlineMentions([])
+          setSlashDismissed(true)
+          selection.current = {start: text.length, end: text.length}
+          requestAnimationFrame(() => {
+            textarea.current?.focus()
+            textarea.current?.setSelectionRange(text.length, text.length)
+          })
+        }}
+        onDirectSend={text => void sendDirectText(text)}
+        onRunAi={(prompt, limit) => void runAiReply(prompt, limit)}
+        onRunCommandSpec={chooseSlashCommand}
+        onOpenSettings={onOpenSettings}
+      />
+    )}
     {showEmoji && <EmojiPicker onClose={() => {setShowEmoji(false); textarea.current?.focus()}} onPick={text => {insertText(text); setShowEmoji(false)}} />}
+    {showSlashMenu && slashOptions && (
+      <div className="absolute bottom-full left-3 z-20 mb-2 flex max-h-72 w-96 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground shadow-xl md:left-4" aria-label="快捷指令候选">
+        <header className="flex items-center justify-between gap-2 border-b border-border/75 px-3 py-2">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <Terminal className="size-3.5 text-primary" /> 快捷指令（无需 Telegram）
+          </span>
+          <Button variant="ghost" size="icon" className="size-6 rounded-lg" aria-label="关闭指令菜单" onClick={() => setSlashDismissed(true)}>
+            <X className="size-3.5" />
+          </Button>
+        </header>
+        <div role="listbox" aria-label="快捷指令" className="wx-scroll min-h-0 overflow-y-auto overscroll-contain p-1.5">
+          {slashOptions.map((cmd, index) => (
+            <button
+              key={cmd.name}
+              type="button"
+              role="option"
+              aria-selected={activeSlash === index}
+              onPointerDown={event => event.preventDefault()}
+              onMouseEnter={() => setActiveSlash(index)}
+              onClick={() => chooseSlashCommand(cmd)}
+              className={`flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left outline-none transition-colors ${activeSlash === index ? 'bg-primary/15 text-foreground ring-1 ring-primary/25' : 'hover:bg-accent/60'}`}
+            >
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-1.5">
+                  <code className="text-xs font-semibold text-primary">/{cmd.name}</code>
+                  <span className="truncate text-[11px] text-muted-foreground/80">{cmd.syntax.replace(`/${cmd.name}`, '').trim()}</span>
+                </span>
+                <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">{cmd.description}</span>
+              </span>
+              {cmd.instant && (
+                <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">直达</span>
+              )}
+            </button>
+          ))}
+        </div>
+        <p className="border-t border-border/75 px-3 py-1.5 text-[11px] text-muted-foreground">↑ ↓ 选择 · Enter / Tab 确认 · Esc 关闭</p>
+      </div>
+    )}
     {showMembers && <div className="absolute bottom-full left-3 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground shadow-xl md:left-4" aria-label="群成员候选">
       <header className="flex items-center gap-2 border-b border-border/75 px-3 py-2"><span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{memberQuery ? `搜索“${memberQuery}”` : '选择要 @ 的成员'}</span><Button variant="ghost" size="icon" className="size-7 rounded-lg" aria-label="关闭成员候选" onClick={closeMembers}><X className="size-3.5" /></Button></header>
       <div id={listId} role="listbox" aria-label="群成员" aria-busy={membersBusy} className="wx-scroll min-h-0 overflow-y-auto overscroll-contain p-1.5">
@@ -435,6 +889,33 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         {contact.kind === 'group' && (
           <Button variant="ghost" size="icon" className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="提及群成员" title="@ 群成员" disabled={locked || !online || Boolean(quote) || hasFiles} onClick={() => {setShowEmoji(false); insertText('@')}}><AtSign className="size-[18px]" /></Button>
         )}
+        <Button
+          variant="ghost"
+          size="icon"
+          className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground"
+          aria-label="快捷指令"
+          title="快捷指令（输入 / 也可呼出）"
+          disabled={locked || Boolean(quote) || hasFiles}
+          onClick={() => {
+            setShowEmoji(false); closeMembers()
+            setBody('/'); setInlineMentions([]); setSlashDismissed(false); setActiveSlash(0)
+            requestAnimationFrame(() => {textarea.current?.focus(); textarea.current?.setSelectionRange(1, 1)})
+          }}
+        >
+          <Terminal className="size-[17px]" />
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-8 gap-1 rounded-xl px-2 text-xs text-muted-foreground hover:bg-primary/12 hover:text-primary"
+          aria-label="AI 回复建议"
+          title="根据当前聊天记录生成 AI 回复建议（等同 /ai）"
+          disabled={locked}
+          onClick={() => {setShowEmoji(false); closeMembers(); void runAiReply('', undefined)}}
+        >
+          <Sparkles className="size-3.5" />
+          <span className="hidden sm:inline">AI</span>
+        </Button>
         {quote && (
           <div className="ml-1 flex min-w-0 max-w-full flex-1 items-center justify-between gap-2 rounded-xl border border-border/70 bg-background/45 py-1 pl-2.5 pr-1 text-xs text-muted-foreground">
             <span className="min-w-0 truncate border-l-2 border-primary/60 pl-2">
@@ -502,6 +983,15 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       {error && <Alert variant="destructive"><AlertDescription>{error}{pending && ' 重试会使用同一请求，不会重新提交已受理的部分。'}</AlertDescription></Alert>}
       {pending && <Button variant="outline" size="sm" className="self-start rounded-xl" disabled={busy} onClick={() => {if (window.confirm('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？')) {attempt.current = null; draft.attempt = null; setFileProgress({}); setPending(false); setError('')}}}>放弃重试</Button>}
 
+      {parsedDraftSlash && !showSlashMenu && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/8 px-2.5 py-1 text-[11px] text-muted-foreground">
+          <span className="min-w-0 truncate">
+            <code className="mr-1.5 font-semibold text-primary">/{parsedDraftSlash.spec.name}</code>
+            <span>{parsedDraftSlash.spec.syntax}</span>
+          </span>
+          <span className="shrink-0 text-[10px] text-primary">按 Enter 执行指令</span>
+        </div>
+      )}
       <FieldGroup className="min-w-0 gap-1"><Field>
         <FieldLabel htmlFor="message-body" className="sr-only">消息内容</FieldLabel>
         <MessageEditor ref={textarea} value={body} disabled={locked} group={contact.kind === 'group'} expanded={showMembers}
@@ -513,6 +1003,32 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           onPaste={e => {if (e.clipboardData.files.length && !locked) {e.preventDefault(); addFiles(e.clipboardData.files)}}}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing || composing.current || e.keyCode === 229) return
+            if (showSlashMenu && slashOptions) {
+              if (e.key === 'Escape') {e.preventDefault(); setSlashDismissed(true); return}
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault()
+                setActiveSlash(value => (value + (e.key === 'ArrowDown' ? 1 : slashOptions.length - 1)) % slashOptions.length)
+                return
+              }
+              if (e.key === 'Tab') {
+                e.preventDefault()
+                const picked = slashOptions[activeSlash] || slashOptions[0]
+                if (picked) chooseSlashCommand(picked)
+                return
+              }
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault()
+                const exact = parseSlashCommand(body)
+                if (exact) {
+                  setBody(''); setInlineMentions([]); setSlashDismissed(true)
+                  void executeSlashCommand(exact)
+                } else {
+                  const picked = slashOptions[activeSlash] || slashOptions[0]
+                  if (picked) chooseSlashCommand(picked)
+                }
+                return
+              }
+            }
             if (showMembers) {
               if (e.key === 'Escape') {e.preventDefault(); closeMembers(); return}
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {e.preventDefault(); setActiveMember(value => memberOptions.length ? (value + (e.key === 'ArrowDown' ? 1 : memberOptions.length - 1)) % memberOptions.length : 0); return}
@@ -543,7 +1059,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               <span className="truncate">{sendSummary}</span>
             </span>
           ) : (
-            <span className="hidden text-[11px] text-muted-foreground md:inline">Enter 发送 · Shift+Enter 换行 · 支持拖拽或粘贴文件</span>
+            <span className="hidden text-[11px] text-muted-foreground md:inline">Enter 发送 · 输入 / 呼出指令 · 支持拖拽或粘贴文件</span>
           )}
           {body.length > 3600 && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{body.length}/4000</span>}
         </div>
@@ -551,11 +1067,16 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           size="sm"
           variant={canSend ? 'default' : 'secondary'}
           className="h-8 shrink-0 rounded-xl px-4 text-xs font-medium"
-          aria-label={pending ? '重试请求' : '发送'}
+          aria-label={parsedDraftSlash ? `执行 ${parsedDraftSlash.rawName}` : pending ? '重试请求' : '发送'}
           disabled={!canSend}
           onClick={submit}
         >
-          {busy ? <Spinner className="size-3.5" /> : (
+          {busy ? <Spinner className="size-3.5" /> : parsedDraftSlash ? (
+            <span className="inline-flex items-center gap-1.5">
+              {parsedDraftSlash.spec.name === 'ai' ? <Sparkles className="size-3.5" /> : <Terminal className="size-3.5" />}
+              <span className="hidden md:inline">执行</span>
+            </span>
+          ) : (
             <span className="inline-flex items-center gap-1.5">
               <Send className="size-3.5" />
               <span className="hidden md:inline">{pending ? '重试' : '发送'}</span>

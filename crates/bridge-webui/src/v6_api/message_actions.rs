@@ -2112,3 +2112,119 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct SendLocationBody {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    latitude: f64,
+    longitude: f64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    address: String,
+}
+
+pub(super) async fn handle_message_location(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<SendLocationBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let target = body.wx_id.trim();
+    if target.is_empty()
+        || !body.latitude.is_finite()
+        || !body.longitude.is_finite()
+        || !(-90.0..=90.0).contains(&body.latitude)
+        || !(-180.0..=180.0).contains(&body.longitude)
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidLocation");
+    }
+    let title = body.title.trim();
+    let address = body.address.trim();
+    let effective_title = if title.is_empty() {
+        format!("{:.6}, {:.6}", body.latitude, body.longitude)
+    } else {
+        title.chars().take(120).collect::<String>()
+    };
+    let effective_address = if address.is_empty() {
+        effective_title.clone()
+    } else {
+        address.chars().take(200).collect::<String>()
+    };
+    let session = match state.require_live_wechat_session().await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match state
+        .wx
+        .share_location(
+            &session.wxid,
+            target,
+            body.latitude,
+            body.longitude,
+            &effective_title,
+            &effective_address,
+        )
+        .await
+    {
+        Ok(receipt) => {
+            let ts_sec = Utc::now().timestamp();
+            let self_name = state
+                .store
+                .get_contact(&session.wxid)
+                .await
+                .ok()
+                .flatten()
+                .map(|c| c.display_name().to_string())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "我".to_string());
+            let loc_body = if effective_address != effective_title {
+                format!("📍 {effective_title}（{effective_address}）")
+            } else {
+                format!("📍 {effective_title}")
+            };
+            let details = json!({
+                "title": effective_title,
+                "address": effective_address,
+                "latitude": body.latitude,
+                "longitude": body.longitude,
+            });
+            let mut msg = InboxMessage {
+                id: 0,
+                request_id: None,
+                wxid: target.to_string(),
+                remote_id: (!receipt.new_msg_id.is_empty()).then_some(receipt.new_msg_id),
+                sender_id: Some(session.wxid.clone()),
+                sender_name: Some(self_name),
+                body: loc_body,
+                direction: "outgoing".into(),
+                msg_type: Some("location".into()),
+                status: "submitted".into(),
+                timestamp: ts_sec,
+                attachment_id: None,
+                telegram_status: Some("excluded".into()),
+                source: None,
+                details: Some(details.to_string()),
+                body_format: None,
+                hidden: 0,
+                revoke_status: None,
+                revoke_telegram_status: None,
+                revoked_at: None,
+            };
+            if let Ok(id) = state.store.insert_inbox_message(&msg).await {
+                msg.id = id;
+                state.publish_event(WebUiEvent::Message {
+                    message: Box::new(msg.clone()),
+                });
+                return Json(json!({ "ok": true, "message": inbox_to_chat_message(msg) }))
+                    .into_response();
+            }
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => map_group_or_friend_err(e),
+    }
+}
+

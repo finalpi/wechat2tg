@@ -27,6 +27,39 @@ export interface Contact {
 }
 export interface MediaFile {id: string; name: string; kind: string; mime: string; size: number}
 export interface TransferProgress {loaded: number; total: number | null; percent: number | null}
+export interface AiReplyResult {
+  ok: boolean
+  suggestion: string
+  suggestions?: string[]
+  model?: string
+  contextLimit?: number
+  historyCount?: number
+}
+export interface AiStatusResult {
+  ok: boolean
+  configured: boolean
+  apiUrl: string
+  model: string
+  contextLimit: number
+}
+export interface MomentItem {
+  id: string
+  username: string
+  name: string
+  time: number
+  text: string
+  title?: string
+  likes: number
+  comments: number
+  photoCount: number
+}
+export interface MomentsPage {
+  ok: boolean
+  items: MomentItem[]
+  nextMaxId: string
+  md5: string
+  tip?: string
+}
 export interface TranscriptAttachment {path: string; id: string; type: string; name?: string; title?: string; size?: number}
 export interface Transcript {
   path: string
@@ -175,6 +208,52 @@ export const messagesApi = {
     request<{roomWxId: string; announcement: string}>('/api/groups/announcement', token, {
       method: 'PATCH',
       body: JSON.stringify({wxId, announcement}),
+    }),
+  setRemark: (token: string, wxId: string, value: string) =>
+    request<{ok: boolean; wxId: string; remark: string}>('/api/contacts/remark', token, {
+      method: 'PATCH',
+      body: JSON.stringify({wxId, value}),
+    }),
+  setGroupNickname: (token: string, wxId: string, value: string) =>
+    request<{ok: boolean}>('/api/groups/nickname', token, {
+      method: 'PATCH',
+      body: JSON.stringify({wxId, value}),
+    }),
+  createSolitaire: (token: string, wxId: string, title: string, first: string, tail?: string) =>
+    request<{ok: boolean; outcome: 'joined' | 'unknown'; title?: string; remoteId?: string}>('/api/groups/solitaire', token, {
+      method: 'POST',
+      body: JSON.stringify({wxId, title, first, ...(tail ? {tail} : {})}),
+    }),
+  sendLocation: (token: string, wxId: string, latitude: number, longitude: number, title = '', address = '') =>
+    request<{ok: boolean; message?: ChatMessage}>('/api/messages/location', token, {
+      method: 'POST',
+      body: JSON.stringify({wxId, latitude, longitude, title, address}),
+    }),
+  aiStatus: (token: string, signal?: AbortSignal) =>
+    request<AiStatusResult>('/api/ai/status', token, {signal, cache: 'no-store'}),
+  aiSetContext: (token: string, limit: number) =>
+    request<{ok: boolean; contextLimit: number}>('/api/ai/context', token, {
+      method: 'PATCH',
+      body: JSON.stringify({limit}),
+    }),
+  aiReply: (token: string, wxId: string, prompt = '', limit?: number, signal?: AbortSignal) =>
+    request<AiReplyResult>('/api/ai/reply', token, {
+      method: 'POST',
+      signal,
+      body: JSON.stringify({wxId, prompt, ...(limit ? {limit} : {})}),
+    }),
+  moments: (token: string, options?: {wxId?: string; maxId?: string; md5?: string; signal?: AbortSignal}) => {
+    const params: Record<string, string | number | boolean> = {}
+    if (options?.wxId) params.wxId = options.wxId
+    if (options?.maxId && options.maxId !== '0') params.maxId = options.maxId
+    if (options?.md5) params.md5 = options.md5
+    const qs = Object.keys(params).length ? `?${query(params)}` : ''
+    return request<MomentsPage>(`/api/moments${qs}`, token, {signal: options?.signal, cache: 'no-store'})
+  },
+  commentMoment: (token: string, id: string, content: string, commentType: 1 | 2) =>
+    request<{ok: boolean}>('/api/moments/comment', token, {
+      method: 'POST',
+      body: JSON.stringify({id, content, comment_type: commentType}),
     }),
   quitGroup: (token: string, wxId: string) =>
     request<{roomWxId: string}>('/api/groups/quit', token, {
@@ -411,6 +490,21 @@ const errors: Record<string, string> = {
   tooLong: '输入内容超过长度限制。',
   manageFailed: '微信管理操作失败，请稍后重试。',
   endpointUnsupported: '当前 wx2tg-server 协议服务端不支持此接口，请升级服务端镜像。',
+  aiNotConfigured: 'AI 尚未配置，请先前往「设置 → AI 与语音」填写 API 地址和密钥。',
+  aiBusy: '已有 AI 请求正在生成，请稍候再试。',
+  aiModelRequired: '请先在设置中填写 AI 模型名称。',
+  aiInvalidURL: 'AI API 地址格式无效，请检查设置。',
+  aiUnauthorized: 'AI 服务拒绝了密钥或权限，请检查 API Key。',
+  aiEndpointMissing: 'AI 接口地址不存在，请检查 API URL。',
+  aiRateLimited: 'AI 服务触发限流，请稍后再试。',
+  aiRequestRejected: 'AI 服务拒绝了请求参数，请检查模型配置。',
+  aiConnectionFailed: '无法连接 AI 服务，请检查网络或 API 地址。',
+  aiResponseTooLarge: 'AI 返回内容过长，请缩小上下文后重试。',
+  aiInvalidResponse: 'AI 返回格式异常，请稍后重试。',
+  qrcodeUnavailable: '获取微信二维码名片失败，请稍后重试。',
+  invalidSolitaire: '用法：/solitaire 标题 | 首条内容 [| 尾注]',
+  solitaireRejected: '微信拒绝了本次接龙请求，请检查内容后重试。',
+  invalidLocation: '坐标无效，请使用：/location 纬度 经度 [名称] [地址]',
 }
 export function messageError(error: unknown) {
   if (error instanceof ApiError) return errors[error.code] || (error.message && error.message !== error.code ? error.message : `操作失败（${error.code}）。`)

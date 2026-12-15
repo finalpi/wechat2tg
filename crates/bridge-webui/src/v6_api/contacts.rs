@@ -526,9 +526,89 @@ pub(super) async fn handle_avatar(
 pub(super) struct MomentsQuery {
     #[serde(default)]
     md5: String,
-    #[serde(default)]
+    #[serde(default, rename = "maxId", alias = "max_id")]
     max_id: u64,
+    #[serde(default, rename = "wxId", alias = "wxid")]
+    wx_id: String,
     token: Option<String>,
+}
+
+fn parse_timeline_moment_item(row: &Value) -> Option<Value> {
+    if row["DeleteFlag"].as_i64().unwrap_or(0) != 0 {
+        return None;
+    }
+    let id = row["Id"]
+        .as_u64()
+        .or_else(|| row["Id"].as_str().and_then(|s| s.parse::<u64>().ok()))
+        .unwrap_or(0);
+    if id == 0 {
+        return None;
+    }
+    let username = row["Username"]
+        .as_str()
+        .or_else(|| row["Username"]["string"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let nickname = row["Nickname"]
+        .as_str()
+        .or_else(|| row["Nickname"]["string"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let xml = row["ObjectDesc"]["buffer"].as_str().unwrap_or("");
+    let extract_tag = |tag: &str| -> String {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let Some(start) = xml.find(&open) else {
+            return String::new();
+        };
+        let rest = &xml[start + open.len()..];
+        let Some(end) = rest.find(&close) else {
+            return String::new();
+        };
+        let raw = rest[..end].trim();
+        raw.strip_prefix("<![CDATA[")
+            .and_then(|v| v.strip_suffix("]]>"))
+            .unwrap_or(raw)
+            .trim()
+            .to_string()
+    };
+    let desc = extract_tag("contentDesc");
+    let title = extract_tag("title");
+    let url = extract_tag("contentUrl");
+    let text = if !desc.is_empty() {
+        desc
+    } else if !title.is_empty() && !url.is_empty() {
+        format!("{title}\n{url}")
+    } else if !title.is_empty() {
+        title.clone()
+    } else {
+        url
+    };
+    let create_time = row["CreateTime"]
+        .as_u64()
+        .or_else(|| extract_tag("createTime").parse::<u64>().ok())
+        .unwrap_or(0);
+    let photo_count = xml.matches("<media>").count();
+    let likes = row["LikeCount"].as_u64().unwrap_or(0);
+    let comments = row["CommentCount"].as_u64().unwrap_or(0);
+    let display_name = if nickname.is_empty() {
+        username.clone()
+    } else {
+        nickname
+    };
+    Some(json!({
+        "id": id.to_string(),
+        "username": username,
+        "name": display_name,
+        "time": create_time,
+        "text": text.chars().take(2000).collect::<String>(),
+        "title": title,
+        "likes": likes,
+        "comments": comments,
+        "photoCount": photo_count,
+    }))
 }
 
 pub(super) async fn handle_moments_list(
@@ -543,13 +623,171 @@ pub(super) async fn handle_moments_list(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    let target = q.wx_id.trim();
+    if !target.is_empty() {
+        match state
+            .wx
+            .moments_for_contact_with_tip(&session.wxid, target, q.max_id, &q.md5)
+            .await
+        {
+            Ok((posts, next_max_id, next_md5, tip)) => {
+                let items: Vec<Value> = posts
+                    .into_iter()
+                    .map(|p| {
+                        let id_str = p["id"]
+                            .as_u64()
+                            .map(|n| n.to_string())
+                            .or_else(|| p["id"].as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        let photo_count = p["photos"].as_array().map(|a| a.len()).unwrap_or(0);
+                        json!({
+                            "id": id_str,
+                            "username": target,
+                            "name": p["name"].as_str().unwrap_or(target),
+                            "time": p["time"].as_u64().unwrap_or(0),
+                            "text": p["text"].as_str().unwrap_or(""),
+                            "title": p["title"].as_str().unwrap_or(""),
+                            "likes": p["likes"].as_u64().unwrap_or(0),
+                            "comments": p["comments"].as_u64().unwrap_or(0),
+                            "photoCount": photo_count,
+                        })
+                    })
+                    .collect();
+                return Json(json!({
+                    "ok": true,
+                    "items": items,
+                    "nextMaxId": next_max_id.to_string(),
+                    "md5": next_md5,
+                    "tip": tip,
+                }))
+                .into_response();
+            }
+            Err(e) => return internal_err(e),
+        }
+    }
     match state
         .wx
         .get_moments_list(&session.wxid, &q.md5, q.max_id)
         .await
     {
-        Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
+        Ok(data) => {
+            let mut items = Vec::new();
+            let mut next_max_id = 0u64;
+            for row in data["ObjectList"].as_array().into_iter().flatten().take(40) {
+                if let Some(item) = parse_timeline_moment_item(row) {
+                    if let Some(id_num) = item["id"].as_str().and_then(|s| s.parse::<u64>().ok())
+                        && (next_max_id == 0 || id_num < next_max_id)
+                    {
+                        next_max_id = id_num;
+                    }
+                    items.push(item);
+                }
+            }
+            let next_md5 = data["FristPageMd5"]
+                .as_str()
+                .or_else(|| data["FristPageMd5"]["string"].as_str())
+                .unwrap_or("");
+            Json(json!({
+                "ok": true,
+                "data": data,
+                "items": items,
+                "nextMaxId": next_max_id.to_string(),
+                "md5": next_md5,
+            }))
+            .into_response()
+        }
         Err(e) => internal_err(e),
+    }
+}
+
+pub(super) async fn handle_wechat_qrcode(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let session = match state.require_live_wechat_session().await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match state.wx.get_user_qrcode(&session.wxid, 0).await {
+        Ok(bytes) if !bytes.is_empty() => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(_) => error(StatusCode::BAD_GATEWAY, "qrcodeUnavailable"),
+        Err(e) => internal_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ContactRemarkBody {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    #[serde(default, alias = "remark")]
+    value: String,
+}
+
+pub(super) async fn handle_contact_remark(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<ContactRemarkBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let target = body.wx_id.trim();
+    let remark = body.value.trim();
+    if target.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    if remark.chars().count() > 100 {
+        return error(StatusCode::BAD_REQUEST, "tooLong");
+    }
+    let session = match state.require_live_wechat_session().await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let is_room = target.ends_with("@chatroom") || target.ends_with("@im.chatroom");
+    let res = if is_room {
+        state
+            .wx
+            .set_chatroom_remarks(&session.wxid, target, remark)
+            .await
+    } else {
+        state
+            .wx
+            .set_friend_remark(&session.wxid, target, remark)
+            .await
+    };
+    match res {
+        Ok(()) => {
+            if is_room {
+                if let Ok(Some(mut room)) = state.store.get_room(target).await {
+                    room.remark = remark.to_string();
+                    room.updated_at = Utc::now().timestamp();
+                    let _ = state.store.upsert_room(&room).await;
+                }
+            } else if let Ok(Some(mut contact)) = state.store.get_contact(target).await {
+                contact.remark = remark.to_string();
+                contact.updated_at = Utc::now().timestamp();
+                let _ = state.store.upsert_contact(&contact).await;
+            }
+            state.publish_event(WebUiEvent::Contacts);
+            Json(json!({ "ok": true, "wxId": target, "remark": remark })).into_response()
+        }
+        Err(e) => map_group_or_friend_err(e),
     }
 }
 

@@ -717,3 +717,78 @@ pub(super) async fn handle_group_announcement(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct GroupSolitaireBody {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    first: String,
+    #[serde(default)]
+    tail: Option<String>,
+}
+
+pub(super) async fn handle_group_solitaire(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<GroupSolitaireBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let room_wxid = body.wx_id.trim();
+    if !(room_wxid.ends_with("@chatroom") || room_wxid.ends_with("@im.chatroom")) {
+        return error(StatusCode::BAD_REQUEST, "invalidRoom");
+    }
+    let title = body.title.trim();
+    let first = body.first.trim();
+    if title.is_empty() || first.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalidSolitaire");
+    }
+    if title.chars().count() > 200 || first.chars().count() > 500 {
+        return error(StatusCode::BAD_REQUEST, "tooLong");
+    }
+    let tail = body
+        .tail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(300).collect::<String>());
+    let session = match state.require_live_wechat_session().await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    match state
+        .wx
+        .send_solitaire_create(&session.wxid, room_wxid, title, first, tail.as_deref())
+        .await
+    {
+        wechat_pad::SolitaireOutcome::Joined {
+            title: updated_title,
+            new_msg_id,
+        } => {
+            state.publish_event(WebUiEvent::Contacts);
+            Json(json!({
+                "ok": true,
+                "outcome": "joined",
+                "title": updated_title.unwrap_or_else(|| title.to_string()),
+                "remoteId": new_msg_id,
+            }))
+            .into_response()
+        }
+        wechat_pad::SolitaireOutcome::Rejected { reason } => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "solitaireRejected", "reason": reason })),
+        )
+            .into_response(),
+        wechat_pad::SolitaireOutcome::Unknown => Json(json!({
+            "ok": true,
+            "outcome": "unknown",
+            "title": title,
+        }))
+        .into_response(),
+    }
+}
+

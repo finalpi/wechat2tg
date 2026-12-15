@@ -53,7 +53,10 @@ const StableMessageComposer = memo(MessageComposer, (prev, next) =>
   && prev.droppedBatch === next.droppedBatch
   && prev.onClearQuote === next.onClearQuote
   && prev.onSent === next.onSent
-  && prev.onAuthError === next.onAuthError,
+  && prev.onAuthError === next.onAuthError
+  && prev.onOpenInfo === next.onOpenInfo
+  && prev.onOpenSettings === next.onOpenSettings
+  && prev.onContactRenamed === next.onContactRenamed,
 )
 const sendLabels: Record<string, string> = {received: '已接收', sending: '发送中', submitted: '已提交微信', unknown: '结果未知', failed: '发送失败'}
 const syncLabels: Record<string, string> = {queued: '已排队', pending: '待同步', syncing: '同步中', synced: '已同步', failed: '同步失败', unknown: '同步未知', unverified: '待核实', excluded: '不参与同步'}
@@ -176,8 +179,8 @@ function ScrollDirectionTracker({viewport}: {viewport: {current: HTMLDivElement 
   return null
 }
 
-function Conversation({token, contact, online, telegramEnabled, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, focused, onFocus, drawerOpen, onToggleDrawer, controls, networkOnline, visible}: {
-  token: string; contact: Contact; online: boolean; telegramEnabled: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; focused:boolean;onFocus:()=>void;drawerOpen:boolean;onToggleDrawer:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean
+function Conversation({token, contact, online, telegramEnabled, demo, draft, events, connection, onBack, onAuthError, onRenamed, onRemoved, focused, onFocus, drawerOpen, onToggleDrawer, onOpenSettings, controls, networkOnline, visible}: {
+  token: string; contact: Contact; online: boolean; telegramEnabled: boolean; demo?: boolean; draft: ComposerDraft; events: MessageEventHub; connection: MessageConnectionState; onBack: () => void; onAuthError: (error: unknown) => void; onRenamed?: (wxId: string, newName: string) => void; onRemoved?: (wxId: string) => void; focused:boolean;onFocus:()=>void;drawerOpen:boolean;onToggleDrawer:()=>void;onOpenSettings?:()=>void;controls?:ReactNode;networkOnline:boolean;visible:boolean
 }) {
   const [query, setQuery] = useState('')
   const [showSearch, setShowSearch] = useState(false)
@@ -393,6 +396,15 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
     else updateRows(current => mergeMessages(current, [row]))
   }, [events, contact.wxId, updateRows])
   const clearQuote = useCallback(() => setQuote(null), [])
+  const openInfoRef = useRef(onToggleDrawer)
+  openInfoRef.current = onToggleDrawer
+  const openSettingsRef = useRef(onOpenSettings)
+  openSettingsRef.current = onOpenSettings
+  const contactRenamedRef = useRef(onRenamed)
+  contactRenamedRef.current = onRenamed
+  const handleOpenInfo = useCallback(() => openInfoRef.current(), [])
+  const handleOpenSettings = useCallback(() => openSettingsRef.current?.(), [])
+  const handleContactRenamed = useCallback((wxId: string, newName: string) => contactRenamedRef.current?.(wxId, newName), [])
   const publication = contact.category==='official' || contact.category==='service'
   const messageGroups = useMemo(()=>groupChatMessages(rows,publication,contact.kind==='group'),[rows,publication,contact.kind])
   const dragDepth = useRef(0)
@@ -606,7 +618,21 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
       </MessageScrollerProvider>
     )}
     <OfficialAccountMenu token={token} contact={contact} events={events} onAuthError={onAuthError} />
-    <StableMessageComposer token={token} contact={contact} online={online && networkOnline} offlineReason={networkOnline?undefined:'网络已断开，草稿已保留；恢复后请手动发送。'} draft={draft} droppedBatch={droppedBatch} quote={quote} onClearQuote={clearQuote} onSent={sent} onAuthError={onAuthError} />
+    <StableMessageComposer
+      token={token}
+      contact={contact}
+      online={online && networkOnline}
+      offlineReason={networkOnline?undefined:'网络已断开，草稿已保留；恢复后请手动发送。'}
+      draft={draft}
+      droppedBatch={droppedBatch}
+      quote={quote}
+      onClearQuote={clearQuote}
+      onSent={sent}
+      onAuthError={onAuthError}
+      onOpenInfo={handleOpenInfo}
+      onOpenSettings={onOpenSettings ? handleOpenSettings : undefined}
+      onContactRenamed={handleContactRenamed}
+    />
   </section>
 }
 
@@ -1383,6 +1409,7 @@ export function MessagesPanel({
             onFocus={toggleFocus}
             drawerOpen={drawerOpen}
             onToggleDrawer={() => setDrawerOpen(open => !open)}
+            onOpenSettings={onManage}
             controls={controls}
             networkOnline={networkOnline}
             visible={visible}
