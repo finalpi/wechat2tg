@@ -247,6 +247,22 @@ fn safe_menu(raw: &str) -> Option<Value> {
         }
         Some(trimmed)
     }
+    fn valid_copy_url(raw: &str) -> Option<&str> {
+        let trimmed = raw.trim();
+        if let Some(http) = valid_http_url(trimmed) {
+            return Some(http);
+        }
+        if trimmed.len() <= 2048
+            && !trimmed
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+            && trimmed.to_ascii_lowercase().starts_with("weixin://")
+        {
+            Some(trimmed)
+        } else {
+            None
+        }
+    }
     fn buttons(source: &Value, depth: usize) -> Option<Vec<Value>> {
         if depth > 1 {
             return None;
@@ -286,11 +302,7 @@ fn safe_menu(raw: &str) -> Option<Value> {
                         if let Some(u) = row["url"].as_str().and_then(valid_http_url) {
                             item["url"] = json!(u);
                         }
-                        if let Some(copy) = row["copyText"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && s.len() <= 2048 && !s.chars().any(char::is_control))
-                        {
+                        if let Some(copy) = row["copyText"].as_str().and_then(valid_copy_url) {
                             item["copyText"] = json!(copy);
                         }
                         Some(item)

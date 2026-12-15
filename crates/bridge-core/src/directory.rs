@@ -84,20 +84,115 @@ fn clean_http_url(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-fn clean_copy_value(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
-        None
-    } else {
-        Some(trimmed)
+fn is_mp_placeholder_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.contains("mp.weixin.qq.com/mp/waerrpage") {
+        return true;
     }
+    matches!(
+        lower.trim_end_matches('/'),
+        "http://mp.weixin.qq.com" | "https://mp.weixin.qq.com"
+    )
+}
+
+fn clean_weixin_scheme_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 2048
+        && !trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        && trimmed.to_ascii_lowercase().starts_with("weixin://")
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// Extracts `(http_url, copy_url)` from a `MMBizMenu` button item, inspecting direct fields,
+/// nested JSON `value` payloads, and Mini Program `pagepath` embedded H5 parameters.
+/// Never falls back to button names or opaque event keys.
+fn extract_menu_button_urls(item: &Value, is_miniapp: bool) -> (Option<String>, Option<String>) {
+    let raw_val = item.get("value").and_then(Value::as_str).unwrap_or("").trim();
+    let alt_url = item
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let native_url = item
+        .get("native_url")
+        .or_else(|| item.get("nativeUrl"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let mut page_path = item
+        .get("pagepath")
+        .or_else(|| item.get("pagePath"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let key_val = item.get("key").and_then(Value::as_str).unwrap_or("").trim();
+
+    let mut nested_candidates: Vec<String> = Vec::new();
+    for maybe_json in [raw_val, native_url, key_val] {
+        if maybe_json.starts_with('{')
+            && let Ok(parsed) = serde_json::from_str::<Value>(maybe_json)
+        {
+            if page_path.is_empty()
+                && let Some(pp) = parsed
+                    .get("pagepath")
+                    .or_else(|| parsed.get("pagePath"))
+                    .or_else(|| parsed.get("path"))
+                    .and_then(Value::as_str)
+            {
+                page_path = pp.trim().to_string();
+            }
+            for k in ["url", "backup_url", "redirect_url", "h5_url", "native_url", "value"] {
+                if let Some(s) = parsed.get(k).and_then(Value::as_str) {
+                    nested_candidates.push(s.trim().to_string());
+                }
+            }
+        }
+    }
+
+    if is_miniapp
+        && let Some(embedded_h5) =
+            crate::cards::extract_mini_program_web_url(&page_path, native_url, raw_val, alt_url)
+        && clean_http_url(&embedded_h5).is_some()
+        && !is_mp_placeholder_url(&embedded_h5)
+    {
+        return (Some(embedded_h5.clone()), Some(embedded_h5));
+    }
+
+    let mut all_candidates: Vec<&str> = vec![raw_val, alt_url, native_url, &page_path, key_val];
+    for c in &nested_candidates {
+        all_candidates.push(c.as_str());
+    }
+
+    for cand in &all_candidates {
+        if let Some(u) = clean_http_url(cand) {
+            if is_miniapp && is_mp_placeholder_url(u) {
+                continue;
+            }
+            return (Some(u.to_string()), Some(u.to_string()));
+        }
+    }
+
+    for cand in &all_candidates {
+        if let Some(wx_url) = clean_weixin_scheme_url(cand) {
+            return (None, Some(wx_url.to_string()));
+        }
+    }
+
+    (None, None)
 }
 
 fn build_unsupported_item(
     name: &str,
     reason: &str,
     url: Option<&str>,
-    copy_text: Option<&str>,
+    copy_url: Option<&str>,
 ) -> Value {
     let mut obj = json!({
         "name": name,
@@ -107,7 +202,7 @@ fn build_unsupported_item(
     if let Some(u) = url {
         obj["url"] = json!(u);
     }
-    if let Some(c) = copy_text {
+    if let Some(c) = copy_url {
         obj["copyText"] = json!(c);
     }
     obj
@@ -147,22 +242,19 @@ fn normalize_menu_buttons(list: &[Value], depth: usize) -> Option<Vec<Value>> {
             continue;
         }
 
-        let raw_val = item.get("value").and_then(Value::as_str).unwrap_or("").trim();
-        let alt_url = item
-            .get("url")
-            .or_else(|| item.get("native_url"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let http_url = clean_http_url(raw_val).or_else(|| clean_http_url(alt_url));
-
         match btn_type {
             2 => {
-                if let Some(u) = http_url {
+                let (http_url, copy_url) = extract_menu_button_urls(item, false);
+                if let Some(ref u) = http_url {
                     if u.to_ascii_lowercase()
                         .contains("open.weixin.qq.com/connect/oauth2/authorize")
                     {
-                        out.push(build_unsupported_item(name, "wechat", Some(u), Some(u)));
+                        out.push(build_unsupported_item(
+                            name,
+                            "wechat",
+                            Some(u),
+                            Some(u),
+                        ));
                     } else {
                         out.push(json!({
                             "name": name,
@@ -175,31 +267,37 @@ fn normalize_menu_buttons(list: &[Value], depth: usize) -> Option<Vec<Value>> {
                         name,
                         "wechat",
                         None,
-                        clean_copy_value(raw_val).or(Some(name)),
+                        copy_url.as_deref(),
                     ));
                 }
             }
             1 => {
-                let copy = http_url.or(Some(name));
-                out.push(build_unsupported_item(name, "event", http_url, copy));
+                let (http_url, copy_url) = extract_menu_button_urls(item, false);
+                out.push(build_unsupported_item(
+                    name,
+                    "event",
+                    http_url.as_deref(),
+                    copy_url.as_deref(),
+                ));
             }
             5 => {
-                let page_path = item
-                    .get("pagepath")
-                    .and_then(Value::as_str)
-                    .and_then(clean_copy_value);
-                let copy = http_url
-                    .or(page_path)
-                    .or_else(|| clean_copy_value(raw_val))
-                    .or(Some(name));
-                out.push(build_unsupported_item(name, "miniapp", http_url, copy));
+                let (http_url, copy_url) = extract_menu_button_urls(item, true);
+                out.push(build_unsupported_item(
+                    name,
+                    "miniapp",
+                    http_url.as_deref(),
+                    copy_url.as_deref(),
+                ));
             }
             0 => {}
             _ => {
-                let copy = http_url
-                    .or_else(|| clean_copy_value(raw_val))
-                    .or(Some(name));
-                out.push(build_unsupported_item(name, "unknown", http_url, copy));
+                let (http_url, copy_url) = extract_menu_button_urls(item, false);
+                out.push(build_unsupported_item(
+                    name,
+                    "unknown",
+                    http_url.as_deref(),
+                    copy_url.as_deref(),
+                ));
             }
         }
     }
@@ -207,7 +305,7 @@ fn normalize_menu_buttons(list: &[Value], depth: usize) -> Option<Vec<Value>> {
 }
 
 /// Parses `CustomizedInfo.ExternalInfo` JSON returned by `/Friend/GetContractDetail`
-/// into normalized `ServiceType` and safe `official-menu:<wxid>` JSON.
+/// into normalized `ServiceType` and safe `official-menu:<wxid>` JSON (`v: 2`).
 pub fn parse_official_external_info(raw: &str) -> ParsedOfficialExt {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 256 * 1024 {
@@ -227,10 +325,11 @@ pub fn parse_official_external_info(raw: &str) -> ParsedOfficialExt {
         .and_then(Value::as_array)
     {
         if btn_arr.is_empty() {
-            Some(r#"{"buttons":[]}"#.to_string())
+            Some(r#"{"v":2,"buttons":[]}"#.to_string())
         } else {
-            normalize_menu_buttons(btn_arr, 0)
-                .and_then(|buttons| serde_json::to_string(&json!({ "buttons": buttons })).ok())
+            normalize_menu_buttons(btn_arr, 0).and_then(|buttons| {
+                serde_json::to_string(&json!({ "v": 2, "buttons": buttons })).ok()
+            })
         }
     } else {
         None

@@ -340,9 +340,14 @@ pub(super) async fn handle_contacts_menu(
         && vf.is_none()
         && wx.starts_with("gh_");
 
-    // Auto-fetch menu on demand when WeChat is online and no menu is cached yet.
+    // Auto-fetch or upgrade menu on demand when WeChat is online and no v2 menu is cached yet.
+    let cached_menu = state.store.get_official_menu(wx).await.ok().flatten();
+    let has_v2_cache = cached_menu
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .is_some_and(|doc| doc.get("v").and_then(Value::as_i64) == Some(2));
     if (is_official || maybe_unsynced_gh)
-        && state.store.get_official_menu(wx).await.ok().flatten().is_none()
+        && !has_v2_cache
         && let Ok(Some(session)) = state.store.get_session().await
         && let Ok((contacts, _, official_exts)) = state
             .wx
@@ -379,7 +384,7 @@ pub(super) async fn handle_contacts_menu(
         if is_official && !wrote_menu && contact.is_some() {
             let _ = state
                 .store
-                .set_app_setting(&format!("official-menu:{wx}"), r#"{"buttons":[]}"#)
+                .set_app_setting(&format!("official-menu:{wx}"), r#"{"v":2,"buttons":[]}"#)
                 .await;
         }
     }
