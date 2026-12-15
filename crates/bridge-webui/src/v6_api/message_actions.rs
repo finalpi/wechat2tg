@@ -325,7 +325,7 @@ pub(super) async fn submit_with_options(
         let human_preview = if !target.body.trim().is_empty() {
             target.body.trim().chars().take(500).collect::<String>()
         } else {
-            format!("[{}]", target.msg_type.as_deref().unwrap_or("消息"))
+            format!("[{}]", localized_msg_type_label(target.msg_type.as_deref()))
         };
         quote_preview = Some(human_preview);
         let raw_refer = if quote_msg_type != 1 {
@@ -1393,7 +1393,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("我");
     let body_text = if msg.body.trim().is_empty() {
-        format!("[{}]", msg.msg_type.as_deref().unwrap_or("消息"))
+        format!("[{}]", localized_msg_type_label(msg.msg_type.as_deref()))
     } else {
         msg.body.clone()
     };
@@ -1573,7 +1573,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
     };
     // When quoting an older/unsynced message that has no Telegram message link in this chat/topic,
     // prepend the fallback quote blockquote (`v6:messages.ts:334-345`).
-    let body_with_quote = if reply_to_tg_msg_id.is_none() {
+    let fallback_quote_html = if reply_to_tg_msg_id.is_none() {
         let fallback_quote = details_json
             .as_ref()
             .and_then(|v| v.get("replyTo"))
@@ -1608,15 +1608,16 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
                     (q_name, q_preview)
                 })
             });
-        if let Some((q_name, q_preview)) = fallback_quote
-            && !q_preview.is_empty()
-        {
-            let q_block =
-                bridge_core::format_quote_html(&q_name, &bridge_core::escape_html(&q_preview));
-            format!("{q_block}\n{escaped_body}")
-        } else {
-            escaped_body.clone()
-        }
+        fallback_quote
+            .filter(|(_, q_preview)| !q_preview.is_empty())
+            .map(|(q_name, q_preview)| {
+                bridge_core::format_quote_html(&q_name, &bridge_core::escape_html(&q_preview))
+            })
+    } else {
+        None
+    };
+    let body_with_quote = if let Some(q_block) = fallback_quote_html.as_deref() {
+        format!("{q_block}\n{escaped_body}")
     } else {
         escaped_body.clone()
     };
@@ -1696,7 +1697,17 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
             .await
             .and_then(|v| v["name"].as_str().map(str::to_string))
             .unwrap_or_else(|| att.to_owned());
-        let caption_html = Some(html);
+        let caption_html = build_media_caption_html(
+            &msg.body,
+            msg.msg_type.as_deref(),
+            Some(&file_name),
+            fallback_quote_html.as_deref(),
+            &identity,
+            &display_tpl,
+            &escaped_best,
+            &escaped_member,
+            &escaped_topic,
+        );
         match msg.msg_type.as_deref() {
             Some("image") => Payload::Photo {
                 caption_html,
@@ -2225,6 +2236,194 @@ pub(super) async fn handle_message_location(
             Json(json!({ "ok": true })).into_response()
         }
         Err(e) => map_group_or_friend_err(e),
+    }
+}
+
+fn localized_msg_type_label(msg_type: Option<&str>) -> &'static str {
+    match msg_type
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "image" => "图片",
+        "video" => "视频",
+        "voice" => "语音",
+        "audio" => "音频",
+        "emoji" | "sticker" => "表情",
+        "file" => "文件",
+        "link" | "official_account" | "article" => "链接",
+        "miniapp" | "mini_app" => "小程序",
+        "quote" => "引用消息",
+        "chat_histroy" | "chat_history" => "聊天记录",
+        "contact" => "名片",
+        "location" => "位置",
+        "red_packet" => "红包",
+        "transfer" => "转账",
+        "video_channel" | "video_account" => "视频号",
+        "solitaire" => "接龙",
+        _ => "消息",
+    }
+}
+
+fn is_media_placeholder_body(body: &str, msg_type: Option<&str>, file_name: Option<&str>) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "[image]"
+            | "[图片]"
+            | "[video]"
+            | "[视频]"
+            | "[voice]"
+            | "[语音]"
+            | "[语音消息]"
+            | "[audio]"
+            | "[音频]"
+            | "[emoji]"
+            | "[sticker]"
+            | "[表情]"
+            | "[动画表情]"
+            | "[file]"
+            | "[文件]"
+            | "[消息]"
+    ) {
+        return true;
+    }
+    if let Some(t) = msg_type.map(str::trim).filter(|s| !s.is_empty())
+        && lower == format!("[{}]", t.to_ascii_lowercase())
+    {
+        return true;
+    }
+    if matches!(
+        msg_type
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "file" | "audio"
+    ) && let Some(name) = file_name.map(str::trim).filter(|s| !s.is_empty())
+        && trimmed == name
+    {
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_media_caption_html(
+    raw_body: &str,
+    msg_type: Option<&str>,
+    file_name: Option<&str>,
+    fallback_quote_html: Option<&str>,
+    identity: &str,
+    display_tpl: &str,
+    escaped_best: &str,
+    escaped_member: &str,
+    escaped_topic: &str,
+) -> Option<String> {
+    let clean_body = if is_media_placeholder_body(raw_body, msg_type, file_name) {
+        String::new()
+    } else {
+        bridge_core::escape_html(raw_body.trim())
+    };
+    let media_body_html = match (
+        fallback_quote_html.map(str::trim).filter(|s| !s.is_empty()),
+        clean_body.is_empty(),
+    ) {
+        (Some(q), false) => format!("{q}\n{clean_body}"),
+        (Some(q), true) => q.to_string(),
+        (None, false) => clean_body,
+        (None, true) => String::new(),
+    };
+    let id_trimmed = identity.trim();
+    if media_body_html.is_empty() {
+        (!id_trimmed.is_empty()).then(|| id_trimmed.to_string())
+    } else if id_trimmed.is_empty() {
+        Some(media_body_html)
+    } else {
+        Some(
+            display_tpl
+                .replace("#[identity]", id_trimmed)
+                .replace("#[br]", "\n")
+                .replace("#[body]", &media_body_html)
+                .replace("#[wechat_name]", escaped_best)
+                .replace("#[member_name]", escaped_member)
+                .replace("#[topic]", escaped_topic),
+        )
+    }
+}
+
+#[cfg(test)]
+mod media_caption_tests {
+    use super::{build_media_caption_html, localized_msg_type_label};
+
+    #[test]
+    fn empty_and_placeholder_media_bodies_omit_bracket_tags_in_tg_caption() {
+        let id = "<a href=\"https://wx.invalid\">Alice</a>";
+        let tpl = "#[identity]#[br]#[body]";
+        for (body, kind, fname) in [
+            ("", Some("image"), Some("pic.png")),
+            ("[image]", Some("image"), Some("pic.png")),
+            ("[图片]", Some("image"), Some("pic.png")),
+            ("", Some("video"), Some("clip.mp4")),
+            ("[video]", Some("video"), Some("clip.mp4")),
+            ("", Some("voice"), Some("voice.ogg")),
+            ("[emoji]", Some("emoji"), Some("meme.gif")),
+            ("report.pdf", Some("file"), Some("report.pdf")),
+        ] {
+            assert_eq!(
+                build_media_caption_html(body, kind, fname, None, id, tpl, "Alice", "Alice", ""),
+                Some(id.to_string()),
+                "body={body:?} kind={kind:?}"
+            );
+            assert_eq!(
+                build_media_caption_html(body, kind, fname, None, "", tpl, "Alice", "Alice", ""),
+                None,
+                "empty identity body={body:?} kind={kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_media_caption_and_quote_are_preserved() {
+        let id = "<a href=\"https://wx.invalid\">Alice</a>";
+        let tpl = "#[identity]#[br]#[body]";
+        assert_eq!(
+            build_media_caption_html(
+                "看下这张图",
+                Some("image"),
+                Some("pic.png"),
+                None,
+                id,
+                tpl,
+                "Alice",
+                "Alice",
+                ""
+            ),
+            Some(format!("{id}\n看下这张图"))
+        );
+        assert_eq!(
+            build_media_caption_html(
+                "",
+                Some("image"),
+                Some("pic.png"),
+                Some("<blockquote>Bob\n你好</blockquote>"),
+                id,
+                tpl,
+                "Alice",
+                "Alice",
+                ""
+            ),
+            Some(format!("{id}\n<blockquote>Bob\n你好</blockquote>"))
+        );
+        assert_eq!(localized_msg_type_label(Some("image")), "图片");
+        assert_eq!(localized_msg_type_label(Some("video")), "视频");
+        assert_eq!(localized_msg_type_label(Some("emoji")), "表情");
+        assert_eq!(localized_msg_type_label(None), "消息");
     }
 }
 
