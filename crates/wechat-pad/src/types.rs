@@ -221,6 +221,15 @@ impl SendReceipt {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResolvedWechatH5 {
+    pub original_url: String,
+    pub resolved_url: String,
+    pub headers: Vec<(String, String)>,
+    pub cookies: Vec<String>,
+    pub used_wechat_auth: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

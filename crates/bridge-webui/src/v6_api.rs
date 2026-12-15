@@ -2,7 +2,7 @@ use crate::{MaybePeerAddr, WebUiEvent, WebUiState, check_auth, internal_err};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{any, get, patch, post};
 use axum::{Json, Router};
 use bridge_core::InboxMessage;
 use bridge_storage::SendReservation;
@@ -14,6 +14,7 @@ mod auth;
 mod config;
 mod contacts;
 mod groups;
+pub(crate) mod h5_sandbox;
 mod media;
 mod message_actions;
 mod messages;
@@ -159,6 +160,15 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             get(handle_mcp_settings_get).patch(handle_mcp_settings_patch),
         )
         .route("/mcp/token", post(handle_mcp_token))
+        .route("/h5/resolve", post(h5_sandbox::handle_h5_resolve))
+        .route(
+            "/h5/s/{sid}/{scheme}/{authority}",
+            any(h5_sandbox::handle_h5_proxy_root),
+        )
+        .route(
+            "/h5/s/{sid}/{scheme}/{authority}/{*rest}",
+            any(h5_sandbox::handle_h5_proxy_path),
+        )
 }
 
 #[derive(Debug, Deserialize, Default)]

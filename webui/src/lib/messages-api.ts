@@ -11,6 +11,12 @@ export interface OfficialMenuButton {
   children?: OfficialMenuButton[]
 }
 export interface OfficialMenuResult {available: boolean; menu: {buttons: OfficialMenuButton[]} | null; reason?: 'notSynced' | 'notOfficial'}
+export interface H5ResolveResult {
+  originalUrl: string
+  resolvedUrl: string
+  usedWechatAuth: boolean
+  entryPath: string
+}
 
 export interface Contact {
   wxId: string
@@ -183,6 +189,12 @@ export const messagesApi = {
     request<ContactsPage>(`/api/contacts?${query({q, kind, offset})}${order === 'letter'?'&order=letter':''}`, token, {signal,cache:'no-store'}),
   officialMenu: (token: string, wxId: string, signal?: AbortSignal) =>
     request<OfficialMenuResult>(`/api/contacts/menu?${query({wxId})}`, token, {signal}),
+  resolveH5: (token: string, url: string, wxId?: string, signal?: AbortSignal) =>
+    request<H5ResolveResult>('/api/h5/resolve', token, {
+      method: 'POST',
+      body: JSON.stringify({url, ...(wxId ? {wxId} : {})}),
+      signal,
+    }),
   history: (token: string, wxId: string, q = '', before = 0, signal?: AbortSignal) =>
     request<HistoryPage>(`/api/messages?${query({wxId, q, before})}`, token, {signal}),
   updates: (token: string, wxId: string, ids: number[], signal?: AbortSignal, q = '') => {
@@ -522,6 +534,9 @@ const errors: Record<string, string> = {
   aiResponseTooLarge: 'AI 返回内容过长，请缩小上下文后重试。',
   aiInvalidResponse: 'AI 返回格式异常，请稍后重试。',
   qrcodeUnavailable: '获取微信二维码名片失败，请稍后重试。',
+  invalidUrl: '网页链接格式无效。',
+  blockedTargetUrl: '不支持访问内网或受限地址。',
+  blockedResolvedUrl: '目标跳转地址受限，请直接复制链接打开。',
   invalidSolitaire: '用法：/solitaire 标题 | 首条内容 [| 尾注]',
   solitaireRejected: '微信拒绝了本次接龙请求，请检查内容后重试。',
   invalidLocation: '坐标无效，请使用：/location 纬度 经度 [名称] [地址]',

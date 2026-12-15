@@ -306,6 +306,8 @@ pub struct WebUiState {
     pub(crate) emoji_probe: tokio::sync::Mutex<Option<(i64, Option<bool>)>>,
     pub(crate) thumbnail_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) revoke_in_flight: tokio::sync::Mutex<std::collections::HashSet<i64>>,
+    pub(crate) h5_sessions:
+        std::sync::RwLock<HashMap<String, Arc<v6_api::h5_sandbox::H5SandboxSession>>>,
 }
 
 impl WebUiState {
@@ -373,6 +375,7 @@ impl WebUiState {
             emoji_probe: tokio::sync::Mutex::new(None),
             thumbnail_locks: tokio::sync::Mutex::new(HashMap::new()),
             revoke_in_flight: tokio::sync::Mutex::new(std::collections::HashSet::new()),
+            h5_sessions: std::sync::RwLock::new(HashMap::new()),
         })
     }
 

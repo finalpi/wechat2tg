@@ -1,4 +1,5 @@
 use super::*;
+use crate::ResolvedWechatH5;
 use quick_xml::{Reader, events::Event};
 
 fn string_value(v: &Value) -> &str {
@@ -160,6 +161,179 @@ impl WechatPadClient {
             bail!("微信未确认关注成功，请先在微信中核对");
         }
         Ok(())
+    }
+
+    /// Resolves a WeChat H5 / Official Account OAuth / MP link using the active Pad session
+    /// (`GetA8Key` -> `OauthAuthorize` -> `MpGetA8Key`), returning the signed redirect/full URL
+    /// and any WeChat session headers/cookies. Gracefully falls back to `raw_url` when no
+    /// ticket exchange applies so the caller can still open it in the MicroMessenger H5 sandbox.
+    pub async fn resolve_wechat_h5_url(
+        &self,
+        account: &str,
+        raw_url: &str,
+    ) -> Result<ResolvedWechatH5> {
+        let trimmed = raw_url.trim();
+        let parsed = reqwest::Url::parse(trimmed)?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            bail!("仅支持 HTTP/HTTPS 网页链接");
+        }
+
+        let mut out = ResolvedWechatH5 {
+            original_url: trimmed.to_string(),
+            resolved_url: trimmed.to_string(),
+            headers: Vec::new(),
+            cookies: Vec::new(),
+            used_wechat_auth: false,
+        };
+        if account.trim().is_empty() {
+            return Ok(out);
+        }
+
+        let mut oauth_appid = String::new();
+        let mut orig_state: Option<String> = None;
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("appid") && oauth_appid.is_empty() {
+                oauth_appid = v.trim().to_string();
+            } else if k == "state" && orig_state.is_none() {
+                orig_state = Some(v.into_owned());
+            }
+        }
+        let is_oauth_authorize = |u: &str| {
+            u.to_ascii_lowercase()
+                .contains("open.weixin.qq.com/connect/oauth2/authorize")
+        };
+
+        let extract_a8_meta = |data: &Value, out: &mut ResolvedWechatH5| {
+            if let Some(arr) = data
+                .get("HttpHeader")
+                .or_else(|| data.get("httpHeader"))
+                .and_then(Value::as_array)
+            {
+                for row in arr {
+                    let k = string_value(&row["Key"]);
+                    let v = string_value(&row["Value"]);
+                    if !k.is_empty() && !v.is_empty() {
+                        if k.eq_ignore_ascii_case("cookie") {
+                            out.cookies.push(v.to_string());
+                        } else {
+                            out.headers.push((k.to_string(), v.to_string()));
+                        }
+                    }
+                }
+            }
+            let raw_cookie = string_value(&data["Cookie"]);
+            if !raw_cookie.is_empty() {
+                out.cookies.push(raw_cookie.to_string());
+            }
+        };
+
+        // 1. Primary CGI 233 GetA8Key ticket / silent redirect resolution
+        if let Ok(data) = self
+            .friend_api(
+                "/Tools/GetA8Key",
+                json!({
+                    "Wxid": account,
+                    "OpCode": 2,
+                    "Scene": 4,
+                    "CodeType": 19,
+                    "CodeVersion": 1,
+                    "ReqUrl": trimmed,
+                    "NetType": "WIFI",
+                }),
+            )
+            .await
+        {
+            extract_a8_meta(&data, &mut out);
+            let full = string_value(&data["FullURL"]);
+            if !full.is_empty()
+                && reqwest::Url::parse(full)
+                    .is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+                && !is_oauth_authorize(full)
+            {
+                out.resolved_url = full.to_string();
+                out.used_wechat_auth = full != trimmed || !out.cookies.is_empty() || !out.headers.is_empty();
+            }
+        }
+
+        // 2. Explicit CGI 1254 OauthAuthorize (`snsapi_base`) when still on connect/oauth2/authorize
+        if is_oauth_authorize(&out.resolved_url)
+            && oauth_appid.starts_with("wx")
+            && oauth_appid.len() >= 10
+            && let Ok(data) = self
+                .friend_api(
+                    "/OfficialAccounts/OauthAuthorize",
+                    json!({
+                        "Wxid": account,
+                        "Url": trimmed,
+                        "Appid": oauth_appid,
+                    }),
+                )
+                .await
+        {
+            let redir = [
+                "RedirectUrl",
+                "redirect_url",
+                "RedirectURL",
+                "FullURL",
+                "full_url",
+            ]
+            .into_iter()
+            .map(|k| string_value(&data[k]))
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+            if !redir.is_empty()
+                && !is_oauth_authorize(redir)
+                && let Ok(mut u) = reqwest::Url::parse(redir)
+                && matches!(u.scheme(), "http" | "https")
+            {
+                // Preserve merchant's original `state` query param if server wrapper substituted `123`.
+                if let Some(ref wanted_state) = orig_state {
+                    let pairs: Vec<(String, String)> = u
+                        .query_pairs()
+                        .map(|(k, v)| {
+                            if k == "state" && v == "123" && wanted_state != "123" {
+                                (k.into_owned(), wanted_state.clone())
+                            } else {
+                                (k.into_owned(), v.into_owned())
+                            }
+                        })
+                        .collect();
+                    if !pairs.is_empty() {
+                        u.query_pairs_mut().clear().extend_pairs(pairs);
+                    }
+                }
+                out.resolved_url = u.to_string();
+                out.used_wechat_auth = true;
+            }
+        }
+
+        // 3. MP article / homepage A8Key fallback (`mp.weixin.qq.com`)
+        if !out.used_wechat_auth
+            && parsed
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("mp.weixin.qq.com"))
+            && let Ok(data) = self
+                .friend_api(
+                    "/OfficialAccounts/MpGetA8Key",
+                    json!({
+                        "Wxid": account,
+                        "Url": trimmed,
+                    }),
+                )
+                .await
+        {
+            extract_a8_meta(&data, &mut out);
+            let full = string_value(&data["FullURL"]);
+            if !full.is_empty()
+                && reqwest::Url::parse(full)
+                    .is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+            {
+                out.resolved_url = full.to_string();
+                out.used_wechat_auth = true;
+            }
+        }
+
+        Ok(out)
     }
 
     pub async fn moments_for_contact(
