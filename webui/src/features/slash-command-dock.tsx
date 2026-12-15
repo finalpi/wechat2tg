@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  FileText,
   HelpCircle,
   QrCode,
   RefreshCw,
@@ -20,16 +21,20 @@ import {Badge} from '@/components/ui/badge'
 import {Input} from '@/components/ui/input'
 import {Spinner} from '@/components/ui/spinner'
 import {SLASH_COMMANDS, type SlashCommandSpec} from '@/lib/slash-commands'
-import type {AiStatusResult, TelegramAuthStatus, WechatAuthStatus} from '@/lib/messages-api'
+import type {AiStatusResult, ChatMessage, TelegramAuthStatus, WechatAuthStatus} from '@/lib/messages-api'
 import {cn} from '@/lib/utils'
+
+export type AiRunMode = 'auto' | 'reply' | 'analyze'
 
 export type SlashDockState =
   | {
       kind: 'ai-reply'
       command: string
       loading: boolean
+      mode: 'reply' | 'analyze'
       prompt: string
       limit?: number
+      focusMessage?: ChatMessage | null
       suggestions: string[]
       rawText: string
       model?: string
@@ -71,6 +76,29 @@ export type SlashDockState =
       detail?: string
     }
 
+const AI_PRESETS: {label: string; prompt: string; mode: AiRunMode}[] = [
+  {label: '回复建议', prompt: '', mode: 'reply'},
+  {label: '总结聊天', prompt: '请简明总结这段聊天记录的核心结论和待办事项', mode: 'analyze'},
+  {label: '分析图/文档', prompt: '请分析聊天中的图片或文档内容，提炼关键信息', mode: 'analyze'},
+  {label: '委婉拒绝', prompt: '委婉礼貌地拒绝，不伤和气', mode: 'reply'},
+  {label: '翻译', prompt: '请将最近关键消息翻译成自然通顺的中文（若是中文则翻译成英文）', mode: 'analyze'},
+]
+
+function describeFocusMessage(msg: ChatMessage): string {
+  const who = msg.direction === 'outgoing' ? '我' : (msg.senderDisplayName || msg.senderName || '对方')
+  const body = msg.body?.trim()
+  const typeLabel: Record<string, string> = {
+    image: '[图片]',
+    file: msg.details?.title ? `[文件: ${msg.details.title}]` : '[文件]',
+    voice: '[语音]',
+    video: '[视频]',
+    link: msg.details?.title ? `[链接: ${msg.details.title}]` : '[链接]',
+    chat_histroy: '[合并转发记录]',
+  }
+  const snippet = body || typeLabel[msg.type] || `[${msg.type}]`
+  return `${who}：${snippet}`
+}
+
 export function SlashCommandDock({
   state,
   isGroup,
@@ -88,7 +116,7 @@ export function SlashCommandDock({
   onClose: () => void
   onFillInput: (text: string) => void
   onDirectSend: (text: string) => void
-  onRunAi: (prompt: string, limit?: number) => void
+  onRunAi: (prompt: string, limit?: number, options?: {mode?: AiRunMode; focusMessage?: ChatMessage | null}) => void
   onRunCommandSpec: (spec: SlashCommandSpec) => void
   onOpenSettings?: () => void
 }) {
@@ -159,7 +187,7 @@ export function SlashCommandDock({
                   <button
                     key={n}
                     type="button"
-                    onClick={() => onRunAi(state.prompt, n)}
+                    onClick={() => onRunAi(state.prompt, n, {mode: state.mode, focusMessage: state.focusMessage})}
                     className={cn(
                       'rounded-md px-1.5 py-0.5 text-[10px] tabular-nums transition-colors',
                       (state.limit || state.contextLimit) === n
@@ -177,9 +205,9 @@ export function SlashCommandDock({
                 variant="ghost"
                 size="icon"
                 className="size-6 rounded-lg"
-                title="换一批建议"
-                aria-label="重新生成 AI 建议"
-                onClick={() => onRunAi(state.prompt, state.limit)}
+                title="重新生成"
+                aria-label="重新生成 AI 结果"
+                onClick={() => onRunAi(state.prompt, state.limit, {mode: state.mode, focusMessage: state.focusMessage})}
               >
                 <RefreshCw className="size-3.5" />
               </Button>
@@ -199,13 +227,54 @@ export function SlashCommandDock({
       </div>
 
       {/* Body */}
-      <div className="wx-scroll max-h-72 overflow-y-auto p-3">
+      <div className="wx-scroll max-h-80 overflow-y-auto p-3">
         {state.kind === 'ai-reply' && (
           <div className="flex flex-col gap-2.5">
+            {/* Quick presets + optional focused message pill */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {AI_PRESETS.map(preset => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  disabled={state.loading}
+                  onClick={() => onRunAi(preset.prompt, state.limit, {mode: preset.mode, focusMessage: state.focusMessage})}
+                  className={cn(
+                    'rounded-lg border px-2 py-0.5 text-[11px] transition-colors disabled:opacity-50',
+                    state.prompt === preset.prompt && state.mode === preset.mode
+                      ? 'border-primary/40 bg-primary/15 font-medium text-primary'
+                      : 'border-border/75 bg-background/60 text-muted-foreground hover:border-primary/30 hover:text-foreground',
+                  )}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            {state.focusMessage && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/8 px-2.5 py-1.5 text-xs">
+                <span className="inline-flex min-w-0 items-center gap-1.5 text-foreground/90">
+                  <FileText className="size-3.5 shrink-0 text-primary" />
+                  <span className="truncate">重点消息：{describeFocusMessage(state.focusMessage)}</span>
+                </span>
+                <button
+                  type="button"
+                  disabled={state.loading}
+                  onClick={() => onRunAi(state.prompt, state.limit, {mode: state.mode, focusMessage: null})}
+                  className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-background/70 hover:text-foreground"
+                >
+                  取消锁定
+                </button>
+              </div>
+            )}
+
             {state.loading ? (
               <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
                 <Spinner className="size-4" />
-                <span>正在结合最近聊天记录生成回复建议…</span>
+                <span>
+                  {state.mode === 'analyze'
+                    ? '正在读取聊天上下文、图片与文档进行分析…'
+                    : '正在结合聊天风格生成 3 条自然回复建议…'}
+                </span>
               </div>
             ) : state.error ? (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2.5 text-xs text-destructive">
@@ -216,6 +285,54 @@ export function SlashCommandDock({
                   </Button>
                 )}
               </div>
+            ) : state.mode === 'analyze' ? (
+              <>
+                <div className="flex flex-col gap-2 rounded-xl border border-border/75 bg-background/75 p-3">
+                  <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-foreground">
+                    {state.rawText || state.suggestions.join('\n') || 'AI 未返回文本内容。'}
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/60 pt-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 gap-1 rounded-lg px-2 text-xs text-muted-foreground hover:text-foreground"
+                      onClick={() => copyText(state.rawText || state.suggestions.join('\n'), -1)}
+                    >
+                      {copiedIdx === -1 ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
+                      {copiedIdx === -1 ? '已复制' : '复制全文'}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 gap-1 rounded-lg px-2.5 text-xs"
+                      onClick={() => onFillInput(state.rawText || state.suggestions.join('\n'))}
+                    >
+                      填入输入框
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Follow-up question / refinement bar */}
+                <form
+                  className="flex items-center gap-1.5 pt-0.5"
+                  onSubmit={e => {
+                    e.preventDefault()
+                    onRunAi(refineInput.trim(), state.limit, {mode: 'auto', focusMessage: state.focusMessage})
+                  }}
+                >
+                  <Input
+                    value={refineInput}
+                    onChange={e => setRefineInput(e.target.value)}
+                    placeholder="继续追问或换个要求（如：提取待办、帮我草拟回复）…"
+                    className="h-8 flex-1 rounded-xl bg-background/70 text-xs"
+                  />
+                  <Button type="submit" size="sm" variant="outline" className="h-8 shrink-0 rounded-xl px-2.5 text-xs">
+                    <Sparkles className="size-3.5" /> 提问
+                  </Button>
+                </form>
+              </>
             ) : (
               <>
                 <div className="flex flex-col gap-1.5">
@@ -265,13 +382,13 @@ export function SlashCommandDock({
                   className="flex items-center gap-1.5 pt-0.5"
                   onSubmit={e => {
                     e.preventDefault()
-                    onRunAi(refineInput.trim(), state.limit)
+                    onRunAi(refineInput.trim(), state.limit, {mode: 'auto', focusMessage: state.focusMessage})
                   }}
                 >
                   <Input
                     value={refineInput}
                     onChange={e => setRefineInput(e.target.value)}
-                    placeholder="补充要求（如：委婉拒绝、更正式、用英语、总结要点）…"
+                    placeholder="补充要求（如：委婉拒绝、更正式、总结文档、分析截图）…"
                     className="h-8 flex-1 rounded-xl bg-background/70 text-xs"
                   />
                   <Button type="submit" size="sm" variant="outline" className="h-8 shrink-0 rounded-xl px-2.5 text-xs">

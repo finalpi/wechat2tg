@@ -23,7 +23,7 @@ import {ContactAvatar} from './message-content'
 import {EmojiPicker} from './emoji-picker'
 import {MessageEditor, type MessageEditorHandle} from './message-editor'
 import {MomentsDialog} from './moments-dialog'
-import {SlashCommandDock, type SlashDockState} from './slash-command-dock'
+import {SlashCommandDock, type AiRunMode, type SlashDockState} from './slash-command-dock'
 import {composerMentions, editMentions, insertMention, mentionQuery, replaceMentionRange, type InlineMention, type MentionQuery} from '@/lib/composer-mentions'
 
 const MAX_FILES_PER_BATCH = 9
@@ -75,8 +75,8 @@ export interface ComposerDraft {
   error?: string
 }
 
-export function MessageComposer({token, contact, online, quote, draft, droppedBatch, onClearQuote, onSent, onAuthError, onOpenInfo, onOpenSettings, onContactRenamed, offlineReason}: {
-  token: string; contact: Contact; online: boolean; quote: ChatMessage | null; draft: ComposerDraft; droppedBatch?: {id: number; files: File[]} | null; offlineReason?:string
+export function MessageComposer({token, contact, online, quote, draft, droppedBatch, focusAiRequest, onClearQuote, onSent, onAuthError, onOpenInfo, onOpenSettings, onContactRenamed, offlineReason}: {
+  token: string; contact: Contact; online: boolean; quote: ChatMessage | null; draft: ComposerDraft; droppedBatch?: {id: number; files: File[]} | null; focusAiRequest?: {id: number; message: ChatMessage} | null; offlineReason?:string
   onClearQuote: () => void; onSent: (row: ChatMessage) => void; onAuthError: (error: unknown) => void
   onOpenInfo?: () => void; onOpenSettings?: () => void; onContactRenamed?: (wxId: string, newName: string) => void
 }) {
@@ -245,10 +245,21 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     setSlashDock(null)
   }, [])
 
-  const runAiReply = useCallback(async (prompt: string, limit?: number) => {
+  const runAiReply = useCallback(async (
+    prompt: string,
+    limit?: number,
+    options?: {mode?: AiRunMode; focusMessage?: ChatMessage | null},
+  ) => {
     slashAbortRef.current?.abort()
     const controller = new AbortController()
     slashAbortRef.current = controller
+    const requestedMode = options?.mode ?? 'auto'
+    const focusMessage = options?.focusMessage ?? null
+    const guessedMode: 'reply' | 'analyze' = requestedMode === 'analyze'
+      ? 'analyze'
+      : requestedMode === 'reply'
+        ? 'reply'
+        : (/总结|概括|提炼|分析|翻译|解释|图里|截图|文档|文件|什么意思|帮我看|summar|explain|translat|analy/i.test(prompt) ? 'analyze' : 'reply')
     const label = [
       '/ai',
       limit ? `-n ${limit}` : '',
@@ -258,14 +269,20 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       kind: 'ai-reply',
       command: label,
       loading: true,
+      mode: guessedMode,
       prompt: prompt.trim(),
       limit,
+      focusMessage,
       suggestions: [],
       rawText: '',
     })
     try {
-      const res = await messagesApi.aiReply(token, contact.wxId, prompt.trim(), limit, controller.signal)
+      const res = await messagesApi.aiReply(token, contact.wxId, prompt.trim(), limit, controller.signal, {
+        mode: requestedMode,
+        focusMessageId: focusMessage?.id,
+      })
       if (!mounted.current || controller.signal.aborted) return
+      const resolvedMode: 'reply' | 'analyze' = res.mode === 'analyze' ? 'analyze' : 'reply'
       const list = (res.suggestions && res.suggestions.length ? res.suggestions : (res.suggestion ? [res.suggestion] : []))
         .map(s => s.trim())
         .filter(Boolean)
@@ -273,8 +290,10 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         kind: 'ai-reply',
         command: label,
         loading: false,
+        mode: resolvedMode,
         prompt: prompt.trim(),
         limit,
+        focusMessage,
         suggestions: list,
         rawText: res.suggestion || '',
         model: res.model,
@@ -293,8 +312,10 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         kind: 'ai-reply',
         command: label,
         loading: false,
+        mode: guessedMode,
         prompt: prompt.trim(),
         limit,
+        focusMessage,
         suggestions: [],
         rawText: '',
         error: messageError(e),
@@ -304,6 +325,25 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       if (slashAbortRef.current === controller) slashAbortRef.current = null
     }
   }, [token, contact.wxId, onAuthError])
+
+  const lastFocusAiId = useRef(0)
+  useEffect(() => {
+    if (!focusAiRequest || focusAiRequest.id === lastFocusAiId.current) return
+    lastFocusAiId.current = focusAiRequest.id
+    const target = focusAiRequest.message
+    const isRichOrMedia = ['image', 'file', 'link', 'official_account', 'article', 'chat_histroy', 'video_account', 'video_channel'].includes(target.type)
+    const defaultPrompt = target.type === 'image'
+      ? '请结合上下文分析这张图片的内容并提炼重点'
+      : target.type === 'file'
+        ? '请总结这份文档的核心内容与要点'
+        : isRichOrMedia
+          ? '请结合上下文简明概括这条消息的核心内容'
+          : '请针对这条重点消息，结合上下文给出 3 条自然可直接发送的回复建议'
+    void runAiReply(defaultPrompt, undefined, {
+      mode: isRichOrMedia ? 'analyze' : 'reply',
+      focusMessage: target,
+    })
+  }, [focusAiRequest, runAiReply])
 
   const executeSlashCommand = useCallback(async (parsed: ParsedSlashCommand) => {
     const {spec, arg} = parsed
@@ -819,7 +859,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           })
         }}
         onDirectSend={text => void sendDirectText(text)}
-        onRunAi={(prompt, limit) => void runAiReply(prompt, limit)}
+        onRunAi={(prompt, limit, opts) => void runAiReply(prompt, limit, opts)}
         onRunCommandSpec={chooseSlashCommand}
         onOpenSettings={onOpenSettings}
       />

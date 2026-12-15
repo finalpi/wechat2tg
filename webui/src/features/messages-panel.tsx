@@ -1,6 +1,6 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {AlertCircle, ArrowDown, ArrowLeft, Command, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRight, Users, Settings, Sun, Moon, LogOut, QrCode, Send, Upload} from 'lucide-react'
+import {AlertCircle, ArrowDown, ArrowLeft, Command, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRight, Users, Settings, Sun, Moon, LogOut, QrCode, Send, Sparkles, Upload} from 'lucide-react'
 import {AccountConnectDialog} from './account-connect-dialog'
 import {NotificationSettingsDialog} from './notification-settings'
 import {ChatInfoDialog, CreateGroupDialog} from './chat-management-dialogs'
@@ -51,6 +51,7 @@ const StableMessageComposer = memo(MessageComposer, (prev, next) =>
   && prev.quote === next.quote
   && prev.draft === next.draft
   && prev.droppedBatch === next.droppedBatch
+  && prev.focusAiRequest === next.focusAiRequest
   && prev.onClearQuote === next.onClearQuote
   && prev.onSent === next.onSent
   && prev.onAuthError === next.onAuthError
@@ -409,8 +410,14 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
   const messageGroups = useMemo(()=>groupChatMessages(rows,publication,contact.kind==='group'),[rows,publication,contact.kind])
   const dragDepth = useRef(0)
   const dropSeq = useRef(0)
+  const focusAiSeq = useRef(0)
   const [draggingFiles, setDraggingFiles] = useState(false)
   const [droppedBatch, setDroppedBatch] = useState<{id: number; files: File[]} | null>(null)
+  const [focusAiRequest, setFocusAiRequest] = useState<{id: number; message: ChatMessage} | null>(null)
+  const askAiAboutMessage = useCallback((row: ChatMessage) => {
+    focusAiSeq.current += 1
+    setFocusAiRequest({id: focusAiSeq.current, message: row})
+  }, [])
   const hasDraggedFiles = (e: React.DragEvent) => Array.from(e.dataTransfer?.types || []).includes('Files')
 
   return <section
@@ -567,6 +574,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                     <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">{revokeLabels[row.revokeStatus!]}</Badge>
                   )}
                   <MessageActions>
+                    {!revoked && <Button variant="ghost" size="icon" className="size-6 rounded-lg text-muted-foreground hover:bg-primary/12 hover:text-primary" aria-label="问 AI" title="针对这条消息问 AI（看图/读文档/起草回复）" onClick={() => askAiAboutMessage(row)}><Sparkles className="size-3.5" /></Button>}
                     {canQuote && <Button variant="ghost" size="icon" className="size-6 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="引用回复" title="引用回复" onClick={() => setQuote(row)}><Reply className="size-3.5" /></Button>}
                     {canRevoke && <Button variant="ghost" size="icon" className="size-6 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="撤回" title="撤回" disabled={busyIds.has(row.id)} onClick={() => action(row, 'revoke')}><Undo2 className="size-3.5" /></Button>}
                     {canSync && <Button variant="ghost" size="icon" className="size-6 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground" aria-label="同步 Telegram" title="同步到 Telegram" disabled={busyIds.has(row.id)} onClick={() => action(row, 'sync')}><RefreshCw className="size-3.5" /></Button>}
@@ -594,6 +602,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                       {Boolean(row.telegramTracked) && ['failed','unknown'].includes(row.telegramStatus) && <span className="text-destructive">{syncLabels[row.telegramStatus]}</span>}
                       <MessageActions>
                       {Boolean(row.telegramTracked) && syncLabels[row.telegramStatus] && !['failed','unknown'].includes(row.telegramStatus) && <span>{syncLabels[row.telegramStatus]}</span>}
+                      {!revoked && <Button variant="ghost" size="icon" className="size-6" aria-label="问 AI" title="针对这条消息问 AI" onClick={() => askAiAboutMessage(row)}><Sparkles className="size-3.5" /></Button>}
                       {canQuote && <Button variant="ghost" size="icon" className="size-6" aria-label="引用回复" onClick={() => setQuote(row)}><Reply /></Button>}
                       {canSync && <Button variant="ghost" size="sm" disabled={busyIds.has(row.id)} onClick={() => action(row, 'sync')}><RefreshCw /> 同步 Telegram</Button>}
                       </MessageActions>
@@ -625,6 +634,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
       offlineReason={networkOnline?undefined:'网络已断开，草稿已保留；恢复后请手动发送。'}
       draft={draft}
       droppedBatch={droppedBatch}
+      focusAiRequest={focusAiRequest}
       quote={quote}
       onClearQuote={clearQuote}
       onSent={sent}

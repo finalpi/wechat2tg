@@ -490,40 +490,6 @@ pub(super) fn is_new_friend_added_notice(text: &str) -> bool {
         || (lower.contains("accepted your friend request") && lower.contains("chat"))
 }
 
-pub(super) fn clean_ai_suggestion(line: &str) -> String {
-    let mut s = line.trim();
-    // Strip leading markdown bullets or numbered list markers (`1. `, `1) `, `- `, `• `)
-    if let Some(rest) = s
-        .strip_prefix("- ")
-        .or_else(|| s.strip_prefix("• "))
-        .or_else(|| s.strip_prefix("* "))
-    {
-        s = rest.trim();
-    } else {
-        let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
-        if digits > 0 && digits <= 2 {
-            let after = &s[digits..];
-            if let Some(rest) = after
-                .strip_prefix(". ")
-                .or_else(|| after.strip_prefix("、"))
-                .or_else(|| after.strip_prefix(") "))
-                .or_else(|| after.strip_prefix("）"))
-                .or_else(|| after.strip_prefix('.'))
-            {
-                s = rest.trim();
-            }
-        }
-    }
-    // Strip surrounding matching quotes
-    for (open, close) in [('"', '"'), ('“', '”'), ('「', '」'), ('\'', '\'')] {
-        if let Some(inner) = s.strip_prefix(open).and_then(|x| x.strip_suffix(close)) {
-            s = inner.trim();
-            break;
-        }
-    }
-    s.to_string()
-}
-
 pub(crate) fn is_likely_raw_wxid(s: &str) -> bool {
     let t = s.trim();
     !t.is_empty()

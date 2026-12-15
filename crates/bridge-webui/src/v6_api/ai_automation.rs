@@ -8,43 +8,15 @@ pub(super) struct AiReplyRequest {
     prompt: String,
     #[serde(default)]
     limit: Option<i32>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default, rename = "focusMessageId", alias = "focus_message_id")]
+    focus_message_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct AiContextBody {
     limit: i32,
-}
-
-fn clean_ai_suggestion(line: &str) -> String {
-    let mut s = line.trim();
-    if let Some(rest) = s
-        .strip_prefix("- ")
-        .or_else(|| s.strip_prefix("• "))
-        .or_else(|| s.strip_prefix("* "))
-    {
-        s = rest.trim();
-    } else {
-        let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if digits > 0 && digits <= 2 {
-            let after = &s[digits..];
-            if let Some(rest) = after
-                .strip_prefix(". ")
-                .or_else(|| after.strip_prefix("、"))
-                .or_else(|| after.strip_prefix(") "))
-                .or_else(|| after.strip_prefix("）"))
-                .or_else(|| after.strip_prefix('.'))
-            {
-                s = rest.trim();
-            }
-        }
-    }
-    for (open, close) in [('"', '"'), ('\'', '\''), ('“', '”'), ('「', '」')] {
-        if let Some(inner) = s.strip_prefix(open).and_then(|v| v.strip_suffix(close)) {
-            s = inner.trim();
-            break;
-        }
-    }
-    s.to_string()
 }
 
 async fn effective_ai_context_limit(state: &WebUiState) -> i32 {
@@ -295,6 +267,15 @@ pub(super) async fn handle_ai_reply(
         .unwrap_or(default_limit)
         .clamp(1, 200);
     let supports_vision = model_supports_vision(&api_url, &effective_model);
+    let task_mode = match req.mode.as_deref().map(str::trim) {
+        Some("reply") => AiTaskMode::Reply,
+        Some("analyze" | "summary") => AiTaskMode::Analyze,
+        _ => infer_ai_task_mode(&req.prompt),
+    };
+    let custom_sys = crate::v6_setting(state.store.as_ref(), "AI_SYSTEM_PROMPT")
+        .await
+        .ok()
+        .flatten();
     let ctx = build_chat_ai_context(
         state.store.as_ref(),
         state.wx.as_ref(),
@@ -302,51 +283,41 @@ pub(super) async fn handle_ai_reply(
         limit,
         supports_vision,
         false,
+        req.focus_message_id,
     )
     .await;
 
-    let extra = req.prompt.trim();
-    let media_hint = if !ctx.image_data_urls.is_empty() {
-        "（聊天记录中的 [图片 #N] 已按顺序附带真实图片，请结合图片和文档内容理解语境。）"
-    } else if ctx.doc_count > 0 {
-        "（聊天记录中已附带文本/Markdown 文档内容，请结合文档内容理解语境。）"
-    } else {
-        ""
-    };
-    let user_msg = if !ctx.history_text.is_empty() && extra.is_empty() {
-        format!(
-            "以下是最近的微信聊天记录{media_hint}，请模仿「我」的语气给出 3 条自然、简短可直接发送的回复建议，每条单独一行，不要带编号或引号：\n\n{}",
-            ctx.history_text
-        )
-    } else if !ctx.history_text.is_empty() {
-        format!(
-            "{extra}\n\n以下是最近聊天记录{media_hint}，请给出 3 条可直接发送的回复建议（如果用户要求总结、翻译或分析图片/文档，直接给出清晰简明的结果），每条单独一行，不要带编号或引号：\n{}",
-            ctx.history_text
-        )
-    } else if !extra.is_empty() {
-        extra.to_string()
-    } else {
-        "当前暂无聊天记录，请给出 3 条简洁自然的中文开场问候语，每条单独一行，不要带编号或引号。"
-            .to_string()
-    };
+    let (sys_prompt, user_msg) = build_ai_prompts(
+        task_mode,
+        &ctx,
+        &req.prompt,
+        custom_sys.as_deref(),
+        false,
+    );
 
     match call_ai_chat_completion(
         &api_url,
         &api_key,
         &effective_model,
-        "你是一个简洁、自然的中文聊天回复助手，请尽量贴合聊天记录中「我」的说话风格。",
+        &sys_prompt,
         &user_msg,
         &ctx.image_data_urls,
+        task_mode.max_tokens(),
     )
     .await
     {
         Ok((suggestion, vision_used)) => {
-            let suggestions: Vec<String> = suggestion
-                .lines()
-                .map(clean_ai_suggestion)
-                .filter(|l| !l.is_empty())
-                .take(6)
-                .collect();
+            let suggestions = match task_mode {
+                AiTaskMode::Reply => extract_reply_suggestions(&suggestion),
+                AiTaskMode::Analyze => {
+                    let trimmed = suggestion.trim();
+                    if trimmed.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![trimmed.to_string()]
+                    }
+                }
+            };
             let image_count = if vision_used {
                 ctx.image_data_urls.len()
             } else {
@@ -354,6 +325,7 @@ pub(super) async fn handle_ai_reply(
             };
             Json(json!({
                 "ok": true,
+                "mode": task_mode.as_str(),
                 "suggestion": suggestion,
                 "suggestions": suggestions,
                 "model": effective_model,

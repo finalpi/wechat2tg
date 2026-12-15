@@ -1309,6 +1309,12 @@ impl Bridge {
                     .into()
                 } else {
                     let supports_vision = bridge_webui::model_supports_vision(&api_url, &model);
+                    let task_mode = bridge_webui::infer_ai_task_mode(&arg);
+                    let custom_sys =
+                        bridge_webui::v6_setting(self.store.as_ref(), "AI_SYSTEM_PROMPT")
+                            .await
+                            .ok()
+                            .flatten();
                     let ctx = if let Ok(Some(b)) = self
                         .store
                         .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
@@ -1321,61 +1327,31 @@ impl Bridge {
                             limit as i32,
                             supports_vision,
                             en,
+                            None,
                         )
                         .await
                     } else {
                         bridge_webui::AiChatContext::default()
                     };
-                    let history = ctx.history_text;
-                    let media_hint = if !ctx.image_data_urls.is_empty() {
-                        if en {
-                            " (Images marked [Image #N] are attached in order; read attached images and documents as well.)"
-                        } else {
-                            "（聊天记录中的 [图片 #N] 已按顺序附带真实图片，请结合图片和文档内容理解语境。）"
-                        }
-                    } else if ctx.doc_count > 0 {
-                        if en {
-                            " (Readable text/Markdown document contents are embedded inline.)"
-                        } else {
-                            "（聊天记录中已附带文本/Markdown 文档内容，请结合文档内容理解语境。）"
-                        }
-                    } else {
-                        ""
-                    };
-                    let sys_prompt = if en {
-                        "You are a concise, natural chat reply assistant. Match the style of 'Me' in the chat history."
-                    } else {
-                        "你是一个简洁、自然的中文聊天回复助手，请尽量贴合聊天记录中「我」的说话风格。"
-                    };
-                    let user_prompt = if !history.is_empty() && arg.is_empty() {
-                        if en {
-                            format!(
-                                "Based on the recent chat history below{media_hint}, give 3 short, natural replies I can send directly, one per line without numbering or quotes:\n\n{history}"
-                            )
-                        } else {
-                            format!(
-                                "以下是最近的微信聊天记录{media_hint}，请模仿「我」的语气给出 3 条自然、简短可直接发送的回复建议，每条单独一行，不要带编号或引号：\n\n{history}"
-                            )
-                        }
-                    } else if !history.is_empty() {
-                        if en {
-                            format!(
-                                "{arg}\n\nBased on the recent chat history below{media_hint}, give 3 replies I can send directly, one per line without numbering or quotes:\n{history}"
-                            )
-                        } else {
-                            format!(
-                                "{arg}\n\n以下是最近聊天记录{media_hint}，请给出 3 条可直接发送的回复建议，每条单独一行，不要带编号或引号：\n{history}"
-                            )
-                        }
-                    } else {
-                        arg.to_string()
-                    };
+                    let (sys_prompt, user_prompt) = bridge_webui::build_ai_prompts(
+                        task_mode,
+                        &ctx,
+                        &arg,
+                        custom_sys.as_deref(),
+                        en,
+                    );
                     let placeholder = self
                         .tg
                         .send_message(
                             msg.chat.id,
                             if en {
-                                "Generating reply suggestions..."
+                                if task_mode == bridge_webui::AiTaskMode::Analyze {
+                                    "Analyzing conversation..."
+                                } else {
+                                    "Generating reply suggestions..."
+                                }
+                            } else if task_mode == bridge_webui::AiTaskMode::Analyze {
+                                "正在分析聊天内容..."
                             } else {
                                 "正在生成回复建议..."
                             },
@@ -1388,14 +1364,15 @@ impl Bridge {
                         &api_url,
                         &api_key,
                         &model,
-                        sys_prompt,
+                        &sys_prompt,
                         &user_prompt,
                         &ctx.image_data_urls,
+                        task_mode.max_tokens(),
                     )
                     .await;
                     let final_html = match ai_result {
-                        Ok((reply_owned, _vision_used)) => {
-                            let reply = reply_owned.as_str();
+                        Ok((reply_owned, vision_used)) => {
+                            let reply = reply_owned.trim();
                             if reply.is_empty() {
                                 if en {
                                     "AI returned empty content."
@@ -1404,16 +1381,55 @@ impl Bridge {
                                 }
                                 .into()
                             } else {
-                                let lines: Vec<String> = reply
-                                    .lines()
-                                    .map(clean_ai_suggestion)
-                                    .filter(|l| !l.is_empty())
-                                    .map(|l| format!("<code>{}</code>", escape_html(&l)))
-                                    .collect();
-                                if lines.is_empty() {
-                                    escape_html(reply)
+                                let img_cnt = if vision_used {
+                                    ctx.image_data_urls.len()
                                 } else {
-                                    lines.join("\n")
+                                    0
+                                };
+                                let mut scope_parts = Vec::new();
+                                if ctx.history_count > 0 {
+                                    scope_parts.push(if en {
+                                        format!("{} msgs", ctx.history_count)
+                                    } else {
+                                        format!("参考 {} 条记录", ctx.history_count)
+                                    });
+                                }
+                                if img_cnt > 0 {
+                                    scope_parts.push(if en {
+                                        format!("{img_cnt} img")
+                                    } else {
+                                        format!("{img_cnt} 张图")
+                                    });
+                                }
+                                if ctx.doc_count > 0 {
+                                    scope_parts.push(if en {
+                                        format!("{} doc", ctx.doc_count)
+                                    } else {
+                                        format!("{} 份文档", ctx.doc_count)
+                                    });
+                                }
+                                let body_html = match task_mode {
+                                    bridge_webui::AiTaskMode::Reply => {
+                                        let lines: Vec<String> =
+                                            bridge_webui::extract_reply_suggestions(reply)
+                                                .into_iter()
+                                                .map(|l| format!("<code>{}</code>", escape_html(&l)))
+                                                .collect();
+                                        if lines.is_empty() {
+                                            escape_html(reply)
+                                        } else {
+                                            lines.join("\n")
+                                        }
+                                    }
+                                    bridge_webui::AiTaskMode::Analyze => escape_html(reply),
+                                };
+                                if scope_parts.is_empty() {
+                                    body_html
+                                } else {
+                                    format!(
+                                        "{body_html}\n\n<i>{}</i>",
+                                        escape_html(&scope_parts.join(" · "))
+                                    )
                                 }
                             }
                         }

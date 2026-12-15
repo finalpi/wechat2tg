@@ -412,6 +412,7 @@ pub(crate) fn patch_environment(
             ("ai", "AI_API_URL", "", "text"),
             ("ai", "AI_API_KEY", "", "password"),
             ("ai", "AI_MODEL", "", "text"),
+            ("ai", "AI_SYSTEM_PROMPT", "", "textarea"),
             ("advanced", "OPEN_API_KEY", "", "password"),
         ]
         .iter(),
@@ -452,7 +453,14 @@ pub(crate) fn patch_environment(
         if value.is_empty() && key == "CALLBACK_PORT" {
             return Err("invalidSetting");
         }
-        if value.len() > 4096 || value.chars().any(char::is_control) {
+        let has_bad_control = if kind == "textarea" {
+            value
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        } else {
+            value.chars().any(char::is_control)
+        };
+        if value.len() > 4096 || has_bad_control {
             return Err("invalidSetting");
         }
         if !value.is_empty() {
@@ -511,6 +519,7 @@ pub(crate) fn patch_environment(
             "AI_API_KEY"
                 | "AI_API_URL"
                 | "AI_MODEL"
+                | "AI_SYSTEM_PROMPT"
                 | "AI_CONTEXT_LIMIT"
                 | "OPEN_API_KEY"
                 | "VOICE_TRANSCRIPT_PROVIDER"
@@ -551,7 +560,7 @@ pub(crate) fn is_known_environment_key(key: &str) -> bool {
     FIELDS.iter().any(|(_, k, _, _)| *k == key)
         || matches!(
             key,
-            "AI_API_URL" | "AI_API_KEY" | "AI_MODEL" | "OPEN_API_KEY"
+            "AI_API_URL" | "AI_API_KEY" | "AI_MODEL" | "AI_SYSTEM_PROMPT" | "OPEN_API_KEY"
         )
         || crate::v6_api::TEMPLATES.iter().any(|(k, _, _)| *k == key)
 }

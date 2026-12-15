@@ -29,6 +29,7 @@ export interface MediaFile {id: string; name: string; kind: string; mime: string
 export interface TransferProgress {loaded: number; total: number | null; percent: number | null}
 export interface AiReplyResult {
   ok: boolean
+  mode?: 'reply' | 'analyze'
   suggestion: string
   suggestions?: string[]
   model?: string
@@ -241,11 +242,24 @@ export const messagesApi = {
       method: 'PATCH',
       body: JSON.stringify({limit}),
     }),
-  aiReply: (token: string, wxId: string, prompt = '', limit?: number, signal?: AbortSignal) =>
+  aiReply: (
+    token: string,
+    wxId: string,
+    prompt = '',
+    limit?: number,
+    signal?: AbortSignal,
+    options?: {mode?: 'auto' | 'reply' | 'analyze'; focusMessageId?: number},
+  ) =>
     request<AiReplyResult>('/api/ai/reply', token, {
       method: 'POST',
       signal,
-      body: JSON.stringify({wxId, prompt, ...(limit ? {limit} : {})}),
+      body: JSON.stringify({
+        wxId,
+        prompt,
+        ...(limit ? {limit} : {}),
+        ...(options?.mode && options.mode !== 'auto' ? {mode: options.mode} : {}),
+        ...(options?.focusMessageId ? {focusMessageId: options.focusMessageId} : {}),
+      }),
     }),
   moments: (token: string, options?: {wxId?: string; maxId?: string; md5?: string; signal?: AbortSignal}) => {
     const params: Record<string, string | number | boolean> = {}

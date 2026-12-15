@@ -77,6 +77,7 @@ pub(super) async fn config_snapshot(state: &WebUiState, restart_required: bool) 
         "AI_API_KEY": "",
         "OPEN_API_KEY": "",
         "AI_MODEL": ai_model,
+        "AI_SYSTEM_PROMPT": settings.get("AI_SYSTEM_PROMPT").cloned().unwrap_or_default(),
     });
 
     let groups = json!([
@@ -106,6 +107,7 @@ pub(super) async fn config_snapshot(state: &WebUiState, restart_required: bool) 
         { "key": "OPEN_API_KEY", "label": "开放接口密钥", "description": "用于公众号开放接口，至少 16 个字符。留空保留。", "group": "advanced", "type": "password", "source": "environment" },
         { "key": "AI_API_KEY", "label": "AI API 密钥", "description": "留空则保留当前已保存的密钥，保存后立即生效", "group": "ai", "type": "password", "source": "environment" },
         { "key": "AI_MODEL", "label": "AI 模型名称", "description": "用于回复建议、/ai 命令与自动化脚本草稿生成，保存后立即生效", "group": "ai", "type": "text", "source": "environment" },
+        { "key": "AI_SYSTEM_PROMPT", "label": "AI 自定义风格/人设提示词", "description": "可选。补充你希望 /ai 遵循的说话风格或约束（如简短口语化、少用感叹号），留空使用内置提示词，保存后立即生效", "group": "ai", "type": "textarea", "source": "environment" },
         { "key": "aiContextLimit", "label": "AI 上下文消息条数", "description": "调用 /ai 建议回复时读取的最近聊天记录条数（1-200），实时生效", "group": "ai", "type": "number", "min": 1, "max": 200, "source": "runtime" },
     ]);
 
@@ -132,6 +134,9 @@ pub(super) async fn config_snapshot(state: &WebUiState, restart_required: bool) 
     }
     if std::env::var("OPEN_API_KEY").is_ok_and(|v| !v.is_empty()) {
         env_overridden.push("OPEN_API_KEY".into());
+    }
+    if crate::compat::read_env("AI_SYSTEM_PROMPT").is_some() {
+        env_overridden.push("AI_SYSTEM_PROMPT".into());
     }
     let mut secrets = json!({"AI_API_KEY":ai_key_set,"OPEN_API_KEY":settings.get("OPEN_API_KEY").is_some_and(|v|!v.is_empty())||crate::compat::read_env("OPEN_API_KEY").is_some()});
     crate::compat::add_fields(
