@@ -449,6 +449,8 @@ docker compose logs --tail=100 wechat2tg
 |`AI_CONTEXT_LIMIT`| 否    | AI 上下文使用的兜底默认消息条数，默认：`20`；运行时默认值可通过 `/ai context <条数>` 保存到 sqlite，也可通过 `/ai -n <条数>` 为单次请求覆盖 |
 |`MODE`、`CALLBACK_PORT`、`CALLBACK_API`、`FILE_API`| 否 | 消息响应模式（默认 `callback`，配套服务端 `msgpush=true`、`syncmessage=true`；可选 `polling`）、回调监听端口（`8056`）/ 地址、可选文件服务 |
 |`WX_PROXY_HOST`、`WX_PROXY_USERNAME`、`WX_PROXY_PASSWORD`| 否 | 独立的微信 SOCKS 登录代理 |
+|`TELEGRAM_RECALL_ACTION`| 否 | 微信撤回消息在 Telegram 中的处理方式：`notice`（默认，回复撤回提示并保留原消息）或 `delete`（静默删除 Telegram 副本） |
+|`TELEGRAM_SENDER_NAME_PREFIX`| 否 | 开启 `/forward` 转发他人消息到微信时，为非主人发送的文本/媒体附带 Telegram 发送者昵称前缀（`Name: text`）；默认关闭 |
 |`TENCENT_SECRET_ID`、`TENCENT_SECRET_KEY`| 否 | 腾讯云 ASR 凭证 |
 |`SEND_TO_WX_MAX_RETRIES`、`SEND_TO_WX_TIMEOUT`| 否 | 原有微信转发重试次数（`3`）与超时（`30000` 毫秒） |
 |`SEND_TO_TG_MAX_RETRIES`、`SEND_TO_TG_RETRY_DELAY`| 否 | 普通错误重试上限（`3`）与退避基数（`5000` 毫秒）；明确未连接和 429 持续重试，结果未知需先核对。见[持久转发说明](docs/diagnostics/telegram-forwarding.md)。 |
