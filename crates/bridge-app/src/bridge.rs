@@ -47,7 +47,7 @@ mod helpers;
 mod lifecycle;
 mod outbox_delivery;
 mod slash_commands;
-mod tg_inbound;
+pub(crate) mod tg_inbound;
 mod wechat_inbound;
 mod webui_auth;
 use automation_exec::*;

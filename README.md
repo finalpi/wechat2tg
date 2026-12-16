@@ -348,6 +348,8 @@ See [.env.example](.env.example) for the complete template. **Precedence: non-em
 | `AI_API_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_CONTEXT_LIMIT` | No | OpenAI-compatible endpoint for `/ai` suggestions (default model `gpt-4o-mini`, context `20`) |
 | `VOICE_TRANSCRIPT_PROVIDER`, `TENCENT_SECRET_ID`, `TENCENT_SECRET_KEY` | No | Voice-to-text provider (`auto` default: WeChat native, optional Tencent Cloud ASR) |
 | `OFFICIAL_ACCOUNT_FORUM_ENABLED` (`OFFICIAL_ACCOUNT_TOPICS_ENABLED`) | No | Route official accounts into a dedicated Forum supergroup (default `false`) |
+| `TELEGRAM_RECALL_ACTION` | No | How WeChat recalls are reflected in Telegram: `notice` (default, spoiler edit / notice) or `delete` (clean-remove the original Telegram message without leaving a notice) |
+| `TELEGRAM_SENDER_NAME_PREFIX` | No | Prefix WeChat messages relayed from non-owner Telegram group members with their Telegram display name (default `false`; owner messages are never prefixed) |
 | `AUTO_ARCHIVE_DAYS` | No | Days of inactivity before auto-archiving a bound group (`7`; set `0` to disable) |
 | `AUTO_DELETE_OLD_MESSAGES`, `MESSAGE_RETENTION_DAYS` | No | Scheduled pruning of old local message history (`false` / `7` days) |
 | `TOKIO_WORKER_THREADS` | No | Override Tokio runtime worker threads (default `2` for low memory footprint) |

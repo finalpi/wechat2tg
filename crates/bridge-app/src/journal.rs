@@ -195,7 +195,15 @@ impl Bridge {
         {
             return;
         }
-        // Match Node `v6`: do not prepend Telegram username on `forward_others` relays.
+        let sender_id = m.from.as_ref().map(|u| u.id).unwrap_or(0);
+        let is_owner = self.owner_id() > 0 && sender_id == self.owner_id();
+        let non_owner_name = if !is_owner {
+            m.from
+                .as_ref()
+                .and_then(crate::bridge::tg_inbound::format_tg_user_display_name)
+        } else {
+            None
+        };
         let mut text = caption.to_string();
         let mut at_list = String::new();
         if binding.wxid.ends_with("@chatroom")
@@ -206,6 +214,13 @@ impl Bridge {
             text = out_text;
             at_list = ids;
         }
+        text = crate::bridge::tg_inbound::apply_telegram_sender_prefix(
+            self.cfg.telegram_sender_name_prefix,
+            is_owner,
+            non_owner_name.as_deref(),
+            &text,
+            !at_list.is_empty(),
+        );
         let conv_lock = self.conversation_send_lock(&binding.wxid).await;
         let _echo_guard = conv_lock.lock().await;
         let send_res = if let Some(reply) = m.real_reply()

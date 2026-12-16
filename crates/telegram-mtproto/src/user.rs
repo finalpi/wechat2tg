@@ -416,9 +416,12 @@ impl UserMtprotoClient {
                         }
                         let sender_name = sender_peer
                             .as_ref()
-                            .and_then(|p| p.name())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .and_then(|p| {
+                                p.name()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| p.username().map(str::trim).filter(|s| !s.is_empty()))
+                            })
                             .map(ToString::to_string);
                         let location = extract_geo_location(&msg.raw);
                         let has_media = msg.media().is_some() && location.is_none();

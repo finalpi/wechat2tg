@@ -167,7 +167,8 @@ impl Bridge {
                 };
                 self.unarchive_if_needed(&binding).await;
                 self.sender_streak.reset(chat_id, topic_id);
-                let _ = sender_name;
+                let send_media_sender_label =
+                    self.cfg.telegram_sender_name_prefix && text.trim().is_empty();
                 if let Some((lat, lon, title, addr)) = location {
                     if !self
                         .reserve_part(chat_id, i64::from(message_id), &binding.wxid, "location")
@@ -184,6 +185,13 @@ impl Bridge {
                     let label_addr = addr.unwrap_or_default();
                     let conv_lock = self.conversation_send_lock(&binding.wxid).await;
                     let _echo_guard = conv_lock.lock().await;
+                    self.maybe_send_media_sender_label(
+                        &wxid,
+                        &binding.wxid,
+                        send_media_sender_label,
+                        sender_name.as_deref(),
+                    )
+                    .await;
                     let send_res = self
                         .wx
                         .share_location(&wxid, &binding.wxid, lat, lon, &label_title, &label_addr)
@@ -243,6 +251,12 @@ impl Bridge {
                         Ok(dl) if !dl.bytes.is_empty() => {
                             let conv_lock = self.conversation_send_lock(&binding.wxid).await;
                             let _echo_guard = conv_lock.lock().await;
+                            let file_name_for_wx = prefix_media_filename(
+                                self.cfg.telegram_sender_name_prefix,
+                                false,
+                                sender_name.as_deref(),
+                                &dl.file_name,
+                            );
                             let (journal_kind, attachment, send_res) = match dl.kind.as_str() {
                                 "photo" => {
                                     let att = self
@@ -250,6 +264,13 @@ impl Bridge {
                                         .await;
                                     let padded = pad_small_image_for_wechat(&dl.bytes, &dl.file_name)
                                         .unwrap_or(dl.bytes);
+                                    self.maybe_send_media_sender_label(
+                                        &wxid,
+                                        &binding.wxid,
+                                        send_media_sender_label,
+                                        sender_name.as_deref(),
+                                    )
+                                    .await;
                                     (
                                         "image",
                                         att,
@@ -272,6 +293,13 @@ impl Bridge {
                                             let att = self
                                                 .cache_inbound_file(&gif, "sticker.gif", "image")
                                                 .await;
+                                            self.maybe_send_media_sender_label(
+                                                &wxid,
+                                                &binding.wxid,
+                                                send_media_sender_label,
+                                                sender_name.as_deref(),
+                                            )
+                                            .await;
                                             (
                                                 "emoji",
                                                 att,
@@ -294,6 +322,13 @@ impl Bridge {
                                                 .max(u64::from(dl.duration_sec.max(1)) * 1000)
                                                 .min(u64::from(u32::MAX))
                                                 as u32;
+                                            self.maybe_send_media_sender_label(
+                                                &wxid,
+                                                &binding.wxid,
+                                                send_media_sender_label,
+                                                sender_name.as_deref(),
+                                            )
+                                            .await;
                                             self.wx
                                                 .send_voice(&wxid, &binding.wxid, &silk, ms, 4)
                                                 .await
@@ -302,6 +337,13 @@ impl Bridge {
                                             warn!(%silk_err, "OtherUserGroupMessage SILK encode failed; falling back to MP3");
                                             match self.media.ogg_to_mp3(&dl.bytes).await {
                                                 Ok(mp3) => {
+                                                    self.maybe_send_media_sender_label(
+                                                        &wxid,
+                                                        &binding.wxid,
+                                                        send_media_sender_label,
+                                                        sender_name.as_deref(),
+                                                    )
+                                                    .await;
                                                     self.wx
                                                         .send_voice(
                                                             &wxid,
@@ -328,6 +370,13 @@ impl Bridge {
                                             .extract_video_thumbnail_jpeg(&dl.bytes)
                                             .await
                                             .unwrap_or_default();
+                                        self.maybe_send_media_sender_label(
+                                            &wxid,
+                                            &binding.wxid,
+                                            send_media_sender_label,
+                                            sender_name.as_deref(),
+                                        )
+                                        .await;
                                         self.wx
                                             .send_video(
                                                 &wxid,
@@ -339,7 +388,12 @@ impl Bridge {
                                             .await
                                     } else {
                                         self.wx
-                                            .send_file(&wxid, &binding.wxid, &dl.file_name, dl.bytes)
+                                            .send_file(
+                                                &wxid,
+                                                &binding.wxid,
+                                                &file_name_for_wx,
+                                                dl.bytes,
+                                            )
                                             .await
                                     };
                                     ("video", att, res)
@@ -352,6 +406,13 @@ impl Bridge {
                                         let att = self
                                             .cache_inbound_file(&dl.bytes, &dl.file_name, "image")
                                             .await;
+                                        self.maybe_send_media_sender_label(
+                                            &wxid,
+                                            &binding.wxid,
+                                            send_media_sender_label,
+                                            sender_name.as_deref(),
+                                        )
+                                        .await;
                                         (
                                             "emoji",
                                             att,
@@ -366,6 +427,13 @@ impl Bridge {
                                                 let att = self
                                                     .cache_inbound_file(&gif, "animation.gif", "image")
                                                     .await;
+                                                self.maybe_send_media_sender_label(
+                                                    &wxid,
+                                                    &binding.wxid,
+                                                    send_media_sender_label,
+                                                    sender_name.as_deref(),
+                                                )
+                                                .await;
                                                 (
                                                     "emoji",
                                                     att,
@@ -380,7 +448,12 @@ impl Bridge {
                                                     .await;
                                                 let res = self
                                                     .wx
-                                                    .send_file(&wxid, &binding.wxid, &dl.file_name, dl.bytes)
+                                                    .send_file(
+                                                        &wxid,
+                                                        &binding.wxid,
+                                                        &file_name_for_wx,
+                                                        dl.bytes,
+                                                    )
                                                     .await;
                                                 ("file", att, res)
                                             }
@@ -393,6 +466,13 @@ impl Bridge {
                                                     .extract_video_thumbnail_jpeg(&dl.bytes)
                                                     .await
                                                     .unwrap_or_default();
+                                                self.maybe_send_media_sender_label(
+                                                    &wxid,
+                                                    &binding.wxid,
+                                                    send_media_sender_label,
+                                                    sender_name.as_deref(),
+                                                )
+                                                .await;
                                                 let res = self
                                                     .wx
                                                     .send_video(
@@ -412,7 +492,12 @@ impl Bridge {
                                             .await;
                                         let res = self
                                             .wx
-                                            .send_file(&wxid, &binding.wxid, &dl.file_name, dl.bytes)
+                                            .send_file(
+                                                &wxid,
+                                                &binding.wxid,
+                                                &file_name_for_wx,
+                                                dl.bytes,
+                                            )
                                             .await;
                                         ("file", att, res)
                                     }
@@ -425,7 +510,12 @@ impl Bridge {
                                         "file",
                                         att,
                                         self.wx
-                                            .send_file(&wxid, &binding.wxid, &dl.file_name, dl.bytes)
+                                            .send_file(
+                                                &wxid,
+                                                &binding.wxid,
+                                                &file_name_for_wx,
+                                                dl.bytes,
+                                            )
                                             .await,
                                     )
                                 }
@@ -507,8 +597,13 @@ impl Bridge {
                 } else {
                     bridge_core::restore_wechat_aliases(&text, custom_spans)
                 };
-                // Match Node `v6`: relay other Telegram group members' text as-is without prepending `name: `.
-                let outbound = restored;
+                let outbound = apply_telegram_sender_prefix(
+                    self.cfg.telegram_sender_name_prefix,
+                    false,
+                    sender_name.as_deref(),
+                    &restored,
+                    false,
+                );
                 let conv_lock = self.conversation_send_lock(&binding.wxid).await;
                 let _echo_guard = conv_lock.lock().await;
                 let send_res = self.wx.send_text(&wxid, &binding.wxid, &outbound, "").await;
@@ -1454,9 +1549,15 @@ impl Bridge {
         let _echo_guard = conv_lock.lock().await;
         let mut did_mention = false;
         let mut attachment = None;
+        let non_owner_name = if !is_owner {
+            msg.from.as_ref().and_then(format_tg_user_display_name)
+        } else {
+            None
+        };
+        let send_non_owner_media_label = self.cfg.telegram_sender_name_prefix
+            && !is_owner
+            && msg.caption.as_deref().map(str::trim).unwrap_or("").is_empty();
         let send_result = if let Some(text) = msg.text.as_deref() {
-            // Match Node `v6`: do not prepend Telegram username on `forward_others` relays.
-            let other_prefix = String::new();
             // Check pending @ mention selection
             let pending_at = if is_owner {
                 let mut g = self.interactions.lock().await;
@@ -1559,9 +1660,9 @@ impl Bridge {
                             )
                             .await;
                         let full_text = if body.is_empty() {
-                            format!("{other_prefix}@{display}\u{2005}")
+                            format!("@{display}\u{2005}")
                         } else {
-                            format!("{other_prefix}@{display}\u{2005}{body}")
+                            format!("@{display}\u{2005}{body}")
                         };
                         self.wx
                             .send_text(&wxid, &binding.wxid, &full_text, &link.wx_sender_id)
@@ -1640,7 +1741,13 @@ impl Bridge {
                     };
                 if !at_csv.is_empty() {
                     did_mention = true;
-                    let out_text = format!("{other_prefix}{resolved_text}");
+                    let out_text = apply_telegram_sender_prefix(
+                        self.cfg.telegram_sender_name_prefix,
+                        is_owner,
+                        non_owner_name.as_deref(),
+                        &resolved_text,
+                        true,
+                    );
                     self.wx
                         .send_text(&wxid, &binding.wxid, &out_text, &at_csv)
                         .await
@@ -1694,7 +1801,13 @@ impl Bridge {
                             .unwrap_or(raw)
                             .to_string()
                     };
-                    let out_text = format!("{other_prefix}{text}");
+                    let out_text = apply_telegram_sender_prefix(
+                        self.cfg.telegram_sender_name_prefix,
+                        is_owner,
+                        non_owner_name.as_deref(),
+                        text,
+                        false,
+                    );
                     self.wx
                         .send_quote_reply_typed(
                             &wxid,
@@ -1708,7 +1821,13 @@ impl Bridge {
                         )
                         .await
                 } else {
-                    let out_text = format!("{other_prefix}{text}");
+                    let out_text = apply_telegram_sender_prefix(
+                        self.cfg.telegram_sender_name_prefix,
+                        is_owner,
+                        non_owner_name.as_deref(),
+                        text,
+                        false,
+                    );
                     self.wx.send_text(&wxid, &binding.wxid, &out_text, "").await
                 }
             } else if let Some(reply) = msg.real_reply()
@@ -1766,7 +1885,13 @@ impl Bridge {
                         raw.to_string()
                     }
                 };
-                let out_text = format!("{other_prefix}{text}");
+                let out_text = apply_telegram_sender_prefix(
+                    self.cfg.telegram_sender_name_prefix,
+                    is_owner,
+                    non_owner_name.as_deref(),
+                    text,
+                    false,
+                );
                 self.wx
                     .send_quote_reply_typed(
                         &wxid,
@@ -1780,7 +1905,13 @@ impl Bridge {
                     )
                     .await
             } else {
-                let out_text = format!("{other_prefix}{text}");
+                let out_text = apply_telegram_sender_prefix(
+                    self.cfg.telegram_sender_name_prefix,
+                    is_owner,
+                    non_owner_name.as_deref(),
+                    text,
+                    false,
+                );
                 self.wx.send_text(&wxid, &binding.wxid, &out_text, "").await
             }
         } else if let Some(contact) = &msg.contact {
@@ -1789,8 +1920,22 @@ impl Bridge {
                 None => contact.first_name.clone(),
             };
             let card_text = format!("[联系人] {}\n电话: {}", full_name.trim(), contact.phone_number);
-            self.wx.send_text(&wxid, &binding.wxid, &card_text, "").await
+            let out_text = apply_telegram_sender_prefix(
+                self.cfg.telegram_sender_name_prefix,
+                is_owner,
+                non_owner_name.as_deref(),
+                &card_text,
+                false,
+            );
+            self.wx.send_text(&wxid, &binding.wxid, &out_text, "").await
         } else if let Some(venue) = &msg.venue {
+            self.maybe_send_media_sender_label(
+                &wxid,
+                &binding.wxid,
+                send_non_owner_media_label,
+                non_owner_name.as_deref(),
+            )
+            .await;
             self.wx
                 .share_location(
                     &wxid,
@@ -1802,6 +1947,13 @@ impl Bridge {
                 )
                 .await
         } else if let Some(loc) = &msg.location {
+            self.maybe_send_media_sender_label(
+                &wxid,
+                &binding.wxid,
+                send_non_owner_media_label,
+                non_owner_name.as_deref(),
+            )
+            .await;
             self.wx
                 .share_location(
                     &wxid,
@@ -1828,6 +1980,13 @@ impl Bridge {
                 Ok((name, bytes)) => {
                     attachment = self.cache_inbound_file(&bytes, &name, "image").await;
                     let padded = pad_small_image_for_wechat(&bytes, &name).unwrap_or(bytes);
+                    self.maybe_send_media_sender_label(
+                        &wxid,
+                        &binding.wxid,
+                        send_non_owner_media_label,
+                        non_owner_name.as_deref(),
+                    )
+                    .await;
                     self.wx.send_image(&wxid, &binding.wxid, &padded).await
                 }
                 Err(e) => Err(e),
@@ -1850,12 +2009,26 @@ impl Bridge {
                             let ms = dur_ms
                                 .max(u64::from(voice.duration.max(1)) * 1000)
                                 .min(u64::from(u32::MAX)) as u32;
+                            self.maybe_send_media_sender_label(
+                                &wxid,
+                                &binding.wxid,
+                                send_non_owner_media_label,
+                                non_owner_name.as_deref(),
+                            )
+                            .await;
                             self.wx.send_voice(&wxid, &binding.wxid, &silk, ms, 4).await
                         }
                         Err(silk_err) => {
                             warn!(%silk_err, "SILK v3 encode failed; falling back to MP3 voice");
                             match self.media.ogg_to_mp3(&ogg).await {
                                 Ok(mp3) => {
+                                    self.maybe_send_media_sender_label(
+                                        &wxid,
+                                        &binding.wxid,
+                                        send_non_owner_media_label,
+                                        non_owner_name.as_deref(),
+                                    )
+                                    .await;
                                     self.wx
                                         .send_voice(
                                             &wxid,
@@ -1881,7 +2054,13 @@ impl Bridge {
             // Videos > 25 MiB exceed WeChat native video limit and fall back to file transfer;
             // 20-25 MiB videos download via MTProto below and send as native WeChat video (`v6` parity).
             let fname = video.file_name.as_deref().unwrap_or("video.mp4");
-            self.send_tg_file(&wxid, &binding.wxid, &msg, fname, size)
+            let wx_fname = prefix_media_filename(
+                self.cfg.telegram_sender_name_prefix,
+                is_owner,
+                non_owner_name.as_deref(),
+                fname,
+            );
+            self.send_tg_file(&wxid, &binding.wxid, &msg, &wx_fname, size)
                 .await
         } else if let Some(video) = &msg.video {
             let fname = video.file_name.as_deref().unwrap_or("video.mp4");
@@ -1902,6 +2081,13 @@ impl Bridge {
                         .extract_video_thumbnail_jpeg(&bytes)
                         .await
                         .unwrap_or_default();
+                    self.maybe_send_media_sender_label(
+                        &wxid,
+                        &binding.wxid,
+                        send_non_owner_media_label,
+                        non_owner_name.as_deref(),
+                    )
+                    .await;
                     self.wx
                         .send_video(&wxid, &binding.wxid, &bytes, &thumb, video.duration.max(1))
                         .await
@@ -1910,6 +2096,12 @@ impl Bridge {
             }
         } else if let Some(anim) = &msg.animation {
             let fname = anim.file_name.as_deref().unwrap_or("anim.mp4");
+            let wx_fname = prefix_media_filename(
+                self.cfg.telegram_sender_name_prefix,
+                is_owner,
+                non_owner_name.as_deref(),
+                fname,
+            );
             match self
                 .download_tg_media(
                     msg.chat.id,
@@ -1929,6 +2121,13 @@ impl Bridge {
                         || fname.to_ascii_lowercase().ends_with(".gif");
                     if is_gif && bytes.len() <= 1024 * 1024 {
                         attachment = self.cache_inbound_file(&bytes, fname, "image").await;
+                        self.maybe_send_media_sender_label(
+                            &wxid,
+                            &binding.wxid,
+                            send_non_owner_media_label,
+                            non_owner_name.as_deref(),
+                        )
+                        .await;
                         self.wx.send_emoji_bytes(&wxid, &binding.wxid, &bytes).await
                     } else {
                         let conv_ext = if is_gif { "gif" } else { "mp4" };
@@ -1937,11 +2136,20 @@ impl Bridge {
                                 attachment = self
                                     .cache_inbound_file(&gif, "animation.gif", "image")
                                     .await;
+                                self.maybe_send_media_sender_label(
+                                    &wxid,
+                                    &binding.wxid,
+                                    send_non_owner_media_label,
+                                    non_owner_name.as_deref(),
+                                )
+                                .await;
                                 self.wx.send_emoji_bytes(&wxid, &binding.wxid, &gif).await
                             }
                             _ if is_gif => {
                                 attachment = self.cache_inbound_file(&bytes, fname, "file").await;
-                                self.wx.send_file(&wxid, &binding.wxid, fname, bytes).await
+                                self.wx
+                                    .send_file(&wxid, &binding.wxid, &wx_fname, bytes)
+                                    .await
                             }
                             _ => {
                                 // Long/large Telegram animations fall back to WeChat video (<=25 MiB) or file (`v6` parity).
@@ -1959,12 +2167,21 @@ impl Bridge {
                                         .and_then(|(_, _, d)| d)
                                         .unwrap_or(1)
                                         .max(1);
+                                    self.maybe_send_media_sender_label(
+                                        &wxid,
+                                        &binding.wxid,
+                                        send_non_owner_media_label,
+                                        non_owner_name.as_deref(),
+                                    )
+                                    .await;
                                     self.wx
                                         .send_video(&wxid, &binding.wxid, &bytes, &thumb, dur)
                                         .await
                                 } else {
                                     attachment = self.cache_inbound_file(&bytes, fname, "file").await;
-                                    self.wx.send_file(&wxid, &binding.wxid, fname, bytes).await
+                                    self.wx
+                                        .send_file(&wxid, &binding.wxid, &wx_fname, bytes)
+                                        .await
                                 }
                             }
                         }
@@ -2006,6 +2223,13 @@ impl Bridge {
                 attachment = self
                     .cache_inbound_file(&gif, "animation.gif", "image")
                     .await;
+                self.maybe_send_media_sender_label(
+                    &wxid,
+                    &binding.wxid,
+                    send_non_owner_media_label,
+                    non_owner_name.as_deref(),
+                )
+                .await;
                 self.wx.send_emoji_bytes(&wxid, &binding.wxid, &gif).await
             } else {
                 match self
@@ -2031,6 +2255,13 @@ impl Bridge {
                             attachment = self
                                 .cache_inbound_file(&gif, "animation.gif", "image")
                                 .await;
+                            self.maybe_send_media_sender_label(
+                                &wxid,
+                                &binding.wxid,
+                                send_non_owner_media_label,
+                                non_owner_name.as_deref(),
+                            )
+                            .await;
                             self.wx.send_emoji_bytes(&wxid, &binding.wxid, &gif).await
                         }
                         Err(_) => {
@@ -2078,6 +2309,13 @@ impl Bridge {
                         .extract_video_thumbnail_jpeg(&bytes)
                         .await
                         .unwrap_or_default();
+                    self.maybe_send_media_sender_label(
+                        &wxid,
+                        &binding.wxid,
+                        send_non_owner_media_label,
+                        non_owner_name.as_deref(),
+                    )
+                    .await;
                     self.wx
                         .send_video(&wxid, &binding.wxid, &bytes, &thumb, vnote.duration.max(1))
                         .await
@@ -2094,7 +2332,13 @@ impl Bridge {
                 .clone()
                 .or_else(|| audio.title.as_ref().map(|t| format!("{t}.mp3")))
                 .unwrap_or_else(|| "audio.mp3".into());
-            self.send_tg_file(&wxid, &binding.wxid, &msg, &fallback, size)
+            let wx_fname = prefix_media_filename(
+                self.cfg.telegram_sender_name_prefix,
+                is_owner,
+                non_owner_name.as_deref(),
+                &fallback,
+            );
+            self.send_tg_file(&wxid, &binding.wxid, &msg, &wx_fname, size)
                 .await
         } else if let Some(audio) = &msg.audio {
             let fallback = audio
@@ -2114,8 +2358,16 @@ impl Bridge {
             {
                 Ok((resolved_name, bytes)) => {
                     let fname = audio.file_name.as_deref().unwrap_or(&resolved_name);
+                    let wx_fname = prefix_media_filename(
+                        self.cfg.telegram_sender_name_prefix,
+                        is_owner,
+                        non_owner_name.as_deref(),
+                        fname,
+                    );
                     attachment = self.cache_inbound_file(&bytes, fname, "file").await;
-                    self.wx.send_file(&wxid, &binding.wxid, fname, bytes).await
+                    self.wx
+                        .send_file(&wxid, &binding.wxid, &wx_fname, bytes)
+                        .await
                 }
                 Err(e) => Err(e),
             }
@@ -2124,14 +2376,14 @@ impl Bridge {
             && size > BOT_API_DOWNLOAD_SAFE_BYTES
             && self.bot_mtproto.is_some()
         {
-            self.send_tg_file(
-                &wxid,
-                &binding.wxid,
-                &msg,
+            let wx_fname = prefix_media_filename(
+                self.cfg.telegram_sender_name_prefix,
+                is_owner,
+                non_owner_name.as_deref(),
                 doc.file_name.as_deref().unwrap_or("file.bin"),
-                size,
-            )
-            .await
+            );
+            self.send_tg_file(&wxid, &binding.wxid, &msg, &wx_fname, size)
+                .await
         } else if let Some(doc) = &msg.document {
             let fallback_name = doc.file_name.as_deref().unwrap_or("file.bin");
             match self
@@ -2146,6 +2398,12 @@ impl Bridge {
             {
                 Ok((resolved_name, bytes)) => {
                     let fname = doc.file_name.as_deref().unwrap_or(&resolved_name);
+                    let wx_fname = prefix_media_filename(
+                        self.cfg.telegram_sender_name_prefix,
+                        is_owner,
+                        non_owner_name.as_deref(),
+                        fname,
+                    );
                     let ext_lower = fname
                         .rsplit('.')
                         .next()
@@ -2180,22 +2438,45 @@ impl Bridge {
                         attachment = self.cache_inbound_file(&img_bytes, img_name, "image").await;
                         let padded =
                             pad_small_image_for_wechat(&img_bytes, img_name).unwrap_or(img_bytes);
+                        self.maybe_send_media_sender_label(
+                            &wxid,
+                            &binding.wxid,
+                            send_non_owner_media_label,
+                            non_owner_name.as_deref(),
+                        )
+                        .await;
                         self.wx.send_image(&wxid, &binding.wxid, &padded).await
                     } else if (ext_lower == "gif" || mime_lower == "image/gif")
                         && bytes.len() <= 5 * 1024 * 1024
                     {
                         if bytes.len() <= 1024 * 1024 {
                             attachment = self.cache_inbound_file(&bytes, fname, "image").await;
+                            self.maybe_send_media_sender_label(
+                                &wxid,
+                                &binding.wxid,
+                                send_non_owner_media_label,
+                                non_owner_name.as_deref(),
+                            )
+                            .await;
                             self.wx.send_emoji_bytes(&wxid, &binding.wxid, &bytes).await
                         } else if let Ok(gif) = self.media.sticker_to_gif(&bytes, "gif").await
                             && !gif.is_empty()
                             && gif.len() <= 1024 * 1024
                         {
                             attachment = self.cache_inbound_file(&gif, fname, "image").await;
+                            self.maybe_send_media_sender_label(
+                                &wxid,
+                                &binding.wxid,
+                                send_non_owner_media_label,
+                                non_owner_name.as_deref(),
+                            )
+                            .await;
                             self.wx.send_emoji_bytes(&wxid, &binding.wxid, &gif).await
                         } else {
                             attachment = self.cache_inbound_file(&bytes, fname, "file").await;
-                            self.wx.send_file(&wxid, &binding.wxid, fname, bytes).await
+                            self.wx
+                                .send_file(&wxid, &binding.wxid, &wx_fname, bytes)
+                                .await
                         }
                     } else if (ext_lower == "mp4" || mime_lower == "video/mp4")
                         && bytes.len() <= 25 * 1024 * 1024
@@ -2213,12 +2494,21 @@ impl Bridge {
                             .and_then(|(_, _, d)| d)
                             .unwrap_or(1)
                             .max(1);
+                        self.maybe_send_media_sender_label(
+                            &wxid,
+                            &binding.wxid,
+                            send_non_owner_media_label,
+                            non_owner_name.as_deref(),
+                        )
+                        .await;
                         self.wx
                             .send_video(&wxid, &binding.wxid, &bytes, &thumb, dur)
                             .await
                     } else {
                         attachment = self.cache_inbound_file(&bytes, fname, "file").await;
-                        self.wx.send_file(&wxid, &binding.wxid, fname, bytes).await
+                        self.wx
+                            .send_file(&wxid, &binding.wxid, &wx_fname, bytes)
+                            .await
                     }
                 }
                 Err(e) => Err(e),
@@ -2431,5 +2721,195 @@ impl Bridge {
         let _ = self.tg.answer_inline_query(&iq.id, &results, 5, true).await;
     }
 
+    async fn maybe_send_media_sender_label(
+        &self,
+        wxid: &str,
+        to_wxid: &str,
+        enabled: bool,
+        sender_name: Option<&str>,
+    ) {
+        if !enabled {
+            return;
+        }
+        let Some(name) = sender_name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Err(err) = self
+            .wx
+            .send_text(wxid, to_wxid, &format!("{name}:"), "")
+            .await
+        {
+            debug!(%err, to_wxid, "best-effort sender label before media failed");
+        }
+    }
+}
+
+pub(crate) fn format_tg_user_display_name(user: &telegram::TgUser) -> Option<String> {
+    let mut parts = Vec::with_capacity(2);
+    let first = user.first_name.trim();
+    if !first.is_empty() {
+        parts.push(first);
+    }
+    if let Some(last) = user.last_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(last);
+    }
+    if !parts.is_empty() {
+        return Some(parts.join(" "));
+    }
+    user.username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub(crate) fn sanitize_media_sender_prefix(sender_name: &str) -> Option<String> {
+    let cleaned = sender_name
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            _ => c,
+        })
+        .collect::<String>();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+pub(crate) fn prefix_media_filename(
+    enabled: bool,
+    is_owner: bool,
+    sender_name: Option<&str>,
+    filename: &str,
+) -> String {
+    if !enabled || is_owner {
+        return filename.to_string();
+    }
+    let Some(safe) = sender_name.and_then(sanitize_media_sender_prefix) else {
+        return filename.to_string();
+    };
+    let prefix = format!("{safe} - ");
+    if filename.starts_with(&prefix) {
+        filename.to_string()
+    } else {
+        format!("{prefix}{filename}")
+    }
+}
+
+fn should_skip_sender_prefix_for_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("@所有人") {
+        return true;
+    }
+    if let Some(head) = trimmed.get(..4)
+        && head.eq_ignore_ascii_case("@all")
+    {
+        let rest = &trimmed[4..];
+        if rest.is_empty()
+            || rest.starts_with(char::is_whitespace)
+            || rest.starts_with('\u{2005}')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn apply_telegram_sender_prefix(
+    enabled: bool,
+    is_owner: bool,
+    sender_name: Option<&str>,
+    text: &str,
+    has_explicit_mention: bool,
+) -> String {
+    if !enabled
+        || is_owner
+        || has_explicit_mention
+        || text.trim().is_empty()
+        || should_skip_sender_prefix_for_text(text)
+    {
+        return text.to_string();
+    }
+    let Some(name) = sender_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return text.to_string();
+    };
+    format!("{name}: {text}")
+}
+
+#[cfg(test)]
+mod sender_prefix_tests {
+    use super::*;
+    use telegram::TgUser;
+
+    #[test]
+    fn formats_tg_user_display_name_with_username_fallback() {
+        let full = TgUser {
+            id: 1,
+            is_bot: false,
+            first_name: "Alice".into(),
+            last_name: Some("Smith".into()),
+            username: Some("alice".into()),
+            is_premium: None,
+        };
+        assert_eq!(format_tg_user_display_name(&full).as_deref(), Some("Alice Smith"));
+
+        let only_user = TgUser {
+            id: 2,
+            is_bot: false,
+            first_name: "   ".into(),
+            last_name: None,
+            username: Some("bob_dev".into()),
+            is_premium: None,
+        };
+        assert_eq!(format_tg_user_display_name(&only_user).as_deref(), Some("bob_dev"));
+    }
+
+    #[test]
+    fn text_prefix_only_applies_to_non_owner_when_enabled() {
+        assert_eq!(
+            apply_telegram_sender_prefix(false, false, Some("Alice"), "hello", false),
+            "hello"
+        );
+        assert_eq!(
+            apply_telegram_sender_prefix(true, true, Some("Owner"), "hello", false),
+            "hello"
+        );
+        assert_eq!(
+            apply_telegram_sender_prefix(true, false, Some("Alice"), "hello", false),
+            "Alice: hello"
+        );
+        assert_eq!(
+            apply_telegram_sender_prefix(true, false, Some("Alice"), "@all dinner?", false),
+            "@all dinner?"
+        );
+        assert_eq!(
+            apply_telegram_sender_prefix(true, false, Some("Alice"), "@所有人 开会了", false),
+            "@所有人 开会了"
+        );
+        assert_eq!(
+            apply_telegram_sender_prefix(true, false, Some("Alice"), "@Bob\u{2005}hi", true),
+            "@Bob\u{2005}hi"
+        );
+        // Word starting with @allergy should still be prefixed
+        assert_eq!(
+            apply_telegram_sender_prefix(true, false, Some("Alice"), "@allergy info", false),
+            "Alice: @allergy info"
+        );
+    }
+
+    #[test]
+    fn file_prefix_sanitizes_and_is_idempotent() {
+        assert_eq!(
+            prefix_media_filename(false, false, Some("Alice"), "report.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(
+            prefix_media_filename(true, true, Some("Owner"), "report.pdf"),
+            "report.pdf"
+        );
+        let once = prefix_media_filename(true, false, Some("Alice / Bob:2"), "report.pdf");
+        assert_eq!(once, "Alice Bob 2 - report.pdf");
+        let twice = prefix_media_filename(true, false, Some("Alice / Bob:2"), &once);
+        assert_eq!(twice, "Alice Bob 2 - report.pdf");
+    }
 }
 

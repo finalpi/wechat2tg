@@ -1782,61 +1782,105 @@ impl Bridge {
                     expected_chat_id = target_chat;
                 }
 
-                let orig_row = if !target_wx_msg_id.is_empty() && target_wx_msg_id != "0" {
-                    self.store
-                        .get_inbox_by_remote(&item.wx_conversation_id, &target_wx_msg_id)
-                        .await
-                        .ok()
-                        .flatten()
+                if self.cfg.telegram_recall_action == "delete" {
+                    if let Some(mid) = target_mid
+                        && mid > 0
+                        && let Err(e) = self.tg.delete_message(target_chat, mid).await
+                    {
+                        if e.is_retryable() {
+                            return Err(e);
+                        }
+                        let lower = e.to_string().to_ascii_lowercase();
+                        if !lower.contains("message to delete not found")
+                            && !lower.contains("message_id_invalid")
+                        {
+                            warn!(
+                                err = %e,
+                                target_chat,
+                                mid,
+                                "failed to delete recalled Telegram message (TELEGRAM_RECALL_ACTION=delete)"
+                            );
+                        }
+                    }
+                    self.sender_streak.reset(target_chat, target_topic);
+                    in_place_recall_edited = true;
+                    let receipt_mid = target_mid.filter(|&m| m > 0).unwrap_or(1);
+                    serde_json::from_value::<telegram::TgMessage>(serde_json::json!({
+                        "message_id": receipt_mid,
+                        "date": Utc::now().timestamp(),
+                        "chat": { "id": target_chat, "type": "supergroup" }
+                    }))
+                    .map_err(|e| {
+                        TelegramError::Transport(format!("failed to synthesize recall receipt: {e}"))
+                    })?
                 } else {
-                    None
-                };
+                    let orig_row = if !target_wx_msg_id.is_empty() && target_wx_msg_id != "0" {
+                        self.store
+                            .get_inbox_by_remote(&item.wx_conversation_id, &target_wx_msg_id)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
 
-                let mut edited_ok = false;
-                if let Some(mid) = target_mid
-                    && mid > 0
-                    && let Some(ref orig) = orig_row
-                {
-                    let orig_type = orig.msg_type.as_deref().unwrap_or("text");
-                    let cached_spoiler_media = self.lookup_recall_media(target_chat, mid);
-                    let is_uneditable_kind = cached_spoiler_media.is_none()
-                        && matches!(orig_type, "emoji" | "sticker" | "location");
-                    if !is_uneditable_kind {
-                        let sender_name = orig
-                            .sender_name
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("undefined"));
-                        let body_text = extract_recall_original_text(orig);
-                        let edit_opts = SendOptions {
-                            topic_id: target_topic,
-                            disable_link_preview: Some(true),
-                            reply_markup: None,
-                            ..Default::default()
-                        };
-                        let cap_html = format_recall_spoiler_html(
-                            is_room,
-                            sender_name,
-                            &body_text,
-                            en,
-                            750,
-                        );
-                        if let Some((media_kind, file_id)) = cached_spoiler_media {
-                            // Apply native Telegram media spoiler blur (`has_spoiler: true`) +
-                            // unified recall caption in-place for photos, videos, and GIFs.
-                            edited_ok = self
-                                .tg
-                                .edit_message_media_spoiler(
-                                    target_chat,
-                                    mid,
-                                    &media_kind,
-                                    &file_id,
-                                    &cap_html,
-                                    &edit_opts,
-                                )
-                                .await
-                                .is_ok()
-                                || self
+                    let mut edited_ok = false;
+                    if let Some(mid) = target_mid
+                        && mid > 0
+                        && let Some(ref orig) = orig_row
+                    {
+                        let orig_type = orig.msg_type.as_deref().unwrap_or("text");
+                        let cached_spoiler_media = self.lookup_recall_media(target_chat, mid);
+                        let is_uneditable_kind = cached_spoiler_media.is_none()
+                            && matches!(orig_type, "emoji" | "sticker" | "location");
+                        if !is_uneditable_kind {
+                            let sender_name = orig
+                                .sender_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("undefined"));
+                            let body_text = extract_recall_original_text(orig);
+                            let edit_opts = SendOptions {
+                                topic_id: target_topic,
+                                disable_link_preview: Some(true),
+                                reply_markup: None,
+                                ..Default::default()
+                            };
+                            let cap_html = format_recall_spoiler_html(
+                                is_room,
+                                sender_name,
+                                &body_text,
+                                en,
+                                750,
+                            );
+                            if let Some((media_kind, file_id)) = cached_spoiler_media {
+                                // Apply native Telegram media spoiler blur (`has_spoiler: true`) +
+                                // unified recall caption in-place for photos, videos, and GIFs.
+                                edited_ok = self
+                                    .tg
+                                    .edit_message_media_spoiler(
+                                        target_chat,
+                                        mid,
+                                        &media_kind,
+                                        &file_id,
+                                        &cap_html,
+                                        &edit_opts,
+                                    )
+                                    .await
+                                    .is_ok()
+                                    || self
+                                        .tg
+                                        .edit_message_caption_with_pos(
+                                            target_chat,
+                                            mid,
+                                            &cap_html,
+                                            &edit_opts,
+                                            true,
+                                        )
+                                        .await
+                                        .is_ok();
+                            } else if matches!(orig_type, "image" | "video" | "animation") {
+                                let caption_ok = self
                                     .tg
                                     .edit_message_caption_with_pos(
                                         target_chat,
@@ -1847,70 +1891,21 @@ impl Bridge {
                                     )
                                     .await
                                     .is_ok();
-                        } else if matches!(orig_type, "image" | "video" | "animation") {
-                            let caption_ok = self
-                                .tg
-                                .edit_message_caption_with_pos(
-                                    target_chat,
-                                    mid,
-                                    &cap_html,
-                                    &edit_opts,
-                                    true,
-                                )
-                                .await
-                                .is_ok();
-                            edited_ok = caption_ok || {
-                                let text_html = format_recall_spoiler_html(
-                                    is_room,
-                                    sender_name,
-                                    &body_text,
-                                    en,
-                                    3400,
-                                );
-                                self.tg
-                                    .edit_message_text(target_chat, mid, &text_html, &edit_opts)
-                                    .await
-                                    .is_ok()
-                            };
-                        } else if matches!(orig_type, "voice" | "audio" | "file" | "document") {
-                            let caption_ok = self
-                                .tg
-                                .edit_message_caption_with_pos(
-                                    target_chat,
-                                    mid,
-                                    &cap_html,
-                                    &edit_opts,
-                                    false,
-                                )
-                                .await
-                                .is_ok();
-                            edited_ok = caption_ok || {
-                                let text_html = format_recall_spoiler_html(
-                                    is_room,
-                                    sender_name,
-                                    &body_text,
-                                    en,
-                                    3400,
-                                );
-                                self.tg
-                                    .edit_message_text(target_chat, mid, &text_html, &edit_opts)
-                                    .await
-                                    .is_ok()
-                            };
-                        } else {
-                            let text_html = format_recall_spoiler_html(
-                                is_room,
-                                sender_name,
-                                &body_text,
-                                en,
-                                3400,
-                            );
-                            edited_ok = self
-                                .tg
-                                .edit_message_text(target_chat, mid, &text_html, &edit_opts)
-                                .await
-                                .is_ok()
-                                || self
+                                edited_ok = caption_ok || {
+                                    let text_html = format_recall_spoiler_html(
+                                        is_room,
+                                        sender_name,
+                                        &body_text,
+                                        en,
+                                        3400,
+                                    );
+                                    self.tg
+                                        .edit_message_text(target_chat, mid, &text_html, &edit_opts)
+                                        .await
+                                        .is_ok()
+                                };
+                            } else if matches!(orig_type, "voice" | "audio" | "file" | "document") {
+                                let caption_ok = self
                                     .tg
                                     .edit_message_caption_with_pos(
                                         target_chat,
@@ -1921,35 +1916,73 @@ impl Bridge {
                                     )
                                     .await
                                     .is_ok();
+                                edited_ok = caption_ok || {
+                                    let text_html = format_recall_spoiler_html(
+                                        is_room,
+                                        sender_name,
+                                        &body_text,
+                                        en,
+                                        3400,
+                                    );
+                                    self.tg
+                                        .edit_message_text(target_chat, mid, &text_html, &edit_opts)
+                                        .await
+                                        .is_ok()
+                                };
+                            } else {
+                                let text_html = format_recall_spoiler_html(
+                                    is_room,
+                                    sender_name,
+                                    &body_text,
+                                    en,
+                                    3400,
+                                );
+                                edited_ok = self
+                                    .tg
+                                    .edit_message_text(target_chat, mid, &text_html, &edit_opts)
+                                    .await
+                                    .is_ok()
+                                    || self
+                                        .tg
+                                        .edit_message_caption_with_pos(
+                                            target_chat,
+                                            mid,
+                                            &cap_html,
+                                            &edit_opts,
+                                            false,
+                                        )
+                                        .await
+                                        .is_ok();
+                            }
                         }
                     }
-                }
 
-                if edited_ok
-                    && let Some(mid) = target_mid
-                    && let Ok(receipt) = serde_json::from_value::<telegram::TgMessage>(
-                        serde_json::json!({
-                            "message_id": mid,
-                            "date": Utc::now().timestamp(),
-                            "chat": { "id": target_chat, "type": "supergroup" }
-                        }),
-                    )
-                {
-                    in_place_recall_edited = true;
-                    receipt
-                } else {
-                    let mut fb_opts = base_opts.clone();
-                    fb_opts.topic_id = target_topic;
-                    fb_opts.reply_to_message_id = target_mid;
-                    fb_opts.disable_link_preview = Some(true);
-                    fb_opts.disable_notification = true;
-                    fb_opts.raw_wechat_content = false;
-                    let fb_html = format_recall_fallback_html(
-                        target_mid.is_some(),
-                        &fallback_text,
-                        en,
-                    );
-                    self.tg.send_message(target_chat, &fb_html, &fb_opts).await?
+                    if edited_ok
+                        && let Some(mid) = target_mid
+                        && let Ok(receipt) = serde_json::from_value::<telegram::TgMessage>(
+                            serde_json::json!({
+                                "message_id": mid,
+                                "date": Utc::now().timestamp(),
+                                "chat": { "id": target_chat, "type": "supergroup" }
+                            }),
+                        )
+                    {
+                        in_place_recall_edited = true;
+                        receipt
+                    } else {
+                        let mut fb_opts = base_opts.clone();
+                        fb_opts.topic_id = target_topic;
+                        fb_opts.reply_to_message_id = target_mid;
+                        fb_opts.disable_link_preview = Some(true);
+                        fb_opts.disable_notification = true;
+                        fb_opts.raw_wechat_content = false;
+                        let fb_html = format_recall_fallback_html(
+                            target_mid.is_some(),
+                            &fallback_text,
+                            en,
+                        );
+                        self.tg.send_message(target_chat, &fb_html, &fb_opts).await?
+                    }
                 }
             }
         };

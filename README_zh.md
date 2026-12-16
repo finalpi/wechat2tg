@@ -348,6 +348,8 @@ PREPARE_STATE="$PWD/target/debug/wechat2tg-rs" python3 scripts/test_switch_state
 | `AI_API_URL`、`AI_API_KEY`、`AI_MODEL`、`AI_CONTEXT_LIMIT` | 否 | `/ai` 回复建议使用的 OpenAI 兼容接口（默认模型 `gpt-4o-mini`，上下文 `20` 条） |
 | `VOICE_TRANSCRIPT_PROVIDER`、`TENCENT_SECRET_ID`、`TENCENT_SECRET_KEY` | 否 | 语音转文字通道（默认 `auto` 走微信原生，可选腾讯云 ASR） |
 | `OFFICIAL_ACCOUNT_FORUM_ENABLED`（`OFFICIAL_ACCOUNT_TOPICS_ENABLED`） | 否 | 是否将公众号集中到独立话题群（默认 `false`） |
+| `TELEGRAM_RECALL_ACTION` | 否 | 微信撤回在 Telegram 端的处理方式：`notice`（默认，原地隐藏编辑/撤回提示）或 `delete`（直接干净删除原 Telegram 消息，不留提示） |
+| `TELEGRAM_SENDER_NAME_PREFIX` | 否 | 开启 `/forward` 转发其他 Telegram 群成员消息到微信时，是否在消息前附带其 Telegram 昵称前缀（默认 `false`，主人自己的消息始终不加前缀） |
 | `AUTO_ARCHIVE_DAYS` | 否 | 绑定群自动归档闲置天数（默认 `7`，填 `0` 关闭） |
 | `AUTO_DELETE_OLD_MESSAGES`、`MESSAGE_RETENTION_DAYS` | 否 | 定时清理历史消息（默认 `false` / `7` 天） |
 | `TOKIO_WORKER_THREADS` | 否 | Tokio 工作线程数（默认 `2`，兼顾低内存占用） |

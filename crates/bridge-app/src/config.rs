@@ -36,6 +36,8 @@ pub struct AppConfig {
     pub forum_override: Option<String>,
     pub forward_self_messages: bool,
     pub rich_messages_enabled: bool,
+    pub telegram_recall_action: String,
+    pub telegram_sender_name_prefix: bool,
     pub tg_retries: i32,
     pub tg_retry_delay_ms: u64,
     pub auto_create_group: bool,
@@ -296,6 +298,12 @@ impl AppConfig {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(5000),
             rich_messages_enabled: vars.boolean(&["RICH_MESSAGES_ENABLED"], true),
+            telegram_recall_action: vars
+                .get(&["TELEGRAM_RECALL_ACTION"])
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| v == "delete")
+                .unwrap_or_else(|| "notice".into()),
+            telegram_sender_name_prefix: vars.boolean(&["TELEGRAM_SENDER_NAME_PREFIX"], false),
             auto_create_group: vars.boolean(&["AUTO_CREATE_GROUP", "AUTO_CREATE_GROUPS"], true),
             auto_sync_group_meta: vars.boolean(&["AUTO_SYNC_GROUP_META"], true),
             auto_organize_folder: vars.boolean(&["AUTO_ORGANIZE_FOLDER"], true),
