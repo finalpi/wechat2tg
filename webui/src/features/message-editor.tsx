@@ -1,5 +1,6 @@
 import {forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, type KeyboardEvent, type ClipboardEvent} from 'react'
 import {cn} from '@/lib/utils'
+import {useI18n} from '@/lib/i18n'
 import {editorHasPlainEmoji, editorSelection, editorText, renderEditor, setEditorSelection} from '@/lib/rich-editor'
 
 export interface MessageEditorHandle {
@@ -26,6 +27,7 @@ interface MessageEditorProps {
 }
 
 export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>(function MessageEditor(props, forwardedRef) {
+  const {t} = useI18n()
   const element = useRef<HTMLDivElement>(null)
   const composing = useRef(false)
   const caret = useRef({start: props.value.length, end: props.value.length})
@@ -114,11 +116,11 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
   // tears down the Windows TSF/IME context in Chromium, causing the next typed key to bypass
   // the IME (e.g. typing "ok" produces literal "o" + underlined "ok"). Enforce disabled via
   // beforeinput/keydown/paste/cut/drop guards instead.
-  return <div ref={element} id="message-body" role={props.group ? 'combobox' : 'textbox'} aria-label="消息内容" aria-multiline="true" aria-disabled={props.disabled}
+  return <div ref={element} id="message-body" role={props.group ? 'combobox' : 'textbox'} aria-label={t('消息内容', 'Message body')} aria-multiline="true" aria-disabled={props.disabled}
     aria-autocomplete={props.group ? 'list' : undefined} aria-haspopup={props.group ? 'listbox' : undefined}
     aria-expanded={props.group ? props.expanded : undefined} aria-controls={props.controls} aria-activedescendant={props.activeDescendant}
-    contentEditable suppressContentEditableWarning data-placeholder="输入消息…" data-empty={composing.current ? 'false' : String(!props.value)}
-    title="Enter 发送 · Shift + Enter 换行" spellCheck={false}
+    contentEditable suppressContentEditableWarning data-placeholder={t('输入消息…', 'Type a message…')} data-empty={composing.current ? 'false' : String(!props.value)}
+    title={t('Enter 发送 · Shift + Enter 换行', 'Enter to send · Shift + Enter for new line')} spellCheck={false}
     className={cn('wx-scroll relative min-h-[44px] md:min-h-[72px] w-full overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-transparent px-0 py-1 text-[15px] leading-[1.6] text-foreground outline-none md:text-[14.5px]',
       'before:pointer-events-none before:absolute before:text-muted-foreground/70 data-[empty=true]:before:content-[attr(data-placeholder)]', props.disabled && 'cursor-not-allowed opacity-50')}
     onBeforeInput={event => {if (props.disabled) event.preventDefault()}}

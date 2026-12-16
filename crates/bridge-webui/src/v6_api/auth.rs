@@ -515,7 +515,7 @@ pub(super) struct TgPasswordBody {
     password: Option<String>,
 }
 
-fn disabled_telegram_auth_status() -> crate::TelegramAuthStatus {
+fn disabled_telegram_auth_status(is_en: bool) -> crate::TelegramAuthStatus {
     crate::TelegramAuthStatus {
         enabled: false,
         bot_connected: false,
@@ -528,7 +528,14 @@ fn disabled_telegram_auth_status() -> crate::TelegramAuthStatus {
         user_summary: None,
         step: "idle".into(),
         password_hint: None,
-        message: Some("当前未启用 Telegram（纯 WebUI / MCP 模式）".into()),
+        message: Some(
+            if is_en {
+                "Telegram is disabled (standalone WebUI / MCP mode)"
+            } else {
+                "当前未启用 Telegram（纯 WebUI / MCP 模式）"
+            }
+            .into(),
+        ),
     }
 }
 
@@ -542,7 +549,10 @@ pub(super) async fn handle_telegram_auth_status(
     }
     match &state.telegram {
         Some(port) => Json(port.telegram_auth_status().await).into_response(),
-        None => Json(disabled_telegram_auth_status()).into_response(),
+        None => {
+            let is_en = request_is_en(&headers, "zh-CN");
+            Json(disabled_telegram_auth_status(is_en)).into_response()
+        }
     }
 }
 
@@ -616,7 +626,10 @@ pub(super) async fn handle_telegram_auth_cancel(
             Ok(status) => Json(status).into_response(),
             Err(err) => internal_err(err),
         },
-        None => Json(disabled_telegram_auth_status()).into_response(),
+        None => {
+            let is_en = request_is_en(&headers, "zh-CN");
+            Json(disabled_telegram_auth_status(is_en)).into_response()
+        }
     }
 }
 

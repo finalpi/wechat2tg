@@ -30,8 +30,9 @@ import {usePwa} from '@/lib/use-pwa'
 import {useWorkspaceRoute,useWorkspaceViewport,editorsAllowReload} from '@/lib/workspace'
 import {telegramLaunch, loadTelegramSDK, connectTelegramAppearance, clearLaunchCredentials} from '@/lib/telegram-mini-app'
 import {useThemeSystem, type ThemeSystem} from '@/lib/theme-system'
+import {useI18n} from '@/lib/i18n'
 import type {ComposerDraft} from '@/features/message-composer'
-import {MessageSquare, RotateCcw} from 'lucide-react'
+import {Languages, MessageSquare, RotateCcw} from 'lucide-react'
 
 type FieldValue = string | number | boolean
 
@@ -44,6 +45,7 @@ const CREATE_TEMPLATE_DEFAULTS: Record<string, string> = {
 const TEMPLATE_KEYS = ['CONTACT_MESSAGE_GROUP', 'OFFICIAL_MESSAGE_GROUP', 'ROOM_MESSAGE_GROUP', 'CREATE_ROOM_NAME', 'CREATE_CONTACT_NAME', 'MESSAGE_DISPLAY']
 
 function Auth({onAuthed}: {onAuthed: (token: string) => void}) {
+  const {isEn, toggleLocale, t} = useI18n()
   const [token, setToken] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -59,14 +61,19 @@ function Auth({onAuthed}: {onAuthed: (token: string) => void}) {
       localStorage.setItem(TOKEN_KEY, candidate)
       onAuthed(candidate)
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : '登录失败，请重试。')
+      setError(e instanceof ApiError ? e.message : t('登录失败，请重试。', 'Sign-in failed. Please try again.'))
     } finally {
       setBusy(false)
     }
   }
 
   return (
-    <div className="chat-stage-ambient flex min-h-screen items-center justify-center bg-background p-4">
+    <div className="chat-stage-ambient relative flex min-h-screen items-center justify-center bg-background p-4">
+      <div className="absolute right-4 top-4">
+        <Button type="button" variant="outline" size="sm" className="rounded-xl" onClick={toggleLocale}>
+          <Languages data-icon="inline-start" /> {isEn ? '中文' : 'English'}
+        </Button>
+      </div>
       <Card className="w-full max-w-sm rounded-2xl border-border/80 bg-card/90 shadow-lg ring-1 ring-border/70">
         <CardHeader className="items-center gap-3 pb-4 text-center">
           <div className="flex size-12 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow-sm">
@@ -74,19 +81,19 @@ function Auth({onAuthed}: {onAuthed: (token: string) => void}) {
           </div>
           <div className="flex flex-col gap-1">
             <CardTitle className="text-lg tracking-tight">wechat2tg</CardTitle>
-            <p className="text-xs text-muted-foreground">输入访问令牌进入微信消息控制台</p>
+            <p className="text-xs text-muted-foreground">{t('输入访问令牌进入微信消息控制台', 'Enter your access token to open the WeChat console')}</p>
           </div>
         </CardHeader>
         <CardContent>
           <form onSubmit={submit} className="flex flex-col gap-4">
             <div className="flex flex-col gap-2">
-              <Label htmlFor="token">访问令牌</Label>
+              <Label htmlFor="token">{t('访问令牌', 'Access Token')}</Label>
               <Input id="token" type="password" value={token} autoFocus autoComplete="current-password"
-                placeholder="输入访问令牌" className="rounded-xl" onChange={e => setToken(e.target.value)} />
+                placeholder={t('输入访问令牌', 'Enter access token')} className="rounded-xl" onChange={e => setToken(e.target.value)} />
             </div>
             {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
             <Button type="submit" className="w-full rounded-xl" disabled={busy || !token.trim()}>
-              {busy && <Spinner />} 进入控制台
+              {busy && <Spinner />} {t('进入控制台', 'Open Console')}
             </Button>
           </form>
         </CardContent>
@@ -101,6 +108,7 @@ function FieldControl({field, value, onChange, disabled}: {
   onChange: (value: FieldValue) => void
   disabled: boolean
 }) {
+  const {t} = useI18n()
   if (field.type === 'boolean') {
     return <Switch id={field.key} checked={value === true || value === 'true'} disabled={disabled} onCheckedChange={onChange} />
   }
@@ -109,11 +117,15 @@ function FieldControl({field, value, onChange, disabled}: {
   }
   if (field.type === 'select') {
     const optionLabel = (option: string) => {
-      if (!option) return '直连'
+      if (!option) return t('直连', 'Direct')
       if (field.key === 'VOICE_TRANSCRIPT_PROVIDER') {
-        if (option === 'wechat') return '微信原生（默认，无需 API Key）'
-        if (option === 'tencent') return '腾讯云 ASR'
-        if (option === 'auto') return '自动（优先腾讯云，回退微信原生）'
+        if (option === 'wechat') return t('微信原生（默认，无需 API Key）', 'WeChat Native (default, no API key)')
+        if (option === 'tencent') return t('腾讯云 ASR', 'Tencent Cloud ASR')
+        if (option === 'auto') return t('自动（优先腾讯云，回退微信原生）', 'Auto (Tencent first, fallback to WeChat)')
+      }
+      if (field.key === 'language') {
+        if (option === 'zh-CN') return '中文 (zh-CN)'
+        if (option === 'en-US') return 'English (en-US)'
       }
       return option
     }
@@ -131,7 +143,7 @@ function FieldControl({field, value, onChange, disabled}: {
   if (field.type === 'password') {
     return (
       <Input id={field.key} type="password" value={String(value ?? '')} disabled={disabled} autoComplete="off"
-        placeholder={field.required ? '必填' : '留空保持不变'}
+        placeholder={field.required ? t('必填', 'Required') : t('留空保持不变', 'Leave empty to keep unchanged')}
         onChange={e => onChange(e.target.value)} />
     )
   }
@@ -151,6 +163,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
   miniApp?: boolean
 }) {
   const {theme, toggleTheme: onToggleTheme} = themeSystem
+  const {locale, isEn, toggleLocale, t} = useI18n()
   const [snapshot, setSnapshot] = useState<ConfigSnapshot | null>(null)
   const [draft, setDraft] = useState<Record<string, unknown>>({})
   const [active, setActive] = useState('chat-appearance')
@@ -189,7 +202,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
   }, [messageDrafts,draft,busy])
 
   useEffect(() => {
-    if(chatOnly || snapshot)return
+    if(chatOnly)return
     const controller = new AbortController()
     request<ConfigSnapshot>('/api/config',token,{signal:controller.signal}).then(value=>{
       if(!controller.signal.aborted){
@@ -203,9 +216,9 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
       else setError(e.message)
     })
     return ()=>controller.abort()
-  }, [token, onLogout, chatOnly, Boolean(snapshot)])
+  }, [token, onLogout, chatOnly, locale])
 
-  const categories = useMemo(()=>snapshot ? groupSettingsPages(snapshot.groups) : [],[snapshot?.groups])
+  const categories = useMemo(()=>snapshot ? groupSettingsPages(snapshot.groups, locale) : [],[snapshot?.groups, locale])
   useEffect(() => {
     const allPages = categories.flatMap(c => c.pages)
     if (allPages.length > 0 && !allPages.some(p => p.id === active)) {
@@ -236,10 +249,10 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
       const latest = await api.getConfig(token)
       setSnapshot(latest)
       setConflict(false)
-      setToast('已刷新最新配置。')
+      setToast(t('已刷新最新配置。', 'Configuration refreshed.'))
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onLogout()
-      setError('重新加载失败，输入已保留，请重试。')
+      setError(t('重新加载失败，输入已保留，请重试。', 'Reload failed. Your edits were preserved; please try again.'))
     } finally {
       setBusy(false)
     }
@@ -268,29 +281,31 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
         setDraft({...remaining})
       }
       setConflict(false)
-      setToast(data.restartRequired ? '已保存，重启后生效。' : '已保存。')
+      setToast(data.restartRequired ? t('已保存，重启后生效。', 'Saved. Restart required to take effect.') : t('已保存。', 'Saved.'))
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) onLogout()
       const isConflict = e instanceof ApiError && e.code === 'conflict'
       const fieldErrors: Record<string, string> = {
-        invalidSettingUrl: '服务地址格式不正确。',
-        invalidSetting: '配置项格式或范围不正确。',
-        validation: '配置项格式或范围不正确。',
-        invalidRequest: '参数格式不正确。',
-        proxyIncomplete: '请完整填写代理地址、协议与端口。',
-        portConflict: '回调端口不能与 WebUI 端口相同。',
-        runtimeUnavailable: '独立 WebUI 模式下无需配置机器人项。',
-        weakOpenApiKey: '开放接口密钥至少 16 位。',
-        invalidTemplate: '模板最多 4000 个字符。',
-        missingMessageBody: '消息正文模板需包含 #[body]。',
-        envOverridden: '该项已由环境变量锁定。',
-        invalidContextLimit: '上下文条数范围 1–200。',
+        invalidSettingUrl: t('服务地址格式不正确。', 'Invalid service URL format.'),
+        invalidSetting: t('配置项格式或范围不正确。', 'Invalid setting format or range.'),
+        validation: t('配置项格式或范围不正确。', 'Invalid setting format or range.'),
+        invalidRequest: t('参数格式不正确。', 'Invalid request parameters.'),
+        proxyIncomplete: t('请完整填写代理地址、协议与端口。', 'Please fill in proxy host, protocol, and port.'),
+        portConflict: t('回调端口不能与 WebUI 端口相同。', 'Callback port cannot match the WebUI port.'),
+        runtimeUnavailable: t('独立 WebUI 模式下无需配置机器人项。', 'Bot settings are unavailable in standalone WebUI mode.'),
+        weakOpenApiKey: t('开放接口密钥至少 16 位。', 'Open API key must be at least 16 characters.'),
+        invalidTemplate: t('模板最多 4000 个字符。', 'Template cannot exceed 4,000 characters.'),
+        missingMessageBody: t('消息正文模板需包含 #[body]。', 'Message display template must include #[body].'),
+        envOverridden: t('该项已由环境变量锁定。', 'This setting is locked by an environment variable.'),
+        invalidContextLimit: t('上下文条数范围 1–200。', 'Context limit must be between 1 and 200.'),
       }
       setConflict(isConflict)
-      if (savedParts) setToast('部分配置已保存。')
+      if (savedParts) setToast(t('部分配置已保存。', 'Some settings were saved.'))
       setError(isConflict
-        ? '配置已在别处更新，点击重新加载后再保存。'
-        : e instanceof ApiError ? `保存失败：${fieldErrors[e.code] ?? e.message}` : '保存失败，请重试。')
+        ? t('配置已在别处更新，点击重新加载后再保存。', 'Settings changed elsewhere. Click Reload before saving.')
+        : e instanceof ApiError
+          ? t('保存失败：{msg}', 'Save failed: {msg}', {msg: fieldErrors[e.code] ?? e.message})
+          : t('保存失败，请重试。', 'Save failed. Please try again.'))
     } finally {
       setBusy(false)
     }
@@ -327,7 +342,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
   })
   const resetTemplateDefaults = () => {
     if (!snapshot || busy || snapshot.demo) return
-    setToast('已还原为默认配置，点击「保存」生效。')
+    setToast(t('已还原为默认配置，点击「保存」生效。', 'Restored defaults. Click Save Changes to apply.'))
     setDraft(prev => {
       const next = {...prev}
       for (const f of fields) {
@@ -342,16 +357,16 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
   }
 
   const hasDraft = Object.keys(draft).length > 0
-  let envSectionTitle = '服务配置（重启生效）'
-  if (active === 'templates') envSectionTitle = '消息模板（实时生效）'
-  else if (active === 'ai') envSectionTitle = 'AI 接口（实时生效）'
+  let envSectionTitle = t('服务配置（重启生效）', 'Service Configuration (Restart Required)')
+  if (active === 'templates') envSectionTitle = t('消息模板（实时生效）', 'Message Templates (Live)')
+  else if (active === 'ai') envSectionTitle = t('AI 接口（实时生效）', 'AI Endpoint (Live)')
 
   const settingsBody = () => {
     if (!snapshot) {
       return (
         <div className="flex flex-col items-center gap-3 py-12">
           {error ? <Alert variant="destructive" className="max-w-md"><AlertDescription>{error}</AlertDescription></Alert> : <Spinner />}
-          <Button variant="outline" className="rounded-xl" onClick={() => void reloadConfig()}>重新加载</Button>
+          <Button variant="outline" className="rounded-xl" onClick={() => void reloadConfig()}>{t('重新加载', 'Reload')}</Button>
         </div>
       )
     }
@@ -359,7 +374,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
       return <ChatAppearance preferences={chatPreferences.preferences} onChange={chatPreferences.update} error={chatPreferences.error} themeSystem={themeSystem} />
     }
     if (snapshot.demo && ['automation', 'mcp'].includes(active)) {
-      return <Alert><AlertDescription>演示模式下不可用。</AlertDescription></Alert>
+      return <Alert><AlertDescription>{t('演示模式下不可用。', 'Unavailable in demo mode.')}</AlertDescription></Alert>
     }
     if (active === 'automation') return <AutomationPanel token={token} />
     if (active === 'mcp') return <McpPanel token={token} />
@@ -369,7 +384,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
           <CardTitle className="text-base">{activeGroup?.label}</CardTitle>
           {active === 'templates' && !snapshot.demo && (
             <Button variant="outline" size="sm" className="rounded-xl" disabled={busy || !canResetTemplates} onClick={resetTemplateDefaults}>
-              <RotateCcw data-icon="inline-start" /> 还原默认
+              <RotateCcw data-icon="inline-start" /> {t('还原默认', 'Reset defaults')}
             </Button>
           )}
         </CardHeader>
@@ -380,14 +395,14 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
             <Section title={envSectionTitle} fields={environment} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} envOverridden={snapshot.envOverridden} />
           )}
           {runtime.length > 0 && (
-            <Section title={active === 'ai' ? 'AI 偏好（实时生效）' : '实时开关'} fields={runtime} envOverridden={snapshot.envOverridden} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} />
+            <Section title={active === 'ai' ? t('AI 偏好（实时生效）', 'AI Preferences (Live)') : t('实时开关', 'Live Toggles')} fields={runtime} envOverridden={snapshot.envOverridden} currentValue={currentValue} setField={setField} busy={busy || Boolean(snapshot.demo)} />
           )}
           {active === 'ai' && aiModelField && !snapshot.demo && (
             <AITools token={token} url={aiUrl} model={aiModel} onModel={model => setField(aiModelField, model)} />
           )}
           {active === 'templates' && <TemplatePreview values={templateValues} />}
           {active === 'forward' && !snapshot.demo && <TelegramDisplayOverrides token={token} />}
-          {fields.length === 0 && <p className="text-sm text-muted-foreground">暂无配置项。</p>}
+          {fields.length === 0 && <p className="text-sm text-muted-foreground">{t('暂无配置项。', 'No settings in this section.')}</p>}
         </CardContent>
       </Card>
     )
@@ -395,12 +410,12 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
 
   const settingsPane = (
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-      <aside aria-label="设置分类侧栏" className="hidden min-h-0 w-64 shrink-0 flex-col border-r border-border/80 bg-sidebar/60 md:flex lg:w-72">
+      <aside aria-label={t('设置分类侧栏', 'Settings sidebar')} className="hidden min-h-0 w-64 shrink-0 flex-col border-r border-border/80 bg-sidebar/60 md:flex lg:w-72">
         <div className="flex h-14 shrink-0 items-center justify-between border-b border-border/75 px-4">
-          <span className="text-sm font-semibold tracking-tight">设置</span>
+          <span className="text-sm font-semibold tracking-tight">{t('设置', 'Settings')}</span>
           {snapshot?.runtimeAvailable
-            ? <Badge variant="secondary" className="bg-success/15 text-success">TG 已启用</Badge>
-            : <Badge variant="outline">纯 WebUI</Badge>}
+            ? <Badge variant="secondary" className="bg-success/15 text-success">{t('TG 已启用', 'TG Enabled')}</Badge>
+            : <Badge variant="outline">{t('纯 WebUI', 'WebUI Only')}</Badge>}
         </div>
         <div className="wx-scroll flex-1 overflow-y-auto p-2.5">
           <DesktopSettingsNavigation {...navigation} />
@@ -410,17 +425,20 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
       <div className="chat-stage-ambient flex min-h-0 min-w-0 flex-1 flex-col bg-background">
         <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border/75 bg-card/75 px-4 backdrop-blur-md md:px-6">
           <div className="flex min-w-0 flex-col">
-            <h2 className="truncate text-sm font-semibold tracking-tight">{activeGroup?.label || '设置'}</h2>
+            <h2 className="truncate text-sm font-semibold tracking-tight">{activeGroup?.label || t('设置', 'Settings')}</h2>
             {activeGroup?.caption && <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">{activeGroup.caption}</span>}
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            <Button variant="ghost" size="sm" className="rounded-xl text-xs" onClick={toggleLocale} title={t('切换为英文界面', 'Switch to Chinese')}>
+              <Languages data-icon="inline-start" /> {isEn ? '中文' : 'EN'}
+            </Button>
             {!miniApp && <NotificationSettingsDialog notifications={notifications} />}
             {snapshot && !snapshot.demo && (hasDraft || conflict) && (
               <>
-                {conflict && <Button variant="outline" size="sm" className="rounded-xl" disabled={busy} onClick={() => void reloadConfig()}>重新加载</Button>}
-                {hasDraft && <Button variant="ghost" size="sm" className="rounded-xl" disabled={busy} onClick={() => {setDraft({}); setToast(''); setError('')}}>放弃</Button>}
+                {conflict && <Button variant="outline" size="sm" className="rounded-xl" disabled={busy} onClick={() => void reloadConfig()}>{t('重新加载', 'Reload')}</Button>}
+                {hasDraft && <Button variant="ghost" size="sm" className="rounded-xl" disabled={busy} onClick={() => {setDraft({}); setToast(''); setError('')}}>{t('放弃', 'Discard')}</Button>}
                 <Button size="sm" className="rounded-xl" disabled={busy || conflict || !hasDraft} onClick={() => void save()}>
-                  {busy && <Spinner />} 保存更改
+                  {busy && <Spinner />} {t('保存更改', 'Save Changes')}
                 </Button>
               </>
             )}
@@ -429,7 +447,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
         {(error || toast || snapshot?.restartRequired) && !chatOnly && (
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-card/60 px-4 py-2 text-xs md:px-6">
             <span className={cn('text-muted-foreground', error && 'text-destructive', !error && snapshot?.restartRequired && 'text-warning')}>
-              {error || toast || (snapshot?.restartRequired ? '部分更改需重启容器后生效' : '')}
+              {error || toast || (snapshot?.restartRequired ? t('部分更改需重启容器后生效', 'Some changes require a container restart to take effect') : '')}
             </span>
           </div>
         )}
@@ -445,7 +463,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
 
   return (
     <div className={cn('workspace-shell flex min-h-0 flex-col overflow-hidden', miniApp && 'mini-app-shell')} data-workspace={chatOnly ? 'chat' : 'manage'}>
-      {!miniApp && pwa.updateReady && <div role="status" className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-b border-border/75 bg-card/80 px-3 py-1.5 text-xs text-muted-foreground"><span className="inline-block size-2 rounded-full bg-success" /><span>{pwa.error || '新版本已就绪'}</span><Button size="sm" variant="outline" className="h-6 rounded-lg px-2.5 text-xs" onClick={() => void pwa.applyUpdate()}>立即更新</Button></div>}
+      {!miniApp && pwa.updateReady && <div role="status" className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-b border-border/75 bg-card/80 px-3 py-1.5 text-xs text-muted-foreground"><span className="inline-block size-2 rounded-full bg-success" /><span>{pwa.error || t('新版本已就绪', 'A new version is ready')}</span><Button size="sm" variant="outline" className="h-6 rounded-lg px-2.5 text-xs" onClick={() => void pwa.applyUpdate()}>{t('立即更新', 'Update now')}</Button></div>}
       <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
         <AvatarCacheProvider key={token} token={token}>
           <MessagesPanel
@@ -477,6 +495,7 @@ function Section({title, fields, currentValue, setField, busy, envOverridden}: {
   busy: boolean
   envOverridden?: string[]
 }) {
+  const {t} = useI18n()
   return (
     <div className="flex flex-col gap-4">
       <h3 className="text-sm font-medium text-muted-foreground">{title}</h3>
@@ -487,7 +506,7 @@ function Section({title, fields, currentValue, setField, busy, envOverridden}: {
               {field.label}{field.required && <span className="text-destructive"> *</span>}
             </Label>
             {field.description && <p className="text-xs text-muted-foreground">{field.description}</p>}
-            {envOverridden?.includes(field.key) && <p className="text-xs text-muted-foreground"><Badge variant="outline">ENV 覆盖</Badge> 当前运行使用 {field.key}；这里编辑的是数据库值。</p>}
+            {envOverridden?.includes(field.key) && <p className="text-xs text-muted-foreground"><Badge variant="outline">{t('ENV 覆盖', 'ENV Override')}</Badge> {t('当前运行使用 {key}；这里编辑的是数据库值。', 'Currently using {key} from env; edits here update the database value.', {key: field.key})}</p>}
           </div>
           <FieldControl field={field} value={currentValue(field)} disabled={busy}
             onChange={value => setField(field, value)} />
@@ -498,25 +517,26 @@ function Section({title, fields, currentValue, setField, busy, envOverridden}: {
 }
 
 function MiniAppLogin({blocked, onAuthed}: {blocked: boolean; onAuthed: (token: string, expiresAt: number) => void}) {
+  const {t} = useI18n()
   const [error, setError] = useState('')
   useEffect(() => {
     if (blocked) return
     const controller = new AbortController()
-    if (!launch.initData) {setError('请从 Telegram 机器人菜单重新打开控制台。'); return}
+    if (!launch.initData) {setError(t('请从 Telegram 机器人菜单重新打开控制台。', 'Please reopen the console from the Telegram bot menu.')); return}
     request<{token: string; expiresAt: number}>('/api/auth/telegram', '', {
       method: 'POST', body: JSON.stringify({initData: launch.initData}), signal: controller.signal,
     }).then(session => {if (!controller.signal.aborted) onAuthed(session.token, session.expiresAt)})
       .catch(e => {if (!controller.signal.aborted) setError(e instanceof ApiError && e.status === 403
-        ? '仅机器人主人可访问。' : e instanceof ApiError && e.status === 503
-          ? 'Mini App 未启用或尚未设置机器人主人，请先完成配置。'
-          : 'Telegram 登录校验失败，请关闭后从机器人菜单重新打开。')})
+        ? t('仅机器人主人可访问。', 'Only the bot owner can access this console.') : e instanceof ApiError && e.status === 503
+          ? t('Mini App 未启用或尚未设置机器人主人，请先完成配置。', 'Mini App is disabled or bot owner is not configured yet.')
+          : t('Telegram 登录校验失败，请关闭后从机器人菜单重新打开。', 'Telegram authentication failed. Close and reopen from the bot menu.'))})
     return () => controller.abort()
-  }, [blocked, onAuthed])
+  }, [blocked, onAuthed, t])
   return <div className="mini-app-shell flex items-center justify-center p-4"><Card className="w-full max-w-sm">
-    <CardHeader><CardTitle>wechat2tg 控制台</CardTitle></CardHeader>
+    <CardHeader><CardTitle>{t('wechat2tg 控制台', 'wechat2tg Console')}</CardTitle></CardHeader>
     <CardContent>{blocked || error
-      ? <Alert><AlertDescription>{blocked ? '已退出或登录已失效，请关闭后从机器人菜单重新打开。' : error}</AlertDescription></Alert>
-      : <div className="flex items-center gap-2"><Spinner /> 正在验证 Telegram 身份</div>}
+      ? <Alert><AlertDescription>{blocked ? t('已退出或登录已失效，请关闭后从机器人菜单重新打开。', 'Signed out or session expired. Close and reopen from the bot menu.') : error}</AlertDescription></Alert>
+      : <div className="flex items-center gap-2"><Spinner /> {t('正在验证 Telegram 身份', 'Verifying Telegram identity')}</div>}
     </CardContent>
   </Card></div>
 }

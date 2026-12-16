@@ -1156,3 +1156,80 @@ async fn standalone_slash_command_endpoints_validate_and_persist_ai_context() ->
 
     Ok(())
 }
+
+#[tokio::test]
+async fn config_and_auth_endpoints_honor_accept_language_header() -> anyhow::Result<()> {
+    let (s, _, c) = setup().await?;
+    let url = listen(build_router(s.clone())).await?;
+    let tok = "web-test-session-token";
+    let has_cjk = |text: &str| text.chars().any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch));
+
+    // 1. Accept-Language: en-US returns pure English schema for all groups and fields.
+    let en_cfg: Value = c
+        .get(format!("{url}/api/config"))
+        .bearer_auth(tok)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let en_groups = en_cfg["groups"].as_array().unwrap();
+    assert!(!en_groups.is_empty());
+    for g in en_groups {
+        let label = g["label"].as_str().unwrap_or("");
+        let caption = g["caption"].as_str().unwrap_or("");
+        assert!(!has_cjk(label), "group label contained CJK in en-US: {label}");
+        assert!(
+            !has_cjk(caption),
+            "group caption contained CJK in en-US: {caption}"
+        );
+    }
+    let en_fields = en_cfg["fields"].as_array().unwrap();
+    assert!(en_fields.len() > 40);
+    for f in en_fields {
+        let key = f["key"].as_str().unwrap_or("");
+        let label = f["label"].as_str().unwrap_or("");
+        let desc = f["description"].as_str().unwrap_or("");
+        assert!(
+            !has_cjk(label),
+            "field {key} label contained CJK in en-US: {label}"
+        );
+        assert!(
+            !has_cjk(desc),
+            "field {key} description contained CJK in en-US: {desc}"
+        );
+    }
+
+    // 2. Accept-Language: zh-CN returns Chinese schema.
+    let zh_cfg: Value = c
+        .get(format!("{url}/api/config"))
+        .bearer_auth(tok)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let zh_conn = zh_cfg["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == "connection")
+        .unwrap();
+    assert_eq!(zh_conn["label"], "账号与连接");
+
+    // 3. Standalone Telegram auth status honors Accept-Language.
+    let en_tg: Value = c
+        .get(format!("{url}/api/telegram/auth/status"))
+        .bearer_auth(tok)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(!has_cjk(en_tg["message"].as_str().unwrap_or("")));
+
+    Ok(())
+}

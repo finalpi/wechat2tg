@@ -1,10 +1,19 @@
 import {useEffect, useState} from 'react'
+import {tr} from './i18n'
 import type {Contact, ContactCategory} from './messages-api'
 
-export const directoryCategories: {id:ContactCategory; label:string}[] = [
-  {id:'group',label:'群聊'}, {id:'official',label:'公众号'}, {id:'service',label:'服务号'},
-  {id:'enterprise',label:'企业微信联系人'}, {id:'person',label:'联系人'}, {id:'unknown',label:'待识别'},
+export const directoryCategories: {id:ContactCategory; label:string; enLabel:string}[] = [
+  {id:'group',label:'群聊',enLabel:'Groups'},
+  {id:'official',label:'公众号',enLabel:'Official Accounts'},
+  {id:'service',label:'服务号',enLabel:'Service Accounts'},
+  {id:'enterprise',label:'企业微信联系人',enLabel:'WeCom Contacts'},
+  {id:'person',label:'联系人',enLabel:'Contacts'},
+  {id:'unknown',label:'待识别',enLabel:'Unclassified'},
 ]
+export function categoryLabel(id: ContactCategory): string {
+  const found = directoryCategories.find(c => c.id === id)
+  return found ? tr(found.label, found.enLabel) : id
+}
 export interface ChatPreferences {hiddenCategories:ContactCategory[]}
 export const CHAT_PREFERENCES_KEY = 'webui-chat-preferences-v1'
 export function parseChatPreferences(raw:string|null):ChatPreferences {
@@ -30,7 +39,7 @@ export function useChatPreferences() {
   const update = (next:ChatPreferences)=>{
     setPreferences(next)
     try {localStorage.setItem(CHAT_PREFERENCES_KEY,JSON.stringify(next));setError('')}
-    catch {setError('浏览器无法保存偏好，本次修改仅在当前页面生效。')}
+    catch {setError(tr('浏览器无法保存偏好，本次修改仅在当前页面生效。', 'Unable to save preferences in browser storage; changes apply only to this session.'))}
   }
   return {preferences,update,error}
 }

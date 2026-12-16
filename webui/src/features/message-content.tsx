@@ -7,6 +7,7 @@ import {RedPacket} from './red-packet'
 import {VideoAccountCard} from './video-account-card'
 import {VoiceMessage} from './voice-message'
 import {wechatEmojiByText} from '@/lib/wechat-emoji'
+import {useI18n} from '@/lib/i18n'
 
 function emojiText(text: string): ReactNode {
   return text.split(/(\[[^\[\]\r\n]{1,30}\])/u).map((part, index) => {
@@ -78,6 +79,7 @@ export function AvatarCacheProvider({token,children}:{token:string;children:Reac
 }
 
 export const ContactAvatar = memo(function ContactAvatar({token, wxId, name, available, group = false, roomId, className}: {token: string; wxId: string; name: string; available?: boolean; group?: boolean; roomId?: string; className?: string}) {
+  const {t} = useI18n()
   const cache = useContext(AvatarCache)
   const [url, setUrl] = useState('')
   useEffect(() => {
@@ -124,16 +126,17 @@ export const ContactAvatar = memo(function ContactAvatar({token, wxId, name, ava
       }
     }
   }, [token, wxId, available, roomId, cache])
-  return <span role="img" aria-label={`${name || '联系人'}的头像`} className={`flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-muted text-sm font-medium text-foreground/80 ring-1 ring-border/60 ${className || ''}`}>
+  return <span role="img" aria-label={t('{name}的头像', "{name}'s avatar", {name: name || t('联系人', 'Contact')})} className={`flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-muted text-sm font-medium text-foreground/80 ring-1 ring-border/60 ${className || ''}`}>
     {url ? <img src={url} alt="" onError={()=>setUrl('')} className="size-full object-cover" /> : group ? <Users className="size-4 text-muted-foreground" /> : Array.from(name || '?')[0]}
   </span>
 })
 
 function TranscriptView({token, messageId, transcript}: {token: string; messageId: number; transcript: Transcript}) {
+  const {t} = useI18n()
   const referencedFiles = new Set(transcript.entries?.map(entry => entry.attachmentId).filter(Boolean))
   const referencedChildren = new Set(transcript.entries?.map(entry => entry.nestedId).filter(Boolean))
   return <details className="min-w-0 rounded-xl border border-border/70 bg-background/45 p-3">
-    <summary className="cursor-pointer font-medium">{transcript.title || '聊天记录'}</summary>
+    <summary className="cursor-pointer font-medium">{transcript.title || t('聊天记录', 'Chat History')}</summary>
     <div className="mt-3 flex flex-col gap-3">
       {transcript.entries?.length ? transcript.entries.map((entry, index) => <div key={`${entry.id}-${index}`} className="flex min-w-0 flex-col gap-1">
         <span className="text-xs text-muted-foreground">{entry.sender} {entry.time}</span>
@@ -144,7 +147,7 @@ function TranscriptView({token, messageId, transcript}: {token: string; messageI
       </div>) : <span className="whitespace-pre-wrap break-words">{transcript.content}</span>}
       {transcript.attachments?.filter(file => !referencedFiles.has(String(file.id))).map(file => <MediaAttachment key={`${file.path}-${file.id}`} token={token} messageId={messageId} kind={file.type} title={file.title || file.name} transcriptPath={file.path || transcript.path} attachmentId={String(file.id)} />)}
       {transcript.children?.filter(child => !referencedChildren.has(child.path)).map(child => <TranscriptView key={child.path} token={token} messageId={messageId} transcript={child} />)}
-      {transcript.truncated && <span className="text-xs text-muted-foreground">记录过长，部分内容未显示。</span>}
+      {transcript.truncated && <span className="text-xs text-muted-foreground">{t('记录过长，部分内容未显示。', 'Transcript truncated; some entries are omitted.')}</span>}
     </div>
   </details>
 }
@@ -158,6 +161,7 @@ export function isFramelessMessage(message: ChatMessage): boolean {
 }
 
 export function MessageQuoteChip({quote, onLocate}: {quote: NonNullable<ChatMessage['details']>['replyTo']; onLocate: (target: {id?: number; remoteId?: string}) => void}) {
+  const {t} = useI18n()
   if (!quote) return null
   return (
     <button
@@ -166,19 +170,20 @@ export function MessageQuoteChip({quote, onLocate}: {quote: NonNullable<ChatMess
       className="flex max-w-full items-start gap-1.5 rounded-lg border-l-2 border-primary/60 bg-background/45 px-2.5 py-1.5 text-left text-xs leading-snug text-muted-foreground transition-colors hover:bg-background/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
     >
       <span className="line-clamp-2 min-w-0 break-words">
-        {quote.name && <span className="font-medium text-foreground/85">{quote.name}：</span>}
-        <span>{quote.preview || '查看原消息'}</span>
+        {quote.name && <span className="font-medium text-foreground/85">{quote.name}{t('：', ': ')}</span>}
+        <span>{quote.preview || t('查看原消息', 'View original message')}</span>
       </span>
     </button>
   )
 }
 
 export const MessageBody = memo(function MessageBody({token, message, onLocate, hideQuote = false}: {token: string; message: ChatMessage; onLocate: (target: {id?: number; remoteId?: string}) => void; hideQuote?: boolean}) {
+  const {t} = useI18n()
   const mediaLabels: Record<string, string> = {
-    image: '图片', emoji: '表情', video: '视频', voice: '语音', audio: '音频', file: '文件',
-    video_account: '视频号', video_channel: '视频号',
-    location: '位置', link: '链接', card: '名片', miniapp: '小程序', transfer: '转账',
-    voip: '音视频通话', app: '应用消息', quote: '引用消息',
+    image: t('图片', 'Image'), emoji: t('表情', 'Sticker'), video: t('视频', 'Video'), voice: t('语音', 'Voice'), audio: t('音频', 'Audio'), file: t('文件', 'File'),
+    video_account: t('视频号', 'Channels'), video_channel: t('视频号', 'Channels'),
+    location: t('位置', 'Location'), link: t('链接', 'Link'), card: t('名片', 'Contact Card'), miniapp: t('小程序', 'Mini Program'), transfer: t('转账', 'Transfer'),
+    voip: t('音视频通话', 'Call'), app: t('应用消息', 'App Message'), quote: t('引用消息', 'Quoted Message'),
   }
   const quote = hideQuote ? undefined : message.details?.replyTo
   const articles = message.details?.articles?.length ? message.details.articles : (message.details?.url || message.type==='link' && message.details?.title ? [message.details!] : [])
@@ -192,7 +197,7 @@ export const MessageBody = memo(function MessageBody({token, message, onLocate, 
   const hasUnavailable = Boolean(message.details?.attachmentUnavailable)
   const hasTranscriptAttachments = !message.transcript && Boolean(message.transcriptAttachments?.length)
   const hasAnyContent = Boolean(quote || hasRedPacket || hasVideoAccount || hasVoice || hasText || hasArticles || hasTranscript || hasMedia || hasUnavailable || hasTranscriptAttachments)
-  const fallbackLabel = message.details?.title || mediaLabels[message.type] || (message.type && message.type !== 'text' ? message.type : '空消息')
+  const fallbackLabel = message.details?.title || mediaLabels[message.type] || (message.type && message.type !== 'text' ? message.type : t('空消息', 'Empty message'))
 
   return <div className="flex min-w-0 flex-col gap-1.5">
     {quote && <MessageQuoteChip quote={quote} onLocate={onLocate} />}
@@ -202,9 +207,9 @@ export const MessageBody = memo(function MessageBody({token, message, onLocate, 
     {hasText && <MessageText body={message.body} format={message.bodyFormat} />}
     {hasArticles && <ArticleCards token={token} articles={articles} />}
     {message.transcript ? <TranscriptView token={token} messageId={message.id} transcript={message.transcript} />
-      : message.type === 'chat_histroy' && <span className="text-xs text-muted-foreground">聊天记录暂不可用。</span>}
-    {hasMedia && <MediaAttachment token={token} messageId={message.id} kind={message.type} title={message.details?.title || mediaLabels[message.type] || '附件'} />}
-    {hasUnavailable && <span className="text-xs text-muted-foreground">附件暂不可用。</span>}
+      : message.type === 'chat_histroy' && <span className="text-xs text-muted-foreground">{t('聊天记录暂不可用。', 'Chat history unavailable.')}</span>}
+    {hasMedia && <MediaAttachment token={token} messageId={message.id} kind={message.type} title={message.details?.title || mediaLabels[message.type] || t('附件', 'Attachment')} />}
+    {hasUnavailable && <span className="text-xs text-muted-foreground">{t('附件暂不可用。', 'Attachment unavailable.')}</span>}
     {hasTranscriptAttachments && message.transcriptAttachments?.map(file => <MediaAttachment key={`${file.path}-${file.id}`} token={token} messageId={message.id} kind={file.type} transcriptPath={file.path} attachmentId={String(file.id)} title={file.title || file.name} />)}
     {!hasAnyContent && <span className="text-[13px] text-muted-foreground">[{fallbackLabel}]</span>}
   </div>

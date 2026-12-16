@@ -1,3 +1,5 @@
+import {tr} from './i18n'
+
 /** Request idempotency key; retain it across retries of the same operation. */
 export function createRequestId(): string {
   const crypto = globalThis.crypto
@@ -5,7 +7,7 @@ export function createRequestId(): string {
   // getRandomValues is available on older WebViews and HTTP origins where
   // randomUUID (a secure-context API) is absent. Keep cryptographic entropy.
   if (typeof crypto?.getRandomValues !== 'function') {
-    throw new Error('当前浏览器不支持安全请求编号，请使用新版浏览器或 Telegram 客户端。')
+    throw new Error(tr('当前浏览器不支持安全请求编号，请使用新版浏览器或 Telegram 客户端。', 'Secure request IDs are not supported in this browser. Please update your browser or Telegram client.'))
   }
   const bytes = crypto.getRandomValues(new Uint8Array(16))
   bytes[6] = (bytes[6] & 0x0f) | 0x40

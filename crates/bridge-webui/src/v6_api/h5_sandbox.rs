@@ -779,7 +779,8 @@ fn build_wechat_h5_shim(sid: &str, scheme: &str, authority: &str) -> String {
 
   function showPayNotice() {{
     var el = document.createElement('div');
-    el.textContent = '微信支付收银台需在手机微信客户端内完成';
+    var lang = (navigator.language || '').toLowerCase();
+    el.textContent = lang.indexOf('zh') === 0 ? '微信支付收银台需在手机微信客户端内完成' : 'WeChat Pay must be completed in the WeChat mobile app';
     el.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:2147483647;background:rgba(20,20,24,0.92);color:#fff;padding:8px 16px;border-radius:999px;font-size:13px;box-shadow:0 4px 16px rgba(0,0,0,0.25);';
     document.body && document.body.appendChild(el);
     setTimeout(function() {{ el.remove(); }}, 2800);

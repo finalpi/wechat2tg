@@ -28,6 +28,7 @@ import {
   type Member,
   type RoomManagementInfo,
 } from '@/lib/messages-api'
+import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 
 function isSelectableFriend(c: Contact, excluded?: Set<string>): boolean {
@@ -54,6 +55,7 @@ function FriendPickerList({
   onToggle: (contact: Contact) => void
   onAuthError: (error: unknown) => void
 }) {
+  const {t} = useI18n()
   const [query, setQuery] = useState('')
   const [rows, setRows] = useState<Contact[]>([])
   const [offset, setOffset] = useState(0)
@@ -111,8 +113,8 @@ function FriendPickerList({
       <div className="relative">
         <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
         <Input
-          aria-label="搜索好友"
-          placeholder="搜索好友昵称或备注"
+          aria-label={t('搜索好友', 'Search friends')}
+          placeholder={t('搜索好友昵称或备注', 'Search friend name or remark')}
           value={query}
           maxLength={60}
           onChange={e => setQuery(e.target.value)}
@@ -124,7 +126,7 @@ function FriendPickerList({
         {loading ? (
           <div className="flex flex-1 items-center justify-center py-8"><Spinner /></div>
         ) : !visible.length ? (
-          <p className="py-8 text-center text-xs text-muted-foreground">未找到可选好友</p>
+          <p className="py-8 text-center text-xs text-muted-foreground">{t('未找到可选好友', 'No selectable friends found')}</p>
         ) : (
           visible.map(contact => {
             const checked = selected.has(contact.wxId)
@@ -151,7 +153,7 @@ function FriendPickerList({
         )}
         {hasMore && (
           <Button variant="ghost" size="sm" className="mx-auto my-1 text-xs" disabled={moreBusy} onClick={loadMore}>
-            {moreBusy && <Spinner className="size-3" />} 加载更多好友
+            {moreBusy && <Spinner className="size-3" />} {t('加载更多好友', 'Load more friends')}
           </Button>
         )}
       </div>
@@ -173,6 +175,7 @@ export function CreateGroupDialog({
   onCreated: (roomWxId: string, name: string) => void
   onAuthError: (error: unknown) => void
 }) {
+  const {t} = useI18n()
   const [open, setOpen] = useState(false)
   const [selected, setSelected] = useState<Map<string, Contact>>(new Map())
   const [groupName, setGroupName] = useState('')
@@ -204,7 +207,7 @@ export function CreateGroupDialog({
     try {
       const res = await messagesApi.createGroup(token, Array.from(selected.keys()), groupName)
       setOpen(false)
-      onCreated(res.roomWxId, res.name || groupName.trim() || '新建群聊')
+      onCreated(res.roomWxId, res.name || groupName.trim() || t('新建群聊', 'New Group'))
     } catch (err) {
       setError(messageError(err))
       onAuthError(err)
@@ -220,8 +223,8 @@ export function CreateGroupDialog({
           variant="ghost"
           size="icon"
           className="size-8 shrink-0 rounded-xl bg-muted/80 text-muted-foreground hover:bg-accent hover:text-foreground"
-          aria-label="发起群聊"
-          title="发起群聊"
+          aria-label={t('发起群聊', 'New group chat')}
+          title={t('发起群聊', 'New group chat')}
           disabled={!online || Boolean(demo)}
         >
           <Plus className="size-4" />
@@ -230,9 +233,9 @@ export function CreateGroupDialog({
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
-            <Users className="size-4 text-primary" /> 发起微信群聊
+            <Users className="size-4 text-primary" /> {t('发起微信群聊', 'Create WeChat Group')}
           </DialogTitle>
-          <DialogDescription>至少选择 2 位微信好友（含自己共 3 人）即可创建群聊，群名可留空后续修改。</DialogDescription>
+          <DialogDescription>{t('至少选择 2 位微信好友（含自己共 3 人）即可创建群聊，群名可留空后续修改。', 'Select at least 2 friends to create a group. Group name is optional.')}</DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-3">
           {selected.size > 0 && (
@@ -240,7 +243,7 @@ export function CreateGroupDialog({
               {Array.from(selected.values()).map(item => (
                 <Badge key={item.wxId} variant="secondary" className="gap-1 pr-1 text-xs font-normal">
                   <span className="max-w-[100px] truncate">{item.name || item.wxId}</span>
-                  <button type="button" aria-label={`移除 ${item.name}`} onClick={() => toggle(item)} className="rounded hover:bg-accent">
+                  <button type="button" aria-label={t('移除 {name}', 'Remove {name}', {name: item.name})} onClick={() => toggle(item)} className="rounded hover:bg-accent">
                     <X className="size-3" />
                   </button>
                 </Badge>
@@ -249,10 +252,10 @@ export function CreateGroupDialog({
           )}
           <FriendPickerList token={token} open={open} selected={selected} onToggle={toggle} onAuthError={onAuthError} />
           <div className="flex flex-col gap-1">
-            <label htmlFor="create-group-name" className="text-xs text-muted-foreground">群名称（可选，创建后自动设置）</label>
+            <label htmlFor="create-group-name" className="text-xs text-muted-foreground">{t('群名称（可选，创建后自动设置）', 'Group name (optional)')}</label>
             <Input
               id="create-group-name"
-              placeholder="留空则使用微信默认群名"
+              placeholder={t('留空则使用微信默认群名', 'Leave empty for default WeChat name')}
               maxLength={64}
               value={groupName}
               onChange={e => setGroupName(e.target.value)}
@@ -261,14 +264,14 @@ export function CreateGroupDialog({
           </div>
           {error && <Alert variant="destructive" className="py-2"><AlertDescription className="text-xs">{error}</AlertDescription></Alert>}
           <div className="flex items-center justify-end gap-2 pt-1">
-            <Button variant="outline" size="sm" disabled={busy} onClick={() => setOpen(false)}>取消</Button>
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => setOpen(false)}>{t('取消', 'Cancel')}</Button>
             <Button
               size="sm"
               className="rounded-xl"
               disabled={busy || selected.size < 2 || !online}
               onClick={submit}
             >
-              {busy ? <Spinner className="size-3.5" /> : `创建群聊 (${selected.size})`}
+              {busy ? <Spinner className="size-3.5" /> : t('创建群聊 ({n})', 'Create Group ({n})', {n: selected.size})}
             </Button>
           </div>
         </div>
@@ -297,6 +300,7 @@ export function ChatInfoDialog({
   onChanged?: () => void
   onAuthError: (error: unknown) => void
 }) {
+  const {t} = useI18n()
   const isGroup = contact.kind === 'group' && contact.wxId.endsWith('@chatroom')
   const isDeletableFriend = contact.kind === 'contact'
     && !contact.wxId.endsWith('@chatroom')
@@ -363,7 +367,7 @@ export function ChatInfoDialog({
     try {
       const res = await messagesApi.renameGroup(token, contact.wxId, nameInput.trim())
       setInfo(prev => prev ? {...prev, name: res.name} : prev)
-      setFeedback({kind: 'ok', text: `群名称已更新为「${res.name}」`})
+      setFeedback({kind: 'ok', text: t('群名称已更新为「{name}」', 'Group renamed to "{name}"', {name: res.name})})
       onRenamed?.(res.name)
       onChanged?.()
     } catch (err) {
@@ -383,7 +387,7 @@ export function ChatInfoDialog({
       const res = await messagesApi.setGroupAnnouncement(token, contact.wxId, value)
       setAnnounceInput(res.announcement)
       setInfo(prev => prev ? {...prev, announcement: res.announcement} : prev)
-      setFeedback({kind: 'ok', text: res.announcement ? '群公告已发布' : '群公告已清空'})
+      setFeedback({kind: 'ok', text: res.announcement ? t('群公告已发布', 'Announcement published') : t('群公告已清空', 'Announcement cleared')})
       onChanged?.()
     } catch (err) {
       setFeedback({kind: 'err', text: messageError(err)})
@@ -406,8 +410,8 @@ export function ChatInfoDialog({
       setFeedback({
         kind: 'ok',
         text: res.mode === 'added'
-          ? `已直接拉入 ${res.memberWxIds.length} 位好友进群`
-          : `已向 ${res.memberWxIds.length} 位好友发送入群邀请`,
+          ? t('已直接拉入 {n} 位好友进群', 'Added {n} friends to the group', {n: res.memberWxIds.length})
+          : t('已向 {n} 位好友发送入群邀请', 'Sent group invitations to {n} friends', {n: res.memberWxIds.length}),
       })
       onChanged?.()
     } catch (err) {
@@ -444,8 +448,8 @@ export function ChatInfoDialog({
           variant="ghost"
           size="icon"
           className="size-8 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
-          aria-label={isGroup ? '群聊管理' : '好友信息'}
-          title={isGroup ? '群聊信息与管理' : '好友信息与管理'}
+          aria-label={isGroup ? t('群聊管理', 'Group management') : t('好友信息', 'Friend info')}
+          title={isGroup ? t('群聊信息与管理', 'Group info & settings') : t('好友信息与管理', 'Friend info & settings')}
         >
           <MoreHorizontal className="size-[18px]" />
         </Button>
@@ -455,9 +459,9 @@ export function ChatInfoDialog({
           <>
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2 text-base">
-                <UserPlus className="size-4 text-primary" /> 邀请好友进群
+                <UserPlus className="size-4 text-primary" /> {t('邀请好友进群', 'Invite Friends')}
               </DialogTitle>
-              <DialogDescription>超过 40 人或开启群主确认的群将自动发送入群邀请。</DialogDescription>
+              <DialogDescription>{t('超过 40 人或开启群主确认的群将自动发送入群邀请。', 'Groups over 40 members or with approval enabled receive invite links automatically.')}</DialogDescription>
             </DialogHeader>
             <div className="flex flex-col gap-3">
               <FriendPickerList
@@ -479,14 +483,14 @@ export function ChatInfoDialog({
                 </Alert>
               )}
               <div className="flex justify-end gap-2">
-                <Button variant="outline" size="sm" disabled={Boolean(busyAction)} onClick={() => setSubView('main')}>返回</Button>
+                <Button variant="outline" size="sm" disabled={Boolean(busyAction)} onClick={() => setSubView('main')}>{t('返回', 'Back')}</Button>
                 <Button
                   size="sm"
                   className="rounded-xl"
                   disabled={Boolean(busyAction) || !inviteSelected.size || !online}
                   onClick={submitInvite}
                 >
-                  {busyAction === 'invite' ? <Spinner className="size-3.5" /> : `确认邀请 (${inviteSelected.size})`}
+                  {busyAction === 'invite' ? <Spinner className="size-3.5" /> : t('确认邀请 ({n})', 'Invite ({n})', {n: inviteSelected.size})}
                 </Button>
               </div>
             </div>
@@ -498,12 +502,12 @@ export function ChatInfoDialog({
                 <span className="truncate">{info?.name || contact.name || contact.wxId}</span>
                 {info && (
                   <Badge variant={info.isAdmin ? 'default' : 'secondary'} className="shrink-0 text-[11px]">
-                    {info.isOwner ? '群主' : info.isAdmin ? '群管理员' : '普通成员'}
+                    {info.isOwner ? t('群主', 'Owner') : info.isAdmin ? t('群管理员', 'Admin') : t('普通成员', 'Member')}
                   </Badge>
                 )}
               </DialogTitle>
               <DialogDescription className="text-xs">
-                {info ? `共 ${info.memberCount || members.length} 位成员 · ${contact.wxId}` : contact.wxId}
+                {info ? t('共 {n} 位成员 · {id}', '{n} members · {id}', {n: info.memberCount || members.length, id: contact.wxId}) : contact.wxId}
               </DialogDescription>
             </DialogHeader>
             {loading ? (
@@ -519,8 +523,8 @@ export function ChatInfoDialog({
                 {/* WeChat-style member avatar grid with dashed "+" invite tile */}
                 <div>
                   <div className="mb-2 flex items-center justify-between text-xs text-muted-foreground">
-                    <span>群成员</span>
-                    <span>{info?.memberCount || members.length} 人</span>
+                    <span>{t('群成员', 'Members')}</span>
+                    <span>{t('{n} 人', '{n}', {n: info?.memberCount || members.length})}</span>
                   </div>
                   <div className="grid grid-cols-5 gap-2.5 rounded-xl border border-border/70 bg-background/45 p-3">
                     {members.slice(0, 9).map(member => (
@@ -538,7 +542,7 @@ export function ChatInfoDialog({
                       <span className="flex size-10 items-center justify-center rounded-xl border border-dashed border-muted-foreground/45 text-muted-foreground transition-colors hover:border-primary hover:text-primary">
                         <Plus className="size-4" />
                       </span>
-                      <span className="text-[11px] text-muted-foreground">邀请</span>
+                      <span className="text-[11px] text-muted-foreground">{t('邀请', 'Invite')}</span>
                     </button>
                   </div>
                 </div>
@@ -547,10 +551,10 @@ export function ChatInfoDialog({
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-center justify-between">
                     <label htmlFor="wx-group-name-edit" className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                      <ShieldCheck className="size-3.5 text-primary" /> 群聊名称
+                      <ShieldCheck className="size-3.5 text-primary" /> {t('群聊名称', 'Group Name')}
                     </label>
                     {!info?.isAdmin && (
-                      <span className="flex items-center gap-1 text-[11px] text-muted-foreground"><Lock className="size-3" /> 仅群主/管理员可修改</span>
+                      <span className="flex items-center gap-1 text-[11px] text-muted-foreground"><Lock className="size-3" /> {t('仅群主/管理员可修改', 'Owner / Admin only')}</span>
                     )}
                   </div>
                   <div className="flex gap-2">
@@ -568,7 +572,7 @@ export function ChatInfoDialog({
                       disabled={!canManageAdminSettings || !nameInput.trim() || nameInput.trim() === (info?.name || '') || Boolean(busyAction)}
                       onClick={saveGroupName}
                     >
-                      {busyAction === 'name' ? <Spinner className="size-3" /> : '保存'}
+                      {busyAction === 'name' ? <Spinner className="size-3" /> : t('保存', 'Save')}
                     </Button>
                   </div>
                 </div>
@@ -577,10 +581,10 @@ export function ChatInfoDialog({
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-center justify-between">
                     <label htmlFor="wx-group-announce-edit" className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                      <Megaphone className="size-3.5 text-primary" /> 群公告
+                      <Megaphone className="size-3.5 text-primary" /> {t('群公告', 'Announcement')}
                     </label>
                     {!info?.isAdmin && (
-                      <span className="flex items-center gap-1 text-[11px] text-muted-foreground"><Lock className="size-3" /> 仅群主/管理员可修改</span>
+                      <span className="flex items-center gap-1 text-[11px] text-muted-foreground"><Lock className="size-3" /> {t('仅群主/管理员可修改', 'Owner / Admin only')}</span>
                     )}
                   </div>
                   <Textarea
@@ -588,7 +592,7 @@ export function ChatInfoDialog({
                     value={announceInput}
                     maxLength={2000}
                     rows={3}
-                    placeholder={info?.isAdmin ? '输入群公告内容…' : '暂无群公告'}
+                    placeholder={info?.isAdmin ? t('输入群公告内容…', 'Enter group announcement…') : t('暂无群公告', 'No announcement')}
                     disabled={!canManageAdminSettings || Boolean(busyAction)}
                     onChange={e => setAnnounceInput(e.target.value)}
                     className="resize-none text-[13px]"
@@ -597,7 +601,7 @@ export function ChatInfoDialog({
                     <div className="flex justify-end gap-2">
                       {info.announcement && (
                         <Button variant="outline" size="sm" className="h-7 text-xs" disabled={!canManageAdminSettings || Boolean(busyAction)} onClick={() => void saveAnnouncement(true)}>
-                          清空公告
+                          {t('清空公告', 'Clear')}
                         </Button>
                       )}
                       <Button
@@ -606,7 +610,7 @@ export function ChatInfoDialog({
                         disabled={!canManageAdminSettings || announceInput.trim() === (info?.announcement || '') || Boolean(busyAction)}
                         onClick={() => void saveAnnouncement(false)}
                       >
-                        {busyAction === 'announce' ? <Spinner className="size-3" /> : '发布公告'}
+                        {busyAction === 'announce' ? <Spinner className="size-3" /> : t('发布公告', 'Publish')}
                       </Button>
                     </div>
                   )}
@@ -616,11 +620,11 @@ export function ChatInfoDialog({
                 <div className="border-t pt-3">
                   {confirmDanger ? (
                     <div className="flex flex-col gap-2 rounded-md border border-destructive/30 bg-destructive/5 p-3">
-                      <p className="text-xs text-destructive">确认退出微信群「{info?.name || contact.name}」？退出后不可撤销，本地绑定将同步解除。</p>
+                      <p className="text-xs text-destructive">{t('确认退出微信群「{name}」？退出后不可撤销，本地绑定将同步解除。', 'Leave WeChat group "{name}"? This cannot be undone and removes local bindings.', {name: info?.name || contact.name})}</p>
                       <div className="flex justify-end gap-2">
-                        <Button variant="outline" size="sm" className="h-7 text-xs" disabled={Boolean(busyAction)} onClick={() => setConfirmDanger(false)}>取消</Button>
+                        <Button variant="outline" size="sm" className="h-7 text-xs" disabled={Boolean(busyAction)} onClick={() => setConfirmDanger(false)}>{t('取消', 'Cancel')}</Button>
                         <Button variant="destructive" size="sm" className="h-7 text-xs" disabled={Boolean(busyAction)} onClick={executeDangerAction}>
-                          {busyAction === 'danger' ? <Spinner className="size-3" /> : '确认退出群聊'}
+                          {busyAction === 'danger' ? <Spinner className="size-3" /> : t('确认退出群聊', 'Leave Group')}
                         </Button>
                       </div>
                     </div>
@@ -631,7 +635,7 @@ export function ChatInfoDialog({
                       disabled={!online || Boolean(demo)}
                       onClick={() => setConfirmDanger(true)}
                     >
-                      <LogOut className="size-4" /> 退出群聊
+                      <LogOut className="size-4" /> {t('退出群聊', 'Leave Group')}
                     </Button>
                   )}
                 </div>
@@ -641,8 +645,8 @@ export function ChatInfoDialog({
         ) : (
           <>
             <DialogHeader>
-              <DialogTitle className="text-base">好友信息</DialogTitle>
-              <DialogDescription className="text-xs">管理当前微信好友</DialogDescription>
+              <DialogTitle className="text-base">{t('好友信息', 'Friend Info')}</DialogTitle>
+              <DialogDescription className="text-xs">{t('管理当前微信好友', 'Manage this WeChat friend')}</DialogDescription>
             </DialogHeader>
             <div className="flex flex-col gap-4">
               <div className="flex items-center gap-3 rounded-xl border border-border/70 bg-background/45 p-3">
@@ -650,9 +654,9 @@ export function ChatInfoDialog({
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[15px] font-medium text-foreground">{contact.name || contact.wxId}</p>
                   {contact.nickname && contact.nickname !== contact.name && (
-                    <p className="truncate text-xs text-muted-foreground">昵称：{contact.nickname}</p>
+                    <p className="truncate text-xs text-muted-foreground">{t('昵称：{name}', 'Nickname: {name}', {name: contact.nickname})}</p>
                   )}
-                  <p className="truncate text-[11px] text-muted-foreground">微信 ID：{contact.wxId}</p>
+                  <p className="truncate text-[11px] text-muted-foreground">{t('微信 ID：{id}', 'WeChat ID: {id}', {id: contact.wxId})}</p>
                 </div>
               </div>
               {feedback && (
@@ -663,11 +667,11 @@ export function ChatInfoDialog({
               <div className="border-t pt-3">
                 {confirmDanger ? (
                   <div className="flex flex-col gap-2 rounded-md border border-destructive/30 bg-destructive/5 p-3">
-                    <p className="text-xs text-destructive">确认删除微信好友「{contact.name || contact.wxId}」？删除后不可撤销，本地缓存与绑定会一并解除。</p>
+                    <p className="text-xs text-destructive">{t('确认删除微信好友「{name}」？删除后不可撤销，本地缓存与绑定会一并解除。', 'Delete WeChat friend "{name}"? This cannot be undone and clears local cache and bindings.', {name: contact.name || contact.wxId})}</p>
                     <div className="flex justify-end gap-2">
-                      <Button variant="outline" size="sm" className="h-7 text-xs" disabled={Boolean(busyAction)} onClick={() => setConfirmDanger(false)}>取消</Button>
+                      <Button variant="outline" size="sm" className="h-7 text-xs" disabled={Boolean(busyAction)} onClick={() => setConfirmDanger(false)}>{t('取消', 'Cancel')}</Button>
                       <Button variant="destructive" size="sm" className="h-7 text-xs" disabled={Boolean(busyAction)} onClick={executeDangerAction}>
-                        {busyAction === 'danger' ? <Spinner className="size-3" /> : '确认删除好友'}
+                        {busyAction === 'danger' ? <Spinner className="size-3" /> : t('确认删除好友', 'Delete Friend')}
                       </Button>
                     </div>
                   </div>
@@ -678,7 +682,7 @@ export function ChatInfoDialog({
                     disabled={!online || Boolean(demo)}
                     onClick={() => setConfirmDanger(true)}
                   >
-                    <Trash2 className="size-4" /> 删除好友
+                    <Trash2 className="size-4" /> {t('删除好友', 'Delete Friend')}
                   </Button>
                 )}
               </div>

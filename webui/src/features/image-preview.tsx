@@ -4,11 +4,13 @@ import {Button} from '@/components/ui/button'
 import {Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger} from '@/components/ui/dialog'
 import {clampImagePan, imageLayout} from '@/lib/image-viewer'
 import {fitPreviewDimensions, type MediaDimensions} from '@/lib/scroll-anchor'
+import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 
 export function ImagePreview({url, name, emoji = false, intrinsicSize, onError}: {
   url: string; name: string; emoji?: boolean; intrinsicSize?: MediaDimensions | null; onError?: () => void
 }) {
+  const {t} = useI18n()
   const [open, setOpen] = useState(false)
   const [zoom, setZoom] = useState(1)
   const [rotation, setRotation] = useState(0)
@@ -38,7 +40,7 @@ export function ImagePreview({url, name, emoji = false, intrinsicSize, onError}:
   const reset = () => {setZoom(1); setRotation(0); setPan({x: 0, y: 0})}
   return <Dialog open={open} onOpenChange={value => {setOpen(value); if (value) reset()}}>
     <DialogTrigger asChild>
-      <button type="button" className={cn('block w-fit max-w-full cursor-zoom-in overflow-hidden rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', !emoji && 'ring-1 ring-border/70')} aria-label={`预览 ${name}`}>
+      <button type="button" className={cn('block w-fit max-w-full cursor-zoom-in overflow-hidden rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', !emoji && 'ring-1 ring-border/70')} aria-label={t('预览 {name}', 'Preview {name}', {name})}>
         <img
           src={url}
           alt={name}
@@ -56,8 +58,8 @@ export function ImagePreview({url, name, emoji = false, intrinsicSize, onError}:
       className="flex h-[92dvh] max-w-[calc(100vw-1rem)] flex-col gap-0 overflow-hidden rounded-2xl border-border/80 bg-popover p-0 text-popover-foreground sm:max-w-[94vw]">
       <header className="flex min-w-0 items-center gap-3 border-b border-border/75 px-4 py-3">
         <DialogTitle className="min-w-0 flex-1 truncate text-sm">{name}</DialogTitle>
-        <Button variant="ghost" size="icon" asChild className="shrink-0 hover:bg-accent hover:text-foreground"><a href={url} download={name} aria-label="下载图片"><Download /></a></Button>
-        <DialogClose asChild><Button variant="ghost" size="icon" aria-label="关闭预览" className="shrink-0 rounded-full hover:bg-accent hover:text-foreground"><X /></Button></DialogClose>
+        <Button variant="ghost" size="icon" asChild className="shrink-0 hover:bg-accent hover:text-foreground"><a href={url} download={name} aria-label={t('下载图片', 'Download image')}><Download /></a></Button>
+        <DialogClose asChild><Button variant="ghost" size="icon" aria-label={t('关闭预览', 'Close preview')} className="shrink-0 rounded-full hover:bg-accent hover:text-foreground"><X /></Button></DialogClose>
       </header>
       <div ref={setStage} data-slot="image-viewer-stage" className="relative min-h-0 flex-1 overflow-hidden" style={{touchAction: 'none', cursor: canPan ? 'grab' : 'default'}}
         onDoubleClick={() => setZoom(value => value === 1 ? 2 : 1)}
@@ -76,12 +78,12 @@ export function ImagePreview({url, name, emoji = false, intrinsicSize, onError}:
         </div>
       </div>
       <footer className="flex shrink-0 items-center justify-center gap-1 border-t border-border/75 px-2 py-3">
-        <Button variant="ghost" size="icon" aria-label="缩小" disabled={zoom <= 0.25} onClick={() => setZoom(value => Math.max(0.25, value - 0.25))}><ZoomOut /></Button>
+        <Button variant="ghost" size="icon" aria-label={t('缩小', 'Zoom out')} disabled={zoom <= 0.25} onClick={() => setZoom(value => Math.max(0.25, value - 0.25))}><ZoomOut /></Button>
         <span className="w-16 text-center text-xs tabular-nums" aria-live="polite">{Math.round(zoom * 100)}%</span>
-        <Button variant="ghost" size="icon" aria-label="放大" disabled={zoom >= 4} onClick={() => setZoom(value => Math.min(4, value + 0.25))}><ZoomIn /></Button>
+        <Button variant="ghost" size="icon" aria-label={t('放大', 'Zoom in')} disabled={zoom >= 4} onClick={() => setZoom(value => Math.min(4, value + 0.25))}><ZoomIn /></Button>
         <span className="mx-2 h-5 w-px bg-border" />
-        <Button variant="ghost" size="icon" aria-label="旋转" onClick={() => {setRotation(value => (value + 90) % 360); setPan({x: 0, y: 0})}}><RotateCw /></Button>
-        <Button variant="ghost" size="icon" aria-label="适应窗口" onClick={reset}><Maximize /></Button>
+        <Button variant="ghost" size="icon" aria-label={t('旋转', 'Rotate')} onClick={() => {setRotation(value => (value + 90) % 360); setPan({x: 0, y: 0})}}><RotateCw /></Button>
+        <Button variant="ghost" size="icon" aria-label={t('适应窗口', 'Fit to window')} onClick={reset}><Maximize /></Button>
       </footer>
     </DialogContent>
   </Dialog>

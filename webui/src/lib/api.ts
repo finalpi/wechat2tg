@@ -1,3 +1,5 @@
+import {getLocale, tr} from './i18n'
+
 export type FieldType = 'text' | 'password' | 'number' | 'select' | 'boolean' | 'textarea'
 export type FieldSource = 'environment' | 'runtime'
 
@@ -58,17 +60,18 @@ export async function request<T>(path: string, token: string, init?: RequestInit
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
+        'Accept-Language': getLocale(),
         ...(init?.headers || {}),
       },
     })
   } catch {
-    throw new ApiError('无法连接服务，请检查网络。', 'networkError')
+    throw new ApiError(tr('无法连接服务，请检查网络。', 'Unable to connect to the server. Please check your network.'), 'networkError')
   }
-  if (response.status === 401) throw new ApiError('访问令牌不正确，请重试。', 'unauthorized', 401)
+  if (response.status === 401) throw new ApiError(tr('访问令牌不正确，请重试。', 'Invalid access token. Please try again.'), 'unauthorized', 401)
   let body: any = {}
   try { body = await response.json() } catch { /* ignore */ }
   const detail = typeof body?.detail === 'string' && body.detail.trim() ? body.detail.trim() : undefined
-  if (!response.ok) throw new ApiError(body?.error === 'demoReadOnly' ? '演示模式下此功能只读，不会调用真实服务。' : body?.error || 'serverError', body?.error || 'serverError', response.status, body?.issues, detail)
+  if (!response.ok) throw new ApiError(body?.error === 'demoReadOnly' ? tr('演示模式下此功能只读，不会调用真实服务。', 'Read-only in demo mode; real services will not be called.') : body?.error || 'serverError', body?.error || 'serverError', response.status, body?.issues, detail)
   return body as T
 }
 

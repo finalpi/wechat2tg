@@ -18,6 +18,7 @@ import {
   type MediaDimensions,
   type ScrollAnchorSnapshot,
 } from '@/lib/scroll-anchor'
+import {useI18n} from '@/lib/i18n'
 import {ImagePreview} from './image-preview'
 
 const scheduleMedia = createMediaQueue(4, {lifo: true})
@@ -27,6 +28,7 @@ type TransferStage = 'idle' | 'fetching' | 'downloading' | 'saved'
 export const MediaAttachment = memo(function MediaAttachment({token, messageId, title, kind, transcriptPath, attachmentId}: {
   token: string; messageId: number; title?: string; kind?: string; transcriptPath?: string; attachmentId?: string
 }) {
+  const {t} = useI18n()
   const cacheKey = `${messageId}:${transcriptPath || ''}:${attachmentId || ''}`
   const host = useRef<HTMLDivElement>(null)
   const controller = useRef<AbortController | null>(null)
@@ -193,35 +195,35 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
 
   const isEmoji = kind === 'emoji'
   const placeholderSize = dims ? fitPreviewDimensions(dims.width, dims.height, isEmoji) : null
-  const transferVerb = activeAction === 'download' ? '下载中' : '加载中'
+  const transferVerb = activeAction === 'download' ? t('下载中', 'Downloading') : t('加载中', 'Loading')
   const transferText = stage === 'fetching'
-    ? '正在从微信拉取…'
+    ? t('正在从微信拉取…', 'Fetching from WeChat…')
     : stage === 'downloading'
       ? `${transferVerb} ${progress ? formatTransferProgress(progress.loaded, progress.total, progress.percent) : ''}`.trim()
       : stage === 'saved'
-        ? '已开始保存'
+        ? t('已开始保存', 'Saving started')
         : ''
   const showProgressBar = busy && (stage === 'fetching' || stage === 'downloading')
   const download = busy && activeAction !== 'preview'
-    ? <Button variant="ghost" size="icon" aria-label="取消下载" title="取消" onClick={cancelLoad}><X /></Button>
-    : <Button variant="ghost" size="icon" disabled={busy} aria-label="下载附件" title={stage === 'saved' ? '已开始保存' : '下载附件'} onClick={() => void load('download')}>{stage === 'saved' ? <Check className="text-success" /> : <Download />}</Button>
+    ? <Button variant="ghost" size="icon" aria-label={t('取消下载', 'Cancel download')} title={t('取消', 'Cancel')} onClick={cancelLoad}><X /></Button>
+    : <Button variant="ghost" size="icon" disabled={busy} aria-label={t('下载附件', 'Download attachment')} title={stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载附件', 'Download attachment')} onClick={() => void load('download')}>{stage === 'saved' ? <Check className="text-success" /> : <Download />}</Button>
 
   return <div ref={host} data-slot="media-attachment" data-kind={kind} className="flex min-w-0 max-w-full flex-col gap-2">
-    {image && url && !error ? <ImagePreview url={url} name={media?.name || title || '图片'} emoji={isEmoji} intrinsicSize={dims} onError={() => {pendingAnchor.current = captureScrollAnchor(host.current); setError('图片加载失败，请重试。')}} />
+    {image && url && !error ? <ImagePreview url={url} name={media?.name || title || t('图片', 'Image')} emoji={isEmoji} intrinsicSize={dims} onError={() => {pendingAnchor.current = captureScrollAnchor(host.current); setError(t('图片加载失败，请重试。', 'Failed to load image. Please retry.'))}} />
       : video ? <div className="w-80 max-w-full overflow-hidden rounded-xl border border-border/75 bg-card/80 ring-1 ring-border/60">
-        {playing && url ? <video src={url} poster={poster || undefined} controls autoPlay playsInline preload="metadata" className="max-h-80 w-full bg-background" onError={() => {pendingAnchor.current = captureScrollAnchor(host.current); setError('浏览器无法播放此视频，请下载后查看。')}} />
+        {playing && url ? <video src={url} poster={poster || undefined} controls autoPlay playsInline preload="metadata" className="max-h-80 w-full bg-background" onError={() => {pendingAnchor.current = captureScrollAnchor(host.current); setError(t('浏览器无法播放此视频，请下载后查看。', 'Browser cannot play this video. Download it to view.'))}} />
           : <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-muted text-foreground">
-            {poster && <img src={poster} alt={title || '视频缩略图'} decoding="async" className="absolute inset-0 size-full object-contain" onError={() => {if (urls.current.poster) {URL.revokeObjectURL(urls.current.poster); urls.current.poster = ''} setPoster(''); setPreviewFailed(true)}} />}
+            {poster && <img src={poster} alt={title || t('视频缩略图', 'Video thumbnail')} decoding="async" className="absolute inset-0 size-full object-contain" onError={() => {if (urls.current.poster) {URL.revokeObjectURL(urls.current.poster); urls.current.poster = ''} setPoster(''); setPreviewFailed(true)}} />}
             {busy && activeAction !== 'preview' ? (
               <div role="status" className="relative z-10 flex items-center gap-2 rounded-full bg-background/85 px-3.5 py-1.5 text-xs font-medium text-foreground shadow-md ring-1 ring-border/80 backdrop-blur-sm tabular-nums">
                 <Spinner className="size-3.5 shrink-0" />
-                <span>{transferText || '加载中…'}</span>
-                <button type="button" onClick={cancelLoad} aria-label="取消" className="ml-0.5 rounded-full p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground">
+                <span>{transferText || t('加载中…', 'Loading…')}</span>
+                <button type="button" onClick={cancelLoad} aria-label={t('取消', 'Cancel')} className="ml-0.5 rounded-full p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground">
                   <X className="size-3.5" />
                 </button>
               </div>
             ) : (
-              <button type="button" aria-label={`播放 ${title || '视频'}`} disabled={busy} onClick={() => void load('open')}
+              <button type="button" aria-label={t('播放 {name}', 'Play {name}', {name: title || t('视频', 'video')})} disabled={busy} onClick={() => void load('open')}
                 className="absolute inset-0 flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
                 <span className="relative flex size-12 items-center justify-center rounded-full bg-background/75 text-foreground shadow-sm ring-1 ring-border/80 backdrop-blur-sm">{busy ? <Spinner /> : <Play className="ml-0.5 size-5 fill-current" />}</span>
               </button>
@@ -240,7 +242,7 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         <div className="flex items-center gap-2 px-3 py-1.5">
           <Film className="size-4 shrink-0 text-muted-foreground" />
           <div className="flex min-w-0 flex-1 flex-col">
-            <span className="truncate text-sm">{media?.name || title || '视频'}</span>
+            <span className="truncate text-sm">{media?.name || title || t('视频', 'Video')}</span>
             {((busy && activeAction !== 'preview' && playing) || stage === 'saved') && (
               <span className="truncate text-[11px] text-muted-foreground tabular-nums">{transferText}</span>
             )}
@@ -252,11 +254,11 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
             <Progress value={stage === 'downloading' ? progress?.percent : null} indeterminate={stage === 'fetching'} label={transferText} />
           </div>
         )}
-        {previewFailed && !playing && <p className="px-3 pb-2 text-xs text-muted-foreground">缩略图暂不可用，可点击播放或下载。</p>}
+        {previewFailed && !playing && <p className="px-3 pb-2 text-xs text-muted-foreground">{t('缩略图暂不可用，可点击播放或下载。', 'Thumbnail unavailable. Click to play or download.')}</p>}
       </div>
       : image && !error ? <div
         role="status"
-        aria-label={transferText || '正在加载图片'}
+        aria-label={transferText || t('正在加载图片', 'Loading image')}
         style={placeholderSize && dims ? {width: placeholderSize.width, aspectRatio: `${dims.width} / ${dims.height}`} : undefined}
         className={placeholderSize
           ? 'flex max-h-80 max-w-full flex-col items-center justify-center gap-2 rounded-xl bg-muted/60 px-3 ring-1 ring-border/70'
@@ -267,7 +269,7 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         <Spinner />
         {showProgressBar && stage === 'downloading' && progress?.percent !== null && progress && (progress.total === null || progress.total >= 150 * 1024) && (
           <div className="flex w-full max-w-28 flex-col items-center gap-1">
-            <Progress value={progress.percent} className="h-1" label={`图片加载中 ${progress.percent}%`} />
+            <Progress value={progress.percent} className="h-1" label={t('图片加载中 {pct}%', 'Loading image {pct}%', {pct: progress.percent})} />
             <span className="text-[11px] text-muted-foreground tabular-nums">{progress.percent}%</span>
           </div>
         )}
@@ -279,20 +281,20 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         </div>
         {stage === 'saved' && <span className="text-[11px] text-muted-foreground">{transferText}</span>}
       </div>
-      : audio && busy && !error ? <div role="status" aria-label={transferText || '正在加载语音'} className="flex w-52 max-w-full flex-col gap-1.5 rounded-xl border border-border/70 bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-        <div className="flex items-center gap-2 tabular-nums"><Spinner className="size-3.5 shrink-0" /><span className="truncate">{transferText || '加载语音…'}</span></div>
+      : audio && busy && !error ? <div role="status" aria-label={transferText || t('正在加载语音', 'Loading audio')} className="flex w-52 max-w-full flex-col gap-1.5 rounded-xl border border-border/70 bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+        <div className="flex items-center gap-2 tabular-nums"><Spinner className="size-3.5 shrink-0" /><span className="truncate">{transferText || t('加载语音…', 'Loading audio…')}</span></div>
         <Progress value={stage === 'downloading' ? progress?.percent : null} indeterminate={stage === 'fetching'} className="h-1" label={transferText} />
       </div>
       : <Attachment state={busy ? 'processing' : error ? 'error' : 'done'} className="min-w-56 max-w-full rounded-xl border-border/70 bg-background/45">
         <AttachmentMedia className="rounded-xl bg-primary/15 text-primary"><FileText /></AttachmentMedia>
         <AttachmentContent>
-          <AttachmentTitle>{media?.name || title || '附件'}</AttachmentTitle>
+          <AttachmentTitle>{media?.name || title || t('附件', 'Attachment')}</AttachmentTitle>
           <AttachmentDescription className="tabular-nums">
             {busy || stage === 'saved'
               ? transferText
               : media
                 ? formatTransferSize(media.size)
-                : previewable ? '点击查看或下载' : '点击下载附件'}
+                : previewable ? t('点击查看或下载', 'Click to view or download') : t('点击下载附件', 'Click to download')}
           </AttachmentDescription>
           {showProgressBar && (
             <Progress
@@ -306,7 +308,7 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         <AttachmentActions>
           {download}
           {previewable && !url && !error && !busy && (
-            <Button variant="ghost" size="sm" onClick={() => void load('open')}><ImageIcon /> 查看</Button>
+            <Button variant="ghost" size="sm" onClick={() => void load('open')}><ImageIcon /> {t('查看', 'View')}</Button>
           )}
         </AttachmentActions>
       </Attachment>}
@@ -319,7 +321,7 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
           URL.revokeObjectURL(urls.current.file); urls.current.file = ''; setUrl(''); setPlaying(false)
         }
         void load(retryAction)
-      }}><RefreshCw className="size-3" />重试</Button>
+      }}><RefreshCw className="size-3" />{t('重试', 'Retry')}</Button>
     </AlertDescription></Alert>}
   </div>
 })

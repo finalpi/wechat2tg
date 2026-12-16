@@ -7,6 +7,7 @@ import {Alert, AlertDescription} from '@/components/ui/alert'
 import {messagesApi, messageError, type ChatMessage, type MediaFile, type TransferProgress} from '@/lib/messages-api'
 import {createMediaQueue} from '@/lib/media-queue'
 import {findMessageViewport} from '@/lib/scroll-anchor'
+import {useI18n} from '@/lib/i18n'
 import {ImagePreview} from './image-preview'
 
 const scheduleChannels = createMediaQueue()
@@ -23,8 +24,9 @@ function formatDurationBadge(seconds?: number): string {
 }
 
 export function VideoAccountCard({token, message}: {token: string; message: ChatMessage}) {
+  const {t} = useI18n()
   const va = message.details?.videoAccount
-  const nickname = va?.nickname?.trim() || message.details?.title?.trim() || '微信视频号'
+  const nickname = va?.nickname?.trim() || message.details?.title?.trim() || t('微信视频号', 'WeChat Channels')
   const description = va?.description?.trim() || message.details?.description?.trim() || ''
   const durationLabel = formatDurationBadge(va?.durationSec)
   const isLive = Boolean(va?.isLive)
@@ -196,13 +198,13 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
   }, [token, message.id, markSaved])
 
   const isImagePost = Boolean(media?.mime.startsWith('image/'))
-  const transferVerb = activeAction === 'download' ? '下载中' : '加载中'
+  const transferVerb = activeAction === 'download' ? t('下载中', 'Downloading') : t('加载中', 'Loading')
   const transferText = stage === 'fetching'
-    ? '正在从微信拉取…'
+    ? t('正在从微信拉取…', 'Fetching from WeChat…')
     : stage === 'downloading'
       ? `${transferVerb} ${progress ? formatTransferProgress(progress.loaded, progress.total, progress.percent) : ''}`.trim()
       : stage === 'saved'
-        ? '已开始保存'
+        ? t('已开始保存', 'Saving started')
         : ''
   const showProgressBar = busy && (stage === 'fetching' || stage === 'downloading')
 
@@ -213,7 +215,7 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
       className="w-72 max-w-full overflow-hidden rounded-xl border border-border/75 bg-card/95 shadow-xs ring-1 ring-border/50 sm:w-80"
     >
       {playing && mediaUrl && isImagePost ? (
-        <ImagePreview url={mediaUrl} name={description || nickname} onError={() => setError('图片加载失败，请重试。')} />
+        <ImagePreview url={mediaUrl} name={description || nickname} onError={() => setError(t('图片加载失败，请重试。', 'Failed to load image. Please retry.'))} />
       ) : playing && mediaUrl ? (
         <video
           src={mediaUrl}
@@ -223,7 +225,7 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
           playsInline
           preload="metadata"
           className="max-h-96 w-full bg-black"
-          onError={() => setError('浏览器无法播放此视频，请下载后查看。')}
+          onError={() => setError(t('浏览器无法播放此视频，请下载后查看。', 'Browser cannot play this video. Download it to view.'))}
         />
       ) : (
         <div className="relative aspect-video w-full overflow-hidden bg-muted/80">
@@ -252,12 +254,12 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
               {isLive ? (
                 <>
                   <span className="size-1.5 rounded-full bg-red-500" />
-                  视频号直播
+                  {t('视频号直播', 'Channels Live')}
                 </>
               ) : (
                 <>
                   <Clapperboard className="size-3" />
-                  视频号
+                  {t('视频号', 'Channels')}
                 </>
               )}
             </span>
@@ -273,8 +275,8 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
               <div className="absolute inset-0 flex items-center justify-center bg-black/30">
                 <div role="status" className="flex items-center gap-2 rounded-full bg-black/75 px-3.5 py-1.5 text-xs font-medium text-white shadow-md ring-1 ring-white/20 backdrop-blur-xs tabular-nums">
                   <Spinner className="size-3.5 shrink-0 text-white" />
-                  <span>{transferText || '加载中…'}</span>
-                  <button type="button" onClick={cancelMedia} aria-label="取消" className="ml-0.5 rounded-full p-0.5 text-white/75 hover:bg-white/15 hover:text-white">
+                  <span>{transferText || t('加载中…', 'Loading…')}</span>
+                  <button type="button" onClick={cancelMedia} aria-label={t('取消', 'Cancel')} className="ml-0.5 rounded-full p-0.5 text-white/75 hover:bg-white/15 hover:text-white">
                     <X className="size-3.5" />
                   </button>
                 </div>
@@ -282,7 +284,7 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
             ) : (
               <button
                 type="button"
-                aria-label={`播放视频号 ${nickname}`}
+                aria-label={t('播放视频号 {name}', 'Play Channels video {name}', {name: nickname})}
                 onClick={() => void loadMedia('open')}
                 className="absolute inset-0 flex items-center justify-center bg-black/15 transition-colors hover:bg-black/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               >
@@ -317,8 +319,8 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
                 type="button"
                 variant="ghost"
                 size="icon"
-                aria-label="取消下载"
-                title="取消"
+                aria-label={t('取消下载', 'Cancel download')}
+                title={t('取消', 'Cancel')}
                 onClick={cancelMedia}
                 className="size-7 shrink-0"
               >
@@ -329,8 +331,8 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
                 type="button"
                 variant="ghost"
                 size="icon"
-                aria-label="下载视频号视频"
-                title={stage === 'saved' ? '已开始保存' : '下载视频号视频'}
+                aria-label={t('下载视频号视频', 'Download Channels video')}
+                title={stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载视频号视频', 'Download Channels video')}
                 onClick={() => void loadMedia('download')}
                 className="size-7 shrink-0"
               >
@@ -353,7 +355,7 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
           </p>
         )}
         {isLive && (
-          <p className="text-[11px] text-muted-foreground/80">直播内容请在微信客户端观看</p>
+          <p className="text-[11px] text-muted-foreground/80">{t('直播内容请在微信客户端观看', 'Watch live streams in WeChat')}</p>
         )}
         {error && (
           <Alert variant="destructive" className="mt-1 py-1.5">
@@ -367,7 +369,7 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
                 onClick={() => void loadMedia('open')}
                 className="h-6 px-1.5 text-xs"
               >
-                <RefreshCw className="mr-1 size-3" />重试
+                <RefreshCw className="mr-1 size-3" />{t('重试', 'Retry')}
               </Button>
             </AlertDescription>
           </Alert>

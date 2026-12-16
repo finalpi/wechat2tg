@@ -20,8 +20,9 @@ import {Button} from '@/components/ui/button'
 import {Badge} from '@/components/ui/badge'
 import {Input} from '@/components/ui/input'
 import {Spinner} from '@/components/ui/spinner'
-import {SLASH_COMMANDS, type SlashCommandSpec} from '@/lib/slash-commands'
+import {SLASH_COMMANDS, slashCommandDescription, type SlashCommandSpec} from '@/lib/slash-commands'
 import type {AiStatusResult, ChatMessage, TelegramAuthStatus, WechatAuthStatus} from '@/lib/messages-api'
+import {tr, useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 
 export type AiRunMode = 'auto' | 'reply' | 'analyze'
@@ -76,27 +77,27 @@ export type SlashDockState =
       detail?: string
     }
 
-const AI_PRESETS: {label: string; prompt: string; mode: AiRunMode}[] = [
-  {label: '回复建议', prompt: '', mode: 'reply'},
-  {label: '总结聊天', prompt: '请简明总结这段聊天记录的核心结论和待办事项', mode: 'analyze'},
-  {label: '分析图/文档', prompt: '请分析聊天中的图片或文档内容，提炼关键信息', mode: 'analyze'},
-  {label: '委婉拒绝', prompt: '委婉礼貌地拒绝，不伤和气', mode: 'reply'},
-  {label: '翻译', prompt: '请将最近关键消息翻译成自然通顺的中文（若是中文则翻译成英文）', mode: 'analyze'},
+const AI_PRESETS: {label: string; enLabel: string; prompt: string; enPrompt: string; mode: AiRunMode}[] = [
+  {label: '回复建议', enLabel: 'Reply Ideas', prompt: '', enPrompt: '', mode: 'reply'},
+  {label: '总结聊天', enLabel: 'Summarize', prompt: '请简明总结这段聊天记录的核心结论和待办事项', enPrompt: 'Summarize the key takeaways and action items from this conversation concisely.', mode: 'analyze'},
+  {label: '分析图/文档', enLabel: 'Analyze Media', prompt: '请分析聊天中的图片或文档内容，提炼关键信息', enPrompt: 'Analyze the images or documents in this chat and extract the key information.', mode: 'analyze'},
+  {label: '委婉拒绝', enLabel: 'Polite Decline', prompt: '委婉礼貌地拒绝，不伤和气', enPrompt: 'Politely and tactfully decline while keeping a friendly tone.', mode: 'reply'},
+  {label: '翻译', enLabel: 'Translate', prompt: '请将最近关键消息翻译成自然通顺的中文（若是中文则翻译成英文）', enPrompt: 'Translate the recent key messages into natural English (or Chinese if already in English).', mode: 'analyze'},
 ]
 
 function describeFocusMessage(msg: ChatMessage): string {
-  const who = msg.direction === 'outgoing' ? '我' : (msg.senderDisplayName || msg.senderName || '对方')
+  const who = msg.direction === 'outgoing' ? tr('我', 'Me') : (msg.senderDisplayName || msg.senderName || tr('对方', 'Peer'))
   const body = msg.body?.trim()
   const typeLabel: Record<string, string> = {
-    image: '[图片]',
-    file: msg.details?.title ? `[文件: ${msg.details.title}]` : '[文件]',
-    voice: '[语音]',
-    video: '[视频]',
-    link: msg.details?.title ? `[链接: ${msg.details.title}]` : '[链接]',
-    chat_histroy: '[合并转发记录]',
+    image: tr('[图片]', '[Image]'),
+    file: msg.details?.title ? tr('[文件: {title}]', '[File: {title}]', {title: msg.details.title}) : tr('[文件]', '[File]'),
+    voice: tr('[语音]', '[Voice]'),
+    video: tr('[视频]', '[Video]'),
+    link: msg.details?.title ? tr('[链接: {title}]', '[Link: {title}]', {title: msg.details.title}) : tr('[链接]', '[Link]'),
+    chat_histroy: tr('[合并转发记录]', '[Chat History]'),
   }
   const snippet = body || typeLabel[msg.type] || `[${msg.type}]`
-  return `${who}：${snippet}`
+  return `${who}${tr('：', ': ')}${snippet}`
 }
 
 export function SlashCommandDock({
@@ -120,6 +121,7 @@ export function SlashCommandDock({
   onRunCommandSpec: (spec: SlashCommandSpec) => void
   onOpenSettings?: () => void
 }) {
+  const {isEn, t} = useI18n()
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null)
   const [refineInput, setRefineInput] = useState('')
 
@@ -154,7 +156,7 @@ export function SlashCommandDock({
   return (
     <div
       role="region"
-      aria-label="快捷指令结果"
+      aria-label={t('快捷指令结果', 'Slash command result')}
       className="mb-2 flex flex-col overflow-hidden rounded-2xl border border-border/80 bg-card/95 shadow-md ring-1 ring-primary/10 backdrop-blur-md"
     >
       {/* Header bar */}
@@ -166,15 +168,15 @@ export function SlashCommandDock({
           <code className="truncate rounded-md bg-background/70 px-1.5 py-0.5 text-xs font-medium text-foreground">
             {state.command}
           </code>
-          <span className="hidden text-[11px] text-muted-foreground sm:inline">仅自己可见</span>
+          <span className="hidden text-[11px] text-muted-foreground sm:inline">{t('仅自己可见', 'Only visible to you')}</span>
           {state.kind === 'ai-reply' && state.model && !state.loading && (
             <Badge variant="secondary" className="hidden h-5 px-1.5 text-[10px] font-normal md:inline-flex">
               {[
                 state.model,
-                state.historyCount !== undefined ? `${state.historyCount} 条上下文` : '',
-                state.imageCount ? `${state.imageCount} 张图` : '',
-                state.docCount ? `${state.docCount} 份文档` : '',
-                state.supportsVision === false ? '纯文本模式' : '',
+                state.historyCount !== undefined ? t('{n} 条上下文', '{n} msgs', {n: state.historyCount}) : '',
+                state.imageCount ? t('{n} 张图', '{n} img', {n: state.imageCount}) : '',
+                state.docCount ? t('{n} 份文档', '{n} doc', {n: state.docCount}) : '',
+                state.supportsVision === false ? t('纯文本模式', 'Text only') : '',
               ].filter(Boolean).join(' · ')}
             </Badge>
           )}
@@ -194,9 +196,9 @@ export function SlashCommandDock({
                         ? 'bg-primary text-primary-foreground'
                         : 'text-muted-foreground hover:bg-muted hover:text-foreground',
                     )}
-                    title={`读取最近 ${n} 条聊天记录重新生成`}
+                    title={t('读取最近 {n} 条聊天记录重新生成', 'Regenerate with last {n} messages', {n})}
                   >
-                    {n}条
+                    {t('{n}条', '{n}', {n})}
                   </button>
                 ))}
               </div>
@@ -205,8 +207,8 @@ export function SlashCommandDock({
                 variant="ghost"
                 size="icon"
                 className="size-6 rounded-lg"
-                title="重新生成"
-                aria-label="重新生成 AI 结果"
+                title={t('重新生成', 'Regenerate')}
+                aria-label={t('重新生成 AI 结果', 'Regenerate AI result')}
                 onClick={() => onRunAi(state.prompt, state.limit, {mode: state.mode, focusMessage: state.focusMessage})}
               >
                 <RefreshCw className="size-3.5" />
@@ -218,7 +220,7 @@ export function SlashCommandDock({
             variant="ghost"
             size="icon"
             className="size-6 rounded-lg"
-            aria-label="关闭指令结果"
+            aria-label={t('关闭指令结果', 'Close command panel')}
             onClick={onClose}
           >
             <X className="size-3.5" />
@@ -232,29 +234,32 @@ export function SlashCommandDock({
           <div className="flex flex-col gap-2.5">
             {/* Quick presets + optional focused message pill */}
             <div className="flex flex-wrap items-center gap-1.5">
-              {AI_PRESETS.map(preset => (
+              {AI_PRESETS.map(preset => {
+                const presetPrompt = isEn ? preset.enPrompt : preset.prompt
+                return (
                 <button
                   key={preset.label}
                   type="button"
                   disabled={state.loading}
-                  onClick={() => onRunAi(preset.prompt, state.limit, {mode: preset.mode, focusMessage: state.focusMessage})}
+                  onClick={() => onRunAi(presetPrompt, state.limit, {mode: preset.mode, focusMessage: state.focusMessage})}
                   className={cn(
                     'rounded-lg border px-2 py-0.5 text-[11px] transition-colors disabled:opacity-50',
-                    state.prompt === preset.prompt && state.mode === preset.mode
+                    state.prompt === presetPrompt && state.mode === preset.mode
                       ? 'border-primary/40 bg-primary/15 font-medium text-primary'
                       : 'border-border/75 bg-background/60 text-muted-foreground hover:border-primary/30 hover:text-foreground',
                   )}
                 >
-                  {preset.label}
+                  {isEn ? preset.enLabel : preset.label}
                 </button>
-              ))}
+                )
+              })}
             </div>
 
             {state.focusMessage && (
               <div className="flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/8 px-2.5 py-1.5 text-xs">
                 <span className="inline-flex min-w-0 items-center gap-1.5 text-foreground/90">
                   <FileText className="size-3.5 shrink-0 text-primary" />
-                  <span className="truncate">重点消息：{describeFocusMessage(state.focusMessage)}</span>
+                  <span className="truncate">{t('重点消息：', 'Focused: ')}{describeFocusMessage(state.focusMessage)}</span>
                 </span>
                 <button
                   type="button"
@@ -262,7 +267,7 @@ export function SlashCommandDock({
                   onClick={() => onRunAi(state.prompt, state.limit, {mode: state.mode, focusMessage: null})}
                   className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-background/70 hover:text-foreground"
                 >
-                  取消锁定
+                  {t('取消锁定', 'Clear focus')}
                 </button>
               </div>
             )}
@@ -272,8 +277,8 @@ export function SlashCommandDock({
                 <Spinner className="size-4" />
                 <span>
                   {state.mode === 'analyze'
-                    ? '正在读取聊天上下文、图片与文档进行分析…'
-                    : '正在结合聊天风格生成 3 条自然回复建议…'}
+                    ? t('正在读取聊天上下文、图片与文档进行分析…', 'Analyzing chat history, images, and documents…')
+                    : t('正在结合聊天风格生成 3 条自然回复建议…', 'Generating 3 natural reply suggestions…')}
                 </span>
               </div>
             ) : state.error ? (
@@ -281,7 +286,7 @@ export function SlashCommandDock({
                 <span>{state.error}</span>
                 {state.errorCode === 'aiNotConfigured' && onOpenSettings && (
                   <Button type="button" variant="outline" size="sm" className="h-7 rounded-lg text-xs" onClick={onOpenSettings}>
-                    <Settings className="size-3.5" /> 前往 AI 配置
+                    <Settings className="size-3.5" /> {t('前往 AI 配置', 'Configure AI')}
                   </Button>
                 )}
               </div>
@@ -289,7 +294,7 @@ export function SlashCommandDock({
               <>
                 <div className="flex flex-col gap-2 rounded-xl border border-border/75 bg-background/75 p-3">
                   <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-foreground">
-                    {state.rawText || state.suggestions.join('\n') || 'AI 未返回文本内容。'}
+                    {state.rawText || state.suggestions.join('\n') || t('AI 未返回文本内容。', 'AI returned no text.')}
                   </div>
                   <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/60 pt-2">
                     <Button
@@ -300,7 +305,7 @@ export function SlashCommandDock({
                       onClick={() => copyText(state.rawText || state.suggestions.join('\n'), -1)}
                     >
                       {copiedIdx === -1 ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
-                      {copiedIdx === -1 ? '已复制' : '复制全文'}
+                      {copiedIdx === -1 ? t('已复制', 'Copied') : t('复制全文', 'Copy All')}
                     </Button>
                     <Button
                       type="button"
@@ -309,7 +314,7 @@ export function SlashCommandDock({
                       className="h-7 gap-1 rounded-lg px-2.5 text-xs"
                       onClick={() => onFillInput(state.rawText || state.suggestions.join('\n'))}
                     >
-                      填入输入框
+                      {t('填入输入框', 'Insert into input')}
                     </Button>
                   </div>
                 </div>
@@ -325,11 +330,11 @@ export function SlashCommandDock({
                   <Input
                     value={refineInput}
                     onChange={e => setRefineInput(e.target.value)}
-                    placeholder="继续追问或换个要求（如：提取待办、帮我草拟回复）…"
+                    placeholder={t('继续追问或换个要求（如：提取待办、帮我草拟回复）…', 'Ask a follow-up or adjust prompt (e.g. list tasks, draft a reply)…')}
                     className="h-8 flex-1 rounded-xl bg-background/70 text-xs"
                   />
                   <Button type="submit" size="sm" variant="outline" className="h-8 shrink-0 rounded-xl px-2.5 text-xs">
-                    <Sparkles className="size-3.5" /> 提问
+                    <Sparkles className="size-3.5" /> {t('提问', 'Ask')}
                   </Button>
                 </form>
               </>
@@ -344,7 +349,7 @@ export function SlashCommandDock({
                       <button
                         type="button"
                         onClick={() => onFillInput(text)}
-                        title="点击填入输入框"
+                        title={t('点击填入输入框', 'Click to insert into input')}
                         className="min-w-0 flex-1 text-left text-[13px] leading-relaxed text-foreground whitespace-pre-wrap break-words focus-visible:outline-none"
                       >
                         {text}
@@ -355,8 +360,8 @@ export function SlashCommandDock({
                           variant="ghost"
                           size="icon"
                           className="size-7 rounded-lg text-muted-foreground hover:text-foreground"
-                          title="复制"
-                          aria-label="复制建议"
+                          title={t('复制', 'Copy')}
+                          aria-label={t('复制建议', 'Copy suggestion')}
                           onClick={() => copyText(text, idx)}
                         >
                           {copiedIdx === idx ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
@@ -367,10 +372,10 @@ export function SlashCommandDock({
                           size="sm"
                           className="h-7 gap-1 rounded-lg px-2 text-[11px]"
                           disabled={!online}
-                          title="直接发送到微信"
+                          title={t('直接发送到微信', 'Send directly to WeChat')}
                           onClick={() => onDirectSend(text)}
                         >
-                          <Send className="size-3" /> 发送
+                          <Send className="size-3" /> {t('发送', 'Send')}
                         </Button>
                       </div>
                     </div>
@@ -388,11 +393,11 @@ export function SlashCommandDock({
                   <Input
                     value={refineInput}
                     onChange={e => setRefineInput(e.target.value)}
-                    placeholder="补充要求（如：委婉拒绝、更正式、总结文档、分析截图）…"
+                    placeholder={t('补充要求（如：委婉拒绝、更正式、总结文档、分析截图）…', 'Add instructions (e.g. polite decline, more formal, summarize)…')}
                     className="h-8 flex-1 rounded-xl bg-background/70 text-xs"
                   />
                   <Button type="submit" size="sm" variant="outline" className="h-8 shrink-0 rounded-xl px-2.5 text-xs">
-                    <Sparkles className="size-3.5" /> 重新生成
+                    <Sparkles className="size-3.5" /> {t('重新生成', 'Regenerate')}
                   </Button>
                 </form>
               </>
@@ -403,17 +408,17 @@ export function SlashCommandDock({
         {state.kind === 'status' && (
           state.loading ? (
             <div className="flex items-center gap-2 py-3 text-xs text-muted-foreground">
-              <Spinner className="size-4" /> 正在读取运行状态…
+              <Spinner className="size-4" /> {t('正在读取运行状态…', 'Checking runtime status…')}
             </div>
           ) : state.error ? (
             <p className="text-xs text-destructive">{state.error}</p>
           ) : (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <div className="flex flex-col gap-1 rounded-xl border border-border/70 bg-background/60 p-2.5">
-                <span className="text-[11px] text-muted-foreground">微信会话</span>
+                <span className="text-[11px] text-muted-foreground">{t('微信会话', 'WeChat Session')}</span>
                 <div className="flex items-center gap-1.5">
                   <Badge variant={state.wechat?.online ? 'secondary' : 'outline'} className="text-[11px]">
-                    {state.wechat?.online ? '在线' : '未登录'}
+                    {state.wechat?.online ? t('在线', 'Online') : t('未登录', 'Offline')}
                   </Badge>
                   {state.wechat?.deviceType && (
                     <span className="text-xs text-muted-foreground">{state.wechat.deviceType}</span>
@@ -427,30 +432,30 @@ export function SlashCommandDock({
               </div>
 
               <div className="flex flex-col gap-1 rounded-xl border border-border/70 bg-background/60 p-2.5">
-                <span className="text-[11px] text-muted-foreground">Telegram 桥接</span>
+                <span className="text-[11px] text-muted-foreground">{t('Telegram 桥接', 'Telegram Bridge')}</span>
                 <Badge variant={state.telegram?.botConnected ? 'secondary' : 'outline'} className="w-fit text-[11px]">
                   {!state.telegram?.enabled
-                    ? '未启用（独立模式）'
+                    ? t('未启用（独立模式）', 'Disabled (Standalone)')
                     : state.telegram.botConnected
-                      ? 'Bot 在线'
-                      : '后台重连中'}
+                      ? t('Bot 在线', 'Bot Online')
+                      : t('后台重连中', 'Reconnecting')}
                 </Badge>
                 {state.telegram?.enabled && (
                   <span className="truncate text-xs text-muted-foreground">
-                    {state.telegram.userAuthorized ? '个人号已登录' : '仅 Bot 模式'}
+                    {state.telegram.userAuthorized ? t('个人号已登录', 'User MTProto Signed In') : t('仅 Bot 模式', 'Bot Only')}
                   </span>
                 )}
               </div>
 
               <div className="flex flex-col gap-1 rounded-xl border border-border/70 bg-background/60 p-2.5">
-                <span className="text-[11px] text-muted-foreground">AI 助手</span>
+                <span className="text-[11px] text-muted-foreground">{t('AI 助手', 'AI Assistant')}</span>
                 <div className="flex items-center gap-1.5">
                   <Badge variant={state.ai?.configured ? 'secondary' : 'outline'} className="text-[11px]">
-                    {state.ai?.configured ? '已配置' : '未配置'}
+                    {state.ai?.configured ? t('已配置', 'Configured') : t('未配置', 'Not Configured')}
                   </Badge>
                   {state.ai && (
                     <span className="text-[11px] tabular-nums text-muted-foreground">
-                      上下文 {state.ai.contextLimit} 条
+                      {t('上下文 {n} 条', '{n} msgs context', {n: state.ai.contextLimit})}
                     </span>
                   )}
                 </div>
@@ -459,7 +464,7 @@ export function SlashCommandDock({
                     <span className="truncate text-xs font-medium text-foreground">{state.ai.model}</span>
                     {state.ai.supportsVision !== undefined && (
                       <Badge variant="outline" className="h-4 px-1 text-[10px] font-normal">
-                        {state.ai.supportsVision ? '多模态读图' : '仅纯文本'}
+                        {state.ai.supportsVision ? t('多模态读图', 'Vision') : t('仅纯文本', 'Text Only')}
                       </Badge>
                     )}
                   </div>
@@ -472,18 +477,18 @@ export function SlashCommandDock({
         {state.kind === 'qrcode' && (
           state.loading ? (
             <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
-              <Spinner className="size-4" /> 正在获取我的微信二维码名片…
+              <Spinner className="size-4" /> {t('正在获取我的微信二维码名片…', 'Fetching WeChat QR code…')}
             </div>
           ) : state.error ? (
             <p className="text-xs text-destructive">{state.error}</p>
           ) : state.imageUrl ? (
             <div className="flex flex-col items-center gap-2.5 py-1">
               <div className="rounded-xl bg-white p-2 shadow-sm ring-1 ring-border/70">
-                <img src={state.imageUrl} alt="我的微信二维码名片" className="size-44 object-contain" />
+                <img src={state.imageUrl} alt={t('我的微信二维码名片', 'My WeChat QR Code')} className="size-44 object-contain" />
               </div>
               <Button variant="outline" size="sm" asChild className="h-8 rounded-xl text-xs">
                 <a href={state.imageUrl} download="wechat-qrcode.png">
-                  <Download className="size-3.5" /> 下载二维码名片
+                  <Download className="size-3.5" /> {t('下载二维码名片', 'Download QR Code')}
                 </a>
               </Button>
             </div>
@@ -501,9 +506,9 @@ export function SlashCommandDock({
               >
                 <div className="flex items-center justify-between gap-2">
                   <code className="text-xs font-semibold text-primary">/{cmd.name}</code>
-                  {cmd.groupOnly && <Badge variant="outline" className="h-4 px-1 text-[10px]">群聊</Badge>}
+                  {cmd.groupOnly && <Badge variant="outline" className="h-4 px-1 text-[10px]">{t('群聊', 'Group')}</Badge>}
                 </div>
-                <span className="text-[11px] text-muted-foreground">{cmd.description}</span>
+                <span className="text-[11px] text-muted-foreground">{slashCommandDescription(cmd)}</span>
               </button>
             ))}
           </div>

@@ -1,10 +1,11 @@
 import {useEffect, useRef, useState} from 'react'
+import {tr} from './i18n'
 
 type Options = {enabled: boolean; canReload: () => boolean}
 type PwaState = {supported: boolean; installed: boolean; canInstall: boolean; updateReady: boolean; error: string}
 type InstallPrompt = Event & {prompt(): Promise<void>; userChoice: Promise<{outcome: string}>}
 const empty: PwaState = {supported: false, installed: false, canInstall: false, updateReady: false, error: ''}
-const blocked = '存在未保存或正在提交的编辑，请完成后再更新。'
+const blockedMsg = () => tr('存在未保存或正在提交的编辑，请完成后再更新。', 'Unsaved or pending edits exist. Finish them before updating.')
 
 // Small lifecycle seam: each mounted hook owns its listeners and reload approval.
 // Nothing (especially installation prompts or approval) is persisted/shared across tabs.
@@ -44,7 +45,7 @@ export function createPwaLifecycle(options: Options, publish: (state: PwaState) 
       refreshWaiting()
       if (worker === pending && worker.state === 'redundant') {
         clearPending()
-        emit({error: '更新失败，请稍后重试。'})
+        emit({error: tr('更新失败，请稍后重试。', 'Update failed. Please try again later.')})
       }
     })
   }
@@ -73,8 +74,8 @@ export function createPwaLifecycle(options: Options, publish: (state: PwaState) 
       clearPending()
       if (navigator.serviceWorker.controller !== requested) return
       activated = requested
-      if (!allowed()) {emit({error: blocked, updateReady: true}); return}
-      try {window.location.reload(); activated = undefined} catch {emit({error: '无法刷新页面，请手动刷新。', updateReady: true})}
+      if (!allowed()) {emit({error: blockedMsg(), updateReady: true}); return}
+      try {window.location.reload(); activated = undefined} catch {emit({error: tr('无法刷新页面，请手动刷新。', 'Unable to reload automatically. Please refresh manually.'), updateReady: true})}
     })
     // Deferral avoids duplicate registration during StrictMode setup/cleanup replay.
     void Promise.resolve().then(async () => {
@@ -87,7 +88,7 @@ export function createPwaLifecycle(options: Options, publish: (state: PwaState) 
         listen(result, 'updatefound', found)
         found()
       } catch {
-        emit({error: '离线支持暂不可用，请联网后重试。'})
+        emit({error: tr('离线支持暂不可用，请联网后重试。', 'Offline support is unavailable right now. Please retry while online.')})
       }
     })
   } else {
@@ -111,7 +112,7 @@ export function createPwaLifecycle(options: Options, publish: (state: PwaState) 
         })
         return await Promise.race([choice, expired]) && !disposed
       } catch {
-        emit({error: '无法打开安装提示，请使用浏览器菜单安装。'})
+        emit({error: tr('无法打开安装提示，请使用浏览器菜单安装。', 'Unable to open install prompt. Install from your browser menu instead.')})
         return false
       } finally {
         installing = false
@@ -125,7 +126,7 @@ export function createPwaLifecycle(options: Options, publish: (state: PwaState) 
       if (!worker && activated !== navigator.serviceWorker.controller) return false
       try {
         // Check directly before sending the activation request, not when rendering UI.
-        if (!allowed()) {emit({error: blocked}); return false}
+        if (!allowed()) {emit({error: blockedMsg()}); return false}
         if (!worker) {
           window.location.reload()
           activated = undefined
@@ -135,14 +136,14 @@ export function createPwaLifecycle(options: Options, publish: (state: PwaState) 
         pending = worker
         timeout = setTimeout(() => {
           clearPending()
-          emit({error: '更新等待超时，请稍后重试。'})
+          emit({error: tr('更新等待超时，请稍后重试。', 'Update timed out. Please try again later.')})
         }, 15000)
         worker.postMessage({type: 'SKIP_WAITING'})
         emit({error: ''})
         return true
       } catch {
         clearPending()
-        emit({error: '更新失败，请稍后重试。'})
+        emit({error: tr('更新失败，请稍后重试。', 'Update failed. Please try again later.')})
         return false
       }
     },

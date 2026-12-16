@@ -2,14 +2,16 @@ import {Check, Moon, Palette, Sun} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger} from '@/components/ui/dialog'
 import {ACCENT_OPTIONS, SURFACE_OPTIONS, type ThemeSystem} from '@/lib/theme-system'
+import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 
 export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
+  const {t, isEn} = useI18n()
   const {theme, surface, accent, setTheme, setSurface, setAccent} = themeSystem
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-col gap-2">
-        <span className="text-xs font-medium text-muted-foreground">外观模式</span>
+        <span className="text-xs font-medium text-muted-foreground">{t('外观模式', 'Color Mode')}</span>
         <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
@@ -21,7 +23,7 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                 : 'border-border/80 bg-background/50 text-foreground hover:bg-accent',
             )}
           >
-            <Sun className="size-4" /> 浅色
+            <Sun className="size-4" /> {t('浅色', 'Light')}
           </button>
           <button
             type="button"
@@ -33,16 +35,16 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                 : 'border-border/80 bg-background/50 text-foreground hover:bg-accent',
             )}
           >
-            <Moon className="size-4" /> 深色
+            <Moon className="size-4" /> {t('深色', 'Dark')}
           </button>
         </div>
       </div>
 
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-muted-foreground">深色表面材质（OKLch）</span>
+          <span className="text-xs font-medium text-muted-foreground">{t('深色表面材质（OKLch）', 'Dark Surface Material (OKLch)')}</span>
           {theme !== 'dark' && (
-            <span className="text-[11px] text-muted-foreground">切换深色后生效</span>
+            <span className="text-[11px] text-muted-foreground">{t('切换深色后生效', 'Applies in dark mode')}</span>
           )}
         </div>
         <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
@@ -65,8 +67,8 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
               >
                 <span className={cn('size-5 shrink-0 rounded-full ring-1 ring-border', option.swatchClass)} />
                 <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate text-xs font-medium text-foreground">{option.label}</span>
-                  <span className="truncate text-[11px] text-muted-foreground">{option.hint}</span>
+                  <span className="truncate text-xs font-medium text-foreground">{isEn ? option.enLabel : option.label}</span>
+                  <span className="truncate text-[11px] text-muted-foreground">{isEn ? option.enHint : option.hint}</span>
                 </span>
                 {active && <Check className="size-3.5 shrink-0 text-primary" />}
               </button>
@@ -76,7 +78,7 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
       </div>
 
       <div className="flex flex-col gap-2">
-        <span className="text-xs font-medium text-muted-foreground">品牌强调色</span>
+        <span className="text-xs font-medium text-muted-foreground">{t('品牌强调色', 'Accent Color')}</span>
         <div className="grid grid-cols-3 gap-2">
           {ACCENT_OPTIONS.map(option => {
             const active = accent === option.id
@@ -93,7 +95,7 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                 )}
               >
                 <span className={cn('size-3.5 shrink-0 rounded-full', option.swatchClass)} />
-                <span className="truncate">{option.label}</span>
+                <span className="truncate">{isEn ? option.enLabel : option.label}</span>
               </button>
             )
           })}
@@ -114,6 +116,7 @@ export function ThemePaletteDialog({
   onOpenChange?: (open: boolean) => void
   trigger?: boolean
 }) {
+  const {t} = useI18n()
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       {trigger && (
@@ -121,8 +124,8 @@ export function ThemePaletteDialog({
           <Button
             variant="ghost"
             size="icon"
-            aria-label="材质与调色盘"
-            title="OKLch 材质与强调色"
+            aria-label={t('材质与调色盘', 'Surface & Palette')}
+            title={t('OKLch 材质与强调色', 'OKLch Surfaces & Accents')}
             className="size-10 rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
             <Palette className="size-[18px]" />
@@ -131,8 +134,8 @@ export function ThemePaletteDialog({
       )}
       <DialogContent className="max-w-md rounded-2xl border-border/80 bg-popover">
         <DialogHeader>
-          <DialogTitle>外观材质与调色盘</DialogTitle>
-          <DialogDescription>OKLch 单色相微染色主题系统，即时生效并自动持久化。</DialogDescription>
+          <DialogTitle>{t('外观材质与调色盘', 'Appearance & Palette')}</DialogTitle>
+          <DialogDescription>{t('OKLch 单色相微染色主题系统，即时生效并自动持久化。', 'OKLch tinted theme system. Applies immediately and persists locally.')}</DialogDescription>
         </DialogHeader>
         <ThemePaletteContent themeSystem={themeSystem} />
       </DialogContent>

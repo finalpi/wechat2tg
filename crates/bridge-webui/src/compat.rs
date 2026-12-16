@@ -324,14 +324,106 @@ pub(crate) fn read_env(key: &str) -> Option<String> {
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
 }
 
+fn field_label(key: &str, zh_label: &'static str, is_en: bool) -> &'static str {
+    if !is_en {
+        return zh_label;
+    }
+    match key {
+        "BOT_TOKEN" => "Bot Token",
+        "API_ID" => "Telegram API ID",
+        "API_HASH" => "Telegram API Hash",
+        "BASE_API" => "WeChat Server URL",
+        "DEVICE_TYPE" => "Login Device",
+        "MODE" => "WeChat Receive Mode",
+        "CALLBACK_PORT" => "Callback Port",
+        "CALLBACK_API" => "Callback Server URL",
+        "FILE_API" => "File Server URL",
+        "AUTO_CREATE_GROUPS" => "Auto-Create Groups",
+        "TELEGRAM_DISPLAY_MODE" => "Telegram Default Display",
+        "TELEGRAM_EMOJI_FALLBACK" => "Emoji Fallback Mode",
+        "WECHAT_CUSTOM_EMOJI_ENABLED" => "WeChat Emoji Mapping",
+        "PROXY_PROTOCOL" => "Telegram Proxy Protocol",
+        "PROXY_HOST" => "Telegram Proxy Host",
+        "PROXY_PORT" => "Telegram Proxy Port",
+        "PROXY_USERNAME" => "Telegram Proxy Username",
+        "PROXY_PASSWORD" => "Telegram Proxy Password",
+        "WX_PROXY_HOST" => "WeChat SOCKS Proxy",
+        "WX_PROXY_USERNAME" => "WeChat Proxy Username",
+        "WX_PROXY_PASSWORD" => "WeChat Proxy Password",
+        "AI_CONTEXT_LIMIT" => "Default Context Messages",
+        "VOICE_TRANSCRIPT_PROVIDER" => "Voice Transcription Engine",
+        "TENCENT_SECRET_ID" => "Tencent ASR SecretId",
+        "TENCENT_SECRET_KEY" => "Tencent ASR SecretKey",
+        "OFFICIAL_ACCOUNT_FORUM_CHAT_ID" => "Official Account Forum Chat ID",
+        "WEBUI_MINI_APP_URL" => "Telegram Mini App URL",
+        "SEND_TO_WX_MAX_RETRIES" => "WeChat Max Retries",
+        "SEND_TO_WX_TIMEOUT" => "WeChat Send Timeout (ms)",
+        "SEND_TO_TG_MAX_RETRIES" => "Telegram Max Retries",
+        "SEND_TO_TG_RETRY_DELAY" => "Telegram Retry Delay (ms)",
+        "MESSAGE_BUFFER_EXPIRE_TIME" => "Message Buffer TTL (ms)",
+        "AUTO_DELETE_OLD_MESSAGES" => "Auto-Clean Message History",
+        "MESSAGE_RETENTION_DAYS" => "Message Retention Days",
+        "LOG_LEVEL" => "Log Level",
+        "DEBUG_MODE" => "Debug Mode",
+        _ => zh_label,
+    }
+}
+
+fn field_description(key: &str, is_en: bool) -> &'static str {
+    if is_en {
+        match key {
+            "BOT_TOKEN" => "Optional. Enables Telegram bridging; leave blank for standalone WebUI.",
+            "API_ID" => "Optional. Required for Telegram auto group creation and userbot features.",
+            "API_HASH" => "Optional. Paired with Telegram API ID.",
+            "BASE_API" => "Endpoint URL for wx2tg-server.",
+            "DEVICE_TYPE" => "Default WeChat login device type (can also be switched in the QR login dialog).",
+            "MODE" => "How WeChat messages are received: polling or callback.",
+            "AUTO_CREATE_GROUPS" => "Automatically create Telegram groups when messages arrive from new chats.",
+            "TELEGRAM_DISPLAY_MODE" => "Default message style: auto, compatible, or enhanced.",
+            "WECHAT_CUSTOM_EMOJI_ENABLED" => "Render WeChat [smile] emojis as native Telegram custom emojis.",
+            "OFFICIAL_ACCOUNT_FORUM_CHAT_ID" => "Optional. Telegram Forum supergroup ID (starts with -100) for Official Account topics.",
+            "WEBUI_MINI_APP_URL" => "HTTPS URL to open this console from the Telegram menu.",
+            "AUTO_DELETE_OLD_MESSAGES" => "Periodically purge expired message history.",
+            "MESSAGE_RETENTION_DAYS" => "Number of days to keep message history (1–3650).",
+            "VOICE_TRANSCRIPT_PROVIDER" => "Voice transcription engine: auto, wechat (built-in), or tencent.",
+            "TENCENT_SECRET_ID" | "TENCENT_SECRET_KEY" => "Optional. Credentials for Tencent Cloud ASR.",
+            "SEND_TO_WX_MAX_RETRIES" | "SEND_TO_WX_TIMEOUT" => "Network timeout and retry count for sending WeChat messages.",
+            "CALLBACK_API" | "FILE_API" | "TELEGRAM_EMOJI_FALLBACK" | "MESSAGE_BUFFER_EXPIRE_TIME" | "DEBUG_MODE" => "Legacy v6 compatibility setting.",
+            _ => "Takes effect after restart.",
+        }
+    } else {
+        match key {
+            "BOT_TOKEN" => "选填。填写后启用 Telegram 转发，留空仅使用 WebUI。",
+            "API_ID" => "选填。启用 Telegram 自动建群与个人号功能时填写。",
+            "API_HASH" => "选填。与 Telegram API ID 配套填写。",
+            "BASE_API" => "wx2tg-server 接口地址。",
+            "DEVICE_TYPE" => "默认微信登录设备类型（也可在扫码弹窗直接切换）。",
+            "MODE" => "接收微信消息方式：polling（轮询）或 callback（回调）。",
+            "AUTO_CREATE_GROUPS" => "新会话来消息时自动在 Telegram 建群。",
+            "TELEGRAM_DISPLAY_MODE" => "默认消息样式：auto（自动）、compatible（兼容）或 enhanced（增强）。",
+            "WECHAT_CUSTOM_EMOJI_ENABLED" => "将微信 [微笑] 表情显示为 Telegram 原生自定义表情。",
+            "OFFICIAL_ACCOUNT_FORUM_CHAT_ID" => "选填。指定承接公众号话题的 Forum 超级群 ID（-100 开头）。",
+            "WEBUI_MINI_APP_URL" => "填写 HTTPS 地址后可从 Telegram 菜单打开控制台。",
+            "AUTO_DELETE_OLD_MESSAGES" => "定期自动清理超期历史消息。",
+            "MESSAGE_RETENTION_DAYS" => "历史消息保留天数（1–3650）。",
+            "VOICE_TRANSCRIPT_PROVIDER" => "语音转写引擎：auto（自动）、wechat（微信自带）或 tencent（腾讯云）。",
+            "TENCENT_SECRET_ID" | "TENCENT_SECRET_KEY" => "选填。使用腾讯云语音识别时填写。",
+            "SEND_TO_WX_MAX_RETRIES" | "SEND_TO_WX_TIMEOUT" => "发送微信消息的网络超时与连接重试次数。",
+            "CALLBACK_API" | "FILE_API" | "TELEGRAM_EMOJI_FALLBACK" | "MESSAGE_BUFFER_EXPIRE_TIME" | "DEBUG_MODE" => "旧版 v6 兼容项。",
+            _ => "修改后重启生效。",
+        }
+    }
+}
+
 pub(crate) fn add_fields(
     env: &BTreeMap<String, String>,
     fields: &mut Value,
     values: &mut Value,
     secrets: &mut Value,
     overrides: &mut Vec<String>,
+    is_en: bool,
 ) {
-    for &(group, key, label, kind) in FIELDS {
+    for &(group, key, zh_label, kind) in FIELDS {
         let overridden = read_env(key);
         if overridden.is_some() {
             overrides.push(key.into());
@@ -358,27 +450,14 @@ pub(crate) fn add_fields(
                 "LOG_LEVEL" => "info",
                 _ => "",
             });
-        let mut f = json!({"group":group,"key":key,"label":label,"type":kind,"source":"environment",
-        "description":match key{
-            "BOT_TOKEN"=>"选填。填写后启用 Telegram 转发，留空仅使用 WebUI。",
-            "API_ID"=>"选填。启用 Telegram 自动建群与个人号功能时填写。",
-            "API_HASH"=>"选填。与 Telegram API ID 配套填写。",
-            "BASE_API"=>"wx2tg-server 接口地址。",
-            "DEVICE_TYPE"=>"默认微信登录设备类型（也可在扫码弹窗直接切换）。",
-            "MODE"=>"接收微信消息方式：polling（轮询）或 callback（回调）。",
-            "AUTO_CREATE_GROUPS"=>"新会话来消息时自动在 Telegram 建群。",
-            "TELEGRAM_DISPLAY_MODE"=>"默认消息样式：auto（自动）、compatible（兼容）或 enhanced（增强）。",
-            "WECHAT_CUSTOM_EMOJI_ENABLED"=>"将微信 [微笑] 表情显示为 Telegram 原生自定义表情。",
-            "OFFICIAL_ACCOUNT_FORUM_CHAT_ID"=>"选填。指定承接公众号话题的 Forum 超级群 ID（-100 开头）。",
-            "WEBUI_MINI_APP_URL"=>"填写 HTTPS 地址后可从 Telegram 菜单打开控制台。",
-            "AUTO_DELETE_OLD_MESSAGES"=>"定期自动清理超期历史消息。",
-            "MESSAGE_RETENTION_DAYS"=>"历史消息保留天数（1–3650）。",
-            "VOICE_TRANSCRIPT_PROVIDER"=>"语音转写引擎：auto（自动）、wechat（微信自带）或 tencent（腾讯云）。",
-            "TENCENT_SECRET_ID"|"TENCENT_SECRET_KEY"=>"选填。使用腾讯云语音识别时填写。",
-            "SEND_TO_WX_MAX_RETRIES"|"SEND_TO_WX_TIMEOUT"=>"发送微信消息的网络超时与连接重试次数。",
-            "CALLBACK_API"|"FILE_API"|"TELEGRAM_EMOJI_FALLBACK"|"MESSAGE_BUFFER_EXPIRE_TIME"|"DEBUG_MODE"=>"旧版 v6 兼容项。",
-            _=>"修改后重启生效。"
-        }});
+        let mut f = json!({
+            "group": group,
+            "key": key,
+            "label": field_label(key, zh_label, is_en),
+            "type": kind,
+            "source": "environment",
+            "description": field_description(key, is_en),
+        });
         // Telegram credentials are optional so users can run in pure WebUI + MCP mode.
         values[key] = match kind {
             "boolean" => json!(raw == "true" || raw == "1"),

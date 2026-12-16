@@ -7,6 +7,7 @@ import {Spinner} from '@/components/ui/spinner'
 import {messagesApi,type Article} from '@/lib/messages-api'
 import {captureScrollAnchor,compensateScrollAnchorDelta,findMessageViewport,type ScrollAnchorSnapshot} from '@/lib/scroll-anchor'
 import {cn} from '@/lib/utils'
+import {useI18n} from '@/lib/i18n'
 import {WechatH5Dialog,type WechatH5Target} from './wechat-h5-viewer'
 
 function Cover({token,path,hero}:{token:string;path?:string;hero:boolean}) {
@@ -54,11 +55,12 @@ function link(value?:string) {
 
 /** WeChat-style article bundle, without invented counters or remote browser requests. */
 export function ArticleCards({token,articles}:{token:string;articles:Article[]}) {
+  const {t} = useI18n()
   const [h5Target,setH5Target] = useState<WechatH5Target | null>(null)
   return <Card className="overflow-hidden" data-slot="article-bundle">
     <CardContent className="p-0">
       {articles.map((article,index)=>{
-        const href = link(article.url),Wrapper = href?'a':'div',title = article.title || article.url || '文章'
+        const href = link(article.url),Wrapper = href?'a':'div',title = article.title || article.url || t('文章', 'Article')
         return <section key={index} data-slot="article-item">
           {index>0 && <Separator />}
           <Wrapper href={href} aria-label={href?article.title || article.url:undefined} target={href?'_blank':undefined} rel={href?'noopener noreferrer':undefined}
@@ -80,7 +82,7 @@ export function ArticleCards({token,articles}:{token:string;articles:Article[]})
                 onClick={()=>setH5Target({title,url:href})}
               >
                 <Smartphone data-icon="inline-start" className="size-3" />
-                微信模拟打开
+                {t('微信模拟打开', 'Open in WeChat View')}
               </Button>
             </div>
           )}

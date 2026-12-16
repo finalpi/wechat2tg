@@ -6,13 +6,14 @@ import {Dialog, DialogTrigger, DialogContent, DialogHeader, DialogTitle, DialogD
 import {Collapsible, CollapsibleContent, CollapsibleTrigger} from '@/components/ui/collapsible'
 import {messagesApi, type Contact, type OfficialMenuButton, type OfficialMenuResult} from '@/lib/messages-api'
 import {createRefreshQueue, type MessageEventHub} from '@/lib/message-events'
+import {useI18n} from '@/lib/i18n'
 import {WechatH5Dialog, type WechatH5Target} from './wechat-h5-viewer'
 
 const tagLabels = {
-  miniapp: '小程序',
-  wechat: '微信网页',
-  event: '微信内菜单',
-  unknown: '菜单项',
+  miniapp: ['小程序', 'Mini Program'],
+  wechat: ['微信网页', 'WeChat Web'],
+  event: ['微信内菜单', 'WeChat Action'],
+  unknown: ['菜单项', 'Menu Item'],
 } as const
 
 function hasUnsafeUrlChars(value: string) {
@@ -54,6 +55,7 @@ function MenuItems({
   onCopyUrl: (key: string, url: string) => void
   onOpenH5: (title: string, url: string) => void
 }) {
+  const {t} = useI18n()
   return (
     <div className="flex flex-col gap-1.5">
       {buttons.map((button, index) => {
@@ -77,7 +79,8 @@ function MenuItems({
         const httpUrl = safeHref(button.url)
         const copyUrl = safeCopyUrl(button)
         const isCopied = copiedKey === itemKey
-        const tag = button.kind === 'unsupported' ? tagLabels[button.reason ?? 'unknown'] : undefined
+        const tagPair = button.kind === 'unsupported' ? tagLabels[button.reason ?? 'unknown'] : undefined
+        const tag = tagPair ? t(tagPair[0], tagPair[1]) : undefined
 
         if (httpUrl) {
           return (
@@ -97,19 +100,19 @@ function MenuItems({
                   variant="ghost"
                   size="sm"
                   className="h-7 rounded-lg px-2 text-xs"
-                  aria-label={`复制 ${button.name} 链接`}
+                  aria-label={t('复制 {name} 链接', 'Copy {name} link', {name: button.name})}
                   onClick={() => onCopyUrl(itemKey, httpUrl)}
                 >
                   {isCopied ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
-                  {isCopied ? '已复制' : '复制'}
+                  {isCopied ? t('已复制', 'Copied') : t('复制', 'Copy')}
                 </Button>
-                <Button variant="ghost" size="icon" asChild className="size-7 rounded-lg" title="浏览器打开">
+                <Button variant="ghost" size="icon" asChild className="size-7 rounded-lg" title={t('浏览器打开', 'Open in browser')}>
                   <a
                     href={httpUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     referrerPolicy="no-referrer"
-                    aria-label={`浏览器打开 ${button.name}`}
+                    aria-label={t('浏览器打开 {name}', 'Open {name} in browser', {name: button.name})}
                   >
                     <ExternalLink className="size-3.5 text-muted-foreground" />
                   </a>
@@ -131,11 +134,11 @@ function MenuItems({
                 variant="ghost"
                 size="sm"
                 className="h-7 shrink-0 rounded-lg px-2 text-xs"
-                aria-label={`复制 ${button.name} 链接`}
+                aria-label={t('复制 {name} 链接', 'Copy {name} link', {name: button.name})}
                 onClick={() => onCopyUrl(itemKey, copyUrl)}
               >
                 {isCopied ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
-                {isCopied ? '已复制' : '复制链接'}
+                {isCopied ? t('已复制', 'Copied') : t('复制链接', 'Copy Link')}
               </Button>
             </div>
           )
@@ -144,7 +147,7 @@ function MenuItems({
         return (
           <div key={itemKey} className="flex items-center justify-between gap-2 rounded-xl bg-muted/30 px-3 py-2.5 text-sm text-muted-foreground">
             <span className="truncate">{button.name}</span>
-            <span className="shrink-0 text-xs">{tag ? `${tag} · 无网页链接` : '无网页链接'}</span>
+            <span className="shrink-0 text-xs">{tag ? t('{tag} · 无网页链接', '{tag} · No web URL', {tag}) : t('无网页链接', 'No web URL')}</span>
           </div>
         )
       })}
@@ -163,6 +166,7 @@ export function OfficialAccountMenu({
   events: MessageEventHub
   onAuthError: (error: unknown) => void
 }) {
+  const {t} = useI18n()
   const [result, setResult] = useState<OfficialMenuResult | null>(null)
   const [failed, setFailed] = useState(false)
   const [reloading, setReloading] = useState(false)
@@ -209,7 +213,7 @@ export function OfficialAccountMenu({
   const copyUrl = (key: string, url: string) => {
     void navigator.clipboard?.writeText(url).then(() => {
       setCopiedKey(key)
-      setToastText(`已复制链接：${url.length > 44 ? `${url.slice(0, 44)}…` : url}`)
+      setToastText(t('已复制链接：{url}', 'Link copied: {url}', {url: url.length > 44 ? `${url.slice(0, 44)}…` : url}))
       window.setTimeout(() => {
         setCopiedKey(prev => (prev === key ? '' : prev))
         setToastText('')
@@ -235,16 +239,16 @@ export function OfficialAccountMenu({
   const known = contact.category === 'official' || contact.category === 'service'
   if (!result?.available || !result.menu?.buttons.length) {
     if (!known || result?.available || result?.reason === 'notOfficial') return null
-    let statusText = '正在加载菜单…'
-    if (failed) statusText = '菜单加载失败'
-    else if (result?.reason === 'notSynced') statusText = '暂未获取到公众号菜单'
+    let statusText = t('正在加载菜单…', 'Loading menu…')
+    if (failed) statusText = t('菜单加载失败', 'Failed to load menu')
+    else if (result?.reason === 'notSynced') statusText = t('暂未获取到公众号菜单', 'Official account menu not synced yet')
     return (
       <div className="flex shrink-0 items-center justify-between gap-2 px-3 pt-1.5 text-xs text-muted-foreground md:px-4">
         <span>{statusText}</span>
         {(failed || result?.reason === 'notSynced') && (
           <Button type="button" variant="ghost" size="sm" className="h-6 rounded-lg px-2 text-xs" disabled={reloading} onClick={() => void manualReload()}>
             <RefreshCw data-icon="inline-start" className={reloading ? 'animate-spin' : undefined} />
-            重新获取
+            {t('重新获取', 'Retry')}
           </Button>
         )}
       </div>
@@ -257,7 +261,7 @@ export function OfficialAccountMenu({
   }
 
   return (
-    <nav className="shrink-0 px-3 pt-1.5 pb-0 md:px-4" aria-label="公众号菜单">
+    <nav className="shrink-0 px-3 pt-1.5 pb-0 md:px-4" aria-label={t('公众号菜单', 'Official account menu')}>
       {toastText && <p className="truncate px-1 pb-1 text-[11px] text-primary">{toastText}</p>}
       <div className="flex items-center gap-1.5">
         {result.menu.buttons.map((button, index) => {
@@ -272,7 +276,7 @@ export function OfficialAccountMenu({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  title="在微信 H5 模拟视图打开"
+                  title={t('在微信 H5 模拟视图打开', 'Open in WeChat H5 View')}
                   className="h-8 min-w-0 flex-1 rounded-lg px-2 text-xs"
                   onClick={() => openH5(button.name, httpUrl)}
                 >
@@ -284,8 +288,8 @@ export function OfficialAccountMenu({
                   variant="ghost"
                   size="icon"
                   className="size-7 shrink-0 rounded-lg text-muted-foreground hover:text-foreground"
-                  aria-label={`复制 ${button.name} 链接`}
-                  title="复制链接"
+                  aria-label={t('复制 {name} 链接', 'Copy {name} link', {name: button.name})}
+                  title={t('复制链接', 'Copy link')}
                   onClick={() => copyUrl(topKey, httpUrl)}
                 >
                   {copiedKey === topKey ? <Check /> : <Copy />}
@@ -295,9 +299,9 @@ export function OfficialAccountMenu({
                   size="icon"
                   asChild
                   className="size-7 shrink-0 rounded-lg text-muted-foreground hover:text-foreground"
-                  title="浏览器打开"
+                  title={t('浏览器打开', 'Open in browser')}
                 >
-                  <a href={httpUrl} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" aria-label={`浏览器打开 ${button.name}`}>
+                  <a href={httpUrl} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" aria-label={t('浏览器打开 {name}', 'Open {name} in browser', {name: button.name})}>
                     <ExternalLink />
                   </a>
                 </Button>
@@ -314,7 +318,7 @@ export function OfficialAccountMenu({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  title="点击复制链接"
+                  title={t('点击复制链接', 'Click to copy link')}
                   className="h-8 min-w-0 flex-1 rounded-xl bg-card/85 text-xs shadow-2xs ring-1 ring-border/65 hover:bg-accent"
                   onClick={() => copyUrl(topKey, itemCopyUrl)}
                 >
@@ -326,7 +330,7 @@ export function OfficialAccountMenu({
             return (
               <span
                 key={topKey}
-                title="此菜单为微信内事件，无网页链接"
+                title={t('此菜单为微信内事件，无网页链接', 'WeChat in-app menu action (no web URL)')}
                 className="flex h-8 min-w-0 flex-1 select-none items-center justify-center truncate rounded-xl bg-muted/40 px-2.5 text-xs text-muted-foreground"
               >
                 <span className="truncate">{button.name}</span>
@@ -349,7 +353,7 @@ export function OfficialAccountMenu({
               <DialogContent className="rounded-2xl sm:max-w-md">
                 <DialogHeader>
                   <DialogTitle>{contact.name} · {button.name}</DialogTitle>
-                  <DialogDescription>点击菜单可在微信 H5 模拟视图打开，也可复制或外部打开链接。</DialogDescription>
+                  <DialogDescription>{t('点击菜单可在微信 H5 模拟视图打开，也可复制或外部打开链接。', 'Open menu items in WeChat H5 view, copy links, or open externally.')}</DialogDescription>
                 </DialogHeader>
                 {toastText && <p className="truncate text-xs text-primary">{toastText}</p>}
                 <div className="wx-scroll max-h-[55dvh] overflow-y-auto pr-1">

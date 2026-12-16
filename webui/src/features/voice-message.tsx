@@ -6,6 +6,7 @@ import {Progress} from '@/components/ui/progress'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {messagesApi, messageError, type ChatMessage, type MediaFile, type TransferProgress} from '@/lib/messages-api'
 import {createMediaQueue} from '@/lib/media-queue'
+import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 
 const scheduleVoice = createMediaQueue()
@@ -20,6 +21,7 @@ function formatVoiceDuration(sec: number): string {
 }
 
 export function VoiceMessage({token, message}: {token: string; message: ChatMessage}) {
+  const {t} = useI18n()
   const host = useRef<HTMLDivElement>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const controller = useRef<AbortController | null>(null)
@@ -151,7 +153,7 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
     if (playing) {
       audio.pause()
     } else {
-      void audio.play().catch(() => setError('浏览器无法播放此语音，请下载后查看。'))
+      void audio.play().catch(() => setError(t('浏览器无法播放此语音，请下载后查看。', 'Browser cannot play this voice message. Download it to listen.')))
     }
   }
 
@@ -189,7 +191,7 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
         setTranscript(text)
         setShowTranscript(true)
       } else {
-        setTranscribeError('未识别出文字内容。')
+        setTranscribeError(t('未识别出文字内容。', 'No speech recognized.'))
       }
     } catch (e) {
       setTranscribeError(messageError(e))
@@ -221,7 +223,7 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
             setPlaying(false)
             setCurrentTime(0)
           }}
-          onError={() => setError('浏览器无法播放此语音，请下载后查看。')}
+          onError={() => setError(t('浏览器无法播放此语音，请下载后查看。', 'Browser cannot play this voice message. Download it to listen.'))}
         />
       )}
 
@@ -230,7 +232,7 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
           type="button"
           onClick={togglePlay}
           disabled={loading}
-          aria-label={playing ? '暂停语音' : '播放语音'}
+          aria-label={playing ? t('暂停语音', 'Pause voice') : t('播放语音', 'Play voice')}
           className={cn(
             'flex size-8 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
             message.direction === 'outgoing'
@@ -250,7 +252,7 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
               step={0.1}
               value={Math.min(currentTime, duration > 0 ? duration : 1)}
               disabled={!url || duration <= 0}
-              aria-label="语音进度"
+              aria-label={t('语音进度', 'Voice progress')}
               onChange={e => {
                 const next = Number(e.target.value)
                 setCurrentTime(next)
@@ -266,14 +268,14 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
             <span className="inline-flex items-center gap-1">
               <Volume2 className="size-3" />
               {loading
-                ? (loadProgress?.percent !== null && loadProgress?.percent !== undefined ? `加载中 ${loadProgress.percent}%` : '加载中…')
+                ? (loadProgress?.percent !== null && loadProgress?.percent !== undefined ? t('加载中 {pct}%', 'Loading {pct}%', {pct: loadProgress.percent}) : t('加载中…', 'Loading…'))
                 : playing || currentTime > 0
                   ? `${formatVoiceDuration(currentTime)} / ${formatVoiceDuration(duration)}`
                   : formatVoiceDuration(duration)}
             </span>
           </div>
           {loading && (
-            <Progress value={loadProgress?.percent ?? null} indeterminate={!loadProgress} className="h-1" label="语音加载进度" />
+            <Progress value={loadProgress?.percent ?? null} indeterminate={!loadProgress} className="h-1" label={t('语音加载进度', 'Voice loading progress')} />
           )}
         </div>
 
@@ -286,10 +288,10 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
               disabled={transcribing}
               onClick={() => void handleTranscribe()}
               className="h-7 gap-1 px-2 text-xs"
-              title={transcript ? (showTranscript ? '收起转文字' : '显示转文字') : '语音转文字'}
+              title={transcript ? (showTranscript ? t('收起转文字', 'Hide transcript') : t('显示转文字', 'Show transcript')) : t('语音转文字', 'Transcribe voice')}
             >
               {transcribing ? <Spinner className="size-3" /> : <FileText className="size-3.5" />}
-              <span>{transcribing ? '识别中' : transcript ? (showTranscript ? '收起' : '文字') : '转文字'}</span>
+              <span>{transcribing ? t('识别中', 'Transcribing') : transcript ? (showTranscript ? t('收起', 'Hide') : t('文字', 'Text')) : t('转文字', 'Transcribe')}</span>
             </Button>
           )}
           <Button
@@ -297,8 +299,8 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
             variant="ghost"
             size="icon"
             disabled={loading}
-            aria-label="下载语音"
-            title={saved ? '已开始保存' : '下载语音'}
+            aria-label={t('下载语音', 'Download voice')}
+            title={saved ? t('已开始保存', 'Saving started') : t('下载语音', 'Download voice')}
             onClick={() => void handleDownload()}
             className="size-7"
           >
@@ -324,7 +326,7 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
             onClick={() => void handleTranscribe()}
             className="h-6 px-1.5 text-xs"
           >
-            <RefreshCw className="mr-1 size-3" />重试
+            <RefreshCw className="mr-1 size-3" />{t('重试', 'Retry')}
           </Button>
         </div>
       )}
@@ -348,7 +350,7 @@ export function VoiceMessage({token, message}: {token: string; message: ChatMess
               }}
               className="h-6 px-1.5 text-xs"
             >
-              <RefreshCw className="mr-1 size-3" />重试
+              <RefreshCw className="mr-1 size-3" />{t('重试', 'Retry')}
             </Button>
           </AlertDescription>
         </Alert>

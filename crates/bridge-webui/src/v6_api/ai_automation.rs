@@ -276,13 +276,22 @@ pub(super) async fn handle_ai_reply(
         .await
         .ok()
         .flatten();
+    let cfg_lang = state
+        .store
+        .get_v6_bot_config()
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.language)
+        .unwrap_or_else(|| "zh-CN".to_string());
+    let is_en = request_is_en(&headers, &cfg_lang);
     let ctx = build_chat_ai_context(
         state.store.as_ref(),
         state.wx.as_ref(),
         &req.wx_id,
         limit,
         supports_vision,
-        false,
+        is_en,
         req.focus_message_id,
     )
     .await;
@@ -292,7 +301,7 @@ pub(super) async fn handle_ai_reply(
         &ctx,
         &req.prompt,
         custom_sys.as_deref(),
-        false,
+        is_en,
     );
 
     match call_ai_chat_completion(

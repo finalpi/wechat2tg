@@ -4,6 +4,7 @@ import {Button} from '@/components/ui/button'
 import {Badge} from '@/components/ui/badge'
 import {Spinner} from '@/components/ui/spinner'
 import {messagesApi, type Contact, type Member, type RoomManagementInfo} from '@/lib/messages-api'
+import {useI18n} from '@/lib/i18n'
 import {ContactAvatar} from './message-content'
 import {ChatInfoDialog} from './chat-management-dialogs'
 
@@ -26,6 +27,7 @@ export function ChatInfoDrawer({
   onRemoved?: (wxId: string) => void
   onAuthError: (error: unknown) => void
 }) {
+  const {t} = useI18n()
   const [info, setInfo] = useState<RoomManagementInfo | null>(null)
   const [members, setMembers] = useState<Member[]>([])
   const [loading, setLoading] = useState(false)
@@ -73,17 +75,17 @@ export function ChatInfoDrawer({
 
   return (
     <aside
-      aria-label="会话信息抽屉"
+      aria-label={t('会话信息抽屉', 'Chat info drawer')}
       className="hidden w-72 shrink-0 flex-col border-l border-border/80 bg-sidebar/70 lg:flex"
     >
       <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/75 px-4">
         <span className="truncate text-sm font-medium text-foreground">
-          {contact.kind === 'group' ? '群聊信息' : '联系人信息'}
+          {contact.kind === 'group' ? t('群聊信息', 'Group Info') : t('联系人信息', 'Contact Info')}
         </span>
         <Button
           variant="ghost"
           size="icon"
-          aria-label="关闭信息抽屉"
+          aria-label={t('关闭信息抽屉', 'Close info drawer')}
           onClick={onClose}
           className="size-8 rounded-xl text-muted-foreground hover:text-foreground"
         >
@@ -108,7 +110,7 @@ export function ChatInfoDrawer({
           </div>
           {(info?.isOwner || info?.isAdmin) && (
             <Badge variant="secondary" className="bg-primary/15 text-primary">
-              {info.isOwner ? '群主' : '群管理员'}
+              {info.isOwner ? t('群主', 'Owner') : t('群管理员', 'Admin')}
             </Badge>
           )}
         </div>
@@ -118,10 +120,10 @@ export function ChatInfoDrawer({
           <div className="flex flex-col gap-2 rounded-xl border border-border/70 bg-background/45 p-3">
             <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
               <Megaphone className="size-3.5" />
-              <span>群公告</span>
+              <span>{t('群公告', 'Announcement')}</span>
             </div>
             <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground/90">
-              {info?.announcement?.trim() || '暂无群公告'}
+              {info?.announcement?.trim() || t('暂无群公告', 'No announcement')}
             </p>
           </div>
         )}
@@ -132,9 +134,9 @@ export function ChatInfoDrawer({
             <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
               <span className="flex items-center gap-1.5">
                 <Users className="size-3.5" />
-                群成员
+                {t('群成员', 'Members')}
               </span>
-              <span className="tabular-nums">{info?.memberCount || members.length} 人</span>
+              <span className="tabular-nums">{t('{n} 人', '{n}', {n: info?.memberCount || members.length})}</span>
             </div>
             {loading ? (
               <div className="flex justify-center py-4">
@@ -166,7 +168,7 @@ export function ChatInfoDrawer({
         {canManage && (
           <div className="flex items-center justify-between rounded-xl border border-border/70 bg-background/45 px-3 py-2.5">
             <span className="text-xs text-muted-foreground">
-              {isManageableGroup ? '管理群名称、公告与成员' : '联系人管理'}
+              {isManageableGroup ? t('管理群名称、公告与成员', 'Manage group name, notice & members') : t('联系人管理', 'Manage contact')}
             </span>
             <ChatInfoDialog
               token={token}

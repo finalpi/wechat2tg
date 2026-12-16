@@ -1,4 +1,5 @@
 import {ApiError, request} from './api'
+import {getLocale, tr} from './i18n'
 
 export type ContactCategory = 'person' | 'group' | 'official' | 'service' | 'enterprise' | 'unknown'
 export type ContactCounts = Partial<Record<ContactCategory, number>>
@@ -199,7 +200,7 @@ export const messagesApi = {
     request<HistoryPage>(`/api/messages?${query({wxId, q, before})}`, token, {signal}),
   updates: (token: string, wxId: string, ids: number[], signal?: AbortSignal, q = '') => {
     const valid = [...new Set(ids.filter(id => Number.isSafeInteger(id) && id > 0))]
-    if (!valid.length || valid.length > 100) throw new Error('消息更新每次需要 1–100 个有效 ID。')
+    if (!valid.length || valid.length > 100) throw new Error(tr('消息更新每次需要 1–100 个有效 ID。', 'Message updates require 1–100 valid IDs per request.'))
     return request<MessageUpdates>(`/api/messages/updates?${query({wxId, ids: valid.join(','), q})}`, token, {signal})
   },
   locate: (token: string, wxId: string, target: {id?: number; remoteId?: string}, signal?: AbortSignal) =>
@@ -347,8 +348,8 @@ export const messagesApi = {
     voice: boolean,
     options?: {onProgress?: (progress: TransferProgress) => void; signal?: AbortSignal},
   ): Promise<MediaFile> => {
-    if (!file.size) return Promise.reject(new Error('文件为空。'))
-    if (file.size > 50 * 1024 * 1024) return Promise.reject(new Error('文件不能超过 50 MB。'))
+    if (!file.size) return Promise.reject(new Error(tr('文件为空。', 'File is empty.')))
+    if (file.size > 50 * 1024 * 1024) return Promise.reject(new Error(tr('文件不能超过 50 MB。', 'File cannot exceed 50 MB.')))
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest()
       const signal = options?.signal
@@ -374,6 +375,7 @@ export const messagesApi = {
       const cleanup = () => signal?.removeEventListener('abort', onAbort)
       xhr.open('POST', `/api/media?${query({name: file.name, type: voice ? 'voice' : 'auto'})}`)
       xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+      xhr.setRequestHeader('Accept-Language', getLocale())
       xhr.setRequestHeader('Content-Type', 'application/octet-stream')
       xhr.responseType = 'text'
       xhr.upload.onprogress = event => {
@@ -387,7 +389,7 @@ export const messagesApi = {
       }
       xhr.onerror = () => {
         cleanup()
-        reject(new ApiError('无法连接服务，请检查网络。', 'networkError', 0))
+        reject(new ApiError(tr('无法连接服务，请检查网络。', 'Unable to connect to the server. Please check your network.'), 'networkError', 0))
       }
       xhr.onload = () => {
         cleanup()
@@ -423,10 +425,10 @@ export const messagesApi = {
   ) => {
     let response: Response
     try {
-      response = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, signal})
+      response = await fetch(path, {headers: {Authorization: `Bearer ${token}`, 'Accept-Language': getLocale()}, signal})
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') throw e
-      throw new ApiError('无法连接服务，请检查网络。', 'networkError', 0)
+      throw new ApiError(tr('无法连接服务，请检查网络。', 'Unable to connect to the server. Please check your network.'), 'networkError', 0)
     }
     if (!response.ok) {
       const body = await response.json().catch(() => ({}))
@@ -467,91 +469,110 @@ export const messagesApi = {
       }
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') throw e
-      throw new ApiError('无法连接服务，请检查网络。', 'networkError', 0)
+      throw new ApiError(tr('无法连接服务，请检查网络。', 'Unable to connect to the server. Please check your network.'), 'networkError', 0)
     }
     emit(true)
     return new Blob(chunks, contentType ? {type: contentType} : undefined)
   },
 }
 
-const errors: Record<string, string> = {
-  networkError: '无法连接服务，请检查网络。',
-  requestPending: '上一条请求正在提交或等待回执。请先查看聊天记录，避免重复发送。',
-  requestAlreadyProcessed: '这条请求已经处理过，请在聊天记录中确认结果。',
-  invalidMessageCombination: '请分开发送文字和附件，引用消息不能同时带附件或艾特。',
-  invalidMentions: '请重新选择群成员。不能同时艾特所有人和个别成员。',
-  revokeUncertain: '上次撤回结果尚未确认，请先核对微信。',
-  revokeUnknown: '上次撤回结果尚未确认，请先核对微信。',
-  revokeAlreadyAttempted: '这条消息已尝试撤回，请先在微信里确认结果。',
-  revokeUnavailable: '缺少微信回执或已超过可撤回时间。',
-  revokeExpired: '已超过微信可撤回时间限制。',
-  revokeOwnOnly: '仅支持撤回自己发送的消息。',
-  revokeRejected: '微信拒绝了撤回请求，可能已超时或不支持撤回。',
-  syncUnavailable: '当前消息或会话不支持同步。',
-  automaticGroupCreationDisabled: '已关闭自动建群，且该会话尚未绑定 Telegram 群组或话题。',
-  syncMediaTooLarge: '附件超过手动同步的 45 MiB 限制，请使用原消息的文件转发。',
-  redPacketUnavailable:'红包已失效、原始数据不足或不属于当前微信账号，请在微信查看。',
-  redPacketConfirmationExpired:'确认已过期，请重新查看红包后确认。',
-  coverUnavailable: '封面图暂不可用。',
-  avatarUnavailable: '头像暂不可用。',
-  voiceTranscribeFailed: '语音转文字失败，请稍后重试。',
-  voiceTranscribeUnavailable: '当前语音暂不支持转文字或原消息已过期。',
-  tencentAsrNotConfigured: '未配置腾讯云 ASR 密钥，可在设置中改用微信原生引擎或填写密钥。',
-  videoAccountUnavailable: '视频号内容暂不可用，请在微信客户端查看。',
-  demoReadOnly: '演示模式不支持上传附件或修改服务配置；可以预览示例附件、模拟发送文字。', demoLimit: '本次演示消息已达上限，请重启 dev:webui 重置。',
-  wechatOffline: '微信未连接，暂时无法发送。', messagesUnavailable: '消息服务未连接。', telegramOffline: 'Telegram 未连接。',
-  sendQueueFull: '发送队列已满，请稍后重试。', mediaMissing: '附件暂不可用。', downloadTooLarge: '附件超过下载限制。',
-  invalidTranscriptReference: '聊天记录附件引用无效。', emptyMedia: '上传的文件为空。', messageMissing: '消息不存在。',
-  invalidRequestId: '请求标识格式无效，请刷新页面后重试。',
-  mediaTooLarge: '文件不能超过 50 MB。', invalidVoiceFormat: '请选择音频文件。', recipientMissing: '联系人不存在。',
-  syncUncertain: '同步结果未知，重试可能重复。', telegramQueued: '消息正在同步。', messageExcluded: '此消息不参与同步。',
-  messageNotSubmitted: '消息尚未发送成功。', requestConflict: '请求内容冲突，请刷新后重试。',
-  groupMembersUnavailable: '无法获取群成员。', mentionMemberMissing: '群成员已变更，请重新选择。',
-  mentionTextTooLong: '带艾特的消息正文过长，请精简后再试。',
-  mentionsTextOnly: '艾特成员仅支持文字消息。',
-  mentionsGroupOnly: '仅群聊支持艾特成员。',
-  mentionAllExclusive: '不能同时艾特所有人和个别成员。',
-  attachmentTextSeparate: '请分开发送文字和附件。',
-  quoteUnavailable: '此消息无法引用。', quoteTextOnly: '引用回复仅支持文字。',
-  quoteWrongConversation: '只能引用当前会话中的消息。',
-  quoteMentionsUnsupported: '引用消息不支持同时艾特成员。',
-  unauthorized: '访问令牌已失效，请重新登录。',
-  notRoomAdmin: '权限不足：仅群主或群管理员可以修改群名称和群公告。',
-  tooFewMembers: '选择的好友人数不足（创建群聊至少需要 2 位好友）。',
-  tooManyMembers: '单次最多选择 40 位好友。',
-  invalidMember: '包含不支持的联系人。',
-  invalidRoom: '当前不是有效的微信群聊。',
-  invalidFriend: '仅支持删除普通微信好友。',
-  emptyName: '群名称不能为空。',
-  tooLong: '输入内容超过长度限制。',
-  manageFailed: '微信管理操作失败，请稍后重试。',
-  endpointUnsupported: '当前 wx2tg-server 协议服务端不支持此接口，请升级服务端镜像。',
-  aiNotConfigured: 'AI 尚未配置，请先前往「设置 → AI 与语音」填写 API 地址和密钥。',
-  aiBusy: '已有 AI 请求正在生成，请稍候再试。',
-  aiModelRequired: '请先在设置中填写 AI 模型名称。',
-  aiInvalidURL: 'AI API 地址格式无效，请检查设置。',
-  aiUnauthorized: 'AI 服务拒绝了密钥或权限，请检查 API Key。',
-  aiEndpointMissing: 'AI 接口地址不存在，请检查 API URL。',
-  aiRateLimited: 'AI 服务触发限流，请稍后再试。',
-  aiRequestRejected: 'AI 服务拒绝了请求参数，请检查模型配置。',
-  aiConnectionFailed: '无法连接 AI 服务，请检查网络或 API 地址。',
-  aiResponseTooLarge: 'AI 返回内容过长，请缩小上下文后重试。',
-  aiInvalidResponse: 'AI 返回格式异常，请稍后重试。',
-  qrcodeUnavailable: '获取微信二维码名片失败，请稍后重试。',
-  wechatSendRejected: '微信未受理本次发送（会话刚重连或当前对象不支持发言），请点击重试。',
-  invalidUrl: '网页链接格式无效。',
-  blockedTargetUrl: '不支持访问内网或受限地址。',
-  blockedResolvedUrl: '目标跳转地址受限，请直接复制链接打开。',
-  invalidSolitaire: '用法：/solitaire 标题 | 首条内容 [| 尾注]',
-  solitaireRejected: '微信拒绝了本次接龙请求，请检查内容后重试。',
-  invalidLocation: '坐标无效，请使用：/location 纬度 经度 [名称] [地址]',
+const errors: Record<string, [string, string]> = {
+  networkError: ['无法连接服务，请检查网络。', 'Unable to connect to the server. Please check your network.'],
+  requestPending: ['上一条请求正在提交或等待回执。请先查看聊天记录，避免重复发送。', 'Previous request is still being submitted or awaiting receipt. Check chat history before retrying.'],
+  requestAlreadyProcessed: ['这条请求已经处理过，请在聊天记录中确认结果。', 'This request was already processed. Please check the chat history.'],
+  invalidMessageCombination: ['请分开发送文字和附件，引用消息不能同时带附件或艾特。', 'Send text and attachments separately; quoted replies cannot include attachments or mentions.'],
+  invalidMentions: ['请重新选择群成员。不能同时艾特所有人和个别成员。', 'Please reselect group members. Cannot mention @all and specific members together.'],
+  revokeUncertain: ['上次撤回结果尚未确认，请先核对微信。', 'Previous recall status is unconfirmed. Please check WeChat first.'],
+  revokeUnknown: ['上次撤回结果尚未确认，请先核对微信。', 'Previous recall status is unconfirmed. Please check WeChat first.'],
+  revokeAlreadyAttempted: ['这条消息已尝试撤回，请先在微信里确认结果。', 'Recall was already attempted for this message. Please check WeChat.'],
+  revokeUnavailable: ['缺少微信回执或已超过可撤回时间。', 'Missing WeChat receipt or past the recall time limit.'],
+  revokeExpired: ['已超过微信可撤回时间限制。', 'Past the WeChat recall time window.'],
+  revokeOwnOnly: ['仅支持撤回自己发送的消息。', 'Only your own sent messages can be recalled.'],
+  revokeRejected: ['微信拒绝了撤回请求，可能已超时或不支持撤回。', 'WeChat rejected the recall request; it may have expired or is unsupported.'],
+  syncUnavailable: ['当前消息或会话不支持同步。', 'Sync is not supported for this message or conversation.'],
+  automaticGroupCreationDisabled: ['已关闭自动建群，且该会话尚未绑定 Telegram 群组或话题。', 'Automatic group creation is disabled and this chat is not bound to a Telegram group or topic.'],
+  syncMediaTooLarge: ['附件超过手动同步的 45 MiB 限制，请使用原消息的文件转发。', 'Attachment exceeds the 45 MiB manual sync limit. Forward the file from the original message instead.'],
+  redPacketUnavailable: ['红包已失效、原始数据不足或不属于当前微信账号，请在微信查看。', 'Red packet expired, missing metadata, or belongs to another account. Please check in WeChat.'],
+  redPacketConfirmationExpired: ['确认已过期，请重新查看红包后确认。', 'Confirmation expired. Please open the red packet again to confirm.'],
+  coverUnavailable: ['封面图暂不可用。', 'Cover image is unavailable.'],
+  avatarUnavailable: ['头像暂不可用。', 'Avatar is unavailable.'],
+  voiceTranscribeFailed: ['语音转文字失败，请稍后重试。', 'Voice transcription failed. Please try again later.'],
+  voiceTranscribeUnavailable: ['当前语音暂不支持转文字或原消息已过期。', 'Transcription is unavailable for this voice message or it has expired.'],
+  tencentAsrNotConfigured: ['未配置腾讯云 ASR 密钥，可在设置中改用微信原生引擎或填写密钥。', 'Tencent ASR credentials are not configured. Switch to native WeChat engine or fill in the keys in Settings.'],
+  videoAccountUnavailable: ['视频号内容暂不可用，请在微信客户端查看。', 'Channels video is unavailable here. Please view it in WeChat.'],
+  demoReadOnly: ['演示模式不支持上传附件或修改服务配置；可以预览示例附件、模拟发送文字。', 'Demo mode is read-only for uploads and config changes; you can preview sample media and send test text.'],
+  demoLimit: ['本次演示消息已达上限，请重启 dev:webui 重置。', 'Demo message limit reached. Restart dev:webui to reset.'],
+  wechatOffline: ['微信未连接，暂时无法发送。', 'WeChat is offline. Unable to send right now.'],
+  messagesUnavailable: ['消息服务未连接。', 'Messaging service is unavailable.'],
+  telegramOffline: ['Telegram 未连接。', 'Telegram is offline.'],
+  sendQueueFull: ['发送队列已满，请稍后重试。', 'Send queue is full. Please try again shortly.'],
+  mediaMissing: ['附件暂不可用。', 'Attachment is unavailable.'],
+  downloadTooLarge: ['附件超过下载限制。', 'Attachment exceeds the download size limit.'],
+  invalidTranscriptReference: ['聊天记录附件引用无效。', 'Invalid chat history attachment reference.'],
+  emptyMedia: ['上传的文件为空。', 'Uploaded file is empty.'],
+  messageMissing: ['消息不存在。', 'Message not found.'],
+  invalidRequestId: ['请求标识格式无效，请刷新页面后重试。', 'Invalid request ID. Please refresh and try again.'],
+  mediaTooLarge: ['文件不能超过 50 MB。', 'File cannot exceed 50 MB.'],
+  invalidVoiceFormat: ['请选择音频文件。', 'Please select an audio file.'],
+  recipientMissing: ['联系人不存在。', 'Recipient not found.'],
+  syncUncertain: ['同步结果未知，重试可能重复。', 'Sync outcome is uncertain; retrying may cause duplicates.'],
+  telegramQueued: ['消息正在同步。', 'Message is currently syncing to Telegram.'],
+  messageExcluded: ['此消息不参与同步。', 'This message is excluded from sync.'],
+  messageNotSubmitted: ['消息尚未发送成功。', 'Message has not been delivered yet.'],
+  requestConflict: ['请求内容冲突，请刷新后重试。', 'Request conflict. Please refresh and try again.'],
+  groupMembersUnavailable: ['无法获取群成员。', 'Unable to load group members.'],
+  mentionMemberMissing: ['群成员已变更，请重新选择。', 'Group member list changed. Please reselect.'],
+  mentionTextTooLong: ['带艾特的消息正文过长，请精简后再试。', 'Message with mentions is too long. Please shorten it.'],
+  mentionsTextOnly: ['艾特成员仅支持文字消息。', 'Mentions are only supported on text messages.'],
+  mentionsGroupOnly: ['仅群聊支持艾特成员。', 'Mentions are only supported in group chats.'],
+  mentionAllExclusive: ['不能同时艾特所有人和个别成员。', 'Cannot mention @all and individual members at the same time.'],
+  attachmentTextSeparate: ['请分开发送文字和附件。', 'Please send text and attachments separately.'],
+  quoteUnavailable: ['此消息无法引用。', 'This message cannot be quoted.'],
+  quoteTextOnly: ['引用回复仅支持文字。', 'Quoted replies support text only.'],
+  quoteWrongConversation: ['只能引用当前会话中的消息。', 'You can only quote messages from the current conversation.'],
+  quoteMentionsUnsupported: ['引用消息不支持同时艾特成员。', 'Quoted replies cannot include mentions.'],
+  unauthorized: ['访问令牌已失效，请重新登录。', 'Access token expired or invalid. Please sign in again.'],
+  notRoomAdmin: ['权限不足：仅群主或群管理员可以修改群名称和群公告。', 'Permission denied: only the group owner or admins can edit the name or announcement.'],
+  tooFewMembers: ['选择的好友人数不足（创建群聊至少需要 2 位好友）。', 'Select at least 2 friends to create a group.'],
+  tooManyMembers: ['单次最多选择 40 位好友。', 'Select at most 40 friends at once.'],
+  invalidMember: ['包含不支持的联系人。', 'Selection includes an unsupported contact.'],
+  invalidRoom: ['当前不是有效的微信群聊。', 'Not a valid WeChat group chat.'],
+  invalidFriend: ['仅支持删除普通微信好友。', 'Only regular WeChat friends can be deleted.'],
+  emptyName: ['群名称不能为空。', 'Group name cannot be empty.'],
+  tooLong: ['输入内容超过长度限制。', 'Input exceeds the maximum length.'],
+  manageFailed: ['微信管理操作失败，请稍后重试。', 'WeChat management action failed. Please try again.'],
+  endpointUnsupported: ['当前 wx2tg-server 协议服务端不支持此接口，请升级服务端镜像。', 'Current wx2tg-server does not support this endpoint. Please upgrade the server image.'],
+  aiNotConfigured: ['AI 尚未配置，请先前往「设置 → AI 与语音」填写 API 地址和密钥。', 'AI is not configured. Go to Settings → AI & Voice to set the API URL and key.'],
+  aiBusy: ['已有 AI 请求正在生成，请稍候再试。', 'Another AI request is in progress. Please wait a moment.'],
+  aiModelRequired: ['请先在设置中填写 AI 模型名称。', 'Please configure an AI model name in Settings first.'],
+  aiInvalidURL: ['AI API 地址格式无效，请检查设置。', 'Invalid AI API URL. Please check Settings.'],
+  aiUnauthorized: ['AI 服务拒绝了密钥或权限，请检查 API Key。', 'AI service rejected the API key or permissions.'],
+  aiEndpointMissing: ['AI 接口地址不存在，请检查 API URL。', 'AI endpoint not found. Please check the API URL.'],
+  aiRateLimited: ['AI 服务触发限流，请稍后再试。', 'AI service rate limit exceeded. Please try again later.'],
+  aiRequestRejected: ['AI 服务拒绝了请求参数，请检查模型配置。', 'AI service rejected the request parameters. Check your model config.'],
+  aiConnectionFailed: ['无法连接 AI 服务，请检查网络或 API 地址。', 'Unable to connect to the AI service. Check network or API URL.'],
+  aiResponseTooLarge: ['AI 返回内容过长，请缩小上下文后重试。', 'AI response too large. Reduce the context limit and try again.'],
+  aiInvalidResponse: ['AI 返回格式异常，请稍后重试。', 'Invalid response from AI service. Please try again.'],
+  qrcodeUnavailable: ['获取微信二维码名片失败，请稍后重试。', 'Failed to fetch WeChat QR code. Please try again.'],
+  wechatSendRejected: ['微信未受理本次发送（会话刚重连或当前对象不支持发言），请点击重试。', 'WeChat rejected the message (session may have reconnected or recipient cannot receive messages). Please retry.'],
+  invalidUrl: ['网页链接格式无效。', 'Invalid URL format.'],
+  blockedTargetUrl: ['不支持访问内网或受限地址。', 'Private or restricted network addresses are not allowed.'],
+  blockedResolvedUrl: ['目标跳转地址受限，请直接复制链接打开。', 'Redirect target is restricted. Copy the link to open it directly.'],
+  invalidSolitaire: ['用法：/solitaire 标题 | 首条内容 [| 尾注]', 'Usage: /solitaire title | first entry [| footer]'],
+  solitaireRejected: ['微信拒绝了本次接龙请求，请检查内容后重试。', 'WeChat rejected the solitaire request. Please check the content and retry.'],
+  invalidLocation: ['坐标无效，请使用：/location 纬度 经度 [名称] [地址]', 'Invalid coordinates. Use: /location lat lng [name] [address]'],
 }
 export function messageError(error: unknown) {
   if (error instanceof ApiError) {
-    const base = errors[error.code] || (error.message && error.message !== error.code ? error.message : `操作失败（${error.code}）。`)
-    return error.detail ? `${base}（${error.detail}）` : base
+    const pair = errors[error.code]
+    const base = pair
+      ? tr(pair[0], pair[1])
+      : (error.message && error.message !== error.code
+        ? error.message
+        : tr('操作失败（{code}）。', 'Action failed ({code}).', {code: error.code}))
+    return error.detail ? `${base} (${error.detail})` : base
   }
-  return error instanceof Error ? error.message : '操作失败，请重试。'
+  return error instanceof Error ? error.message : tr('操作失败，请重试。', 'Action failed. Please try again.')
 }
 
 export function mergeMessages(current: ChatMessage[], incoming: ChatMessage[]) {

@@ -8,6 +8,7 @@ import {
   useMessageScrollerVisibility,
 } from "@shadcn/react/message-scroller"
 import { cn } from "@/lib/utils"
+import { useI18n } from "@/lib/i18n"
 import { ArrowDownIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
@@ -91,6 +92,7 @@ function MessageScrollerButton({
   ...props
 }: React.ComponentProps<typeof MessageScrollerPrimitive.Button> &
   Pick<React.ComponentProps<typeof Button>, "variant" | "size">) {
+  const { t } = useI18n()
   return (
     <MessageScrollerPrimitive.Button
       data-slot="message-scroller-button"
@@ -109,7 +111,7 @@ function MessageScrollerButton({
         <>
           <ArrowDownIcon />
           <span className="sr-only">
-            {direction === "end" ? "最新消息" : "最早消息"}
+            {direction === "end" ? t("最新消息", "Latest messages") : t("最早消息", "Earliest messages")}
           </span>
         </>
       )}

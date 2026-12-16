@@ -9,6 +9,7 @@ import {Spinner} from '@/components/ui/spinner'
 import {Tabs, TabsList, TabsTrigger} from '@/components/ui/tabs'
 import {messagesApi, messageError, type Contact, type MomentItem} from '@/lib/messages-api'
 import {formatConversationTime} from '@/lib/wechat-time'
+import {useI18n} from '@/lib/i18n'
 
 export function MomentsDialog({
   open,
@@ -25,6 +26,7 @@ export function MomentsDialog({
   initialScope?: 'contact' | 'all'
   onAuthError: (error: unknown) => void
 }) {
+  const {t} = useI18n()
   const canViewContact = Boolean(contact && contact.kind === 'contact' && contact.category !== 'official' && contact.category !== 'service')
   const [scope, setScope] = useState<'contact' | 'all'>(initialScope === 'contact' && canViewContact ? 'contact' : 'all')
   const [items, setItems] = useState<MomentItem[]>([])
@@ -97,7 +99,7 @@ export function MomentsDialog({
       await messagesApi.commentMoment(token, item.id, '', 1)
       setLikedIds(prev => new Set(prev).add(item.id))
       setItems(prev => prev.map(row => row.id === item.id ? {...row, likes: row.likes + 1} : row))
-      setFeedback(`已为 ${item.name} 的动态点赞`)
+      setFeedback(t('已为 {name} 的动态点赞', 'Liked {name}’s moment', {name: item.name}))
     } catch (e) {
       setError(messageError(e))
       onAuthError(e)
@@ -116,7 +118,7 @@ export function MomentsDialog({
       setItems(prev => prev.map(row => row.id === item.id ? {...row, comments: row.comments + 1} : row))
       setCommentDraft('')
       setCommentTarget(null)
-      setFeedback(`已评论 ${item.name} 的动态`)
+      setFeedback(t('已评论 {name} 的动态', 'Commented on {name}’s moment', {name: item.name}))
     } catch (e) {
       setError(messageError(e))
       onAuthError(e)
@@ -134,11 +136,11 @@ export function MomentsDialog({
               <Compass className="size-4" />
             </span>
             <div className="flex flex-col text-left">
-              <DialogTitle className="text-base">微信朋友圈</DialogTitle>
-              <DialogDescription className="text-xs">无需 Telegram，直接在 WebUI 浏览动态、点赞与评论</DialogDescription>
+              <DialogTitle className="text-base">{t('微信朋友圈', 'WeChat Moments')}</DialogTitle>
+              <DialogDescription className="text-xs">{t('无需 Telegram，直接在 WebUI 浏览动态、点赞与评论', 'Browse, like, and comment on WeChat Moments right in WebUI')}</DialogDescription>
             </div>
           </div>
-          <Button variant="ghost" size="icon" className="size-8 rounded-xl" aria-label="刷新朋友圈" disabled={loading} onClick={() => void fetchPage(false)}>
+          <Button variant="ghost" size="icon" className="size-8 rounded-xl" aria-label={t('刷新朋友圈', 'Refresh Moments')} disabled={loading} onClick={() => void fetchPage(false)}>
             {loading ? <Spinner className="size-4" /> : <RefreshCw className="size-4" />}
           </Button>
         </DialogHeader>
@@ -147,12 +149,12 @@ export function MomentsDialog({
           {canViewContact && contact ? (
             <Tabs value={scope} onValueChange={v => {if (v === 'contact' || v === 'all') setScope(v)}} className="w-full">
               <TabsList className="h-8 w-full">
-                <TabsTrigger value="contact" className="h-7 flex-1 text-xs">{contact.name || contact.wxId} 的朋友圈</TabsTrigger>
-                <TabsTrigger value="all" className="h-7 flex-1 text-xs">全部朋友圈</TabsTrigger>
+                <TabsTrigger value="contact" className="h-7 flex-1 text-xs">{t('{name} 的朋友圈', "{name}'s Moments", {name: contact.name || contact.wxId})}</TabsTrigger>
+                <TabsTrigger value="all" className="h-7 flex-1 text-xs">{t('全部朋友圈', 'All Moments')}</TabsTrigger>
               </TabsList>
             </Tabs>
           ) : (
-            <Badge variant="secondary" className="text-xs">全部朋友圈</Badge>
+            <Badge variant="secondary" className="text-xs">{t('全部朋友圈', 'All Moments')}</Badge>
           )}
         </div>
 
@@ -170,11 +172,11 @@ export function MomentsDialog({
         <div className="wx-scroll flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pb-5">
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
-              <Spinner /> 正在加载朋友圈…
+              <Spinner /> {t('正在加载朋友圈…', 'Loading Moments…')}
             </div>
           ) : !items.length ? (
             <div className="flex flex-col items-center justify-center gap-1.5 py-12 text-center text-sm text-muted-foreground">
-              <p>暂无可见动态</p>
+              <p>{t('暂无可见动态', 'No moments available')}</p>
               {tip && <p className="text-xs text-muted-foreground/80">{tip}</p>}
             </div>
           ) : (
@@ -198,10 +200,10 @@ export function MomentsDialog({
                     <div className="flex items-center gap-2 text-xs text-muted-foreground">
                       {item.photoCount > 0 && (
                         <Badge variant="outline" className="gap-1 text-[11px] font-normal">
-                          <ImageIcon className="size-3" /> {item.photoCount} 个媒体
+                          <ImageIcon className="size-3" /> {t('{n} 个媒体', '{n} media', {n: item.photoCount})}
                         </Badge>
                       )}
-                      <span className="tabular-nums">赞 {item.likes} · 评 {item.comments}</span>
+                      <span className="tabular-nums">{t('赞 {likes} · 评 {comments}', '{likes} likes · {comments} comments', {likes: item.likes, comments: item.comments})}</span>
                     </div>
                     <div className="flex items-center gap-1">
                       <Button
@@ -213,7 +215,7 @@ export function MomentsDialog({
                         onClick={() => void handleLike(item)}
                       >
                         <Heart className={`size-3.5 ${likedIds.has(item.id) ? 'fill-rose-500 text-rose-500' : ''}`} />
-                        {likedIds.has(item.id) ? '已赞' : '点赞'}
+                        {likedIds.has(item.id) ? t('已赞', 'Liked') : t('点赞', 'Like')}
                       </Button>
                       <Button
                         type="button"
@@ -226,7 +228,7 @@ export function MomentsDialog({
                           setCommentDraft('')
                         }}
                       >
-                        <MessageCircle className="size-3.5" /> 评论
+                        <MessageCircle className="size-3.5" /> {t('评论', 'Comment')}
                       </Button>
                     </div>
                   </div>
@@ -241,13 +243,13 @@ export function MomentsDialog({
                       <Input
                         value={commentDraft}
                         onChange={e => setCommentDraft(e.target.value)}
-                        placeholder={`评论 ${item.name}…`}
+                        placeholder={t('评论 {name}…', 'Comment on {name}…', {name: item.name})}
                         className="h-8 flex-1 rounded-lg text-xs"
                         autoFocus
                       />
                       <Button type="submit" size="sm" className="h-8 rounded-lg px-2.5 text-xs" disabled={!commentDraft.trim() || Boolean(actionBusy)}>
                         {actionBusy === `comment:${item.id}` ? <Spinner className="size-3" /> : <Send className="size-3" />}
-                        发送
+                        {t('发送', 'Send')}
                       </Button>
                     </form>
                   )}
@@ -255,7 +257,7 @@ export function MomentsDialog({
               ))}
               {nextMaxId && (
                 <Button variant="outline" size="sm" className="self-center rounded-xl text-xs" disabled={loadingMore} onClick={() => void fetchPage(true, nextMaxId, md5)}>
-                  {loadingMore && <Spinner className="size-3" />} 加载更多动态
+                  {loadingMore && <Spinner className="size-3" />} {t('加载更多动态', 'Load more moments')}
                 </Button>
               )}
             </>

@@ -195,6 +195,34 @@ pub(crate) fn fingerprint(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
+/// Resolves whether a WebUI HTTP request prefers English, honoring the
+/// `Accept-Language` header first and falling back to `BotRuntimeConfig.language`.
+pub(crate) fn request_is_en(headers: &HeaderMap, fallback_lang: &str) -> bool {
+    if let Some(raw) = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        for entry in raw.split(',') {
+            let tag = entry
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if tag.is_empty() {
+                continue;
+            }
+            if tag.starts_with("en") {
+                return true;
+            }
+            if tag.starts_with("zh") {
+                return false;
+            }
+        }
+    }
+    fallback_lang.trim().to_ascii_lowercase().starts_with("en")
+}
+
 /// Exact `ConfigSnapshot` contract expected by `webui/src/lib/api.ts` & `app.tsx`.
 pub(crate) const TEMPLATES: [(&str, &str, &str); 6] = [
     ("CONTACT_MESSAGE_GROUP", "私聊消息前缀", ""),
@@ -216,6 +244,21 @@ pub(crate) const TEMPLATES: [(&str, &str, &str); 6] = [
         "#[alias]#[[name]]",
     ),
 ];
+
+pub(crate) fn template_label(key: &str, zh_label: &'static str, is_en: bool) -> &'static str {
+    if !is_en {
+        return zh_label;
+    }
+    match key {
+        "CONTACT_MESSAGE_GROUP" => "Direct Chat Message Prefix",
+        "ROOM_MESSAGE_GROUP" => "Group Chat Message Prefix",
+        "OFFICIAL_MESSAGE_GROUP" => "Official Account Message Prefix",
+        "MESSAGE_DISPLAY" => "Message Body Format",
+        "CREATE_ROOM_NAME" => "WeChat Group Telegram Name",
+        "CREATE_CONTACT_NAME" => "Contact Telegram Group Name",
+        _ => zh_label,
+    }
+}
 
 mod mcp_config;
 use mcp_config::{handle_mcp_settings_get, handle_mcp_settings_patch, handle_mcp_token};
@@ -514,7 +557,23 @@ mod switching_tests {
             &mut values,
             &mut secrets,
             &mut overrides,
+            false,
         );
         assert_eq!(values["VOICE_TRANSCRIPT_PROVIDER"], "auto");
+    }
+
+    #[test]
+    fn request_is_en_honors_accept_language_and_fallback() {
+        let mut h_en = HeaderMap::new();
+        h_en.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
+        assert!(request_is_en(&h_en, "zh-CN"));
+
+        let mut h_zh = HeaderMap::new();
+        h_zh.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("zh-CN"));
+        assert!(!request_is_en(&h_zh, "en-US"));
+
+        let empty = HeaderMap::new();
+        assert!(request_is_en(&empty, "en-US"));
+        assert!(!request_is_en(&empty, "zh-CN"));
     }
 }

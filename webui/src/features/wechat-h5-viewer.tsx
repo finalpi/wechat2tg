@@ -5,6 +5,7 @@ import {Button} from '@/components/ui/button'
 import {Dialog, DialogContent, DialogDescription, DialogTitle} from '@/components/ui/dialog'
 import {Spinner} from '@/components/ui/spinner'
 import {messagesApi, type H5ResolveResult} from '@/lib/messages-api'
+import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 
 export interface WechatH5Target {
@@ -22,6 +23,7 @@ export function WechatH5Dialog({
   target: WechatH5Target | null
   onClose: () => void
 }) {
+  const {t} = useI18n()
   const [session, setSession] = useState<H5ResolveResult | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -50,7 +52,7 @@ export function WechatH5Dialog({
       })
       .catch(err => {
         if (!controller.signal.aborted) {
-          setError(err instanceof Error ? err.message : '加载网页失败')
+          setError(err instanceof Error ? err.message : t('加载网页失败', 'Failed to load page'))
           setLoading(false)
         }
       })
@@ -80,23 +82,23 @@ export function WechatH5Dialog({
           <div className="flex min-w-0 items-center gap-2">
             <Smartphone className="size-4 shrink-0 text-primary" />
             <DialogTitle className="truncate text-sm font-semibold">
-              {target?.title || '微信网页'}
+              {target?.title || t('微信网页', 'WeChat Web Page')}
             </DialogTitle>
             {session && (
               <Badge variant={session.usedWechatAuth ? 'secondary' : 'outline'} className="shrink-0 text-[11px]">
-                {session.usedWechatAuth ? '已注入微信授权' : '微信 H5 环境'}
+                {session.usedWechatAuth ? t('已注入微信授权', 'WeChat Auth Injected') : t('微信 H5 环境', 'WeChat H5 View')}
               </Badge>
             )}
           </div>
-          <DialogDescription className="sr-only">微信内置浏览器 H5 模拟视图</DialogDescription>
+          <DialogDescription className="sr-only">{t('微信内置浏览器 H5 模拟视图', 'Simulated WeChat in-app H5 browser view')}</DialogDescription>
           <div className="flex shrink-0 items-center gap-1">
             <Button
               type="button"
               variant="ghost"
               size="icon"
               className="hidden size-7 rounded-lg sm:inline-flex"
-              title={wideMode ? '切换手机视图' : '切换宽屏视图'}
-              aria-label={wideMode ? '切换手机视图' : '切换宽屏视图'}
+              title={wideMode ? t('切换手机视图', 'Mobile view') : t('切换宽屏视图', 'Wide view')}
+              aria-label={wideMode ? t('切换手机视图', 'Mobile view') : t('切换宽屏视图', 'Wide view')}
               onClick={() => setWideMode(v => !v)}
             >
               <Maximize2 className="size-3.5" />
@@ -106,8 +108,8 @@ export function WechatH5Dialog({
               variant="ghost"
               size="icon"
               className="size-7 rounded-lg"
-              title="重新获取微信授权并刷新"
-              aria-label="刷新"
+              title={t('重新获取微信授权并刷新', 'Refresh with WeChat auth')}
+              aria-label={t('刷新', 'Refresh')}
               disabled={loading}
               onClick={() => setReloadNonce(n => n + 1)}
             >
@@ -118,16 +120,16 @@ export function WechatH5Dialog({
               variant="ghost"
               size="sm"
               className="h-7 rounded-lg px-2 text-xs"
-              title="复制免登直达链接"
+              title={t('复制免登直达链接', 'Copy direct link')}
               disabled={!activeUrl}
               onClick={copyDirectUrl}
             >
               {copied ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
-              {copied ? '已复制' : '复制链接'}
+              {copied ? t('已复制', 'Copied') : t('复制链接', 'Copy Link')}
             </Button>
             {activeUrl && (
-              <Button variant="ghost" size="icon" asChild className="size-7 rounded-lg" title="在新标签页打开">
-                <a href={activeUrl} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" aria-label="在新标签页打开">
+              <Button variant="ghost" size="icon" asChild className="size-7 rounded-lg" title={t('在新标签页打开', 'Open in new tab')}>
+                <a href={activeUrl} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" aria-label={t('在新标签页打开', 'Open in new tab')}>
                   <ExternalLink className="size-3.5" />
                 </a>
               </Button>
@@ -137,7 +139,7 @@ export function WechatH5Dialog({
               variant="ghost"
               size="icon"
               className="size-7 rounded-lg"
-              aria-label="关闭"
+              aria-label={t('关闭', 'Close')}
               onClick={onClose}
             >
               <X className="size-4" />
@@ -149,7 +151,7 @@ export function WechatH5Dialog({
           {loading && (
             <div className="flex flex-1 flex-col items-center justify-center gap-2.5 text-xs text-muted-foreground">
               <Spinner />
-              <span>正在换取微信访问凭证…</span>
+              <span>{t('正在换取微信访问凭证…', 'Requesting WeChat access token…')}</span>
             </div>
           )}
           {!loading && error && (
@@ -157,12 +159,12 @@ export function WechatH5Dialog({
               <p className="text-sm text-foreground">{error}</p>
               <div className="flex items-center gap-2">
                 <Button type="button" variant="secondary" size="sm" onClick={() => setReloadNonce(n => n + 1)}>
-                  重试
+                  {t('重试', 'Retry')}
                 </Button>
                 {activeUrl && (
                   <Button variant="outline" size="sm" asChild>
                     <a href={activeUrl} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">
-                      浏览器直接打开
+                      {t('浏览器直接打开', 'Open in Browser')}
                       <ExternalLink data-icon="inline-end" />
                     </a>
                   </Button>
@@ -174,7 +176,7 @@ export function WechatH5Dialog({
             <iframe
               key={`${session.entryPath}-${reloadNonce}`}
               src={session.entryPath}
-              title={target?.title || '微信网页'}
+              title={target?.title || t('微信网页', 'WeChat Web Page')}
               sandbox="allow-scripts allow-forms allow-popups"
               referrerPolicy="no-referrer"
               className="size-full flex-1 border-0 bg-background"

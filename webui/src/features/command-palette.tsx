@@ -1,10 +1,11 @@
 import {useEffect, useMemo, useRef, useState} from 'react'
-import {MessageSquare, Moon, Palette, Search, Settings, Sun, Users} from 'lucide-react'
+import {Languages, MessageSquare, Moon, Palette, Search, Settings, Sun, Users} from 'lucide-react'
 import {Dialog, DialogContent, DialogHeader, DialogTitle} from '@/components/ui/dialog'
 import {Input} from '@/components/ui/input'
 import {Spinner} from '@/components/ui/spinner'
 import {messagesApi, type Contact} from '@/lib/messages-api'
 import type {ThemeSystem} from '@/lib/theme-system'
+import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 import {ContactAvatar} from './message-content'
 
@@ -39,6 +40,7 @@ export function CommandPalette({
   onOpenSettings?: () => void
   onOpenPalette: () => void
 }) {
+  const {isEn, toggleLocale, t} = useI18n()
   const [query, setQuery] = useState('')
   const [remote, setRemote] = useState<Contact[]>([])
   const [searching, setSearching] = useState(false)
@@ -114,8 +116,8 @@ export function CommandPalette({
       {
         id: 'action:chats',
         group: 'action',
-        label: '切换到聊天列表',
-        sublabel: '查看最近会话',
+        label: t('切换到聊天列表', 'Switch to Chats'),
+        sublabel: t('查看最近会话', 'View recent conversations'),
         icon: MessageSquare,
         onSelect: () => {
           onSwitchView('chats')
@@ -125,8 +127,8 @@ export function CommandPalette({
       {
         id: 'action:directory',
         group: 'action',
-        label: '切换到通讯录',
-        sublabel: '按分类与首字母浏览联系人与群聊',
+        label: t('切换到通讯录', 'Switch to Directory'),
+        sublabel: t('按分类与首字母浏览联系人与群聊', 'Browse contacts and groups by category'),
         icon: Users,
         onSelect: () => {
           onSwitchView('directory')
@@ -136,8 +138,8 @@ export function CommandPalette({
       {
         id: 'action:theme',
         group: 'action',
-        label: themeSystem.theme === 'dark' ? '切换到浅色模式' : '切换到深色模式',
-        sublabel: '明暗主题即时切换',
+        label: themeSystem.theme === 'dark' ? t('切换到浅色模式', 'Switch to Light Mode') : t('切换到深色模式', 'Switch to Dark Mode'),
+        sublabel: t('明暗主题即时切换', 'Toggle light / dark theme'),
         icon: themeSystem.theme === 'dark' ? Sun : Moon,
         onSelect: () => {
           themeSystem.toggleTheme()
@@ -147,12 +149,23 @@ export function CommandPalette({
       {
         id: 'action:palette',
         group: 'action',
-        label: '切换深色材质与强调色',
-        sublabel: '5 套 OKLch 深色材质 · 6 套品牌强调色',
+        label: t('切换深色材质与强调色', 'Surface Material & Accent'),
+        sublabel: t('5 套 OKLch 深色材质 · 6 套品牌强调色', '5 OKLch dark surfaces · 6 accents'),
         icon: Palette,
         onSelect: () => {
           onOpenChange(false)
           onOpenPalette()
+        },
+      },
+      {
+        id: 'action:locale',
+        group: 'action',
+        label: isEn ? '切换到中文界面 (Chinese)' : 'Switch to English UI',
+        sublabel: t('即时切换 WebUI 语言', 'Switch WebUI language immediately'),
+        icon: Languages,
+        onSelect: () => {
+          toggleLocale()
+          onOpenChange(false)
         },
       },
       ...(onOpenSettings
@@ -160,8 +173,8 @@ export function CommandPalette({
             {
               id: 'action:settings',
               group: 'action' as const,
-              label: '打开系统与机器人设置',
-              sublabel: '运行开关、自动化、MCP 与界面偏好',
+              label: t('打开系统与机器人设置', 'Open System & Bot Settings'),
+              sublabel: t('运行开关、自动化、MCP 与界面偏好', 'Live toggles, automations, MCP, and appearance'),
               icon: Settings,
               onSelect: () => {
                 onOpenSettings()
@@ -176,7 +189,7 @@ export function CommandPalette({
     )
 
     return [...matchedContacts, ...actions]
-  }, [query, remote, contacts, themeSystem, onSelectContact, onSwitchView, onOpenSettings, onOpenPalette, onOpenChange])
+  }, [query, remote, contacts, themeSystem, onSelectContact, onSwitchView, onOpenSettings, onOpenPalette, onOpenChange, isEn, toggleLocale, t])
 
   useEffect(() => {
     setActiveIndex(0)
@@ -189,7 +202,7 @@ export function CommandPalette({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg gap-0 overflow-hidden rounded-2xl border-border/80 bg-popover p-0 shadow-xl">
         <DialogHeader className="sr-only">
-          <DialogTitle>全局搜索与命令面板</DialogTitle>
+          <DialogTitle>{t('全局搜索与命令面板', 'Global Search & Command Palette')}</DialogTitle>
         </DialogHeader>
         <div className="flex items-center gap-2.5 border-b border-border/80 px-4 py-3">
           <Search className="size-4 shrink-0 text-muted-foreground" />
@@ -210,7 +223,7 @@ export function CommandPalette({
                 items[activeIndex].onSelect()
               }
             }}
-            placeholder="搜索联系人、群聊或快捷指令…"
+            placeholder={t('搜索联系人、群聊或快捷指令…', 'Search contacts, groups, or actions…')}
             className="h-7 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0"
           />
           {searching && <Spinner className="size-3.5 shrink-0 text-muted-foreground" />}
@@ -222,7 +235,7 @@ export function CommandPalette({
         <div className="wx-scroll flex max-h-80 flex-col gap-3 overflow-y-auto p-2.5">
           {contactItems.length > 0 && (
             <div className="flex flex-col gap-1">
-              <span className="px-2 text-[11px] font-medium text-muted-foreground">联系人与群聊</span>
+              <span className="px-2 text-[11px] font-medium text-muted-foreground">{t('联系人与群聊', 'Contacts & Groups')}</span>
               {contactItems.map(item => {
                 const idx = items.indexOf(item)
                 const active = idx === activeIndex
@@ -261,7 +274,7 @@ export function CommandPalette({
 
           {actionItems.length > 0 && (
             <div className="flex flex-col gap-1">
-              <span className="px-2 text-[11px] font-medium text-muted-foreground">快捷操作</span>
+              <span className="px-2 text-[11px] font-medium text-muted-foreground">{t('快捷操作', 'Quick Actions')}</span>
               {actionItems.map(item => {
                 const idx = items.indexOf(item)
                 const active = idx === activeIndex
@@ -294,13 +307,13 @@ export function CommandPalette({
 
           {items.length === 0 && !searching && (
             <div className="flex items-center justify-center py-8 text-xs text-muted-foreground">
-              未找到匹配的会话或操作
+              {t('未找到匹配的会话或操作', 'No matching chats or actions')}
             </div>
           )}
         </div>
 
         <div className="flex items-center justify-between border-t border-border/75 bg-sidebar/50 px-4 py-2 text-[11px] text-muted-foreground">
-          <span>↑ ↓ 选择 · Enter 跳转</span>
+          <span>{t('↑ ↓ 选择 · Enter 跳转', '↑ ↓ Navigate · Enter Open')}</span>
           <span>⌘K / Ctrl+K</span>
         </div>
       </DialogContent>

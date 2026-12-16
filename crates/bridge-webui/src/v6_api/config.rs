@@ -43,14 +43,19 @@ pub(super) async fn handle_v6_config_get(
     let restart_req = state
         .restart_required
         .load(std::sync::atomic::Ordering::Relaxed);
-    config_snapshot(&state, restart_req).await
+    config_snapshot(&state, restart_req, &headers).await
 }
 
-pub(super) async fn config_snapshot(state: &WebUiState, restart_required: bool) -> Response {
+pub(super) async fn config_snapshot(
+    state: &WebUiState,
+    restart_required: bool,
+    headers: &HeaderMap,
+) -> Response {
     let cfg = match state.store.get_v6_bot_config().await {
         Ok(v) => v.unwrap_or_default(),
         Err(e) => return internal_err(e),
     };
+    let is_en = request_is_en(headers, &cfg.language);
     let settings = match crate::v6_environment(state.store.as_ref()).await {
         Ok(items) => items.into_iter().collect(),
         Err(e) => return internal_err(e),
@@ -80,39 +85,75 @@ pub(super) async fn config_snapshot(state: &WebUiState, restart_required: bool) 
         "AI_SYSTEM_PROMPT": settings.get("AI_SYSTEM_PROMPT").cloned().unwrap_or_default(),
     });
 
-    let groups = json!([
-        {"id":"connection","label":"账号与连接","caption":"登录和服务地址","icon":"network"},
-        {"id":"proxy","label":"代理","caption":"微信和 Telegram 代理","icon":"network"},
-        {"id":"advanced","label":"高级设置","caption":"任务、日志和历史清理","icon":"sliders"},
-        { "id": "runtime", "label": "运行开关", "caption": "动态生效的转发与显示设置", "icon": "sliders" },
-        { "id": "forward", "label": "Telegram 显示与转发", "caption": "Emoji 能力与单会话显示覆写", "icon": "send" },
-        { "id":"templates","label":"消息样式","caption":"消息前缀、正文与群名","icon":"type" },
-        { "id": "ai", "label": "AI 与语音", "caption": "OpenAI 兼容接口、模型选择与连接测试", "icon": "spark" }
-    ]);
-    let mut fields = json!([
-        {"key":"language","label":"机器人语言","description":"切换 Telegram 提示语言","group":"runtime","type":"select","options":["zh-CN","en-US"],"source":"runtime"},
-        { "key": "selfMessage", "label": "转发自己在微信发送的消息", "description": "同步自己在微信端发出的消息", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "receivePublicAccount", "label": "接收公众号消息", "description": "转发微信公众号推送", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "onlyReceiveOfficialNotify", "label": "公众号仅接收通知消息", "description": "过滤非通知类公众号推文", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "emojiPicture", "label": "微信表情以图片链接显示", "description": "用可点击原图链接替代动画表情下载", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "collapseConsecutiveSender", "label": "连续同人消息折叠名称", "description": "同一发送者连续多条消息只保留首条名称", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "botUiEmoji", "label": "Bot 界面展示 Emoji", "description": "控制 Bot 操作提示和按钮是否展示 Emoji", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "syncWechat", "label": "启动时同步群组信息", "description": "启动时自动同步微信通讯录和群成员", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "deleteAvatarNotices", "label": "自动删除头像更换通知", "description": "更新 TG 群头像后自动清理系统通知", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "deleteTitleNotices", "label": "自动删除群名更改通知", "description": "更新 TG 群名后自动清理系统通知", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "autoTranscript", "label": "语音自动转文字", "description": "自动转写收到的微信语音消息", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "autoArchive", "label": "7 天无消息自动归档", "description": "自动归档 7 天无消息的 Telegram 群聊，有新消息时自动移出归档，实时生效", "group": "runtime", "type": "boolean", "source": "runtime" },
-        { "key": "forumTopicsMode", "label": "话题群模式（Forum Topics）", "description": "off（独立群） / official_only（仅公众号收进话题） / categorized（分类 3 群） / unified（单一总群），实时生效", "group": "forward", "type": "select", "options": ["off", "official_only", "categorized", "unified"], "source": "runtime" },
-        { "key": "AI_API_URL", "label": "AI API 地址", "description": "OpenAI 兼容 Base URL（例如 https://api.openai.com/v1），保存后立即生效", "group": "ai", "type": "text", "source": "environment" },
-        { "key": "OPEN_API_KEY", "label": "开放接口密钥", "description": "用于公众号开放接口，至少 16 个字符。留空保留。", "group": "advanced", "type": "password", "source": "environment" },
-        { "key": "AI_API_KEY", "label": "AI API 密钥", "description": "留空则保留当前已保存的密钥，保存后立即生效", "group": "ai", "type": "password", "source": "environment" },
-        { "key": "AI_MODEL", "label": "AI 模型名称", "description": "用于回复建议、/ai 命令与自动化脚本草稿生成，保存后立即生效", "group": "ai", "type": "text", "source": "environment" },
-        { "key": "AI_SYSTEM_PROMPT", "label": "AI 自定义风格/人设提示词", "description": "可选。补充你希望 /ai 遵循的说话风格或约束（如简短口语化、少用感叹号），留空使用内置提示词，保存后立即生效", "group": "ai", "type": "textarea", "source": "environment" },
-        { "key": "aiContextLimit", "label": "AI 上下文消息条数", "description": "调用 /ai 建议回复时读取的最近聊天记录条数（1-200），实时生效", "group": "ai", "type": "number", "min": 1, "max": 200, "source": "runtime" },
-    ]);
+    let groups = if is_en {
+        json!([
+            {"id":"connection","label":"Account & Connection","caption":"Login and service endpoints","icon":"network"},
+            {"id":"proxy","label":"Proxy","caption":"WeChat and Telegram proxies","icon":"network"},
+            {"id":"advanced","label":"Advanced","caption":"Tasks, logging, and history cleanup","icon":"sliders"},
+            {"id":"runtime","label":"Runtime Toggles","caption":"Live forwarding and display switches","icon":"sliders"},
+            {"id":"forward","label":"Telegram Display & Forwarding","caption":"Emoji capabilities and per-chat display overrides","icon":"send"},
+            {"id":"templates","label":"Message Templates","caption":"Message prefixes, body format, and group names","icon":"type"},
+            {"id":"ai","label":"AI & Voice","caption":"OpenAI-compatible endpoint, model selection, and testing","icon":"spark"}
+        ])
+    } else {
+        json!([
+            {"id":"connection","label":"账号与连接","caption":"登录和服务地址","icon":"network"},
+            {"id":"proxy","label":"代理","caption":"微信和 Telegram 代理","icon":"network"},
+            {"id":"advanced","label":"高级设置","caption":"任务、日志和历史清理","icon":"sliders"},
+            { "id": "runtime", "label": "运行开关", "caption": "动态生效的转发与显示设置", "icon": "sliders" },
+            { "id": "forward", "label": "Telegram 显示与转发", "caption": "Emoji 能力与单会话显示覆写", "icon": "send" },
+            { "id":"templates","label":"消息样式","caption":"消息前缀、正文与群名","icon":"type" },
+            { "id": "ai", "label": "AI 与语音", "caption": "OpenAI 兼容接口、模型选择与连接测试", "icon": "spark" }
+        ])
+    };
+    let mut fields = if is_en {
+        json!([
+            {"key":"language","label":"Bot Language","description":"Switch Telegram bot prompt language","group":"runtime","type":"select","options":["zh-CN","en-US"],"source":"runtime"},
+            {"key":"selfMessage","label":"Forward Self Messages","description":"Sync messages you send from the WeChat client","group":"runtime","type":"boolean","source":"runtime"},
+            {"key":"receivePublicAccount","label":"Receive Official Accounts","description":"Forward WeChat Official Account pushes","group":"runtime","type":"boolean","source":"runtime"},
+            {"key":"onlyReceiveOfficialNotify","label":"Official Account Notifications Only","description":"Filter out non-notification Official Account articles","group":"runtime","type":"boolean","source":"runtime"},
+            {"key":"emojiPicture","label":"Show WeChat Stickers as Image Links","description":"Use clickable image links instead of downloading animated stickers","group":"runtime","type":"boolean","source":"runtime"},
+            {"key":"collapseConsecutiveSender","label":"Collapse Consecutive Sender Names","description":"Show sender name only on the first consecutive message from the same sender","group":"runtime","type":"boolean","source":"runtime"},
+            {"key":"botUiEmoji","label":"Show Bot UI Emojis","description":"Control whether bot prompts and buttons include emojis","group":"runtime","type":"boolean","source":"runtime"},
+            {"key":"syncWechat","label":"Sync Contacts & Groups on Startup","description":"Automatically sync WeChat contacts and group members on startup","group":"runtime","type":"boolean","source":"runtime"},
+            {"key":"deleteAvatarNotices","label":"Auto-Delete Avatar Change Notices","description":"Automatically remove Telegram system notices after updating group avatars","group":"runtime","type":"boolean","source":"runtime"},
+            {"key":"deleteTitleNotices","label":"Auto-Delete Title Change Notices","description":"Automatically remove Telegram system notices after renaming groups","group":"runtime","type":"boolean","source":"runtime"},
+            {"key":"autoTranscript","label":"Auto-Transcribe Voice Messages","description":"Automatically transcribe incoming WeChat voice messages","group":"runtime","type":"boolean","source":"runtime"},
+            {"key":"autoArchive","label":"Auto-Archive After 7 Days Inactive","description":"Archive Telegram groups after 7 days of inactivity and unarchive on new messages (live)","group":"runtime","type":"boolean","source":"runtime"},
+            {"key":"forumTopicsMode","label":"Forum Topics Mode","description":"off (separate groups) / official_only (Official Accounts in topics) / categorized (3 topic groups) / unified (single group), live","group":"forward","type":"select","options":["off","official_only","categorized","unified"],"source":"runtime"},
+            {"key":"AI_API_URL","label":"AI API URL","description":"OpenAI-compatible Base URL (e.g. https://api.openai.com/v1), takes effect immediately","group":"ai","type":"text","source":"environment"},
+            {"key":"OPEN_API_KEY","label":"Open API Key","description":"Used for the Official Account Open API (at least 16 chars). Leave blank to keep.","group":"advanced","type":"password","source":"environment"},
+            {"key":"AI_API_KEY","label":"AI API Key","description":"Leave blank to keep the currently saved key; takes effect immediately","group":"ai","type":"password","source":"environment"},
+            {"key":"AI_MODEL","label":"AI Model Name","description":"Used for reply suggestions, /ai command, and automation script drafting; takes effect immediately","group":"ai","type":"text","source":"environment"},
+            {"key":"AI_SYSTEM_PROMPT","label":"AI Custom Style / Persona Prompt","description":"Optional. Specify tone or constraints for /ai (e.g. concise, casual); leave blank for built-in prompt; takes effect immediately","group":"ai","type":"textarea","source":"environment"},
+            {"key":"aiContextLimit","label":"AI Context Message Limit","description":"Number of recent chat messages loaded for /ai replies (1–200), live","group":"ai","type":"number","min":1,"max":200,"source":"runtime"}
+        ])
+    } else {
+        json!([
+            {"key":"language","label":"机器人语言","description":"切换 Telegram 提示语言","group":"runtime","type":"select","options":["zh-CN","en-US"],"source":"runtime"},
+            { "key": "selfMessage", "label": "转发自己在微信发送的消息", "description": "同步自己在微信端发出的消息", "group": "runtime", "type": "boolean", "source": "runtime" },
+            { "key": "receivePublicAccount", "label": "接收公众号消息", "description": "转发微信公众号推送", "group": "runtime", "type": "boolean", "source": "runtime" },
+            { "key": "onlyReceiveOfficialNotify", "label": "公众号仅接收通知消息", "description": "过滤非通知类公众号推文", "group": "runtime", "type": "boolean", "source": "runtime" },
+            { "key": "emojiPicture", "label": "微信表情以图片链接显示", "description": "用可点击原图链接替代动画表情下载", "group": "runtime", "type": "boolean", "source": "runtime" },
+            { "key": "collapseConsecutiveSender", "label": "连续同人消息折叠名称", "description": "同一发送者连续多条消息只保留首条名称", "group": "runtime", "type": "boolean", "source": "runtime" },
+            { "key": "botUiEmoji", "label": "Bot 界面展示 Emoji", "description": "控制 Bot 操作提示和按钮是否展示 Emoji", "group": "runtime", "type": "boolean", "source": "runtime" },
+            { "key": "syncWechat", "label": "启动时同步群组信息", "description": "启动时自动同步微信通讯录和群成员", "group": "runtime", "type": "boolean", "source": "runtime" },
+            { "key": "deleteAvatarNotices", "label": "自动删除头像更换通知", "description": "更新 TG 群头像后自动清理系统通知", "group": "runtime", "type": "boolean", "source": "runtime" },
+            { "key": "deleteTitleNotices", "label": "自动删除群名更改通知", "description": "更新 TG 群名后自动清理系统通知", "group": "runtime", "type": "boolean", "source": "runtime" },
+            { "key": "autoTranscript", "label": "语音自动转文字", "description": "自动转写收到的微信语音消息", "group": "runtime", "type": "boolean", "source": "runtime" },
+            { "key": "autoArchive", "label": "7 天无消息自动归档", "description": "自动归档 7 天无消息的 Telegram 群聊，有新消息时自动移出归档，实时生效", "group": "runtime", "type": "boolean", "source": "runtime" },
+            { "key": "forumTopicsMode", "label": "话题群模式（Forum Topics）", "description": "off（独立群） / official_only（仅公众号收进话题） / categorized（分类 3 群） / unified（单一总群），实时生效", "group": "forward", "type": "select", "options": ["off", "official_only", "categorized", "unified"], "source": "runtime" },
+            { "key": "AI_API_URL", "label": "AI API 地址", "description": "OpenAI 兼容 Base URL（例如 https://api.openai.com/v1），保存后立即生效", "group": "ai", "type": "text", "source": "environment" },
+            { "key": "OPEN_API_KEY", "label": "开放接口密钥", "description": "用于公众号开放接口，至少 16 个字符。留空保留。", "group": "advanced", "type": "password", "source": "environment" },
+            { "key": "AI_API_KEY", "label": "AI API 密钥", "description": "留空则保留当前已保存的密钥，保存后立即生效", "group": "ai", "type": "password", "source": "environment" },
+            { "key": "AI_MODEL", "label": "AI 模型名称", "description": "用于回复建议、/ai 命令与自动化脚本草稿生成，保存后立即生效", "group": "ai", "type": "text", "source": "environment" },
+            { "key": "AI_SYSTEM_PROMPT", "label": "AI 自定义风格/人设提示词", "description": "可选。补充你希望 /ai 遵循的说话风格或约束（如简短口语化、少用感叹号），留空使用内置提示词，保存后立即生效", "group": "ai", "type": "textarea", "source": "environment" },
+            { "key": "aiContextLimit", "label": "AI 上下文消息条数", "description": "调用 /ai 建议回复时读取的最近聊天记录条数（1-200），实时生效", "group": "ai", "type": "number", "min": 1, "max": 200, "source": "runtime" }
+        ])
+    };
 
     let mut defaults = json!({});
-    for (key, label, default) in TEMPLATES {
+    for (key, zh_label, default) in TEMPLATES {
         let value = settings
             .get(key)
             .map(String::as_str)
@@ -123,13 +164,24 @@ pub(super) async fn config_snapshot(state: &WebUiState, restart_required: bool) 
         }
         defaults[key] = json!(default);
         values[key] = json!(value);
-        let description = match key {
-            "MESSAGE_DISPLAY" => "用 #[identity]、#[br] 和 #[body] 组合前缀、换行与正文。",
-            "CREATE_ROOM_NAME" | "CREATE_CONTACT_NAME" => {
-                "创建群聊时使用。可用 #[alias_first]、#[alias]、#[name] 或 #[topic]。"
+        let description = if is_en {
+            match key {
+                "MESSAGE_DISPLAY" => "Combine prefix, line break, and body using #[identity], #[br], and #[body].",
+                "CREATE_ROOM_NAME" | "CREATE_CONTACT_NAME" => {
+                    "Used when creating Telegram groups. Supports #[alias_first], #[alias], #[name], or #[topic]."
+                }
+                _ => "Supports HTML and placeholders like #[wechat_name], #[name]. Leave blank to hide prefix.",
             }
-            _ => "支持 HTML 和 #[wechat_name]、#[name] 等占位符。留空时隐藏前缀。",
+        } else {
+            match key {
+                "MESSAGE_DISPLAY" => "用 #[identity]、#[br] 和 #[body] 组合前缀、换行与正文。",
+                "CREATE_ROOM_NAME" | "CREATE_CONTACT_NAME" => {
+                    "创建群聊时使用。可用 #[alias_first]、#[alias]、#[name] 或 #[topic]。"
+                }
+                _ => "支持 HTML 和 #[wechat_name]、#[name] 等占位符。留空时隐藏前缀。",
+            }
         };
+        let label = template_label(key, zh_label, is_en);
         fields.as_array_mut().unwrap().push(json!({"key":key,"label":label,"description":description,"group":"templates","type":"textarea","source":"environment"}));
     }
     if std::env::var("OPEN_API_KEY").is_ok_and(|v| !v.is_empty()) {
@@ -145,6 +197,7 @@ pub(super) async fn config_snapshot(state: &WebUiState, restart_required: bool) 
         &mut values,
         &mut secrets,
         &mut env_overridden,
+        is_en,
     );
     Json(json!({
         "templateDefaults":defaults,
@@ -400,7 +453,7 @@ pub(super) async fn handle_v6_config_patch(
         port.on_bot_config_updated(&cfg).await;
     }
 
-    config_snapshot(&state, any_restart).await
+    config_snapshot(&state, any_restart, &headers).await
 }
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
