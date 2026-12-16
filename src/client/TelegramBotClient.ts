@@ -1297,12 +1297,15 @@ export class TelegramBotClient extends AbstractClient {
                 const tgBotMsgId = Number((original as any)?.tgBotMsgId)
                 if (Number.isSafeInteger(tgBotMsgId) && tgBotMsgId > 0) {
                     try {
-                        await client.telegram.deleteMessage(chatId, tgBotMsgId)
-                    } catch {
-                        // Already deleted on the Telegram side (e.g. a Telegram-initiated deletion
-                        // whose revoke bounced back as a WeChat recall) — stay silent.
+                        await this.sendTelegramRequest(chatId, () => client.telegram.deleteMessage(chatId, tgBotMsgId))
+                    } catch (err: any) {
+                        const desc = String(err?.response?.description || err?.message || '').toLowerCase()
+                        if (!desc.includes('message to delete not found') && !desc.includes('message_id_invalid')) {
+                            this.logger.warn(`撤回删除 Telegram 消息失败 (chatId=${chatId}, msgId=${tgBotMsgId}):`, safeErrorDetails(err))
+                        }
                     }
                 }
+                this.resetSenderStreak(chatId, (original as any)?.threadId)
                 return true
             }
             await annotateTelegramRecall(WebMessageStore.getInstance(),client.telegram,message.wxId,String(message.revokeMsgId),chatId,original,'',message.content || '消息已撤回',action=>this.sendTelegramRequest(chatId,action))
@@ -2491,6 +2494,16 @@ export class TelegramBotClient extends AbstractClient {
         return this.stickerConverterQueue ??= new StickerConverterQueue(2)
     }
 
+    private resolveTelegramForwardSender(ctx: Context): string {
+        const fromId = ctx.from?.id
+        if (!fromId || (this.chatId && fromId === this.chatId)) {
+            return '{me}'
+        }
+        return [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ').trim()
+            || ctx.from?.username
+            || '{me}'
+    }
+
     onMessage(bot: Telegraf) {
         bot.on(message('text'), async ctx => {
             // 识别文本类型
@@ -2533,7 +2546,7 @@ export class TelegramBotClient extends AbstractClient {
             const text = await this.restoreIncomingEmoji(rawText,entities,ctx)
             const threadId = this.currentThread(ctx)
             const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
-            const telegramSenderName = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') || ctx.from?.username || '{me}'
+            const telegramSenderName = this.resolveTelegramForwardSender(ctx)
             const message: BaseMessage = {
                 id: messageId + '',
                 senderId: '',
@@ -2695,7 +2708,7 @@ export class TelegramBotClient extends AbstractClient {
 
                     this.logger.debug(`贴纸就绪: uniqueId=${uniqueId}, cached=${cached}, bytes=${buffer.length}, ms=${Date.now() - startedAt}`)
                     const fileName = path.basename(gifPath)
-                    const telegramSenderName = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') || ctx.from?.username || '{me}'
+                    const telegramSenderName = this.resolveTelegramForwardSender(ctx)
                     const baseMessage: BaseMessage = {
                         id: ctx.message.message_id + '',
                         senderId: '',
@@ -2757,7 +2770,7 @@ export class TelegramBotClient extends AbstractClient {
                 ? await fs.promises.readFile(gifFile)
                 : fs.readFileSync(gifFile)
             const fileName = path.basename(gifFile)
-            const telegramSenderName = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') || ctx.from?.username || '{me}'
+            const telegramSenderName = this.resolveTelegramForwardSender(ctx)
             const baseMessage: BaseMessage = {
                 id: messageId + '',
                 senderId: '',
@@ -2798,7 +2811,7 @@ export class TelegramBotClient extends AbstractClient {
             return
         }
         if (!this.currentThread(ctx)) TelegramAutoArchiveService.notifyChatActivity?.(chatId)
-        const telegramSenderName = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') || ctx.from?.username || '{me}'
+        const telegramSenderName = this.resolveTelegramForwardSender(ctx)
         const baseMessage: BaseMessage = {
             id: messageId + '',
             senderId: '',
