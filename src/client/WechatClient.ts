@@ -185,6 +185,7 @@ export class WeChatClient extends AbstractClient {
             const destination = binding.type === 0 ? await this.client.Contact.find({id:binding.wxId}) : await this.client.Room.find({id:binding.wxId})
             if(!destination)throw new Error('recipientMissing')
             let body = String(message.content ?? ''),source = body,wireType = 1,appType:number|undefined,reference:Message|null = null
+            if(config.TELEGRAM_SENDER_NAME_PREFIX && message.sender && message.sender !== '{me}' && !body.startsWith('@all')){body = `${message.sender}: ${body}`;source = body}
             const explicitAt = binding.type !== 0 && typeof message.param?.at === 'string' ? message.param.at.trim() : ''
             if(!explicitAt && quoteMsg && /^[1-9]\d{0,19}$/.test(String(quoteMsg.wxMsgId || ''))){
                 reference = quoteMsg;wireType = 49;appType = 57
@@ -205,7 +206,7 @@ export class WeChatClient extends AbstractClient {
             } else if (binding.type !== 0 && String(message.content).startsWith('@all')) {
                 result = await destination.say(String(message.content).replace('@all',''),'@all')
             } else {
-                result = await destination.say(message.content)
+                result = await destination.say(body)
             }
             if(journal)await this.recordTelegramJournal(()=>journal.complete(entry,result,{wireType,appType,source}),undefined)
             await this.saveTelegramWechatReceipt(context,message,result,reference ? 'quote' : 'text',source)
@@ -413,6 +414,19 @@ export class WeChatClient extends AbstractClient {
             const name = message.file.fileName
             const wireType = name.endsWith('.mp4') ? 43 : name.startsWith('语音') && name.endsWith('mp3') ? 34 : name.endsWith('.gif') ? 47 : /\.(jpg|jpeg|png|bmp|webp)$/i.test(name) ? 3 : 49
             const appType = wireType === 49 ? 6 : undefined
+            if(config.TELEGRAM_SENDER_NAME_PREFIX && message.sender && message.sender !== '{me}'){
+                if(wireType === 49){
+                    message.file.fileName = `${message.sender} - ${message.file.fileName}`
+                }else{
+                    const captionText = String(message.content ?? '').trim()
+                    if(!captionText || captionText === message.file.fileName){
+                        try{
+                            const prefixDestination = binding.type === 0 ? await this.client.Contact.find({id:binding.wxId}) : await this.client.Room.find({id:binding.wxId})
+                            await prefixDestination?.say(`${message.sender}:`)
+                        }catch{ /* labeling must not block the media send */ }
+                    }
+                }
+            }
             const declaredBytes = message.file.fileSize ?? message.file.file?.length ?? 0
             if (shouldUseWechatLargeFileUpload(wireType, declaredBytes)) {
                 const selfId = this._wxInfo?.wxid

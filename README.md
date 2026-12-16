@@ -440,6 +440,8 @@ Starting with v6.0.15, directories use native Telegram RichMessage: click names 
 |`AI_CONTEXT_LIMIT`| No | Fallback default number of recent WeChat conversation messages used as AI context, default: `20`; runtime default can be saved with `/ai context <count>` and overridden per request with `/ai -n <count>` |
 |`MODE`, `CALLBACK_PORT`, `CALLBACK_API`, `FILE_API`| No | Message delivery mode (default `callback`, paired with `msgpush=true` and `syncmessage=true` on server; optional `polling`), callback listener port (`8056`), callback URL, and optional file service |
 |`WX_PROXY_HOST`, `WX_PROXY_USERNAME`, `WX_PROXY_PASSWORD`| No | Independent WeChat SOCKS login proxy |
+|`TELEGRAM_RECALL_ACTION`| No | WeChat recall handling in Telegram: `notice` (default, posts a recall reply) or `delete` (silently deletes the Telegram copy) |
+|`TELEGRAM_SENDER_NAME_PREFIX`| No | Prefix Telegram-originated text forwarded to WeChat with the sender's display name (`Name: text`) for non-owner senders; default off |
 |`TENCENT_SECRET_ID`, `TENCENT_SECRET_KEY`| No | Tencent Cloud ASR credentials |
 |`SEND_TO_WX_MAX_RETRIES`, `SEND_TO_WX_TIMEOUT`| No | Existing WeChat forwarding retries (`3`) and timeout (`30000` ms) |
 |`SEND_TO_TG_MAX_RETRIES`, `SEND_TO_TG_RETRY_DELAY`| No | Ordinary failure retry limit (`3`) and backoff base (`5000` ms); confirmed pre-connect failures and 429 keep retrying. Uncertain delivery requires review. See [durable forwarding](docs/diagnostics/telegram-forwarding.md). |

@@ -113,6 +113,12 @@ export class UserMTProtoClient extends AbstractClient {
                     })
                     return
                 }
+                const senderEntity: any = await msg.getSender().catch(() => msg.sender)
+                const telegramSenderName = senderEntity ? ([senderEntity.firstName, senderEntity.lastName].filter(Boolean).join(' ') || senderEntity.username || '{me}') : '{me}'
+                const replyToRaw: any = (msg as any).replyTo?.replyToMsgId
+                const repliedMsgId = replyToRaw && typeof replyToRaw === 'object' && typeof replyToRaw.toJSNumber === 'function' ? replyToRaw.toJSNumber() : (typeof replyToRaw === 'number' ? replyToRaw : undefined)
+                const replyStored = repliedMsgId ? await MessageService.getInstance().getByBotMsgId(msgChatId, repliedMsgId, threadId).catch(() => undefined) : undefined
+                const replyParam = replyStored && replyStored.chatId === msgChatId && (replyStored.threadId ?? undefined) === threadId ? {replyMessageId: repliedMsgId} : undefined
                 const doSend = () => {
                     if (msg.message) {
                         if (msg.message.startsWith('/')) {
@@ -126,12 +132,13 @@ export class UserMTProtoClient extends AbstractClient {
                             id: msg.id + '',
                             senderId: '',
                             wxId: '',
-                            sender: '{me}',
+                            sender: telegramSenderName,
                             chatId: msgChatId,
                             threadId,
                             conversationWxId: exist.wxId,
                             content: emoji.text,
-                            type: 0
+                            type: 0,
+                            param: replyParam
                         }
                         UserMTProtoClient.getSpyClient('wxClient').sendMessage(textMessage)
                     }
@@ -142,7 +149,7 @@ export class UserMTProtoClient extends AbstractClient {
                             id: msg.id + '',
                             senderId: '',
                             wxId: '',
-                            sender: '{me}',
+                            sender: telegramSenderName,
                             chatId: msgChatId,
                             threadId,
                             conversationWxId: exist.wxId,

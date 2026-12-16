@@ -37,6 +37,8 @@ export const config = {
         : '') as '' | 'off' | 'official_only' | 'categorized' | 'unified',
     WECHAT_CUSTOM_EMOJI_ENABLED: (process.env.WECHAT_CUSTOM_EMOJI_ENABLED?.trim().toLowerCase() || 'true') === 'true',
     TELEGRAM_DISPLAY_MODE: process.env.TELEGRAM_DISPLAY_MODE?.trim().toLowerCase() || 'auto',
+    TELEGRAM_RECALL_ACTION: (process.env.TELEGRAM_RECALL_ACTION?.trim().toLowerCase() === 'delete' ? 'delete' : 'notice') as 'notice' | 'delete',
+    TELEGRAM_SENDER_NAME_PREFIX: process.env.TELEGRAM_SENDER_NAME_PREFIX?.trim().toLowerCase() === 'true',
     TELEGRAM_EMOJI_FALLBACK: process.env.TELEGRAM_EMOJI_FALLBACK?.trim().toLowerCase() || 'links',
     WX_PROXY_HOST: process.env.WX_PROXY_HOST?.toString() || '',
     WX_PROXY_USERNAME: process.env.WX_PROXY_USERNAME?.toString() || '',

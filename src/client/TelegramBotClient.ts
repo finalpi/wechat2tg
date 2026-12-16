@@ -1292,6 +1292,19 @@ export class TelegramBotClient extends AbstractClient {
             const chatId = revokeMsg?.chatId || message.chatId
             const original = revokeMsg || {threadId: message.threadId}
             const client = TelegramBotClient.getSpyClient('botClient').client as Telegraf
+            if (config.TELEGRAM_RECALL_ACTION === 'delete') {
+                // Clean-remove on recall: delete the Telegram copy instead of posting a recall notice.
+                const tgBotMsgId = Number((original as any)?.tgBotMsgId)
+                if (Number.isSafeInteger(tgBotMsgId) && tgBotMsgId > 0) {
+                    try {
+                        await client.telegram.deleteMessage(chatId, tgBotMsgId)
+                    } catch {
+                        // Already deleted on the Telegram side (e.g. a Telegram-initiated deletion
+                        // whose revoke bounced back as a WeChat recall) — stay silent.
+                    }
+                }
+                return true
+            }
             await annotateTelegramRecall(WebMessageStore.getInstance(),client.telegram,message.wxId,String(message.revokeMsgId),chatId,original,'',message.content || '消息已撤回',action=>this.sendTelegramRequest(chatId,action))
             return true
         } catch (e) {
@@ -2520,11 +2533,12 @@ export class TelegramBotClient extends AbstractClient {
             const text = await this.restoreIncomingEmoji(rawText,entities,ctx)
             const threadId = this.currentThread(ctx)
             const replyOpts: any = threadId ? {message_thread_id: threadId} : {}
+            const telegramSenderName = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') || ctx.from?.username || '{me}'
             const message: BaseMessage = {
                 id: messageId + '',
                 senderId: '',
                 wxId: '',
-                sender: '{me}',
+                sender: telegramSenderName,
                 chatId: chatId,
                 threadId,
                 conversationWxId: exist.wxId,
@@ -2681,11 +2695,12 @@ export class TelegramBotClient extends AbstractClient {
 
                     this.logger.debug(`贴纸就绪: uniqueId=${uniqueId}, cached=${cached}, bytes=${buffer.length}, ms=${Date.now() - startedAt}`)
                     const fileName = path.basename(gifPath)
+                    const telegramSenderName = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') || ctx.from?.username || '{me}'
                     const baseMessage: BaseMessage = {
                         id: ctx.message.message_id + '',
                         senderId: '',
                         wxId: '',
-                        sender: '{me}',
+                        sender: telegramSenderName,
                         chatId,
                         threadId,
                         conversationWxId: exist.wxId,
@@ -2742,11 +2757,12 @@ export class TelegramBotClient extends AbstractClient {
                 ? await fs.promises.readFile(gifFile)
                 : fs.readFileSync(gifFile)
             const fileName = path.basename(gifFile)
+            const telegramSenderName = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') || ctx.from?.username || '{me}'
             const baseMessage: BaseMessage = {
                 id: messageId + '',
                 senderId: '',
                 wxId: '',
-                sender: '{me}',
+                sender: telegramSenderName,
                 chatId,
                 threadId: this.currentThread(ctx),
                 conversationWxId: exist.wxId,
@@ -2782,11 +2798,12 @@ export class TelegramBotClient extends AbstractClient {
             return
         }
         if (!this.currentThread(ctx)) TelegramAutoArchiveService.notifyChatActivity?.(chatId)
+        const telegramSenderName = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') || ctx.from?.username || '{me}'
         const baseMessage: BaseMessage = {
             id: messageId + '',
             senderId: '',
             wxId: '',
-            sender: '{me}',
+            sender: telegramSenderName,
             chatId: chatId,
             threadId: this.currentThread(ctx),
             conversationWxId: exist.wxId,
@@ -2992,7 +3009,7 @@ export class TelegramBotClient extends AbstractClient {
                 id: messageId + '',
                 senderId: '',
                 wxId: '',
-                sender: '{me}',
+                sender: telegramSenderName,
                 chatId: chatId,
                 threadId: this.currentThread(ctx),
                 conversationWxId: exist.wxId,
