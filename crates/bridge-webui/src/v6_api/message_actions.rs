@@ -1491,7 +1491,12 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
     } else {
         tpl_val("CONTACT_MESSAGE_GROUP", "")
     };
-    let display_tpl = tpl_val("MESSAGE_DISPLAY", "#[identity]#[br]#[body]");
+    let raw_display_tpl = tpl_val("MESSAGE_DISPLAY", "#[identity]#[br]#[body]");
+    let display_tpl = if raw_display_tpl.trim().is_empty() || !raw_display_tpl.contains("#[body]") {
+        "#[identity]#[br]#[body]".to_string()
+    } else {
+        raw_display_tpl
+    };
     let sender_id = msg.sender_id.as_deref().unwrap_or("").trim();
     let contact_for_sender = if !sender_id.is_empty() {
         state.store.get_contact(sender_id).await.ok().flatten()
@@ -1671,7 +1676,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
     } else {
         escaped_body.clone()
     };
-    let html = if identity.is_empty() {
+    let rendered_html = if identity.is_empty() {
         body_with_quote.clone()
     } else {
         display_tpl
@@ -1681,6 +1686,11 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
             .replace("#[wechat_name]", &escaped_best)
             .replace("#[member_name]", &escaped_member)
             .replace("#[topic]", &escaped_topic)
+    };
+    let html = if rendered_html.trim().is_empty() {
+        body_with_quote.clone()
+    } else {
+        rendered_html
     };
     // For received WeChat file messages without a local cached attachment (`MsgType 49 / AppType 6`),
     // emit the lightweight clickable `wfd:row:{id}` download card (`v6:WechatFileNotice.ts`)
@@ -2395,15 +2405,23 @@ fn build_media_caption_html(
     } else if id_trimmed.is_empty() {
         Some(media_body_html)
     } else {
-        Some(
+        let effective_tpl = if display_tpl.trim().is_empty() || !display_tpl.contains("#[body]") {
+            "#[identity]#[br]#[body]"
+        } else {
             display_tpl
-                .replace("#[identity]", id_trimmed)
-                .replace("#[br]", "\n")
-                .replace("#[body]", &media_body_html)
-                .replace("#[wechat_name]", escaped_best)
-                .replace("#[member_name]", escaped_member)
-                .replace("#[topic]", escaped_topic),
-        )
+        };
+        let caption = effective_tpl
+            .replace("#[identity]", id_trimmed)
+            .replace("#[br]", "\n")
+            .replace("#[body]", &media_body_html)
+            .replace("#[wechat_name]", escaped_best)
+            .replace("#[member_name]", escaped_member)
+            .replace("#[topic]", escaped_topic);
+        Some(if caption.trim().is_empty() {
+            media_body_html
+        } else {
+            caption
+        })
     }
 }
 

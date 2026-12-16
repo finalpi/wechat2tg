@@ -1233,3 +1233,67 @@ async fn config_and_auth_endpoints_honor_accept_language_header() -> anyhow::Res
 
     Ok(())
 }
+
+#[tokio::test]
+async fn webui_outgoing_sync_ignores_empty_saved_message_display_template() -> anyhow::Result<()> {
+    let (s, _, client) = setup().await?;
+    let db = &s.store;
+    // Reproduce real migrated v6 DB state where `"MESSAGE_DISPLAY": ""` is saved in `environment`.
+    db.set_app_setting(
+        "environment",
+        &json!({
+            "CONTACT_MESSAGE_GROUP": "",
+            "MESSAGE_DISPLAY": ""
+        })
+        .to_string(),
+    )
+    .await?;
+    db.upsert_binding(&bridge_core::Binding {
+        wxid: "target".into(),
+        tg_chat_id: -5587360173,
+        tg_topic_id: None,
+        title: "target".into(),
+        is_room: false,
+        enabled: true,
+        forward_others: false,
+        avatar_hash: String::new(),
+        updated_at: 0,
+    })
+    .await?;
+    let state = WebUiState::new(
+        db.clone(),
+        s.wx.clone(),
+        s.auth_token.clone(),
+        None,
+        Some(Arc::new(super::tests::MockTgPort)),
+    );
+    let url = listen(build_router(state)).await?;
+    let resp = client
+        .post(format!("{url}/api/messages"))
+        .bearer_auth("web-test-session-token")
+        .json(&json!({
+            "wxId": "target",
+            "body": "测试同步正文",
+            "requestId": "empty-display-tpl-0001"
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let sent: Value = resp.json().await?;
+    assert_eq!(sent["status"], "submitted");
+    assert_eq!(sent["telegramStatus"], "pending");
+
+    let outbox = db.claim_due_outbox(Utc::now().timestamp() + 5, 10).await?;
+    assert_eq!(outbox.len(), 1);
+    let payload: Value = serde_json::from_str(&outbox[0].payload_json)?;
+    let html = payload["html"].as_str().unwrap_or("");
+    assert!(
+        html.contains("测试同步正文"),
+        "expected non-empty outbox HTML containing message body, got: {html:?}"
+    );
+    assert!(
+        html.contains("https://wx.invalid"),
+        "expected outgoing identity link preserved, got: {html:?}"
+    );
+    Ok(())
+}

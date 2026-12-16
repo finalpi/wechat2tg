@@ -154,11 +154,10 @@ pub(super) async fn config_snapshot(
 
     let mut defaults = json!({});
     for (key, zh_label, default) in TEMPLATES {
-        let value = settings
-            .get(key)
-            .map(String::as_str)
-            .unwrap_or(default)
-            .to_owned();
+        let value = match settings.get(key).map(String::as_str) {
+            Some(v) if !(v.trim().is_empty() && !key.ends_with("_GROUP")) => v.to_owned(),
+            _ => default.to_owned(),
+        };
         if crate::compat::read_env(key).is_some() {
             env_overridden.push(key.into());
         }

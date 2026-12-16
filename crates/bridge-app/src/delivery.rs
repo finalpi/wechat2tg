@@ -181,6 +181,20 @@ impl Bridge {
                         Err(e) => return Err(e),
                     }
                 }
+                Err(TelegramError::Api {
+                    code: 400,
+                    ref description,
+                }) if options.disable_link_preview != Some(true)
+                    && description
+                        .to_ascii_uppercase()
+                        .contains("WEBPAGE_URL_INVALID") =>
+                {
+                    let mut no_preview = options.clone();
+                    no_preview.disable_link_preview = Some(true);
+                    self.tg
+                        .send_message(item.tg_chat_id, part, &no_preview)
+                        .await?
+                }
                 Err(TelegramError::Api { code: 400, .. }) if part.contains("<tg-time") => {
                     let stripped = bridge_core::strip_tg_time_tags(part);
                     self.tg
