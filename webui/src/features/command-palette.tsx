@@ -3,7 +3,7 @@ import {Languages, MessageSquare, Moon, Palette, Search, Settings, Sun, Users} f
 import {Dialog, DialogContent, DialogHeader, DialogTitle} from '@/components/ui/dialog'
 import {Input} from '@/components/ui/input'
 import {Spinner} from '@/components/ui/spinner'
-import {messagesApi, type Contact} from '@/lib/messages-api'
+import {formatConversationPreview, messagesApi, type Contact} from '@/lib/messages-api'
 import type {ThemeSystem} from '@/lib/theme-system'
 import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
@@ -104,7 +104,7 @@ export function CommandPalette({
         id: `contact:${contact.wxId}`,
         group: 'contact',
         label: contact.name || contact.wxId,
-        sublabel: contact.lastBody || contact.nickname || contact.wxId,
+        sublabel: formatConversationPreview(contact) || (contact.nickname && contact.nickname !== contact.name ? contact.nickname : contact.wxId),
         contact,
         onSelect: () => {
           onSelectContact(contact)

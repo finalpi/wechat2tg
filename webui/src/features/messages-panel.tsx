@@ -15,7 +15,7 @@ import {
   type useBrowserNotifications,
 } from '@/lib/browser-notifications'
 import {ApiError} from '@/lib/api'
-import {messagesApi, mergeMessages, messageError, type Contact, type ChatMessage, type MessageStatus, type MessageUpdates, type ContactCategory, type ContactCounts} from '@/lib/messages-api'
+import {formatConversationPreview, messagesApi, mergeMessages, messageError, type Contact, type ChatMessage, type MessageStatus, type MessageUpdates, type ContactCategory, type ContactCounts} from '@/lib/messages-api'
 import {cn} from '@/lib/utils'
 import {fillMessageGap} from '@/lib/message-history'
 import {findLoadedMessage, revealMessage, type MessageLocation} from '@/lib/message-location'
@@ -1176,7 +1176,7 @@ export function MessagesPanel({
           </span>
           {view==='chats' && (
             <span className="flex items-center justify-between gap-2">
-              <span className="truncate text-xs text-muted-foreground">{contact.lastBody || contact.nickname || contact.wxId}</span>
+              <span className="truncate text-xs text-muted-foreground">{formatConversationPreview(contact)}</span>
               {unread > 0 && (
                 <span
                   aria-label={t('{n} 条未读消息', '{n} unread messages', {n: unread})}

@@ -259,6 +259,30 @@ pub(crate) async fn handle_v6_contacts(
             || cached_avatar_urls.contains_key(&c.wxid)
             || binding_avatars.contains(&c.wxid);
         let initial = bridge_core::contact_index_letter(&name);
+        let clean_last_sender = c
+            .last_sender_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.ends_with("@chatroom") && !s.ends_with("@im.chatroom"))
+            .map(|raw| {
+                let mut out = String::with_capacity(raw.len());
+                let mut in_tag = false;
+                for ch in raw.chars() {
+                    match ch {
+                        '<' => in_tag = true,
+                        '>' => in_tag = false,
+                        _ if !in_tag => out.push(ch),
+                        _ => {}
+                    }
+                }
+                out.trim()
+                    .trim_start_matches('👤')
+                    .trim()
+                    .trim_end_matches("· WebUI")
+                    .trim()
+                    .to_string()
+            })
+            .unwrap_or_default();
         all.push(json!({
             "indexLetter": initial,
             "wxId": c.wxid,
@@ -271,6 +295,8 @@ pub(crate) async fn handle_v6_contacts(
             "lastSequence": c.last_message_id,
             "lastBody": c.last_body,
             "lastType": c.last_type.unwrap_or_else(|| "text".into()),
+            "lastDirection": c.last_direction,
+            "lastSenderName": clean_last_sender,
             "unsyncedCount": unsynced.get(&c.wxid).copied().unwrap_or_default(),
         }));
     }

@@ -31,7 +31,57 @@ export interface Contact {
   lastSequence: number
   lastBody: string
   lastType: string
+  lastDirection?: 'incoming' | 'outgoing' | ''
+  lastSenderName?: string
   unsyncedCount: number
+}
+
+export function formatConversationPreview(contact: Pick<Contact, 'wxId' | 'name' | 'nickname' | 'kind' | 'lastActivity' | 'lastBody' | 'lastType' | 'lastDirection' | 'lastSenderName'>): string {
+  const rawBody = (contact.lastBody || '').replace(/\s+/g, ' ').trim()
+  const type = (contact.lastType || '').trim().toLowerCase()
+  let text = rawBody
+  if (!text) {
+    if ((contact.lastActivity || 0) <= 0) {
+      return contact.nickname && contact.nickname !== contact.name ? contact.nickname : ''
+    }
+    switch (type) {
+      case 'image': text = tr('[图片]', '[Image]'); break
+      case 'video': text = tr('[视频]', '[Video]'); break
+      case 'voice': text = tr('[语音]', '[Voice]'); break
+      case 'audio': text = tr('[音频]', '[Audio]'); break
+      case 'emoji':
+      case 'sticker': text = tr('[表情]', '[Sticker]'); break
+      case 'file': text = tr('[文件]', '[File]'); break
+      case 'link':
+      case 'official_account':
+      case 'article': text = tr('[链接]', '[Link]'); break
+      case 'miniapp':
+      case 'mini_app': text = tr('[小程序]', '[Mini Program]'); break
+      case 'chat_histroy':
+      case 'chat_history': text = tr('[聊天记录]', '[Chat History]'); break
+      case 'location': text = tr('[位置]', '[Location]'); break
+      case 'contact': text = tr('[名片]', '[Contact Card]'); break
+      case 'red_packet': text = tr('[红包]', '[Red Packet]'); break
+      case 'transfer': text = tr('[转账]', '[Transfer]'); break
+      case 'video_channel':
+      case 'video_account': text = tr('[视频号]', '[Channels]'); break
+      case 'solitaire': text = tr('[接龙]', '[Group Note]'); break
+      case 'quote': text = tr('[引用消息]', '[Quoted Message]'); break
+      case 'revoke_notice': text = tr('撤回了一条消息', 'Recalled a message'); break
+      default: text = tr('[消息]', '[Message]'); break
+    }
+  }
+  if (type === 'system' || type === 'revoke_notice') return text
+  if (contact.lastDirection === 'outgoing') {
+    return `${tr('我: ', 'You: ')}${text}`
+  }
+  if (contact.kind === 'group') {
+    const sender = (contact.lastSenderName || '').trim()
+    if (sender && sender !== contact.wxId && sender !== contact.name) {
+      return `${sender}: ${text}`
+    }
+  }
+  return text
 }
 export interface MediaFile {id: string; name: string; kind: string; mime: string; size: number}
 export interface TransferProgress {loaded: number; total: number | null; percent: number | null}
