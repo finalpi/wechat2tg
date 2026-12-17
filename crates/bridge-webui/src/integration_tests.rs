@@ -1297,3 +1297,123 @@ async fn webui_outgoing_sync_ignores_empty_saved_message_display_template() -> a
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn external_webhook_automation_triggers_wechat_send_and_rotates_secret() -> anyhow::Result<()>
+{
+    let (s, count, client) = setup().await?;
+    let url = listen(build_router(s.clone())).await?;
+    let tok = "web-test-session-token";
+
+    // 1. Read initial automation metadata and create a live webhook rule in one atomic request (no draft/publish step).
+    let meta: Value = client
+        .get(format!("{url}/api/automation"))
+        .bearer_auth(tok)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(meta["available"], true);
+
+    let created: Value = client
+        .post(format!("{url}/api/automation"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "operation": "saveRule",
+            "revision": meta["revision"],
+            "confirmLive": true,
+            "scriptName": "外部告警转发",
+            "scriptSource": meta["templates"]["webhook"],
+            "rule": {
+                "name": "监控告警入口",
+                "scriptId": "",
+                "enabled": true,
+                "mode": "live",
+                "scopes": [],
+                "targets": [{
+                    "source": "wechat",
+                    "accountId": "wx_me",
+                    "groupId": "filehelper"
+                }],
+                "permissions": ["send", "webhook"],
+                "trigger": "webhook.received",
+                "keyword": "",
+                "senders": [],
+                "params": { "prefix": "[NAS]" },
+                "cooldownSeconds": 0,
+                "maxActionsPerDay": 50
+            }
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let rule = &created["rules"][0];
+    let rule_id = rule["id"].as_str().unwrap();
+    let wh_id = rule["webhook"]["id"].as_str().unwrap();
+    let wh_secret = rule["webhook"]["secret"].as_str().unwrap();
+
+    // 2. External call without secret is rejected with 401 (does not accept WebUI master token either).
+    let unauth = client
+        .post(format!("{url}/api/webhooks/{wh_id}"))
+        .bearer_auth(tok)
+        .json(&json!({ "text": "should fail" }))
+        .send()
+        .await?;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    // 3. External call with per-rule secret succeeds, executes WeChat send, and returns custom JSON.
+    let ok_resp = client
+        .post(format!("{url}/api/webhooks/{wh_id}"))
+        .bearer_auth(wh_secret)
+        .json(&json!({ "text": "磁盘使用率 92%" }))
+        .send()
+        .await?;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_body: Value = ok_resp.json().await?;
+    assert_eq!(ok_body["ok"], true);
+    assert_eq!(ok_body["response"]["ok"], true);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    // 4. Rotate webhook secret -> old secret stops working, new secret works.
+    let rotated: Value = client
+        .post(format!("{url}/api/automation"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "operation": "rotateWebhookSecret",
+            "revision": created["revision"],
+            "id": rule_id
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let new_secret = rotated["rules"][0]["webhook"]["secret"].as_str().unwrap();
+    assert_ne!(new_secret, wh_secret);
+    assert_eq!(
+        client
+            .post(format!("{url}/api/webhooks/{wh_id}"))
+            .bearer_auth(wh_secret)
+            .json(&json!({ "text": "old secret" }))
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{url}/api/webhooks/{wh_id}?secret={new_secret}"))
+            .body("纯文本告警通知")
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    Ok(())
+}

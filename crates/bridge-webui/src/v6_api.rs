@@ -155,6 +155,7 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         )
         .route("/automation/test", post(handle_automation_test))
         .route("/automation/generate", post(handle_automation_generate))
+        .route("/webhooks/{webhook_id}", any(handle_automation_webhook))
         .route(
             "/mcp/settings",
             get(handle_mcp_settings_get).patch(handle_mcp_settings_patch),

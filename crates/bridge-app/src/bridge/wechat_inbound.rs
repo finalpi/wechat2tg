@@ -649,9 +649,9 @@ impl Bridge {
         }
 
         // Evaluate Automation rules BEFORE blacklist / official / Telegram filtering (`v6:WechatClient.ts:612`)
-        // so muted/blacklisted rooms remain silent in Telegram while JS automation scripts still execute.
+        // so muted/blacklisted rooms and direct chats remain silent in Telegram while JS automation scripts still execute.
         if !msg.is_self
-            && msg.is_room
+            && !msg.conversation_id.is_empty()
             && msg.create_time >= login_cutoff - 30
             && let Some(wui) = &self.webui_state
         {
@@ -671,10 +671,11 @@ impl Bridge {
                     timestamp: msg.create_time * 1000,
                     is_self: false,
                     solitaire: None,
+                    webhook: None,
                 }),
                 MessageContent::Solitaire {
                     raw_text, raw_xml, ..
-                } => {
+                } if msg.is_room => {
                     let native = bridge_core::parse_native_solitaire(raw_xml, self_wxid);
                     Some(bridge_automation::V6Event {
                         id: msg.new_msg_id.clone(),
@@ -697,6 +698,7 @@ impl Bridge {
                             entry_count: native.entry_count,
                             joined: Some(native.joined),
                         }),
+                        webhook: None,
                     })
                 }
                 _ => None,

@@ -230,6 +230,29 @@ impl TelegramBridgePort for AttachedTelegramPort {
         bridge.ensure_binding_for_wxid_webui(wxid).await
     }
 
+    async fn send_automation_text(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        text: &str,
+    ) -> Result<()> {
+        if !self.runtime.read().await.bot_connected {
+            anyhow::bail!("telegramOffline");
+        }
+        self.tg
+            .send_message(
+                chat_id,
+                &bridge_core::escape_html(text),
+                &telegram::SendOptions {
+                    topic_id,
+                    raw_wechat_content: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn on_bot_config_updated(&self, cfg: &bridge_core::BotRuntimeConfig) {
         telegram::set_bot_ui_emoji_enabled(cfg.bot_ui_emoji);
         let (enabled_now, lang_changed) = {

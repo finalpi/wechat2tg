@@ -27,7 +27,7 @@ const categories = [
 function buildLocalPages(en: boolean): Group[] {
   return [
     {id: 'chat-appearance', label: en ? 'Appearance & UI' : '外观与界面', caption: en ? 'Theme, language & directory' : '主题配色、语言与通讯录分类', icon: 'palette'},
-    {id: 'automation', label: en ? 'Group Automations' : '群消息自动化', caption: en ? 'Auto-solitaire & keyword replies' : '自动接龙与关键词回复', icon: 'workflow'},
+    {id: 'automation', label: en ? 'Automations & Webhooks' : '自动化与 Webhook', caption: en ? 'Scripts, inbound/outbound webhooks' : '脚本函数与外部 Webhook', icon: 'workflow'},
     {id: 'mcp', label: en ? 'MCP Access' : 'MCP 接入', caption: en ? 'External AI access to WeChat' : '供外部 AI 调用微信', icon: 'puzzle'},
   ]
 }

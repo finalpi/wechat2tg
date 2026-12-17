@@ -1303,6 +1303,7 @@ impl Bridge {
                     timestamp: msg.date * 1000,
                     is_self: false,
                     solitaire: None,
+                    webhook: None,
                 },
                 &account,
             );

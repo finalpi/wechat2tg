@@ -169,6 +169,16 @@ pub trait TelegramBridgePort: Send + Sync {
         Ok(None)
     }
 
+    /// Sends a plain/escaped text message to a bound Telegram chat/topic on behalf of an automation rule.
+    async fn send_automation_text(
+        &self,
+        _chat_id: i64,
+        _topic_id: Option<i64>,
+        _text: &str,
+    ) -> Result<()> {
+        anyhow::bail!("telegramOffline")
+    }
+
     /// Verifies Telegram Mini App `initData` HMAC-SHA256 using `BOT_TOKEN` (coexist mode only).
     async fn verify_mini_app_init_data(&self, _init_data: &str) -> Result<bool> {
         Ok(false)
@@ -696,6 +706,8 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
                     let skip = matches!(path, "/health" | "/api/health" | "/auth/telegram" | "/api/auth/telegram")
                         || path.starts_with("/open/")
                         || path.starts_with("/api/open/")
+                        || path.starts_with("/webhooks/")
+                        || path.starts_with("/api/webhooks/")
                         || path.starts_with("/h5/s/")
                         || path.starts_with("/api/h5/s/");
                     if !skip {
@@ -795,6 +807,51 @@ pub fn build_router(state: Arc<WebUiState>) -> Router {
                 }
             },
         ))
+}
+
+/// Sends an outbound JSON webhook POST from an automation rule (`api.webhook.post`).
+/// Allows public and self-hosted LAN endpoints while blocking non-HTTP schemes and cloud metadata IPs.
+pub async fn execute_outbound_webhook(
+    url: &str,
+    body: &Value,
+    headers: &HashMap<String, String>,
+) -> bridge_automation::ActionOutcome {
+    let parsed = match reqwest::Url::parse(url.trim()) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+        _ => return bridge_automation::ActionOutcome::Rejected("invalidWebhookUrl".into()),
+    };
+    if parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("169.254.169.254") || h.eq_ignore_ascii_case("metadata.google.internal"))
+    {
+        return bridge_automation::ActionOutcome::Rejected("blockedWebhookHost".into());
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return bridge_automation::ActionOutcome::Rejected(e.to_string()),
+    };
+    let mut req = client
+        .post(parsed)
+        .header(reqwest::header::USER_AGENT, "wechat2tg-automation/1.0")
+        .json(body);
+    for (k, v) in headers {
+        let kl = k.trim().to_ascii_lowercase();
+        if !kl.is_empty() && !matches!(kl.as_str(), "host" | "content-length" | "transfer-encoding") {
+            req = req.header(k.trim(), v.trim());
+        }
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => bridge_automation::ActionOutcome::Success,
+        Ok(resp) if resp.status().as_u16() == 408 || resp.status().as_u16() == 429 || resp.status().is_server_error() => {
+            bridge_automation::ActionOutcome::Unknown
+        }
+        Ok(resp) => bridge_automation::ActionOutcome::Rejected(format!("HTTP {}", resp.status().as_u16())),
+        Err(_) => bridge_automation::ActionOutcome::Unknown,
+    }
 }
 
 /// Binds and serves the WebUI HTTP server until shutdown.

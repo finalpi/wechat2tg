@@ -368,6 +368,9 @@ impl bridge_automation::AutomationExecutor for WechatAutomationExecutor {
                     }
                 }
             }
+            bridge_automation::PlannedAction::WebhookPost { url, body, headers } => {
+                bridge_webui::execute_outbound_webhook(url, body, headers).await
+            }
         }
     }
 
@@ -397,6 +400,9 @@ impl bridge_automation::AutomationExecutor for WechatAutomationExecutor {
         if scope.source == "wechat" {
             if self.self_wxid.is_empty() || scope.account_id != self.self_wxid {
                 return false;
+            }
+            if scope.group_id == "filehelper" {
+                return true;
             }
             if matches!(
                 self.store.get_binding_by_wxid(&scope.group_id).await,

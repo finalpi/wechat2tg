@@ -661,26 +661,57 @@ pub(super) async fn build_automation_metadata(state: &WebUiState) -> Value {
     let mut scopes: Vec<Value> = Vec::new();
     let bindings_all = state.store.list_bindings().await.unwrap_or_default();
     if !account_id.is_empty() {
-        let mut seen_rooms = std::collections::HashSet::new();
+        let mut seen_wx = std::collections::HashSet::new();
+        // Always offer File Transfer Assistant first so users can test webhook notifications safely.
+        seen_wx.insert("filehelper".to_string());
+        scopes.push(json!({
+            "source": "wechat",
+            "accountId": account_id,
+            "groupId": "filehelper",
+            "name": "文件传输助手",
+            "kind": "contact",
+        }));
         for r in &rooms {
-            if seen_rooms.insert(r.chatroom_id.clone()) {
+            if seen_wx.insert(r.chatroom_id.clone()) {
                 scopes.push(json!({
                     "source": "wechat",
                     "accountId": account_id,
                     "groupId": r.chatroom_id,
                     "name": r.display_name(),
+                    "kind": "group",
                 }));
             }
         }
         for b in &bindings_all {
             if (b.is_room || b.wxid.ends_with("@chatroom") || b.wxid.ends_with("@im.chatroom"))
-                && seen_rooms.insert(b.wxid.clone())
+                && seen_wx.insert(b.wxid.clone())
             {
                 scopes.push(json!({
                     "source": "wechat",
                     "accountId": account_id,
                     "groupId": b.wxid,
                     "name": if b.title.trim().is_empty() { b.wxid.as_str() } else { b.title.as_str() },
+                    "kind": "group",
+                }));
+            }
+        }
+        let contacts = state
+            .store
+            .list_contacts(None, 2000)
+            .await
+            .unwrap_or_default();
+        for c in &contacts {
+            if !c.wxid.is_empty()
+                && !c.wxid.ends_with("@chatroom")
+                && !c.wxid.ends_with("@im.chatroom")
+                && seen_wx.insert(c.wxid.clone())
+            {
+                scopes.push(json!({
+                    "source": "wechat",
+                    "accountId": account_id,
+                    "groupId": c.wxid,
+                    "name": c.display_name(),
+                    "kind": "contact",
                 }));
             }
         }
@@ -689,7 +720,13 @@ pub(super) async fn build_automation_metadata(state: &WebUiState) -> Value {
         && let Some(bot_id) = tg.status().await.bot_id
     {
         for b in bindings_all.iter().filter(|b| b.tg_chat_id < 0 && b.enabled) {
-            let mut scope = json!({"source":"telegram","accountId":bot_id.to_string(),"groupId":b.tg_chat_id.to_string(),"name":b.title});
+            let mut scope = json!({
+                "source": "telegram",
+                "accountId": bot_id.to_string(),
+                "groupId": b.tg_chat_id.to_string(),
+                "name": b.title,
+                "kind": "group",
+            });
             if let Some(topic) = b.tg_topic_id {
                 scope["topicId"] = json!(topic.to_string());
             }
@@ -711,12 +748,14 @@ pub(super) async fn build_automation_metadata(state: &WebUiState) -> Value {
         "runs": runs,
         "samples": samples,
         "scopes": scopes,
-        "permissions": ["reply", "send", "solitaire.join", "solitaire.create", "state"],
-        "available": state.telegram.is_some(),
+        "permissions": ["reply", "send", "solitaire.join", "solitaire.create", "state", "webhook"],
+        "available": wechat_online || state.telegram.is_some(),
         "prompt": bridge_automation::AUTOMATION_AI_PROMPT,
         "templates": {
             "solitaire": bridge_automation::AUTOMATION_TEMPLATE_SOLITAIRE,
             "reply": bridge_automation::AUTOMATION_TEMPLATE_REPLY,
+            "webhook": bridge_automation::AUTOMATION_TEMPLATE_WEBHOOK,
+            "outboundWebhook": bridge_automation::AUTOMATION_TEMPLATE_OUTBOUND_WEBHOOK,
         },
     })
 }
@@ -810,7 +849,9 @@ pub(super) async fn handle_automation_post(
                 .into_response();
         }
         if is_live_enabled {
-            if state.telegram.is_none() {
+            let active_session = state.store.get_session().await.ok().flatten();
+            let wechat_online = state.is_wechat_online(active_session.is_some());
+            if !wechat_online && state.telegram.is_none() {
                 return error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "automationRuntimeUnavailable",
@@ -828,8 +869,6 @@ pub(super) async fn handle_automation_post(
                 .filter_map(|s| serde_json::from_value::<bridge_automation::V6Scope>(s.clone()).ok())
                 .map(|s| s.key())
                 .collect();
-            let active_session = state.store.get_session().await.ok().flatten();
-            let wechat_online = state.is_wechat_online(active_session.is_some());
             for field in ["scopes", "targets"] {
                 if let Some(arr) = rule_obj.get(field).and_then(Value::as_array) {
                     for item in arr {
@@ -1026,5 +1065,353 @@ pub(super) async fn handle_automation_generate(
         }
         Err(_) => error(StatusCode::BAD_GATEWAY, "aiInvalidResponse"),
     }
+}
+
+struct WebUiAutomationExecutor {
+    state: Arc<WebUiState>,
+    self_wxid: String,
+}
+
+#[async_trait::async_trait]
+impl bridge_automation::AutomationExecutor for WebUiAutomationExecutor {
+    async fn execute(
+        &self,
+        action: &bridge_automation::PlannedAction,
+        _event: &bridge_automation::V6Event,
+        request_id: &str,
+    ) -> bridge_automation::ActionOutcome {
+        use bridge_automation::{ActionOutcome, PlannedAction};
+        match action {
+            PlannedAction::Send { target, text } => {
+                if target.source == "telegram" {
+                    let Some(tg) = self.state.telegram.as_ref() else {
+                        return ActionOutcome::Rejected("telegramOffline".into());
+                    };
+                    let chat_id = target.group_id.parse::<i64>().unwrap_or(0);
+                    let topic_id = target.topic_id.as_deref().and_then(|s| s.parse::<i64>().ok());
+                    if chat_id >= 0 {
+                        return ActionOutcome::Rejected("unknownTarget".into());
+                    }
+                    return match tg.send_automation_text(chat_id, topic_id, text).await {
+                        Ok(()) => ActionOutcome::Success,
+                        Err(e) => ActionOutcome::Rejected(e.to_string()),
+                    };
+                }
+                if target.source != "wechat" {
+                    return ActionOutcome::Rejected("unsupportedSource".into());
+                }
+                if self.self_wxid.is_empty() || !self.state.is_wechat_online(true) {
+                    return ActionOutcome::Rejected("wechatOffline".into());
+                }
+                if target.account_id != self.self_wxid {
+                    return ActionOutcome::Rejected("accountMismatch".into());
+                }
+                match self
+                    .state
+                    .store
+                    .reserve_send(request_id, &target.group_id)
+                    .await
+                {
+                    Ok(SendReservation::Fresh) => {}
+                    Ok(SendReservation::Completed(tag)) => {
+                        return if tag == "rejected" {
+                            ActionOutcome::Rejected("rejected".into())
+                        } else {
+                            ActionOutcome::Success
+                        };
+                    }
+                    Ok(SendReservation::Pending | SendReservation::Conflict) | Err(_) => {
+                        return ActionOutcome::Unknown;
+                    }
+                }
+                match self
+                    .state
+                    .wx
+                    .send_text(&self.self_wxid, &target.group_id, text, "")
+                    .await
+                {
+                    Ok(receipt) if !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0" => {
+                        let _ = self
+                            .state
+                            .store
+                            .complete_send(request_id, &receipt.new_msg_id)
+                            .await;
+                        let mut row = InboxMessage {
+                            id: 0,
+                            request_id: Some(request_id.to_string()),
+                            wxid: target.group_id.clone(),
+                            remote_id: Some(receipt.new_msg_id.clone()),
+                            sender_id: Some(self.self_wxid.clone()),
+                            sender_name: Some("我".into()),
+                            body: text.clone(),
+                            direction: "outgoing".into(),
+                            msg_type: Some("text".into()),
+                            status: "submitted".into(),
+                            timestamp: Utc::now().timestamp(),
+                            attachment_id: None,
+                            telegram_status: Some(if self.state.telegram.is_some() {
+                                "pending".into()
+                            } else {
+                                "excluded".into()
+                            }),
+                            source: None,
+                            details: Some(json!({ "origin": "webhook" }).to_string()),
+                            body_format: None,
+                            hidden: 0,
+                            revoke_status: None,
+                            revoked_at: None,
+                            revoke_telegram_status: None,
+                        };
+                        if let Ok(id) = self.state.store.insert_inbox_message(&row).await
+                            && id > 0
+                        {
+                            row.id = id;
+                            if self.state.telegram.is_some() {
+                                let _ = sync_message(&self.state, id, false).await;
+                            }
+                            self.state.publish_event(WebUiEvent::Message {
+                                message: Box::new(row),
+                            });
+                        }
+                        ActionOutcome::Success
+                    }
+                    Ok(_) => ActionOutcome::Unknown,
+                    Err(e) => {
+                        let em = e.to_string().to_ascii_lowercase();
+                        let uncertain = em.contains("timeout")
+                            || em.contains("timed out")
+                            || em.contains("connection")
+                            || em.contains("500")
+                            || em.contains("502")
+                            || em.contains("503")
+                            || em.contains("504");
+                        if !uncertain && (em.contains("failed (") || em.contains("rejected by ")) {
+                            let _ = self.state.store.complete_send(request_id, "rejected").await;
+                            ActionOutcome::Rejected(e.to_string())
+                        } else {
+                            ActionOutcome::Unknown
+                        }
+                    }
+                }
+            }
+            PlannedAction::WebhookPost { url, body, headers } => {
+                crate::execute_outbound_webhook(url, body, headers).await
+            }
+            PlannedAction::Reply { .. }
+            | PlannedAction::SolitaireJoin { .. }
+            | PlannedAction::SolitaireCreate { .. } => {
+                ActionOutcome::Rejected("unsupportedActionForWebhook".into())
+            }
+        }
+    }
+
+    async fn verify_scope(&self, scope: &bridge_automation::V6Scope) -> bool {
+        if scope.source == "telegram" {
+            let Some(tg) = self.state.telegram.as_ref() else {
+                return false;
+            };
+            let st = tg.status().await;
+            if st.bot_id.map(|id| id.to_string()).as_deref() != Some(scope.account_id.as_str()) {
+                return false;
+            }
+            let Ok(chat) = scope.group_id.parse::<i64>() else {
+                return false;
+            };
+            let thread = scope.topic_id.as_deref().and_then(|t| t.parse::<i64>().ok());
+            return chat < 0
+                && matches!(
+                    self.state.store.get_binding_by_tg(chat, thread).await,
+                    Ok(Some(b)) if b.enabled
+                );
+        }
+        if scope.source == "wechat" {
+            if self.self_wxid.is_empty() || scope.account_id != self.self_wxid {
+                return false;
+            }
+            if scope.group_id == "filehelper" {
+                return true;
+            }
+            if matches!(
+                self.state.store.get_binding_by_wxid(&scope.group_id).await,
+                Ok(Some(b)) if b.enabled
+            ) {
+                return true;
+            }
+            if scope.group_id.ends_with("@chatroom") || scope.group_id.ends_with("@im.chatroom") {
+                return matches!(self.state.store.get_room(&scope.group_id).await, Ok(Some(_)));
+            }
+            return matches!(
+                self.state.store.get_contact(&scope.group_id).await,
+                Ok(Some(_))
+            );
+        }
+        false
+    }
+}
+
+/// Public external webhook ingress: `POST` / `GET` / `PUT /api/webhooks/{webhook_id}`.
+/// Authenticates via per-rule secret (`Authorization: Bearer <secret>`, `X-Webhook-Secret`,
+/// or `?secret=<secret>`), completely isolated from the WebUI master token.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_automation_webhook(
+    State(state): State<Arc<WebUiState>>,
+    MaybePeerAddr(peer): MaybePeerAddr,
+    AxumPath(webhook_id): AxumPath<String>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    Query(query_map): Query<HashMap<String, String>>,
+    raw_bytes: axum::body::Bytes,
+) -> Response {
+    let peer_key = peer
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    if let Some(resp) = crate::check_auth_rate_limited(&state, &peer_key) {
+        return resp;
+    }
+    if webhook_id.is_empty()
+        || webhook_id.len() > 64
+        || !webhook_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return error(StatusCode::NOT_FOUND, "webhookNotFound");
+    }
+    if raw_bytes.len() > 256 * 1024 {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "payloadTooLarge");
+    }
+
+    let provided_secret = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-webhook-secret")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            query_map
+                .get("secret")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+
+    state.hydrate_automation().await;
+    let raw_body = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let body_val = if raw_body.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str::<Value>(&raw_body).unwrap_or_else(|_| Value::String(raw_body.clone()))
+    };
+
+    let mut clean_headers = HashMap::new();
+    for (k, v) in &headers {
+        let kl = k.as_str().to_ascii_lowercase();
+        if matches!(
+            kl.as_str(),
+            "authorization" | "x-webhook-secret" | "cookie" | "x-api-key"
+        ) {
+            continue;
+        }
+        if let Ok(val) = v.to_str()
+            && clean_headers.len() < 32
+        {
+            clean_headers.insert(kl, val.chars().take(256).collect());
+        }
+    }
+    let mut clean_query = HashMap::new();
+    for (k, v) in &query_map {
+        if !k.eq_ignore_ascii_case("secret") && clean_query.len() < 32 {
+            clean_query.insert(k.clone(), v.chars().take(256).collect());
+        }
+    }
+
+    let idempotency = headers
+        .get("idempotency-key")
+        .or_else(|| headers.get("x-idempotency-key"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_string);
+    let event_id = idempotency.unwrap_or_else(|| format!("wh-{}", uuid::Uuid::new_v4().simple()));
+    let summary_text = match &body_val {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => map
+            .get("text")
+            .or_else(|| map.get("content"))
+            .or_else(|| map.get("message"))
+            .or_else(|| map.get("title"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| raw_body.chars().take(240).collect()),
+        _ => raw_body.chars().take(240).collect(),
+    };
+
+    let event = bridge_automation::V6Event {
+        id: event_id,
+        source: "webhook".into(),
+        account_id: "webhook".into(),
+        group_id: webhook_id.clone(),
+        topic_id: None,
+        event_type: "webhook.received".into(),
+        text: summary_text,
+        sender: bridge_automation::V6Sender {
+            id: "webhook".into(),
+            name: "Webhook".into(),
+        },
+        timestamp: Utc::now().timestamp_millis(),
+        is_self: false,
+        solitaire: None,
+        webhook: Some(bridge_automation::V6WebhookPayload {
+            id: webhook_id.clone(),
+            method: method.as_str().to_string(),
+            headers: clean_headers,
+            query: clean_query,
+            body: body_val,
+            raw_body: raw_body.chars().take(4096).collect(),
+        }),
+    };
+
+    let self_wxid = state
+        .store
+        .get_session()
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.wxid)
+        .unwrap_or_default();
+    let exec = WebUiAutomationExecutor {
+        state: Arc::clone(&state),
+        self_wxid,
+    };
+    let store_bg = Arc::clone(&state.store);
+    let auto_bg = Arc::clone(&state.automation);
+    let result = state
+        .automation
+        .receive_webhook(&webhook_id, provided_secret, event, &exec, move |raw_json| {
+            let s = Arc::clone(&store_bg);
+            let a = Arc::clone(&auto_bg);
+            async move {
+                let _ = s.set_app_setting("automations", &raw_json).await;
+                let mirror = crate::automations_mirror_path();
+                a.write_mirror_file(&mirror);
+            }
+        })
+        .await;
+
+    if result.http_status == 401
+        && let Some(limited) = crate::record_auth_failure_or_limit(&state, &peer_key)
+    {
+        return limited;
+    }
+
+    let status = StatusCode::from_u16(result.http_status).unwrap_or(StatusCode::OK);
+    (status, Json(result)).into_response()
 }
 

@@ -39,12 +39,52 @@ pub const AUTOMATION_TEMPLATE_REPLY: &str = r#"export default async function han
   }
 }"#;
 
-pub const AUTOMATION_AI_PROMPT: &str = "请编写一个 ES Module 群消息自动化函数：\n\
+pub const AUTOMATION_TEMPLATE_WEBHOOK: &str = r#"// 外部系统 POST 到此规则的 Webhook URL 时触发。
+// 兼容纯文本或 JSON: { text } / { content } / { message } / { title, body }
+export default async function handler(event, api, params) {
+  if (event.type !== 'webhook.received' || !event.webhook) return
+  const b = event.webhook.body
+  let text = ''
+  if (typeof b === 'string') {
+    text = b
+  } else if (b && typeof b === 'object') {
+    text = b.text || b.content || b.message || (b.title ? `${b.title}\n${b.body || b.description || ''}` : JSON.stringify(b))
+  }
+  const clean = String(text || '').trim()
+  if (!clean) return { ok: false, reason: 'empty' }
+  const prefix = params.prefix ? `${String(params.prefix).trim()}\n` : ''
+  await api.sendText(`${prefix}${clean}`)
+  return { ok: true }
+}"#;
+
+pub const AUTOMATION_TEMPLATE_OUTBOUND_WEBHOOK: &str = r#"// 收到微信/Telegram 消息后推送给外部 Webhook（如 Home Assistant / n8n / 飞书）
+export default async function handler(event, api, params) {
+  if (event.type !== 'message.received' || event.self) return
+  const url = String(params.webhookUrl || '').trim()
+  if (!url) return
+  const keyword = String(params.keyword || '').trim()
+  if (keyword && !String(event.text || '').includes(keyword)) return
+  await api.webhook.post(url, {
+    source: event.source,
+    groupId: event.groupId,
+    sender: event.sender,
+    text: event.text,
+    timestamp: event.timestamp,
+  })
+}"#;
+
+pub const AUTOMATION_AI_PROMPT: &str = "请编写一个 ES Module 自动化函数：\n\
 export default async function handler(event, api, params) { ... }\n\
 可用接口：\n\
-- event: { source: 'wechat'|'telegram', accountId, groupId, topicId?, id, type: 'message.received'|'solitaire.received', text, sender: { id, name }, timestamp, self, solitaire?: { id?, title, messageId, entryCount? } }\n\
-- api.log(msg), api.replyText(text), api.sendText(scope, text), api.solitaire.join({ solitaireId, entry? }), api.solitaire.create({ title, entry, tail? }), api.state.get(k), api.state.set(k, v)\n\
-严禁访问文件系统、网络、环境变量或外部 npm 包。只返回纯 JavaScript 代码。\n\n用户需求：\n";
+- event: { source: 'wechat'|'telegram'|'webhook', accountId, groupId, topicId?, id, type: 'message.received'|'solitaire.received'|'webhook.received', text, sender: { id, name }, timestamp, self, solitaire?: { id?, title, messageId, entryCount? }, webhook?: { id, method, headers, query, body, rawBody } }\n\
+- api.log(msg)\n\
+- api.replyText(text): 回复当前触发会话\n\
+- api.sendText(text): 发送到规则绑定的默认目标会话（好友/群/TG）；也支持 api.sendText(scope, text)\n\
+- api.webhook.post(url, body?, headers?): 向外部 HTTP/HTTPS Webhook 发送 JSON POST 请求\n\
+- api.solitaire.join({ solitaireId, entry? }), api.solitaire.create({ title, entry, tail? })\n\
+- api.state.get(k), api.state.set(k, v)\n\
+- Webhook 触发时可通过 return { ... } 自定义返回给外部调用方的 JSON 响应。\n\
+严禁访问文件系统、fetch 或外部 npm 包。只返回纯 JavaScript 代码。\n\n用户需求：\n";
 
 // -----------------------------------------------------------------------------
 // Exact `v6` `automations.json` compatible schema
@@ -107,6 +147,25 @@ pub struct DailyCounter {
     pub count: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct V6WebhookConfig {
+    pub id: String,
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6WebhookPayload {
+    pub id: String,
+    pub method: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub query: HashMap<String, String>,
+    pub body: Value,
+    #[serde(rename = "rawBody", default)]
+    pub raw_body: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct V6Rule {
     #[serde(default)]
@@ -144,6 +203,8 @@ pub struct V6Rule {
     pub last_run: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily: Option<DailyCounter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<V6WebhookConfig>,
 }
 
 fn default_preview() -> String {
@@ -200,6 +261,8 @@ pub struct V6Event {
     pub is_self: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solitaire: Option<V6SolitaireInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<V6WebhookPayload>,
 }
 
 impl V6Event {
@@ -234,6 +297,14 @@ pub enum PlannedAction {
         entry: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tail: Option<String>,
+    },
+    #[serde(rename = "webhook.post")]
+    WebhookPost {
+        url: String,
+        #[serde(default)]
+        body: Value,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        headers: HashMap<String, String>,
     },
 }
 
@@ -326,6 +397,26 @@ pub struct SandboxOutput {
     pub actions: Vec<PlannedAction>,
     pub logs: Vec<String>,
     pub state: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookDispatchResult {
+    pub ok: bool,
+    pub http_status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub actions: Vec<PlannedAction>,
+    #[serde(default)]
+    pub logs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 // -----------------------------------------------------------------------------
@@ -488,6 +579,17 @@ pub fn run_js_sandbox(
     permissions: &[String],
     initial_state: &Value,
 ) -> Result<SandboxOutput> {
+    run_js_sandbox_with_targets(source, event, params, permissions, initial_state, &[])
+}
+
+pub fn run_js_sandbox_with_targets(
+    source: &str,
+    event: &V6Event,
+    params: &Value,
+    permissions: &[String],
+    initial_state: &Value,
+    default_targets: &[V6Scope],
+) -> Result<SandboxOutput> {
     if source.len() > 20 * 1024 {
         bail!("scriptTooLarge");
     }
@@ -501,6 +603,7 @@ pub fn run_js_sandbox(
     let event_json = serde_json::to_string(event)?;
     let params_json = serde_json::to_string(params)?;
     let perms_json = serde_json::to_string(permissions)?;
+    let targets_json = serde_json::to_string(default_targets)?;
     let empty_obj = json!({});
     let state_json = serde_json::to_string(if initial_state.is_object() {
         initial_state
@@ -523,6 +626,7 @@ pub fn run_js_sandbox(
   const __event = __deepFreeze({event_json});
   const __params = __deepFreeze({params_json});
   const __perms = new Set({perms_json});
+  const __defaultTargets = __deepFreeze({targets_json});
   const __state = Object.assign(Object.create(null), {state_json});
   const __forbidden = new Set(['__proto__', 'constructor', 'prototype']);
   const __actions = [];
@@ -549,21 +653,55 @@ pub fn run_js_sandbox(
     replyText(text) {{
       return __api.reply(text);
     }},
-    send(target, text) {{
+    send(targetOrText, maybeText) {{
       __requirePerm('send');
-      const s = String(text ?? '').trim();
-      if (!target || typeof target !== 'object' || !s || s.length > 4000) throw new Error('invalidSendArgs');
+      if (typeof targetOrText === 'string' && maybeText === undefined) {{
+        const s = targetOrText.trim();
+        if (!s || s.length > 4000) throw new Error('invalidSendArgs');
+        if (!__defaultTargets.length) throw new Error('noDefaultTarget');
+        for (const t of __defaultTargets) {{
+          __pushAction({{ kind: 'send', target: {{
+            source: String(t.source || ''),
+            accountId: String(t.accountId || ''),
+            groupId: String(t.groupId || ''),
+            ...(t.topicId ? {{ topicId: String(t.topicId) }} : {{}}),
+          }}, text: s }});
+        }}
+        return Promise.resolve({{ planned: true }});
+      }}
+      const s = String(maybeText ?? '').trim();
+      if (!targetOrText || typeof targetOrText !== 'object' || !s || s.length > 4000) throw new Error('invalidSendArgs');
       __pushAction({{ kind: 'send', target: {{
-        source: String(target.source || ''),
-        accountId: String(target.accountId || ''),
-        groupId: String(target.groupId || ''),
-        ...(target.topicId ? {{ topicId: String(target.topicId) }} : {{}}),
+        source: String(targetOrText.source || ''),
+        accountId: String(targetOrText.accountId || ''),
+        groupId: String(targetOrText.groupId || ''),
+        ...(targetOrText.topicId ? {{ topicId: String(targetOrText.topicId) }} : {{}}),
       }}, text: s }});
       return Promise.resolve({{ planned: true }});
     }},
-    sendText(target, text) {{
-      return __api.send(target, text);
+    sendText(targetOrText, maybeText) {{
+      return __api.send(targetOrText, maybeText);
     }},
+    webhook: Object.freeze({{
+      post(url, body, headers) {{
+        __requirePerm('webhook');
+        const u = String(url || '').trim();
+        if (!/^https?:\/\/\S+$/i.test(u) || u.length > 2048) throw new Error('invalidWebhookUrl');
+        const cleanHeaders = {{}};
+        if (headers && typeof headers === 'object' && !Array.isArray(headers)) {{
+          for (const [k, v] of Object.entries(headers)) {{
+            const hk = String(k || '').trim();
+            const hv = String(v ?? '').trim();
+            if (hk && hk.length <= 100 && hv.length <= 1000 && !__forbidden.has(hk)) {{
+              cleanHeaders[hk] = hv;
+            }}
+          }}
+        }}
+        const safeBody = body === undefined ? {{}} : JSON.parse(JSON.stringify(body));
+        __pushAction({{ kind: 'webhook.post', url: u, body: safeBody, headers: cleanHeaders }});
+        return Promise.resolve({{ planned: true }});
+      }},
+    }}),
     solitaire: Object.freeze({{
       async join(arg) {{
         __requirePerm('solitaire.join');
@@ -638,15 +776,20 @@ pub fn run_js_sandbox(
         throw new Error('missingDefaultExportHandler');
       }}
       Promise.resolve(handler(__event, __api, __params)).then(
-        () => {{
+        (res) => {{
           const plainState = {{}};
           for (const k of Object.keys(__state)) {{
             if (!__forbidden.has(k)) plainState[k] = __state[k];
+          }}
+          let safeRes = null;
+          if (res !== undefined) {{
+            try {{ safeRes = JSON.parse(JSON.stringify(res)); }} catch (_e) {{ safeRes = String(res); }}
           }}
           __out = JSON.stringify({{
             actions: __actions,
             logs: __logs,
             state: plainState,
+            response: safeRes,
           }});
           __done = true;
         }},
@@ -961,6 +1104,36 @@ impl AutomationEngine {
             self.bump_revision();
             return Ok(());
         }
+        // Validate JS syntax off the async reactor when saving directly (no separate publish step).
+        let needs_syntax_check: Option<String> = if op == "saveScript"
+            && body
+                .get("autoPublish")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            body.get("script")
+                .and_then(|s| s.get("source"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        } else if op == "saveRule" {
+            body.get("scriptSource")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        if let Some(src) = needs_syntax_check {
+            if src.trim().is_empty() || src.len() > 20 * 1024 {
+                return Err((400, "scriptInvalid"));
+            }
+            let syntax_ok = tokio::task::spawn_blocking(move || validate_js_syntax(&src))
+                .await
+                .map_err(|_| (500, "scriptSyntaxError"))?;
+            if syntax_ok.is_err() {
+                return Err((400, "scriptSyntaxError"));
+            }
+        }
         self.apply_webui_operation(body)
     }
 
@@ -1004,6 +1177,13 @@ impl AutomationEngine {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let auto_publish = body
+                    .get("autoPublish")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if auto_publish && validate_js_syntax(source).is_err() {
+                    return Err((400, "scriptSyntaxError"));
+                }
                 if let Some(id) = explicit_id {
                     let Some(existing) = guard.scripts.iter_mut().find(|s| s.id == id) else {
                         return Err((404, "scriptNotFound"));
@@ -1011,15 +1191,46 @@ impl AutomationEngine {
                     existing.name = name.to_string();
                     existing.draft = source.to_string();
                     existing.updated_at = now_ms;
+                    if auto_publish {
+                        let next_ver = existing
+                            .versions
+                            .last()
+                            .map(|v| v.version + 1)
+                            .unwrap_or(1);
+                        existing.versions.push(V6ScriptVersion {
+                            version: next_ver,
+                            source: source.to_string(),
+                            published_at: now_ms,
+                        });
+                        if existing.versions.len() > 5 {
+                            let excess = existing.versions.len() - 5;
+                            existing.versions.drain(..excess);
+                        }
+                        for r in &mut guard.rules {
+                            if r.script_id == id {
+                                r.version = next_ver;
+                                r.failures = 0;
+                            }
+                        }
+                    }
                 } else {
-                    if guard.scripts.len() >= 30 {
+                    if guard.scripts.len() >= 50 {
                         return Err((400, "tooManyScripts"));
                     }
+                    let versions = if auto_publish {
+                        vec![V6ScriptVersion {
+                            version: 1,
+                            source: source.to_string(),
+                            published_at: now_ms,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
                     guard.scripts.push(V6Script {
                         id: uuid::Uuid::new_v4().to_string(),
                         name: name.to_string(),
                         draft: source.to_string(),
-                        versions: Vec::new(),
+                        versions,
                         created_at: now_ms,
                         updated_at: now_ms,
                     });
@@ -1091,7 +1302,10 @@ impl AutomationEngine {
                 rule.trigger = match rule.trigger.as_str() {
                     "message" | "keyword" => "message.received".to_string(),
                     "solitaire" => "solitaire.received".to_string(),
-                    "message.received" | "solitaire.received" | "all" => rule.trigger.clone(),
+                    "webhook" => "webhook.received".to_string(),
+                    "message.received" | "solitaire.received" | "webhook.received" | "all" => {
+                        rule.trigger.clone()
+                    }
                     _ => return Err((400, "automationValidation")),
                 };
                 if was_keyword && rule.keyword.trim().is_empty() {
@@ -1105,7 +1319,12 @@ impl AutomationEngine {
                 if rule.permissions.iter().any(|p| {
                     !matches!(
                         p.as_str(),
-                        "reply" | "send" | "solitaire.join" | "solitaire.create" | "state"
+                        "reply"
+                            | "send"
+                            | "solitaire.join"
+                            | "solitaire.create"
+                            | "state"
+                            | "webhook"
                     )
                 }) {
                     return Err((400, "automationValidation"));
@@ -1117,7 +1336,8 @@ impl AutomationEngine {
                 {
                     return Err((400, "paramsTooLarge"));
                 }
-                if rule.scopes.is_empty() {
+                let is_webhook_rule = rule.trigger == "webhook.received";
+                if !is_webhook_rule && rule.scopes.is_empty() {
                     return Err((400, "scopeRequired"));
                 }
                 if rule.scopes.len() > 30 || rule.targets.len() > 30 {
@@ -1132,6 +1352,76 @@ impl AutomationEngine {
                 }
                 if rule.targets.iter().any(|s| !s.is_complete()) {
                     return Err((400, "targetScopeIncomplete"));
+                }
+                // Optional inline `scriptSource` lets the UI create/update & auto-publish a function
+                // in one atomic saveRule call (zero draft/publish friction).
+                if let Some(inline_src) = body
+                    .get("scriptSource")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if inline_src.len() > 20 * 1024 {
+                        return Err((400, "scriptTooLarge"));
+                    }
+                    if validate_js_syntax(inline_src).is_err() {
+                        return Err((400, "scriptSyntaxError"));
+                    }
+                    let inline_name = body
+                        .get("scriptName")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(rule.name.as_str())
+                        .chars()
+                        .take(100)
+                        .collect::<String>();
+                    if !rule.script_id.trim().is_empty()
+                        && let Some(existing) =
+                            guard.scripts.iter_mut().find(|s| s.id == rule.script_id)
+                    {
+                        existing.name = inline_name;
+                        existing.draft = inline_src.to_string();
+                        let next_ver = existing
+                            .versions
+                            .last()
+                            .map(|v| v.version + 1)
+                            .unwrap_or(1);
+                        existing.versions.push(V6ScriptVersion {
+                            version: next_ver,
+                            source: inline_src.to_string(),
+                            published_at: now_ms,
+                        });
+                        if existing.versions.len() > 5 {
+                            let excess = existing.versions.len() - 5;
+                            existing.versions.drain(..excess);
+                        }
+                        existing.updated_at = now_ms;
+                        let sid = existing.id.clone();
+                        for r in &mut guard.rules {
+                            if r.script_id == sid {
+                                r.version = next_ver;
+                                r.failures = 0;
+                            }
+                        }
+                    } else {
+                        if guard.scripts.len() >= 50 {
+                            return Err((400, "tooManyScripts"));
+                        }
+                        let new_sid = uuid::Uuid::new_v4().to_string();
+                        guard.scripts.push(V6Script {
+                            id: new_sid.clone(),
+                            name: inline_name,
+                            draft: inline_src.to_string(),
+                            versions: vec![V6ScriptVersion {
+                                version: 1,
+                                source: inline_src.to_string(),
+                                published_at: now_ms,
+                            }],
+                            created_at: now_ms,
+                            updated_at: now_ms,
+                        });
+                        rule.script_id = new_sid;
+                    }
                 }
                 let Some(script) = guard.scripts.iter().find(|s| s.id == rule.script_id) else {
                     return Err((400, "scriptRequired"));
@@ -1160,6 +1450,14 @@ impl AutomationEngine {
                     rule.last_run = existing.last_run;
                     rule.daily = existing.daily.clone();
                     rule.failures = 0;
+                    if is_webhook_rule {
+                        rule.webhook = existing
+                            .webhook
+                            .clone()
+                            .or_else(|| Some(new_webhook_config()));
+                    } else {
+                        rule.webhook = None;
+                    }
                     *existing = rule;
                 } else {
                     if guard.rules.len() >= 100 {
@@ -1167,7 +1465,26 @@ impl AutomationEngine {
                     }
                     rule.id = uuid::Uuid::new_v4().to_string();
                     rule.failures = 0;
+                    if is_webhook_rule {
+                        rule.webhook = Some(new_webhook_config());
+                    } else {
+                        rule.webhook = None;
+                    }
                     guard.rules.push(rule);
+                }
+            }
+            "rotateWebhookSecret" => {
+                let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+                let Some(existing) = guard.rules.iter_mut().find(|r| r.id == id) else {
+                    return Err((404, "ruleNotFound"));
+                };
+                if existing.trigger != "webhook.received" {
+                    return Err((400, "automationValidation"));
+                }
+                let next = new_webhook_config();
+                match existing.webhook.as_mut() {
+                    Some(w) => w.secret = next.secret,
+                    None => existing.webhook = Some(next),
                 }
             }
             "deleteRule" => {
@@ -1286,14 +1603,16 @@ impl AutomationEngine {
             .get("targets")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        if scopes.is_empty() || !scopes.iter().any(|s| s.key() == event.scope_key()) {
+        if effective_trigger != "webhook.received"
+            && (scopes.is_empty() || !scopes.iter().any(|s| s.key() == event.scope_key()))
+        {
             return Ok(json!({
                 "ok": true,
                 "mode": "preview",
                 "dryRun": true,
                 "matched": false,
                 "actions": [],
-                "logs": ["测试事件不在规则配置的监听群范围内。"],
+                "logs": ["测试事件不在规则配置的监听范围内。"],
             }));
         }
 
@@ -1308,8 +1627,16 @@ impl AutomationEngine {
         let src = source.to_string();
         let ev_clone = event.clone();
         let perms_for_js = permissions.clone();
+        let targets_for_js = targets.clone();
         let out = tokio::task::spawn_blocking(move || {
-            run_js_sandbox(&src, &ev_clone, &params, &perms_for_js, &initial_state)
+            run_js_sandbox_with_targets(
+                &src,
+                &ev_clone,
+                &params,
+                &perms_for_js,
+                &initial_state,
+                &targets_for_js,
+            )
         })
         .await
         .context("sandbox worker panicked")??;
@@ -1320,6 +1647,7 @@ impl AutomationEngine {
                 PlannedAction::Send { .. } => "send",
                 PlannedAction::SolitaireJoin { .. } => "solitaire.join",
                 PlannedAction::SolitaireCreate { .. } => "solitaire.create",
+                PlannedAction::WebhookPost { .. } => "webhook",
             };
             if !permissions.iter().any(|p| p == needed_perm) {
                 bail!("permissionDenied:{needed_perm}");
@@ -1351,7 +1679,7 @@ impl AutomationEngine {
                         bail!("solitaireWechatOnly");
                     }
                 }
-                PlannedAction::Reply { .. } => {}
+                PlannedAction::Reply { .. } | PlannedAction::WebhookPost { .. } => {}
             }
         }
 
@@ -1362,6 +1690,7 @@ impl AutomationEngine {
             "matched": true,
             "actions": out.actions,
             "logs": out.logs,
+            "response": out.response,
             "state": if has_state_perm { out.state } else { json!({}) },
         }))
     }
@@ -1436,9 +1765,86 @@ impl AutomationEngine {
         }
 
         for rule_id in matching_rule_ids {
-            self.run_single_rule(&rule_id, &event, executor, &persist)
+            let _ = self
+                .run_single_rule(&rule_id, &event, executor, &persist)
                 .await;
         }
+    }
+
+    /// Dispatches an authenticated external HTTP webhook request directly to its bound rule,
+    /// reusing the same QuickJS sandbox, deduplication, cooldown, quota, and run log pipeline.
+    pub async fn receive_webhook<F, Fut>(
+        &self,
+        webhook_id: &str,
+        provided_secret: &str,
+        event: V6Event,
+        executor: &dyn AutomationExecutor,
+        persist: F,
+    ) -> WebhookDispatchResult
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let _serial = self.dispatch_lock.lock().await;
+        let lookup = {
+            let Ok(mut guard) = self.state.lock() else {
+                return WebhookDispatchResult {
+                    ok: false,
+                    http_status: 500,
+                    run_id: None,
+                    status: "failed".into(),
+                    actions: Vec::new(),
+                    logs: Vec::new(),
+                    response: None,
+                    error: Some("lockPoisoned".into()),
+                };
+            };
+            let matched = guard
+                .rules
+                .iter()
+                .find(|r| r.trigger == "webhook.received" && r.webhook.as_ref().is_some_and(|w| w.id == webhook_id))
+                .map(|r| (r.id.clone(), r.enabled, r.webhook.as_ref().map(|w| w.secret.clone()).unwrap_or_default()));
+            if let Some((ref rid, true, ref secret)) = matched
+                && constant_time_secret_eq(secret, provided_secret)
+            {
+                let mut sample = event.clone();
+                sample.text = sample.text.chars().take(1000).collect();
+                guard.samples.push(sample);
+                if guard.samples.len() > 20 {
+                    let drop_n = guard.samples.len() - 20;
+                    guard.samples.drain(..drop_n);
+                }
+                Ok(rid.clone())
+            } else {
+                match matched {
+                    None => Err((404, "webhookNotFound")),
+                    Some((_, _, ref secret)) if !constant_time_secret_eq(secret, provided_secret) => {
+                        Err((401, "unauthorized"))
+                    }
+                    Some((_, false, _)) => Err((403, "webhookDisabled")),
+                    _ => Err((401, "unauthorized")),
+                }
+            }
+        };
+
+        let rule_id = match lookup {
+            Ok(id) => id,
+            Err((code, err)) => {
+                return WebhookDispatchResult {
+                    ok: false,
+                    http_status: code,
+                    run_id: None,
+                    status: "rejected".into(),
+                    actions: Vec::new(),
+                    logs: Vec::new(),
+                    response: None,
+                    error: Some(err.into()),
+                };
+            }
+        };
+
+        self.run_single_rule(&rule_id, &event, executor, &persist)
+            .await
     }
 
     async fn run_single_rule<F, Fut>(
@@ -1447,7 +1853,8 @@ impl AutomationEngine {
         event: &V6Event,
         executor: &dyn AutomationExecutor,
         persist: &F,
-    ) where
+    ) -> WebhookDispatchResult
+    where
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
@@ -1467,24 +1874,65 @@ impl AutomationEngine {
         // Snapshot rule, script source & state; check dedup + cooldown
         let (rule_snapshot, source, initial_state) = {
             let Ok(guard) = self.state.lock() else {
-                return;
+                return WebhookDispatchResult {
+                    ok: false,
+                    http_status: 500,
+                    run_id: None,
+                    status: "failed".into(),
+                    actions: Vec::new(),
+                    logs: Vec::new(),
+                    response: None,
+                    error: Some("lockPoisoned".into()),
+                };
             };
             if guard.claims.contains_key(&ev_key) {
-                return;
+                return WebhookDispatchResult {
+                    ok: true,
+                    http_status: 200,
+                    run_id: None,
+                    status: "deduplicated".into(),
+                    actions: Vec::new(),
+                    logs: Vec::new(),
+                    response: None,
+                    error: None,
+                };
             }
             let Some(rule) = guard.rules.iter().find(|r| r.id == rule_id && r.enabled) else {
-                return;
+                return WebhookDispatchResult {
+                    ok: false,
+                    http_status: 403,
+                    run_id: None,
+                    status: "disabled".into(),
+                    actions: Vec::new(),
+                    logs: Vec::new(),
+                    response: None,
+                    error: Some("ruleDisabled".into()),
+                };
             };
             if let Some(last) = rule.last_run
                 && now_ms - last < (rule.cooldown_seconds as i64) * 1000
             {
-                return;
+                return WebhookDispatchResult {
+                    ok: false,
+                    http_status: 429,
+                    run_id: None,
+                    status: "cooldown".into(),
+                    actions: Vec::new(),
+                    logs: Vec::new(),
+                    response: None,
+                    error: Some("cooldownActive".into()),
+                };
             }
             let script_source = guard
                 .scripts
                 .iter()
                 .find(|s| s.id == rule.script_id)
-                .and_then(|s| s.versions.iter().find(|v| v.version == rule.version))
+                .and_then(|s| {
+                    s.versions
+                        .iter()
+                        .find(|v| v.version == rule.version)
+                        .or_else(|| s.versions.last())
+                })
                 .map(|v| v.source.clone());
             let state_val = guard
                 .values
@@ -1515,17 +1963,42 @@ impl AutomationEngine {
             error: None,
         };
 
+        let make_result = |rec: &V6Run, response: Option<Value>| {
+            let ok = matches!(rec.status.as_str(), "success" | "preview" | "skipped");
+            let http_status = if ok {
+                200
+            } else if rec.error.as_deref() == Some("dailyActionLimit") {
+                429
+            } else if rec.error.as_deref() == Some("scopeUnavailable") {
+                503
+            } else {
+                500
+            };
+            WebhookDispatchResult {
+                ok,
+                http_status,
+                run_id: Some(rec.id.clone()),
+                status: rec.status.clone(),
+                actions: rec.actions.clone(),
+                logs: rec.logs.clone(),
+                response,
+                error: rec.error.clone(),
+            }
+        };
+
         let Some(src) = source else {
             record.status = "failed".into();
             record.error = Some("scriptVersionUnavailable".into());
+            let res = make_result(&record, None);
             self.finish_run(rule_id, &ev_key, record, None, persist).await;
-            return;
+            return res;
         };
 
         // Execute JS in blocking thread pool
         let ev_for_js = event.clone();
         let params_for_js = rule_snapshot.params.clone();
         let perms_for_js = rule_snapshot.permissions.clone();
+        let targets_for_js = rule_snapshot.targets.clone();
         let has_state_perm = rule_snapshot.permissions.iter().any(|p| p == "state");
         let state_for_js = if has_state_perm {
             initial_state.clone()
@@ -1533,7 +2006,14 @@ impl AutomationEngine {
             json!({})
         };
         let sandbox_res = tokio::task::spawn_blocking(move || {
-            run_js_sandbox(&src, &ev_for_js, &params_for_js, &perms_for_js, &state_for_js)
+            run_js_sandbox_with_targets(
+                &src,
+                &ev_for_js,
+                &params_for_js,
+                &perms_for_js,
+                &state_for_js,
+                &targets_for_js,
+            )
         })
         .await;
 
@@ -1542,14 +2022,16 @@ impl AutomationEngine {
             Ok(Err(e)) => {
                 record.status = "failed".into();
                 record.error = Some(redact(&e.to_string()));
+                let res = make_result(&record, None);
                 self.finish_run(rule_id, &ev_key, record, None, persist).await;
-                return;
+                return res;
             }
             Err(_) => {
                 record.status = "failed".into();
                 record.error = Some("sandboxWorkerPanicked".into());
+                let res = make_result(&record, None);
                 self.finish_run(rule_id, &ev_key, record, None, persist).await;
-                return;
+                return res;
             }
         };
 
@@ -1564,12 +2046,14 @@ impl AutomationEngine {
                 PlannedAction::Send { .. } => "send",
                 PlannedAction::SolitaireJoin { .. } => "solitaire.join",
                 PlannedAction::SolitaireCreate { .. } => "solitaire.create",
+                PlannedAction::WebhookPost { .. } => "webhook",
             };
             if !rule_snapshot.permissions.iter().any(|p| p == needed_perm) {
                 record.status = "failed".into();
                 record.error = Some(format!("permissionDenied:{needed_perm}"));
+                let res = make_result(&record, None);
                 self.finish_run(rule_id, &ev_key, record, None, persist).await;
-                return;
+                return res;
             }
             match action {
                 PlannedAction::Send { target, .. } => {
@@ -1578,8 +2062,9 @@ impl AutomationEngine {
                     {
                         record.status = "failed".into();
                         record.error = Some("targetNotAuthorized".into());
+                        let res = make_result(&record, None);
                         self.finish_run(rule_id, &ev_key, record, None, persist).await;
-                        return;
+                        return res;
                     }
                 }
                 PlannedAction::SolitaireJoin { solitaire_id, .. } => {
@@ -1595,15 +2080,17 @@ impl AutomationEngine {
                     {
                         record.status = "failed".into();
                         record.error = Some("stableSolitaireIdRequired".into());
+                        let res = make_result(&record, None);
                         self.finish_run(rule_id, &ev_key, record, None, persist).await;
-                        return;
+                        return res;
                     }
                 }
                 PlannedAction::SolitaireCreate { .. } if event.source != "wechat" => {
                     record.status = "failed".into();
                     record.error = Some("solitaireWechatOnly".into());
+                    let res = make_result(&record, None);
                     self.finish_run(rule_id, &ev_key, record, None, persist).await;
-                    return;
+                    return res;
                 }
                 _ => {}
             }
@@ -1613,7 +2100,16 @@ impl AutomationEngine {
         let day = Utc::now().format("%Y-%m-%d").to_string();
         let pre_check: Result<Option<String>, &'static str> = {
             let Ok(mut guard) = self.state.lock() else {
-                return;
+                return WebhookDispatchResult {
+                    ok: false,
+                    http_status: 500,
+                    run_id: Some(record.id.clone()),
+                    status: "failed".into(),
+                    actions: Vec::new(),
+                    logs: Vec::new(),
+                    response: None,
+                    error: Some("lockPoisoned".into()),
+                };
             };
             if guard.claims.len() >= 18_000 {
                 prune_old_claims(&mut guard.claims, now_ms);
@@ -1656,8 +2152,9 @@ impl AutomationEngine {
             Err(code) => {
                 record.status = "failed".into();
                 record.error = Some(code.into());
+                let res = make_result(&record, None);
                 self.finish_run(rule_id, &ev_key, record, None, persist).await;
-                return;
+                return res;
             }
             Ok(Some(raw)) => {
                 persist(raw).await;
@@ -1668,13 +2165,17 @@ impl AutomationEngine {
         // Execute actions in live mode (re-verify scopes before side effects, matching `v6:engine.ts`)
         let mut final_state_to_save: Option<Value> = None;
         if rule_snapshot.mode == "live" && !plan.actions.is_empty() {
-            let event_scope = V6Scope {
-                source: event.source.clone(),
-                account_id: event.account_id.clone(),
-                group_id: event.group_id.clone(),
-                topic_id: event.topic_id.clone(),
+            let mut scope_ok = if event.source == "webhook" {
+                true
+            } else {
+                let event_scope = V6Scope {
+                    source: event.source.clone(),
+                    account_id: event.account_id.clone(),
+                    group_id: event.group_id.clone(),
+                    topic_id: event.topic_id.clone(),
+                };
+                executor.verify_scope(&event_scope).await
             };
-            let mut scope_ok = executor.verify_scope(&event_scope).await;
             if scope_ok {
                 for action in &plan.actions {
                     if let PlannedAction::Send { target, .. } = action
@@ -1688,8 +2189,9 @@ impl AutomationEngine {
             if !scope_ok {
                 record.status = "failed".into();
                 record.error = Some("scopeUnavailable".into());
+                let res = make_result(&record, None);
                 self.finish_run(rule_id, &ev_key, record, None, persist).await;
-                return;
+                return res;
             }
         }
         if rule_snapshot.mode == "live" {
@@ -1726,7 +2228,16 @@ impl AutomationEngine {
                 // lock acquisition (eliminating TOCTOU races), then flush BEFORE sending!
                 let pre_action_json = {
                     let Ok(mut guard) = self.state.lock() else {
-                        return;
+                        return WebhookDispatchResult {
+                            ok: false,
+                            http_status: 500,
+                            run_id: Some(record.id.clone()),
+                            status: "failed".into(),
+                            actions: record.actions.clone(),
+                            logs: record.logs.clone(),
+                            response: None,
+                            error: Some("lockPoisoned".into()),
+                        };
                     };
                     if let Some(ref jk) = join_key {
                         if guard.claims.contains_key(jk) {
@@ -1799,8 +2310,10 @@ impl AutomationEngine {
                 .push("模拟模式：动作与状态均未写入真实账号。".into());
         }
 
+        let res = make_result(&record, plan.response);
         self.finish_run(rule_id, &ev_key, record, final_state_to_save, persist)
             .await;
+        res
     }
 
     async fn finish_run<F, Fut>(
@@ -1859,7 +2372,31 @@ impl AutomationEngine {
     }
 }
 
+fn new_webhook_config() -> V6WebhookConfig {
+    let raw_id = uuid::Uuid::new_v4().simple().to_string();
+    let s1 = uuid::Uuid::new_v4().simple().to_string();
+    let s2 = uuid::Uuid::new_v4().simple().to_string();
+    V6WebhookConfig {
+        id: raw_id[..16].to_string(),
+        secret: format!("wh_{}{}", s1, &s2[..16]),
+    }
+}
+
+fn constant_time_secret_eq(expected: &str, actual: &str) -> bool {
+    if expected.is_empty() || expected.len() != actual.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.bytes().zip(actual.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 fn rule_matches_event(rule: &V6Rule, event: &V6Event, ev_scope: &str) -> bool {
+    if rule.trigger == "webhook.received" {
+        return false;
+    }
     if !rule.scopes.iter().any(|s| s.key() == ev_scope) {
         return false;
     }
@@ -2067,6 +2604,7 @@ export default async function handler(event, api, params) {
                 failures: 0,
                 last_run: None,
                 daily: None,
+                webhook: None,
             }],
             ..Default::default()
         };
@@ -2103,6 +2641,7 @@ export default async function handler(event, api, params) {
                 entry_count: Some(3),
                 joined: Some(false),
             }),
+            webhook: None,
         };
         engine.receive_event(ev3, &exec, |_| async {}).await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -2129,6 +2668,7 @@ export default async function handler(event, api, params) {
                 entry_count: Some(4),
                 joined: Some(false),
             }),
+            webhook: None,
         };
         engine.receive_event(ev4.clone(), &exec, |_| async {}).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -2159,5 +2699,103 @@ export default async function handler(event, api, params) {
         assert!(engine.set_state("__proto__", Value::Bool(true)).is_err());
         assert!(engine.set_state("constructor", Value::Bool(true)).is_err());
         assert!(engine.set_state("count", Value::from(1)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn inline_webhook_rule_auto_publishes_and_executes_shorthand_send() {
+        let engine = AutomationEngine::new();
+        let rev = engine.revision();
+        engine
+            .apply_webui_operation_async(&json!({
+                "operation": "saveRule",
+                "revision": rev,
+                "confirmLive": true,
+                "scriptName": "告警推送",
+                "scriptSource": AUTOMATION_TEMPLATE_WEBHOOK,
+                "rule": {
+                    "name": "服务器告警 Webhook",
+                    "scriptId": "",
+                    "enabled": true,
+                    "mode": "live",
+                    "scopes": [],
+                    "targets": [{
+                        "source": "wechat",
+                        "accountId": "wxid_me",
+                        "groupId": "filehelper"
+                    }],
+                    "permissions": ["send", "webhook"],
+                    "trigger": "webhook.received",
+                    "keyword": "",
+                    "senders": [],
+                    "params": { "prefix": "[监控]" },
+                    "cooldownSeconds": 0,
+                    "maxActionsPerDay": 50
+                }
+            }))
+            .await
+            .expect("atomic saveRule with inline scriptSource should succeed");
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.scripts.len(), 1);
+        assert_eq!(snap.scripts[0].versions.len(), 1);
+        assert_eq!(snap.rules.len(), 1);
+        let wh = snap.rules[0]
+            .webhook
+            .clone()
+            .expect("webhook config auto-generated");
+        assert!(wh.secret.starts_with("wh_"));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let exec = MockExec {
+            calls: calls.clone(),
+        };
+        let ev = V6Event {
+            id: "wh-req-1".into(),
+            source: "webhook".into(),
+            account_id: "webhook".into(),
+            group_id: wh.id.clone(),
+            topic_id: None,
+            event_type: "webhook.received".into(),
+            text: "CPU 95%".into(),
+            sender: V6Sender {
+                id: "webhook".into(),
+                name: "Webhook".into(),
+            },
+            timestamp: Utc::now().timestamp_millis(),
+            is_self: false,
+            solitaire: None,
+            webhook: Some(V6WebhookPayload {
+                id: wh.id.clone(),
+                method: "POST".into(),
+                headers: HashMap::new(),
+                query: HashMap::new(),
+                body: json!({ "text": "CPU 95%" }),
+                raw_body: r#"{"text":"CPU 95%"}"#.into(),
+            }),
+        };
+
+        // Wrong secret rejected with 401
+        let bad = engine
+            .receive_webhook(&wh.id, "wrong", ev.clone(), &exec, |_| async {})
+            .await;
+        assert_eq!(bad.http_status, 401);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Correct secret executes shorthand `api.sendText("[监控]\nCPU 95%")` -> filehelper
+        let ok = engine
+            .receive_webhook(&wh.id, &wh.secret, ev, &exec, |_| async {})
+            .await;
+        assert!(ok.ok, "unexpected webhook failure: {:?}", ok);
+        assert_eq!(ok.http_status, 200);
+        assert_eq!(ok.response, Some(json!({ "ok": true })));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ok.actions.len(), 1);
+        match &ok.actions[0] {
+            PlannedAction::Send { target, text } => {
+                assert_eq!(target.group_id, "filehelper");
+                assert_eq!(text, "[监控]\nCPU 95%");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }
