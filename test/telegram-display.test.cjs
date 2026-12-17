@@ -173,6 +173,14 @@ test('auto tries native emoji independently of user membership while explicit co
   assert(!f.renderTelegramHtml(native,true,undefined,-10).includes('tg-emoji'))
   f.policy.observeOwner({id:200});assert.match(f.renderTelegramHtml('[Facepalm]',true,undefined,-11),/<tg-emoji/)
 })
+test('configured unicode fallback replaces WeChat tokens with standard emojis and no links',t=>{
+  const {policy} = fixture(t)
+  policy.setMode('compatible',-10)
+  const f = presentation({mode:'compatible',fallback:'emoji',policy})
+  const html = f.renderTelegramHtml('<b>[Trick]</b> [Kiss] [加油加油] [not-known]',true,undefined,-10)
+  assert.equal(html,'<b>😈</b> 😚 💪 [not-known]')
+  assert(!html.includes('<a href='))
+})
 test('caption fallback does not expand already-rendered emoji beyond Telegram limits',t=>{
   const f = fixture(t,'compatible')
   const native = renderWechatCustomEmojiHtml('x'.repeat(1022) + '[微笑]',true)

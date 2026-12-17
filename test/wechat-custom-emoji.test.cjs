@@ -26,9 +26,10 @@ function loadSource(name, dependencies = {}) {
 }
 const data = loadSource('WechatCustomEmojiData')
 const {WECHAT_CUSTOM_EMOJI: mapping,WECHAT_CUSTOM_EMOJI_BY_ID: byId} = data
+const emojiUtils = loadSource('EmojiUtils', {'../entity/Configuration': {}})
 const {telegramTextForWechat: restore} = loadSource('TelegramTextUtils',{'./WechatCustomEmojiData':data})
-const {renderWechatCustomEmojiHtml: render, stripTelegramCustomEmoji: strip, splitTelegramHtml: split} =
-  loadSource('WechatCustomEmoji', {'./WechatCustomEmojiData': data})
+const {renderWechatCustomEmojiHtml: render, renderWechatEmojiFallbackHtml: fallback, stripTelegramCustomEmoji: strip, splitTelegramHtml: split} =
+  loadSource('WechatCustomEmoji', {'./WechatCustomEmojiData': data, './EmojiUtils': emojiUtils})
 const customEntities = entities => entities.filter(entity => entity instanceof Api.MessageEntityCustomEmoji)
 const escape = value => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 const markup = alias => `<tg-emoji emoji-id="${mapping[alias].id}">${escape(mapping[alias].emoji)}</tg-emoji>`
@@ -165,6 +166,21 @@ test('disabled, unknown, ordinary Unicode, escaped text, and repeated aliases', 
   assert.equal(rendered, `${untouched} ${markup('[微笑]')}${markup('[微笑]')}${markup('[捂脸]')}`)
   assert.equal(render(rendered, true), rendered)
   if (mapping['[Facepalm]']) assert.equal(render('[Facepalm]', true), markup('[Facepalm]'))
+})
+
+test('unicode emoji fallback replaces tokens without links or previews', () => {
+  assert.equal(fallback('[Trick] [Kiss] [微笑] [加油加油] [發] [爆竹]', 'emoji'), '😈 😚 🙂 💪 🀅 🧨')
+  const input = '<b>[Trick]</b> 🙂 <a href="https://example.test/[Kiss]">[Kiss]</a> ' +
+    '<code>[微笑]</code><pre>[捂脸]</pre><!-- [Trick] --><i title="[Kiss]">[Kiss]</i> [not-known]'
+  const output = fallback(input, 'emoji')
+  assert(output.includes('<b>😈</b> 🙂 <a href="https://example.test/[Kiss]">[Kiss]</a>'))
+  assert(output.includes('<code>[微笑]</code><pre>[捂脸]</pre><!-- [Trick] --><i title="[Kiss]">😚</i> [not-known]'))
+  assert(!output.includes('<a href="https://raw.githubusercontent.com/'))
+  assert.equal(fallback(output, 'emoji'), output, 'idempotent final rendering')
+  assert.equal(fallback(markup('[Trick]'), 'emoji'), '😈')
+  assert.equal(fallback(markup('[微笑]'), 'text'), '[Smile]')
+  assert.equal(fallback('[Trick]'), fallback('[Trick]', 'links'))
+  assert.equal(fallback('[Trick]', 'text'), '[Trick]')
 })
 
 test('attributes, comments, links, code/pre and existing custom emoji are protected', () => {
