@@ -97,9 +97,9 @@ export function ChatAppearance({
             className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border/75 bg-muted/30 px-3.5 py-2.5"
           >
             <div className="min-w-0">
-              <p className="text-sm font-medium text-foreground">{t('折叠公众号与服务号', 'Fold Official & Service Accounts')}</p>
+              <p className="text-sm font-medium text-foreground">{t('归档折叠公众号与服务号', 'Archive Official & Service Accounts')}</p>
               <p className="text-xs text-muted-foreground">
-                {t('在聊天列表中将公众号与服务号收纳为单个可展开分组，不打断好友和群聊；搜索时仍直接展示。', 'Group official and service accounts into one collapsible folder in the chat list; search still shows direct matches.')}
+                {t('像 Telegram 归档对话一样置顶收纳公众号与服务号，点击进入独立列表，不打断好友和群聊；搜索时仍直接展示。', 'Pin official and service accounts into a Telegram-style archive bar at the top of the chat list; search still shows direct matches.')}
               </p>
             </div>
             <Switch
