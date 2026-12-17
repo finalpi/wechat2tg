@@ -1,6 +1,6 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {AlertCircle, ArrowDown, ArrowLeft, Command, Languages, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRight, Users, Settings, Sun, Moon, LogOut, QrCode, Send, Sparkles, Upload} from 'lucide-react'
+import {AlertCircle, ArrowDown, ArrowLeft, ChevronRight, Command, Languages, Newspaper, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRight, Users, Settings, Sun, Moon, LogOut, QrCode, Send, Sparkles, Upload} from 'lucide-react'
 import {AccountConnectDialog} from './account-connect-dialog'
 import {NotificationSettingsDialog} from './notification-settings'
 import {ChatInfoDialog, CreateGroupDialog} from './chat-management-dialogs'
@@ -39,7 +39,7 @@ import {formatClock, formatConversationTime, formatMessageDividerTime, shouldSho
 import {MessageComposer, type ComposerDraft} from './message-composer'
 import {ContactDirectory,LetterContacts} from './contact-directory'
 import {OfficialAccountMenu} from './official-account-menu'
-import {isContactVisible, type ChatPreferences} from '@/lib/chat-preferences'
+import {DEFAULT_CHAT_PREFERENCES, isContactVisible, isOfficialOrServiceContact, type ChatPreferences} from '@/lib/chat-preferences'
 import {loadTelegramSDK} from '@/lib/telegram-mini-app'
 import {tr, useI18n} from '@/lib/i18n'
 
@@ -721,7 +721,7 @@ export function MessagesPanel({
   visible = true,
   miniApp = false,
   controls,
-  preferences = {hiddenCategories: []},
+  preferences = DEFAULT_CHAT_PREFERENCES,
   notifications,
   themeSystem,
   onManage,
@@ -754,6 +754,7 @@ export function MessagesPanel({
   const [commandOpen, setCommandOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [chatFilter, setChatFilter] = useState<'all' | 'unread' | 'group' | 'contact'>('all')
+  const [officialExpanded, setOfficialExpanded] = useState(false)
   const [listWidth,setListWidth] = useState(()=>Math.min(420,Math.max(272,Number(localStorage.getItem('webui-chat-list-width')) || 312)))
 
   // Global Cmd+K / Ctrl+K shortcut for Command Palette
@@ -908,8 +909,17 @@ export function MessagesPanel({
     }
   }, [visible])
 
-  // Sync total unread count to browser tab title
-  const totalUnread = useMemo(() => Object.values(unreadByWxId).reduce((sum, n) => sum + n, 0), [unreadByWxId])
+  // Sync total unread count to browser tab title (excluding folded official/service accounts)
+  const totalUnread = useMemo(
+    () => Object.entries(unreadByWxId).reduce((sum, [wxId, count]) => {
+      if (preferences.foldOfficialAccounts) {
+        const known = knownContacts.current.get(wxId)
+        if (known ? isOfficialOrServiceContact(known) : wxId.startsWith('gh_')) return sum
+      }
+      return sum + count
+    }, 0),
+    [unreadByWxId, preferences.foldOfficialAccounts, contacts],
+  )
   useEffect(() => {
     document.title = totalUnread > 0 ? `(${totalUnread > 99 ? '99+' : totalUnread}) wechat2tg` : 'wechat2tg'
     return () => {document.title = 'wechat2tg'}
@@ -1178,15 +1188,120 @@ export function MessagesPanel({
       </button>
     )
   }
+  const foldOfficialInChats = view === 'chats' && preferences.foldOfficialAccounts && !query.trim()
   const visibleContacts = contacts.filter(contact => {
     if (!isContactVisible(contact, preferences)) return false
     if (view !== 'chats') return true
     if (chatFilter === 'unread') return (unreadByWxId[contact.wxId] || 0) > 0
     if (chatFilter === 'group') return contact.kind === 'group'
-    if (chatFilter === 'contact') return contact.kind !== 'group'
+    if (chatFilter === 'contact') {
+      if (contact.kind === 'group') return false
+      if (foldOfficialInChats && isOfficialOrServiceContact(contact)) return false
+      return true
+    }
     return true
   })
-  const contactRows = <>{loading?<div className="flex justify-center p-6"><Spinner /></div>:!visibleContacts.length?<Placeholder title={view==='directory'?t('暂无匹配的缓存记录', 'No cached matches'):t('暂无可见会话', 'No visible chats')} detail={chatFilter==='unread'?t('目前没有未读消息。', 'No unread messages.'):status?.directoryAvailable?undefined:t('联系人目录尚未加载。', 'Contact directory not loaded yet.')} />:view==='directory'?<LetterContacts contacts={visibleContacts} renderContact={renderContact} />:visibleContacts.map(renderContact)}
+  const foldedChatItems = useMemo(() => {
+    if (!foldOfficialInChats || chatFilter === 'group' || chatFilter === 'contact') {
+      return {normal: visibleContacts, official: [] as Contact[], insertIndex: -1}
+    }
+    const normal: Contact[] = []
+    const official: Contact[] = []
+    for (const contact of visibleContacts) {
+      if (isOfficialOrServiceContact(contact)) official.push(contact)
+      else normal.push(contact)
+    }
+    if (!official.length) return {normal, official, insertIndex: -1}
+    const latestTs = official[0].lastActivity || 0
+    let insertIndex = normal.findIndex(c => (c.lastActivity || 0) < latestTs)
+    if (insertIndex === -1) insertIndex = normal.length
+    return {normal, official, insertIndex}
+  }, [foldOfficialInChats, chatFilter, visibleContacts])
+  const renderOfficialFolder = (officialContacts: Contact[]) => {
+    const latest = officialContacts[0]
+    const officialUnread = officialContacts.reduce((sum, c) => sum + (unreadByWxId[c.wxId] || 0), 0)
+    const activeInside = Boolean(active && officialContacts.some(c => c.wxId === active.wxId))
+    const previewSender = latest.name || latest.wxId
+    const previewBody = latest.lastBody || latest.nickname || ''
+    const previewText = previewBody && previewBody !== previewSender ? `${previewSender}：${previewBody}` : previewSender
+    return (
+      <div key="__official_folder__" className="flex flex-col gap-1">
+        <button
+          type="button"
+          aria-expanded={officialExpanded}
+          aria-label={t('公众号与服务号（{count} 个会话）', 'Official & Service Accounts ({count} chats)', {count: officialContacts.length})}
+          className={cn(
+            'flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-colors',
+            activeInside && !officialExpanded
+              ? 'bg-primary/10 text-foreground ring-1 ring-primary/25'
+              : officialExpanded
+                ? 'bg-sidebar-accent/70 text-foreground'
+                : 'text-foreground hover:bg-sidebar-accent/80',
+          )}
+          onClick={() => setOfficialExpanded(prev => !prev)}
+        >
+          <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-muted/85 text-muted-foreground ring-1 ring-border/60">
+            <Newspaper className="size-5" />
+          </span>
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="flex items-center justify-between gap-2">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate text-sm font-medium text-foreground">{t('公众号与服务号', 'Official Accounts')}</span>
+                <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-muted-foreground">
+                  {officialContacts.length}
+                </span>
+              </span>
+              <span className="flex shrink-0 items-center gap-1 text-[11px] tabular-nums text-muted-foreground">
+                {latest.lastActivity > 0 && <span>{formatConversationTime(latest.lastActivity)}</span>}
+                <ChevronRight className={cn('size-3.5 transition-transform', officialExpanded && 'rotate-90')} />
+              </span>
+            </span>
+            <span className="flex items-center justify-between gap-2">
+              <span className="truncate text-xs text-muted-foreground">{previewText}</span>
+              {officialUnread > 0 && (
+                <span
+                  aria-label={t('公众号与服务号有 {count} 条未读消息', '{count} unread messages in Official Accounts', {count: officialUnread})}
+                  className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-muted-foreground/20 px-1.5 text-[10px] font-semibold leading-none tabular-nums text-muted-foreground"
+                >
+                  {officialUnread > 99 ? '99+' : officialUnread}
+                </span>
+              )}
+            </span>
+          </span>
+        </button>
+        {officialExpanded && (
+          <div
+            aria-label={t('已折叠的公众号与服务号', 'Folded Official & Service Accounts')}
+            className="ml-2 flex flex-col gap-0.5 rounded-xl border border-border/70 bg-background/55 p-1"
+          >
+            {officialContacts.map(renderContact)}
+            {officialContacts.length > 4 && (
+              <button
+                type="button"
+                onClick={() => setOfficialExpanded(false)}
+                className="mt-0.5 rounded-lg py-1.5 text-center text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+              >
+                {t('收起公众号与服务号', 'Collapse Official Accounts')}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    )
+  }
+  const chatListNodes = useMemo(() => {
+    if (foldedChatItems.insertIndex < 0) return foldedChatItems.normal.map(renderContact)
+    const nodes: ReactNode[] = []
+    for (let i = 0; i < foldedChatItems.normal.length; i++) {
+      if (i === foldedChatItems.insertIndex) nodes.push(renderOfficialFolder(foldedChatItems.official))
+      nodes.push(renderContact(foldedChatItems.normal[i]))
+    }
+    if (foldedChatItems.insertIndex >= foldedChatItems.normal.length) {
+      nodes.push(renderOfficialFolder(foldedChatItems.official))
+    }
+    return nodes
+  }, [foldedChatItems, officialExpanded, active?.wxId, unreadByWxId, view, token, t])
+  const contactRows = <>{loading?<div className="flex justify-center p-6"><Spinner /></div>:!visibleContacts.length?<Placeholder title={view==='directory'?t('暂无匹配的缓存记录', 'No cached matches'):t('暂无可见会话', 'No visible chats')} detail={chatFilter==='unread'?t('目前没有未读消息。', 'No unread messages.'):status?.directoryAvailable?undefined:t('联系人目录尚未加载。', 'Contact directory not loaded yet.')} />:view==='directory'?<LetterContacts contacts={visibleContacts} renderContact={renderContact} />:chatListNodes}
     {hasMore && <Button variant="ghost" size="sm" className="rounded-xl" disabled={moreBusy || loading || refreshing} onClick={more}>{moreBusy && <Spinner />} {t('更多会话', 'Load more')}</Button>}
   </>
   const liveBadge = <ConnectionBadge state={connection} />

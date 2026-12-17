@@ -207,7 +207,7 @@ pub(crate) async fn handle_v6_contacts(
                 None => {
                     if let Some(&st) = service_types.get(&c.wxid) {
                         if st == 1 { "service" } else { "official" }
-                    } else if official_hints.contains(&c.wxid) {
+                    } else if official_hints.contains(&c.wxid) || c.wxid.starts_with("gh_") {
                         "official"
                     } else {
                         "unknown"

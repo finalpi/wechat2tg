@@ -1,6 +1,7 @@
 import {useState} from 'react'
 import {Card, CardContent, CardDescription, CardHeader, CardTitle} from '@/components/ui/card'
 import {Button} from '@/components/ui/button'
+import {Switch} from '@/components/ui/switch'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Message, MessageContent, MessageHeader} from '@/components/ui/message'
 import {Bubble, BubbleContent} from '@/components/ui/bubble'
@@ -27,6 +28,7 @@ export function ChatAppearance({
   const [category, setCategory] = useState<ContactCategory | null>('person')
   const toggle = (id: ContactCategory) =>
     onChange({
+      ...preferences,
       hiddenCategories: preferences.hiddenCategories.includes(id)
         ? preferences.hiddenCategories.filter(value => value !== id)
         : [...preferences.hiddenCategories, id],
@@ -90,6 +92,22 @@ export function ChatAppearance({
               <AlertDescription>{error}</AlertDescription>
             </Alert>
           )}
+          <label
+            htmlFor="fold-official-accounts"
+            className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border/75 bg-muted/30 px-3.5 py-2.5"
+          >
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-foreground">{t('折叠公众号与服务号', 'Fold Official & Service Accounts')}</p>
+              <p className="text-xs text-muted-foreground">
+                {t('在聊天列表中将公众号与服务号收纳为单个可展开分组，不打断好友和群聊；搜索时仍直接展示。', 'Group official and service accounts into one collapsible folder in the chat list; search still shows direct matches.')}
+              </p>
+            </div>
+            <Switch
+              id="fold-official-accounts"
+              checked={preferences.foldOfficialAccounts}
+              onCheckedChange={checked => onChange({...preferences, foldOfficialAccounts: checked})}
+            />
+          </label>
           <section className="grid overflow-hidden rounded-2xl border border-border/80 md:grid-cols-[minmax(220px,300px)_1fr]" aria-label={t('聊天界面预览', 'Chat UI Preview')}>
             <div className="border-b border-border/80 bg-sidebar/60 p-2 md:border-b-0 md:border-r">
               <p className="px-3 py-2 text-sm font-medium">{t('通讯录 · 点击眼睛调整', 'Directory · Toggle visibility')}</p>
@@ -146,7 +164,7 @@ export function ChatAppearance({
             variant="outline"
             className="self-start rounded-xl"
             disabled={!preferences.hiddenCategories.length}
-            onClick={() => onChange({hiddenCategories: []})}
+            onClick={() => onChange({...preferences, hiddenCategories: []})}
           >
             {t('显示全部分类', 'Show all categories')}
           </Button>

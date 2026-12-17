@@ -14,13 +14,28 @@ export function categoryLabel(id: ContactCategory): string {
   const found = directoryCategories.find(c => c.id === id)
   return found ? tr(found.label, found.enLabel) : id
 }
-export interface ChatPreferences {hiddenCategories:ContactCategory[]}
+export interface ChatPreferences {
+  hiddenCategories: ContactCategory[]
+  foldOfficialAccounts: boolean
+}
+export const DEFAULT_CHAT_PREFERENCES: ChatPreferences = {
+  hiddenCategories: [],
+  foldOfficialAccounts: true,
+}
 export const CHAT_PREFERENCES_KEY = 'webui-chat-preferences-v1'
 export function parseChatPreferences(raw:string|null):ChatPreferences {
   try {
     const value = JSON.parse(raw || '{}')
-    return {hiddenCategories:directoryCategories.map(c=>c.id).filter(id=>Array.isArray(value?.hiddenCategories) && value.hiddenCategories.includes(id))}
-  } catch {return {hiddenCategories:[]}}
+    return {
+      hiddenCategories: directoryCategories.map(c=>c.id).filter(id=>Array.isArray(value?.hiddenCategories) && value.hiddenCategories.includes(id)),
+      foldOfficialAccounts: typeof value?.foldOfficialAccounts === 'boolean' ? value.foldOfficialAccounts : true,
+    }
+  } catch {return {...DEFAULT_CHAT_PREFERENCES}}
+}
+export function isOfficialOrServiceContact(contact: Pick<Contact, 'wxId' | 'category'>): boolean {
+  return contact.category === 'official'
+    || contact.category === 'service'
+    || contact.wxId.startsWith('gh_')
 }
 export function isContactVisible(contact:Contact, preferences:ChatPreferences) {
   const category = contact.category || (contact.kind === 'group' ? 'group' : 'unknown')
@@ -28,7 +43,7 @@ export function isContactVisible(contact:Contact, preferences:ChatPreferences) {
 }
 export function useChatPreferences() {
   const [preferences,setPreferences] = useState<ChatPreferences>(()=>{
-    try {return parseChatPreferences(localStorage.getItem(CHAT_PREFERENCES_KEY))} catch {return {hiddenCategories:[]}}
+    try {return parseChatPreferences(localStorage.getItem(CHAT_PREFERENCES_KEY))} catch {return {...DEFAULT_CHAT_PREFERENCES}}
   })
   const [error,setError] = useState('')
   useEffect(()=>{
