@@ -2,8 +2,14 @@
 // @ts-ignore
 import dotenv from 'dotenv'
 import {resolveMessageTemplates} from './util/MessageTemplates'
+import type {WechatEmojiFallbackMode} from './util/WechatCustomEmoji'
 
 dotenv.config()
+
+function parseWechatEmojiFallback(value: string | undefined): WechatEmojiFallbackMode {
+    const mode = value?.trim().toLowerCase()
+    return mode === 'text' || mode === 'emoji' ? mode : 'links'
+}
 
 export const config = {
     WEBUI_MINI_APP_URL: process.env.WEBUI_MINI_APP_URL?.trim() || '',
@@ -39,7 +45,7 @@ export const config = {
     TELEGRAM_DISPLAY_MODE: process.env.TELEGRAM_DISPLAY_MODE?.trim().toLowerCase() || 'auto',
     TELEGRAM_RECALL_ACTION: (process.env.TELEGRAM_RECALL_ACTION?.trim().toLowerCase() === 'delete' ? 'delete' : 'notice') as 'notice' | 'delete',
     TELEGRAM_SENDER_NAME_PREFIX: process.env.TELEGRAM_SENDER_NAME_PREFIX?.trim().toLowerCase() === 'true',
-    TELEGRAM_EMOJI_FALLBACK: process.env.TELEGRAM_EMOJI_FALLBACK?.trim().toLowerCase() || 'links',
+    TELEGRAM_EMOJI_FALLBACK: parseWechatEmojiFallback(process.env.TELEGRAM_EMOJI_FALLBACK),
     WX_PROXY_HOST: process.env.WX_PROXY_HOST?.toString() || '',
     WX_PROXY_USERNAME: process.env.WX_PROXY_USERNAME?.toString() || '',
     WX_PROXY_PASSWORD: process.env.WX_PROXY_PASSWORD?.toString() || '',
