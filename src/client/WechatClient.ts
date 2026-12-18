@@ -9,6 +9,7 @@ import {TelegramGroupOperateService} from '../service/TelegramGroupOperateServic
 import {BindGroupService} from '../service/BindGroupService'
 import {BlacklistService} from '../service/BlacklistService'
 import {UserMTProtoClient} from './UserMTProtoClient'
+import {TelegramMessageMapService} from '../service/TelegramMessageMapService'
 import {BindGroup} from '../entity/BindGroup'
 import {FormatUtils} from '../util/FormatUtils'
 import {formatMessageIdentity, formatMessageQuote, isFallbackSelfIdentity, messageIdentityTemplate, messageIdentityKind, templateUsesMemberName} from '../util/MessageTemplates'
@@ -159,7 +160,8 @@ export class WeChatClient extends AbstractClient {
     private async saveTelegramWechatReceipt(context:{legacy?:Message;binding:BindGroup},message:BaseMessage,receipt:any,sourceType:string,sourceText?:string){
         if(!receipt?.newMsgId || ['undefined','null','0'].includes(String(receipt.newMsgId)))return
         try{
-            const entity = context.legacy || Object.assign(new Message(),{chatId:message.chatId,threadId:message.threadId,conversationWxId:context.binding.wxId,tgBotMsgId:parseInt(message.id),wxSenderId:this._wxInfo?.wxid || '',type:message.type,content:message.content})
+            const entity = context.legacy || Object.assign(new Message(),{chatId:message.chatId,threadId:message.threadId,conversationWxId:context.binding.wxId,tgBotMsgId:parseInt(message.id),tgUserMsgId:TelegramMessageMapService.getInstance().getUserMsgId(message.chatId, parseInt(message.id)) || 0,wxSenderId:this._wxInfo?.wxid || '',type:message.type,content:message.content})
+            if(!entity.tgUserMsgId)entity.tgUserMsgId = TelegramMessageMapService.getInstance().getUserMsgId(message.chatId, parseInt(message.id)) || 0
             entity.wxMsgId = String(receipt.newMsgId);entity.msgId = String(receipt.msgId || '');entity.createTime = Number(receipt.createTime) || Math.floor(Date.now() / 1000);entity.toWxid = receipt.toWxid || context.binding.wxId;entity.source_type = sourceType
             if(sourceText !== undefined)entity.source_text = sourceText
             context.legacy = await this.messageService.createOrUpdate(entity) || entity
@@ -393,7 +395,7 @@ export class WeChatClient extends AbstractClient {
                 return false
             }
             try{
-                const entity = Object.assign(new Message(),{chatId:message.chatId,threadId:message.threadId,conversationWxId:binding.wxId,tgBotMsgId:parseInt(message.id),wxSenderId:this._wxInfo?.wxid || '',type:message.type,content:message.content,createTime:Math.floor(Date.now() / 1000)})
+                const entity = Object.assign(new Message(),{chatId:message.chatId,threadId:message.threadId,conversationWxId:binding.wxId,tgBotMsgId:parseInt(message.id),tgUserMsgId:TelegramMessageMapService.getInstance().getUserMsgId(message.chatId, parseInt(message.id)) || 0,wxSenderId:this._wxInfo?.wxid || '',type:message.type,content:message.content,createTime:Math.floor(Date.now() / 1000)})
                 context.legacy = await this.messageService.createOrUpdate(entity) || entity
             }catch{this.logger.warn('Telegram send legacy record could not be saved')}
             if(message.type === 0){
@@ -579,7 +581,7 @@ export class WeChatClient extends AbstractClient {
             void(async()=>{
                 if(process.env.WEBUI_ENABLED !== 'false')await WebMessageStore.getInstance().observe(msg).catch(()=>this.logger.warn('WebUI message capture failed'))
                 await this.onMessage(msg)
-            })().catch(()=>this.logger.error('Wechat message handling failed'))
+            })().catch(error => this.logger.error('Wechat message handling failed', error))
         })
 
         this.client.on('logout', () => {

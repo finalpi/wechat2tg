@@ -13,6 +13,7 @@ import {HttpsProxyAgent} from 'https-proxy-agent'
 import * as fs from 'node:fs'
 import {AsyncLocalStorage} from 'node:async_hooks'
 import {ConfigurationService} from '../service/ConfigurationService'
+import {TelegramMessageMapService} from '../service/TelegramMessageMapService'
 import {UserAuthParams} from 'telegram/client/auth'
 import {message} from 'telegraf/filters'
 import {BindGroupService} from '../service/BindGroupService'
@@ -240,6 +241,18 @@ export class TelegramBotClient extends AbstractClient {
         bot.use((ctx, next) => {
             if (ctx.chat?.id && ctx.message) {
                 this.resetSenderStreak(ctx.chat.id, getTelegramThreadId(ctx.message))
+                const message = ctx.message as any
+                if (message.message_id && ctx.from?.id && message.date) {
+                    const text = typeof message.caption === 'string' ? message.caption
+                        : typeof message.text === 'string' ? message.text : ''
+                    TelegramMessageMapService.getInstance().recordBotMessage({
+                        chatId: Number(ctx.chat.id),
+                        fromId: String(ctx.from.id),
+                        date: Number(message.date),
+                        text,
+                        botMsgId: Number(message.message_id),
+                    })
+                }
             }
             return next()
         })

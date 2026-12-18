@@ -28,6 +28,18 @@ export class MessageService {
         return await this.repository.getByBotMsgId(chatId, tgBotMsgId, threadId)
     }
 
+    async getAllByBotMsgId(tgBotMsgId: number) {
+        return await this.repository.getAllByBotMsgId(tgBotMsgId)
+    }
+
+    async getAllByUserMsgId(tgUserMsgId: number) {
+        return await this.repository.getAllByUserMsgId(tgUserMsgId)
+    }
+
+    async setTelegramUserMsgId(chatId: number, tgBotMsgId: number, tgUserMsgId: number) {
+        return await this.repository.setTelegramUserMsgId(chatId, tgBotMsgId, tgUserMsgId)
+    }
+
     async getByFhMsgId(fhMsgId: string) {
         return await this.repository.getByFhMsgId(fhMsgId)
     }

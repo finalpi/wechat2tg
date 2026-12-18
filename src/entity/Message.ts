@@ -45,6 +45,13 @@ export class Message {
     })
     tgBotMsgId: number
 
+    // Basic groups use different message IDs for Bot API and user MTProto sessions.
+    @Column({
+        default: 0,
+        nullable: true
+    })
+    tgUserMsgId: number
+
     // 消息类型 0:文本消息，1:文件消息
     @Column({
         default: 0,
