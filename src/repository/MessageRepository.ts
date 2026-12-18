@@ -36,6 +36,26 @@ export class MessageRepository {
         })
     }
 
+    async getAllByBotMsgId(tgBotMsgId: number) {
+        // Telegram's UpdateDeleteMessages omits the peer for private chats and
+        // basic groups, so callers must resolve candidates by message ID alone.
+        return await this.repository.find({
+            where: {tgBotMsgId},
+            order: {id: 'DESC'}
+        })
+    }
+
+    async getAllByUserMsgId(tgUserMsgId: number) {
+        return await this.repository.find({
+            where: {tgUserMsgId},
+            order: {id: 'DESC'}
+        })
+    }
+
+    async setTelegramUserMsgId(chatId: number, tgBotMsgId: number, tgUserMsgId: number) {
+        await this.repository.update({chatId, tgBotMsgId}, {tgUserMsgId})
+    }
+
     async getByFhMsgId(getByFhMsgId: string) {
         return await this.repository.findOneBy({
             fhMsgId: getByFhMsgId
