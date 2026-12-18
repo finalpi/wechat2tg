@@ -520,7 +520,7 @@ export class WeChatClient extends AbstractClient {
                         file = new WeVideo({
                             thumbBase64: await fbt.toBase64(), // 视频封面
                             videoBase64: videoBuffer.toString('base64'), // 视频文件url
-                            videoDuration: message.file.duration || 9, // 视频时长单位秒 似乎随便传个值就行
+                            videoDuration: Math.max(1, Math.round(Number(message.file.duration) || 9)), // 视频时长单位秒 似乎随便传个值就行
                         })
                         videoFileFallback = FileBox.fromBuffer(videoBuffer, message.file.fileName)
                     } finally {
