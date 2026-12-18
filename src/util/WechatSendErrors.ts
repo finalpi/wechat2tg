@@ -14,4 +14,6 @@ export function isWechatOversizedVideoError(error: any): boolean {
     return OVERSIZED_VIDEO_PATTERN.test(String(error?.message || error || ''))
 }
 
-export const WECHAT_TRANSPORT_RETRY_DELAYS_MS = [2000, 5000] as const
+// sgshort media uploads are flaky for multi-megabyte videos: EOF / closed
+// connections are common, so keep retrying with exponential backoff.
+export const WECHAT_TRANSPORT_RETRY_DELAYS_MS = [2000, 5000, 15000, 30000, 60000] as const

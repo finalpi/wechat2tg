@@ -29,5 +29,5 @@ test('ret=-104 oversized video rejection is recognized separately from transport
 test('generic WebUI timeout is not automatically retried as a transport upload failure', () => {
   assert.equal(isWechatNetworkError(new Error('timeout')), false)
   assert.equal(isWechatNetworkError({ message: 'offline' }), false)
-  assert.deepEqual([...WECHAT_TRANSPORT_RETRY_DELAYS_MS], [2000, 5000])
+  assert.deepEqual([...WECHAT_TRANSPORT_RETRY_DELAYS_MS], [2000, 5000, 15000, 30000, 60000])
 })
