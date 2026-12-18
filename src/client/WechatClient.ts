@@ -44,6 +44,8 @@ import {sendWechatLocation} from '../util/WechatLocation'
 import {sendWechatLargeFile, shouldUseWechatLargeFileUpload} from '../util/WechatLargeFile'
 import {tryDownloadWechatTpMedia, type TpMediaKind} from '../util/WechatTpMedia'
 import {extractVideoFrameCover, extractWechatVideoMeta} from '../util/TelegramVideoCover'
+import {fitWechatVideo, WECHAT_VIDEO_SEND_LIMIT} from '../util/WechatVideo'
+import {isWechatNetworkError, isWechatOversizedVideoError, WECHAT_TRANSPORT_RETRY_DELAYS_MS} from '../util/WechatSendErrors'
 import {buildWechatChannelsPreview} from '../util/WechatChannels'
 import {getWechatCallStatus, formatWechatCallStatus} from '../util/WechatCallStatus'
 import {isSameTelegramDestination} from '../util/TelegramTopicUtils'
@@ -147,7 +149,10 @@ export class WeChatClient extends AbstractClient {
 
     private markWechatRejection(error:any){
         const msg = String(error?.message || '')
-        if(error && typeof error === 'object' && (error.code === 'wechatSendRejected' || /(?:发送|上传)(?:文本|图片|文件|引用|语音|视频|表情)(?:消息)?失败[:：]/.test(msg) || (error.response?.status >= 400 && error.response?.status < 500)))error.deliveryRejected = true
+        // A timeout or reset can happen after WeChat accepted the message, so it
+        // is not proof of rejection: keep the result unknown for manual review.
+        const network = isWechatNetworkError(error)
+        if(error && typeof error === 'object' && (error.code === 'wechatSendRejected' || (!network && (/(?:发送|上传)(?:文本|图片|文件|引用|语音|视频|表情)(?:消息)?失败[:：]/.test(msg) || (error.response?.status >= 400 && error.response?.status < 500)))))error.deliveryRejected = true
         if (/用户可能退出|已退出登录|未找到登录信息|登录上下文不存在|登录.*(?:失效|过期)/.test(msg)) {
             this.hasLogin = false
             this.loginReady = undefined
@@ -373,7 +378,28 @@ export class WeChatClient extends AbstractClient {
         }
     }
 
+    private mediaSendChains?:Map<string,Promise<unknown>>
+
+    /** Serialize media sends per conversation: concurrent videos multiply peak memory on small hosts. */
+    private serializeMediaSend<T>(key:string,task:()=>Promise<T>):Promise<T> {
+        const chains = this.mediaSendChains || (this.mediaSendChains = new Map())
+        const previous = chains.get(key) || Promise.resolve()
+        const run = previous.then(task, task)
+        const tail = run.then(()=>undefined,()=>undefined)
+        chains.set(key, tail)
+        void tail.then(()=>{if(chains.get(key) === tail)chains.delete(key)})
+        return run
+    }
+
     async sendMessage(message: BaseMessage): Promise<boolean> {
+        if(message.type === 1 && message.file){
+            const key = String(message.conversationWxId || message.wxId || message.chatId || '')
+            return this.serializeMediaSend(key, () => this.deliverMessage(message))
+        }
+        return this.deliverMessage(message)
+    }
+
+    private async deliverMessage(message: BaseMessage): Promise<boolean> {
         let context:{entry:TelegramOutboxEntry|null;journal?:TelegramOutbox;binding:BindGroup;legacy?:Message},attempted = false,release = ()=>undefined
         try {
             const binding = await this.bindGroupService.resolveTelegram(message.chatId, message.threadId)
@@ -412,12 +438,18 @@ export class WeChatClient extends AbstractClient {
             }
             if(!message.file)throw new Error('attachmentMissing')
             let file
+            let videoFileFallback: FileBox | undefined
+            let videoTransportRetry = false
+            let videoUploadBytes = 0
+            let videoProgressStage = '正在发送视频到微信'
             const name = message.file.fileName
-            const wireType = name.endsWith('.mp4') ? 43 : name.startsWith('语音') && name.endsWith('mp3') ? 34 : name.endsWith('.gif') ? 47 : /\.(jpg|jpeg|png|bmp|webp)$/i.test(name) ? 3 : 49
-            const appType = wireType === 49 ? 6 : undefined
+            const videoMessage = name.endsWith('.mp4')
+            let wireType = videoMessage ? 43 : name.startsWith('语音') && name.endsWith('mp3') ? 34 : name.endsWith('.gif') ? 47 : /\.(jpg|jpeg|png|bmp|webp)$/i.test(name) ? 3 : 49
+            let appType = wireType === 49 ? 6 : undefined
             const mediaSenderPrefix = config.TELEGRAM_SENDER_NAME_PREFIX && message.sender && message.sender !== '{me}'
                 ? message.sender.replace(/[/\\:*?"<>|\r\n]+/g, ' ').trim()
                 : ''
+            let pendingSenderLabel = ''
             if(mediaSenderPrefix){
                 if(wireType === 49){
                     const filePrefix = `${mediaSenderPrefix} - `
@@ -426,13 +458,9 @@ export class WeChatClient extends AbstractClient {
                     }
                 }else if(!(context as any).senderLabelSent){
                     const captionText = String(message.content ?? '').trim()
-                    if(!captionText || captionText === message.file.fileName){
-                        (context as any).senderLabelSent = true
-                        try{
-                            const prefixDestination = binding.type === 0 ? await this.client.Contact.find({id:binding.wxId}) : await this.client.Room.find({id:binding.wxId})
-                            await prefixDestination?.say(`${mediaSenderPrefix}:`)
-                        }catch{ /* labeling must not block the media send */ }
-                    }
+                    // Send the label only after the media succeeds; otherwise a
+                    // failed video leaves a bare "Name:" bubble in WeChat.
+                    if(!captionText || captionText === message.file.fileName) pendingSenderLabel = mediaSenderPrefix
                 }
             }
             const declaredBytes = message.file.fileSize ?? message.file.file?.length ?? 0
@@ -455,26 +483,54 @@ export class WeChatClient extends AbstractClient {
                 : message.file.filePath
                     ? await fs.promises.readFile(message.file.filePath)
                     : message.file.file
-            if (message.file.fileName.endsWith('.mp4')) {
-                message.file.fileName = new Date().getTime() + 'video.mp4'
-                FileUtils.saveFile(fileBuffer, message.file.fileName)
-                this.logger.info(`开始处理视频文件: tgMsgId=${message.id}, fileName=${message.file.fileName}, size=${this.formatBytes(fileBuffer.length)}`)
-                // 提取视频封面
-                const ffmpegUtil = new ConverterHelper()
-                const videoPath = `save-files/_temp/${message.file.fileName}`
-                const thumbPath = `save-files/_temp/${message.file.fileName}.jpg`
-                try {
-                    await ffmpegUtil.extractThumbnail(videoPath, thumbPath)
-                    const fbv = FileBox.fromBuffer(fileBuffer, message.file.fileName)
-                    const fbt = FileBox.fromFile(thumbPath, message.file.fileName + '.jpg')
-                    file = new WeVideo({
-                        thumbBase64: await fbt.toBase64(), // 视频封面
-                        videoBase64: await fbv.toBase64(), // 视频文件url
-                        videoDuration: message.file.duration || 9, // 视频时长单位秒 似乎随便传个值就行
+            if (videoMessage) {
+                const reportProgress = message.file.onTransferProgress
+                const compressionLabel = `正在压缩视频（${this.formatBytes(fileBuffer.length)}）…`
+                reportProgress?.({phase: 'wx-compress-0', stageLabel: compressionLabel, percent: 0})
+                const fitted = await fitWechatVideo(fileBuffer, WECHAT_VIDEO_SEND_LIMIT, line => this.logger.info(line), (percent, attempt) => {
+                    reportProgress?.({
+                        phase: `wx-compress-${attempt}`,
+                        stageLabel: attempt === 0 ? compressionLabel : `正在压缩视频（${this.formatBytes(fileBuffer.length)}，第 ${attempt + 1} 次尝试）…`,
+                        percent,
                     })
-                } finally {
-                    await fs.promises.unlink(thumbPath).catch(() => undefined)
+                })
+                const videoBuffer = fitted.buffer
+                videoUploadBytes = videoBuffer.length
+                if (fitted.compressed) this.logger.info(`视频已压缩以适配微信: tgMsgId=${message.id}, ${this.formatBytes(fileBuffer.length)} -> ${this.formatBytes(videoBuffer.length)}`)
+                message.file.fileName = new Date().getTime() + 'video.mp4'
+                videoTransportRetry = true
+                if (fitted.overLimit) {
+                    // WeChat rejects video messages this large (ret=-104): deliver the bytes as a file instead.
+                    this.logger.warn(`视频压缩后仍超过微信视频上限，改为文件发送: tgMsgId=${message.id}, size=${this.formatBytes(videoBuffer.length)}`)
+                    file = FileBox.fromBuffer(videoBuffer, message.file.fileName)
+                    wireType = 49
+                    appType = 6
+                    videoProgressStage = '正在发送文件到微信'
+                } else {
+                    videoProgressStage = '正在发送视频到微信'
+                    FileUtils.saveFile(videoBuffer, message.file.fileName)
+                    this.logger.info(`开始处理视频文件: tgMsgId=${message.id}, fileName=${message.file.fileName}, size=${this.formatBytes(videoBuffer.length)}`)
+                    // 提取视频封面
+                    const ffmpegUtil = new ConverterHelper()
+                    const videoPath = `save-files/_temp/${message.file.fileName}`
+                    const thumbPath = `save-files/_temp/${message.file.fileName}.jpg`
+                    try {
+                        await ffmpegUtil.extractThumbnail(videoPath, thumbPath)
+                        const fbt = FileBox.fromFile(thumbPath, message.file.fileName + '.jpg')
+                        file = new WeVideo({
+                            thumbBase64: await fbt.toBase64(), // 视频封面
+                            videoBase64: videoBuffer.toString('base64'), // 视频文件url
+                            videoDuration: message.file.duration || 9, // 视频时长单位秒 似乎随便传个值就行
+                        })
+                        videoFileFallback = FileBox.fromBuffer(videoBuffer, message.file.fileName)
+                    } finally {
+                        await fs.promises.unlink(thumbPath).catch(() => undefined)
+                    }
                 }
+                reportProgress?.({
+                    phase: 'wx-upload',
+                    stageLabel: `${videoProgressStage}（${this.formatBytes(videoUploadBytes)}）…`,
+                })
             } else if(message.file.fileName.startsWith('语音') && message.file.fileName.endsWith('mp3')){
                 const fbv = FileBox.fromBuffer(fileBuffer, message.file.fileName)
                 file = new Voice({
@@ -494,9 +550,56 @@ export class WeChatClient extends AbstractClient {
             if(!destination)throw new Error('recipientMissing')
             if(journal)release = await this.recordTelegramJournal(()=>journal.attempt(entry,{wireType,appType}),()=>undefined)
             attempted = true
-            const result = wireType === 49 ? await withNativeWechatReceipt(()=>destination.say(file)) : await destination.say(file)
+            const sendWithTransportRetry = async (payload: any, retryable: boolean, label: string): Promise<any> => {
+                for (let attempt = 0; ; attempt++) {
+                    try {
+                        const deliver = () => wireType === 49 ? withNativeWechatReceipt(() => destination.say(payload)) : destination.say(payload)
+                        return await deliver()
+                    } catch (error: any) {
+                        if (!retryable || attempt >= WECHAT_TRANSPORT_RETRY_DELAYS_MS.length || !isWechatNetworkError(error)) throw error
+                        const delay = WECHAT_TRANSPORT_RETRY_DELAYS_MS[attempt]
+                        videoProgressStage = `${label}重试中`
+                        message.file?.onTransferProgress?.({phase: 'wx-upload', stageLabel: `${label}网络中断，${delay / 1000} 秒后重试 (${attempt + 1}/${WECHAT_TRANSPORT_RETRY_DELAYS_MS.length})…`})
+                        this.logger.warn(`${label}遇到网络中断，${delay / 1000} 秒后重试 (${attempt + 1}/${WECHAT_TRANSPORT_RETRY_DELAYS_MS.length}): tgMsgId=${message.id}, fileName=${message.file.fileName}, error=${error?.message || error}`)
+                        await new Promise(resolve => setTimeout(resolve, delay))
+                    }
+                }
+            }
+            let videoProgressTimer: NodeJS.Timeout | undefined
+            if (videoTransportRetry && message.file.onTransferProgress) {
+                const startedAt = Date.now()
+                videoProgressTimer = setInterval(() => {
+                    message.file?.onTransferProgress?.({
+                        phase: 'wx-upload',
+                        stageLabel: `${videoProgressStage}（${this.formatBytes(videoUploadBytes)}，已用时 ${Math.floor((Date.now() - startedAt) / 1000)} 秒）…`,
+                    })
+                }, 6500)
+                videoProgressTimer.unref?.()
+            }
+            let result: any
+            try {
+                try{
+                    result = await sendWithTransportRetry(file, videoTransportRetry, '视频发送')
+                }catch(error:any){
+                    // WeChat rejects oversized video messages with ret=-104; deliver the same bytes as a file.
+                    if(!videoFileFallback || !isWechatOversizedVideoError(error))throw error
+                    this.logger.warn(`微信拒绝视频消息 (ret=-104)，改用文件发送: tgMsgId=${message.id}, fileName=${message.file.fileName}`)
+                    wireType = 49
+                    appType = 6
+                    videoProgressStage = '正在改为文件发送到微信'
+                    message.file?.onTransferProgress?.({phase: 'wx-upload', stageLabel: `${videoProgressStage}（${this.formatBytes(videoUploadBytes)}）…`})
+                    result = await sendWithTransportRetry(videoFileFallback, true, '视频文件回退发送')
+                    videoFileFallback = undefined
+                }
+            } finally {
+                if (videoProgressTimer) clearInterval(videoProgressTimer)
+            }
             if(journal)await this.recordTelegramJournal(()=>journal.complete(entry,result,{wireType,appType}),undefined)
             await this.saveTelegramWechatReceipt(context,message,result,({3:'image',34:'voice',43:'video',47:'emoji',49:'file'})[wireType])
+            if(pendingSenderLabel){
+                (context as any).senderLabelSent = true
+                try{await destination.say(`${pendingSenderLabel}:`)}catch{ /* labeling must not fail the delivered media */ }
+            }
             return true
         }catch(error){
             const rejection = this.markWechatRejection(error)

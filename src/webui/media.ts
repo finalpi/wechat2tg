@@ -7,6 +7,7 @@ import {FileBox} from 'file-box'
 import {Emoji, Voice, WeVideo} from 'wx2tg-puppet'
 import {WebMessageStore} from './message-store'
 import {mp4Duration} from '../util/Mp4Duration'
+import {fitWechatVideo, WECHAT_VIDEO_SEND_LIMIT} from '../util/WechatVideo'
 
 export const MAX_MEDIA_BYTES = 50 * 1024 * 1024
 export const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
@@ -84,7 +85,7 @@ export class WebMediaStore {
         const file = stored.path
         const maxSourceBytes = ['voice', 'audio'].includes(media.kind) ? MAX_DOWNLOAD_BYTES : MAX_MEDIA_BYTES
         if (stored.size > maxSourceBytes) throw error('mediaTooLarge', 413)
-        let buffer:Buffer = await fs.promises.readFile(file),name = media.name,duration = 0,payload: any
+        let buffer:Buffer = await fs.promises.readFile(file),name = media.name,duration = 0,payload: any,videoFallbackFile = false
         const temporary = path.resolve(this.directory,`${randomUUID()}.mp3`),thumbnail = path.resolve(this.directory,`${randomUUID()}.jpg`)
         const ffmpegBin = (typeof process !== 'undefined' && process.env?.FFMPEG_PATH) || 'ffmpeg'
         const probeDuration = (target:string) => new Promise<number>((resolve,reject)=>execFile(ffmpegBin,['-hide_banner','-i',target],{timeout:15000,maxBuffer:1024 * 1024},(e,_out,errOut)=>{
@@ -110,7 +111,13 @@ export class WebMediaStore {
             else if(media.kind === 'video') {
                 await ffmpeg(['-i',file,'-frames:v','1','-vf','scale=320:-2',thumbnail])
                 duration = mp4Duration(buffer) ?? await probeDuration(file)
-                payload = new WeVideo({videoBase64:buffer.toString('base64'),thumbBase64:(await fs.promises.readFile(thumbnail)).toString('base64'),videoDuration:Math.ceil(duration)})
+                const fitted = await fitWechatVideo(buffer).catch(() => undefined)
+                if(fitted?.compressed) buffer = fitted.buffer
+                videoFallbackFile = fitted ? fitted.overLimit : buffer.length > WECHAT_VIDEO_SEND_LIMIT
+                // WeChat rejects oversized video messages (ret=-104); fall back to a file bubble.
+                payload = videoFallbackFile
+                    ? FileBox.fromBuffer(buffer, name)
+                    : new WeVideo({videoBase64:buffer.toString('base64'),thumbBase64:(await fs.promises.readFile(thumbnail)).toString('base64'),videoDuration:Math.ceil(duration)})
             } else if(media.kind === 'voice' || media.kind === 'audio') {
                 await ffmpeg(['-i',file,'-vn','-ac','1','-ar','24000','-f','mp3',temporary])
                 buffer = await fs.promises.readFile(temporary);name = path.parse(name).name + '.mp3'
@@ -118,7 +125,7 @@ export class WebMediaStore {
                 payload = media.kind === 'voice' ? new Voice({voiceBase64:buffer.toString('base64'),voiceDuration:Math.ceil(duration * 1000),type:2}) : FileBox.fromBuffer(buffer,name)
             } else payload = FileBox.fromBuffer(buffer,name)
             if(buffer.length > MAX_MEDIA_BYTES)throw error('mediaTooLarge',413)
-            return {payload,buffer,name,duration,sendType:({image:'photo',emoji:'animation',video:'video',voice:'voice',audio:'audio',file:'document'} as const)[media.kind]}
+            return {payload,buffer,name,duration,sendType:({image:'photo',emoji:'animation',video:videoFallbackFile ? 'document' : 'video',voice:'voice',audio:'audio',file:'document'} as const)[media.kind]}
         } finally {await Promise.all([temporary,thumbnail].map(f=>fs.promises.unlink(f).catch(()=>undefined)))}
     }
 }
