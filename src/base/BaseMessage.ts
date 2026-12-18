@@ -38,6 +38,7 @@ export default interface BaseMessage {
         supportsStreaming?: boolean,
         cleanupAfterSend?: boolean,
         onUploadProgress?: (uploaded: number, total: number) => void,
+        onTransferProgress?: (progress: {phase?: string, stageLabel: string, percent?: number, transferredBytes?: number, totalBytes?: number}) => void,
     },
     // 名片微信id
     businessCardId?: string,

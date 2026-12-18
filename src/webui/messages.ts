@@ -27,6 +27,8 @@ import {quoteReplyText} from './quote-reply'
 import {readLinkDetails,linkArticles,publicLinkDetails,articleText} from './articles'
 import {loadArticleCover} from '../util/ArticleCover'
 import {downloadWechatMedia} from '../util/WechatFileDownload'
+import {FileBox} from 'file-box'
+import {isWechatNetworkError, isWechatOversizedVideoError, WECHAT_TRANSPORT_RETRY_DELAYS_MS} from '../util/WechatSendErrors'
 import {setWechatFileNotice} from '../util/WechatFileNotice'
 import {OfficialAccountTopic} from '../entity/OfficialAccountTopic'
 import {ChatTopic} from '../entity/ChatTopic'
@@ -803,18 +805,50 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                     const prepared = file ? await media.prepare(file) : null
                     const payload = prepared?.payload || body
                     release = store.beginSend(wxId)
-                    let timer: NodeJS.Timeout
                     attempted = true
-                    const result: any = await Promise.race([
-                        quote ? sendQuote(wxId,(client() as any)?.wxInfo?.wxid || '',quote) : mention ? mentionService.send(wxId,mention.text,mention.at) : target.kind === 'group' ? destination.say(payload, null) : destination.say(payload),
-                        new Promise((_, reject) => {timer = setTimeout(() => reject(new Error('timeout')), 180000)}),
-                    ]).finally(() => clearTimeout(timer))
+                    const deliverOnce = async (sendPayload: any): Promise<any> => {
+                        let timer: NodeJS.Timeout
+                        try {
+                            return await Promise.race([
+                                quote ? sendQuote(wxId,(client() as any)?.wxInfo?.wxid || '',quote) : mention ? mentionService.send(wxId,mention.text,mention.at) : target.kind === 'group' ? destination.say(sendPayload, null) : destination.say(sendPayload),
+                                new Promise((_, reject) => {timer = setTimeout(() => reject(new Error('timeout')), 180000)}),
+                            ])
+                        } finally {clearTimeout(timer)}
+                    }
+                    const deliverWithRetry = async (sendPayload: any, retryable: boolean): Promise<any> => {
+                        for (let attempt = 0; ; attempt++) {
+                            try {
+                                return await deliverOnce(sendPayload)
+                            } catch (error: any) {
+                                if (!retryable || attempt >= WECHAT_TRANSPORT_RETRY_DELAYS_MS.length || !isWechatNetworkError(error)) throw error
+                                const delay = WECHAT_TRANSPORT_RETRY_DELAYS_MS[attempt]
+                                console.warn(`WebUI 视频上传网络中断，${delay / 1000} 秒后重试 (${attempt + 1}/${WECHAT_TRANSPORT_RETRY_DELAYS_MS.length})`)
+                                await new Promise(resolve => setTimeout(resolve, delay))
+                            }
+                        }
+                    }
+                    let result: any,usedFileFallback = false
+                    try {
+                        result = await deliverWithRetry(payload, prepared?.sendType === 'video')
+                    } catch (error: any) {
+                        // WeChat rejects oversized video messages with ret=-104; deliver the bytes as a file instead.
+                        if (prepared?.sendType !== 'video' || !isWechatOversizedVideoError(error)) throw error
+                        usedFileFallback = true
+                        console.warn('WebUI 微信拒绝视频消息 (ret=-104)，改用文件发送')
+                        result = await deliverWithRetry(FileBox.fromBuffer(prepared.buffer, prepared.name), true)
+                    }
                     const candidate = result?.newMsgId || result?.msgId
                     const remoteId = candidate && !['undefined','null','0'].includes(String(candidate)) ? String(candidate) : null
                     if(remoteId){
                         const current = await store.byRequest(requestId),source = current.source ? JSON.parse(current.source) : {}
-                        let wireType = quote ? 49 : ({image:3,emoji:47,video:43,voice:34,audio:49,file:49}[file?.kind] || 1)
-                        if(file?.kind === 'file' && /\.(jpg|jpeg|png|gif|bmp|webp)$/i.test(prepared.name))wireType = 3
+                        const sendType = prepared?.sendType
+                        let wireType = 49
+                        if (!quote && !usedFileFallback) {
+                            wireType = sendType
+                                ? (({photo:3,animation:47,video:43,voice:34,audio:49,document:49} as Record<string,number>)[sendType] || 1)
+                                : (({image:3,emoji:47,video:43,voice:34,audio:49,file:49} as Record<string,number>)[file?.kind || ''] || 1)
+                            if (sendType === 'document' && /\.(jpg|jpeg|png|gif|bmp|webp)$/i.test(prepared?.name || '')) wireType = 3
+                        }
                         await store.run('UPDATE inbox SET source=? WHERE requestId=?',[JSON.stringify({...source,MsgType:source.MsgType || wireType,...(wireType === 49 ? {AppType:quote ? 57 : 6} : {}),ClientMsgId:String(result.msgId || ''),MsgId:String(result.msgId || ''),CreateTime:Number(result.createTime) || current.timestamp}),requestId])
                     }
                     if (remoteId) {
@@ -828,7 +862,9 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
                         void mirror()
                     }
                 } catch(error) {
-                    // Timeout and network errors can occur after delivery. Never retry automatically.
+                    // The 180s client timer can fire while the server is still sending; do not
+                    // retry that case. Only explicit server-returned video upload transport
+                    // errors are retried above.
                     await store.run('UPDATE inbox SET status=? WHERE requestId=?',[error?.code === 'wechatSendRejected' ? 'failed' : attempted ? 'unknown' : 'failed',requestId]).catch(()=>undefined)
                     if(error?.code === 'wechatSendRejected'){
                         try{

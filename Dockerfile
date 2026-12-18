@@ -30,6 +30,7 @@ RUN apk add --no-cache \
     lame-dev \
     libvpx-dev \
     opus-dev \
+    x264-dev \
     zlib-dev \
  && if [ "$(uname -m)" = "x86_64" ]; then apk add --no-cache nasm; fi
 WORKDIR /ffmpeg
@@ -48,6 +49,7 @@ RUN curl -fsSL https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz | tar -xJ --strip
     --enable-libmp3lame \
     --enable-libvpx \
     --enable-libopus \
+    --enable-libx264 \
     --enable-avdevice \
     --enable-swscale \
     --enable-swresample \
@@ -57,7 +59,7 @@ RUN curl -fsSL https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz | tar -xJ --strip
     --enable-demuxer=mov,matroska,ogg,mp3,wav,pcm_s16le,gif,image_webp_pipe,image2,image_png_pipe,image_jpeg_pipe,aac,flac,amr \
     --enable-muxer=mp3,ogg,opus,wav,pcm_s16le,gif,webm,matroska,mp4,image2,mjpeg,null \
     --enable-decoder=h264,hevc,mpeg4,vp8,vp9,libvpx_vp8,libvpx_vp9,gif,webp,png,mjpeg,bmp,rawvideo,mp3,mp3float,aac,opus,libopus,vorbis,flac,pcm_s16le,pcm_s16be,pcm_u8,pcm_f32le,amrnb,amrwb \
-    --enable-encoder=libvpx_vp9,gif,png,mjpeg,rawvideo,libmp3lame,aac,libopus,opus,pcm_s16le \
+    --enable-encoder=libvpx_vp9,gif,png,mjpeg,rawvideo,libmp3lame,aac,libopus,opus,pcm_s16le,libx264 \
     --enable-parser=h264,hevc,vp8,vp9,aac,mpegaudio,opus,vorbis,gif,webp,png,mjpeg \
     --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc \
     --enable-filter=scale,fps,pad,setsar,format,aformat,aresample,anull,null,trim,atrim,setpts,asetpts,palettegen,paletteuse,split,sine,testsrc,copy,acopy,crop,transpose,hflip,vflip \
@@ -110,7 +112,8 @@ RUN apk add --no-cache \
     libgcc \
     lame-libs \
     libvpx \
-    opus
+    opus \
+    x264-libs
 ENV NODE_ENV=production \
     MALLOC_ARENA_MAX=2 \
     NODE_OPTIONS=--max-old-space-size=256

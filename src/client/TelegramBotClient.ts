@@ -2902,11 +2902,17 @@ export class TelegramBotClient extends AbstractClient {
                 downloadPromise.then(downloaded => {
                     if (downloaded && downloaded.size > 0) {
                         this.logger.info(`Telegram 大文件流式下载完成，准备发送到微信: messageId=${ctx.message.message_id}, fileName=${fileName}, size=${this.formatBytes(downloaded.size)}, path=${downloaded.filePath}`)
-                        progress.update('wx-upload', 0, buildTransferProgressText({
-                            stageLabel: '正在发送到微信…',
-                            percent: 0,
-                            transferredBytes: 0,
-                            totalBytes: downloaded.size,
+                        const reportTransferProgress = (update: {phase?: string, stageLabel: string, percent?: number, transferredBytes?: number, totalBytes?: number}) => {
+                            progress.update(update.phase || 'wx-upload', update.percent, buildTransferProgressText({
+                                stageLabel: update.stageLabel,
+                                percent: update.percent,
+                                transferredBytes: update.transferredBytes,
+                                totalBytes: update.totalBytes,
+                                fileName,
+                            }))
+                        }
+                        progress.update('wx-upload', undefined, buildTransferProgressText({
+                            stageLabel: '正在准备发送到微信…',
                             fileName,
                         }))
                         baseMessage.content = fileName
@@ -2918,14 +2924,15 @@ export class TelegramBotClient extends AbstractClient {
                             onUploadProgress: (uploaded, total) => {
                                 const effectiveTotal = total || downloaded.size
                                 const pct = effectiveTotal > 0 ? Math.min(95, Math.round((uploaded / effectiveTotal) * 85)) : 0
-                                progress.update('wx-upload', pct, buildTransferProgressText({
+                                reportTransferProgress({
+                                    phase: 'wx-upload',
                                     stageLabel: uploaded >= effectiveTotal ? '正在提交微信服务器…' : '正在发送到微信…',
                                     percent: pct,
                                     transferredBytes: uploaded,
                                     totalBytes: effectiveTotal,
-                                    fileName,
-                                }))
+                                })
                             },
+                            onTransferProgress: reportTransferProgress,
                         }
                         TelegramBotClient.getSpyClient('wxClient').sendMessage(baseMessage)
                             .then(async success => {
