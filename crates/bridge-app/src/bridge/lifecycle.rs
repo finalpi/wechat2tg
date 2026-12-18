@@ -90,34 +90,7 @@ impl Bridge {
                     device_name = %session.device_name,
                     "WeChat session restored with preserved device identity"
                 );
-                let owner = self.owner_id();
-                if self.is_telegram_ready() && owner != 0 {
-                    let en = self
-                        .runtime_cfg
-                        .read()
-                        .await
-                        .language
-                        .starts_with("en");
-                    let online_html = if en {
-                        "🟢 <b>Service reconnected</b> · WeChat &amp; Telegram online"
-                    } else {
-                        "🟢 <b>服务已重新上线</b> · 微信与 Telegram 已恢复连接"
-                    };
-                    let compat = self.compatible_display(owner).await
-                        || !self.cfg.rich_messages_enabled;
-                    let _ = self
-                        .tg
-                        .deliver_rich_card_ref(
-                            owner,
-                            online_html,
-                            None,
-                            None,
-                            None,
-                            &SendOptions::default(),
-                            compat,
-                        )
-                        .await;
-                }
+                self.notify_startup_online_once().await;
                 // Always sync WeChat contacts/rooms/members (`sync_wechat` only gates TG group metadata updates, `v6` parity).
                 self.spawn_background_directory_sync(session.wxid);
                 return Ok(());
@@ -135,6 +108,48 @@ impl Bridge {
                 .await;
         }
         Ok(())
+    }
+
+    /// Sends the `🟢 服务已重新上线` notice to the Telegram owner once both WeChat and
+    /// Telegram are online after startup (regardless of which side connected first).
+    pub(crate) async fn notify_startup_online_once(&self) {
+        let owner = self.owner_id();
+        if !self.is_telegram_ready() || owner == 0 || self.active_wxid().await.is_none() {
+            return;
+        }
+        if self
+            .startup_online_notified
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let en = self
+            .runtime_cfg
+            .read()
+            .await
+            .language
+            .starts_with("en");
+        let online_html = if en {
+            "🟢 <b>Service reconnected</b> · WeChat &amp; Telegram online"
+        } else {
+            "🟢 <b>服务已重新上线</b> · 微信与 Telegram 已恢复连接"
+        };
+        let compat = self.compatible_display(owner).await || !self.cfg.rich_messages_enabled;
+        if let Err(err) = self
+            .tg
+            .deliver_rich_card_ref(
+                owner,
+                online_html,
+                None,
+                None,
+                None,
+                &SendOptions::default(),
+                compat,
+            )
+            .await
+        {
+            warn!(%err, owner, "failed to send startup online notification to Telegram");
+        }
     }
 
     /// Resolves the stable `(DeviceID, DeviceName)` pair strictly matching `wx2tg-puppet`:

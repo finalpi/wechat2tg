@@ -93,6 +93,7 @@ pub struct Bridge {
     pub(crate) sender_streak: TelegramSenderStreak,
     pub(crate) interactions: Arc<Mutex<InteractionStore>>,
     pub(crate) tg_ready: Arc<std::sync::atomic::AtomicBool>,
+    startup_online_notified: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) effective_device_type: Arc<RwLock<String>>,
     pub(crate) webui_qr_auth: Arc<Mutex<WebuiQrAuthState>>,
     owner_id: Arc<std::sync::atomic::AtomicI64>,
@@ -204,6 +205,7 @@ impl Bridge {
             sender_streak: TelegramSenderStreak::default(),
             interactions: Arc::new(Mutex::new(InteractionStore::default())),
             tg_ready: Arc::new(std::sync::atomic::AtomicBool::new(initial_tg_ready)),
+            startup_online_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             effective_device_type: Arc::new(RwLock::new(initial_dt.clone())),
             webui_qr_auth: Arc::new(Mutex::new(WebuiQrAuthState {
                 device_type: initial_dt,
@@ -272,6 +274,7 @@ impl Bridge {
             sender_streak: TelegramSenderStreak::default(),
             interactions: Arc::clone(&self.interactions),
             tg_ready: Arc::clone(&self.tg_ready),
+            startup_online_notified: Arc::clone(&self.startup_online_notified),
             effective_device_type: Arc::clone(&self.effective_device_type),
             webui_qr_auth: Arc::clone(&self.webui_qr_auth),
             owner_id: Arc::clone(&self.owner_id),

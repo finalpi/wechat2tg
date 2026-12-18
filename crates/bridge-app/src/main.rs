@@ -1517,6 +1517,12 @@ async fn run_telegram_runtime(
     webui_state.publish_event(WebUiEvent::StatusChanged {
         wechat_logged_in: wx_online,
     });
+    if wx_online {
+        let online_bridge = Arc::clone(&tg_bridge);
+        tokio::spawn(async move {
+            online_bridge.notify_startup_online_once().await;
+        });
+    }
 
     // Spawn Telegram-specific background tasks.
     let mtp_bridge = Arc::clone(&tg_bridge);
