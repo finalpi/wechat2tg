@@ -356,6 +356,10 @@ impl Bridge {
 
     pub(super) async fn send_claimed(&self, mut item: OutboxItem) {
         let _in_flight = self.track_in_flight_delivery(&item);
+        if !item.dedup_key.starts_with("recall:") {
+            self.unarchive_chat_id_if_needed(item.tg_chat_id, item.tg_topic_id.is_some())
+                .await;
+        }
         let mut outcome = self.deliver_outbox_item(&item).await;
         // If another concurrent item just rebuilt a dead topic/binding, follow the new enabled route once
         // (never rewrite original-route `recall:` items).
@@ -374,6 +378,8 @@ impl Bridge {
             let _ = self
                 .store
                 .update_outbox_destination(item.id, fresh.tg_chat_id, fresh.tg_topic_id)
+                .await;
+            self.unarchive_chat_id_if_needed(item.tg_chat_id, item.tg_topic_id.is_some())
                 .await;
             outcome = self.deliver_outbox_item(&item).await;
         }
@@ -427,10 +433,6 @@ impl Bridge {
                     );
                 }
             }
-        }
-        if outcome.is_ok() && !item.dedup_key.starts_with("recall:") {
-            self.unarchive_chat_id_if_needed(item.tg_chat_id, item.tg_topic_id.is_some())
-                .await;
         }
         if let Err(err) = outcome {
             crate::notify::telegram_delivery_failure(item.attempts.max(1) as u32);

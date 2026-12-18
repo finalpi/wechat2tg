@@ -1,5 +1,54 @@
 use super::*;
 
+type InFlightUnarchiveMap = Arc<std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Notify>>>>;
+
+struct InFlightUnarchiveGuard {
+    map: InFlightUnarchiveMap,
+    chat_id: i64,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InFlightUnarchiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock()
+            && guard
+                .get(&self.chat_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.notify))
+        {
+            guard.remove(&self.chat_id);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+enum UnarchiveSlot {
+    Claimed(InFlightUnarchiveGuard),
+    Wait(tokio::sync::futures::OwnedNotified),
+    NotArchived,
+}
+
+async fn claim_or_wait_unarchive(
+    archived: &Mutex<HashSet<i64>>,
+    in_flight: &InFlightUnarchiveMap,
+    tg_chat_id: i64,
+) -> UnarchiveSlot {
+    let mut archived_guard = archived.lock().await;
+    let mut inflight_guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(notify) = inflight_guard.get(&tg_chat_id) {
+        UnarchiveSlot::Wait(Arc::clone(notify).notified_owned())
+    } else if archived_guard.remove(&tg_chat_id) {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        inflight_guard.insert(tg_chat_id, Arc::clone(&notify));
+        UnarchiveSlot::Claimed(InFlightUnarchiveGuard {
+            map: Arc::clone(in_flight),
+            chat_id: tg_chat_id,
+            notify,
+        })
+    } else {
+        UnarchiveSlot::NotArchived
+    }
+}
+
 impl Bridge {
     /// Authoritative 3-state official-account classifier matching `origin/v6`:
     /// `docs/official-account-classification.md` & `src/service/WechatAccountClassificationService.ts`.
@@ -581,25 +630,40 @@ impl Bridge {
         if !user.is_authorized().await {
             return;
         }
-        let was_archived = self.archived.lock().await.remove(&tg_chat_id);
-        if was_archived {
-            match user.archive_chats(&[tg_chat_id], false).await {
-                Ok(()) => {
-                    let snapshot = self.archived.lock().await.clone();
-                    save_auto_archived_state(&snapshot);
-                    info!(chat_id = tg_chat_id, "auto-unarchived active Telegram chat");
+        let _guard = match claim_or_wait_unarchive(
+            &self.archived,
+            &self.in_flight_unarchives,
+            tg_chat_id,
+        )
+        .await
+        {
+            UnarchiveSlot::Wait(waiter) => {
+                let _ = tokio::time::timeout(Duration::from_secs(10), waiter).await;
+                return;
+            }
+            UnarchiveSlot::NotArchived => return,
+            UnarchiveSlot::Claimed(guard) => guard,
+        };
+        match user.archive_chats(&[tg_chat_id], false).await {
+            Ok(()) => {
+                let snapshot = self.archived.lock().await.clone();
+                save_auto_archived_state(&snapshot);
+                info!(chat_id = tg_chat_id, "auto-unarchived active Telegram chat");
+                // Give Telegram's server-side folder state a brief settle window so the
+                // subsequent Bot API message triggers normal push notifications instead of
+                // racing against the old archived folder (`folder_id = 1`).
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(err) => {
+                if let Some(wait) = crate::commands::parse_flood_wait_secs(&err.to_string()) {
+                    let backoff = (wait as i64).saturating_add(10).max(60);
+                    self.archive_flood_until.store(
+                        Utc::now().timestamp() + backoff,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
-                Err(err) => {
-                    if let Some(wait) = crate::commands::parse_flood_wait_secs(&err.to_string()) {
-                        let backoff = (wait as i64).saturating_add(10).max(60);
-                        self.archive_flood_until.store(
-                            Utc::now().timestamp() + backoff,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                    }
-                    self.archived.lock().await.insert(tg_chat_id);
-                    warn!(chat_id = tg_chat_id, %err, "auto-unarchive failed");
-                }
+                self.archived.lock().await.insert(tg_chat_id);
+                warn!(chat_id = tg_chat_id, %err, "auto-unarchive failed");
             }
         }
     }
@@ -1211,6 +1275,52 @@ impl Bridge {
         }
         uid.to_string()
     }
+}
 
+#[cfg(test)]
+mod unarchive_barrier_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_messages_wait_for_in_flight_unarchive_before_proceeding() {
+        let archived = Mutex::new(HashSet::from([-1001234567890_i64]));
+        let in_flight: InFlightUnarchiveMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+        let guard = match claim_or_wait_unarchive(&archived, &in_flight, -1001234567890).await {
+            UnarchiveSlot::Claimed(g) => g,
+            _ => panic!("first caller should claim the archived chat"),
+        };
+
+        // Second concurrent message must wait rather than race ahead as NotArchived.
+        let waiter = match claim_or_wait_unarchive(&archived, &in_flight, -1001234567890).await {
+            UnarchiveSlot::Wait(w) => w,
+            _ => panic!("second caller must wait for in-flight unarchive"),
+        };
+
+        let waiter_task = tokio::spawn(async move {
+            waiter.await;
+            true
+        });
+
+        // While guard is still held, waiter must not have woken yet.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter_task.is_finished());
+
+        // Dropping the guard removes the entry and wakes all waiting messages.
+        drop(guard);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiter_task)
+                .await
+                .expect("waiter should wake after unarchive completes")
+                .unwrap()
+        );
+        assert!(in_flight.lock().unwrap().is_empty());
+
+        // Subsequent messages see NotArchived with zero wait.
+        assert!(matches!(
+            claim_or_wait_unarchive(&archived, &in_flight, -1001234567890).await,
+            UnarchiveSlot::NotArchived
+        ));
+    }
 }
 
