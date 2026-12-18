@@ -498,17 +498,27 @@ impl Bridge {
                                 ])),
                                 ..Default::default()
                             };
-                            let _ = self
+                            let notice_caption = format!(
+                                "⚠️ <b>大文件上传状态未确认</b>（{}），请核对后再决定是否重试。",
+                                escape_html(file_name)
+                            );
+                            if self
                                 .tg
-                                .send_message(
+                                .send_document(
                                     item.tg_chat_id,
-                                    &format!(
-                                        "⚠️ <b>大文件上传状态未确认</b>（{}），请核对后再决定是否重试。",
-                                        escape_html(file_name)
-                                    ),
+                                    file_name,
+                                    PLACEHOLDER_FILE_BYTES.to_vec(),
+                                    Some(&notice_caption),
                                     &notice_opts,
                                 )
-                                .await;
+                                .await
+                                .is_err()
+                            {
+                                let _ = self
+                                    .tg
+                                    .send_message(item.tg_chat_id, &notice_caption, &notice_opts)
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -590,17 +600,27 @@ impl Bridge {
                                 ])),
                                 ..Default::default()
                             };
-                            let _ = self
+                            let notice_caption = format!(
+                                "⚠️ <b>大文件上传失败</b>（{}），可点击下方按钮重新下载发送。",
+                                escape_html(file_name)
+                            );
+                            if self
                                 .tg
-                                .send_message(
+                                .send_document(
                                     item.tg_chat_id,
-                                    &format!(
-                                        "⚠️ <b>大文件上传失败</b>（{}），可点击下方按钮重新下载发送。",
-                                        escape_html(file_name)
-                                    ),
+                                    file_name,
+                                    PLACEHOLDER_FILE_BYTES.to_vec(),
+                                    Some(&notice_caption),
                                     &notice_opts,
                                 )
-                                .await;
+                                .await
+                                .is_err()
+                            {
+                                let _ = self
+                                    .tg
+                                    .send_message(item.tg_chat_id, &notice_caption, &notice_opts)
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -1661,7 +1681,10 @@ impl Bridge {
                 file_name,
                 data_b64,
                 spool_id,
+                buttons,
             } => {
+                let mut opts = base_opts.clone();
+                opts.reply_markup = outbox_buttons_to_markup(&buttons);
                 let (caption_rendered, overflow_caption) =
                     split_long_caption(render_caption(caption_html));
                 let (bytes, sp_path) =
@@ -1700,7 +1723,7 @@ impl Bridge {
                             &file_name,
                             bytes.clone(),
                             caption_rendered.as_deref(),
-                            &base_opts,
+                            &opts,
                         )
                         .await
                     {
@@ -1717,7 +1740,7 @@ impl Bridge {
                                         item.tg_chat_id,
                                         m.message_id,
                                         &fb,
-                                        &base_opts,
+                                        &opts,
                                         false,
                                     )
                                     .await;
@@ -1740,7 +1763,7 @@ impl Bridge {
                                     &file_name,
                                     bytes,
                                     fb.as_deref(),
-                                    &base_opts,
+                                    &opts,
                                 )
                                 .await?
                         }

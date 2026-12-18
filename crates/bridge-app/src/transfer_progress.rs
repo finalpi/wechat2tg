@@ -294,7 +294,8 @@ enum ProgressTarget {
         send_opts: SendOptions,
     },
     Existing {
-        is_photo_caption: bool,
+        is_media_caption: bool,
+        caption_above_media: bool,
         raw_wechat_content: bool,
     },
 }
@@ -344,12 +345,35 @@ impl TransferProgressTracker {
         }
     }
 
-    /// Creates a tracker that edits an existing message (card text or photo caption) in place.
+    /// Creates a tracker that edits an existing message (card text or photo/video caption) in place.
+    #[allow(dead_code)]
     pub fn new_existing(
         tg: TelegramClient,
         chat_id: i64,
         message_id: i64,
         is_photo_caption: bool,
+        raw_wechat_content: bool,
+        label: &'static str,
+    ) -> Self {
+        Self::new_existing_with_pos(
+            tg,
+            chat_id,
+            message_id,
+            is_photo_caption,
+            is_photo_caption,
+            raw_wechat_content,
+            label,
+        )
+    }
+
+    /// Creates a tracker that edits an existing message caption or text in place,
+    /// allowing callers to disable `show_caption_above_media` for document/voice/audio cards.
+    pub fn new_existing_with_pos(
+        tg: TelegramClient,
+        chat_id: i64,
+        message_id: i64,
+        is_media_caption: bool,
+        caption_above_media: bool,
         raw_wechat_content: bool,
         label: &'static str,
     ) -> Self {
@@ -360,7 +384,8 @@ impl TransferProgressTracker {
                 label,
                 started_at: Instant::now(),
                 target: ProgressTarget::Existing {
-                    is_photo_caption,
+                    is_media_caption,
+                    caption_above_media,
                     raw_wechat_content,
                 },
                 state: Mutex::new(TrackerState {
@@ -425,22 +450,31 @@ impl TransferProgressTracker {
         reply_markup: Option<InlineKeyboardMarkup>,
     ) -> (Option<i64>, Option<u64>) {
         if let Some(mid) = existing_mid {
-            let (is_photo_caption, raw_wechat_content) = match &inner.target {
-                ProgressTarget::Standalone { send_opts } => (false, send_opts.raw_wechat_content),
+            let (is_media_caption, caption_above_media, raw_wechat_content) = match &inner.target {
+                ProgressTarget::Standalone { send_opts } => {
+                    (false, false, send_opts.raw_wechat_content)
+                }
                 ProgressTarget::Existing {
-                    is_photo_caption,
+                    is_media_caption,
+                    caption_above_media,
                     raw_wechat_content,
-                } => (*is_photo_caption, *raw_wechat_content),
+                } => (*is_media_caption, *caption_above_media, *raw_wechat_content),
             };
             let opts = SendOptions {
                 reply_markup,
                 raw_wechat_content,
                 ..Default::default()
             };
-            let res = if is_photo_caption {
+            let res = if is_media_caption {
                 inner
                     .tg
-                    .edit_message_caption(inner.chat_id, mid, html_text, &opts)
+                    .edit_message_caption_with_pos(
+                        inner.chat_id,
+                        mid,
+                        html_text,
+                        &opts,
+                        caption_above_media,
+                    )
                     .await
             } else {
                 inner

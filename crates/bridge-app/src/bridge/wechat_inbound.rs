@@ -1379,18 +1379,17 @@ impl Bridge {
                             );
                             format!("wmr:{tok}")
                         };
-                        TelegramDeliveryPayload::HtmlText {
-                            html: with_prefix("[图片]\n下载失败，可点击下方按钮重试。"),
-                            buttons: vec![vec![OutboxButton {
+                        placeholder_document_payload(
+                            format!("{}.jpg", msg.new_msg_id),
+                            with_prefix("[图片]\n下载失败，可点击下方按钮重试。"),
+                            vec![vec![OutboxButton {
                                 text: "🔄 重试下载".into(),
                                 callback_data: Some(cb_key),
                                 url: None,
                                 copy_text: None,
                                 style: Some("primary".into()),
                             }]],
-                            enable_link_preview: false,
-                            raw_wechat_content: false,
-                        }
+                        )
                     }
                     Ok(_) => TelegramDeliveryPayload::HtmlText {
                         html: with_prefix("[图片]"),
@@ -1489,15 +1488,14 @@ impl Bridge {
                                     copy_text: None,
                                     style: Some("primary".into()),
                                 }]);
-                                TelegramDeliveryPayload::HtmlText {
-                                    html: with_prefix(&format!(
+                                placeholder_document_payload(
+                                    format!("{}.ogg", msg.new_msg_id),
+                                    with_prefix(&format!(
                                         "[语音] {}\"\n下载失败，可点击下方按钮重试。",
                                         (*duration_ms / 1000).max(1)
                                     )),
-                                    buttons: btns,
-                                    enable_link_preview: false,
-                                    raw_wechat_content: false,
-                                }
+                                    btns,
+                                )
                             }
                         }
                     }
@@ -1524,15 +1522,14 @@ impl Bridge {
                             copy_text: None,
                             style: Some("primary".into()),
                         }]);
-                        TelegramDeliveryPayload::HtmlText {
-                            html: with_prefix(&format!(
+                        placeholder_document_payload(
+                            format!("{}.ogg", msg.new_msg_id),
+                            with_prefix(&format!(
                                 "[语音] {}\"\n下载失败，可点击下方按钮重试。",
                                 (*duration_ms / 1000).max(1)
                             )),
-                            buttons: btns,
-                            enable_link_preview: false,
-                            raw_wechat_content: false,
-                        }
+                            btns,
+                        )
                     }
                 }
             }
@@ -1659,17 +1656,35 @@ impl Bridge {
                             );
                             format!("wmr:{tok}")
                         };
-                        TelegramDeliveryPayload::HtmlText {
-                            html: with_prefix(&format!("[视频] {duration_sec}s\n下载失败，可点击下方按钮重试。")),
-                            buttons: vec![vec![OutboxButton {
-                                text: "🔄 重试下载".into(),
-                                callback_data: Some(cb_key),
-                                url: None,
-                                copy_text: None,
-                                style: Some("primary".into()),
-                            }]],
-                            enable_link_preview: false,
-                            raw_wechat_content: false,
+                        let retry_buttons = vec![vec![OutboxButton {
+                            text: "🔄 重试下载".into(),
+                            callback_data: Some(cb_key),
+                            url: None,
+                            copy_text: None,
+                            style: Some("primary".into()),
+                        }]];
+                        let retry_caption = with_prefix(&format!(
+                            "[视频] {duration_sec}s\n下载失败，可点击下方按钮重试。"
+                        ));
+                        let raw_thumb = (!thumb_b64.is_empty())
+                            .then(|| B64.decode(thumb_b64).ok())
+                            .flatten()
+                            .filter(|b| !b.is_empty());
+                        if let Some(tb) = raw_thumb {
+                            let (data_b64, spool_id) = encode_or_spool_outbox_media(&tb).await;
+                            TelegramDeliveryPayload::Photo {
+                                caption_html: Some(retry_caption),
+                                file_name: format!("{}.jpg", msg.new_msg_id),
+                                data_b64,
+                                spool_id,
+                                buttons: retry_buttons,
+                            }
+                        } else {
+                            placeholder_document_payload(
+                                format!("{}.mp4", msg.new_msg_id),
+                                retry_caption,
+                                retry_buttons,
+                            )
                         }
                     }
                 }
@@ -1717,18 +1732,17 @@ impl Bridge {
                     escape_html(display_title),
                     escape_html(&size_str)
                 );
-                TelegramDeliveryPayload::HtmlText {
-                    html: with_prefix(&card_body),
-                    buttons: vec![vec![OutboxButton {
+                placeholder_document_payload(
+                    display_title,
+                    with_prefix(&card_body),
+                    vec![vec![OutboxButton {
                         text: "📥 下载文件".into(),
                         callback_data: Some(cb_key),
                         url: None,
                         copy_text: None,
                         style: Some("primary".into()),
                     }]],
-                    enable_link_preview: false,
-                    raw_wechat_content: true,
-                }
+                )
             }
             MessageContent::Sticker {
                 md5,
@@ -1833,18 +1847,17 @@ impl Bridge {
                             );
                             format!("wmr:{tok}")
                         };
-                        TelegramDeliveryPayload::HtmlText {
-                            html: with_prefix("[表情]\n下载失败，可点击下方按钮重试。"),
-                            buttons: vec![vec![OutboxButton {
+                        placeholder_document_payload(
+                            format!("{}.png", msg.new_msg_id),
+                            with_prefix("[表情]\n下载失败，可点击下方按钮重试。"),
+                            vec![vec![OutboxButton {
                                 text: "🔄 重试下载".into(),
                                 callback_data: Some(cb_key),
                                 url: None,
                                 copy_text: None,
                                 style: Some("primary".into()),
                             }]],
-                            enable_link_preview: false,
-                            raw_wechat_content: false,
-                        }
+                        )
                     }
                 }
             }
@@ -2456,6 +2469,12 @@ impl Bridge {
                         spool_id,
                         buttons,
                     }
+                } else if can_resolve {
+                    placeholder_document_payload(
+                        format!("ch_{}.mp4", msg.new_msg_id),
+                        caption,
+                        buttons,
+                    )
                 } else {
                     TelegramDeliveryPayload::HtmlText {
                         html: caption,

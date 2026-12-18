@@ -6,7 +6,7 @@ use bridge_storage::BridgeStore;
 use grammers_client::Client;
 use grammers_client::parsers::parse_html_message;
 use grammers_client::update::Update;
-use grammers_mtsender::{SenderPool, UpdatesConfiguration};
+use grammers_mtsender::{SenderPool, SenderPoolHandle, UpdatesConfiguration};
 use grammers_session::Session;
 use grammers_session::types::{PeerAuth, PeerId, PeerInfo, PeerKind, PeerRef};
 use grammers_tl_types as tl;
@@ -35,6 +35,7 @@ pub struct DownloadedMtprotoMedia {
 #[derive(Clone)]
 pub struct BotMtprotoClient {
     client: Client,
+    pool_handle: SenderPoolHandle,
     session: Arc<BridgeMtprotoSession>,
     bot_id: i64,
     bot_username: Option<String>,
@@ -62,6 +63,7 @@ impl BotMtprotoClient {
             cfg.api_id,
             cfg.connection_params("bot"),
         );
+        let pool_handle = pool.handle.thin.clone();
         let client = Client::new(pool.handle);
         let runner = pool.runner;
         let updates_rx = pool.updates;
@@ -130,6 +132,7 @@ impl BotMtprotoClient {
 
         Ok(Self {
             client,
+            pool_handle,
             session,
             bot_id,
             bot_username,
@@ -146,6 +149,46 @@ impl BotMtprotoClient {
 
     pub fn session_peer_count(&self) -> usize {
         self.session.peer_count()
+    }
+
+    fn disconnect_all_dcs(&self) {
+        for dc in 1..=5 {
+            let _ = self.pool_handle.disconnect_from_dc(dc);
+        }
+    }
+
+    async fn export_auth_to_dc(&self, target_dc: i32) -> Result<()> {
+        let home_dc = self
+            .session
+            .home_dc_id()
+            .map_err(|e| anyhow!("MTProto session home_dc_id failed: {e}"))?;
+        if target_dc == home_dc {
+            bail!("AUTH_KEY_UNREGISTERED on home DC {home_dc}");
+        }
+        let tl::enums::auth::ExportedAuthorization::Authorization(exported) = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.client.invoke(&tl::functions::auth::ExportAuthorization {
+                dc_id: target_dc,
+            }),
+        )
+        .await
+        .map_err(|_| anyhow!("MTProto ExportAuthorization timed out for DC {target_dc}"))?
+        .map_err(|e| anyhow!("MTProto ExportAuthorization failed for DC {target_dc}: {e}"))?;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.client.invoke_in_dc(
+                target_dc,
+                &tl::functions::auth::ImportAuthorization {
+                    id: exported.id,
+                    bytes: exported.bytes,
+                },
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("MTProto ImportAuthorization timed out for DC {target_dc}"))?
+        .map_err(|e| anyhow!("MTProto ImportAuthorization failed for DC {target_dc}: {e}"))?;
+        Ok(())
     }
 
     async fn resolve_peer_ref(&self, chat_id: i64) -> Result<PeerRef> {
@@ -314,39 +357,182 @@ impl BotMtprotoClient {
         expected: u64,
         progress: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> Result<()> {
+        use grammers_client::InvocationError;
         use tokio::io::AsyncWriteExt;
-        let peer = self.resolve_peer_ref(chat_id).await?;
-        let msg = self
-            .client
-            .get_messages_by_id(peer, &[message_id])
-            .await?
-            .into_iter()
-            .flatten()
-            .next()
-            .context("missing Telegram document")?;
-        match &msg.raw {
-            tl::enums::Message::Message(raw)
-                if !raw.noforwards
-                    && matches!(&raw.media,Some(tl::enums::MessageMedia::Document(d)) if d.ttl_seconds.is_none()) =>
-                {}
-            _ => bail!("protected or unavailable file"),
+
+        const META_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+        const CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        const CHUNK_SIZE: i32 = 512 * 1024;
+        const MAX_CHUNK_RETRIES: u8 = 3;
+
+        // Fetch message + document location with timeout and stale-connection reconnect retry.
+        let mut fetched_msg = None;
+        let mut last_meta_err: Option<anyhow::Error> = None;
+        for attempt in 0..2 {
+            let fut = async {
+                let peer = self.resolve_peer_ref(chat_id).await?;
+                self.client
+                    .get_messages_by_id(peer, &[message_id])
+                    .await
+                    .map_err(|e| anyhow!("MTProto get_messages_by_id failed: {e}"))
+            };
+            match tokio::time::timeout(META_TIMEOUT, fut).await {
+                Ok(Ok(msgs)) => {
+                    fetched_msg = msgs.into_iter().flatten().next();
+                    break;
+                }
+                Ok(Err(err)) => {
+                    warn!(attempt = attempt + 1, chat_id, message_id, %err, "MTProto document metadata fetch failed");
+                    last_meta_err = Some(err);
+                }
+                Err(_) => {
+                    warn!(attempt = attempt + 1, chat_id, message_id, "MTProto document metadata fetch timed out; reconnecting");
+                    last_meta_err = Some(anyhow!("MTProto 获取 Telegram 文件信息超时"));
+                }
+            }
+            self.disconnect_all_dcs();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        let media = msg.media().context("missing document")?;
-        let mut file = tokio::fs::File::create_new(path).await?;
-        let mut chunks = self.client.iter_download(&media);
-        let mut len = 0;
-        while let Some(chunk) = chunks.next().await? {
-            len += chunk.len() as u64;
-            if len > expected || len > 1024 * 1024 * 1024 {
+        let msg = match fetched_msg {
+            Some(m) => m,
+            None => {
+                if let Some(err) = last_meta_err {
+                    return Err(err);
+                }
+                bail!("missing Telegram document");
+            }
+        };
+
+        let doc = match &msg.raw {
+            tl::enums::Message::Message(raw)
+                if !raw.noforwards =>
+            {
+                match &raw.media {
+                    Some(tl::enums::MessageMedia::Document(d)) if d.ttl_seconds.is_none() => {
+                        match &d.document {
+                            Some(tl::enums::Document::Document(doc)) => doc.clone(),
+                            _ => bail!("missing Telegram document payload"),
+                        }
+                    }
+                    _ => bail!("protected or unavailable file"),
+                }
+            }
+            _ => bail!("protected or unavailable file"),
+        };
+
+        let target_size = if doc.size > 0 {
+            doc.size as u64
+        } else {
+            expected
+        };
+        if target_size > 1024 * 1024 * 1024 {
+            bail!("invalid file length");
+        }
+
+        let location = tl::enums::InputFileLocation::InputDocumentFileLocation(
+            tl::types::InputDocumentFileLocation {
+                id: doc.id,
+                access_hash: doc.access_hash,
+                file_reference: doc.file_reference.clone(),
+                thumb_size: String::new(),
+            },
+        );
+        let mut dc = if doc.dc_id > 0 {
+            doc.dc_id
+        } else {
+            self.session
+                .home_dc_id()
+                .map_err(|e| anyhow!("MTProto home_dc_id failed: {e}"))?
+        };
+        let mut authed_dcs: std::collections::HashSet<i32> = std::collections::HashSet::new();
+        let mut file = tokio::fs::File::create(path).await?;
+        let mut offset: i64 = 0;
+        let mut len: u64 = 0;
+
+        while target_size == 0 || len < target_size {
+            let mut migrate_hops = 0u8;
+            let mut retry_count = 0u8;
+
+            let chunk = loop {
+                let req = tl::functions::upload::GetFile {
+                    precise: true,
+                    cdn_supported: false,
+                    location: location.clone(),
+                    offset,
+                    limit: CHUNK_SIZE,
+                };
+                match tokio::time::timeout(CHUNK_TIMEOUT, self.client.invoke_in_dc(dc, &req)).await {
+                    Ok(Ok(tl::enums::upload::File::File(f))) => {
+                        break f.bytes;
+                    }
+                    Ok(Ok(tl::enums::upload::File::CdnRedirect(_))) => {
+                        bail!("unexpected Telegram CDN redirect during document download");
+                    }
+                    Ok(Err(InvocationError::Rpc(rpc))) if rpc.code == 303 => {
+                        migrate_hops += 1;
+                        if migrate_hops > 4 {
+                            bail!("too many Telegram FILE_MIGRATE redirects");
+                        }
+                        let Some(next_dc) = rpc.value.map(|v| v as i32) else {
+                            bail!("Telegram FILE_MIGRATE missing target DC: {rpc}");
+                        };
+                        debug!(chat_id, message_id, from_dc = dc, to_dc = next_dc, "MTProto download switching DC");
+                        dc = next_dc;
+                        continue;
+                    }
+                    Ok(Err(InvocationError::Rpc(rpc))) if rpc.name == "AUTH_KEY_UNREGISTERED" => {
+                        if !authed_dcs.insert(dc) {
+                            bail!("MTProto DC {dc} rejected authorization repeatedly: {rpc}");
+                        }
+                        self.export_auth_to_dc(dc).await?;
+                        continue;
+                    }
+                    Ok(Err(InvocationError::Rpc(rpc))) if rpc.code == 420 => {
+                        let wait_sec = rpc.value.unwrap_or(5).clamp(1, 30) as u64;
+                        warn!(chat_id, message_id, dc, offset, wait_sec, "MTProto download flood wait");
+                        tokio::time::sleep(std::time::Duration::from_secs(wait_sec)).await;
+                        continue;
+                    }
+                    Ok(Err(err)) => {
+                        retry_count += 1;
+                        if retry_count > MAX_CHUNK_RETRIES {
+                            return Err(anyhow!("MTProto download chunk failed at offset {offset} (DC {dc}): {err}"));
+                        }
+                        warn!(chat_id, message_id, dc, offset, retry_count, %err, "MTProto download chunk error; reconnecting DC");
+                        let _ = self.pool_handle.disconnect_from_dc(dc);
+                        tokio::time::sleep(std::time::Duration::from_millis(600 * u64::from(retry_count))).await;
+                    }
+                    Err(_) => {
+                        retry_count += 1;
+                        if retry_count > MAX_CHUNK_RETRIES {
+                            bail!("从 Telegram 下载超时（offset={offset}, DC={dc}），请稍后重试");
+                        }
+                        warn!(chat_id, message_id, dc, offset, retry_count, "MTProto download chunk timed out; disconnecting stale DC");
+                        let _ = self.pool_handle.disconnect_from_dc(dc);
+                        tokio::time::sleep(std::time::Duration::from_millis(600 * u64::from(retry_count))).await;
+                    }
+                }
+            };
+
+            if chunk.is_empty() {
+                break;
+            }
+            let chunk_len = chunk.len();
+            len += chunk_len as u64;
+            if (target_size > 0 && len > target_size) || len > 1024 * 1024 * 1024 {
                 bail!("invalid file length");
             }
             file.write_all(&chunk).await?;
+            offset += chunk_len as i64;
             if let Some(counter) = &progress {
                 counter.store(len, std::sync::atomic::Ordering::Relaxed);
             }
+            if chunk_len < CHUNK_SIZE as usize {
+                break;
+            }
         }
-        if len != expected {
-            bail!("truncated Telegram file");
+        if target_size > 0 && len != target_size {
+            bail!("truncated Telegram file ({len} / {target_size} bytes)");
         }
         file.flush().await?;
         Ok(())
@@ -481,10 +667,16 @@ impl BotMtprotoClient {
 
         let mut bytes = Vec::new();
         let mut iter = self.client.iter_download(&media);
-        while let Some(chunk) = iter
-            .next()
-            .await
-            .map_err(|e| anyhow!("MTProto download chunk failed: {e}"))?
+        while let Some(chunk) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            iter.next(),
+        )
+        .await
+        .map_err(|_| {
+            self.disconnect_all_dcs();
+            anyhow!("MTProto download chunk timed out for {chat_id}/{message_id}")
+        })?
+        .map_err(|e| anyhow!("MTProto download chunk failed: {e}"))?
         {
             if sticker_owner.is_some() && bytes.len() + chunk.len() > 20 * 1024 * 1024 {
                 if let Some(tid) = topic {
@@ -921,6 +1113,333 @@ impl BotMtprotoClient {
         Ok((msg_id, emoji_stripped))
     }
 
+    /// Uploads and replaces an existing Telegram media message in-place via Bot MTProto
+    /// (`messages.EditMessage`), supporting up to 2 GiB files, streaming videos, photos,
+    /// and OGG voice notes without changing the message's chronological position or deleting it.
+    /// Returns `custom_emoji_rejected_or_stripped`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn edit_large_stream_checked<S: tokio::io::AsyncRead + Unpin>(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        file_name: &str,
+        mut cursor: S,
+        size: usize,
+        caption_html: Option<&str>,
+        fallback_caption_html: Option<&str>,
+        as_photo: bool,
+        as_video: bool,
+        duration_sec: Option<u32>,
+        width: Option<u32>,
+        height: Option<u32>,
+        thumb_jpeg: Option<Vec<u8>>,
+    ) -> Result<bool> {
+        let peer = self.resolve_peer_ref(chat_id).await?;
+        let safe_name = file_name
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("file.bin")
+            .to_string();
+
+        let uploaded = self
+            .client
+            .upload_stream(&mut cursor, size, safe_name.clone())
+            .await
+            .map_err(|e| anyhow!("MTProto upload_stream failed: {e}"))?;
+
+        let mime = guess_mime(&safe_name);
+        let is_video = as_video;
+        let is_photo = as_photo && size <= 5 * 1024 * 1024;
+        let uploaded_thumb = if is_video
+            && let Some(tb) = thumb_jpeg.filter(|b| !b.is_empty() && b.len() <= 200 * 1024)
+        {
+            let tlen = tb.len();
+            self.client
+                .upload_stream(&mut Cursor::new(tb), tlen, "thumb.jpg".to_string())
+                .await
+                .ok()
+                .map(|u| u.raw)
+        } else {
+            None
+        };
+
+        let media = if is_photo {
+            tl::enums::InputMedia::UploadedPhoto(tl::types::InputMediaUploadedPhoto {
+                spoiler: false,
+                live_photo: false,
+                file: uploaded.raw,
+                stickers: None,
+                ttl_seconds: None,
+                video: None,
+            })
+        } else {
+            let mut attrs = vec![tl::enums::DocumentAttribute::Filename(
+                tl::types::DocumentAttributeFilename {
+                    file_name: safe_name,
+                },
+            )];
+            if is_video {
+                attrs.push(tl::enums::DocumentAttribute::Video(
+                    tl::types::DocumentAttributeVideo {
+                        round_message: false,
+                        supports_streaming: true,
+                        nosound: false,
+                        duration: duration_sec.unwrap_or(0) as f64,
+                        w: width.unwrap_or(0) as i32,
+                        h: height.unwrap_or(0) as i32,
+                        preload_prefix_size: None,
+                        video_start_ts: None,
+                        video_codec: None,
+                    },
+                ));
+            }
+            tl::enums::InputMedia::UploadedDocument(tl::types::InputMediaUploadedDocument {
+                nosound_video: false,
+                force_file: !is_photo && !is_video,
+                spoiler: false,
+                file: uploaded.raw,
+                thumb: uploaded_thumb,
+                mime_type: mime.to_string(),
+                attributes: attrs,
+                stickers: None,
+                ttl_seconds: None,
+                video_cover: None,
+                video_timestamp: None,
+            })
+        };
+
+        self.edit_uploaded_media_checked(
+            peer,
+            message_id,
+            media,
+            caption_html,
+            fallback_caption_html,
+            is_photo || is_video,
+            None,
+        )
+        .await
+    }
+
+    /// Uploads and replaces an existing Telegram media message in-place with an OGG Opus voice note
+    /// via Bot MTProto (`messages.EditMessage`), optionally attaching callback buttons (e.g. voice-to-text).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn edit_large_voice_checked(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        file_name: &str,
+        bytes: Vec<u8>,
+        duration_sec: u32,
+        caption_html: Option<&str>,
+        callback_buttons: Option<Vec<(String, String)>>,
+    ) -> Result<bool> {
+        let peer = self.resolve_peer_ref(chat_id).await?;
+        let safe_name = if file_name.trim().is_empty() {
+            "voice.ogg".to_string()
+        } else {
+            file_name.to_string()
+        };
+        let size = bytes.len();
+        let uploaded = self
+            .client
+            .upload_stream(&mut Cursor::new(bytes), size, safe_name.clone())
+            .await
+            .map_err(|e| anyhow!("MTProto voice upload_stream failed: {e}"))?;
+
+        let attrs = vec![
+            tl::enums::DocumentAttribute::Audio(tl::types::DocumentAttributeAudio {
+                voice: true,
+                duration: duration_sec.max(1) as i32,
+                title: None,
+                performer: None,
+                waveform: None,
+            }),
+            tl::enums::DocumentAttribute::Filename(tl::types::DocumentAttributeFilename {
+                file_name: safe_name,
+            }),
+        ];
+        let media = tl::enums::InputMedia::UploadedDocument(tl::types::InputMediaUploadedDocument {
+            nosound_video: false,
+            force_file: false,
+            spoiler: false,
+            file: uploaded.raw,
+            thumb: None,
+            mime_type: "audio/ogg".to_string(),
+            attributes: attrs,
+            stickers: None,
+            ttl_seconds: None,
+            video_cover: None,
+            video_timestamp: None,
+        });
+
+        let markup = callback_buttons.map(|btns| {
+            let buttons = btns
+                .into_iter()
+                .map(|(text, data)| {
+                    tl::enums::KeyboardInlineButton::Button(tl::types::KeyboardInlineButton {
+                        style: None,
+                        text,
+                        r#type: tl::enums::InlineButtonType::Callback(
+                            tl::types::InlineButtonTypeCallback {
+                                requires_password: false,
+                                data: data.into_bytes(),
+                            },
+                        ),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let rows = if buttons.is_empty() {
+                Vec::new()
+            } else {
+                vec![tl::enums::KeyboardInlineButtonRow::Row(
+                    tl::types::KeyboardInlineButtonRow { buttons },
+                )]
+            };
+            tl::enums::ReplyMarkup::ReplyInlineMarkup(tl::types::ReplyInlineMarkup {
+                force_reply: false,
+                rows,
+            })
+        });
+
+        self.edit_uploaded_media_checked(
+            peer,
+            message_id,
+            media,
+            caption_html,
+            None,
+            false,
+            markup,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn edit_uploaded_media_checked(
+        &self,
+        peer: PeerRef,
+        message_id: i32,
+        media: tl::enums::InputMedia,
+        caption_html: Option<&str>,
+        fallback_caption_html: Option<&str>,
+        invert_media_allowed: bool,
+        reply_markup: Option<tl::enums::ReplyMarkup>,
+    ) -> Result<bool> {
+        let (message, entities) = match caption_html.filter(|s| !s.is_empty()) {
+            Some(html) => {
+                let (plain, ents) = parse_caption_html_with_custom_emoji(html);
+                (plain, if ents.is_empty() { None } else { Some(ents) })
+            }
+            None => (String::new(), None),
+        };
+        let has_custom_emoji = entities.as_ref().is_some_and(|list| {
+            list.iter()
+                .any(|e| matches!(e, tl::enums::MessageEntity::CustomEmoji(_)))
+        });
+        let peer_tl: tl::enums::InputPeer = peer.into();
+        let effective_markup = Some(reply_markup.unwrap_or_else(|| {
+            tl::enums::ReplyMarkup::ReplyInlineMarkup(tl::types::ReplyInlineMarkup {
+                force_reply: false,
+                rows: Vec::new(),
+            })
+        }));
+
+        let first_res = self
+            .client
+            .invoke(&tl::functions::messages::EditMessage {
+                no_webpage: true,
+                invert_media: !message.is_empty() && invert_media_allowed,
+                peer: peer_tl.clone(),
+                id: message_id,
+                message: Some(message.clone()),
+                media: Some(media.clone()),
+                reply_markup: effective_markup.clone(),
+                entities: entities.clone(),
+                schedule_date: None,
+                schedule_repeat_period: None,
+                quick_reply_shortcut_id: None,
+                rich_message: None,
+            })
+            .await;
+
+        let build_fallback = |fb_html: Option<&str>,
+                              orig_msg: &str,
+                              orig_ents: &Option<Vec<tl::enums::MessageEntity>>|
+         -> (String, Option<Vec<tl::enums::MessageEntity>>) {
+            if let Some(html) = fb_html.filter(|s| !s.is_empty()) {
+                let (plain, ents) = parse_caption_html_with_custom_emoji(html);
+                let ents: Vec<tl::enums::MessageEntity> = ents
+                    .into_iter()
+                    .filter(|e| !matches!(e, tl::enums::MessageEntity::CustomEmoji(_)))
+                    .collect();
+                (plain, (!ents.is_empty()).then_some(ents))
+            } else {
+                let stripped = orig_ents.as_ref().map(|list| {
+                    list.iter()
+                        .filter(|e| !matches!(e, tl::enums::MessageEntity::CustomEmoji(_)))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                });
+                (orig_msg.to_string(), stripped.filter(|v| !v.is_empty()))
+            }
+        };
+
+        let (updates, mut emoji_stripped) = match first_res {
+            Ok(u) => (u, false),
+            Err(err)
+                if has_custom_emoji && is_mtproto_custom_emoji_rejected(&err.to_string()) =>
+            {
+                let (fb_message, fb_entities) =
+                    build_fallback(fallback_caption_html, &message, &entities);
+                let u = self
+                    .client
+                    .invoke(&tl::functions::messages::EditMessage {
+                        no_webpage: true,
+                        invert_media: !fb_message.is_empty() && invert_media_allowed,
+                        peer: peer_tl.clone(),
+                        id: message_id,
+                        message: Some(fb_message),
+                        media: Some(media),
+                        reply_markup: effective_markup.clone(),
+                        entities: fb_entities,
+                        schedule_date: None,
+                        schedule_repeat_period: None,
+                        quick_reply_shortcut_id: None,
+                        rich_message: None,
+                    })
+                    .await
+                    .map_err(|e| anyhow!("MTProto messages.editMessage fallback failed: {e}"))?;
+                (u, true)
+            }
+            Err(e) => return Err(anyhow!("MTProto messages.editMessage failed: {e}")),
+        };
+
+        if has_custom_emoji && !emoji_stripped && !updates_preserved_custom_emoji(&updates, message_id) {
+            emoji_stripped = true;
+            if let Some(fb_html) = fallback_caption_html.filter(|s| !s.is_empty()) {
+                let (fb_message, fb_entities) = build_fallback(Some(fb_html), &message, &entities);
+                let _ = self
+                    .client
+                    .invoke(&tl::functions::messages::EditMessage {
+                        no_webpage: true,
+                        invert_media: !fb_message.is_empty() && invert_media_allowed,
+                        peer: peer_tl,
+                        id: message_id,
+                        message: Some(fb_message),
+                        media: None,
+                        reply_markup: effective_markup,
+                        entities: fb_entities,
+                        schedule_date: None,
+                        schedule_repeat_period: None,
+                        quick_reply_shortcut_id: None,
+                        rich_message: None,
+                    })
+                    .await;
+            }
+        }
+        Ok(emoji_stripped)
+    }
+
     pub async fn delete_messages(&self, chat_id: i64, msg_ids: &[i32]) -> Result<()> {
         if msg_ids.is_empty() {
             return Ok(());
@@ -989,6 +1508,8 @@ fn updates_preserved_custom_emoji(updates: &tl::enums::Updates, msg_id: i32) -> 
         let msg = match upd {
             tl::enums::Update::NewMessage(m) => Some(&m.message),
             tl::enums::Update::NewChannelMessage(m) => Some(&m.message),
+            tl::enums::Update::EditMessage(m) => Some(&m.message),
+            tl::enums::Update::EditChannelMessage(m) => Some(&m.message),
             _ => None,
         };
         if let Some(tl::enums::Message::Message(inner)) = msg

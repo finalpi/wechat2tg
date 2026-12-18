@@ -219,6 +219,34 @@ impl TelegramClient {
         .await
     }
 
+    pub async fn clear_message_reaction(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+    ) -> Result<bool, TelegramError> {
+        self.post_json(
+            "setMessageReaction",
+            &json!({"chat_id": chat_id, "message_id": message_id, "reaction": []}),
+        )
+        .await
+    }
+
+    pub async fn send_chat_action(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        action: &str,
+    ) -> Result<bool, TelegramError> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "action": action,
+        });
+        if let Some(tid) = topic_id.filter(|&t| t > 0) {
+            body["message_thread_id"] = json!(tid);
+        }
+        self.post_json("sendChatAction", &body).await
+    }
+
     pub async fn delete_message(
         &self,
         chat_id: i64,

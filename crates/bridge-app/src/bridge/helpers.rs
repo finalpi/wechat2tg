@@ -418,6 +418,39 @@ pub(super) fn clip_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
+/// Telegram Bot API strictly rejects literal 0-byte file uploads (`file must be non-empty`),
+/// so placeholder document cards use a minimal 1-byte payload (`" "`) with the real filename
+/// and WeChat metadata in the caption. Once downloaded, the placeholder is replaced in-place
+/// via `editMessageMedia` / MTProto `messages.EditMessage` to preserve message ordering.
+pub(super) const PLACEHOLDER_FILE_BYTES: &[u8] = b" ";
+
+pub(super) fn tg_message_has_media(m: &TgMessage) -> bool {
+    m.document.is_some()
+        || m.photo.is_some()
+        || m.video.is_some()
+        || m.animation.is_some()
+        || m.audio.is_some()
+        || m.voice.is_some()
+}
+
+pub(super) fn tg_message_is_visual_media(m: &TgMessage) -> bool {
+    m.photo.is_some() || m.video.is_some() || m.animation.is_some()
+}
+
+pub(super) fn placeholder_document_payload(
+    file_name: impl Into<String>,
+    caption_html: String,
+    buttons: Vec<Vec<OutboxButton>>,
+) -> TelegramDeliveryPayload {
+    TelegramDeliveryPayload::Document {
+        caption_html: (!caption_html.is_empty()).then_some(caption_html),
+        file_name: file_name.into(),
+        data_b64: B64.encode(PLACEHOLDER_FILE_BYTES),
+        spool_id: None,
+        buttons,
+    }
+}
+
 pub(super) const OUTBOX_SPOOL_THRESHOLD_BYTES: usize = 1024 * 1024;
 
 pub(super) fn spool_path(id: &str) -> Result<std::path::PathBuf> {
@@ -506,6 +539,9 @@ pub(crate) fn is_likely_raw_wxid(s: &str) -> bool {
 pub(crate) fn is_definite_wechat_send_rejection(err: &anyhow::Error) -> bool {
     let s = err.to_string();
     let low = s.to_ascii_lowercase();
+    if s.contains("从 Telegram 下载") || s.contains("MTProto 获取 Telegram") {
+        return true;
+    }
     !low.contains("timeout")
         && !low.contains("timed out")
         && !low.contains("connection")
@@ -608,5 +644,96 @@ pub(crate) fn prompt_cancel_button(en: bool) -> InlineButton {
 /// Single-row inline keyboard containing the unified cancel button (`pc:cancel`).
 pub(crate) fn prompt_cancel_markup(en: bool) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::single_row(vec![prompt_cancel_button(en)])
+}
+
+#[cfg(test)]
+mod placeholder_and_mtproto_tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_document_payload_uses_minimal_non_empty_bytes_and_preserves_buttons() {
+        let payload = placeholder_document_payload(
+            "report.pdf",
+            "📄 <b>report.pdf</b>\n大小：<code>12.3 MB</code>".into(),
+            vec![vec![OutboxButton {
+                text: "📥 下载文件".into(),
+                callback_data: Some("wfd:row:42".into()),
+                url: None,
+                copy_text: None,
+                style: Some("primary".into()),
+            }]],
+        );
+        let json = serde_json::to_string(&payload).expect("serialize placeholder document");
+        let roundtrip: TelegramDeliveryPayload =
+            serde_json::from_str(&json).expect("deserialize placeholder document");
+        match roundtrip {
+            TelegramDeliveryPayload::Document {
+                file_name,
+                data_b64,
+                buttons,
+                caption_html,
+                ..
+            } => {
+                assert_eq!(file_name, "report.pdf");
+                let decoded = B64.decode(data_b64).expect("decode base64");
+                assert_eq!(decoded, PLACEHOLDER_FILE_BYTES);
+                assert!(!decoded.is_empty(), "Telegram Bot API rejects 0-byte uploads");
+                assert_eq!(buttons.len(), 1);
+                assert_eq!(buttons[0][0].callback_data.as_deref(), Some("wfd:row:42"));
+                assert!(caption_html.unwrap_or_default().contains("12.3 MB"));
+            }
+            other => panic!("expected Document payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_document_payload_without_buttons_deserializes() {
+        let legacy = r#"{"mode":"document","caption_html":null,"file_name":"a.bin","data_b64":"IA=="}"#;
+        let parsed: TelegramDeliveryPayload =
+            serde_json::from_str(legacy).expect("legacy Document JSON must deserialize");
+        match parsed {
+            TelegramDeliveryPayload::Document {
+                file_name, buttons, ..
+            } => {
+                assert_eq!(file_name, "a.bin");
+                assert!(buttons.is_empty());
+            }
+            other => panic!("expected Document, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tg_message_media_classification_distinguishes_document_photo_and_text() {
+        let mut msg = synthetic_tg_message(10, -1001);
+        assert!(!tg_message_has_media(&msg));
+        assert!(!tg_message_is_visual_media(&msg));
+
+        msg.document = Some(telegram::TgDocument {
+            file_id: "doc1".into(),
+            file_name: Some("a.zip".into()),
+            mime_type: None,
+            file_size: Some(1),
+        });
+        assert!(tg_message_has_media(&msg));
+        assert!(!tg_message_is_visual_media(&msg));
+
+        msg.document = None;
+        msg.photo = Some(vec![telegram::TgPhotoSize {
+            file_id: "ph1".into(),
+            width: 100,
+            height: 100,
+            file_size: Some(1000),
+        }]);
+        assert!(tg_message_has_media(&msg));
+        assert!(tg_message_is_visual_media(&msg));
+    }
+
+    #[test]
+    fn telegram_download_timeout_is_classified_as_definite_pre_wechat_failure() {
+        let err1 = anyhow::anyhow!("从 Telegram 下载超时（offset=0, DC=5），请稍后重试");
+        let err2 = anyhow::anyhow!("MTProto 获取 Telegram 文件信息超时");
+        assert!(is_definite_wechat_send_rejection(&err1));
+        assert!(is_definite_wechat_send_rejection(&err2));
+    }
 }
 

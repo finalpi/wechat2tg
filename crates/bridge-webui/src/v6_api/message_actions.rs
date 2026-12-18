@@ -1819,6 +1819,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
                 file_name,
                 data_b64,
                 spool_id,
+                buttons: Vec::new(),
             },
         }
     } else if is_wechat_file_notice {
@@ -1866,8 +1867,11 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
         } else {
             format!("{identity}\n{card_body}")
         };
-        Payload::HtmlText {
-            html: file_html,
+        Payload::Document {
+            caption_html: Some(file_html),
+            file_name: title.to_string(),
+            data_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b" "),
+            spool_id: None,
             buttons: vec![vec![bridge_core::OutboxButton {
                 text: "📥 下载文件".into(),
                 callback_data: Some(format!("wfd:row:{id}")),
@@ -1875,8 +1879,6 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
                 copy_text: None,
                 style: Some("primary".into()),
             }]],
-            enable_link_preview: false,
-            raw_wechat_content: true,
         }
     } else if matches!(
         msg.msg_type.as_deref(),

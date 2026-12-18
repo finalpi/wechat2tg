@@ -627,6 +627,8 @@ pub enum TelegramDeliveryPayload {
         data_b64: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spool_id: Option<String>,
+        #[serde(default)]
+        buttons: Vec<Vec<OutboxButton>>,
     },
     /// In-place Telegram recall edit (spoiler-masked original content, zero extra bubble),
     /// with silent compact italic reply fallback if the original cannot be edited.

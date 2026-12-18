@@ -328,6 +328,87 @@ impl TelegramClient {
             .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
         {
             form = form.text("reply_markup", markup.to_string());
+        } else {
+            form = form.text("reply_markup", json!({ "inline_keyboard": [] }).to_string());
+        }
+        self.post_multipart("editMessageMedia", form).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn edit_message_media_document(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        file_name: &str,
+        bytes: Vec<u8>,
+        caption_html: Option<&str>,
+        opts: &SendOptions,
+    ) -> Result<Value, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let mut media = json!({
+            "type": "document",
+            "media": "attach://doc_file",
+        });
+        if let Some(cap) = caption_html
+            && !cap.is_empty()
+        {
+            media["caption"] = json!(format_outgoing_text(cap, opts.raw_wechat_content));
+            media["parse_mode"] = json!("HTML");
+        }
+        let part = Part::bytes(bytes).file_name(file_name.to_string());
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("message_id", message_id.to_string())
+            .text("media", media.to_string())
+            .part("doc_file", part);
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
+        {
+            form = form.text("reply_markup", markup.to_string());
+        } else {
+            form = form.text("reply_markup", json!({ "inline_keyboard": [] }).to_string());
+        }
+        self.post_multipart("editMessageMedia", form).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn edit_message_media_animation(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        file_name: &str,
+        bytes: Vec<u8>,
+        caption_html: Option<&str>,
+        opts: &SendOptions,
+    ) -> Result<Value, TelegramError> {
+        self.pace_chat(chat_id).await;
+        let mut media = json!({
+            "type": "animation",
+            "media": "attach://anim_file",
+        });
+        if let Some(cap) = caption_html
+            && !cap.is_empty()
+        {
+            media["caption"] = json!(format_outgoing_text(cap, opts.raw_wechat_content));
+            media["parse_mode"] = json!("HTML");
+            media["show_caption_above_media"] = json!(true);
+        }
+        let part = Part::bytes(bytes).file_name(file_name.to_string());
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("message_id", message_id.to_string())
+            .text("media", media.to_string())
+            .part("anim_file", part);
+        if let Some(markup) = opts
+            .reply_markup
+            .as_ref()
+            .and_then(|m| m.to_telegram_json_with_style(!opts.strip_button_styles))
+        {
+            form = form.text("reply_markup", markup.to_string());
+        } else {
+            form = form.text("reply_markup", json!({ "inline_keyboard": [] }).to_string());
         }
         self.post_multipart("editMessageMedia", form).await
     }

@@ -659,49 +659,39 @@ impl Bridge {
         name: &str,
         size: u64,
     ) -> Result<wechat_pad::SendReceipt> {
-        use crate::transfer_progress::{
-            ProgressPollerGuard, TransferProgressTracker, build_transfer_progress_html,
-            calc_percent,
-        };
-        use std::sync::atomic::AtomicU64;
-
         anyhow::ensure!(size <= 1024 * 1024 * 1024, "微信文件上限 1 GiB");
         let path = spool_path(&uuid::Uuid::new_v4().to_string())?;
         tokio::fs::create_dir_all(path.parent().unwrap()).await?;
-        let progress_opts = SendOptions {
-            topic_id: msg.message_thread_id,
-            reply_to_message_id: Some(msg.message_id),
-            disable_notification: true,
-            ..Default::default()
-        };
-        let tracker = TransferProgressTracker::new_standalone(
-            self.tg.clone(),
-            msg.chat.id,
-            progress_opts,
-            "tg-to-wx-file",
-        );
+
+        // Use native Telegram reaction (`👀` -> `👌`) + `sendChatAction(upload_document)`
+        // instead of posting & deleting a confusing "正在从 Telegram 下载…" progress bubble.
+        let _ = self
+            .tg
+            .set_message_reaction(msg.chat.id, msg.message_id, "👀")
+            .await;
+
+        struct ChatActionGuard(tokio::task::JoinHandle<()>);
+        impl Drop for ChatActionGuard {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let tg_action = self.tg.clone();
+        let action_chat = msg.chat.id;
+        let action_topic = msg.message_thread_id;
+        let _action_guard = ChatActionGuard(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(4));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let _ = tg_action
+                    .send_chat_action(action_chat, action_topic, "upload_document")
+                    .await;
+            }
+        }));
+
         let result = async {
-            let dl_bytes = Arc::new(AtomicU64::new(0));
-            let name_dl = name.to_string();
-            let dl_poller = ProgressPollerGuard::spawn(
-                tracker.clone(),
-                Arc::clone(&dl_bytes),
-                Duration::from_millis(500),
-                move |done| {
-                    let pct = calc_percent(done, size);
-                    let html = build_transfer_progress_html(
-                        None,
-                        "正在从 Telegram 下载…",
-                        Some(pct),
-                        done,
-                        (size > 0).then_some(size),
-                        Some(&name_dl),
-                    );
-                    Some(("tg-download", Some(pct), html, None))
-                },
-            );
-            let dl_res = self
-                .bot_mtproto
+            self.bot_mtproto
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("MTProto unavailable"))?
                 .download_doc_to_with_progress(
@@ -709,66 +699,30 @@ impl Bridge {
                     msg.message_id as i32,
                     &path,
                     size,
-                    Some(dl_bytes),
-                )
-                .await;
-            dl_poller.stop().await;
-            dl_res?;
-
-            tracker.update(
-                "wx-upload",
-                Some(0),
-                build_transfer_progress_html(
                     None,
-                    "正在发送到微信…",
-                    Some(0),
-                    0,
-                    (size > 0).then_some(size),
-                    Some(name),
-                ),
-                None,
-                false,
-            );
-            let ul_bytes = Arc::new(AtomicU64::new(0));
-            let name_ul = name.to_string();
-            let ul_poller = ProgressPollerGuard::spawn(
-                tracker.clone(),
-                Arc::clone(&ul_bytes),
-                Duration::from_millis(500),
-                move |uploaded| {
-                    let committing = size > 0 && uploaded >= size;
-                    let (phase, stage_label, pct) = if committing {
-                        ("wx-commit", "正在提交微信服务器…", 90u8)
-                    } else {
-                        let scaled = if size > 0 {
-                            (((uploaded.min(size) as f64 / size as f64) * 85.0).round() as u8)
-                                .min(85)
-                        } else {
-                            0
-                        };
-                        ("wx-upload", "正在发送到微信…", scaled)
-                    };
-                    let html = build_transfer_progress_html(
-                        None,
-                        stage_label,
-                        Some(pct),
-                        uploaded,
-                        (size > 0).then_some(size),
-                        Some(&name_ul),
-                    );
-                    Some((phase, Some(pct), html, None))
-                },
-            );
-            let ul_res = self
-                .wx
-                .send_file_path_with_progress(wxid, to, name, &path, Some(ul_bytes))
-                .await;
-            ul_poller.stop().await;
-            ul_res
+                )
+                .await?;
+            self.wx
+                .send_file_path_with_progress(wxid, to, name, &path, None)
+                .await
         }
         .await;
-        let _ = tracker.finish_success().await;
+
         let _ = tokio::fs::remove_file(path).await;
+        match &result {
+            Ok(receipt) if receipt.new_msg_id.parse::<u64>().is_ok_and(|id| id > 0) => {
+                let _ = self
+                    .tg
+                    .set_message_reaction(msg.chat.id, msg.message_id, "👌")
+                    .await;
+            }
+            _ => {
+                let _ = self
+                    .tg
+                    .clear_message_reaction(msg.chat.id, msg.message_id)
+                    .await;
+            }
+        }
         result
     }
 

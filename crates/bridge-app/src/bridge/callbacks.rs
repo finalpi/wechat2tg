@@ -773,11 +773,14 @@ impl Bridge {
                             escape_html(&size_str),
                         )
                     };
-                    let tracker = TransferProgressTracker::new_existing(
+                    let is_media_card = tg_message_has_media(&m);
+                    let is_visual_media = tg_message_is_visual_media(&m);
+                    let tracker = TransferProgressTracker::new_existing_with_pos(
                         service.tg.clone(),
                         m.chat.id,
                         m.message_id,
-                        false,
+                        is_media_card,
+                        is_visual_media,
                         true,
                         "wx-to-tg-file",
                     );
@@ -804,7 +807,11 @@ impl Bridge {
                         true,
                     );
                     let cap = (!prefix_html.is_empty()).then_some(prefix_html.as_str());
-                    // Do not reply to the placeholder file card because it is deleted right after delivery.
+                    let edit_opts = SendOptions {
+                        raw_wechat_content: true,
+                        ..Default::default()
+                    };
+                    // Last-resort send options if in-place editMessageMedia is unavailable (e.g. legacy text card).
                     let send_opts = SendOptions {
                         topic_id: m.message_thread_id,
                         reply_to_message_id: None,
@@ -812,6 +819,7 @@ impl Bridge {
                         ..Default::default()
                     };
                     let mut fail_reason = String::new();
+                    let mut replaced_in_place = false;
                     let delivered_mid: Option<i64> = if total_len > BOT_API_UPLOAD_SAFE_BYTES as u64 {
                         if let Some(bot_mtp) = &service.bot_mtproto
                             && total_len <= 2 * 1024 * 1024 * 1024
@@ -951,6 +959,9 @@ impl Bridge {
                                     Arc::clone(&ul_bytes),
                                     Duration::from_millis(500),
                                     move |done| {
+                                        if done >= upload_total {
+                                            return None;
+                                        }
                                         let pct = calc_percent(done, upload_total);
                                         let html = build_transfer_progress_html(
                                             Some(&header_ul),
@@ -969,25 +980,66 @@ impl Bridge {
                                         Some(("tg-upload", Some(pct), html, Some(kb)))
                                     },
                                 );
-                                let upload_res = bot_mtp
-                                    .send_large_stream(
-                                        m.chat.id,
-                                        m.message_thread_id.map(|v| v as i32),
-                                        None,
-                                        &file_name,
-                                        CountingReader::new(f, ul_bytes),
-                                        upload_total as usize,
-                                        cap,
-                                        false,
-                                    )
-                                    .await;
-                                ul_poller.stop().await;
-                                match upload_res {
-                                    Ok(id) => Some(i64::from(id)),
-                                    Err(e) => {
-                                        fail_reason = e.to_string();
-                                        None
+                                let edited_ok = if is_media_card {
+                                    match bot_mtp
+                                        .edit_large_stream_checked(
+                                            m.chat.id,
+                                            m.message_id as i32,
+                                            &file_name,
+                                            CountingReader::new(f, Arc::clone(&ul_bytes)),
+                                            upload_total as usize,
+                                            cap,
+                                            None,
+                                            false,
+                                            false,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                        )
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            replaced_in_place = true;
+                                            true
+                                        }
+                                        Err(e) => {
+                                            warn!(%e, chat_id = m.chat.id, msg_id = m.message_id, "in-place MTProto file edit failed; falling back to send");
+                                            fail_reason = e.to_string();
+                                            false
+                                        }
                                     }
+                                } else {
+                                    false
+                                };
+                                if edited_ok {
+                                    ul_poller.stop().await;
+                                    Some(m.message_id)
+                                } else if let Ok(f2) = tokio::fs::File::open(&path).await {
+                                    ul_bytes.store(0, Ordering::Relaxed);
+                                    let upload_res = bot_mtp
+                                        .send_large_stream(
+                                            m.chat.id,
+                                            m.message_thread_id.map(|v| v as i32),
+                                            None,
+                                            &file_name,
+                                            CountingReader::new(f2, ul_bytes),
+                                            upload_total as usize,
+                                            cap,
+                                            false,
+                                        )
+                                        .await;
+                                    ul_poller.stop().await;
+                                    match upload_res {
+                                        Ok(id) => Some(i64::from(id)),
+                                        Err(e) => {
+                                            fail_reason = e.to_string();
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    ul_poller.stop().await;
+                                    None
                                 }
                             } else {
                                 None
@@ -1150,6 +1202,9 @@ impl Bridge {
                                             Arc::clone(&ul_bytes),
                                             Duration::from_millis(500),
                                             move |done| {
+                                                if done >= upload_total {
+                                                    return None;
+                                                }
                                                 let pct = calc_percent(done, upload_total);
                                                 let html = build_transfer_progress_html(
                                                     Some(&header_ul),
@@ -1168,27 +1223,68 @@ impl Bridge {
                                                 Some(("tg-upload", Some(pct), html, Some(kb)))
                                             },
                                         );
-                                        let upload_res = bot_mtp
-                                            .send_large_stream(
-                                                m.chat.id,
-                                                m.message_thread_id.map(|v| v as i32),
-                                                None,
-                                                &file_name,
-                                                CountingReader::new(
-                                                    std::io::Cursor::new(bytes),
-                                                    ul_bytes,
-                                                ),
-                                                upload_total as usize,
-                                                cap,
-                                                false,
-                                            )
-                                            .await;
-                                        ul_poller.stop().await;
-                                        match upload_res {
-                                            Ok(id) => Some(i64::from(id)),
-                                            Err(e) => {
-                                                fail_reason = e.to_string();
-                                                None
+                                        let edited_ok = if is_media_card {
+                                            match bot_mtp
+                                                .edit_large_stream_checked(
+                                                    m.chat.id,
+                                                    m.message_id as i32,
+                                                    &file_name,
+                                                    CountingReader::new(
+                                                        std::io::Cursor::new(bytes.clone()),
+                                                        Arc::clone(&ul_bytes),
+                                                    ),
+                                                    upload_total as usize,
+                                                    cap,
+                                                    None,
+                                                    false,
+                                                    false,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                )
+                                                .await
+                                            {
+                                                Ok(_) => {
+                                                    replaced_in_place = true;
+                                                    true
+                                                }
+                                                Err(e) => {
+                                                    warn!(%e, chat_id = m.chat.id, msg_id = m.message_id, "in-place MTProto file edit failed; falling back to send");
+                                                    fail_reason = e.to_string();
+                                                    false
+                                                }
+                                            }
+                                        } else {
+                                            false
+                                        };
+                                        if edited_ok {
+                                            ul_poller.stop().await;
+                                            Some(m.message_id)
+                                        } else {
+                                            ul_bytes.store(0, Ordering::Relaxed);
+                                            let upload_res = bot_mtp
+                                                .send_large_stream(
+                                                    m.chat.id,
+                                                    m.message_thread_id.map(|v| v as i32),
+                                                    None,
+                                                    &file_name,
+                                                    CountingReader::new(
+                                                        std::io::Cursor::new(bytes),
+                                                        ul_bytes,
+                                                    ),
+                                                    upload_total as usize,
+                                                    cap,
+                                                    false,
+                                                )
+                                                .await;
+                                            ul_poller.stop().await;
+                                            match upload_res {
+                                                Ok(id) => Some(i64::from(id)),
+                                                Err(e) => {
+                                                    fail_reason = e.to_string();
+                                                    None
+                                                }
                                             }
                                         }
                                     } else {
@@ -1213,15 +1309,48 @@ impl Bridge {
                                         Some(uploading_kb),
                                         false,
                                     );
-                                    match service
-                                        .tg
-                                        .send_document(m.chat.id, &file_name, bytes, cap, &send_opts)
-                                        .await
-                                    {
-                                        Ok(sent_m) => Some(sent_m.message_id),
-                                        Err(e) => {
-                                            fail_reason = e.to_string();
-                                            None
+                                    tracker.stop_without_delete().await;
+                                    let edited_ok = if is_media_card {
+                                        match service
+                                            .tg
+                                            .edit_message_media_document(
+                                                m.chat.id,
+                                                m.message_id,
+                                                &file_name,
+                                                bytes.clone(),
+                                                cap,
+                                                &edit_opts,
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => {
+                                                replaced_in_place = true;
+                                                true
+                                            }
+                                            Err(e) => {
+                                                warn!(%e, chat_id = m.chat.id, msg_id = m.message_id, "in-place editMessageMedia document failed; falling back to send");
+                                                fail_reason = e.to_string();
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if edited_ok {
+                                        Some(m.message_id)
+                                    } else {
+                                        match service
+                                            .tg
+                                            .send_document(
+                                                m.chat.id, &file_name, bytes, cap, &send_opts,
+                                            )
+                                            .await
+                                        {
+                                            Ok(sent_m) => Some(sent_m.message_id),
+                                            Err(e) => {
+                                                fail_reason = e.to_string();
+                                                None
+                                            }
                                         }
                                     }
                                 }
@@ -1237,31 +1366,49 @@ impl Bridge {
                         }
                     };
                     if let Some(new_mid) = delivered_mid {
-                        if let Ok(Some(mut orig_link)) =
-                            service.store.find_link_by_tg(m.chat.id, m.message_id).await
-                        {
-                            orig_link.tg_message_id = new_mid;
-                            let _ = service.store.save_message_link(&orig_link).await;
-                        }
                         if !tok_owned.starts_with("row:") {
                             service.interactions.lock().await.callbacks.remove(&tok_owned);
                         }
-                        if !tracker.finish_success().await {
-                            let empty_kb = InlineKeyboardMarkup { rows: Vec::new() };
-                            let done_html = format!("{card_header_html}\n✅ 文件已发送");
-                            let _ = service
-                                .tg
-                                .edit_message_text(
-                                    m.chat.id,
-                                    m.message_id,
-                                    &done_html,
-                                    &SendOptions {
-                                        reply_markup: Some(empty_kb),
-                                        raw_wechat_content: true,
-                                        ..Default::default()
-                                    },
-                                )
-                                .await;
+                        if replaced_in_place {
+                            tracker.stop_without_delete().await;
+                        } else {
+                            if let Ok(Some(mut orig_link)) =
+                                service.store.find_link_by_tg(m.chat.id, m.message_id).await
+                            {
+                                orig_link.tg_message_id = new_mid;
+                                let _ = service.store.save_message_link(&orig_link).await;
+                            }
+                            if !tracker.finish_success().await {
+                                let empty_kb = InlineKeyboardMarkup { rows: Vec::new() };
+                                let done_html = format!("{card_header_html}\n✅ 文件已发送");
+                                let done_opts = SendOptions {
+                                    reply_markup: Some(empty_kb),
+                                    raw_wechat_content: true,
+                                    ..Default::default()
+                                };
+                                if is_media_card {
+                                    let _ = service
+                                        .tg
+                                        .edit_message_caption_with_pos(
+                                            m.chat.id,
+                                            m.message_id,
+                                            &done_html,
+                                            &done_opts,
+                                            is_visual_media,
+                                        )
+                                        .await;
+                                } else {
+                                    let _ = service
+                                        .tg
+                                        .edit_message_text(
+                                            m.chat.id,
+                                            m.message_id,
+                                            &done_html,
+                                            &done_opts,
+                                        )
+                                        .await;
+                                }
+                            }
                         }
                     } else {
                         tracker.stop_without_delete().await;
@@ -1302,12 +1449,24 @@ impl Bridge {
                             raw_wechat_content: true,
                             ..Default::default()
                         };
-                        if service
-                            .tg
-                            .edit_message_text(m.chat.id, m.message_id, &head, &edit_opts)
-                            .await
-                            .is_err()
-                        {
+                        let edit_res = if is_media_card {
+                            service
+                                .tg
+                                .edit_message_caption_with_pos(
+                                    m.chat.id,
+                                    m.message_id,
+                                    &head,
+                                    &edit_opts,
+                                    is_visual_media,
+                                )
+                                .await
+                        } else {
+                            service
+                                .tg
+                                .edit_message_text(m.chat.id, m.message_id, &head, &edit_opts)
+                                .await
+                        };
+                        if edit_res.is_err() {
                             let _ = service
                                 .tg
                                 .edit_message_reply_markup(m.chat.id, m.message_id, Some(&retry_kb))
@@ -1537,10 +1696,16 @@ impl Bridge {
                     let chat_id = m.chat.id;
                     let msg_id = m.message_id;
                     let topic_id = m.message_thread_id;
+                    let is_media_card = tg_message_has_media(&m);
+                    let is_visual_media = tg_message_is_visual_media(&m);
                     let is_room =
                         conversation.ends_with("@chatroom") || conversation.ends_with("@im.chatroom");
                     let cap = (!prefix_html.is_empty()).then_some(prefix_html.as_str());
-                    // Do not reply to the retry placeholder card because it is deleted right after delivery.
+                    let edit_opts = SendOptions {
+                        raw_wechat_content: true,
+                        ..Default::default()
+                    };
+                    // Last-resort send options if in-place editMessageMedia is unavailable (e.g. legacy text card).
                     let send_opts = SendOptions {
                         topic_id,
                         reply_to_message_id: None,
@@ -1549,6 +1714,7 @@ impl Bridge {
                     };
                     let compression = service.runtime_cfg.read().await.compression;
                     let mut sent_mid: Option<i64> = None;
+                    let mut replaced_in_place = false;
                     let mut downloaded_for_inbox: Option<Vec<u8>> = None;
                     match kind.as_str() {
                         "image" => {
@@ -1666,26 +1832,84 @@ impl Bridge {
                                 if b.len() > BOT_API_UPLOAD_SAFE_BYTES
                                     && let Some(bot_mtp) = &service.bot_mtproto
                                 {
-                                    sent_mid = bot_mtp
-                                        .send_large_file(
+                                    if is_media_card
+                                        && bot_mtp
+                                            .edit_large_stream_checked(
+                                                chat_id,
+                                                msg_id as i32,
+                                                "retry.jpg",
+                                                std::io::Cursor::new(b.clone()),
+                                                b.len(),
+                                                cap,
+                                                None,
+                                                false,
+                                                false,
+                                                None,
+                                                None,
+                                                None,
+                                                None,
+                                            )
+                                            .await
+                                            .is_ok()
+                                    {
+                                        replaced_in_place = true;
+                                        sent_mid = Some(msg_id);
+                                    } else {
+                                        sent_mid = bot_mtp
+                                            .send_large_file(
+                                                chat_id,
+                                                topic_id.map(|v| v as i32),
+                                                None,
+                                                "retry.jpg",
+                                                b,
+                                                cap,
+                                                false,
+                                            )
+                                            .await
+                                            .ok()
+                                            .map(i64::from);
+                                    }
+                                } else if b.len() > 5 * 1024 * 1024 {
+                                    if is_media_card
+                                        && service
+                                            .tg
+                                            .edit_message_media_document(
+                                                chat_id,
+                                                msg_id,
+                                                "retry.jpg",
+                                                b.clone(),
+                                                cap,
+                                                &edit_opts,
+                                            )
+                                            .await
+                                            .is_ok()
+                                    {
+                                        replaced_in_place = true;
+                                        sent_mid = Some(msg_id);
+                                    } else {
+                                        sent_mid = service
+                                            .tg
+                                            .send_document(chat_id, "retry.jpg", b, cap, &send_opts)
+                                            .await
+                                            .ok()
+                                            .map(|x| x.message_id);
+                                    }
+                                } else if is_media_card
+                                    && service
+                                        .tg
+                                        .edit_message_media_photo(
                                             chat_id,
-                                            topic_id.map(|v| v as i32),
-                                            None,
+                                            msg_id,
                                             "retry.jpg",
-                                            b,
+                                            b.clone(),
                                             cap,
-                                            false,
+                                            &edit_opts,
                                         )
                                         .await
-                                        .ok()
-                                        .map(i64::from);
-                                } else if b.len() > 5 * 1024 * 1024 {
-                                    sent_mid = service
-                                        .tg
-                                        .send_document(chat_id, "retry.jpg", b, cap, &send_opts)
-                                        .await
-                                        .ok()
-                                        .map(|x| x.message_id);
+                                        .is_ok()
+                                {
+                                    replaced_in_place = true;
+                                    sent_mid = Some(msg_id);
                                 } else {
                                     sent_mid = service
                                         .tg
@@ -1730,34 +1954,83 @@ impl Bridge {
                                 && !ogg.is_empty()
                             {
                                 downloaded_for_inbox = Some(ogg.clone());
-                                let voice_opts = SendOptions {
-                                    topic_id,
-                                    reply_to_message_id: None,
-                                    raw_wechat_content: true,
-                                    reply_markup: row_id_opt.map(|rid| {
-                                        InlineKeyboardMarkup::single_row(vec![
-                                            InlineButton::callback(
-                                                "🎙 微信语音转文字",
-                                                format!("wvt:{rid}"),
-                                            )
-                                            .with_style("primary"),
-                                        ])
-                                    }),
-                                    ..Default::default()
+                                let dur_sec = (dur_ms / 1000).max(1);
+                                let voice_markup = row_id_opt.map(|rid| {
+                                    InlineKeyboardMarkup::single_row(vec![
+                                        InlineButton::callback(
+                                            "🎙 微信语音转文字",
+                                            format!("wvt:{rid}"),
+                                        )
+                                        .with_style("primary"),
+                                    ])
+                                });
+                                let edited_in_place = if is_media_card
+                                    && let Some(bot_mtp) = &service.bot_mtproto
+                                {
+                                    let cb_btns = row_id_opt.map(|rid| {
+                                        vec![(
+                                            "🎙 微信语音转文字".to_string(),
+                                            format!("wvt:{rid}"),
+                                        )]
+                                    });
+                                    match bot_mtp
+                                        .edit_large_voice_checked(
+                                            chat_id,
+                                            msg_id as i32,
+                                            "voice.ogg",
+                                            ogg.clone(),
+                                            dur_sec,
+                                            cap,
+                                            cb_btns,
+                                        )
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            if let Some(ref kb) = voice_markup {
+                                                let _ = service
+                                                    .tg
+                                                    .edit_message_reply_markup(
+                                                        chat_id,
+                                                        msg_id,
+                                                        Some(kb),
+                                                    )
+                                                    .await;
+                                            }
+                                            true
+                                        }
+                                        Err(e) => {
+                                            warn!(%e, chat_id, msg_id, "in-place MTProto voice edit failed; falling back to sendVoice");
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    false
                                 };
-                                sent_mid = service
-                                    .tg
-                                    .send_voice(
-                                        chat_id,
-                                        "voice.ogg",
-                                        ogg,
-                                        Some((dur_ms / 1000).max(1)),
-                                        cap,
-                                        &voice_opts,
-                                    )
-                                    .await
-                                    .ok()
-                                    .map(|x| x.message_id);
+                                if edited_in_place {
+                                    replaced_in_place = true;
+                                    sent_mid = Some(msg_id);
+                                } else {
+                                    let voice_opts = SendOptions {
+                                        topic_id,
+                                        reply_to_message_id: None,
+                                        raw_wechat_content: true,
+                                        reply_markup: voice_markup,
+                                        ..Default::default()
+                                    };
+                                    sent_mid = service
+                                        .tg
+                                        .send_voice(
+                                            chat_id,
+                                            "voice.ogg",
+                                            ogg,
+                                            Some(dur_sec),
+                                            cap,
+                                            &voice_opts,
+                                        )
+                                        .await
+                                        .ok()
+                                        .map(|x| x.message_id);
+                                }
                             }
                         }
                         "video" => {
@@ -1846,15 +2119,13 @@ impl Bridge {
                                         && let Ok(file) = tokio::fs::File::open(&tmp).await
                                     {
                                         let upload_total = b.len() as u64;
-                                        let tracker = TransferProgressTracker::new_standalone(
+                                        let tracker = TransferProgressTracker::new_existing_with_pos(
                                             service.tg.clone(),
                                             chat_id,
-                                            SendOptions {
-                                                topic_id,
-                                                reply_to_message_id: Some(msg_id),
-                                                disable_notification: true,
-                                                ..Default::default()
-                                            },
+                                            msg_id,
+                                            is_media_card,
+                                            is_visual_media,
+                                            true,
                                             "wmr-video",
                                         );
                                         let ul_bytes = Arc::new(AtomicU64::new(0));
@@ -1863,6 +2134,9 @@ impl Bridge {
                                             Arc::clone(&ul_bytes),
                                             Duration::from_millis(500),
                                             move |done| {
+                                                if done >= upload_total {
+                                                    return None;
+                                                }
                                                 let pct = calc_percent(done, upload_total);
                                                 let html = build_transfer_progress_html(
                                                     None,
@@ -1875,28 +2149,83 @@ impl Bridge {
                                                 Some(("tg-upload", Some(pct), html, None))
                                             },
                                         );
-                                        sent_mid = bot_mtp
-                                            .send_large_stream_with_video_meta(
-                                                chat_id,
-                                                topic_id.map(|v| v as i32),
-                                                None,
-                                                "retry.mp4",
-                                                CountingReader::new(file, ul_bytes),
-                                                b.len(),
-                                                cap,
-                                                false,
-                                                pd,
-                                                pw,
-                                                ph,
-                                                thumb.or(cover),
-                                            )
-                                            .await
-                                            .ok()
-                                            .map(i64::from);
-                                        ul_poller.stop().await;
-                                        let _ = tracker.finish_success().await;
+                                        let thumb_for_mtp = thumb.or(cover);
+                                        let edited_ok = if is_media_card {
+                                            bot_mtp
+                                                .edit_large_stream_checked(
+                                                    chat_id,
+                                                    msg_id as i32,
+                                                    "retry.mp4",
+                                                    CountingReader::new(file, Arc::clone(&ul_bytes)),
+                                                    b.len(),
+                                                    cap,
+                                                    None,
+                                                    false,
+                                                    true,
+                                                    pd,
+                                                    pw,
+                                                    ph,
+                                                    thumb_for_mtp.clone(),
+                                                )
+                                                .await
+                                                .is_ok()
+                                        } else {
+                                            false
+                                        };
+                                        if edited_ok {
+                                            ul_poller.stop().await;
+                                            tracker.stop_without_delete().await;
+                                            replaced_in_place = true;
+                                            sent_mid = Some(msg_id);
+                                        } else if let Ok(file2) = tokio::fs::File::open(&tmp).await {
+                                            ul_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+                                            sent_mid = bot_mtp
+                                                .send_large_stream_with_video_meta(
+                                                    chat_id,
+                                                    topic_id.map(|v| v as i32),
+                                                    None,
+                                                    "retry.mp4",
+                                                    CountingReader::new(file2, ul_bytes),
+                                                    b.len(),
+                                                    cap,
+                                                    false,
+                                                    pd,
+                                                    pw,
+                                                    ph,
+                                                    thumb_for_mtp,
+                                                )
+                                                .await
+                                                .ok()
+                                                .map(i64::from);
+                                            ul_poller.stop().await;
+                                            tracker.stop_without_delete().await;
+                                        } else {
+                                            ul_poller.stop().await;
+                                            tracker.stop_without_delete().await;
+                                        }
                                     }
                                     let _ = tokio::fs::remove_file(&tmp).await;
+                                } else if is_media_card
+                                    && service
+                                        .tg
+                                        .edit_message_media_video_full(
+                                            chat_id,
+                                            msg_id,
+                                            "retry.mp4",
+                                            b.clone(),
+                                            pd,
+                                            pw,
+                                            ph,
+                                            thumb.clone(),
+                                            cover.clone(),
+                                            cap,
+                                            &edit_opts,
+                                        )
+                                        .await
+                                        .is_ok()
+                                {
+                                    replaced_in_place = true;
+                                    sent_mid = Some(msg_id);
                                 } else {
                                     sent_mid = service
                                         .tg
@@ -1935,19 +2264,57 @@ impl Bridge {
                             if let Some(b) = bytes {
                                 downloaded_for_inbox = Some(b.clone());
                                 if let Some(png) = prepare_static_sticker_png(&b) {
-                                    sent_mid = service
-                                        .tg
-                                        .send_photo(chat_id, "emoji.png", png, cap, &send_opts)
-                                        .await
-                                        .ok()
-                                        .map(|x| x.message_id);
+                                    if is_media_card
+                                        && service
+                                            .tg
+                                            .edit_message_media_photo(
+                                                chat_id,
+                                                msg_id,
+                                                "emoji.png",
+                                                png.clone(),
+                                                cap,
+                                                &edit_opts,
+                                            )
+                                            .await
+                                            .is_ok()
+                                    {
+                                        replaced_in_place = true;
+                                        sent_mid = Some(msg_id);
+                                    } else {
+                                        sent_mid = service
+                                            .tg
+                                            .send_photo(chat_id, "emoji.png", png, cap, &send_opts)
+                                            .await
+                                            .ok()
+                                            .map(|x| x.message_id);
+                                    }
                                 } else if b.starts_with(b"GIF8") {
-                                    sent_mid = service
-                                        .tg
-                                        .send_animation(chat_id, "emoji.gif", b, cap, &send_opts)
-                                        .await
-                                        .ok()
-                                        .map(|x| x.message_id);
+                                    if is_media_card
+                                        && service
+                                            .tg
+                                            .edit_message_media_animation(
+                                                chat_id,
+                                                msg_id,
+                                                "emoji.gif",
+                                                b.clone(),
+                                                cap,
+                                                &edit_opts,
+                                            )
+                                            .await
+                                            .is_ok()
+                                    {
+                                        replaced_in_place = true;
+                                        sent_mid = Some(msg_id);
+                                    } else {
+                                        sent_mid = service
+                                            .tg
+                                            .send_animation(
+                                                chat_id, "emoji.gif", b, cap, &send_opts,
+                                            )
+                                            .await
+                                            .ok()
+                                            .map(|x| x.message_id);
+                                    }
                                 } else if b.len() >= 12
                                     && &b[0..4] == b"RIFF"
                                     && &b[8..12] == b"WEBP"
@@ -1955,14 +2322,32 @@ impl Bridge {
                                     if let Ok(gif) = service.media.animated_webp_to_gif(&b).await
                                         && !gif.is_empty()
                                     {
-                                        sent_mid = service
-                                            .tg
-                                            .send_animation(
-                                                chat_id, "emoji.gif", gif, cap, &send_opts,
-                                            )
-                                            .await
-                                            .ok()
-                                            .map(|x| x.message_id);
+                                        if is_media_card
+                                            && service
+                                                .tg
+                                                .edit_message_media_animation(
+                                                    chat_id,
+                                                    msg_id,
+                                                    "emoji.gif",
+                                                    gif.clone(),
+                                                    cap,
+                                                    &edit_opts,
+                                                )
+                                                .await
+                                                .is_ok()
+                                        {
+                                            replaced_in_place = true;
+                                            sent_mid = Some(msg_id);
+                                        } else {
+                                            sent_mid = service
+                                                .tg
+                                                .send_animation(
+                                                    chat_id, "emoji.gif", gif, cap, &send_opts,
+                                                )
+                                                .await
+                                                .ok()
+                                                .map(|x| x.message_id);
+                                        }
                                     } else {
                                         sent_mid = service
                                             .tg
@@ -1971,6 +2356,22 @@ impl Bridge {
                                             .ok()
                                             .map(|x| x.message_id);
                                     }
+                                } else if is_media_card
+                                    && service
+                                        .tg
+                                        .edit_message_media_photo(
+                                            chat_id,
+                                            msg_id,
+                                            "emoji.png",
+                                            b.clone(),
+                                            cap,
+                                            &edit_opts,
+                                        )
+                                        .await
+                                        .is_ok()
+                                {
+                                    replaced_in_place = true;
+                                    sent_mid = Some(msg_id);
                                 } else {
                                     sent_mid = service
                                         .tg
@@ -1991,17 +2392,19 @@ impl Bridge {
                         if !tok_owned.starts_with("row:") {
                             service.interactions.lock().await.callbacks.remove(&tok_owned);
                         }
-                        if let Ok(Some(mut link)) =
-                            service.store.find_link_by_tg(chat_id, msg_id).await
-                        {
-                            link.tg_message_id = new_mid;
-                            let _ = service.store.save_message_link(&link).await;
-                        }
-                        if service.tg.delete_message(chat_id, msg_id).await.is_err() {
-                            let _ = service
-                                .tg
-                                .edit_message_reply_markup(chat_id, msg_id, Some(&remaining_kb))
-                                .await;
+                        if !replaced_in_place {
+                            if let Ok(Some(mut link)) =
+                                service.store.find_link_by_tg(chat_id, msg_id).await
+                            {
+                                link.tg_message_id = new_mid;
+                                let _ = service.store.save_message_link(&link).await;
+                            }
+                            if service.tg.delete_message(chat_id, msg_id).await.is_err() {
+                                let _ = service
+                                    .tg
+                                    .edit_message_reply_markup(chat_id, msg_id, Some(&remaining_kb))
+                                    .await;
+                            }
                         }
                     } else {
                         let mut retry_rows = remaining_kb.rows;
@@ -2024,21 +2427,29 @@ impl Bridge {
                                 "{prefix_html}\n{kind_label}\n重试下载失败，请在微信客户端查看或稍后再试。"
                             )
                         };
-                        if service
-                            .tg
-                            .edit_message_text(
-                                chat_id,
-                                msg_id,
-                                &err_html,
-                                &SendOptions {
-                                    reply_markup: Some(retry_kb.clone()),
-                                    raw_wechat_content: true,
-                                    ..Default::default()
-                                },
-                            )
-                            .await
-                            .is_err()
-                        {
+                        let err_opts = SendOptions {
+                            reply_markup: Some(retry_kb.clone()),
+                            raw_wechat_content: true,
+                            ..Default::default()
+                        };
+                        let edit_res = if is_media_card {
+                            service
+                                .tg
+                                .edit_message_caption_with_pos(
+                                    chat_id,
+                                    msg_id,
+                                    &err_html,
+                                    &err_opts,
+                                    is_visual_media,
+                                )
+                                .await
+                        } else {
+                            service
+                                .tg
+                                .edit_message_text(chat_id, msg_id, &err_html, &err_opts)
+                                .await
+                        };
+                        if edit_res.is_err() {
                             let _ = service
                                 .tg
                                 .edit_message_reply_markup(chat_id, msg_id, Some(&retry_kb))

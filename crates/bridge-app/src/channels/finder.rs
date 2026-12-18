@@ -22,7 +22,12 @@ impl Bridge {
             .tg
             .answer_callback_query(&cb.id, Some("正在解析视频号…"), false)
             .await;
-        let is_photo_card = msg.photo.is_some();
+        let is_media_card = msg.photo.is_some()
+            || msg.document.is_some()
+            || msg.video.is_some()
+            || msg.animation.is_some();
+        let is_visual_media =
+            msg.photo.is_some() || msg.video.is_some() || msg.animation.is_some();
         let sender_header_html = {
             let sid = row.sender_id.as_deref().unwrap_or("").trim();
             let raw_name = row
@@ -137,8 +142,17 @@ impl Bridge {
                     raw_wechat_content: true,
                     ..Default::default()
                 };
-                if is_photo_card {
-                    match tg.edit_message_caption(chat_id, message_id, &cap, &opts).await {
+                if is_media_card {
+                    match tg
+                        .edit_message_caption_with_pos(
+                            chat_id,
+                            message_id,
+                            &cap,
+                            &opts,
+                            is_visual_media,
+                        )
+                        .await
+                    {
                         Ok(val) => {
                             if let Ok(m) = serde_json::from_value::<telegram::TgMessage>(val)
                                 && tg.observe_custom_emoji_result(chat_id, &cap, &m)
@@ -150,7 +164,13 @@ impl Bridge {
                                     )
                                     .await;
                                 let _ = tg
-                                    .edit_message_caption(chat_id, message_id, &cap_fb, &opts)
+                                    .edit_message_caption_with_pos(
+                                        chat_id,
+                                        message_id,
+                                        &cap_fb,
+                                        &opts,
+                                        is_visual_media,
+                                    )
                                     .await;
                             }
                         }
@@ -166,7 +186,13 @@ impl Bridge {
                                 )
                                 .await;
                             let _ = tg
-                                .edit_message_caption(chat_id, message_id, &cap_fb, &opts)
+                                .edit_message_caption_with_pos(
+                                    chat_id,
+                                    message_id,
+                                    &cap_fb,
+                                    &opts,
+                                    is_visual_media,
+                                )
                                 .await;
                         }
                         Err(_) => {}
@@ -316,6 +342,81 @@ impl Bridge {
                 (!resolved_caption_fb.is_empty()).then_some(resolved_caption_fb.as_str());
             if images.len() == 1 {
                 let img = images.remove(0);
+                let edit_opts = SendOptions {
+                    raw_wechat_content: true,
+                    ..Default::default()
+                };
+                let edited_in_place = if is_media_card {
+                    match self
+                        .tg
+                        .edit_message_media_photo(
+                            msg.chat.id,
+                            msg.message_id,
+                            "channels.jpg",
+                            img.clone(),
+                            cap_res,
+                            &edit_opts,
+                        )
+                        .await
+                    {
+                        Ok(val) => {
+                            if let Some(c) = cap_res
+                                && let Ok(m) = serde_json::from_value::<telegram::TgMessage>(val)
+                                && self.tg.observe_custom_emoji_result(msg.chat.id, c, &m)
+                            {
+                                let _ = self
+                                    .store
+                                    .set_kv(
+                                        "telegram-emoji-probe",
+                                        &self.tg.export_custom_emoji_cache().to_string(),
+                                    )
+                                    .await;
+                                if let Some(fb) = cap_res_fb {
+                                    let _ = self
+                                        .tg
+                                        .edit_message_caption(
+                                            msg.chat.id,
+                                            msg.message_id,
+                                            fb,
+                                            &edit_opts,
+                                        )
+                                        .await;
+                                }
+                            }
+                            true
+                        }
+                        Err(err)
+                            if telegram::is_custom_emoji_rejected_err(&err)
+                                && cap_res.is_some_and(|c| c.contains("<tg-emoji")) =>
+                        {
+                            self.tg.mark_custom_emoji_rejected(msg.chat.id);
+                            let _ = self
+                                .store
+                                .set_kv(
+                                    "telegram-emoji-probe",
+                                    &self.tg.export_custom_emoji_cache().to_string(),
+                                )
+                                .await;
+                            self.tg
+                                .edit_message_media_photo(
+                                    msg.chat.id,
+                                    msg.message_id,
+                                    "channels.jpg",
+                                    img.clone(),
+                                    cap_res_fb,
+                                    &edit_opts,
+                                )
+                                .await
+                                .is_ok()
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                };
+                if edited_in_place {
+                    return Ok(());
+                }
                 match self
                     .tg
                     .send_photo(msg.chat.id, "channels.jpg", img.clone(), cap_res, &opts)
@@ -412,14 +513,15 @@ impl Bridge {
                 raw_wechat_content: true,
                 ..Default::default()
             };
-            if is_photo_card {
+            if is_media_card {
                 match self
                     .tg
-                    .edit_message_caption(
+                    .edit_message_caption_with_pos(
                         msg.chat.id,
                         msg.message_id,
                         &base_caption_html,
                         &restore_opts,
+                        is_visual_media,
                     )
                     .await
                 {
@@ -438,11 +540,12 @@ impl Bridge {
                                 .await;
                             let _ = self
                                 .tg
-                                .edit_message_caption(
+                                .edit_message_caption_with_pos(
                                     msg.chat.id,
                                     msg.message_id,
                                     &base_caption_fb,
                                     &restore_opts,
+                                    is_visual_media,
                                 )
                                 .await;
                         }
@@ -461,11 +564,12 @@ impl Bridge {
                             .await;
                         let _ = self
                             .tg
-                            .edit_message_caption(
+                            .edit_message_caption_with_pos(
                                 msg.chat.id,
                                 msg.message_id,
                                 &base_caption_fb,
                                 &restore_opts,
+                                is_visual_media,
                             )
                             .await;
                     }
@@ -559,11 +663,12 @@ impl Bridge {
             }
         };
         let card_prefix_opt = (!card_prefix.is_empty()).then_some(card_prefix.as_str());
-        let tracker = TransferProgressTracker::new_existing(
+        let tracker = TransferProgressTracker::new_existing_with_pos(
             self.tg.clone(),
             msg.chat.id,
             msg.message_id,
-            is_photo_card,
+            is_media_card,
+            is_visual_media,
             true,
             "channels-video",
         );
@@ -754,14 +859,15 @@ impl Bridge {
                 raw_wechat_content: true,
                 ..Default::default()
             };
-            if is_photo_card {
+            if is_media_card {
                 match self
                     .tg
-                    .edit_message_caption(
+                    .edit_message_caption_with_pos(
                         msg.chat.id,
                         msg.message_id,
                         &base_caption_html,
                         &restore_opts,
+                        is_visual_media,
                     )
                     .await
                 {
@@ -780,11 +886,12 @@ impl Bridge {
                                 .await;
                             let _ = self
                                 .tg
-                                .edit_message_caption(
+                                .edit_message_caption_with_pos(
                                     msg.chat.id,
                                     msg.message_id,
                                     &base_caption_fb,
                                     &restore_opts,
+                                    is_visual_media,
                                 )
                                 .await;
                         }
@@ -803,11 +910,12 @@ impl Bridge {
                             .await;
                         let _ = self
                             .tg
-                            .edit_message_caption(
+                            .edit_message_caption_with_pos(
                                 msg.chat.id,
                                 msg.message_id,
                                 &base_caption_fb,
                                 &restore_opts,
+                                is_visual_media,
                             )
                             .await;
                     }
@@ -875,6 +983,7 @@ impl Bridge {
             }
         };
         if written > 48 * 1024 * 1024 {
+            let bot_mtp = self.bot_mtproto.as_ref().context("MTProto offline")?;
             let file = tokio::fs::File::open(&tmp_path).await?;
             let upload_total = written as u64;
             let ul_bytes = Arc::new(AtomicU64::new(0));
@@ -884,6 +993,9 @@ impl Bridge {
                 Arc::clone(&ul_bytes),
                 Duration::from_millis(500),
                 move |done| {
+                    if done >= upload_total {
+                        return None;
+                    }
                     let pct = calc_percent(done, upload_total);
                     let html = build_transfer_progress_html(
                         (!ul_prefix.is_empty()).then_some(ul_prefix.as_str()),
@@ -896,50 +1008,90 @@ impl Bridge {
                     Some(("tg-upload", Some(pct), html, None))
                 },
             );
-            let upload_res = self
-                .bot_mtproto
-                .as_ref()
-                .context("MTProto offline")?
-                .send_large_stream_checked(
-                    msg.chat.id,
-                    msg.message_thread_id.map(|id| id as i32),
-                    Some(msg.message_id as i32),
-                    "channels.mp4",
-                    CountingReader::new(file, ul_bytes),
-                    written,
-                    final_caption.as_deref(),
-                    final_caption_fb.as_deref(),
-                    false,
-                    true,
-                    duration,
-                    width,
-                    height,
-                    thumb_bytes.clone(),
+            let edited_res = if is_media_card {
+                Some(
+                    bot_mtp
+                        .edit_large_stream_checked(
+                            msg.chat.id,
+                            msg.message_id as i32,
+                            "channels.mp4",
+                            CountingReader::new(file, Arc::clone(&ul_bytes)),
+                            written,
+                            final_caption.as_deref(),
+                            final_caption_fb.as_deref(),
+                            false,
+                            true,
+                            duration,
+                            width,
+                            height,
+                            thumb_bytes.clone(),
+                        )
+                        .await,
                 )
-                .await;
-            ul_poller.stop().await;
-            tracker.stop_without_delete().await;
-            let (sent_mid, emoji_stripped) = upload_res?;
-            if emoji_stripped {
-                self.tg.mark_custom_emoji_rejected(msg.chat.id);
-                let _ = self
-                    .store
-                    .set_kv(
-                        "telegram-emoji-probe",
-                        &self.tg.export_custom_emoji_cache().to_string(),
-                    )
-                    .await;
+            } else {
+                None
+            };
+            match edited_res {
+                Some(Ok(emoji_stripped)) => {
+                    ul_poller.stop().await;
+                    tracker.stop_without_delete().await;
+                    if emoji_stripped {
+                        self.tg.mark_custom_emoji_rejected(msg.chat.id);
+                        let _ = self
+                            .store
+                            .set_kv(
+                                "telegram-emoji-probe",
+                                &self.tg.export_custom_emoji_cache().to_string(),
+                            )
+                            .await;
+                    }
+                }
+                _ => {
+                    ul_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+                    let file2 = tokio::fs::File::open(&tmp_path).await?;
+                    let upload_res = bot_mtp
+                        .send_large_stream_checked(
+                            msg.chat.id,
+                            msg.message_thread_id.map(|id| id as i32),
+                            Some(msg.message_id as i32),
+                            "channels.mp4",
+                            CountingReader::new(file2, ul_bytes),
+                            written,
+                            final_caption.as_deref(),
+                            final_caption_fb.as_deref(),
+                            false,
+                            true,
+                            duration,
+                            width,
+                            height,
+                            thumb_bytes.clone(),
+                        )
+                        .await;
+                    ul_poller.stop().await;
+                    tracker.stop_without_delete().await;
+                    let (sent_mid, emoji_stripped) = upload_res?;
+                    if emoji_stripped {
+                        self.tg.mark_custom_emoji_rejected(msg.chat.id);
+                        let _ = self
+                            .store
+                            .set_kv(
+                                "telegram-emoji-probe",
+                                &self.tg.export_custom_emoji_cache().to_string(),
+                            )
+                            .await;
+                    }
+                    if sent_mid > 0
+                        && let Ok(Some(mut orig_link)) =
+                            self.store.find_link_by_tg(msg.chat.id, msg.message_id).await
+                    {
+                        orig_link.tg_message_id = sent_mid as i64;
+                        orig_link.created_at = chrono::Utc::now().timestamp();
+                        let _ = self.store.save_message_link(&orig_link).await;
+                    }
+                    restore_base_card.await;
+                }
             }
-            if sent_mid > 0
-                && let Ok(Some(mut orig_link)) =
-                    self.store.find_link_by_tg(msg.chat.id, msg.message_id).await
-            {
-                orig_link.tg_message_id = sent_mid as i64;
-                orig_link.created_at = chrono::Utc::now().timestamp();
-                let _ = self.store.save_message_link(&orig_link).await;
-            }
-            restore_base_card.await;
-        } else if is_photo_card {
+        } else if is_media_card {
             tracker.stop_without_delete().await;
             let bytes = tokio::fs::read(&tmp_path).await?;
             // Exact `origin/v6` UX: replace cover preview in-place via `editMessageMedia`
@@ -1270,10 +1422,21 @@ impl Bridge {
             raw_wechat_content: true,
             ..Default::default()
         };
-        let edited = if m.photo.is_some() {
+        let is_media_card = m.photo.is_some()
+            || m.document.is_some()
+            || m.video.is_some()
+            || m.animation.is_some();
+        let is_visual_media = m.photo.is_some() || m.video.is_some() || m.animation.is_some();
+        let edited = if is_media_card {
             match self
                 .tg
-                .edit_message_caption(m.chat.id, m.message_id, &cap, &opts)
+                .edit_message_caption_with_pos(
+                    m.chat.id,
+                    m.message_id,
+                    &cap,
+                    &opts,
+                    is_visual_media,
+                )
                 .await
             {
                 Ok(val) => {
@@ -1289,7 +1452,13 @@ impl Bridge {
                             .await;
                         let _ = self
                             .tg
-                            .edit_message_caption(m.chat.id, m.message_id, &cap_fb, &opts)
+                            .edit_message_caption_with_pos(
+                                m.chat.id,
+                                m.message_id,
+                                &cap_fb,
+                                &opts,
+                                is_visual_media,
+                            )
                             .await;
                     }
                     true
@@ -1306,7 +1475,13 @@ impl Bridge {
                         )
                         .await;
                     self.tg
-                        .edit_message_caption(m.chat.id, m.message_id, &cap_fb, &opts)
+                        .edit_message_caption_with_pos(
+                            m.chat.id,
+                            m.message_id,
+                            &cap_fb,
+                            &opts,
+                            is_visual_media,
+                        )
                         .await
                         .is_ok()
                 }
