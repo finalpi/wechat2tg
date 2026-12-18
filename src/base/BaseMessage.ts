@@ -39,6 +39,9 @@ export default interface BaseMessage {
         cleanupAfterSend?: boolean,
         onUploadProgress?: (uploaded: number, total: number) => void,
     },
+    // Set when the WebUI retry worker re-delivers a failed Telegram-origin send.
+    retry?: boolean,
+    retryLegacyId?: number,
     // 名片微信id
     businessCardId?: string,
     location?: WechatLocation,

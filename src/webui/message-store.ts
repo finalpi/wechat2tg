@@ -323,6 +323,10 @@ export class WebMessageStore {
     async claimSync(id:number) {
         return (await this.execute('UPDATE inbox SET telegramStatus=\'syncing\',telegramTracked=1 WHERE id=? AND hidden=0 AND telegramStatus NOT IN (\'synced\',\'syncing\',\'excluded\')',[id])).changes === 1
     }
+    async claimMediaRetry(id:number, expected:string, next:string) {
+        // Compare-and-swap on the full details document: only one worker may own a retry.
+        return (await this.execute('UPDATE inbox SET details=? WHERE id=? AND details=?',[next,id,expected])).changes === 1
+    }
     async claimRevoke(id:number,requestId:string){
         return (await this.execute('UPDATE inbox SET revokeStatus=\'revoking\',revokeRequestId=? WHERE id=? AND revokeStatus NOT IN (\'revoked\',\'revoking\')',[requestId,id])).changes === 1
     }

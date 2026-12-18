@@ -28,6 +28,10 @@ export class MessageService {
         return await this.repository.getByBotMsgId(chatId, tgBotMsgId, threadId)
     }
 
+    async getById(id: number) {
+        return await this.repository.getById(id)
+    }
+
     async getByFhMsgId(fhMsgId: string) {
         return await this.repository.getByFhMsgId(fhMsgId)
     }
