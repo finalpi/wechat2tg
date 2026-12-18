@@ -141,8 +141,20 @@ export class WeChatClient extends AbstractClient {
 
     private reportWechatSendFailure(message:BaseMessage,error:any,notice = '消息发送失败！'){
         this.logger.error(error)
+        // Retry attempts are already visible in the WebUI and must not spam a chat.
+        if(message.retry)return
         const bot:Telegraf = WeChatClient.getSpyClient('botClient')?.client
-        if(bot?.telegram)void bot.telegram.sendMessage(message.chatId,notice,{message_thread_id:message.threadId,reply_parameters:{message_id:parseInt(message.id)}}).catch(()=>undefined)
+        if(!bot?.telegram)return
+        void this.configurationService.getConfig().then(configuration=>{
+            const owner = Number(configuration?.chatId)
+            // Deliver the notice to the owner's private chat instead of the bound group.
+            const target = Number.isSafeInteger(owner) && owner > 0 ? owner : message.chatId
+            const fileName = message.file?.fileName ? `\n${message.file.fileName}` : ''
+            const reply = target === message.chatId && Number.isSafeInteger(parseInt(message.id))
+                ? {reply_parameters:{message_id:parseInt(message.id)}}
+                : {}
+            return bot.telegram.sendMessage(target,`${notice}${fileName}`,reply)
+        }).catch(()=>undefined)
     }
 
     private markWechatRejection(error:any){
@@ -382,8 +394,9 @@ export class WeChatClient extends AbstractClient {
             message.conversationWxId = binding.wxId
             message.wxId = binding.wxId
             const journal = this.outboundJournal(),entry = journal ? await this.recordTelegramJournal(()=>journal.begin(message,{wxId:binding.wxId,selfId:this._wxInfo?.wxid || '',selfName:this._wxInfo?.nickName}),null) : null
-            if(entry?.duplicate)return true
+            if(entry?.duplicate && !message.retry)return true
             context = {entry,journal,binding}
+            if(message.retryLegacyId)context.legacy = await this.messageService.getById(message.retryLegacyId).catch(()=>undefined) || undefined
             const contexts = this.telegramSendContexts || (this.telegramSendContexts = new WeakMap())
             contexts.set(message,context)
             if(!this.hasReady || !this.hasLogin){
@@ -393,8 +406,10 @@ export class WeChatClient extends AbstractClient {
                 return false
             }
             try{
-                const entity = Object.assign(new Message(),{chatId:message.chatId,threadId:message.threadId,conversationWxId:binding.wxId,tgBotMsgId:parseInt(message.id),wxSenderId:this._wxInfo?.wxid || '',type:message.type,content:message.content,createTime:Math.floor(Date.now() / 1000)})
-                context.legacy = await this.messageService.createOrUpdate(entity) || entity
+                if(!context.legacy){
+                    const entity = Object.assign(new Message(),{chatId:message.chatId,threadId:message.threadId,conversationWxId:binding.wxId,tgBotMsgId:parseInt(message.id),wxSenderId:this._wxInfo?.wxid || '',type:message.type,content:message.content,createTime:Math.floor(Date.now() / 1000)})
+                    context.legacy = await this.messageService.createOrUpdate(entity) || entity
+                }
             }catch{this.logger.warn('Telegram send legacy record could not be saved')}
             if(message.type === 0){
                 this.sendQueueHelper.addMessageWithMsgId(parseInt(message.id),message)

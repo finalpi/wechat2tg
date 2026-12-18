@@ -80,7 +80,7 @@ async function cleanupOldMessages() {
 AppDataSource.initialize()
     .then(async () => {
         return ConfigurationService.getInstance().getConfig().then(()=>{
-            const messages = createMessageCenter()
+            const messages = createMessageCenter(undefined, undefined, {retryWorker: true})
             let automation
             try {automation = createLiveAutomation(messages,settingsDatabase.document('automations'))} catch {console.error('[Automation] Storage unavailable; automation disabled, ordinary forwarding remains enabled')}
             webUIServer = startWebUI(config, {

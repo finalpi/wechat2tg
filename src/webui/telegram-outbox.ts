@@ -72,7 +72,7 @@ export class TelegramOutbox {
                 if(previous){const entry = {...fallback,id:previous.id,duplicate:true};this.rememberAccepted(requestId,entry);return entry}
                 const kind = kindFor(message),file = message.file
                 const body = file && String(message.content || '') === file.fileName ? '' : String(message.content ?? '')
-                const details:any = {origin:'telegram',telegram:{chatId:String(message.chatId),messageId:String(message.id),part,threadId:message.threadId,conversationWxId:context.wxId}}
+                const details:any = {origin:'telegram',sender:message.sender,telegram:{chatId:String(message.chatId),messageId:String(message.id),part,threadId:message.threadId,conversationWxId:context.wxId}}
                 if(context.quote){const reply = await this.replyTo(context.quote,context.wxId);if(reply)details.replyTo = reply}
                 if(file)Object.assign(details,{title:file.fileName,size:file.file.length})
                 if(kind === 'location' && message.location)Object.assign(details,message.location,{title:body})

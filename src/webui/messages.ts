@@ -52,6 +52,7 @@ import {
 } from '../service/WechatGroupManageService'
 import {deleteWechatFriend, FriendRemarkError} from '../service/WechatFriendRemarkService'
 import {syncSingleWechatRoom} from '../service/WechatSyncService'
+import {MediaRetryService, MediaRetryOutcome} from '../service/MediaRetryService'
 import {WxRoomRepository} from '../repository/WxRoomRepository'
 import {WxContactRepository} from '../repository/WxContactRepository'
 
@@ -104,7 +105,7 @@ function parseSafeWechatXml(raw:unknown) {
     return WxMessage.getXmlToJson(raw)
 }
 
-export function createMessageCenter(store = WebMessageStore.getInstance(),media = new WebMediaStore(store)): MessageCenterAdapter {
+export function createMessageCenter(store = WebMessageStore.getInstance(),media = new WebMediaStore(store),options: {retryWorker?: boolean} = {}): MessageCenterAdapter {
     const mentionService = createGroupMentionService(()=>client()?.hasLogin ? (client() as any)?.wxInfo?.wxid || '' : '')
     let groupMemberName: ReturnType<typeof createGroupMemberNameResolver>
     const revoking = new Map<number,Promise<any>>(),revokeSync = new Map<number,Promise<void>>()
@@ -390,6 +391,48 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
         void operation.finally(()=>synchronization.delete(id)).catch(() => undefined)
         return {id:row.id,telegramStatus:'syncing'}
     }
+    const retryTelegramOrigin = async(row:any):Promise<MediaRetryOutcome>=>{
+        const wx = client() as any
+        const bot = AbstractClient.getSpyClient('botClient') as any
+        if(!wx?.hasLogin || !bot?.hasLogin)return 'retry'
+        let details:any = {}
+        try{details = JSON.parse(row.details || '{}')}catch{return 'final'}
+        if(details?.origin !== 'telegram' || !row.attachmentId)return 'final'
+        const telegramId = Number(details.telegram?.messageId)
+        if(!Number.isSafeInteger(telegramId) || telegramId <= 0)return 'final'
+        const bindings = BindGroupService.getInstance()
+        const legacy = await bindings.getByWxId(row.wxId)
+        const binding = await bindings.resolveWechat(row.wxId, legacy?.alias || legacy?.name || row.wxId)
+        if(!binding || !binding.isReceive)return 'final'
+        const receipts = await AppDataSource.getRepository(Message).find({where:{chatId:binding.chatId,tgBotMsgId:telegramId},order:{id:'DESC'}})
+        // A native receipt already exists: the earlier attempt reached WeChat.
+        if(receipts.some(receipt => receipt.wxMsgId && receipt.wxMsgId !== '0'))return 'delivered'
+        const source = receipts.find(receipt => !receipt.wxMsgId || receipt.wxMsgId === '0')
+        const file = await media.get(row.attachmentId).catch(() => null)
+        if(!file)return 'final'
+        let prepared
+        try{prepared = await media.prepare(file)}catch{return 'retry'}
+        const message:BaseMessage = {
+            id:String(telegramId), senderId:row.senderId || '', wxId: '', sender: details.sender || '',
+            chatId:binding.chatId, threadId:binding.threadId, conversationWxId:row.wxId,
+            content:row.body || '', type:0, retry:true, ...(source ? {retryLegacyId:source.id} : {}),
+        }
+        if(prepared){
+            message.type = 1
+            message.content = ''
+            message.file = {file:prepared.buffer, fileName:prepared.name, duration:prepared.duration, sendType:prepared.sendType}
+        }
+        const replyRemote = String(details.replyTo?.remoteId || '')
+        if(replyRemote){
+            const original = await AppDataSource.getRepository(Message).findOneBy({wxMsgId:replyRemote, chatId:binding.chatId})
+            if(original?.tgBotMsgId > 0 && isSameTelegramDestination(original, binding.chatId, binding.threadId))message.param = {...(message.param || {}), reply_id:original.tgBotMsgId}
+        }
+        const success = await wx.sendMessage(message)
+        const current = await store.byId(row.id)
+        if(current?.status === 'submitted')return 'delivered'
+        // A successful send without a native receipt is uncertain: retrying could duplicate it.
+        return success === false ? 'retry' : 'final'
+    }
     const detailsFor = async(row:any)=>{
         const saved = row.details ? parsePrivateMessageJSON(row.details) : null
         if(row.type === 'solitaire'){
@@ -586,6 +629,11 @@ export function createMessageCenter(store = WebMessageStore.getInstance(),media 
         }
         return {row,owner,packet,guard}
     }
+    if(options.retryWorker)new MediaRetryService().start({
+        store,
+        retry:retryTelegramOrigin,
+        log:line=>console.warn(line),
+    })
     return {
         redPacketCover:async(id)=>{
             const target = await packetTarget(id)

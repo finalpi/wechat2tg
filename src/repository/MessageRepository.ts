@@ -36,6 +36,10 @@ export class MessageRepository {
         })
     }
 
+    async getById(id: number) {
+        return await this.repository.findOneBy({id})
+    }
+
     async getByFhMsgId(getByFhMsgId: string) {
         return await this.repository.findOneBy({
             fhMsgId: getByFhMsgId
