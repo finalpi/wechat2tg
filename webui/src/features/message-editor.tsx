@@ -6,6 +6,7 @@ import {editorHasPlainEmoji, editorSelection, editorText, renderEditor, setEdito
 export interface MessageEditorHandle {
   element: HTMLDivElement | null
   focus: () => void
+  clear: () => void
   setSelectionRange: (start: number, end: number) => void
   readonly selectionStart: number
   readonly selectionEnd: number
@@ -31,6 +32,8 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
   const element = useRef<HTMLDivElement>(null)
   const composing = useRef(false)
   const caret = useRef({start: props.value.length, end: props.value.length})
+  const lastPropValue = useRef(props.value)
+  const pendingClearPrefix = useRef<string | null>(null)
   const latest = useRef(props)
   latest.current = props
   const readCaret = () => element.current && editorSelection(element.current) || caret.current
@@ -40,6 +43,21 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
       if (element.current && element.current.ownerDocument.activeElement !== element.current) {
         element.current.focus()
       }
+    },
+    clear: () => {
+      const root = element.current
+      caret.current = {start: 0, end: 0}
+      if (!root) return
+      if (composing.current) {
+        const existing = editorText(root)
+        if (existing) pendingClearPrefix.current = existing
+        return
+      }
+      pendingClearPrefix.current = null
+      const focused = root.ownerDocument.activeElement === root
+      renderEditor(root, '')
+      root.dataset.empty = 'true'
+      if (focused) setEditorSelection(root, 0, 0)
     },
     setSelectionRange: (start, end) => {
       if (composing.current) return
@@ -55,8 +73,17 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
     get isComposing() {return composing.current},
   }), [])
   useLayoutEffect(() => {
+    const prevValue = lastPropValue.current
+    lastPropValue.current = props.value
     const root = element.current
-    if (!root || composing.current) return
+    if (!root) return
+    if (composing.current) {
+      if (props.value === '' && prevValue !== '') {
+        pendingClearPrefix.current = prevValue
+      }
+      return
+    }
+    pendingClearPrefix.current = null
     if (editorText(root) !== props.value || editorHasPlainEmoji(root) || !root.childNodes.length) {
       const selection = readCaret(), focused = root.ownerDocument.activeElement === root
       renderEditor(root, props.value)
@@ -134,7 +161,26 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
       props.onKeyDown(event)
     }}
     onCompositionStart={() => {composing.current = true; props.onCompositionStart()}}
-    onCompositionEnd={() => {composing.current = false; props.onCompositionEnd(); changed()}}
+    onCompositionEnd={() => {
+      composing.current = false
+      props.onCompositionEnd()
+      const root = element.current
+      const stalePrefix = pendingClearPrefix.current
+      pendingClearPrefix.current = null
+      if (root && stalePrefix) {
+        const currentText = editorText(root)
+        if (currentText.startsWith(stalePrefix)) {
+          const cleaned = currentText.slice(stalePrefix.length)
+          renderEditor(root, cleaned)
+          setEditorSelection(root, cleaned.length, cleaned.length)
+          caret.current = {start: cleaned.length, end: cleaned.length}
+          root.dataset.empty = cleaned ? 'false' : 'true'
+          props.onChange(cleaned, cleaned.length, cleaned.length)
+          return
+        }
+      }
+      changed()
+    }}
     onCopy={event => {
       const selection = readCaret()
       if (selection.start === selection.end) return

@@ -21,6 +21,7 @@ pub struct TelegramSenderStreak {
 struct StreakEntry {
     sender_key: String,
     sender_header: String,
+    is_self_fallback: bool,
     timestamp_ms: i64,
     day_key: (i32, u32, u32),
     seq: u64,
@@ -125,6 +126,17 @@ impl TelegramSenderStreak {
         )
     }
 
+    /// Returns true if the last Bot-delivered message in `(chat_id, topic_id)` was a
+    /// 1-on-1 Bot-side self message (`self_fallback`), meaning the next peer message must
+    /// display the peer's name header to establish a clear speaker boundary.
+    pub fn last_was_self_fallback(&self, chat_id: i64, topic_id: Option<i64>) -> bool {
+        let Ok(map) = self.entries.lock() else {
+            return false;
+        };
+        map.get(&lane_key(chat_id, topic_id))
+            .is_some_and(|e| e.is_self_fallback)
+    }
+
     /// Records the delivered sender as the active streak head for `(chat_id, topic_id)`.
     pub fn record_at(
         &self,
@@ -132,6 +144,28 @@ impl TelegramSenderStreak {
         topic_id: Option<i64>,
         sender_id: &str,
         sender_header: &str,
+        now_ms: i64,
+        day_key: (i32, u32, u32),
+    ) {
+        self.record_at_with_self_fallback(
+            chat_id,
+            topic_id,
+            sender_id,
+            sender_header,
+            false,
+            now_ms,
+            day_key,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_at_with_self_fallback(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        sender_id: &str,
+        sender_header: &str,
+        is_self_fallback: bool,
         now_ms: i64,
         day_key: (i32, u32, u32),
     ) {
@@ -151,6 +185,7 @@ impl TelegramSenderStreak {
             StreakEntry {
                 sender_key,
                 sender_header: header.to_string(),
+                is_self_fallback,
                 timestamp_ms: now_ms,
                 day_key,
                 seq: next_seq,
@@ -173,7 +208,35 @@ impl TelegramSenderStreak {
         sender_header: &str,
     ) {
         let (now_ms, day_key) = now_ms_and_day();
-        self.record_at(chat_id, topic_id, sender_id, sender_header, now_ms, day_key);
+        self.record_at_with_self_fallback(
+            chat_id,
+            topic_id,
+            sender_id,
+            sender_header,
+            false,
+            now_ms,
+            day_key,
+        );
+    }
+
+    pub fn record_with_self_fallback(
+        &self,
+        chat_id: i64,
+        topic_id: Option<i64>,
+        sender_id: &str,
+        sender_header: &str,
+        is_self_fallback: bool,
+    ) {
+        let (now_ms, day_key) = now_ms_and_day();
+        self.record_at_with_self_fallback(
+            chat_id,
+            topic_id,
+            sender_id,
+            sender_header,
+            is_self_fallback,
+            now_ms,
+            day_key,
+        );
     }
 
     /// Explicitly resets the streak for a chat/topic (e.g. when a user sends a message

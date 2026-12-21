@@ -407,30 +407,58 @@ mod tests {
                         is_fallback_self_tag: false,
                     }
                 };
-                let collapsible = !lbl.prefix.is_empty() && !lbl.is_fallback_self_tag;
-                let collapsed = collapsible
-                    && streak.should_collapse_at(-500, None, sid, &lbl.prefix, false, true, ts, day);
-                let visible_prefix = if collapsed { "" } else { lbl.prefix.as_str() };
+                let switch_prefix = if contact_tpl.trim().is_empty() && !own && lbl.prefix.is_empty()
+                {
+                    format!(r#"<a href="{SENDER_LINK_URL}">{}</a>"#, escape_html(name))
+                } else {
+                    String::new()
+                };
+                let mut switched_peer = false;
+                let visible_prefix = if !switch_prefix.is_empty()
+                    && streak.last_was_self_fallback(-500, None)
+                {
+                    switched_peer = true;
+                    switch_prefix.as_str()
+                } else if !lbl.prefix.is_empty()
+                    && streak.should_collapse_at(-500, None, sid, &lbl.prefix, false, true, ts, day)
+                {
+                    ""
+                } else {
+                    lbl.prefix.as_str()
+                };
                 rendered.push(body("#[identity]#[br]#[body]", visible_prefix, text, name));
-                if lbl.is_fallback_self_tag || lbl.prefix.is_empty() {
+                if switched_peer {
+                    streak.record_at_with_self_fallback(-500, None, sid, &switch_prefix, false, ts, day);
+                } else if lbl.prefix.is_empty() {
                     streak.reset(-500, None);
                 } else {
-                    streak.record_at(-500, None, sid, &lbl.prefix, ts, day);
+                    streak.record_at_with_self_fallback(
+                        -500,
+                        None,
+                        sid,
+                        &lbl.prefix,
+                        lbl.is_fallback_self_tag,
+                        ts,
+                        day,
+                    );
                 }
             }
             rendered
         };
 
-        // Issue #95: default empty CONTACT_MESSAGE_GROUP keeps self tag on A1..A4 so B1..B3 are clearly the peer.
+        // Default empty CONTACT_MESSAGE_GROUP: consecutive self messages collapse cleanly under
+        // `me_tag`, and the very next peer message (`B1`) displays `peer_tag` so `B1..B3` never
+        // appear to belong to `self`, then `A4` re-establishes `me_tag` on switch back.
         let default_out = simulate("");
         let me_tag = format!(r#"<a href="{SENDER_LINK_URL}">我</a>"#);
+        let peer_tag = format!(r#"<a href="{SENDER_LINK_URL}">张三</a>"#);
         assert_eq!(
             default_out,
             vec![
                 format!("{me_tag}\nA1"),
-                format!("{me_tag}\nA2"),
-                format!("{me_tag}\nA3"),
-                "B1".to_string(),
+                "A2".to_string(),
+                "A3".to_string(),
+                format!("{peer_tag}\nB1"),
                 "B2".to_string(),
                 "B3".to_string(),
                 format!("{me_tag}\nA4"),
@@ -439,7 +467,6 @@ mod tests {
 
         // Explicit non-empty CONTACT_MESSAGE_GROUP collapses both sides symmetrically and tags B1 & A4 on switch.
         let custom_out = simulate(r#"<a href="https://wx.invalid">#[name]</a>"#);
-        let peer_tag = format!(r#"<a href="{SENDER_LINK_URL}">张三</a>"#);
         assert_eq!(
             custom_out,
             vec![

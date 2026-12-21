@@ -739,18 +739,27 @@ impl Bridge {
             None
         };
         let delivery_streak = envelope.streak.clone();
-        if let Some(ref meta) = delivery_streak
-            && meta.collapsible
-            && self.sender_streak.should_collapse(
-                item.tg_chat_id,
-                item.tg_topic_id,
-                &meta.sender_id,
-                &meta.prefix,
-                resolved_reply_id.is_some(),
-                self.runtime_cfg.read().await.collapse_consecutive_sender,
-            )
-        {
-            envelope.strip_streak_prefix(&meta.prefix);
+        let mut switched_peer_header = false;
+        if let Some(ref meta) = delivery_streak {
+            if !meta.switch_prefix.is_empty()
+                && self
+                    .sender_streak
+                    .last_was_self_fallback(item.tg_chat_id, item.tg_topic_id)
+            {
+                envelope.prepend_streak_prefix(&meta.switch_prefix);
+                switched_peer_header = true;
+            } else if meta.collapsible
+                && self.sender_streak.should_collapse(
+                    item.tg_chat_id,
+                    item.tg_topic_id,
+                    &meta.sender_id,
+                    &meta.prefix,
+                    resolved_reply_id.is_some(),
+                    self.runtime_cfg.read().await.collapse_consecutive_sender,
+                )
+            {
+                envelope.strip_streak_prefix(&meta.prefix);
+            }
         }
         let payload = envelope.payload;
         let base_opts = SendOptions {
@@ -2133,15 +2142,27 @@ impl Bridge {
             .await
             .map_err(|_| TelegramError::Transport("failed to commit Telegram delivery".into()))?;
         if let Some(ref meta) = delivery_streak {
-            if meta.resets {
+            if switched_peer_header {
+                self.sender_streak.record_with_self_fallback(
+                    item.tg_chat_id,
+                    item.tg_topic_id,
+                    &meta.sender_id,
+                    &meta.switch_prefix,
+                    false,
+                );
+            } else if meta.resets {
                 self.sender_streak.reset(item.tg_chat_id, item.tg_topic_id);
             } else if meta.has_header {
-                self.sender_streak.record(
+                self.sender_streak.record_with_self_fallback(
                     item.tg_chat_id,
                     item.tg_topic_id,
                     &meta.sender_id,
                     &meta.prefix,
+                    meta.self_fallback,
                 );
+            } else if !meta.switch_prefix.is_empty() {
+                // Headerless peer message in a 1-on-1 DM: clear any stale self-fallback state.
+                self.sender_streak.reset(item.tg_chat_id, item.tg_topic_id);
             }
         }
         if let Some(ref wui) = self.webui_state {

@@ -70,6 +70,7 @@ export function ChatMessageCard({
                   variant={frameless ? 'frameless' : outgoing ? 'sent' : 'received'}
                   layout="chat"
                   align={outgoing ? 'end' : 'start'}
+                  tail={!frameless && first ? (outgoing ? 'right' : 'left') : undefined}
                 >
                   <BubbleContent layout={frameless ? 'frameless' : 'conversation'} data-message-card>
                     <div data-slot="message-body" className="flex min-w-0 flex-col gap-1.5">

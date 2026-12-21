@@ -2275,7 +2275,55 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
             raw_wechat_content: true,
         }
     };
-    let payload_json = match serde_json::to_string(&payload) {
+    let resets_streak = matches!(
+        msg.msg_type.as_deref(),
+        Some("sticker" | "location" | "contact_card")
+    );
+    let self_fallback = group_tpl.trim().is_empty()
+        && !is_room_wx
+        && !is_official_wx
+        && msg.direction == "outgoing"
+        && !resets_streak;
+    let switch_prefix = if group_tpl.trim().is_empty()
+        && !is_room_wx
+        && !is_official_wx
+        && msg.direction != "outgoing"
+        && !resets_streak
+        && !escaped_best.is_empty()
+    {
+        format!(
+            "<a href=\"{}\">{escaped_best}</a>",
+            bridge_core::SENDER_LINK_URL
+        )
+    } else {
+        String::new()
+    };
+    let streak_collapsible = !identity.is_empty()
+        && !resets_streak
+        && !matches!(
+            msg.msg_type.as_deref(),
+            Some("file" | "chat_histroy" | "location" | "sticker")
+        );
+    let streak_sender_id = if !sender_id.is_empty() {
+        sender_id.to_string()
+    } else if msg.direction == "outgoing" {
+        "self".to_string()
+    } else {
+        msg.wxid.clone()
+    };
+    let envelope = bridge_core::OutboxPayloadEnvelope {
+        payload,
+        streak: Some(bridge_core::DeliveryStreakMeta {
+            sender_id: streak_sender_id,
+            prefix: identity.clone(),
+            collapsible: streak_collapsible,
+            resets: resets_streak,
+            has_header: !identity.is_empty() && !resets_streak,
+            self_fallback,
+            switch_prefix,
+        }),
+    };
+    let payload_json = match serde_json::to_string(&envelope) {
         Ok(s) => s,
         Err(e) => {
             if let Some(sp) = spooled_path {

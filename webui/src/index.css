@@ -244,6 +244,45 @@
   .chat-bubble {
     transition: background-color 140ms ease, box-shadow 140ms ease;
   }
+  .chat-bubble-sent {
+    --bubble-bg: color-mix(in oklch, var(--primary) 16%, var(--background));
+    --bubble-bg-hover: color-mix(in oklch, var(--primary) 22%, var(--background));
+    --bubble-border: color-mix(in oklch, var(--primary) 32%, var(--background));
+  }
+  .chat-bubble-received {
+    --bubble-bg: var(--card);
+    --bubble-bg-hover: color-mix(in oklch, var(--card) 94%, var(--foreground) 6%);
+    --bubble-border: color-mix(in oklch, var(--border) 88%, var(--background));
+  }
+  .chat-bubble-sent > [data-slot="bubble-content"],
+  .chat-bubble-received > [data-slot="bubble-content"] {
+    background-color: var(--bubble-bg);
+    border: 1px solid var(--bubble-border);
+  }
+  .chat-bubble-sent:hover > [data-slot="bubble-content"],
+  .chat-bubble-received:hover > [data-slot="bubble-content"] {
+    background-color: var(--bubble-bg-hover);
+  }
+  .chat-bubble-sent[data-tail="right"] > [data-slot="bubble-content"] {
+    border-top-right-radius: 6px;
+  }
+  .chat-bubble-received[data-tail="left"] > [data-slot="bubble-content"] {
+    border-top-left-radius: 6px;
+  }
+  .chat-bubble-tail-fill {
+    fill: var(--bubble-bg);
+    transition: fill 140ms ease;
+  }
+  .chat-bubble-sent:hover .chat-bubble-tail-fill,
+  .chat-bubble-received:hover .chat-bubble-tail-fill {
+    fill: var(--bubble-bg-hover);
+  }
+  .chat-bubble-tail-stroke {
+    stroke: var(--bubble-border);
+  }
+  .chat-message-group[data-outgoing="true"] .chat-group-messages {
+    padding-right: 7px;
+  }
 
   /* Hover action bar beside each message bubble */
   .message-actions {

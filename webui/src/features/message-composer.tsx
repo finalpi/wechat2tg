@@ -621,10 +621,14 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     }
   }, [draft, online, token, contact.wxId, onSent, onAuthError, closeSlashDock])
 
+  const bodyRef = useRef(body)
+  bodyRef.current = body
+
   const submit = async () => {
     if (!busyRef.current && !draft.inFlight && !attempt.current && !hasFiles && !quote) {
       const slash = parseSlashCommand(body)
       if (slash) {
+        textarea.current?.clear()
         setBody('')
         setInlineMentions([])
         selection.current = {start: 0, end: 0}
@@ -635,8 +639,23 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     if (busyRef.current || draft.inFlight || !online || (!attempt.current && !body.trim() && !hasFiles)) return
     busyRef.current = true; draft.inFlight = true; draft.error = ''; setBusy(true); setError('')
     setFocusAfterSend(false)
+    const sentBody = body
+    const sentQuote = quote
+    const sentSelected = selected
+    const sentAll = all
+    const sentInlineMentions = inlineMentions
     const totalFiles = files.length
-    const hasTextPart = Boolean(body.trim())
+    const hasTextPart = Boolean(sentBody.trim())
+    // For pure-text sends, clear the editor DOM and draft synchronously BEFORE awaiting the
+    // network request so immediate follow-up Chinese IME typing never merges with the sent text.
+    const optimisticTextSend = !attempt.current && totalFiles === 0 && hasTextPart
+    if (optimisticTextSend) {
+      textarea.current?.clear()
+      selection.current = {start: 0, end: 0}
+      Object.assign(draft, {body: '', quote: null, selected: [], all: false, inlineMentions: []})
+      setBody(''); setSelected([]); setAll(false); setInlineMentions([])
+      setShowMembers(false); setMentionTarget(null); setShowEmoji(false); onClearQuote()
+    }
     const setOneFile = (idx: number, next: FileUploadState) => {
       if (!mounted.current) return
       setFileProgress(prev => ({...prev, [idx]: next}))
@@ -663,9 +682,9 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       if (!attempt.current) {
         const id = createRequestId()
         const parts: SendMessage[] = []
-        const content = composerMentions(body, selected, all, inlineMentions)
+        const content = composerMentions(sentBody, sentSelected, sentAll, sentInlineMentions)
         if (hasTextPart) parts.push({wxId: contact.wxId, body: content.body, requestId: `${id}-text`,
-          ...(quote ? {replyToId: quote.id} : {}),
+          ...(sentQuote ? {replyToId: sentQuote.id} : {}),
           ...(content.mentions ? {mentions: content.mentions} : {}),
         })
         const sendAsVoice = files.length === 1 && voice
@@ -726,18 +745,34 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         onSent(row)
       }
       attempt.current = null
-      Object.assign(draft, {body: '', quote: null, files: [], voice: false, selected: [], all: false, inlineMentions: [], attempt: null, error: ''})
+      if (optimisticTextSend) {
+        Object.assign(draft, {files: [], voice: false, attempt: null, error: ''})
+      } else {
+        Object.assign(draft, {body: '', quote: null, files: [], voice: false, selected: [], all: false, inlineMentions: [], attempt: null, error: ''})
+      }
       if (!mounted.current) return
-      selection.current = {start: 0, end: 0}
-      setFocusAfterSend(true)
       setFileProgress({}); setSendSummary('')
       if (slashDock?.kind === 'ai-reply') closeSlashDock()
-      setPending(false); setBody(''); setFiles([]); setVoice(false); setSelected([]); setAll(false); setInlineMentions([]); setShowMembers(false); setMentionTarget(null); setShowEmoji(false); onClearQuote()
+      if (optimisticTextSend) {
+        setPending(false)
+      } else {
+        textarea.current?.clear()
+        selection.current = {start: 0, end: 0}
+        setFocusAfterSend(true)
+        setPending(false); setBody(''); setFiles([]); setVoice(false); setSelected([]); setAll(false); setInlineMentions([]); setShowMembers(false); setMentionTarget(null); setShowEmoji(false); onClearQuote()
+      }
     } catch (e) {
       const text = messageError(e)
       draft.error = text
       onAuthError(e)
       if (mounted.current) {
+        if (optimisticTextSend && !bodyRef.current.trim()) {
+          setBody(sentBody)
+          setInlineMentions(sentInlineMentions)
+          setSelected(sentSelected)
+          setAll(sentAll)
+          Object.assign(draft, {body: sentBody, inlineMentions: sentInlineMentions, selected: sentSelected, all: sentAll})
+        }
         if (activeFileIdx >= 0 && activeFileIdx < totalFiles) {
           const f = files[activeFileIdx]
           setOneFile(activeFileIdx, {phase: 'error', loaded: 0, total: f.size, percent: null})
@@ -1042,7 +1077,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       )}
       <FieldGroup className="min-w-0 gap-1"><Field>
         <FieldLabel htmlFor="message-body" className="sr-only">{t('消息内容', 'Message body')}</FieldLabel>
-        <MessageEditor ref={textarea} value={body} disabled={locked} group={contact.kind === 'group'} expanded={showMembers}
+        <MessageEditor ref={textarea} value={body} disabled={pending || !online || (busy && hasFiles)} group={contact.kind === 'group'} expanded={showMembers}
           controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
           onChange={changeBody}
           onSelect={updateMentionQuery}
@@ -1068,6 +1103,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
                 e.preventDefault()
                 const exact = parseSlashCommand(body)
                 if (exact) {
+                  textarea.current?.clear()
                   setBody(''); setInlineMentions([]); setSlashDismissed(true)
                   void executeSlashCommand(exact)
                 } else {

@@ -671,6 +671,15 @@ pub struct DeliveryStreakMeta {
     pub resets: bool,
     #[serde(default)]
     pub has_header: bool,
+    /// True when this message is a Bot-side self message in a 1-on-1 DM whose
+    /// `CONTACT_MESSAGE_GROUP` template is empty (`fallback_self_label`).
+    #[serde(default)]
+    pub self_fallback: bool,
+    /// Peer sender header (`<a href="https://wx.invalid">PeerName</a>`) to prepend at
+    /// Telegram delivery time when a 1-on-1 peer message immediately follows a Bot-side
+    /// `self_fallback` message, so the speaker boundary is unmistakable.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub switch_prefix: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -719,6 +728,52 @@ impl OutboxPayloadEnvelope {
             }
             TelegramDeliveryPayload::RichRecord { .. }
             | TelegramDeliveryPayload::Sticker { .. }
+            | TelegramDeliveryPayload::Venue { .. }
+            | TelegramDeliveryPayload::RecallEdit { .. } => {}
+        }
+    }
+
+    /// Prepends a rendered sender `prefix` to text/caption payloads at Telegram delivery time
+    /// when a 1-on-1 peer message immediately follows a Bot-side self message.
+    pub fn prepend_streak_prefix(&mut self, prefix: &str) {
+        if prefix.is_empty() {
+            return;
+        }
+        match &mut self.payload {
+            TelegramDeliveryPayload::HtmlText { html, .. } => {
+                if !html.starts_with(prefix) {
+                    *html = format!("{prefix}\n{html}");
+                }
+            }
+            TelegramDeliveryPayload::Photo { caption_html, .. }
+            | TelegramDeliveryPayload::Voice { caption_html, .. }
+            | TelegramDeliveryPayload::Video { caption_html, .. }
+            | TelegramDeliveryPayload::Animation { caption_html, .. }
+            | TelegramDeliveryPayload::SpoolDocument { caption_html, .. }
+            | TelegramDeliveryPayload::SpoolVideo { caption_html, .. }
+            | TelegramDeliveryPayload::Document { caption_html, .. } => match caption_html {
+                Some(cap) if !cap.is_empty() => {
+                    if !cap.starts_with(prefix) {
+                        *cap = format!("{prefix}\n{cap}");
+                    }
+                }
+                _ => {
+                    *caption_html = Some(prefix.to_string());
+                }
+            },
+            TelegramDeliveryPayload::RichRecord {
+                rich_html,
+                compat_html,
+                ..
+            } => {
+                if !rich_html.is_empty() && !rich_html.starts_with(prefix) {
+                    *rich_html = format!("{prefix}\n{rich_html}");
+                }
+                if !compat_html.is_empty() && !compat_html.starts_with(prefix) {
+                    *compat_html = format!("{prefix}\n{compat_html}");
+                }
+            }
+            TelegramDeliveryPayload::Sticker { .. }
             | TelegramDeliveryPayload::Venue { .. }
             | TelegramDeliveryPayload::RecallEdit { .. } => {}
         }

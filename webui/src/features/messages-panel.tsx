@@ -587,7 +587,9 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                 </MessageScrollerItem>
               }
 
-              const showAvatarRail = !publication
+              // Common IM convention (Telegram / WhatsApp / iMessage): right-aligned outgoing bubbles
+              // are unmistakably "Me" without a redundant right-side self avatar or "我" fallback tile.
+              const showAvatarRail = !publication && !groupOutgoing
               return <MessageScrollerItem key={group.id} messageId={group.id} className="message-run">
                 {showGroupTime && <Marker variant="separator" className="mb-3 mt-1"><MarkerContent>{formatMessageDividerTime(first.timestamp)}</MarkerContent></Marker>}
                 <MessageGroup className="chat-message-group flex-row gap-2.5" data-sender={first.senderId || ''} data-outgoing={groupOutgoing}>

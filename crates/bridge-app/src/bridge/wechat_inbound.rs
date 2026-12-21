@@ -856,7 +856,6 @@ impl Bridge {
         );
         let has_sender_prefix = !raw_prefix.is_empty();
         let streak_collapsible = has_sender_prefix
-            && !sender_label.is_fallback_self_tag
             && !resets_streak
             && !matches!(
                 msg.content,
@@ -865,12 +864,43 @@ impl Bridge {
                     | MessageContent::OfficialArticles { .. }
                     | MessageContent::File { .. }
             );
+        // For 1-on-1 DMs with default empty `CONTACT_MESSAGE_GROUP`, peer messages omit the header
+        // when chatting from Telegram (right vs left), EXCEPT immediately after a Bot-side self
+        // message (`self_fallback`), where `outbox_delivery` prepends `switch_prefix` so the
+        // speaker switch is unmistakable.
+        let switch_prefix = if !msg.is_room
+            && official != Some(true)
+            && !msg.is_self
+            && raw_prefix.is_empty()
+            && !resets_streak
+        {
+            let peer_name = if !sender_display.trim().is_empty()
+                && sender_display.trim() != msg.sender_id
+            {
+                sender_display.trim()
+            } else {
+                binding.title.trim()
+            };
+            if peer_name.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#"<a href="{}">{}</a>"#,
+                    bridge_core::SENDER_LINK_URL,
+                    escape_html(peer_name)
+                )
+            }
+        } else {
+            String::new()
+        };
         let streak_meta = bridge_core::DeliveryStreakMeta {
             sender_id: msg.sender_id.clone(),
             prefix: raw_prefix.clone(),
             collapsible: streak_collapsible,
-            resets: resets_streak || sender_label.is_fallback_self_tag,
-            has_header: has_sender_prefix && !resets_streak && !sender_label.is_fallback_self_tag,
+            resets: resets_streak,
+            has_header: has_sender_prefix && !resets_streak,
+            self_fallback: sender_label.is_fallback_self_tag && !resets_streak,
+            switch_prefix,
         };
         let prefix = raw_prefix;
         let self_mention_names = if msg.is_room
