@@ -9,8 +9,10 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Send,
   Sparkles,
+  Terminal,
   Trash2,
   Webhook,
 } from 'lucide-react'
@@ -38,6 +40,27 @@ import type {
   Permission,
   RuleInput,
 } from '@/lib/automation-contracts'
+import {
+  analyzeScriptIo,
+  buildSmartWebhookCurl,
+  buildStructuredMessageEvent,
+  buildStructuredWebhookEvent,
+  buildWebhookSnippet,
+  defaultFieldsForContract,
+  kvToObject,
+  objectToKv,
+  parseDryRunResult,
+  type DryRunResult,
+  type KvEntry,
+  type WebhookRequestMode,
+} from '@/lib/automation-io'
+import {
+  RuleIoSummaryStrip,
+  ScriptIoContractBadges,
+  StructuredKvEditor,
+  StructuredRunResultCard,
+  WebhookPlaygroundDialog,
+} from '@/features/automation-io-views'
 
 interface Metadata {
   revision: string
@@ -134,10 +157,6 @@ function triggerBadgeText(trigger: AutomationRule['trigger']): string {
   if (trigger === 'webhook.received') return 'Webhook'
   if (trigger === 'solitaire.received') return tr('接龙', 'Solitaire')
   return tr('消息', 'Message')
-}
-
-function buildWebhookCurl(webhookId: string, secret: string) {
-  return `curl -X POST "${buildWebhookUrl(webhookId)}" \\\n  -H "Authorization: Bearer ${secret}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"text":"Hello from Webhook"}'`
 }
 
 function ScopeSelector({
@@ -276,6 +295,8 @@ export function AutomationPanel({token}: {token: string}) {
   const [scriptId, setScriptId] = useState('')
   const [scriptSource, setScriptSource] = useState('')
   const [paramsText, setParamsText] = useState('{}')
+  const [paramsKv, setParamsKv] = useState<KvEntry[]>([])
+  const [paramsRawMode, setParamsRawMode] = useState(false)
   const [keyword, setKeyword] = useState('')
   const [cooldownSeconds, setCooldownSeconds] = useState(3)
   const [maxActionsPerDay, setMaxActionsPerDay] = useState(100)
@@ -283,9 +304,19 @@ export function AutomationPanel({token}: {token: string}) {
   const [aiRequirement, setAiRequirement] = useState('')
   const [aiBusy, setAiBusy] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
-  const [testInput, setTestInput] = useState('')
-  const [testResult, setTestResult] = useState('')
   const [testOpen, setTestOpen] = useState(false)
+  const [testRawMode, setTestRawMode] = useState(false)
+  const [testInput, setTestInput] = useState('')
+  const [testWhMode, setTestWhMode] = useState<WebhookRequestMode>('json')
+  const [testWhFields, setTestWhFields] = useState<KvEntry[]>([])
+  const [testWhPlainText, setTestWhPlainText] = useState('Hello from Webhook')
+  const [testSenderName, setTestSenderName] = useState('')
+  const [testMsgText, setTestMsgText] = useState('')
+  const [testSolTitle, setTestSolTitle] = useState('')
+  const [testResult, setTestResult] = useState<DryRunResult | null>(null)
+
+  // Webhook Playground modal state (directly from a rule card)
+  const [playgroundRuleId, setPlaygroundRuleId] = useState('')
 
   // Reusable Function Editor state (in Functions tab — save directly, no drafts)
   const [fnDialogOpen, setFnDialogOpen] = useState(false)
@@ -349,13 +380,44 @@ export function AutomationPanel({token}: {token: string}) {
     return next
   }
 
+  const syncParamsState = (obj: Record<string, unknown>) => {
+    const hasComplex = Object.values(obj).some(v => typeof v !== 'string')
+    setParamsText(JSON.stringify(obj, null, 2))
+    setParamsKv(objectToKv(obj))
+    setParamsRawMode(hasComplex)
+  }
+
+  const resetStructuredTestInputs = (nextTrigger: TriggerKind, code: string, kw = '') => {
+    setTestResult(null)
+    setTestRawMode(false)
+    setTestInput('')
+    if (nextTrigger === 'webhook.received') {
+      const contract = analyzeScriptIo(code, nextTrigger)
+      const hasBody = contract.inputs.some(f => !f.isAlias && f.sources.includes('body'))
+      const hasQueryOnly = !hasBody && contract.inputs.some(f => !f.isAlias && f.sources.includes('query'))
+      const mode: WebhookRequestMode = hasQueryOnly ? 'query' : 'json'
+      const initFields = defaultFieldsForContract(contract, mode)
+      setTestWhMode(mode)
+      setTestWhFields(initFields)
+      setTestWhPlainText(initFields[0]?.value || 'Hello from Webhook')
+    } else if (nextTrigger === 'solitaire.received') {
+      setTestSenderName(t('测试成员', 'Test Member'))
+      setTestSolTitle(t('#接龙\n今日午餐', '#Group Note\nToday\'s Lunch'))
+      setTestMsgText(t('#接龙\n今日午餐\n1. 张三\n2. 李四', '#Group Note\nToday\'s Lunch\n1. Alice\n2. Bob'))
+    } else {
+      setTestSenderName(t('测试成员', 'Test Member'))
+      setTestSolTitle('')
+      setTestMsgText(kw || t('帮助', 'help'))
+    }
+  }
+
   const openNewRule = (preset: 'webhook' | 'message' | 'solitaire' | 'outbound') => {
     if (!meta) return
     setEditingRuleId('')
     setError('')
     setMoreOpen(false)
     setTestOpen(false)
-    setTestResult('')
+    setTestResult(null)
     setAiRequirement('')
     setRuleEnabled(true)
     setFnMode('inline')
@@ -370,36 +432,40 @@ export function AutomationPanel({token}: {token: string}) {
       setScopes([])
       setTargets(defaultTarget ? [cleanScope(defaultTarget)] : [])
       setScriptSource(meta.templates.webhook)
-      setParamsText(JSON.stringify({prefix: ''}, null, 2))
+      syncParamsState({prefix: ''})
       setCooldownSeconds(1)
       setMaxActionsPerDay(200)
+      resetStructuredTestInputs('webhook.received', meta.templates.webhook)
     } else if (preset === 'solitaire') {
       setTrigger('solitaire.received')
       setRuleName(t('微信群自动接龙', 'Auto Solitaire'))
       setScopes(defaultGroup ? [cleanScope(defaultGroup)] : [])
       setTargets([])
       setScriptSource(meta.templates.solitaire)
-      setParamsText(JSON.stringify({keyword: t('午餐', 'Lunch'), entry: ''}, null, 2))
+      syncParamsState({keyword: t('午餐', 'Lunch'), entry: ''})
       setCooldownSeconds(10)
       setMaxActionsPerDay(20)
+      resetStructuredTestInputs('solitaire.received', meta.templates.solitaire)
     } else if (preset === 'outbound') {
       setTrigger('message.received')
       setRuleName(t('消息推送到外部 Webhook', 'Forward Messages to Webhook'))
       setScopes(defaultGroup ? [cleanScope(defaultGroup)] : [])
       setTargets([])
       setScriptSource(meta.templates.outboundWebhook)
-      setParamsText(JSON.stringify({webhookUrl: 'http://10.0.0.1:8123/api/webhook/wechat', keyword: ''}, null, 2))
+      syncParamsState({webhookUrl: 'http://10.0.0.1:8123/api/webhook/wechat', keyword: ''})
       setCooldownSeconds(3)
       setMaxActionsPerDay(200)
+      resetStructuredTestInputs('message.received', meta.templates.outboundWebhook)
     } else {
       setTrigger('message.received')
       setRuleName(t('消息自动回复', 'Auto Reply'))
       setScopes(defaultGroup ? [cleanScope(defaultGroup)] : [])
       setTargets([])
       setScriptSource(meta.templates.reply)
-      setParamsText(JSON.stringify({keyword: t('帮助', 'help'), reply: t('收到，稍后处理。', 'Got it.')}, null, 2))
+      syncParamsState({keyword: t('帮助', 'help'), reply: t('收到，稍后处理。', 'Got it.')})
       setCooldownSeconds(10)
       setMaxActionsPerDay(50)
+      resetStructuredTestInputs('message.received', meta.templates.reply)
     }
     setEditorOpen(true)
   }
@@ -408,31 +474,37 @@ export function AutomationPanel({token}: {token: string}) {
     if (!meta) return
     const linkedScript = meta.scripts.find(s => s.id === item.scriptId)
     const sharedCount = meta.rules.filter(r => r.scriptId === item.scriptId).length
+    const latestCode = getLatestSource(linkedScript)
     setEditingRuleId(item.id)
     setRuleName(item.name)
     setTrigger(item.trigger)
     setScopes(item.scopes.map(cleanScope))
     setTargets(item.targets.map(cleanScope))
     setScriptId(item.scriptId)
-    setScriptSource(getLatestSource(linkedScript))
+    setScriptSource(latestCode)
     setFnMode(sharedCount > 1 ? 'reuse' : 'inline')
-    setParamsText(JSON.stringify(item.params || {}, null, 2))
+    syncParamsState(item.params || {})
     setKeyword(item.keyword || '')
     setCooldownSeconds(item.cooldownSeconds)
     setMaxActionsPerDay(item.maxActionsPerDay)
     setRuleEnabled(item.enabled)
     setMoreOpen(false)
     setTestOpen(false)
-    setTestResult('')
+    resetStructuredTestInputs(item.trigger, latestCode, item.keyword || '')
     setAiRequirement('')
     setError('')
     setEditorOpen(true)
   }
 
+  const resolveEditorParams = (): Record<string, unknown> | null => {
+    if (paramsRawMode) return parseJsonObject(paramsText)
+    return kvToObject(paramsKv, false)
+  }
+
   const saveRule = () =>
     runAction(async () => {
       if (!meta) return
-      const parsedParams = parseJsonObject(paramsText)
+      const parsedParams = resolveEditorParams()
       if (!parsedParams) throw new Error(t('参数必须是合法的 JSON 对象', 'Parameters must be a valid JSON object'))
       const activeCode = fnMode === 'reuse'
         ? getLatestSource(meta.scripts.find(s => s.id === scriptId))
@@ -523,57 +595,53 @@ export function AutomationPanel({token}: {token: string}) {
     }
   }
 
-  const buildSampleEventForEditor = () => {
+  const buildSampleEventForEditor = (): AutomationEvent => {
     if (trigger === 'webhook.received') {
-      const sampleTitle = t('服务器告警', 'Server Alert')
-      const sampleMsg = t('CPU 使用率 92%', 'CPU usage 92%')
-      const sampleBody = {title: sampleTitle, message: sampleMsg}
-      return JSON.stringify({
-        id: 'test-webhook-1',
-        source: 'webhook',
-        accountId: 'webhook',
-        groupId: 'test',
-        type: 'webhook.received',
-        text: sampleMsg,
-        sender: {id: 'webhook', name: 'Webhook'},
-        timestamp: Date.now(),
-        self: false,
-        webhook: {
-          id: 'test',
-          method: 'POST',
-          headers: {'content-type': 'application/json'},
-          query: {},
-          body: sampleBody,
-          rawBody: JSON.stringify(sampleBody),
-        },
-      }, null, 2)
+      const snippet = buildWebhookSnippet({
+        baseUrl: '/api/webhooks/test',
+        secret: '',
+        mode: testWhMode,
+        authMode: 'bearer',
+        fields: testWhFields,
+        plainText: testWhPlainText,
+      })
+      return buildStructuredWebhookEvent({
+        webhookId: 'test',
+        method: snippet.method,
+        query: snippet.query,
+        body: snippet.body,
+        rawBody: snippet.rawBody,
+        headers: snippet.headers,
+      })
     }
-    const baseScope = scopes[0] || meta?.scopes[0] || {source: 'wechat', accountId: 'sample', groupId: 'sample@chatroom'}
-    const isSol = trigger === 'solitaire.received'
-    const solTitle = t('#接龙\n今日午餐', '#Group Note\nToday\'s Lunch')
-    const solText = t('#接龙\n今日午餐\n1. 张三\n2. 李四', '#Group Note\nToday\'s Lunch\n1. Alice\n2. Bob')
-    return JSON.stringify({
-      ...cleanScope(baseScope),
-      id: 'test-msg-1',
-      type: isSol ? 'solitaire.received' : 'message.received',
-      text: isSol ? solText : (keyword || t('帮助', 'help')),
-      sender: {id: 'wxid_tester', name: t('测试成员', 'Test Member')},
-      timestamp: Date.now(),
-      self: false,
-      ...(isSol ? {solitaire: {id: 'round-1', title: solTitle, messageId: '90001', entryCount: 2}} : {}),
-    }, null, 2)
+    const baseScope: AutomationScope = scopes[0] || meta?.scopes[0] || {
+      source: 'wechat',
+      accountId: 'sample',
+      groupId: 'sample@chatroom',
+    }
+    return buildStructuredMessageEvent({
+      trigger,
+      scope: cleanScope(baseScope),
+      senderName: testSenderName || t('测试成员', 'Test Member'),
+      text: testMsgText || keyword || t('帮助', 'help'),
+      solitaireTitle: testSolTitle,
+    })
   }
 
   const runDryTest = () =>
     runAction(async () => {
       if (!meta) return
-      const parsedParams = parseJsonObject(paramsText)
+      const parsedParams = resolveEditorParams()
       if (!parsedParams) throw new Error(t('参数必须是合法 JSON 对象', 'Parameters must be a valid JSON object'))
       let evObj: unknown
-      try {
-        evObj = JSON.parse(testInput || buildSampleEventForEditor())
-      } catch {
-        throw new Error(t('测试事件不是合法 JSON', 'Test event must be valid JSON'))
+      if (testRawMode) {
+        try {
+          evObj = JSON.parse(testInput || JSON.stringify(buildSampleEventForEditor(), null, 2))
+        } catch {
+          throw new Error(t('测试事件不是合法 JSON', 'Test event must be valid JSON'))
+        }
+      } else {
+        evObj = buildSampleEventForEditor()
       }
       const code = fnMode === 'reuse' ? getLatestSource(meta.scripts.find(s => s.id === scriptId)) : scriptSource
       const permissions = inferPermissions(code, trigger, targets.length > 0)
@@ -600,7 +668,7 @@ export function AutomationPanel({token}: {token: string}) {
           },
         }),
       })
-      setTestResult(JSON.stringify(res, null, 2))
+      setTestResult(parseDryRunResult(res))
     })
 
   const openFunctionEditor = (fn?: AutomationScript) => {
@@ -633,6 +701,28 @@ export function AutomationPanel({token}: {token: string}) {
       await mutate({operation: 'deleteScript', id})
     }, t('函数已删除', 'Function deleted'))
   }
+
+  const activeEditorCode = useMemo(() => {
+    if (fnMode === 'reuse') {
+      return getLatestSource(meta?.scripts.find(s => s.id === scriptId))
+    }
+    return scriptSource
+  }, [fnMode, meta?.scripts, scriptId, scriptSource])
+
+  const editorContract = useMemo(
+    () => analyzeScriptIo(activeEditorCode, trigger),
+    [activeEditorCode, trigger],
+  )
+
+  const playgroundRule = useMemo(
+    () => (playgroundRuleId ? meta?.rules.find(r => r.id === playgroundRuleId) || null : null),
+    [meta?.rules, playgroundRuleId],
+  )
+
+  const playgroundScriptSource = useMemo(
+    () => (playgroundRule ? getLatestSource(meta?.scripts.find(s => s.id === playgroundRule.scriptId)) : ''),
+    [meta?.scripts, playgroundRule],
+  )
 
   if (!meta) {
     return (
@@ -742,11 +832,14 @@ export function AutomationPanel({token}: {token: string}) {
                 {meta.rules.map(item => {
                   const isWebhook = item.trigger === 'webhook.received'
                   const linkedFn = meta.scripts.find(s => s.id === item.scriptId)
+                  const linkedSource = getLatestSource(linkedFn)
                   const scopeNames = (isWebhook ? item.targets : item.scopes)
                     .map(s => scopeLabel(s, meta.scopes))
                     .join(t('、', ', '))
                   const whUrl = item.webhook ? buildWebhookUrl(item.webhook.id) : ''
-                  const whCurl = item.webhook ? buildWebhookCurl(item.webhook.id, item.webhook.secret) : ''
+                  const whCurl = item.webhook
+                    ? buildSmartWebhookCurl(whUrl, item.webhook.secret, linkedSource)
+                    : ''
                   return (
                     <div key={item.id} className="flex flex-col gap-2.5 rounded-2xl border border-border/75 bg-background/55 p-3.5 transition-colors hover:border-border">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -787,12 +880,29 @@ export function AutomationPanel({token}: {token: string}) {
                         </div>
                       </div>
 
+                      <RuleIoSummaryStrip
+                        rule={item}
+                        scriptSource={linkedSource}
+                        scopes={meta.scopes}
+                        scopeLabel={scopeLabel}
+                      />
+
                       {isWebhook && item.webhook && (
                         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/55 px-3 py-2 text-xs">
                           <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground/90">
-                            POST {whUrl}
+                            {whUrl}
                           </code>
                           <div className="flex shrink-0 items-center gap-1">
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              className="h-6 rounded-lg px-2 text-[11px]"
+                              onClick={() => setPlaygroundRuleId(item.id)}
+                            >
+                              <Terminal data-icon="inline-start" className="size-3" />
+                              {t('调用与测试', 'Invoke & Test')}
+                            </Button>
                             <Button
                               type="button"
                               variant="ghost"
@@ -808,7 +918,7 @@ export function AutomationPanel({token}: {token: string}) {
                               variant="ghost"
                               size="sm"
                               className="h-6 rounded-lg px-2 text-[11px]"
-                              onClick={() => copyText(`curl-${item.id}`, whCurl, t('已复制 curl 调用命令', 'curl command copied'))}
+                              onClick={() => copyText(`curl-${item.id}`, whCurl, t('已复制匹配脚本入参的 curl 命令', 'Smart curl command copied'))}
                             >
                               {copiedKey === `curl-${item.id}` ? <Check data-icon="inline-start" className="size-3" /> : <Copy data-icon="inline-start" className="size-3" />}
                               curl
@@ -920,11 +1030,21 @@ export function AutomationPanel({token}: {token: string}) {
                     </CollapsibleTrigger>
                   </div>
                   <CollapsibleContent className="pt-2.5">
-                    <Textarea
-                      aria-label={t('运行详情', 'Run details')}
-                      readOnly
-                      className="min-h-36 font-mono text-xs"
-                      value={JSON.stringify({event: run.event, actions: run.actions, logs: run.logs, error: run.error}, null, 2)}
+                    <StructuredRunResultCard
+                      result={{
+                        ok: run.status !== 'failed' && run.status !== 'unknown',
+                        matched: run.status !== 'skipped',
+                        mode: run.mode,
+                        dryRun: run.mode === 'preview',
+                        actions: run.actions,
+                        logs: run.logs,
+                        error: run.error,
+                        raw: {event: run.event, actions: run.actions, logs: run.logs, error: run.error},
+                      }}
+                      event={run.event}
+                      statusLabelOverride={run.status}
+                      scopes={meta.scopes}
+                      scopeLabel={scopeLabel}
                     />
                   </CollapsibleContent>
                 </Collapsible>
@@ -961,7 +1081,14 @@ export function AutomationPanel({token}: {token: string}) {
                 </Field>
                 <Field>
                   <FieldLabel>{t('触发方式', 'Trigger')}</FieldLabel>
-                  <Select value={trigger} onValueChange={v => setTrigger(v as TriggerKind)}>
+                  <Select
+                    value={trigger}
+                    onValueChange={v => {
+                      const next = v as TriggerKind
+                      setTrigger(next)
+                      resetStructuredTestInputs(next, activeEditorCode, keyword)
+                    }}
+                  >
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
                       <SelectGroup>
@@ -1088,6 +1215,8 @@ export function AutomationPanel({token}: {token: string}) {
                     />
                   </>
                 )}
+
+                <ScriptIoContractBadges source={activeEditorCode} trigger={trigger} />
               </div>
 
               {/* Collapsible More Options (params, cooldown, quota) */}
@@ -1099,14 +1228,23 @@ export function AutomationPanel({token}: {token: string}) {
                   </Button>
                 </CollapsibleTrigger>
                 <CollapsibleContent className="mt-2 flex flex-col gap-3 rounded-xl border border-border/70 bg-background/50 p-3">
-                  <Field>
-                    <FieldLabel htmlFor="auto-params">{t('传入参数 params（JSON）', 'Function params (JSON)')}</FieldLabel>
-                    <Textarea
-                      id="auto-params"
-                      spellCheck={false}
-                      className="min-h-20 font-mono text-xs"
-                      value={paramsText}
-                      onChange={e => setParamsText(e.target.value)}
+                  <Field className="gap-2">
+                    <FieldLabel>{t('传入参数 params', 'Function params')}</FieldLabel>
+                    <StructuredKvEditor
+                      entries={paramsKv}
+                      onChange={next => {
+                        setParamsKv(next)
+                        setParamsText(JSON.stringify(kvToObject(next, false), null, 2))
+                      }}
+                      allowRawJson
+                      rawMode={paramsRawMode}
+                      onRawModeChange={setParamsRawMode}
+                      rawText={paramsText}
+                      onRawTextChange={setParamsText}
+                      suggestedKeys={editorContract.paramKeys}
+                      keyPlaceholder={t('参数名（如 prefix）', 'Param key')}
+                      valuePlaceholder={t('参数值', 'Param value')}
+                      emptyText={t('无自定义 params，可按需添加', 'No custom params yet')}
                     />
                   </Field>
                   {trigger !== 'webhook.received' && (
@@ -1131,7 +1269,9 @@ export function AutomationPanel({token}: {token: string}) {
               {/* Inline Dry-Run Test Drawer */}
               <Collapsible open={testOpen} onOpenChange={open => {
                 setTestOpen(open)
-                if (open && !testInput) setTestInput(buildSampleEventForEditor())
+                if (open && trigger === 'webhook.received' && testWhFields.length === 0) {
+                  resetStructuredTestInputs(trigger, activeEditorCode, keyword)
+                }
               }}>
                 <CollapsibleTrigger asChild>
                   <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground">
@@ -1140,24 +1280,131 @@ export function AutomationPanel({token}: {token: string}) {
                   </Button>
                 </CollapsibleTrigger>
                 <CollapsibleContent className="mt-2 flex flex-col gap-2.5 rounded-xl border border-border/70 bg-background/50 p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs text-muted-foreground">{t('输入模拟事件 JSON（不真实发送）', 'Sample event JSON (no real sends)')}</span>
-                    <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-[11px]" onClick={() => setTestInput(buildSampleEventForEditor())}>
-                      {t('重置示例', 'Reset Sample')}
-                    </Button>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs text-muted-foreground">
+                      {t('填写模拟入参（沙箱试跑，不真实发送）', 'Enter sample inputs (sandbox dry-run, no real sends)')}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => {
+                          if (!testRawMode) {
+                            setTestInput(JSON.stringify(buildSampleEventForEditor(), null, 2))
+                            setTestRawMode(true)
+                          } else {
+                            setTestRawMode(false)
+                          }
+                        }}
+                      >
+                        {testRawMode ? t('切回表单', 'Form Mode') : t('高级事件 JSON', 'Raw Event JSON')}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => resetStructuredTestInputs(trigger, activeEditorCode, keyword)}
+                      >
+                        <RotateCcw data-icon="inline-start" className="size-3" />
+                        {t('重置示例', 'Reset')}
+                      </Button>
+                    </div>
                   </div>
-                  <Textarea
-                    spellCheck={false}
-                    className="min-h-32 font-mono text-xs"
-                    value={testInput}
-                    onChange={e => setTestInput(e.target.value)}
-                  />
+
+                  {testRawMode ? (
+                    <Textarea
+                      spellCheck={false}
+                      className="min-h-36 font-mono text-xs"
+                      value={testInput}
+                      onChange={e => setTestInput(e.target.value)}
+                    />
+                  ) : trigger === 'webhook.received' ? (
+                    <div className="flex flex-col gap-2">
+                      <div className="inline-flex self-start rounded-lg border border-border/70 bg-muted/40 p-0.5 text-[11px]">
+                        {([
+                          ['json', 'JSON POST'],
+                          ['query', 'GET Query'],
+                          ['text', t('纯文本 POST', 'Text POST')],
+                        ] as const).map(([m, label]) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setTestWhMode(m)}
+                            className={`cursor-pointer rounded-md px-2 py-0.5 transition-colors ${
+                              testWhMode === m
+                                ? 'bg-background font-medium text-foreground shadow-2xs'
+                                : 'text-muted-foreground hover:text-foreground'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      {testWhMode === 'text' ? (
+                        <Textarea
+                          className="min-h-20 font-mono text-xs"
+                          value={testWhPlainText}
+                          onChange={e => setTestWhPlainText(e.target.value)}
+                          placeholder={t('输入模拟纯文本请求体…', 'Enter plain-text request body…')}
+                        />
+                      ) : (
+                        <StructuredKvEditor
+                          entries={testWhFields}
+                          onChange={setTestWhFields}
+                          suggestedKeys={editorContract.inputs.map(f => f.name)}
+                          keyPlaceholder={testWhMode === 'query' ? t('Query 参数', 'Query key') : t('Body 字段', 'Body key')}
+                          valuePlaceholder={t('测试值', 'Test value')}
+                        />
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-2">
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <Field>
+                          <FieldLabel className="text-xs">{t('模拟发送者', 'Sender Name')}</FieldLabel>
+                          <Input
+                            className="h-8 text-xs"
+                            value={testSenderName}
+                            onChange={e => setTestSenderName(e.target.value)}
+                            placeholder={t('测试成员', 'Test Member')}
+                          />
+                        </Field>
+                        {trigger === 'solitaire.received' && (
+                          <Field>
+                            <FieldLabel className="text-xs">{t('接龙标题', 'Solitaire Title')}</FieldLabel>
+                            <Input
+                              className="h-8 text-xs"
+                              value={testSolTitle}
+                              onChange={e => setTestSolTitle(e.target.value)}
+                            />
+                          </Field>
+                        )}
+                      </div>
+                      <Field>
+                        <FieldLabel className="text-xs">{t('模拟消息内容', 'Message Text')}</FieldLabel>
+                        <Textarea
+                          className="min-h-16 text-xs"
+                          value={testMsgText}
+                          onChange={e => setTestMsgText(e.target.value)}
+                          placeholder={t('输入模拟收到的消息内容…', 'Enter sample incoming message text…')}
+                        />
+                      </Field>
+                    </div>
+                  )}
+
                   <Button type="button" variant="secondary" size="sm" className="self-start" disabled={busy} onClick={() => void runDryTest()}>
                     <Play data-icon="inline-start" className="size-3.5" />
                     {t('运行测试', 'Run Test')}
                   </Button>
                   {testResult && (
-                    <Textarea readOnly className="min-h-28 font-mono text-xs" value={testResult} />
+                    <StructuredRunResultCard
+                      result={testResult}
+                      scopes={meta.scopes}
+                      scopeLabel={scopeLabel}
+                    />
                   )}
                 </CollapsibleContent>
               </Collapsible>
@@ -1217,6 +1464,7 @@ export function AutomationPanel({token}: {token: string}) {
               value={fnCode}
               onChange={e => setFnCode(e.target.value)}
             />
+            <ScriptIoContractBadges source={fnCode} trigger="webhook.received" />
           </FieldGroup>
           <DialogFooter className="gap-2">
             <DialogClose asChild><Button variant="outline">{t('取消', 'Cancel')}</Button></DialogClose>
@@ -1227,6 +1475,22 @@ export function AutomationPanel({token}: {token: string}) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Interactive Webhook Invoke & Dry-Run Playground Dialog */}
+      <WebhookPlaygroundDialog
+        open={Boolean(playgroundRule)}
+        onOpenChange={open => {
+          if (!open) setPlaygroundRuleId('')
+        }}
+        rule={playgroundRule}
+        scriptSource={playgroundScriptSource}
+        scopes={meta.scopes}
+        scopeLabel={scopeLabel}
+        token={token}
+        busy={busy}
+        onRotateSecret={rotateSecret}
+        onCopyNotice={flashNotice}
+      />
     </Card>
   )
 }
