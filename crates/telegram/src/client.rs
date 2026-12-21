@@ -373,7 +373,8 @@ impl TelegramClient {
         chat_id: i64,
         existing_msg_id: Option<i64>,
     ) -> Result<(bool, Option<i64>), TelegramError> {
-        const PROBE_ICON_ID: &str = "5461028200781979412";
+        // Probed with `[微笑]` from the HD WeChat custom emoji pack (`wechat_emoji_hd_by_wx2tg_leat_bot`).
+        const PROBE_ICON_ID: &str = "6145346439565288409";
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
