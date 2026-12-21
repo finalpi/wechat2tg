@@ -214,6 +214,18 @@ const FIELDS: &[(&str, &str, &str, &str)] = &[
         "微信表情映射",
         "boolean",
     ),
+    (
+        "forward",
+        "AUTO_DOWNLOAD_SMALL_FILE",
+        "小文件自动接收",
+        "boolean",
+    ),
+    (
+        "forward",
+        "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB",
+        "小文件自动接收上限（MiB）",
+        "number",
+    ),
     ("proxy", "PROXY_PROTOCOL", "Telegram 代理协议", "select"),
     ("proxy", "PROXY_HOST", "Telegram 代理主机", "text"),
     ("proxy", "PROXY_PORT", "Telegram 代理端口", "number"),
@@ -303,6 +315,7 @@ fn range(key: &str) -> (i64, i64) {
         "SEND_TO_TG_RETRY_DELAY" => (100, 60000),
         "MESSAGE_BUFFER_EXPIRE_TIME" => (1000, 31536000000),
         "MESSAGE_RETENTION_DAYS" => (1, 3650),
+        "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => (1, 45),
         "AI_CONTEXT_LIMIT" => (1, 200),
         _ => (0, 1000),
     }
@@ -342,6 +355,8 @@ fn field_label(key: &str, zh_label: &'static str, is_en: bool) -> &'static str {
         "TELEGRAM_DISPLAY_MODE" => "Telegram Default Display",
         "TELEGRAM_EMOJI_FALLBACK" => "Emoji Fallback Mode",
         "WECHAT_CUSTOM_EMOJI_ENABLED" => "WeChat Emoji Mapping",
+        "AUTO_DOWNLOAD_SMALL_FILE" => "Auto-Download Small Files",
+        "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => "Small File Auto-Download Limit (MiB)",
         "PROXY_PROTOCOL" => "Telegram Proxy Protocol",
         "PROXY_HOST" => "Telegram Proxy Host",
         "PROXY_PORT" => "Telegram Proxy Port",
@@ -381,6 +396,8 @@ fn field_description(key: &str, is_en: bool) -> &'static str {
             "AUTO_CREATE_GROUPS" => "Automatically create Telegram groups when messages arrive from new chats.",
             "TELEGRAM_DISPLAY_MODE" => "Default message style: auto, compatible, or enhanced.",
             "WECHAT_CUSTOM_EMOJI_ENABLED" => "Render WeChat [smile] emojis as native Telegram custom emojis.",
+            "AUTO_DOWNLOAD_SMALL_FILE" => "Automatically download and forward incoming WeChat files within the size limit (larger files still show a download card); live.",
+            "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => "Maximum file size for automatic download (1–45 MiB, default 10 MiB); live.",
             "OFFICIAL_ACCOUNT_FORUM_CHAT_ID" => "Optional. Telegram Forum supergroup ID (starts with -100) for Official Account topics.",
             "WEBUI_MINI_APP_URL" => "HTTPS URL to open this console from the Telegram menu.",
             "AUTO_DELETE_OLD_MESSAGES" => "Periodically purge expired message history.",
@@ -402,6 +419,8 @@ fn field_description(key: &str, is_en: bool) -> &'static str {
             "AUTO_CREATE_GROUPS" => "新会话来消息时自动在 Telegram 建群。",
             "TELEGRAM_DISPLAY_MODE" => "默认消息样式：auto（自动）、compatible（兼容）或 enhanced（增强）。",
             "WECHAT_CUSTOM_EMOJI_ENABLED" => "将微信 [微笑] 表情显示为 Telegram 原生自定义表情。",
+            "AUTO_DOWNLOAD_SMALL_FILE" => "收到不超过上限大小的微信文件时自动下载并直接发送（超过上限或下载失败仍保留点击下载卡片），立即生效。",
+            "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => "自动接收小文件的体积上限（1–45 MiB，默认 10 MiB），立即生效。",
             "OFFICIAL_ACCOUNT_FORUM_CHAT_ID" => "选填。指定承接公众号话题的 Forum 超级群 ID（-100 开头）。",
             "WEBUI_MINI_APP_URL" => "填写 HTTPS 地址后可从 Telegram 菜单打开控制台。",
             "AUTO_DELETE_OLD_MESSAGES" => "定期自动清理超期历史消息。",
@@ -434,7 +453,10 @@ pub(crate) fn add_fields(
             .get(key)
             .map(String::as_str)
             .unwrap_or_else(|| match key {
-                "AUTO_CREATE_GROUPS" | "WECHAT_CUSTOM_EMOJI_ENABLED" => "true",
+                "AUTO_CREATE_GROUPS"
+                | "WECHAT_CUSTOM_EMOJI_ENABLED"
+                | "AUTO_DOWNLOAD_SMALL_FILE" => "true",
+                "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => "10",
                 "MODE" => "polling",
                 "DEVICE_TYPE" => "ipad",
                 "TELEGRAM_DISPLAY_MODE" => "auto",
@@ -604,6 +626,8 @@ pub(crate) fn patch_environment(
                 | "VOICE_TRANSCRIPT_PROVIDER"
                 | "TENCENT_SECRET_ID"
                 | "TENCENT_SECRET_KEY"
+                | "AUTO_DOWNLOAD_SMALL_FILE"
+                | "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB"
         ) && !group.is_empty()
         {
             restart = true;
@@ -642,4 +666,49 @@ pub(crate) fn is_known_environment_key(key: &str) -> bool {
             "AI_API_URL" | "AI_API_KEY" | "AI_MODEL" | "AI_SYSTEM_PROMPT" | "OPEN_API_KEY"
         )
         || crate::v6_api::TEMPLATES.iter().any(|(k, _, _)| *k == key)
+}
+
+#[cfg(test)]
+mod auto_download_small_file_tests {
+    use super::*;
+
+    #[test]
+    fn small_file_auto_download_defaults_and_live_patch_validation() {
+        let env = BTreeMap::new();
+        let mut fields = json!([]);
+        let mut values = json!({});
+        let mut secrets = json!({});
+        let mut overrides = Vec::new();
+        add_fields(
+            &env,
+            &mut fields,
+            &mut values,
+            &mut secrets,
+            &mut overrides,
+            false,
+        );
+        assert_eq!(values["AUTO_DOWNLOAD_SMALL_FILE"], json!(true));
+        assert_eq!(values["AUTO_DOWNLOAD_SMALL_FILE_MAX_MB"], json!(10));
+
+        let mut env_mut = BTreeMap::new();
+        let patch = json!({
+            "AUTO_DOWNLOAD_SMALL_FILE": false,
+            "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB": 20,
+        });
+        let restart = patch_environment(&mut env_mut, patch.as_object().unwrap()).unwrap();
+        assert!(!restart, "small file auto-download settings must be live");
+        assert_eq!(env_mut.get("AUTO_DOWNLOAD_SMALL_FILE").map(String::as_str), Some("false"));
+        assert_eq!(env_mut.get("AUTO_DOWNLOAD_SMALL_FILE_MAX_MB").map(String::as_str), Some("20"));
+
+        let bad_low = json!({"AUTO_DOWNLOAD_SMALL_FILE_MAX_MB": 0});
+        assert_eq!(
+            patch_environment(&mut env_mut, bad_low.as_object().unwrap()),
+            Err("invalidSetting")
+        );
+        let bad_high = json!({"AUTO_DOWNLOAD_SMALL_FILE_MAX_MB": 46});
+        assert_eq!(
+            patch_environment(&mut env_mut, bad_high.as_object().unwrap()),
+            Err("invalidSetting")
+        );
+    }
 }
