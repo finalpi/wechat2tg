@@ -236,7 +236,7 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         const viewport = findMessageViewport(host.current)
         observer = new IntersectionObserver(entries => {
           if (entries.some(entry => entry.isIntersecting)) {observer?.disconnect(); void load('preview')}
-        }, {root: viewport, rootMargin: '800px 0px 400px 0px'})
+        }, {root: viewport, rootMargin: '420px 0px 300px 0px'})
         observer.observe(host.current)
       }
     }
@@ -323,7 +323,7 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
       : image && !error ? <div
         role="status"
         aria-label={transferText || t('正在加载图片', 'Loading image')}
-        style={placeholderSize && dims ? {width: placeholderSize.width, aspectRatio: `${dims.width} / ${dims.height}`} : undefined}
+        style={placeholderSize && dims ? {width: placeholderSize.width, height: placeholderSize.height, aspectRatio: `${dims.width} / ${dims.height}`} : undefined}
         className={placeholderSize
           ? 'wx-media-shimmer flex max-h-80 max-w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl bg-muted/60 px-3 ring-1 ring-border/70'
           : isEmoji

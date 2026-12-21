@@ -20,7 +20,6 @@ import {formatConversationPreview, messagesApi, mergeMessages, messageError, typ
 import {cn} from '@/lib/utils'
 import {fillMessageGap} from '@/lib/message-history'
 import {findLoadedMessage, revealMessage, type MessageLocation} from '@/lib/message-location'
-import {trackViewportScrollDirection} from '@/lib/scroll-anchor'
 import {createMessageEventHub, createRefreshQueue, startMessageEvents, type MessageEventHub, type MessageConnectionState} from '@/lib/message-events'
 import {Button} from '@/components/ui/button'
 import {Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogTrigger} from '@/components/ui/dialog'
@@ -185,42 +184,31 @@ function JumpToMessage({location, viewport}: {location: MessageLocation | null; 
   return null
 }
 
-/** Group wrappers can grow during prepend. Keep the visible *message* anchor,
- * using the scroller's own positioning API rather than managing scrollTop. */
-function GroupReadingPosition({viewport,capture,rows}:{viewport:{current:HTMLDivElement|null};capture:{current:()=>void};rows:ChatMessage[]}) {
-  const {scrollToMessage} = useMessageScroller()
-  const pending = useRef<{id:string;margin:number}|null>(null)
-  useLayoutEffect(()=>{
-    capture.current = ()=>{
-      const view = viewport.current
-      if(!view)return
-      const top = view.getBoundingClientRect().top
-      const item = [...view.querySelectorAll<HTMLElement>('[data-message-id]')].find(el=>/^\d+$/.test(el.dataset.messageId || '') && el.getBoundingClientRect().bottom>top)
-      // The scroller already accounts for its content padding in scrollToMessage.
-      const content = view.querySelector('[data-slot="message-scroller-content"]')
-      const padding = content ? parseFloat(getComputedStyle(content).paddingTop) || 0 : 0
-      if(item)pending.current = {id:item.dataset.messageId!,margin:item.getBoundingClientRect().top-top-padding}
-    }
-    return()=>{capture.current=()=>{};pending.current=null}
-  },[capture,viewport])
-  useLayoutEffect(()=>{
-    const position = pending.current
-    if(!position)return
-    pending.current=null
-    // Let the scroller process the group child-list change before restoring a
-    // nested message anchor; otherwise its own prepend adjustment wins later.
-    const frame=requestAnimationFrame(()=>scrollToMessage(position.id,{align:'start',scrollMargin:position.margin,behavior:'auto'}))
-    return()=>cancelAnimationFrame(frame)
-  },[rows,scrollToMessage])
+/** Preserves the visible message anchor synchronously before paint when older
+ * messages are prepended, without touching scrollTop if native overflow-anchor
+ * already kept the anchor pixel-locked. */
+function GroupReadingPosition({capture, rows}: {capture: {current: () => void}; rows: ChatMessage[]}) {
+  const {capturePrependAnchor, restorePrependAnchor} = useMessageScroller()
+  useLayoutEffect(() => {
+    capture.current = capturePrependAnchor
+    return () => {capture.current = () => {}}
+  }, [capture, capturePrependAnchor])
+  useLayoutEffect(() => {
+    restorePrependAnchor()
+  }, [rows, restorePrependAnchor])
   return null
 }
 
-function ScrollDirectionTracker({viewport}: {viewport: {current: HTMLDivElement | null}}) {
+/** Smoothly scrolls to bottom when the user explicitly sends a new message. */
+function ScrollOnSend({seq}: {seq: number}) {
+  const {scrollToEnd} = useMessageScroller()
+  const prev = useRef(seq)
   useEffect(() => {
-    const el = viewport.current
-    if (!el) return
-    return trackViewportScrollDirection(el)
-  }, [viewport])
+    if (seq !== prev.current) {
+      prev.current = seq
+      scrollToEnd({behavior: 'smooth'})
+    }
+  }, [seq, scrollToEnd])
   return null
 }
 
@@ -235,6 +223,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
   const [before, setBefore] = useState(0)
   const [loading, setLoading] = useState(true)
   const [moreBusy, setMoreBusy] = useState(false)
+  const [sendScrollSeq, setSendScrollSeq] = useState(0)
   const [error, setError] = useState('')
   const [quote, setQuote] = useState<ChatMessage | null>(draft.quote || null)
   useEffect(() => {draft.quote = quote}, [draft, quote])
@@ -386,7 +375,6 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
       if (!mounted.current || signal?.aborted || generation.current !== currentGeneration || contextGeneration.current !== currentContext) return
       captureReadingPosition.current()
       applyPage(page, false, baseline); setBefore(page.before); setHasMore(page.hasMore)
-      refreshHistory.current()
     } catch (e) {if (!signal?.aborted && generation.current === currentGeneration && contextGeneration.current === currentContext) {setError(messageError(e)); onAuthError(e)}}
     finally {if (mounted.current && generation.current === currentGeneration) setMoreBusy(false)}
   }
@@ -468,7 +456,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
     events.emit({event: 'change', data: {type: 'messages', wxId: contact.wxId, ids: [row.id]}})
     if (!mounted.current) return
     if (queryRef.current || locating.current) {setQuery(''); setReload(value => value + 1)}
-    else updateRows(current => mergeMessages(current, [row]))
+    else {updateRows(current => mergeMessages(current, [row])); setSendScrollSeq(v => v + 1)}
   }, [events, contact.wxId, updateRows])
   const clearQuote = useCallback(() => setQuote(null), [])
   const openInfoRef = useRef(onToggleDrawer)
@@ -578,8 +566,8 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
     {loading ? <div className="flex flex-1 items-center justify-center"><Spinner /></div> : !rows.length ? <Placeholder title={query ? t('未找到消息', 'No messages found') : t('暂无消息', 'No messages yet')} detail={t('此处显示已保存的消息记录。', 'Saved message history appears here.')} /> : (
       <MessageScrollerProvider key={`${contact.wxId}:${query}:${reload}`} defaultScrollPosition="end" autoScroll={!located && visible}>
         <MessageScroller className="wx-chat-enter flex-1 bg-transparent">
-          <MessageScrollerViewport ref={messageViewport} className="wx-scroll [overflow-anchor:none]" aria-label={t('消息记录', 'Message history')}><MessageScrollerContent className="w-full gap-3 px-4 py-4 md:px-5 md:py-4">
-            {hasMore && <MessageScrollerItem messageId="load-older"><div className="flex justify-center"><Button variant="ghost" size="sm" className="h-7 rounded-full text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy} onClick={more}>{moreBusy && <Spinner className="size-3" />} {t('查看更早消息', 'Load older messages')}</Button></div></MessageScrollerItem>}
+          <MessageScrollerViewport ref={messageViewport} onReachStart={more} className="wx-scroll" aria-label={t('消息记录', 'Message history')}><MessageScrollerContent className="w-full gap-3 px-4 py-4 md:px-5 md:py-4">
+            {hasMore && <MessageScrollerItem messageId="load-older" className="[overflow-anchor:none]"><div className="flex justify-center"><Button variant="ghost" size="sm" className="h-7 rounded-full text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy} onClick={more}>{moreBusy && <Spinner className="size-3" />} {moreBusy ? t('正在加载更早消息…', 'Loading older messages…') : t('查看更早消息', 'Load older messages')}</Button></div></MessageScrollerItem>}
             {messageGroups.map((group,groupIndex)=>{
               const first = group.messages[0]
               const prevGroup = groupIndex > 0 ? messageGroups[groupIndex - 1] : undefined
@@ -712,8 +700,8 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
             className="absolute bottom-4 left-1/2 -translate-x-1/2 gap-2 rounded-full border bg-background shadow-sm"
             onClick={() => {setQuery(''); setReload(value => value + 1)}}><ArrowDown className="size-4" />{t('返回最新', 'Latest')}</Button>}
           <JumpToMessage location={location} viewport={messageViewport} />
-          <GroupReadingPosition viewport={messageViewport} capture={captureReadingPosition} rows={rows} />
-          <ScrollDirectionTracker viewport={messageViewport} />
+          <GroupReadingPosition capture={captureReadingPosition} rows={rows} />
+          <ScrollOnSend seq={sendScrollSeq} />
         </MessageScroller>
       </MessageScrollerProvider>
     )}
@@ -860,6 +848,7 @@ export function MessagesPanel({
   const order = view==='directory'?'letter':undefined
   const [loading, setLoading] = useState(false)
   const [moreBusy, setMoreBusy] = useState(false)
+  const [sendScrollSeq, setSendScrollSeq] = useState(0)
   const moreBusyRef = useRef(false)
   const contactsRevision = useRef(0)
   const [offset, setOffset] = useState(0)

@@ -14,60 +14,85 @@ export interface ScrollAnchorSnapshot {
   distFromBottom: number
 }
 
-interface ViewportScrollState {
-  lastTop: number
-  dir: 'up' | 'down' | 'idle'
-  lastUpAt: number
+const VIEWPORT_SELECTOR = '[data-slot="message-scroller-viewport"]'
+const BOTTOM_PIN_THRESHOLD_PX = 20
+const MAX_CACHED_DIMS = 600
+const DIMS_STORAGE_KEY = 'wx2tg-media-dims-v1'
+
+const mediaDimCache = new Map<string, MediaDimensions>()
+let persistTimer: number | null = null
+let nativeAnchoringCache: boolean | null = null
+
+function loadPersistedDims(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return
+  try {
+    const raw = window.localStorage.getItem(DIMS_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return
+    for (const item of parsed) {
+      if (
+        Array.isArray(item) &&
+        typeof item[0] === 'string' &&
+        typeof item[1] === 'number' &&
+        typeof item[2] === 'number' &&
+        item[1] > 0 &&
+        item[2] > 0
+      ) {
+        mediaDimCache.set(item[0], {width: item[1], height: item[2]})
+      }
+    }
+  } catch {
+    // Ignore corrupt or unavailable localStorage
+  }
 }
 
-const VIEWPORT_SELECTOR = '[data-slot="message-scroller-viewport"]'
-const UP_SCROLL_GRACE_MS = 1200
-const BOTTOM_PIN_THRESHOLD_PX = 16
-const MAX_CACHED_DIMS = 1000
+function schedulePersistDims(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return
+  if (persistTimer !== null) return
+  persistTimer = window.setTimeout(() => {
+    persistTimer = null
+    try {
+      const entries: Array<[string, number, number]> = []
+      for (const [k, v] of mediaDimCache.entries()) {
+        entries.push([k, v.width, v.height])
+      }
+      window.localStorage.setItem(DIMS_STORAGE_KEY, JSON.stringify(entries))
+    } catch {
+      // Ignore quota errors
+    }
+  }, 600)
+}
 
-const viewportStates = new WeakMap<HTMLElement, ViewportScrollState>()
-const mediaDimCache = new Map<string, MediaDimensions>()
+loadPersistedDims()
+
+/**
+ * Chromium and Firefox support native compositor-thread CSS Scroll Anchoring
+ * (`overflow-anchor: auto`), which adjusts scroll position atomically during
+ * layout without interrupting wheel/trackpad momentum scrolling.
+ */
+export function supportsNativeScrollAnchoring(): boolean {
+  if (nativeAnchoringCache !== null) return nativeAnchoringCache
+  nativeAnchoringCache =
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    CSS.supports('overflow-anchor', 'auto')
+  return nativeAnchoringCache
+}
 
 export function findMessageViewport(node: Element | null): HTMLElement | null {
   return node?.closest<HTMLElement>(VIEWPORT_SELECTOR) ?? null
 }
 
-/** Track user scroll direction on the message viewport without React re-renders. */
-export function trackViewportScrollDirection(viewport: HTMLElement): () => void {
-  const state: ViewportScrollState = {
-    lastTop: viewport.scrollTop,
-    dir: 'idle',
-    lastUpAt: 0,
-  }
-  viewportStates.set(viewport, state)
-
-  const onScroll = () => {
-    const currentTop = viewport.scrollTop
-    const diff = currentTop - state.lastTop
-    if (diff < -1) {
-      state.dir = 'up'
-      state.lastUpAt = performance.now()
-    } else if (diff > 1) {
-      state.dir = 'down'
-    }
-    state.lastTop = currentTop
-  }
-
-  viewport.addEventListener('scroll', onScroll, {passive: true})
-  return () => {
-    viewport.removeEventListener('scroll', onScroll)
-    viewportStates.delete(viewport)
-  }
-}
-
-function isScrollingUp(viewport: HTMLElement): boolean {
-  const state = viewportStates.get(viewport)
-  if (!state) return false
-  if (state.dir === 'up') return true
-  return state.lastUpAt > 0 && performance.now() - state.lastUpAt < UP_SCROLL_GRACE_MS
+/** Kept as a safe no-op export for backwards compatibility. */
+export function trackViewportScrollDirection(_viewport: HTMLElement): () => void {
+  return () => {}
 }
 
 export function captureScrollAnchor(host: HTMLElement | null): ScrollAnchorSnapshot | null {
+  // When native CSS scroll anchoring is active, avoid layout reads and JS scrollTop mutations
+  // during async media loads so browser wheel/trackpad momentum stays 100% uninterrupted.
+  if (supportsNativeScrollAnchoring()) return null
   if (!host) return null
   const viewport = findMessageViewport(host)
   if (!viewport) return null
@@ -86,21 +111,19 @@ export function captureScrollAnchor(host: HTMLElement | null): ScrollAnchorSnaps
 }
 
 export function compensateScrollAnchorDelta(snapshot: ScrollAnchorSnapshot | null, delta: number): void {
+  if (supportsNativeScrollAnchoring()) return
   if (!snapshot || Math.abs(delta) < 0.5) return
   const {viewport} = snapshot
   if (!viewport.isConnected) return
-  // Do not interfere when pinned to the bottom (auto-scroll follows bottom) or at very top.
   if (snapshot.distFromBottom <= BOTTOM_PIN_THRESHOLD_PX) return
   if (snapshot.scrollTop <= 0) return
 
-  const aboveOrAtTopEdge = snapshot.top < snapshot.vpTop + 4
-  const upperDuringUpScroll = isScrollingUp(viewport) && snapshot.top < snapshot.vpTop + snapshot.vpHeight * 0.7
-  if (!aboveOrAtTopEdge && !upperDuringUpScroll) return
+  // Safari fallback: ONLY compensate when the resized item is strictly ABOVE the visible
+  // viewport. Never mutate scrollTop for items already inside the viewport, otherwise
+  // scrolling up feels yanked downward.
+  if (snapshot.bottom > snapshot.vpTop + 2) return
 
-  const nextTop = Math.max(0, viewport.scrollTop + delta)
-  viewport.scrollTop = nextTop
-  const state = viewportStates.get(viewport)
-  if (state) state.lastTop = viewport.scrollTop
+  viewport.scrollTop = Math.max(0, viewport.scrollTop + delta)
 }
 
 export function compensateScrollAnchor(host: HTMLElement | null, snapshot: ScrollAnchorSnapshot | null): void {
@@ -126,12 +149,15 @@ export function getCachedMediaSize(key: string): MediaDimensions | null {
 
 export function setCachedMediaSize(key: string, dims: MediaDimensions): void {
   if (dims.width <= 0 || dims.height <= 0) return
+  const existing = mediaDimCache.get(key)
+  if (existing && existing.width === dims.width && existing.height === dims.height) return
   if (mediaDimCache.has(key)) mediaDimCache.delete(key)
   else if (mediaDimCache.size >= MAX_CACHED_DIMS) {
     const oldest = mediaDimCache.keys().next().value
     if (oldest !== undefined) mediaDimCache.delete(oldest)
   }
   mediaDimCache.set(key, dims)
+  schedulePersistDims()
 }
 
 /** Decode an image URL offscreen and measure its natural dimensions before mounting it. */
