@@ -634,65 +634,8 @@ impl Bridge {
             return;
         }
         if let Some(tok) = data.strip_prefix("wfd:") {
-            let action = if let Some(row_str) = tok.strip_prefix("row:")
-                && let Ok(row_id) = row_str.parse::<i64>()
-                && let Ok(Some(row)) = self.store.get_inbox_message(row_id).await
-            {
-                let src_val = row
-                    .source
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-                let raw_xml = bridge_webui::extract_source_xml(row.source.as_deref())
-                    .unwrap_or_default();
-                let parsed = bridge_core::parse_app_msg(&raw_xml).unwrap_or_default();
-                let raw_msg_id = src_val
-                    .as_ref()
-                    .and_then(|v| v.get("MsgId"))
-                    .and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64()))
-                    .unwrap_or(0);
-                let new_msg_id = row
-                    .remote_id
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        src_val
-                            .as_ref()
-                            .and_then(|v| v.get("NewMsgId").and_then(|s| s.as_str()))
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_default();
-                let title = if !parsed.title.trim().is_empty() {
-                    parsed.title.trim().to_string()
-                } else if !row.body.trim().is_empty() {
-                    row.body.trim().to_string()
-                } else {
-                    "未命名文件".to_string()
-                };
-                let is_room = row.wxid.ends_with("@chatroom") || row.wxid.ends_with("@im.chatroom");
-                let prefix_html = if is_room
-                    && let Some(sn) = row.sender_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                {
-                    format!("<a href=\"https://wx.invalid\">{}</a>", escape_html(sn))
-                } else {
-                    String::new()
-                };
-                Some(PendingCallbackAction::FileDownload {
-                    conversation: row.wxid,
-                    raw_msg_id,
-                    new_msg_id,
-                    title,
-                    attach_id: parsed.attach_id,
-                    total_len: parsed.total_len,
-                    aes_key: parsed.aes_key,
-                    cdn_url: parsed.cdn_attach_url,
-                    tp_url: parsed.tp_url,
-                    tp_auth_key: parsed.tp_auth_key,
-                    xml: raw_xml,
-                    prefix_html,
-                })
-            } else {
-                self.interactions.lock().await.callbacks.get(tok).cloned()
-            };
+            let en = self.is_en().await;
+            let action = self.resolve_wechat_file_download_action(tok, en).await;
             if let Some(PendingCallbackAction::FileDownload {
                 conversation,
                 raw_msg_id,
@@ -711,7 +654,15 @@ impl Bridge {
                 let Some(wxid) = self.active_wxid().await else {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "WeChat is not logged in"
+                            } else {
+                                "微信未登录"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 };
@@ -728,771 +679,78 @@ impl Bridge {
                 if !bound_ok {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("当前绑定已更改。"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Current chat binding has changed."
+                            } else {
+                                "当前绑定已更改。"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 }
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("正在下载文件…"), false)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Downloading file..."
+                        } else {
+                            "正在下载文件…"
+                        }),
+                        false,
+                    )
                     .await;
-                let busy_kb = InlineKeyboardMarkup::single_row(vec![
-                    InlineButton::callback("⏳ 正在下载…", "noop"),
-                ]);
+                let busy_kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
+                    if en {
+                        "⏳ Downloading..."
+                    } else {
+                        "⏳ 正在下载…"
+                    },
+                    "noop",
+                )]);
                 let _ = self
                     .tg
                     .edit_message_reply_markup(m.chat.id, m.message_id, Some(&busy_kb))
                     .await;
-                let service = self.clone();
-                let tok_owned = tok.to_string();
-                tokio::spawn(async move {
-                    use crate::transfer_progress::{
-                        CountingReader, CountingWriter, ProgressPollerGuard,
-                        TransferProgressTracker, build_transfer_progress_html, calc_percent,
-                    };
-                    use std::sync::atomic::{AtomicU64, Ordering};
-
-                    let file_name = if title.trim().is_empty() {
-                        format!("{new_msg_id}.bin")
-                    } else {
-                        title.clone()
-                    };
-                    let size_str = format_byte_size(total_len);
-                    let card_header_html = if prefix_html.is_empty() {
-                        format!(
-                            "{}<b>{}</b>\n大小：<code>{}</code>\n",
-                            telegram::bot_ui_prefix("📄 "),
-                            escape_html(&file_name),
-                            escape_html(&size_str),
-                        )
-                    } else {
-                        format!(
-                            "{prefix_html}\n{}<b>{}</b>\n大小：<code>{}</code>\n",
-                            telegram::bot_ui_prefix("📄 "),
-                            escape_html(&file_name),
-                            escape_html(&size_str),
-                        )
-                    };
-                    let is_media_card = tg_message_has_media(&m);
-                    let is_visual_media = tg_message_is_visual_media(&m);
-                    let tracker = TransferProgressTracker::new_existing_with_pos(
-                        service.tg.clone(),
-                        m.chat.id,
-                        m.message_id,
-                        is_media_card,
-                        is_visual_media,
-                        true,
-                        "wx-to-tg-file",
-                    );
-                    let init_kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
-                        if total_len > 0 {
-                            "⏳ 下载中 0%"
-                        } else {
-                            "⏳ 正在下载…"
-                        },
-                        "noop",
-                    )]);
-                    tracker.update(
-                        "wx-download",
-                        (total_len > 0).then_some(0),
-                        build_transfer_progress_html(
-                            Some(&card_header_html),
-                            "正在从微信下载…",
-                            (total_len > 0).then_some(0),
-                            0,
-                            (total_len > 0).then_some(total_len),
-                            None,
-                        ),
-                        Some(init_kb),
-                        true,
-                    );
-                    let cap = (!prefix_html.is_empty()).then_some(prefix_html.as_str());
-                    let edit_opts = SendOptions {
-                        raw_wechat_content: true,
-                        ..Default::default()
-                    };
-                    // Last-resort send options if in-place editMessageMedia is unavailable (e.g. legacy text card).
-                    let send_opts = SendOptions {
-                        topic_id: m.message_thread_id,
-                        reply_to_message_id: None,
-                        raw_wechat_content: true,
-                        ..Default::default()
-                    };
-                    let mut fail_reason = String::new();
-                    let mut replaced_in_place = false;
-                    let delivered_mid: Option<i64> = if total_len > BOT_API_UPLOAD_SAFE_BYTES as u64 {
-                        if let Some(bot_mtp) = &service.bot_mtproto
-                            && total_len <= 2 * 1024 * 1024 * 1024
-                            && let Ok(path) = spool_path(&uuid::Uuid::new_v4().to_string())
-                        {
-                            let _ = tokio::fs::create_dir_all(path.parent().unwrap()).await;
-                            let dl_bytes = Arc::new(AtomicU64::new(0));
-                            let header_dl = card_header_html.clone();
-                            let dl_poller = ProgressPollerGuard::spawn(
-                                tracker.clone(),
-                                Arc::clone(&dl_bytes),
-                                Duration::from_millis(500),
-                                move |done| {
-                                    if done == 0 {
-                                        return None;
-                                    }
-                                    let pct = calc_percent(done, total_len);
-                                    let html = build_transfer_progress_html(
-                                        Some(&header_dl),
-                                        "正在从微信下载…",
-                                        Some(pct),
-                                        done,
-                                        Some(total_len),
-                                        None,
-                                    );
-                                    let kb = InlineKeyboardMarkup::single_row(vec![
-                                        InlineButton::callback(format!("⏳ 下载中 {pct}%"), "noop"),
-                                    ]);
-                                    Some(("wx-download", Some(pct), html, Some(kb)))
-                                },
-                            );
-                            let mut streamed = false;
-                            if !tp_url.is_empty() && !tp_auth_key.is_empty() {
-                                dl_bytes.store(0, Ordering::Relaxed);
-                                match service
-                                    .wx
-                                    .download_tp_media_to_file_with_progress(
-                                        &tp_url,
-                                        &tp_auth_key,
-                                        &aes_key,
-                                        false,
-                                        &path,
-                                        Some(Arc::clone(&dl_bytes)),
-                                    )
-                                    .await
-                                {
-                                    Ok(n) if n > 0 => streamed = true,
-                                    Err(e) => fail_reason = e.to_string(),
-                                    _ => {}
-                                }
-                            }
-                            if !streamed && !xml.trim().is_empty() {
-                                dl_bytes.store(0, Ordering::Relaxed);
-                                match service
-                                    .wx
-                                    .download_file_message_to_file_with_progress(
-                                        &wxid,
-                                        &conversation,
-                                        raw_msg_id,
-                                        &new_msg_id,
-                                        &xml,
-                                        &path,
-                                        Some(Arc::clone(&dl_bytes)),
-                                    )
-                                    .await
-                                {
-                                    Ok(n) if n > 0 => streamed = true,
-                                    Err(e) => fail_reason = e.to_string(),
-                                    _ => {}
-                                }
-                            }
-                            if !streamed {
-                                dl_bytes.store(0, Ordering::Relaxed);
-                                let _ = tokio::fs::remove_file(&path).await;
-                                if let Ok(f) = tokio::fs::File::create_new(&path).await {
-                                    let mut counting_f =
-                                        CountingWriter::new(f, Arc::clone(&dl_bytes));
-                                    let parsed_app = bridge_core::parse_app_msg(&xml);
-                                    let app_id = parsed_app
-                                        .as_ref()
-                                        .map(|a| a.app_id.as_str())
-                                        .unwrap_or("");
-                                    let effective_msg_id = if new_msg_id.is_empty() || new_msg_id == "0" {
-                                        parsed_app
-                                            .as_ref()
-                                            .map(|a| a.overwrite_new_msg_id.as_str())
-                                            .unwrap_or("")
-                                    } else {
-                                        new_msg_id.as_str()
-                                    };
-                                    match service
-                                        .wx
-                                        .stream_attachment_with_appid(
-                                            &wxid,
-                                            app_id,
-                                            &conversation,
-                                            effective_msg_id,
-                                            &attach_id,
-                                            total_len,
-                                            &mut counting_f,
-                                        )
-                                        .await
-                                    {
-                                        Ok(_) => streamed = true,
-                                        Err(e) => fail_reason = e.to_string(),
-                                    }
-                                }
-                            }
-                            dl_poller.stop().await;
-                            let sent_id = if streamed
-                                && let Ok(f) = tokio::fs::File::open(&path).await
-                                && let Ok(meta) = f.metadata().await
-                                && meta.len() > 0
-                            {
-                                let upload_total = meta.len();
-                                let uploading_kb = InlineKeyboardMarkup::single_row(vec![
-                                    InlineButton::callback("⏳ 上传中 0%", "noop"),
-                                ]);
-                                tracker.update(
-                                    "tg-upload",
-                                    Some(0),
-                                    build_transfer_progress_html(
-                                        Some(&card_header_html),
-                                        "正在上传到 Telegram…",
-                                        Some(0),
-                                        0,
-                                        Some(upload_total),
-                                        None,
-                                    ),
-                                    Some(uploading_kb),
-                                    false,
-                                );
-                                let ul_bytes = Arc::new(AtomicU64::new(0));
-                                let header_ul = card_header_html.clone();
-                                let ul_poller = ProgressPollerGuard::spawn(
-                                    tracker.clone(),
-                                    Arc::clone(&ul_bytes),
-                                    Duration::from_millis(500),
-                                    move |done| {
-                                        if done >= upload_total {
-                                            return None;
-                                        }
-                                        let pct = calc_percent(done, upload_total);
-                                        let html = build_transfer_progress_html(
-                                            Some(&header_ul),
-                                            "正在上传到 Telegram…",
-                                            Some(pct),
-                                            done,
-                                            Some(upload_total),
-                                            None,
-                                        );
-                                        let kb = InlineKeyboardMarkup::single_row(vec![
-                                            InlineButton::callback(
-                                                format!("⏳ 上传中 {pct}%"),
-                                                "noop",
-                                            ),
-                                        ]);
-                                        Some(("tg-upload", Some(pct), html, Some(kb)))
-                                    },
-                                );
-                                let edited_ok = if is_media_card {
-                                    match bot_mtp
-                                        .edit_large_stream_checked(
-                                            m.chat.id,
-                                            m.message_id as i32,
-                                            &file_name,
-                                            CountingReader::new(f, Arc::clone(&ul_bytes)),
-                                            upload_total as usize,
-                                            cap,
-                                            None,
-                                            false,
-                                            false,
-                                            None,
-                                            None,
-                                            None,
-                                            None,
-                                        )
-                                        .await
-                                    {
-                                        Ok(_) => {
-                                            replaced_in_place = true;
-                                            true
-                                        }
-                                        Err(e) => {
-                                            warn!(%e, chat_id = m.chat.id, msg_id = m.message_id, "in-place MTProto file edit failed; falling back to send");
-                                            fail_reason = e.to_string();
-                                            false
-                                        }
-                                    }
-                                } else {
-                                    false
-                                };
-                                if edited_ok {
-                                    ul_poller.stop().await;
-                                    tracker.stop_without_delete().await;
-                                    let _ = service
-                                        .tg
-                                        .edit_message_reply_markup(m.chat.id, m.message_id, None)
-                                        .await;
-                                    Some(m.message_id)
-                                } else if let Ok(f2) = tokio::fs::File::open(&path).await {
-                                    ul_bytes.store(0, Ordering::Relaxed);
-                                    let upload_res = bot_mtp
-                                        .send_large_stream(
-                                            m.chat.id,
-                                            m.message_thread_id.map(|v| v as i32),
-                                            None,
-                                            &file_name,
-                                            CountingReader::new(f2, ul_bytes),
-                                            upload_total as usize,
-                                            cap,
-                                            false,
-                                        )
-                                        .await;
-                                    ul_poller.stop().await;
-                                    match upload_res {
-                                        Ok(id) => Some(i64::from(id)),
-                                        Err(e) => {
-                                            fail_reason = e.to_string();
-                                            None
-                                        }
-                                    }
-                                } else {
-                                    ul_poller.stop().await;
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            let _ = tokio::fs::remove_file(&path).await;
-                            sent_id
-                        } else {
-                            fail_reason = if total_len > 2 * 1024 * 1024 * 1024 {
-                                "文件超过 2 GiB 上限".into()
-                            } else {
-                                "超过 45 MiB 需启用 Bot MTProto 才能上传".into()
-                            };
-                            None
-                        }
-                    } else {
-                        let mut downloaded: Result<Vec<u8>> = Err(anyhow::anyhow!("not downloaded"));
-                        // Stream medium-sized files (>= 2 MiB) to disk so download progress bar updates live.
-                        if total_len >= 2 * 1024 * 1024
-                            && let Ok(tmp_path) = spool_path(&uuid::Uuid::new_v4().to_string())
-                        {
-                            let _ = tokio::fs::create_dir_all(tmp_path.parent().unwrap()).await;
-                            let dl_bytes = Arc::new(AtomicU64::new(0));
-                            let header_dl = card_header_html.clone();
-                            let dl_poller = ProgressPollerGuard::spawn(
-                                tracker.clone(),
-                                Arc::clone(&dl_bytes),
-                                Duration::from_millis(500),
-                                move |done| {
-                                    if done == 0 {
-                                        return None;
-                                    }
-                                    let pct = calc_percent(done, total_len);
-                                    let html = build_transfer_progress_html(
-                                        Some(&header_dl),
-                                        "正在从微信下载…",
-                                        Some(pct),
-                                        done,
-                                        Some(total_len),
-                                        None,
-                                    );
-                                    let kb = InlineKeyboardMarkup::single_row(vec![
-                                        InlineButton::callback(format!("⏳ 下载中 {pct}%"), "noop"),
-                                    ]);
-                                    Some(("wx-download", Some(pct), html, Some(kb)))
-                                },
-                            );
-                            let mut streamed = false;
-                            if !tp_url.is_empty() && !tp_auth_key.is_empty() {
-                                dl_bytes.store(0, Ordering::Relaxed);
-                                if let Ok(n) = service
-                                    .wx
-                                    .download_tp_media_to_file_with_progress(
-                                        &tp_url,
-                                        &tp_auth_key,
-                                        &aes_key,
-                                        false,
-                                        &tmp_path,
-                                        Some(Arc::clone(&dl_bytes)),
-                                    )
-                                    .await
-                                    && n > 0
-                                {
-                                    streamed = true;
-                                }
-                            }
-                            if !streamed && !xml.trim().is_empty() {
-                                dl_bytes.store(0, Ordering::Relaxed);
-                                if let Ok(n) = service
-                                    .wx
-                                    .download_file_message_to_file_with_progress(
-                                        &wxid,
-                                        &conversation,
-                                        raw_msg_id,
-                                        &new_msg_id,
-                                        &xml,
-                                        &tmp_path,
-                                        Some(Arc::clone(&dl_bytes)),
-                                    )
-                                    .await
-                                    && n > 0
-                                {
-                                    streamed = true;
-                                }
-                            }
-                            dl_poller.stop().await;
-                            if streamed
-                                && let Ok(b) = tokio::fs::read(&tmp_path).await
-                                && !b.is_empty()
-                            {
-                                downloaded = Ok(b);
-                            }
-                            let _ = tokio::fs::remove_file(&tmp_path).await;
-                        }
-                        if downloaded.is_err() && !tp_url.is_empty() && !tp_auth_key.is_empty() {
-                            downloaded = service
-                                .wx
-                                .download_tp_media(&tp_url, &tp_auth_key, &aes_key, false)
-                                .await;
-                        }
-                        if downloaded.is_err() {
-                            downloaded = service
-                                .wx
-                                .download_file_v6(
-                                    &wxid,
-                                    &conversation,
-                                    raw_msg_id,
-                                    &new_msg_id,
-                                    &xml,
-                                    &attach_id,
-                                    total_len,
-                                )
-                                .await;
-                        }
-                        if downloaded.is_err() && !aes_key.is_empty() && !cdn_url.is_empty() {
-                            downloaded = service
-                                .wx
-                                .cdn_download_media(&wxid, 8, &aes_key, &cdn_url, total_len, "")
-                                .await;
-                        }
-                        if downloaded.is_err() && !aes_key.is_empty() && !cdn_url.is_empty() {
-                            downloaded = service
-                                .wx
-                                .cdn_download_media(&wxid, 5, &aes_key, &cdn_url, total_len, "")
-                                .await;
-                        }
-                        match downloaded {
-                            Ok(bytes) if !bytes.is_empty() => {
-                                if let Ok(Some(row)) = service
-                                    .store
-                                    .get_inbox_by_remote(&conversation, &new_msg_id)
-                                    .await
-                                {
-                                    service.attach_media_to_inbox(Some(row.id), &bytes).await;
-                                }
-                                let upload_total = bytes.len() as u64;
-                                // Route >45 MiB files through Bot MTProto even when XML `totallen == 0` (`v6` parity).
-                                if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES {
-                                    if let Some(bot_mtp) = &service.bot_mtproto {
-                                        let uploading_kb = InlineKeyboardMarkup::single_row(vec![
-                                            InlineButton::callback("⏳ 上传中 0%", "noop"),
-                                        ]);
-                                        tracker.update(
-                                            "tg-upload",
-                                            Some(0),
-                                            build_transfer_progress_html(
-                                                Some(&card_header_html),
-                                                "正在上传到 Telegram…",
-                                                Some(0),
-                                                0,
-                                                Some(upload_total),
-                                                None,
-                                            ),
-                                            Some(uploading_kb),
-                                            false,
-                                        );
-                                        let ul_bytes = Arc::new(AtomicU64::new(0));
-                                        let header_ul = card_header_html.clone();
-                                        let ul_poller = ProgressPollerGuard::spawn(
-                                            tracker.clone(),
-                                            Arc::clone(&ul_bytes),
-                                            Duration::from_millis(500),
-                                            move |done| {
-                                                if done >= upload_total {
-                                                    return None;
-                                                }
-                                                let pct = calc_percent(done, upload_total);
-                                                let html = build_transfer_progress_html(
-                                                    Some(&header_ul),
-                                                    "正在上传到 Telegram…",
-                                                    Some(pct),
-                                                    done,
-                                                    Some(upload_total),
-                                                    None,
-                                                );
-                                                let kb = InlineKeyboardMarkup::single_row(vec![
-                                                    InlineButton::callback(
-                                                        format!("⏳ 上传中 {pct}%"),
-                                                        "noop",
-                                                    ),
-                                                ]);
-                                                Some(("tg-upload", Some(pct), html, Some(kb)))
-                                            },
-                                        );
-                                        let edited_ok = if is_media_card {
-                                            match bot_mtp
-                                                .edit_large_stream_checked(
-                                                    m.chat.id,
-                                                    m.message_id as i32,
-                                                    &file_name,
-                                                    CountingReader::new(
-                                                        std::io::Cursor::new(bytes.clone()),
-                                                        Arc::clone(&ul_bytes),
-                                                    ),
-                                                    upload_total as usize,
-                                                    cap,
-                                                    None,
-                                                    false,
-                                                    false,
-                                                    None,
-                                                    None,
-                                                    None,
-                                                    None,
-                                                )
-                                                .await
-                                            {
-                                                Ok(_) => {
-                                                    replaced_in_place = true;
-                                                    true
-                                                }
-                                                Err(e) => {
-                                                    warn!(%e, chat_id = m.chat.id, msg_id = m.message_id, "in-place MTProto file edit failed; falling back to send");
-                                                    fail_reason = e.to_string();
-                                                    false
-                                                }
-                                            }
-                                        } else {
-                                            false
-                                        };
-                                        if edited_ok {
-                                            ul_poller.stop().await;
-                                            tracker.stop_without_delete().await;
-                                            let _ = service
-                                                .tg
-                                                .edit_message_reply_markup(
-                                                    m.chat.id,
-                                                    m.message_id,
-                                                    None,
-                                                )
-                                                .await;
-                                            Some(m.message_id)
-                                        } else {
-                                            ul_bytes.store(0, Ordering::Relaxed);
-                                            let upload_res = bot_mtp
-                                                .send_large_stream(
-                                                    m.chat.id,
-                                                    m.message_thread_id.map(|v| v as i32),
-                                                    None,
-                                                    &file_name,
-                                                    CountingReader::new(
-                                                        std::io::Cursor::new(bytes),
-                                                        ul_bytes,
-                                                    ),
-                                                    upload_total as usize,
-                                                    cap,
-                                                    false,
-                                                )
-                                                .await;
-                                            ul_poller.stop().await;
-                                            match upload_res {
-                                                Ok(id) => Some(i64::from(id)),
-                                                Err(e) => {
-                                                    fail_reason = e.to_string();
-                                                    None
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        fail_reason = "超过 45 MiB 需启用 Bot MTProto 才能上传".into();
-                                        None
-                                    }
-                                } else {
-                                    let uploading_kb = InlineKeyboardMarkup::single_row(vec![
-                                        InlineButton::callback("⏳ 正在上传到 Telegram…", "noop"),
-                                    ]);
-                                    tracker.update(
-                                        "tg-upload",
-                                        None,
-                                        build_transfer_progress_html(
-                                            Some(&card_header_html),
-                                            "正在上传到 Telegram…",
-                                            None,
-                                            0,
-                                            Some(upload_total),
-                                            None,
-                                        ),
-                                        Some(uploading_kb),
-                                        false,
-                                    );
-                                    tracker.stop_without_delete().await;
-                                    let edited_ok = if is_media_card {
-                                        match service
-                                            .tg
-                                            .edit_message_media_document(
-                                                m.chat.id,
-                                                m.message_id,
-                                                &file_name,
-                                                bytes.clone(),
-                                                cap,
-                                                &edit_opts,
-                                            )
-                                            .await
-                                        {
-                                            Ok(_) => {
-                                                replaced_in_place = true;
-                                                true
-                                            }
-                                            Err(e) => {
-                                                warn!(%e, chat_id = m.chat.id, msg_id = m.message_id, "in-place editMessageMedia document failed; falling back to send");
-                                                fail_reason = e.to_string();
-                                                false
-                                            }
-                                        }
-                                    } else {
-                                        false
-                                    };
-                                    if edited_ok {
-                                        Some(m.message_id)
-                                    } else {
-                                        match service
-                                            .tg
-                                            .send_document(
-                                                m.chat.id, &file_name, bytes, cap, &send_opts,
-                                            )
-                                            .await
-                                        {
-                                            Ok(sent_m) => Some(sent_m.message_id),
-                                            Err(e) => {
-                                                fail_reason = e.to_string();
-                                                None
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(_) => {
-                                fail_reason = "下载内容为空".into();
-                                None
-                            }
-                            Err(e) => {
-                                fail_reason = e.to_string();
-                                None
-                            }
-                        }
-                    };
-                    if let Some(new_mid) = delivered_mid {
-                        if !tok_owned.starts_with("row:") {
-                            service.interactions.lock().await.callbacks.remove(&tok_owned);
-                        }
-                        if replaced_in_place {
-                            tracker.stop_without_delete().await;
-                        } else {
-                            if let Ok(Some(mut orig_link)) =
-                                service.store.find_link_by_tg(m.chat.id, m.message_id).await
-                            {
-                                orig_link.tg_message_id = new_mid;
-                                let _ = service.store.save_message_link(&orig_link).await;
-                            }
-                            if !tracker.finish_success().await {
-                                let empty_kb = InlineKeyboardMarkup { rows: Vec::new() };
-                                let done_html = format!("{card_header_html}\n✅ 文件已发送");
-                                let done_opts = SendOptions {
-                                    reply_markup: Some(empty_kb),
-                                    raw_wechat_content: true,
-                                    ..Default::default()
-                                };
-                                if is_media_card {
-                                    let _ = service
-                                        .tg
-                                        .edit_message_caption_with_pos(
-                                            m.chat.id,
-                                            m.message_id,
-                                            &done_html,
-                                            &done_opts,
-                                            is_visual_media,
-                                        )
-                                        .await;
-                                } else {
-                                    let _ = service
-                                        .tg
-                                        .edit_message_text(
-                                            m.chat.id,
-                                            m.message_id,
-                                            &done_html,
-                                            &done_opts,
-                                        )
-                                        .await;
-                                }
-                            }
-                        }
-                    } else {
-                        tracker.stop_without_delete().await;
-                        let retry_kb = InlineKeyboardMarkup::single_row(vec![
-                            InlineButton::callback("🔄 重试下载", format!("wfd:{tok_owned}"))
-                                .with_style("primary"),
-                        ]);
-                        let size_str = format_byte_size(total_len);
-                        let err_line = if fail_reason.trim().is_empty() {
-                            "下载失败，请在微信客户端查看或稍后重试。".to_string()
-                        } else {
-                            format!(
-                                "下载失败：{}",
-                                escape_html(
-                                    &fail_reason.trim().chars().take(120).collect::<String>()
-                                )
-                            )
-                        };
-                        let head = if prefix_html.is_empty() {
-                            format!(
-                                "{}<b>{}</b>\n大小：<code>{}</code>\n\n<i>{}</i>",
-                                telegram::bot_ui_prefix("📄 "),
-                                escape_html(&file_name),
-                                escape_html(&size_str),
-                                err_line
-                            )
-                        } else {
-                            format!(
-                                "{prefix_html}\n{}<b>{}</b>\n大小：<code>{}</code>\n\n<i>{}</i>",
-                                telegram::bot_ui_prefix("📄 "),
-                                escape_html(&file_name),
-                                escape_html(&size_str),
-                                err_line
-                            )
-                        };
-                        let edit_opts = SendOptions {
-                            reply_markup: Some(retry_kb.clone()),
-                            raw_wechat_content: true,
-                            ..Default::default()
-                        };
-                        let edit_res = if is_media_card {
-                            service
-                                .tg
-                                .edit_message_caption_with_pos(
-                                    m.chat.id,
-                                    m.message_id,
-                                    &head,
-                                    &edit_opts,
-                                    is_visual_media,
-                                )
-                                .await
-                        } else {
-                            service
-                                .tg
-                                .edit_message_text(m.chat.id, m.message_id, &head, &edit_opts)
-                                .await
-                        };
-                        if edit_res.is_err() {
-                            let _ = service
-                                .tg
-                                .edit_message_reply_markup(m.chat.id, m.message_id, Some(&retry_kb))
-                                .await;
-                        }
-                    }
+                self.spawn_wechat_file_download(WechatFileDownloadJob {
+                    chat_id: m.chat.id,
+                    msg_id: m.message_id,
+                    topic_id: m.message_thread_id,
+                    is_media_card: tg_message_has_media(&m),
+                    is_visual_media: tg_message_is_visual_media(&m),
+                    skip_initial_edit: false,
+                    en,
+                    wxid,
+                    tok: tok.to_string(),
+                    conversation,
+                    raw_msg_id,
+                    new_msg_id,
+                    title,
+                    attach_id,
+                    total_len,
+                    aes_key,
+                    cdn_url,
+                    tp_url,
+                    tp_auth_key,
+                    xml,
+                    prefix_html,
                 });
                 return;
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("原文件下载记录已过期，请在微信查看。"), true)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Original file record has expired. Please view it in WeChat."
+                    } else {
+                        "原文件下载记录已过期，请在微信查看。"
+                    }),
+                    true,
+                )
                 .await;
             return;
         }
@@ -4883,6 +4141,1058 @@ async fn load_cached_voice_audio(attachment_id: Option<&str>) -> Option<(Vec<u8>
         "ogg-opus"
     };
     Some((bytes, fmt))
+}
+
+struct WechatFileDownloadJob {
+    chat_id: i64,
+    msg_id: i64,
+    topic_id: Option<i64>,
+    is_media_card: bool,
+    is_visual_media: bool,
+    skip_initial_edit: bool,
+    en: bool,
+    wxid: String,
+    tok: String,
+    conversation: String,
+    raw_msg_id: i64,
+    new_msg_id: String,
+    title: String,
+    attach_id: String,
+    total_len: u64,
+    aes_key: String,
+    cdn_url: String,
+    tp_url: String,
+    tp_auth_key: String,
+    xml: String,
+    prefix_html: String,
+}
+
+impl Bridge {
+    async fn resolve_wechat_file_download_action(
+        &self,
+        tok: &str,
+        en: bool,
+    ) -> Option<PendingCallbackAction> {
+        if let Some(row_str) = tok.strip_prefix("row:")
+            && let Ok(row_id) = row_str.parse::<i64>()
+            && let Ok(Some(row)) = self.store.get_inbox_message(row_id).await
+        {
+            let src_val = row
+                .source
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            let raw_xml = bridge_webui::extract_source_xml(row.source.as_deref()).unwrap_or_default();
+            let parsed = bridge_core::parse_app_msg(&raw_xml).unwrap_or_default();
+            let raw_msg_id = src_val
+                .as_ref()
+                .and_then(|v| v.get("MsgId"))
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .or_else(|| v.as_i64())
+                })
+                .unwrap_or(0);
+            let new_msg_id = row
+                .remote_id
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    src_val
+                        .as_ref()
+                        .and_then(|v| v.get("NewMsgId").and_then(|s| s.as_str()))
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            let title = if !parsed.title.trim().is_empty() {
+                parsed.title.trim().to_string()
+            } else if !row.body.trim().is_empty() {
+                row.body.trim().to_string()
+            } else if en {
+                "Untitled file".to_string()
+            } else {
+                "未命名文件".to_string()
+            };
+            let is_room = row.wxid.ends_with("@chatroom") || row.wxid.ends_with("@im.chatroom");
+            let self_wxid = self.active_wxid().await.unwrap_or_default();
+            let is_official = self
+                .is_official_account(&self_wxid, &row.wxid, is_room)
+                .await
+                == Some(true);
+            let is_self = row.direction == "outgoing";
+            let sender_name = row.sender_name.as_deref().unwrap_or("").trim();
+            let sender_id = row.sender_id.as_deref().unwrap_or(&row.wxid);
+            let topic_title = self
+                .store
+                .get_binding_by_wxid(&row.wxid)
+                .await
+                .ok()
+                .flatten()
+                .map(|b| b.title)
+                .unwrap_or_default();
+            let prefix_html = self
+                .sender_label_with_meta(
+                    is_room,
+                    is_official,
+                    is_self,
+                    sender_name,
+                    &topic_title,
+                    sender_id,
+                )
+                .await
+                .prefix;
+            Some(PendingCallbackAction::FileDownload {
+                conversation: row.wxid,
+                raw_msg_id,
+                new_msg_id,
+                title,
+                attach_id: parsed.attach_id,
+                total_len: parsed.total_len,
+                aes_key: parsed.aes_key,
+                cdn_url: parsed.cdn_attach_url,
+                tp_url: parsed.tp_url,
+                tp_auth_key: parsed.tp_auth_key,
+                xml: raw_xml,
+                prefix_html,
+            })
+        } else {
+            self.interactions.lock().await.callbacks.get(tok).cloned()
+        }
+    }
+
+    pub(super) async fn trigger_auto_wechat_file_download(
+        self: &Arc<Self>,
+        chat_id: i64,
+        msg_id: i64,
+        topic_id: Option<i64>,
+        tok: String,
+        prefix_html_override: Option<String>,
+    ) {
+        let en = self.is_en().await;
+        let wxid_opt = self.active_wxid().await;
+        let action_opt = self.resolve_wechat_file_download_action(&tok, en).await;
+        if let (
+            Some(wxid),
+            Some(PendingCallbackAction::FileDownload {
+                conversation,
+                raw_msg_id,
+                new_msg_id,
+                title,
+                attach_id,
+                total_len,
+                aes_key,
+                cdn_url,
+                tp_url,
+                tp_auth_key,
+                xml,
+                mut prefix_html,
+            }),
+        ) = (wxid_opt, action_opt)
+        {
+            if let Some(override_prefix) = prefix_html_override.filter(|s| !s.is_empty()) {
+                prefix_html = override_prefix;
+            }
+            self.spawn_wechat_file_download(WechatFileDownloadJob {
+                chat_id,
+                msg_id,
+                topic_id,
+                is_media_card: true,
+                is_visual_media: false,
+                skip_initial_edit: true,
+                en,
+                wxid,
+                tok,
+                conversation,
+                raw_msg_id,
+                new_msg_id,
+                title,
+                attach_id,
+                total_len,
+                aes_key,
+                cdn_url,
+                tp_url,
+                tp_auth_key,
+                xml,
+                prefix_html,
+            });
+            return;
+        }
+        // If WeChat is offline or the record disappeared before auto-download started,
+        // swap the spinner button back to a manual download button so the card is never stuck.
+        let fallback_kb = InlineKeyboardMarkup::single_row(vec![
+            InlineButton::callback(
+                if en {
+                    "📥 Download File"
+                } else {
+                    "📥 下载文件"
+                },
+                format!("wfd:{tok}"),
+            )
+            .with_style("primary"),
+        ]);
+        let _ = self
+            .tg
+            .edit_message_reply_markup(chat_id, msg_id, Some(&fallback_kb))
+            .await;
+    }
+
+    fn spawn_wechat_file_download(self: &Arc<Self>, job: WechatFileDownloadJob) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            use crate::transfer_progress::{
+                CountingReader, CountingWriter, ProgressPollerGuard, TransferProgressTracker,
+                build_transfer_progress_html, calc_percent,
+            };
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            let WechatFileDownloadJob {
+                chat_id,
+                msg_id,
+                topic_id,
+                is_media_card,
+                is_visual_media,
+                skip_initial_edit,
+                en,
+                wxid,
+                tok: tok_owned,
+                conversation,
+                raw_msg_id,
+                new_msg_id,
+                title,
+                attach_id,
+                total_len,
+                aes_key,
+                cdn_url,
+                tp_url,
+                tp_auth_key,
+                xml,
+                prefix_html,
+            } = job;
+
+            let size_label = if en { "Size: " } else { "大小：" };
+            let dl_stage_label = if en {
+                "Downloading from WeChat..."
+            } else {
+                "正在从微信下载…"
+            };
+            let ul_stage_label = if en {
+                "Uploading to Telegram..."
+            } else {
+                "正在上传到 Telegram…"
+            };
+            let file_name = if title.trim().is_empty() {
+                format!("{new_msg_id}.bin")
+            } else {
+                title.clone()
+            };
+            let size_str = format_byte_size(total_len);
+            let card_header_html = if prefix_html.is_empty() {
+                format!(
+                    "{}<b>{}</b>\n{size_label}<code>{}</code>\n",
+                    telegram::bot_ui_prefix("📄 "),
+                    escape_html(&file_name),
+                    escape_html(&size_str),
+                )
+            } else {
+                format!(
+                    "{prefix_html}\n{}<b>{}</b>\n{size_label}<code>{}</code>\n",
+                    telegram::bot_ui_prefix("📄 "),
+                    escape_html(&file_name),
+                    escape_html(&size_str),
+                )
+            };
+            let tracker = TransferProgressTracker::new_existing_with_pos(
+                service.tg.clone(),
+                chat_id,
+                msg_id,
+                is_media_card,
+                is_visual_media,
+                true,
+                "wx-to-tg-file",
+            );
+            if !skip_initial_edit {
+                let init_kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
+                    if total_len > 0 {
+                        if en {
+                            "⏳ Downloading 0%"
+                        } else {
+                            "⏳ 下载中 0%"
+                        }
+                    } else if en {
+                        "⏳ Downloading..."
+                    } else {
+                        "⏳ 正在下载…"
+                    },
+                    "noop",
+                )]);
+                tracker.update(
+                    "wx-download",
+                    (total_len > 0).then_some(0),
+                    build_transfer_progress_html(
+                        Some(&card_header_html),
+                        dl_stage_label,
+                        (total_len > 0).then_some(0),
+                        0,
+                        (total_len > 0).then_some(total_len),
+                        None,
+                    ),
+                    Some(init_kb),
+                    true,
+                );
+            }
+            let cap = (!prefix_html.is_empty()).then_some(prefix_html.as_str());
+            let edit_opts = SendOptions {
+                raw_wechat_content: true,
+                ..Default::default()
+            };
+            // Last-resort send options if in-place editMessageMedia is unavailable (e.g. legacy text card).
+            let send_opts = SendOptions {
+                topic_id,
+                reply_to_message_id: None,
+                raw_wechat_content: true,
+                ..Default::default()
+            };
+            let mut fail_reason = String::new();
+            let mut replaced_in_place = false;
+            let delivered_mid: Option<i64> = if total_len > BOT_API_UPLOAD_SAFE_BYTES as u64 {
+                if let Some(bot_mtp) = &service.bot_mtproto
+                    && total_len <= 2 * 1024 * 1024 * 1024
+                    && let Ok(path) = spool_path(&uuid::Uuid::new_v4().to_string())
+                {
+                    let _ = tokio::fs::create_dir_all(path.parent().unwrap()).await;
+                    let dl_bytes = Arc::new(AtomicU64::new(0));
+                    let header_dl = card_header_html.clone();
+                    let dl_poller = ProgressPollerGuard::spawn(
+                        tracker.clone(),
+                        Arc::clone(&dl_bytes),
+                        Duration::from_millis(500),
+                        move |done| {
+                            if done == 0 {
+                                return None;
+                            }
+                            let pct = calc_percent(done, total_len);
+                            let html = build_transfer_progress_html(
+                                Some(&header_dl),
+                                dl_stage_label,
+                                Some(pct),
+                                done,
+                                Some(total_len),
+                                None,
+                            );
+                            let kb = InlineKeyboardMarkup::single_row(vec![
+                                InlineButton::callback(
+                                    if en {
+                                        format!("⏳ Downloading {pct}%")
+                                    } else {
+                                        format!("⏳ 下载中 {pct}%")
+                                    },
+                                    "noop",
+                                ),
+                            ]);
+                            Some(("wx-download", Some(pct), html, Some(kb)))
+                        },
+                    );
+                    let mut streamed = false;
+                    if !tp_url.is_empty() && !tp_auth_key.is_empty() {
+                        dl_bytes.store(0, Ordering::Relaxed);
+                        match service
+                            .wx
+                            .download_tp_media_to_file_with_progress(
+                                &tp_url,
+                                &tp_auth_key,
+                                &aes_key,
+                                false,
+                                &path,
+                                Some(Arc::clone(&dl_bytes)),
+                            )
+                            .await
+                        {
+                            Ok(n) if n > 0 => streamed = true,
+                            Err(e) => fail_reason = e.to_string(),
+                            _ => {}
+                        }
+                    }
+                    if !streamed && !xml.trim().is_empty() {
+                        dl_bytes.store(0, Ordering::Relaxed);
+                        match service
+                            .wx
+                            .download_file_message_to_file_with_progress(
+                                &wxid,
+                                &conversation,
+                                raw_msg_id,
+                                &new_msg_id,
+                                &xml,
+                                &path,
+                                Some(Arc::clone(&dl_bytes)),
+                            )
+                            .await
+                        {
+                            Ok(n) if n > 0 => streamed = true,
+                            Err(e) => fail_reason = e.to_string(),
+                            _ => {}
+                        }
+                    }
+                    if !streamed {
+                        dl_bytes.store(0, Ordering::Relaxed);
+                        let _ = tokio::fs::remove_file(&path).await;
+                        if let Ok(f) = tokio::fs::File::create_new(&path).await {
+                            let mut counting_f = CountingWriter::new(f, Arc::clone(&dl_bytes));
+                            let parsed_app = bridge_core::parse_app_msg(&xml);
+                            let app_id = parsed_app
+                                .as_ref()
+                                .map(|a| a.app_id.as_str())
+                                .unwrap_or("");
+                            let effective_msg_id = if new_msg_id.is_empty() || new_msg_id == "0" {
+                                parsed_app
+                                    .as_ref()
+                                    .map(|a| a.overwrite_new_msg_id.as_str())
+                                    .unwrap_or("")
+                            } else {
+                                new_msg_id.as_str()
+                            };
+                            match service
+                                .wx
+                                .stream_attachment_with_appid(
+                                    &wxid,
+                                    app_id,
+                                    &conversation,
+                                    effective_msg_id,
+                                    &attach_id,
+                                    total_len,
+                                    &mut counting_f,
+                                )
+                                .await
+                            {
+                                Ok(_) => streamed = true,
+                                Err(e) => fail_reason = e.to_string(),
+                            }
+                        }
+                    }
+                    dl_poller.stop().await;
+                    let sent_id = if streamed
+                        && let Ok(f) = tokio::fs::File::open(&path).await
+                        && let Ok(meta) = f.metadata().await
+                        && meta.len() > 0
+                    {
+                        let upload_total = meta.len();
+                        let uploading_kb = InlineKeyboardMarkup::single_row(vec![
+                            InlineButton::callback(
+                                if en {
+                                    "⏳ Uploading 0%"
+                                } else {
+                                    "⏳ 上传中 0%"
+                                },
+                                "noop",
+                            ),
+                        ]);
+                        tracker.update(
+                            "tg-upload",
+                            Some(0),
+                            build_transfer_progress_html(
+                                Some(&card_header_html),
+                                ul_stage_label,
+                                Some(0),
+                                0,
+                                Some(upload_total),
+                                None,
+                            ),
+                            Some(uploading_kb),
+                            false,
+                        );
+                        let ul_bytes = Arc::new(AtomicU64::new(0));
+                        let header_ul = card_header_html.clone();
+                        let ul_poller = ProgressPollerGuard::spawn(
+                            tracker.clone(),
+                            Arc::clone(&ul_bytes),
+                            Duration::from_millis(500),
+                            move |done| {
+                                if done >= upload_total {
+                                    return None;
+                                }
+                                let pct = calc_percent(done, upload_total);
+                                let html = build_transfer_progress_html(
+                                    Some(&header_ul),
+                                    ul_stage_label,
+                                    Some(pct),
+                                    done,
+                                    Some(upload_total),
+                                    None,
+                                );
+                                let kb = InlineKeyboardMarkup::single_row(vec![
+                                    InlineButton::callback(
+                                        if en {
+                                            format!("⏳ Uploading {pct}%")
+                                        } else {
+                                            format!("⏳ 上传中 {pct}%")
+                                        },
+                                        "noop",
+                                    ),
+                                ]);
+                                Some(("tg-upload", Some(pct), html, Some(kb)))
+                            },
+                        );
+                        let edited_ok = if is_media_card {
+                            match bot_mtp
+                                .edit_large_stream_checked(
+                                    chat_id,
+                                    msg_id as i32,
+                                    &file_name,
+                                    CountingReader::new(f, Arc::clone(&ul_bytes)),
+                                    upload_total as usize,
+                                    cap,
+                                    None,
+                                    false,
+                                    false,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await
+                            {
+                                Ok(_) => {
+                                    replaced_in_place = true;
+                                    true
+                                }
+                                Err(e) => {
+                                    warn!(%e, chat_id, msg_id, "in-place MTProto file edit failed; falling back to send");
+                                    fail_reason = e.to_string();
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if edited_ok {
+                            ul_poller.stop().await;
+                            tracker.stop_without_delete().await;
+                            let _ = service
+                                .tg
+                                .edit_message_reply_markup(chat_id, msg_id, None)
+                                .await;
+                            Some(msg_id)
+                        } else if let Ok(f2) = tokio::fs::File::open(&path).await {
+                            ul_bytes.store(0, Ordering::Relaxed);
+                            let upload_res = bot_mtp
+                                .send_large_stream(
+                                    chat_id,
+                                    topic_id.map(|v| v as i32),
+                                    None,
+                                    &file_name,
+                                    CountingReader::new(f2, ul_bytes),
+                                    upload_total as usize,
+                                    cap,
+                                    false,
+                                )
+                                .await;
+                            ul_poller.stop().await;
+                            match upload_res {
+                                Ok(id) => Some(i64::from(id)),
+                                Err(e) => {
+                                    fail_reason = e.to_string();
+                                    None
+                                }
+                            }
+                        } else {
+                            ul_poller.stop().await;
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let _ = tokio::fs::remove_file(&path).await;
+                    sent_id
+                } else {
+                    fail_reason = if total_len > 2 * 1024 * 1024 * 1024 {
+                        if en {
+                            "File exceeds the 2 GiB limit"
+                        } else {
+                            "文件超过 2 GiB 上限"
+                        }
+                        .into()
+                    } else if en {
+                        "Files over 45 MiB require Bot MTProto to upload".into()
+                    } else {
+                        "超过 45 MiB 需启用 Bot MTProto 才能上传".into()
+                    };
+                    None
+                }
+            } else {
+                let mut downloaded: Result<Vec<u8>> = Err(anyhow::anyhow!("not downloaded"));
+                // Stream files >= 512 KiB to disk so download progress bar updates live.
+                if total_len >= 512 * 1024
+                    && let Ok(tmp_path) = spool_path(&uuid::Uuid::new_v4().to_string())
+                {
+                    let _ = tokio::fs::create_dir_all(tmp_path.parent().unwrap()).await;
+                    let dl_bytes = Arc::new(AtomicU64::new(0));
+                    let header_dl = card_header_html.clone();
+                    let dl_poller = ProgressPollerGuard::spawn(
+                        tracker.clone(),
+                        Arc::clone(&dl_bytes),
+                        Duration::from_millis(500),
+                        move |done| {
+                            if done == 0 {
+                                return None;
+                            }
+                            let pct = calc_percent(done, total_len);
+                            let html = build_transfer_progress_html(
+                                Some(&header_dl),
+                                dl_stage_label,
+                                Some(pct),
+                                done,
+                                Some(total_len),
+                                None,
+                            );
+                            let kb = InlineKeyboardMarkup::single_row(vec![
+                                InlineButton::callback(
+                                    if en {
+                                        format!("⏳ Downloading {pct}%")
+                                    } else {
+                                        format!("⏳ 下载中 {pct}%")
+                                    },
+                                    "noop",
+                                ),
+                            ]);
+                            Some(("wx-download", Some(pct), html, Some(kb)))
+                        },
+                    );
+                    let mut streamed = false;
+                    if !tp_url.is_empty() && !tp_auth_key.is_empty() {
+                        dl_bytes.store(0, Ordering::Relaxed);
+                        if let Ok(n) = service
+                            .wx
+                            .download_tp_media_to_file_with_progress(
+                                &tp_url,
+                                &tp_auth_key,
+                                &aes_key,
+                                false,
+                                &tmp_path,
+                                Some(Arc::clone(&dl_bytes)),
+                            )
+                            .await
+                            && n > 0
+                        {
+                            streamed = true;
+                        }
+                    }
+                    if !streamed && !xml.trim().is_empty() {
+                        dl_bytes.store(0, Ordering::Relaxed);
+                        if let Ok(n) = service
+                            .wx
+                            .download_file_message_to_file_with_progress(
+                                &wxid,
+                                &conversation,
+                                raw_msg_id,
+                                &new_msg_id,
+                                &xml,
+                                &tmp_path,
+                                Some(Arc::clone(&dl_bytes)),
+                            )
+                            .await
+                            && n > 0
+                        {
+                            streamed = true;
+                        }
+                    }
+                    dl_poller.stop().await;
+                    if streamed
+                        && let Ok(b) = tokio::fs::read(&tmp_path).await
+                        && !b.is_empty()
+                    {
+                        downloaded = Ok(b);
+                    }
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                }
+                if downloaded.is_err() && !tp_url.is_empty() && !tp_auth_key.is_empty() {
+                    downloaded = service
+                        .wx
+                        .download_tp_media(&tp_url, &tp_auth_key, &aes_key, false)
+                        .await;
+                }
+                if downloaded.is_err() {
+                    downloaded = service
+                        .wx
+                        .download_file_v6(
+                            &wxid,
+                            &conversation,
+                            raw_msg_id,
+                            &new_msg_id,
+                            &xml,
+                            &attach_id,
+                            total_len,
+                        )
+                        .await;
+                }
+                if downloaded.is_err() && !aes_key.is_empty() && !cdn_url.is_empty() {
+                    downloaded = service
+                        .wx
+                        .cdn_download_media(&wxid, 8, &aes_key, &cdn_url, total_len, "")
+                        .await;
+                }
+                if downloaded.is_err() && !aes_key.is_empty() && !cdn_url.is_empty() {
+                    downloaded = service
+                        .wx
+                        .cdn_download_media(&wxid, 5, &aes_key, &cdn_url, total_len, "")
+                        .await;
+                }
+                match downloaded {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        if let Ok(Some(row)) = service
+                            .store
+                            .get_inbox_by_remote(&conversation, &new_msg_id)
+                            .await
+                        {
+                            service.attach_media_to_inbox(Some(row.id), &bytes).await;
+                        }
+                        let upload_total = bytes.len() as u64;
+                        // Route >45 MiB files through Bot MTProto even when XML `totallen == 0` (`v6` parity).
+                        if bytes.len() > BOT_API_UPLOAD_SAFE_BYTES {
+                            if let Some(bot_mtp) = &service.bot_mtproto {
+                                let uploading_kb = InlineKeyboardMarkup::single_row(vec![
+                                    InlineButton::callback(
+                                        if en {
+                                            "⏳ Uploading 0%"
+                                        } else {
+                                            "⏳ 上传中 0%"
+                                        },
+                                        "noop",
+                                    ),
+                                ]);
+                                tracker.update(
+                                    "tg-upload",
+                                    Some(0),
+                                    build_transfer_progress_html(
+                                        Some(&card_header_html),
+                                        ul_stage_label,
+                                        Some(0),
+                                        0,
+                                        Some(upload_total),
+                                        None,
+                                    ),
+                                    Some(uploading_kb),
+                                    false,
+                                );
+                                let ul_bytes = Arc::new(AtomicU64::new(0));
+                                let header_ul = card_header_html.clone();
+                                let ul_poller = ProgressPollerGuard::spawn(
+                                    tracker.clone(),
+                                    Arc::clone(&ul_bytes),
+                                    Duration::from_millis(500),
+                                    move |done| {
+                                        if done >= upload_total {
+                                            return None;
+                                        }
+                                        let pct = calc_percent(done, upload_total);
+                                        let html = build_transfer_progress_html(
+                                            Some(&header_ul),
+                                            ul_stage_label,
+                                            Some(pct),
+                                            done,
+                                            Some(upload_total),
+                                            None,
+                                        );
+                                        let kb = InlineKeyboardMarkup::single_row(vec![
+                                            InlineButton::callback(
+                                                if en {
+                                                    format!("⏳ Uploading {pct}%")
+                                                } else {
+                                                    format!("⏳ 上传中 {pct}%")
+                                                },
+                                                "noop",
+                                            ),
+                                        ]);
+                                        Some(("tg-upload", Some(pct), html, Some(kb)))
+                                    },
+                                );
+                                let edited_ok = if is_media_card {
+                                    match bot_mtp
+                                        .edit_large_stream_checked(
+                                            chat_id,
+                                            msg_id as i32,
+                                            &file_name,
+                                            CountingReader::new(
+                                                std::io::Cursor::new(bytes.clone()),
+                                                Arc::clone(&ul_bytes),
+                                            ),
+                                            upload_total as usize,
+                                            cap,
+                                            None,
+                                            false,
+                                            false,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                        )
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            replaced_in_place = true;
+                                            true
+                                        }
+                                        Err(e) => {
+                                            warn!(%e, chat_id, msg_id, "in-place MTProto file edit failed; falling back to send");
+                                            fail_reason = e.to_string();
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    false
+                                };
+                                if edited_ok {
+                                    ul_poller.stop().await;
+                                    tracker.stop_without_delete().await;
+                                    let _ = service
+                                        .tg
+                                        .edit_message_reply_markup(chat_id, msg_id, None)
+                                        .await;
+                                    Some(msg_id)
+                                } else {
+                                    ul_bytes.store(0, Ordering::Relaxed);
+                                    let upload_res = bot_mtp
+                                        .send_large_stream(
+                                            chat_id,
+                                            topic_id.map(|v| v as i32),
+                                            None,
+                                            &file_name,
+                                            CountingReader::new(
+                                                std::io::Cursor::new(bytes),
+                                                ul_bytes,
+                                            ),
+                                            upload_total as usize,
+                                            cap,
+                                            false,
+                                        )
+                                        .await;
+                                    ul_poller.stop().await;
+                                    match upload_res {
+                                        Ok(id) => Some(i64::from(id)),
+                                        Err(e) => {
+                                            fail_reason = e.to_string();
+                                            None
+                                        }
+                                    }
+                                }
+                            } else {
+                                fail_reason = if en {
+                                    "Files over 45 MiB require Bot MTProto to upload"
+                                } else {
+                                    "超过 45 MiB 需启用 Bot MTProto 才能上传"
+                                }
+                                .into();
+                                None
+                            }
+                        } else {
+                            if upload_total >= 1024 * 1024 || !skip_initial_edit {
+                                let uploading_kb = InlineKeyboardMarkup::single_row(vec![
+                                    InlineButton::callback(
+                                        if en {
+                                            "⏳ Uploading to Telegram..."
+                                        } else {
+                                            "⏳ 正在上传到 Telegram…"
+                                        },
+                                        "noop",
+                                    ),
+                                ]);
+                                tracker.update(
+                                    "tg-upload",
+                                    None,
+                                    build_transfer_progress_html(
+                                        Some(&card_header_html),
+                                        ul_stage_label,
+                                        None,
+                                        0,
+                                        Some(upload_total),
+                                        None,
+                                    ),
+                                    Some(uploading_kb),
+                                    upload_total >= 1024 * 1024,
+                                );
+                            }
+                            tracker.stop_without_delete().await;
+                            let edited_ok = if is_media_card {
+                                match service
+                                    .tg
+                                    .edit_message_media_document(
+                                        chat_id,
+                                        msg_id,
+                                        &file_name,
+                                        bytes.clone(),
+                                        cap,
+                                        &edit_opts,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        replaced_in_place = true;
+                                        true
+                                    }
+                                    Err(e) => {
+                                        warn!(%e, chat_id, msg_id, "in-place editMessageMedia document failed; falling back to send");
+                                        fail_reason = e.to_string();
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            if edited_ok {
+                                Some(msg_id)
+                            } else {
+                                match service
+                                    .tg
+                                    .send_document(chat_id, &file_name, bytes, cap, &send_opts)
+                                    .await
+                                {
+                                    Ok(sent_m) => Some(sent_m.message_id),
+                                    Err(e) => {
+                                        fail_reason = e.to_string();
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        fail_reason = if en {
+                            "Downloaded file is empty"
+                        } else {
+                            "下载内容为空"
+                        }
+                        .into();
+                        None
+                    }
+                    Err(e) => {
+                        fail_reason = e.to_string();
+                        None
+                    }
+                }
+            };
+            if let Some(new_mid) = delivered_mid {
+                if !tok_owned.starts_with("row:") {
+                    service.interactions.lock().await.callbacks.remove(&tok_owned);
+                }
+                if replaced_in_place {
+                    tracker.stop_without_delete().await;
+                } else {
+                    if let Ok(Some(mut orig_link)) =
+                        service.store.find_link_by_tg(chat_id, msg_id).await
+                    {
+                        orig_link.tg_message_id = new_mid;
+                        let _ = service.store.save_message_link(&orig_link).await;
+                    }
+                    if !tracker.finish_success().await {
+                        let empty_kb = InlineKeyboardMarkup { rows: Vec::new() };
+                        let done_html = format!(
+                            "{card_header_html}\n{}",
+                            if en {
+                                "✅ File sent"
+                            } else {
+                                "✅ 文件已发送"
+                            }
+                        );
+                        let done_opts = SendOptions {
+                            reply_markup: Some(empty_kb),
+                            raw_wechat_content: true,
+                            ..Default::default()
+                        };
+                        if is_media_card {
+                            let _ = service
+                                .tg
+                                .edit_message_caption_with_pos(
+                                    chat_id,
+                                    msg_id,
+                                    &done_html,
+                                    &done_opts,
+                                    is_visual_media,
+                                )
+                                .await;
+                        } else {
+                            let _ = service
+                                .tg
+                                .edit_message_text(chat_id, msg_id, &done_html, &done_opts)
+                                .await;
+                        }
+                    }
+                }
+            } else {
+                tracker.stop_without_delete().await;
+                let retry_kb = InlineKeyboardMarkup::single_row(vec![
+                    InlineButton::callback(
+                        if en {
+                            "🔄 Retry Download"
+                        } else {
+                            "🔄 重试下载"
+                        },
+                        format!("wfd:{tok_owned}"),
+                    )
+                    .with_style("primary"),
+                ]);
+                let size_str = format_byte_size(total_len);
+                let err_line = if fail_reason.trim().is_empty() {
+                    if en {
+                        "Download failed. Please view it in WeChat or retry later.".to_string()
+                    } else {
+                        "下载失败，请在微信客户端查看或稍后重试。".to_string()
+                    }
+                } else {
+                    let prefix = if en {
+                        "Download failed: "
+                    } else {
+                        "下载失败："
+                    };
+                    format!(
+                        "{prefix}{}",
+                        escape_html(&fail_reason.trim().chars().take(120).collect::<String>())
+                    )
+                };
+                let head = if prefix_html.is_empty() {
+                    format!(
+                        "{}<b>{}</b>\n{size_label}<code>{}</code>\n\n<i>{}</i>",
+                        telegram::bot_ui_prefix("📄 "),
+                        escape_html(&file_name),
+                        escape_html(&size_str),
+                        err_line
+                    )
+                } else {
+                    format!(
+                        "{prefix_html}\n{}<b>{}</b>\n{size_label}<code>{}</code>\n\n<i>{}</i>",
+                        telegram::bot_ui_prefix("📄 "),
+                        escape_html(&file_name),
+                        escape_html(&size_str),
+                        err_line
+                    )
+                };
+                let edit_opts = SendOptions {
+                    reply_markup: Some(retry_kb.clone()),
+                    raw_wechat_content: true,
+                    ..Default::default()
+                };
+                let edit_res = if is_media_card {
+                    service
+                        .tg
+                        .edit_message_caption_with_pos(
+                            chat_id,
+                            msg_id,
+                            &head,
+                            &edit_opts,
+                            is_visual_media,
+                        )
+                        .await
+                } else {
+                    service
+                        .tg
+                        .edit_message_text(chat_id, msg_id, &head, &edit_opts)
+                        .await
+                };
+                if edit_res.is_err() {
+                    let _ = service
+                        .tg
+                        .edit_message_reply_markup(chat_id, msg_id, Some(&retry_kb))
+                        .await;
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]

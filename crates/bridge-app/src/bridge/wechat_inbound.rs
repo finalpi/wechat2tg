@@ -852,6 +852,7 @@ impl Bridge {
                 MessageContent::FriendRequest { .. }
                     | MessageContent::ChatRecord { .. }
                     | MessageContent::OfficialArticles { .. }
+                    | MessageContent::File { .. }
             );
         let streak_meta = bridge_core::DeliveryStreakMeta {
             sender_id: msg.sender_id.clone(),
@@ -1699,8 +1700,9 @@ impl Bridge {
                 tp_auth_key,
                 ..
             } => {
+                let en = self.is_en().await;
                 let display_title = if title.trim().is_empty() {
-                    "未命名文件"
+                    if en { "Untitled file" } else { "未命名文件" }
                 } else {
                     title.trim()
                 };
@@ -1724,115 +1726,74 @@ impl Bridge {
                 .ok()
                 .flatten()
                 .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(10)
+                .unwrap_or(35)
                 .clamp(1, 45)
                 .saturating_mul(1024 * 1024);
 
-                let auto_downloaded = if auto_small_enabled
-                    && *total_len > 0
-                    && *total_len <= auto_small_max_bytes
-                {
-                    let dl_fut = async {
-                        let mut res: Result<Vec<u8>> = Err(anyhow::anyhow!("not downloaded"));
-                        if !tp_url.is_empty() && !tp_auth_key.is_empty() {
-                            res = self
-                                .wx
-                                .download_tp_media(tp_url, tp_auth_key, aes_key, false)
-                                .await;
-                        }
-                        if res.is_err() {
-                            res = self
-                                .wx
-                                .download_file_v6(
-                                    self_wxid,
-                                    &msg.conversation_id,
-                                    msg.msg_id,
-                                    &msg.new_msg_id,
-                                    &msg.raw_content,
-                                    attach_id,
-                                    *total_len,
-                                )
-                                .await;
-                        }
-                        if res.is_err() && !aes_key.is_empty() && !cdn_url.is_empty() {
-                            res = self
-                                .wx
-                                .cdn_download_media(self_wxid, 8, aes_key, cdn_url, *total_len, "")
-                                .await;
-                        }
-                        res
-                    };
-                    match tokio::time::timeout(Duration::from_secs(30), dl_fut).await {
-                        Ok(Ok(bytes))
-                            if !bytes.is_empty() && (bytes.len() as u64) <= 45 * 1024 * 1024 =>
-                        {
-                            Some(bytes)
-                        }
-                        Ok(Ok(_)) => {
-                            warn!(
-                                file = %display_title,
-                                total_len = *total_len,
-                                "auto-downloaded small WeChat file was empty or exceeded 45 MiB; falling back to download card"
-                            );
-                            None
-                        }
-                        Ok(Err(err)) => {
-                            warn!(
-                                %err,
-                                file = %display_title,
-                                total_len = *total_len,
-                                "auto-download of small WeChat file failed; falling back to download card"
-                            );
-                            None
-                        }
-                        Err(_) => {
-                            warn!(
-                                file = %display_title,
-                                total_len = *total_len,
-                                "auto-download of small WeChat file timed out; falling back to download card"
-                            );
-                            None
-                        }
-                    }
+                let size_str = format_byte_size(*total_len);
+                let size_label = if en { "Size: " } else { "大小：" };
+                let tok_val = if let Some(row_id) = inbox_row_id {
+                    format!("row:{row_id}")
                 } else {
-                    None
+                    self.interactions.lock().await.register_callback(
+                        PendingCallbackAction::FileDownload {
+                            conversation: msg.conversation_id.clone(),
+                            raw_msg_id: msg.msg_id,
+                            new_msg_id: msg.new_msg_id.clone(),
+                            title: display_title.to_string(),
+                            attach_id: attach_id.clone(),
+                            total_len: *total_len,
+                            aes_key: aes_key.clone(),
+                            cdn_url: cdn_url.clone(),
+                            tp_url: tp_url.clone(),
+                            tp_auth_key: tp_auth_key.clone(),
+                            xml: msg.raw_content.clone(),
+                            prefix_html: prefix.clone(),
+                        },
+                    )
                 };
 
-                if let Some(bytes) = auto_downloaded {
-                    self.attach_media_to_inbox(inbox_row_id, &bytes).await;
-                    let (data_b64, spool_id) = encode_or_spool_outbox_media(&bytes).await;
-                    TelegramDeliveryPayload::Document {
-                        caption_html: (!prefix.is_empty()).then_some(prefix),
-                        file_name: display_title.to_string(),
-                        data_b64,
-                        spool_id,
-                        buttons: Vec::new(),
-                    }
-                } else {
-                    let size_str = format_byte_size(*total_len);
-                    let cb_key = if let Some(row_id) = inbox_row_id {
-                        format!("wfd:row:{row_id}")
+                if auto_small_enabled && *total_len > 0 && *total_len <= auto_small_max_bytes {
+                    let card_header = format!(
+                        "{}<b>{}</b>\n{size_label}<code>{}</code>\n",
+                        telegram::bot_ui_prefix("📄 "),
+                        escape_html(display_title),
+                        escape_html(&size_str),
+                    );
+                    let stage_label = if en {
+                        "Downloading from WeChat..."
                     } else {
-                        let tok = self.interactions.lock().await.register_callback(
-                            PendingCallbackAction::FileDownload {
-                                conversation: msg.conversation_id.clone(),
-                                raw_msg_id: msg.msg_id,
-                                new_msg_id: msg.new_msg_id.clone(),
-                                title: display_title.to_string(),
-                                attach_id: attach_id.clone(),
-                                total_len: *total_len,
-                                aes_key: aes_key.clone(),
-                                cdn_url: cdn_url.clone(),
-                                tp_url: tp_url.clone(),
-                                tp_auth_key: tp_auth_key.clone(),
-                                xml: msg.raw_content.clone(),
-                                prefix_html: prefix.clone(),
-                            },
-                        );
-                        format!("wfd:{tok}")
+                        "正在从微信下载…"
                     };
+                    let progress_body = crate::transfer_progress::build_transfer_progress_html(
+                        Some(&card_header),
+                        stage_label,
+                        Some(0),
+                        0,
+                        Some(*total_len),
+                        None,
+                    );
+                    placeholder_document_payload_with_auto_download(
+                        display_title,
+                        with_prefix(&progress_body),
+                        vec![vec![OutboxButton {
+                            text: if en {
+                                "⏳ Downloading 0%"
+                            } else {
+                                "⏳ 下载中 0%"
+                            }
+                            .into(),
+                            callback_data: Some("noop".into()),
+                            url: None,
+                            copy_text: None,
+                            style: None,
+                        }]],
+                        Some(tok_val),
+                    )
+                } else {
+                    let cb_key = format!("wfd:{tok_val}");
                     let card_body = format!(
-                        "{}<b>{}</b>\n大小：<code>{}</code>",
+                        "{}<b>{}</b>\n{size_label}<code>{}</code>",
                         telegram::bot_ui_prefix("📄 "),
                         escape_html(display_title),
                         escape_html(&size_str)
@@ -1841,7 +1802,12 @@ impl Bridge {
                         display_title,
                         with_prefix(&card_body),
                         vec![vec![OutboxButton {
-                            text: "📥 下载文件".into(),
+                            text: if en {
+                                "📥 Download File"
+                            } else {
+                                "📥 下载文件"
+                            }
+                            .into(),
                             callback_data: Some(cb_key),
                             url: None,
                             copy_text: None,

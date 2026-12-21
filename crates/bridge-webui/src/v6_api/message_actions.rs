@@ -1820,9 +1820,17 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
                 data_b64,
                 spool_id,
                 buttons: Vec::new(),
+                auto_download_wfd_token: None,
             },
         }
     } else if is_wechat_file_notice {
+        let en = state
+            .store
+            .get_v6_bot_config()
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.language.starts_with("en"));
         let app = extract_source_xml(msg.source.as_deref())
             .and_then(|xml| bridge_core::parse_app_msg(&xml));
         let title = app
@@ -1837,7 +1845,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
                     .filter(|s| !s.is_empty())
             })
             .or_else(|| (!msg.body.trim().is_empty()).then_some(msg.body.trim()))
-            .unwrap_or("未命名文件");
+            .unwrap_or(if en { "Untitled file" } else { "未命名文件" });
         let total_len = app
             .as_ref()
             .map(|a| a.total_len)
@@ -1857,8 +1865,9 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
         } else {
             format!("{:.2} GB", total_len as f64 / (1024.0 * 1024.0 * 1024.0))
         };
+        let size_label = if en { "Size: " } else { "大小：" };
         let card_body = format!(
-            "📄 <b>{}</b>\n大小：<code>{}</code>",
+            "📄 <b>{}</b>\n{size_label}<code>{}</code>",
             bridge_core::escape_html(title),
             bridge_core::escape_html(&size_str)
         );
@@ -1873,12 +1882,18 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
             data_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b" "),
             spool_id: None,
             buttons: vec![vec![bridge_core::OutboxButton {
-                text: "📥 下载文件".into(),
+                text: if en {
+                    "📥 Download File"
+                } else {
+                    "📥 下载文件"
+                }
+                .into(),
                 callback_data: Some(format!("wfd:row:{id}")),
                 url: None,
                 copy_text: None,
                 style: Some("primary".into()),
             }]],
+            auto_download_wfd_token: None,
         }
     } else if matches!(
         msg.msg_type.as_deref(),

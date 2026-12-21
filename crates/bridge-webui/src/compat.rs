@@ -396,8 +396,8 @@ fn field_description(key: &str, is_en: bool) -> &'static str {
             "AUTO_CREATE_GROUPS" => "Automatically create Telegram groups when messages arrive from new chats.",
             "TELEGRAM_DISPLAY_MODE" => "Default message style: auto, compatible, or enhanced.",
             "WECHAT_CUSTOM_EMOJI_ENABLED" => "Render WeChat [smile] emojis as native Telegram custom emojis.",
-            "AUTO_DOWNLOAD_SMALL_FILE" => "Automatically download and forward incoming WeChat files within the size limit (larger files still show a download card); live.",
-            "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => "Maximum file size for automatic download (1–45 MiB, default 10 MiB); live.",
+            "AUTO_DOWNLOAD_SMALL_FILE" => "Automatically download incoming WeChat files within the size limit with live progress and replace the placeholder in place (shows a retry button on failure); live.",
+            "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => "Maximum file size for automatic download (1–45 MiB, default 35 MiB); live.",
             "OFFICIAL_ACCOUNT_FORUM_CHAT_ID" => "Optional. Telegram Forum supergroup ID (starts with -100) for Official Account topics.",
             "WEBUI_MINI_APP_URL" => "HTTPS URL to open this console from the Telegram menu.",
             "AUTO_DELETE_OLD_MESSAGES" => "Periodically purge expired message history.",
@@ -419,8 +419,8 @@ fn field_description(key: &str, is_en: bool) -> &'static str {
             "AUTO_CREATE_GROUPS" => "新会话来消息时自动在 Telegram 建群。",
             "TELEGRAM_DISPLAY_MODE" => "默认消息样式：auto（自动）、compatible（兼容）或 enhanced（增强）。",
             "WECHAT_CUSTOM_EMOJI_ENABLED" => "将微信 [微笑] 表情显示为 Telegram 原生自定义表情。",
-            "AUTO_DOWNLOAD_SMALL_FILE" => "收到不超过上限大小的微信文件时自动下载并直接发送（超过上限或下载失败仍保留点击下载卡片），立即生效。",
-            "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => "自动接收小文件的体积上限（1–45 MiB，默认 10 MiB），立即生效。",
+            "AUTO_DOWNLOAD_SMALL_FILE" => "收到不超过上限大小的微信文件时自动下载并原地替换为真实文件（带下载进度条，失败可点重试），立即生效。",
+            "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => "自动接收小文件的体积上限（1–45 MiB，默认 35 MiB），立即生效。",
             "OFFICIAL_ACCOUNT_FORUM_CHAT_ID" => "选填。指定承接公众号话题的 Forum 超级群 ID（-100 开头）。",
             "WEBUI_MINI_APP_URL" => "填写 HTTPS 地址后可从 Telegram 菜单打开控制台。",
             "AUTO_DELETE_OLD_MESSAGES" => "定期自动清理超期历史消息。",
@@ -456,7 +456,7 @@ pub(crate) fn add_fields(
                 "AUTO_CREATE_GROUPS"
                 | "WECHAT_CUSTOM_EMOJI_ENABLED"
                 | "AUTO_DOWNLOAD_SMALL_FILE" => "true",
-                "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => "10",
+                "AUTO_DOWNLOAD_SMALL_FILE_MAX_MB" => "35",
                 "MODE" => "polling",
                 "DEVICE_TYPE" => "ipad",
                 "TELEGRAM_DISPLAY_MODE" => "auto",
@@ -688,7 +688,7 @@ mod auto_download_small_file_tests {
             false,
         );
         assert_eq!(values["AUTO_DOWNLOAD_SMALL_FILE"], json!(true));
-        assert_eq!(values["AUTO_DOWNLOAD_SMALL_FILE_MAX_MB"], json!(10));
+        assert_eq!(values["AUTO_DOWNLOAD_SMALL_FILE_MAX_MB"], json!(35));
 
         let mut env_mut = BTreeMap::new();
         let patch = json!({

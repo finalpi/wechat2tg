@@ -354,7 +354,7 @@ impl Bridge {
         true
     }
 
-    pub(super) async fn send_claimed(&self, mut item: OutboxItem) {
+    pub(super) async fn send_claimed(self: &Arc<Self>, mut item: OutboxItem) {
         let _in_flight = self.track_in_flight_delivery(&item);
         if !item.dedup_key.starts_with("recall:") {
             self.unarchive_chat_id_if_needed(item.tg_chat_id, item.tg_topic_id.is_some())
@@ -630,7 +630,10 @@ impl Bridge {
         }
     }
 
-    pub(super) async fn deliver_outbox_item(&self, item: &OutboxItem) -> Result<(), TelegramError> {
+    pub(super) async fn deliver_outbox_item(
+        self: &Arc<Self>,
+        item: &OutboxItem,
+    ) -> Result<(), TelegramError> {
         let _route = self.group_create_lock.read().await;
         self.ensure_sending(item).await?;
         if !item.dedup_key.starts_with("recall:")
@@ -783,6 +786,7 @@ impl Bridge {
         let mut delivered_path = None;
         let mut in_place_recall_edited = false;
         let mut expected_chat_id = item.tg_chat_id;
+        let mut pending_auto_wfd_token: Option<String> = None;
         let sent = match payload {
             TelegramDeliveryPayload::SpoolDocument {
                 caption_html,
@@ -1684,7 +1688,9 @@ impl Bridge {
                 data_b64,
                 spool_id,
                 buttons,
+                auto_download_wfd_token,
             } => {
+                pending_auto_wfd_token = auto_download_wfd_token;
                 let mut opts = base_opts.clone();
                 opts.reply_markup = outbox_buttons_to_markup(&buttons);
                 let (caption_rendered, overflow_caption) =
@@ -2145,6 +2151,22 @@ impl Bridge {
                 .store
                 .set_kv(&crate::delivery::checkpoint_key(item.id), "")
                 .await;
+        }
+        if let Some(tok) = pending_auto_wfd_token
+            && sent.message_id > 0
+        {
+            let prefix_override = delivery_streak
+                .as_ref()
+                .map(|m| m.prefix.clone())
+                .filter(|s| !s.is_empty());
+            self.trigger_auto_wechat_file_download(
+                item.tg_chat_id,
+                sent.message_id,
+                item.tg_topic_id,
+                tok,
+                prefix_override,
+            )
+            .await;
         }
         Ok(())
     }

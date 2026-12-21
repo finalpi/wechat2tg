@@ -442,12 +442,22 @@ pub(super) fn placeholder_document_payload(
     caption_html: String,
     buttons: Vec<Vec<OutboxButton>>,
 ) -> TelegramDeliveryPayload {
+    placeholder_document_payload_with_auto_download(file_name, caption_html, buttons, None)
+}
+
+pub(super) fn placeholder_document_payload_with_auto_download(
+    file_name: impl Into<String>,
+    caption_html: String,
+    buttons: Vec<Vec<OutboxButton>>,
+    auto_download_wfd_token: Option<String>,
+) -> TelegramDeliveryPayload {
     TelegramDeliveryPayload::Document {
         caption_html: (!caption_html.is_empty()).then_some(caption_html),
         file_name: file_name.into(),
         data_b64: B64.encode(PLACEHOLDER_FILE_BYTES),
         spool_id: None,
         buttons,
+        auto_download_wfd_token,
     }
 }
 
@@ -693,10 +703,46 @@ mod placeholder_and_mtproto_tests {
             serde_json::from_str(legacy).expect("legacy Document JSON must deserialize");
         match parsed {
             TelegramDeliveryPayload::Document {
-                file_name, buttons, ..
+                file_name,
+                buttons,
+                auto_download_wfd_token,
+                ..
             } => {
                 assert_eq!(file_name, "a.bin");
                 assert!(buttons.is_empty());
+                assert_eq!(auto_download_wfd_token, None);
+            }
+            other => panic!("expected Document, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn placeholder_document_payload_preserves_auto_download_wfd_token() {
+        let payload = placeholder_document_payload_with_auto_download(
+            "small.log",
+            "<a href=\"https://wx.invalid\">Alice</a>\n📄 <b>small.log</b>".into(),
+            vec![vec![OutboxButton {
+                text: "⏳ 下载中 0%".into(),
+                callback_data: Some("noop".into()),
+                url: None,
+                copy_text: None,
+                style: None,
+            }]],
+            Some("row:99".into()),
+        );
+        let json = serde_json::to_string(&payload).expect("serialize auto-download placeholder");
+        let roundtrip: TelegramDeliveryPayload =
+            serde_json::from_str(&json).expect("deserialize auto-download placeholder");
+        match roundtrip {
+            TelegramDeliveryPayload::Document {
+                file_name,
+                auto_download_wfd_token,
+                caption_html,
+                ..
+            } => {
+                assert_eq!(file_name, "small.log");
+                assert_eq!(auto_download_wfd_token.as_deref(), Some("row:99"));
+                assert!(caption_html.unwrap_or_default().contains("Alice"));
             }
             other => panic!("expected Document, got {other:?}"),
         }
