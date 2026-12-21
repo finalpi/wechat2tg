@@ -18,7 +18,7 @@ import {AutomationPanel} from '@/features/automation-panel'
 import {AITools} from '@/features/ai-tools'
 import {TelegramEmojiStatus} from '@/features/telegram-emoji-status'
 import {TelegramDisplayOverrides} from './features/telegram-display-overrides'
-import {TemplatePreview} from '@/features/template-preview'
+import {MessageStyleEditor} from '@/features/message-style-editor'
 import {MessagesPanel} from '@/features/messages-panel'
 import {ChatMenu} from '@/features/chat-menu'
 import {ChatAppearance} from '@/features/chat-appearance'
@@ -33,7 +33,7 @@ import {telegramLaunch, loadTelegramSDK, connectTelegramAppearance, clearLaunchC
 import {useThemeSystem, type ThemeSystem} from '@/lib/theme-system'
 import {useI18n} from '@/lib/i18n'
 import type {ComposerDraft} from '@/features/message-composer'
-import {Languages, MessageSquare, RotateCcw} from 'lucide-react'
+import {Languages, MessageSquare} from 'lucide-react'
 
 type FieldValue = string | number | boolean
 
@@ -325,15 +325,33 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
     ...CREATE_TEMPLATE_DEFAULTS,
     ...(snapshot?.templateDefaults || {}),
   }
+  const setTemplateValues = (updates: Record<string, string>) => {
+    if (busy || !snapshot || snapshot.demo) return
+    setDraft(prev => {
+      const next = {...prev}
+      for (const [key, val] of Object.entries(updates)) {
+        if (snapshot.envOverridden?.includes(key)) continue
+        const saved = snapshot.values[key]
+        if (String(val) === String(saved ?? '')) delete next[key]
+        else next[key] = val
+      }
+      return next
+    })
+  }
+
   const templateValues: Record<string, string> = {}
   for (const key of TEMPLATE_KEYS) {
-    const raw = Object.prototype.hasOwnProperty.call(draft, key) ? draft[key] : snapshot?.values[key]
-    if (key === 'MESSAGE_DISPLAY') {
-      templateValues[key] = typeof raw === 'string' && raw.trim() ? raw : templateDefaults[key] || ''
-    } else if (typeof raw === 'string') {
-      templateValues[key] = raw.trim() ? raw : ''
+    if (Object.prototype.hasOwnProperty.call(draft, key)) {
+      templateValues[key] = String(draft[key] ?? '')
     } else {
-      templateValues[key] = templateDefaults[key] ?? ''
+      const raw = snapshot?.values[key]
+      if (key === 'MESSAGE_DISPLAY') {
+        templateValues[key] = typeof raw === 'string' && raw.trim() ? raw : templateDefaults[key] || ''
+      } else if (typeof raw === 'string') {
+        templateValues[key] = raw.trim() ? raw : ''
+      } else {
+        templateValues[key] = templateDefaults[key] ?? ''
+      }
     }
   }
   const canResetTemplates = active === 'templates' && Boolean(snapshot && !snapshot.demo) && fields.some(f => {
@@ -379,15 +397,23 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
     }
     if (active === 'automation') return <AutomationPanel token={token} />
     if (active === 'mcp') return <McpPanel token={token} />
+    if (active === 'templates') {
+      return (
+        <MessageStyleEditor
+          fields={environment}
+          values={templateValues}
+          onSetValues={setTemplateValues}
+          busy={busy || Boolean(snapshot.demo)}
+          envOverridden={snapshot.envOverridden || []}
+          canReset={canResetTemplates}
+          onReset={resetTemplateDefaults}
+        />
+      )
+    }
     return (
       <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
         <CardHeader className="flex flex-row items-center justify-between gap-2 pb-4">
           <CardTitle className="text-base">{activeGroup?.label}</CardTitle>
-          {active === 'templates' && !snapshot.demo && (
-            <Button variant="outline" size="sm" className="rounded-xl" disabled={busy || !canResetTemplates} onClick={resetTemplateDefaults}>
-              <RotateCcw data-icon="inline-start" /> {t('还原默认', 'Reset defaults')}
-            </Button>
-          )}
         </CardHeader>
         <CardContent className="flex flex-col gap-6">
           {active === 'connection' && !snapshot.demo && <AccountConnectCard token={token} onAuthError={onLogout} />}
@@ -401,7 +427,6 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
           {active === 'ai' && aiModelField && !snapshot.demo && (
             <AITools token={token} url={aiUrl} model={aiModel} onModel={model => setField(aiModelField, model)} />
           )}
-          {active === 'templates' && <TemplatePreview values={templateValues} />}
           {active === 'forward' && !snapshot.demo && <TelegramDisplayOverrides token={token} />}
           {fields.length === 0 && <p className="text-sm text-muted-foreground">{t('暂无配置项。', 'No settings in this section.')}</p>}
         </CardContent>
