@@ -1014,6 +1014,11 @@ impl Bridge {
                                 };
                                 if edited_ok {
                                     ul_poller.stop().await;
+                                    tracker.stop_without_delete().await;
+                                    let _ = service
+                                        .tg
+                                        .edit_message_reply_markup(m.chat.id, m.message_id, None)
+                                        .await;
                                     Some(m.message_id)
                                 } else if let Ok(f2) = tokio::fs::File::open(&path).await {
                                     ul_bytes.store(0, Ordering::Relaxed);
@@ -1260,6 +1265,15 @@ impl Bridge {
                                         };
                                         if edited_ok {
                                             ul_poller.stop().await;
+                                            tracker.stop_without_delete().await;
+                                            let _ = service
+                                                .tg
+                                                .edit_message_reply_markup(
+                                                    m.chat.id,
+                                                    m.message_id,
+                                                    None,
+                                                )
+                                                .await;
                                             Some(m.message_id)
                                         } else {
                                             ul_bytes.store(0, Ordering::Relaxed);
@@ -1853,6 +1867,10 @@ impl Bridge {
                                             .is_ok()
                                     {
                                         replaced_in_place = true;
+                                        let _ = service
+                                            .tg
+                                            .edit_message_reply_markup(chat_id, msg_id, None)
+                                            .await;
                                         sent_mid = Some(msg_id);
                                     } else {
                                         sent_mid = bot_mtp
@@ -1986,16 +2004,14 @@ impl Bridge {
                                         .await
                                     {
                                         Ok(_) => {
-                                            if let Some(ref kb) = voice_markup {
-                                                let _ = service
-                                                    .tg
-                                                    .edit_message_reply_markup(
-                                                        chat_id,
-                                                        msg_id,
-                                                        Some(kb),
-                                                    )
-                                                    .await;
-                                            }
+                                            let _ = service
+                                                .tg
+                                                .edit_message_reply_markup(
+                                                    chat_id,
+                                                    msg_id,
+                                                    voice_markup.as_ref(),
+                                                )
+                                                .await;
                                             true
                                         }
                                         Err(e) => {
@@ -2175,6 +2191,10 @@ impl Bridge {
                                         if edited_ok {
                                             ul_poller.stop().await;
                                             tracker.stop_without_delete().await;
+                                            let _ = service
+                                                .tg
+                                                .edit_message_reply_markup(chat_id, msg_id, None)
+                                                .await;
                                             replaced_in_place = true;
                                             sent_mid = Some(msg_id);
                                         } else if let Ok(file2) = tokio::fs::File::open(&tmp).await {

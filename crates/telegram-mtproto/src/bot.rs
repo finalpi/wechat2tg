@@ -1273,7 +1273,7 @@ impl BotMtprotoClient {
             video_timestamp: None,
         });
 
-        let markup = callback_buttons.map(|btns| {
+        let markup = callback_buttons.and_then(|btns| {
             let buttons = btns
                 .into_iter()
                 .map(|(text, data)| {
@@ -1289,17 +1289,18 @@ impl BotMtprotoClient {
                     })
                 })
                 .collect::<Vec<_>>();
-            let rows = if buttons.is_empty() {
-                Vec::new()
+            if buttons.is_empty() {
+                None
             } else {
-                vec![tl::enums::KeyboardInlineButtonRow::Row(
-                    tl::types::KeyboardInlineButtonRow { buttons },
-                )]
-            };
-            tl::enums::ReplyMarkup::ReplyInlineMarkup(tl::types::ReplyInlineMarkup {
-                force_reply: false,
-                rows,
-            })
+                Some(tl::enums::ReplyMarkup::ReplyInlineMarkup(
+                    tl::types::ReplyInlineMarkup {
+                        force_reply: false,
+                        rows: vec![tl::enums::KeyboardInlineButtonRow::Row(
+                            tl::types::KeyboardInlineButtonRow { buttons },
+                        )],
+                    },
+                ))
+            }
         });
 
         self.edit_uploaded_media_checked(
@@ -1337,12 +1338,10 @@ impl BotMtprotoClient {
                 .any(|e| matches!(e, tl::enums::MessageEntity::CustomEmoji(_)))
         });
         let peer_tl: tl::enums::InputPeer = peer.into();
-        let effective_markup = Some(reply_markup.unwrap_or_else(|| {
-            tl::enums::ReplyMarkup::ReplyInlineMarkup(tl::types::ReplyInlineMarkup {
-                force_reply: false,
-                rows: Vec::new(),
-            })
-        }));
+        // Telegram MTProto rejects `ReplyInlineMarkup` with empty rows (`400 REPLY_MARKUP_INVALID`).
+        // Omit `reply_markup` when empty so `messages.EditMessage` replaces the media in-place;
+        // callers clear any residual inline buttons via Bot API `editMessageReplyMarkup`.
+        let effective_markup = sanitize_mtproto_reply_markup(reply_markup);
 
         let first_res = self
             .client
@@ -1744,4 +1743,71 @@ fn is_mtproto_custom_emoji_rejected(msg: &str) -> bool {
         || lower.contains("custom_emoji_invalid")
         || lower.contains("document_invalid")
         || lower.contains("custom emoji")
+}
+
+/// Drops empty `ReplyInlineMarkup` structures (0 rows or only empty rows) before calling
+/// MTProto `messages.EditMessage`, since Telegram rejects empty inline keyboards with
+/// `400 REPLY_MARKUP_INVALID`.
+fn sanitize_mtproto_reply_markup(
+    markup: Option<tl::enums::ReplyMarkup>,
+) -> Option<tl::enums::ReplyMarkup> {
+    match markup {
+        Some(tl::enums::ReplyMarkup::ReplyInlineMarkup(mut inline)) => {
+            inline.rows.retain(|row| match row {
+                tl::enums::KeyboardInlineButtonRow::Row(r) => !r.buttons.is_empty(),
+            });
+            if inline.rows.is_empty() {
+                None
+            } else {
+                Some(tl::enums::ReplyMarkup::ReplyInlineMarkup(inline))
+            }
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod reply_markup_tests {
+    use super::*;
+
+    #[test]
+    fn empty_inline_markup_is_omitted_for_mtproto_edit() {
+        assert!(sanitize_mtproto_reply_markup(None).is_none());
+        let empty = tl::enums::ReplyMarkup::ReplyInlineMarkup(tl::types::ReplyInlineMarkup {
+            force_reply: false,
+            rows: Vec::new(),
+        });
+        assert!(sanitize_mtproto_reply_markup(Some(empty)).is_none());
+
+        let empty_row = tl::enums::ReplyMarkup::ReplyInlineMarkup(tl::types::ReplyInlineMarkup {
+            force_reply: false,
+            rows: vec![tl::enums::KeyboardInlineButtonRow::Row(
+                tl::types::KeyboardInlineButtonRow {
+                    buttons: Vec::new(),
+                },
+            )],
+        });
+        assert!(sanitize_mtproto_reply_markup(Some(empty_row)).is_none());
+
+        let valid = tl::enums::ReplyMarkup::ReplyInlineMarkup(tl::types::ReplyInlineMarkup {
+            force_reply: false,
+            rows: vec![tl::enums::KeyboardInlineButtonRow::Row(
+                tl::types::KeyboardInlineButtonRow {
+                    buttons: vec![tl::enums::KeyboardInlineButton::Button(
+                        tl::types::KeyboardInlineButton {
+                            style: None,
+                            text: "转文字".into(),
+                            r#type: tl::enums::InlineButtonType::Callback(
+                                tl::types::InlineButtonTypeCallback {
+                                    requires_password: false,
+                                    data: b"wvt:1".to_vec(),
+                                },
+                            ),
+                        },
+                    )],
+                },
+            )],
+        });
+        assert!(sanitize_mtproto_reply_markup(Some(valid)).is_some());
+    }
 }

@@ -1035,6 +1035,10 @@ impl Bridge {
                 Some(Ok(emoji_stripped)) => {
                     ul_poller.stop().await;
                     tracker.stop_without_delete().await;
+                    let _ = self
+                        .tg
+                        .edit_message_reply_markup(msg.chat.id, msg.message_id, None)
+                        .await;
                     if emoji_stripped {
                         self.tg.mark_custom_emoji_rejected(msg.chat.id);
                         let _ = self
