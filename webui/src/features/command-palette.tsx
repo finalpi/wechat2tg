@@ -200,11 +200,11 @@ export function CommandPalette({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg gap-0 overflow-hidden rounded-2xl border-border/80 bg-popover p-0 shadow-xl">
+      <DialogContent className="max-w-lg gap-0 overflow-hidden rounded-[10px] border-border bg-popover p-0 shadow-sm">
         <DialogHeader className="sr-only">
           <DialogTitle>{t('全局搜索与命令面板', 'Global Search & Command Palette')}</DialogTitle>
         </DialogHeader>
-        <div className="flex items-center gap-2.5 border-b border-border/80 px-4 py-3">
+        <div className="flex items-center gap-2.5 border-b border-border px-4 py-3">
           <Search className="size-4 shrink-0 text-muted-foreground" />
           <Input
             ref={inputRef}
@@ -227,7 +227,7 @@ export function CommandPalette({
             className="h-7 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0"
           />
           {searching && <Spinner className="size-3.5 shrink-0 text-muted-foreground" />}
-          <kbd className="mr-7 hidden shrink-0 rounded-md border border-border/80 bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground sm:inline">
+          <kbd className="mr-7 hidden shrink-0 rounded-[4px] border border-border bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground sm:inline">
             ESC
           </kbd>
         </div>
@@ -246,8 +246,8 @@ export function CommandPalette({
                     onMouseEnter={() => setActiveIndex(idx)}
                     onClick={item.onSelect}
                     className={cn(
-                      'flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors',
-                      active ? 'bg-primary/15 text-foreground ring-1 ring-primary/25' : 'hover:bg-accent/70',
+                      'flex w-full items-center gap-2.5 rounded-[6px] px-2.5 py-2 text-left transition-colors',
+                      active ? 'bg-primary/12 text-foreground' : 'hover:bg-accent/70',
                     )}
                   >
                     {item.contact && (
@@ -257,7 +257,7 @@ export function CommandPalette({
                         name={item.contact.name}
                         available={item.contact.hasAvatar}
                         group={item.contact.kind === 'group'}
-                        className="size-8 rounded-lg"
+                        className="size-7 rounded-full"
                       />
                     )}
                     <span className="flex min-w-0 flex-1 flex-col">
@@ -286,11 +286,11 @@ export function CommandPalette({
                     onMouseEnter={() => setActiveIndex(idx)}
                     onClick={item.onSelect}
                     className={cn(
-                      'flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors',
-                      active ? 'bg-primary/15 text-foreground ring-1 ring-primary/25' : 'hover:bg-accent/70',
+                      'flex w-full items-center gap-2.5 rounded-[6px] px-2.5 py-2 text-left transition-colors',
+                      active ? 'bg-primary/12 text-foreground' : 'hover:bg-accent/70',
                     )}
                   >
-                    <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+                    <span className="flex size-7 shrink-0 items-center justify-center rounded-[6px] bg-muted text-muted-foreground">
                       <Icon className="size-4" />
                     </span>
                     <span className="flex min-w-0 flex-1 flex-col">
@@ -312,7 +312,7 @@ export function CommandPalette({
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-border/75 bg-sidebar/50 px-4 py-2 text-[11px] text-muted-foreground">
+        <div className="flex items-center justify-between border-t border-border bg-sidebar px-4 py-2 text-[11px] text-muted-foreground">
           <span>{t('↑ ↓ 选择 · Enter 跳转', '↑ ↓ Navigate · Enter Open')}</span>
           <span>⌘K / Ctrl+K</span>
         </div>

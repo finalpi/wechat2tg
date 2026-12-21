@@ -244,13 +244,13 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
               }}
             />
           ) : (
-            <div className="flex size-full items-center justify-center bg-gradient-to-br from-muted to-muted/50 text-muted-foreground/60">
+            <div className="flex size-full items-center justify-center bg-muted text-muted-foreground/60">
               {isLive ? <Radio className="size-10" /> : <Clapperboard className="size-10" />}
             </div>
           )}
 
-          <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/55 to-transparent px-2.5 py-2">
-            <span className="inline-flex items-center gap-1 rounded-full bg-black/45 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
+          <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between px-2.5 py-2">
+            <span className="inline-flex items-center gap-1 rounded-full bg-black/70 px-2 py-0.5 text-[11px] font-medium text-white">
               {isLive ? (
                 <>
                   <span className="size-1.5 rounded-full bg-red-500" />
@@ -264,7 +264,7 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
               )}
             </span>
             {durationLabel && !isLive && (
-              <span className="rounded-full bg-black/55 px-2 py-0.5 text-[11px] font-medium text-white tabular-nums backdrop-blur-xs">
+              <span className="rounded-full bg-black/70 px-2 py-0.5 text-[11px] font-medium text-white tabular-nums">
                 {durationLabel}
               </span>
             )}
@@ -272,8 +272,8 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
 
           {canPlay && (
             busy ? (
-              <div className="absolute inset-0 flex items-center justify-center bg-black/30">
-                <div role="status" className="flex items-center gap-2 rounded-full bg-black/75 px-3.5 py-1.5 text-xs font-medium text-white shadow-md ring-1 ring-white/20 backdrop-blur-xs tabular-nums">
+              <div className="absolute inset-0 flex items-center justify-center bg-black/35">
+                <div role="status" className="flex items-center gap-2 rounded-full bg-black/85 px-3.5 py-1.5 text-xs font-medium text-white shadow-sm ring-1 ring-white/20 tabular-nums">
                   <Spinner className="size-3.5 shrink-0 text-white" />
                   <span>{transferText || t('加载中…', 'Loading…')}</span>
                   <button type="button" onClick={cancelMedia} aria-label={t('取消', 'Cancel')} className="ml-0.5 rounded-full p-0.5 text-white/75 hover:bg-white/15 hover:text-white">
@@ -288,7 +288,7 @@ export function VideoAccountCard({token, message}: {token: string; message: Chat
                 onClick={() => void loadMedia('open')}
                 className="absolute inset-0 flex items-center justify-center bg-black/15 transition-colors hover:bg-black/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               >
-                <span className="flex size-12 items-center justify-center rounded-full bg-black/60 text-white shadow-md ring-1 ring-white/25 backdrop-blur-xs">
+                <span className="flex size-11 items-center justify-center rounded-full bg-black/75 text-white shadow-sm ring-1 ring-white/25">
                   <Play className="ml-0.5 size-5 fill-current" />
                 </span>
               </button>

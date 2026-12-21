@@ -1,14 +1,15 @@
-import type {ReactNode} from 'react'
+import {memo, type ReactNode} from 'react'
 import {Message, MessageContent, MessageHeader} from '@/components/ui/message'
 import {Bubble, BubbleContent} from '@/components/ui/bubble'
 import {Card, CardHeader, CardTitle, CardContent, CardFooter} from '@/components/ui/card'
 import {cn} from '@/lib/utils'
 
-/** WeChat-inspired message presentation on the OKLch surface system:
- *  - Clean speech bubbles with external hover timestamps & actions
- *  - Frameless direct rendering for standalone images, stickers, videos & red packets
- *  - Integrated quote preview inside standard bubbles (and detached beneath frameless media) */
-export function ChatMessageCard({
+/** True ONCE Campfire message card:
+ *  - Left (received) / Right (sent) ping-pong layout with circular avatar on first burst item
+ *  - Flat, borderless warm-stone block (#F3F2EE) with zero drop shadows
+ *  - Author + timestamp tucked cleanly inside the top of the first block; compact timestamp inside follow-ups
+ *  - Hover/focus-within actions (`...`) float right outside the block with zero layout shift */
+export const ChatMessageCard = memo(function ChatMessageCard({
   author,
   avatar,
   outgoing,
@@ -18,6 +19,7 @@ export function ChatMessageCard({
   first = true,
   last = true,
   animate,
+  timestamp,
   children,
   quote,
   aside,
@@ -32,63 +34,88 @@ export function ChatMessageCard({
   first?: boolean
   last?: boolean
   animate?: 'sent' | 'received'
+  timestamp?: ReactNode
   children: ReactNode
   quote?: ReactNode
   aside?: ReactNode
   footer?: ReactNode
 }) {
+  const inlineMeta = !publication && (Boolean(timestamp) || (first && showAuthor)) && (
+    <div
+      className={cn(
+        'flex items-baseline gap-1.5 text-[11px] leading-4 select-none',
+        outgoing ? 'flex-row-reverse justify-start' : 'justify-start',
+        frameless && 'px-0.5 pb-1',
+      )}
+    >
+      {first && showAuthor && (
+        <span className="truncate text-[12px] font-semibold text-foreground" title={author}>
+          {author}
+        </span>
+      )}
+      {timestamp && (
+        <span className="shrink-0 tabular-nums text-muted-foreground">
+          {timestamp}
+        </span>
+      )}
+    </div>
+  )
+
   return (
     <Message
       align={outgoing ? 'end' : 'start'}
       data-layout={publication ? 'publication' : 'conversation'}
+      data-outgoing={outgoing ? 'true' : undefined}
       data-frameless={frameless ? 'true' : undefined}
       data-group-first={first}
       data-group-last={last}
       data-animate={animate}
     >
-      <MessageContent className="gap-0">
-        {!publication && !outgoing && showAuthor && (
-          <MessageHeader variant="sender" title={author}>{author}</MessageHeader>
-        )}
+      <MessageContent className={cn('gap-0.5', outgoing ? 'items-end' : 'items-start')}>
         {publication ? (
-          <Bubble variant="received" layout="card" align="start">
+          <Bubble variant="outline" layout="card" align="start">
             <BubbleContent asChild layout="card">
-              <Card data-message-card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
-                <CardHeader className="flex-row items-center gap-3 px-4 py-3 md:px-5 md:py-4">
+              <Card data-message-card className="rounded-[12px] border-border bg-card shadow-none">
+                <CardHeader className="flex-row items-center gap-2.5 px-4 py-3">
                   {avatar}
                   <MessageHeader variant="card" className="min-w-0 flex-1">
-                    <CardTitle className="truncate" title={author}>{author}</CardTitle>
+                    <CardTitle className="truncate text-sm" title={author}>{author}</CardTitle>
                   </MessageHeader>
                 </CardHeader>
-                <CardContent data-slot="message-body" className="px-4 pb-3 pt-0 md:px-5">{children}</CardContent>
-                {footer && <CardFooter className="px-4 pb-3 pt-0 md:px-5">{footer}</CardFooter>}
+                <CardContent data-slot="message-body" className="px-4 pb-3 pt-0">{children}</CardContent>
+                {footer && <CardFooter className="border-t border-border/60 px-4 py-2">{footer}</CardFooter>}
               </Card>
             </BubbleContent>
           </Bubble>
         ) : (
           <div className={cn('flex w-full min-w-0 flex-col gap-1', outgoing ? 'items-end' : 'items-start')}>
-            <div className={cn('flex w-full min-w-0 items-end gap-1.5', outgoing ? 'flex-row-reverse' : 'flex-row')}>
-              <div className="min-w-0 max-w-[min(78vw,560px)] md:max-w-[min(72%,560px)]">
+            {frameless && inlineMeta}
+            <div className={cn('flex max-w-full items-center gap-1.5', outgoing ? 'flex-row-reverse' : 'flex-row')}>
+              <div className="min-w-0 max-w-[min(78vw,46ch)]">
                 <Bubble
                   variant={frameless ? 'frameless' : outgoing ? 'sent' : 'received'}
                   layout="chat"
                   align={outgoing ? 'end' : 'start'}
-                  tail={!frameless && first ? (outgoing ? 'right' : 'left') : undefined}
                 >
                   <BubbleContent layout={frameless ? 'frameless' : 'conversation'} data-message-card>
-                    <div data-slot="message-body" className="flex min-w-0 flex-col gap-1.5">
+                    <div data-slot="message-body" className="flex min-w-0 flex-col gap-1">
+                      {!frameless && inlineMeta}
                       {!frameless && quote}
                       {children}
                     </div>
                   </BubbleContent>
                 </Bubble>
               </div>
-              {aside && <div className="wx-bubble-aside flex shrink-0 items-center gap-1 self-end pb-0.5">{aside}</div>}
+              {aside && (
+                <div className="wx-bubble-aside flex shrink-0 items-center gap-0.5 self-center">
+                  {aside}
+                </div>
+              )}
             </div>
-            {frameless && quote && <div className="max-w-[min(74vw,460px)] md:max-w-[min(64%,460px)]">{quote}</div>}
+            {frameless && quote && <div className="max-w-[min(78vw,420px)]">{quote}</div>}
           </div>
         )}
       </MessageContent>
     </Message>
   )
-}
+})

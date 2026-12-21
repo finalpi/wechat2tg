@@ -11,7 +11,6 @@ export type SlashCommandName =
   | 'announce'
   | 'solitaire'
   | 'location'
-  | 'info'
   | 'help'
 
 export type SlashCommandCategory = 'ai' | 'chat' | 'group' | 'wechat'
@@ -94,16 +93,6 @@ export const SLASH_COMMANDS: SlashCommandSpec[] = [
     descriptionEn: 'Send a WeChat location card to this chat',
     category: 'chat',
     requiresOnline: true,
-  },
-  {
-    name: 'info',
-    aliases: ['members'],
-    syntax: '/info',
-    syntaxEn: '/info',
-    description: '打开当前会话信息与群成员侧边抽屉',
-    descriptionEn: 'Open chat info and group members drawer',
-    category: 'chat',
-    instant: true,
   },
   {
     name: 'nick',

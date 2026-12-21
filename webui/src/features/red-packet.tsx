@@ -55,22 +55,22 @@ export function RedPacket({token,message}:{token:string;message:ChatMessage}) {
     finally{inFlight.current = false;if(active.current)setBusy(false)}
   }
   const dimmed = !packet?.canOpen || result?.state === 'received' || result?.canOpen === false
-  return <div ref={target} aria-label={t('微信红包', 'WeChat Red Packet')} className="w-64 max-w-full overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs ring-1 ring-border/70">
+  return <div ref={target} aria-label={t('微信红包', 'WeChat Red Packet')} className="w-64 max-w-full overflow-hidden rounded-[10px] border border-border bg-card">
     <button
       type="button"
       disabled={busy || !packet?.canOpen || result?.canOpen === false}
       onClick={()=>void inspect(true)}
       className={cn(
-        'flex w-full cursor-pointer items-center gap-3 px-3.5 py-3 text-left transition-all duration-150 active:scale-[0.985] disabled:pointer-events-none disabled:cursor-default',
+        'flex w-full cursor-pointer items-center gap-3 px-3.5 py-3 text-left transition-colors duration-150 disabled:pointer-events-none disabled:cursor-default',
         dimmed
           ? 'bg-[#FA9D3B]/35 text-foreground dark:bg-[#F38629]/30 dark:text-foreground'
           : 'bg-[#FA9D3B] text-white hover:bg-[#F38629]',
       )}
     >
       {image ? (
-        <img src={image} alt={t('红包封面', 'Red packet cover')} className="size-10 shrink-0 rounded-xl object-cover ring-1 ring-border/50" onError={()=>setImage('')} />
+        <img src={image} alt={t('红包封面', 'Red packet cover')} className="size-10 shrink-0 rounded-[6px] object-cover" onError={()=>setImage('')} />
       ) : (
-        <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-destructive text-destructive-foreground shadow-xs" aria-label={t('红包', 'Red Packet')}>
+        <span className="flex size-10 shrink-0 items-center justify-center rounded-[6px] bg-destructive text-destructive-foreground" aria-label={t('红包', 'Red Packet')}>
           <Gift className="size-5" />
         </span>
       )}

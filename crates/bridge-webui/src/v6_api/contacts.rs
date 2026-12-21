@@ -609,6 +609,87 @@ pub(super) struct MomentsQuery {
     token: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct SavedMomentsQuery {
+    #[serde(default, rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default)]
+    limit: Option<usize>,
+    token: Option<String>,
+}
+
+fn is_valid_moment_wxid(wxid: &str) -> bool {
+    !wxid.is_empty()
+        && wxid.len() <= 128
+        && !wxid.contains("..")
+        && wxid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+}
+
+fn moments_photo_dir(account: &str, target: &str) -> PathBuf {
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(format!("{account}:{target}").as_bytes());
+    PathBuf::from(std::env::var_os("STORAGE_DIR").unwrap_or_else(|| "storage".into()))
+        .join("moments")
+        .join(format!("{hash:x}"))
+}
+
+async fn scan_saved_moment_photos(account: &str, target: &str) -> HashMap<u64, Vec<usize>> {
+    let mut map: HashMap<u64, Vec<usize>> = HashMap::new();
+    let folder = moments_photo_dir(account, target);
+    let Ok(mut entries) = tokio::fs::read_dir(&folder).await else {
+        return map;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name_str.strip_suffix(".jpg") else {
+            continue;
+        };
+        let Some((id_part, idx_part)) = stem.rsplit_once('-') else {
+            continue;
+        };
+        let (Ok(post_id), Ok(idx)) = (id_part.parse::<u64>(), idx_part.parse::<usize>()) else {
+            continue;
+        };
+        if idx < 9 {
+            map.entry(post_id).or_default().push(idx);
+        }
+    }
+    for indices in map.values_mut() {
+        indices.sort_unstable();
+        indices.dedup();
+    }
+    map
+}
+
+async fn resolve_moments_account(state: &WebUiState) -> Option<String> {
+    if let Ok(Some(session)) = state.store.get_session().await {
+        let wxid = session.wxid.trim();
+        if !wxid.is_empty() {
+            return Some(wxid.to_string());
+        }
+    }
+    if let Ok(rows) = state.store.list_kv_prefix("moments:").await {
+        for (key, _) in rows {
+            if let Some(rest) = key.strip_prefix("moments:")
+                && let Some((account, _)) = rest.split_once(':')
+                && !account.trim().is_empty()
+            {
+                return Some(account.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
 fn parse_timeline_moment_item(row: &Value) -> Option<Value> {
     if row["DeleteFlag"].as_i64().unwrap_or(0) != 0 {
         return None;
@@ -707,15 +788,25 @@ pub(super) async fn handle_moments_list(
             .await
         {
             Ok((posts, next_max_id, next_md5, tip)) => {
+                let saved_photos_map = scan_saved_moment_photos(&session.wxid, target).await;
                 let items: Vec<Value> = posts
                     .into_iter()
                     .map(|p| {
-                        let id_str = p["id"]
+                        let id_num = p["id"]
                             .as_u64()
-                            .map(|n| n.to_string())
-                            .or_else(|| p["id"].as_str().map(str::to_string))
-                            .unwrap_or_default();
-                        let photo_count = p["photos"].as_array().map(|a| a.len()).unwrap_or(0);
+                            .or_else(|| p["id"].as_str().and_then(|s| s.parse::<u64>().ok()))
+                            .unwrap_or(0);
+                        let id_str = if id_num > 0 {
+                            id_num.to_string()
+                        } else {
+                            p["id"].as_str().unwrap_or_default().to_string()
+                        };
+                        let saved_photos = saved_photos_map.get(&id_num).cloned().unwrap_or_default();
+                        let photo_count = p["photos"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0)
+                            .max(saved_photos.len());
                         json!({
                             "id": id_str,
                             "username": target,
@@ -726,6 +817,8 @@ pub(super) async fn handle_moments_list(
                             "likes": p["likes"].as_u64().unwrap_or(0),
                             "comments": p["comments"].as_u64().unwrap_or(0),
                             "photoCount": photo_count,
+                            "savedPhotos": saved_photos,
+                            "source": "live",
                         })
                     })
                     .collect();
@@ -773,6 +866,215 @@ pub(super) async fn handle_moments_list(
             .into_response()
         }
         Err(e) => internal_err(e),
+    }
+}
+
+pub(super) async fn handle_moments_saved(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(q): Query<SavedMomentsQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let Some(account) = resolve_moments_account(&state).await else {
+        return Json(json!({
+            "ok": true,
+            "items": [],
+            "contacts": [],
+            "total": 0,
+            "offset": 0,
+            "hasMore": false,
+        }))
+        .into_response();
+    };
+    let filter_wxid = q.wx_id.trim();
+    let keyword = q.q.trim().to_lowercase();
+    let offset = q.offset;
+    let limit = q.limit.unwrap_or(30).clamp(1, 100);
+
+    let archive_prefix = format!("moments:{account}:");
+    let daily_prefix = format!("moments-daily:{account}:");
+    let archive_rows = match state.store.list_kv_prefix(&archive_prefix).await {
+        Ok(rows) => rows,
+        Err(e) => return internal_err(e),
+    };
+    let daily_rows = state
+        .store
+        .list_kv_prefix(&daily_prefix)
+        .await
+        .unwrap_or_default();
+    let mut daily_map: HashMap<String, bool> = HashMap::new();
+    for (k, v) in daily_rows {
+        if let Some(target) = k.strip_prefix(&daily_prefix) {
+            daily_map.insert(target.trim().to_string(), v == "true");
+        }
+    }
+
+    let mut contacts_meta: Vec<(u64, Value)> = Vec::new();
+    let mut all_posts: Vec<(u64, u64, Value)> = Vec::new();
+
+    for (key, raw) in archive_rows {
+        let Some(target) = key.strip_prefix(&archive_prefix).map(str::trim) else {
+            continue;
+        };
+        if !is_valid_moment_wxid(target) {
+            continue;
+        }
+        let Ok(posts_map) = serde_json::from_str::<BTreeMap<u64, Value>>(&raw) else {
+            continue;
+        };
+        if posts_map.is_empty() {
+            continue;
+        }
+        let contact_name = match state.store.get_contact(target).await {
+            Ok(Some(c)) => {
+                if !c.remark.trim().is_empty() {
+                    c.remark.trim().to_string()
+                } else if !c.nickname.trim().is_empty() {
+                    c.nickname.trim().to_string()
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new(),
+        };
+        let saved_photos_map = scan_saved_moment_photos(&account, target).await;
+        let mut latest_time = 0u64;
+        let mut fallback_name = String::new();
+        let mut total_saved_photos = 0usize;
+
+        for (post_id, post) in &posts_map {
+            let ts = post["time"].as_u64().unwrap_or(0);
+            if ts > latest_time {
+                latest_time = ts;
+            }
+            if fallback_name.is_empty()
+                && let Some(n) = post["name"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            {
+                fallback_name = n.to_string();
+            }
+            let saved_photos = saved_photos_map.get(post_id).cloned().unwrap_or_default();
+            total_saved_photos += saved_photos.len();
+
+            if !filter_wxid.is_empty() && filter_wxid != target {
+                continue;
+            }
+            let display_name = if !contact_name.is_empty() {
+                contact_name.clone()
+            } else if let Some(n) = post["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                n.to_string()
+            } else {
+                target.to_string()
+            };
+            let text = post["text"].as_str().unwrap_or("");
+            let title = post["title"].as_str().unwrap_or("");
+            if !keyword.is_empty()
+                && !text.to_lowercase().contains(&keyword)
+                && !title.to_lowercase().contains(&keyword)
+                && !display_name.to_lowercase().contains(&keyword)
+            {
+                continue;
+            }
+            let photo_count = post["photos"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0)
+                .max(saved_photos.len());
+            all_posts.push((
+                ts,
+                *post_id,
+                json!({
+                    "id": post_id.to_string(),
+                    "username": target,
+                    "name": display_name,
+                    "time": ts,
+                    "text": text.chars().take(2600).collect::<String>(),
+                    "title": title,
+                    "likes": post["likes"].as_u64().unwrap_or(0),
+                    "comments": post["comments"].as_u64().unwrap_or(0),
+                    "photoCount": photo_count,
+                    "savedPhotos": saved_photos,
+                    "source": "saved",
+                }),
+            ));
+        }
+
+        let summary_name = if !contact_name.is_empty() {
+            contact_name
+        } else if !fallback_name.is_empty() {
+            fallback_name
+        } else {
+            target.to_string()
+        };
+        contacts_meta.push((
+            latest_time,
+            json!({
+                "wxId": target,
+                "name": summary_name,
+                "count": posts_map.len(),
+                "latestTime": latest_time,
+                "savedPhotoCount": total_saved_photos,
+                "dailyEnabled": daily_map.get(target).copied().unwrap_or(false),
+            }),
+        ));
+    }
+
+    contacts_meta.sort_by(|a, b| b.0.cmp(&a.0));
+    all_posts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let total = all_posts.len();
+    let has_more = offset.saturating_add(limit) < total;
+    let items: Vec<Value> = all_posts
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(_, _, item)| item)
+        .collect();
+    let contacts: Vec<Value> = contacts_meta.into_iter().map(|(_, c)| c).collect();
+
+    Json(json!({
+        "ok": true,
+        "items": items,
+        "contacts": contacts,
+        "total": total,
+        "offset": offset,
+        "hasMore": has_more,
+    }))
+    .into_response()
+}
+
+pub(super) async fn handle_moments_photo(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    axum::extract::Path((wxid, post_id, index)): axum::extract::Path<(String, u64, usize)>,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let target = wxid.trim();
+    if !is_valid_moment_wxid(target) || index >= 9 {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let Some(account) = resolve_moments_account(&state).await else {
+        return error(StatusCode::NOT_FOUND, "mediaMissing");
+    };
+    let path = moments_photo_dir(&account, target).join(format!("{post_id}-{index}.jpg"));
+    match tokio::fs::read(&path).await {
+        Ok(bytes) if !bytes.is_empty() => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg")),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=604800, immutable"),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        _ => error(StatusCode::NOT_FOUND, "mediaMissing"),
     }
 }
 

@@ -17,10 +17,10 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
             type="button"
             onClick={e => setPreference('light', e)}
             className={cn(
-              'flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-sm font-medium transition-colors',
+              'flex items-center justify-center gap-1.5 rounded-[6px] border px-3 py-2 text-sm font-medium transition-colors',
               preference === 'light'
-                ? 'border-primary/40 bg-primary/15 text-primary ring-1 ring-primary/25'
-                : 'border-border/80 bg-background/50 text-foreground hover:bg-accent',
+                ? 'border-primary/45 bg-primary/12 text-primary'
+                : 'border-border bg-background text-foreground hover:bg-accent',
             )}
           >
             <Sun className="size-4" /> {t('浅色', 'Light')}
@@ -29,10 +29,10 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
             type="button"
             onClick={e => setPreference('dark', e)}
             className={cn(
-              'flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-sm font-medium transition-colors',
+              'flex items-center justify-center gap-1.5 rounded-[6px] border px-3 py-2 text-sm font-medium transition-colors',
               preference === 'dark'
-                ? 'border-primary/40 bg-primary/15 text-primary ring-1 ring-primary/25'
-                : 'border-border/80 bg-background/50 text-foreground hover:bg-accent',
+                ? 'border-primary/45 bg-primary/12 text-primary'
+                : 'border-border bg-background text-foreground hover:bg-accent',
             )}
           >
             <Moon className="size-4" /> {t('深色', 'Dark')}
@@ -41,10 +41,10 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
             type="button"
             onClick={e => setPreference('system', e)}
             className={cn(
-              'flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-sm font-medium transition-colors',
+              'flex items-center justify-center gap-1.5 rounded-[6px] border px-3 py-2 text-sm font-medium transition-colors',
               preference === 'system'
-                ? 'border-primary/40 bg-primary/15 text-primary ring-1 ring-primary/25'
-                : 'border-border/80 bg-background/50 text-foreground hover:bg-accent',
+                ? 'border-primary/45 bg-primary/12 text-primary'
+                : 'border-border bg-background text-foreground hover:bg-accent',
             )}
           >
             <Monitor className="size-4" /> {t('跟随系统', 'System')}
@@ -71,10 +71,10 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                   if (theme !== 'dark') setTheme('dark', e)
                 }}
                 className={cn(
-                  'flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors',
+                  'flex items-center gap-2.5 rounded-[6px] border px-3 py-2 text-left transition-colors',
                   active
-                    ? 'border-primary/40 bg-primary/15 ring-1 ring-primary/25'
-                    : 'border-border/75 bg-background/50 hover:bg-accent',
+                    ? 'border-primary/45 bg-primary/12'
+                    : 'border-border bg-background hover:bg-accent',
                 )}
               >
                 <span className={cn('size-5 shrink-0 rounded-full ring-1 ring-border', option.swatchClass)} />
@@ -100,10 +100,10 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                 type="button"
                 onClick={() => setAccent(option.id)}
                 className={cn(
-                  'flex items-center gap-2 rounded-xl border px-2.5 py-2 text-xs font-medium transition-colors',
+                  'flex items-center gap-2 rounded-[6px] border px-2.5 py-2 text-xs font-medium transition-colors',
                   active
-                    ? 'border-primary/40 bg-primary/15 text-primary ring-1 ring-primary/25'
-                    : 'border-border/75 bg-background/50 text-foreground hover:bg-accent',
+                    ? 'border-primary/45 bg-primary/12 text-primary'
+                    : 'border-border bg-background text-foreground hover:bg-accent',
                 )}
               >
                 <span className={cn('size-3.5 shrink-0 rounded-full', option.swatchClass)} />
@@ -138,13 +138,13 @@ export function ThemePaletteDialog({
             size="icon"
             aria-label={t('材质与调色盘', 'Surface & Palette')}
             title={t('OKLch 材质与强调色', 'OKLch Surfaces & Accents')}
-            className="size-10 rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+            className="size-9 rounded-[6px] text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
           >
             <Palette className="size-[18px]" />
           </Button>
         </DialogTrigger>
       )}
-      <DialogContent className="max-w-md rounded-2xl border-border/80 bg-popover">
+      <DialogContent className="max-w-md rounded-[10px] border-border bg-popover shadow-sm">
         <DialogHeader>
           <DialogTitle>{t('外观材质与调色盘', 'Appearance & Palette')}</DialogTitle>
           <DialogDescription>{t('OKLch 单色相微染色主题系统，即时生效并自动持久化。', 'OKLch tinted theme system. Applies immediately and persists locally.')}</DialogDescription>

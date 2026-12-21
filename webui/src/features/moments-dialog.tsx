@@ -1,34 +1,130 @@
-import {useCallback, useEffect, useState} from 'react'
-import {Compass, Heart, Image as ImageIcon, MessageCircle, RefreshCw, Send} from 'lucide-react'
+import {memo, useCallback, useEffect, useRef, useState} from 'react'
+import {Archive, Compass, Heart, Image as ImageIcon, MessageCircle, RefreshCw, Search, Send} from 'lucide-react'
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle} from '@/components/ui/dialog'
 import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'
-import {Badge} from '@/components/ui/badge'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Spinner} from '@/components/ui/spinner'
 import {Tabs, TabsList, TabsTrigger} from '@/components/ui/tabs'
-import {messagesApi, messageError, type Contact, type MomentItem} from '@/lib/messages-api'
+import {messagesApi, messageError, type Contact, type MomentItem, type SavedMomentContact} from '@/lib/messages-api'
+import {
+  evictCachedMediaUrl,
+  getCachedMediaUrl,
+  isManagedMediaUrl,
+  putCachedMediaBlob,
+  readPersistentMediaUrl,
+} from '@/lib/media-cache'
 import {formatConversationTime} from '@/lib/wechat-time'
 import {useI18n} from '@/lib/i18n'
+import {cn} from '@/lib/utils'
+import {ImagePreview} from './image-preview'
+
+const SavedMomentPhoto = memo(function SavedMomentPhoto({
+  token,
+  wxId,
+  postId,
+  index,
+  single,
+}: {
+  token: string
+  wxId: string
+  postId: string
+  index: number
+  single: boolean
+}) {
+  const path = messagesApi.momentPhotoPath(wxId, postId, index)
+  const [url, setUrl] = useState(() => getCachedMediaUrl(path) || '')
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    const cached = getCachedMediaUrl(path)
+    if (cached) {
+      setUrl(cached)
+      setFailed(false)
+      return
+    }
+    const controller = new AbortController()
+    let localUrl = ''
+    setUrl('')
+    setFailed(false)
+    void (async () => {
+      try {
+        const persisted = await readPersistentMediaUrl(path)
+        if (controller.signal.aborted) return
+        if (persisted) {
+          setUrl(persisted)
+          return
+        }
+        const blob = await messagesApi.blob(token, path, controller.signal)
+        if (controller.signal.aborted) return
+        const cachedUrl = putCachedMediaBlob(path, blob)
+        localUrl = cachedUrl
+        setUrl(cachedUrl)
+      } catch {
+        if (!controller.signal.aborted) setFailed(true)
+      }
+    })()
+    return () => {
+      controller.abort()
+      if (localUrl && !isManagedMediaUrl(localUrl)) URL.revokeObjectURL(localUrl)
+    }
+  }, [token, path])
+
+  if (failed) return null
+  if (!url) {
+    return (
+      <div
+        className={cn(
+          'wx-media-shimmer overflow-hidden rounded-[10px] border border-border bg-muted/60',
+          single ? 'h-44 w-56' : 'aspect-square w-full',
+        )}
+      />
+    )
+  }
+  return (
+    <div className={cn('overflow-hidden rounded-[10px]', !single && 'aspect-square w-full [&>button]:size-full [&_img]:size-full [&_img]:max-h-none [&_img]:max-w-none [&_img]:object-cover')}>
+      <ImagePreview
+        url={url}
+        name={`${wxId}-${postId}-${index + 1}.jpg`}
+        onError={() => {
+          evictCachedMediaUrl(path)
+          setFailed(true)
+        }}
+      />
+    </div>
+  )
+})
+
+type MomentsScope = 'saved' | 'contact' | 'all'
 
 export function MomentsDialog({
   open,
   onOpenChange,
   token,
   contact,
-  initialScope = 'all',
+  initialScope = 'saved',
   onAuthError,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   token: string
   contact?: Contact | null
-  initialScope?: 'contact' | 'all'
+  initialScope?: MomentsScope
   onAuthError: (error: unknown) => void
 }) {
   const {t} = useI18n()
   const canViewContact = Boolean(contact && contact.kind === 'contact' && contact.category !== 'official' && contact.category !== 'service')
-  const [scope, setScope] = useState<'contact' | 'all'>(initialScope === 'contact' && canViewContact ? 'contact' : 'all')
+  const resolveScope = useCallback((wanted: MomentsScope): MomentsScope => {
+    if (wanted === 'contact' && !canViewContact) return 'all'
+    return wanted
+  }, [canViewContact])
+
+  const [scope, setScope] = useState<MomentsScope>(() => resolveScope(initialScope))
+  const [savedFilterWxId, setSavedFilterWxId] = useState('')
+  const [savedQuery, setSavedQuery] = useState('')
+  const [savedContacts, setSavedContacts] = useState<SavedMomentContact[]>([])
+  const [savedTotal, setSavedTotal] = useState(0)
+  const [savedHasMore, setSavedHasMore] = useState(false)
   const [items, setItems] = useState<MomentItem[]>([])
   const [nextMaxId, setNextMaxId] = useState('')
   const [md5, setMd5] = useState('')
@@ -41,17 +137,59 @@ export function MomentsDialog({
   const [commentDraft, setCommentDraft] = useState('')
   const [actionBusy, setActionBusy] = useState<string | null>(null)
   const [feedback, setFeedback] = useState('')
+  const reqSeq = useRef(0)
 
   useEffect(() => {
     if (open) {
-      setScope(initialScope === 'contact' && canViewContact ? 'contact' : 'all')
+      setScope(resolveScope(initialScope))
+      setSavedFilterWxId(initialScope === 'saved' && canViewContact && contact ? '' : '')
+      setSavedQuery('')
       setCommentTarget(null)
       setCommentDraft('')
       setFeedback('')
     }
-  }, [open, initialScope, canViewContact])
+  }, [open, initialScope, resolveScope, canViewContact, contact])
 
-  const fetchPage = useCallback(async (append: boolean, cursorId = '', cursorMd5 = '') => {
+  const fetchSaved = useCallback(async (append: boolean, nextOffset = 0, filterWx = savedFilterWxId, q = savedQuery) => {
+    const seq = ++reqSeq.current
+    if (append) setLoadingMore(true)
+    else {
+      setLoading(true)
+      setItems([])
+      setSavedHasMore(false)
+    }
+    setError('')
+    try {
+      const page = await messagesApi.savedMoments(token, {
+        wxId: filterWx || undefined,
+        q: q || undefined,
+        offset: append ? nextOffset : 0,
+        limit: 30,
+      })
+      if (seq !== reqSeq.current) return
+      setSavedContacts(page.contacts || [])
+      setSavedTotal(page.total || 0)
+      setSavedHasMore(Boolean(page.hasMore))
+      setItems(prev => {
+        if (!append) return page.items || []
+        const seen = new Set(prev.map(i => `${i.username}:${i.id}`))
+        const extra = (page.items || []).filter(i => !seen.has(`${i.username}:${i.id}`))
+        return [...prev, ...extra]
+      })
+    } catch (e) {
+      if (seq !== reqSeq.current) return
+      setError(messageError(e))
+      onAuthError(e)
+    } finally {
+      if (seq === reqSeq.current) {
+        setLoading(false)
+        setLoadingMore(false)
+      }
+    }
+  }, [token, savedFilterWxId, savedQuery, onAuthError])
+
+  const fetchLive = useCallback(async (append: boolean, cursorId = '', cursorMd5 = '') => {
+    const seq = ++reqSeq.current
     if (append) setLoadingMore(true)
     else {
       setLoading(true)
@@ -68,6 +206,7 @@ export function MomentsDialog({
         maxId: append ? cursorId : undefined,
         md5: append ? cursorMd5 : undefined,
       })
+      if (seq !== reqSeq.current) return
       setItems(prev => {
         if (!append) return page.items || []
         const seen = new Set(prev.map(i => i.id))
@@ -78,18 +217,30 @@ export function MomentsDialog({
       setMd5(page.md5 || '')
       setTip(page.tip || '')
     } catch (e) {
+      if (seq !== reqSeq.current) return
       setError(messageError(e))
       onAuthError(e)
     } finally {
-      setLoading(false)
-      setLoadingMore(false)
+      if (seq === reqSeq.current) {
+        setLoading(false)
+        setLoadingMore(false)
+      }
     }
   }, [scope, canViewContact, contact, token, onAuthError])
 
   useEffect(() => {
     if (!open) return
-    void fetchPage(false)
-  }, [open, scope, fetchPage])
+    if (scope === 'saved') {
+      const timer = window.setTimeout(() => void fetchSaved(false, 0, savedFilterWxId, savedQuery), savedQuery ? 220 : 0)
+      return () => window.clearTimeout(timer)
+    }
+    void fetchLive(false)
+  }, [open, scope, savedFilterWxId, savedQuery, fetchSaved, fetchLive])
+
+  const refresh = () => {
+    if (scope === 'saved') void fetchSaved(false, 0, savedFilterWxId, savedQuery)
+    else void fetchLive(false)
+  }
 
   const handleLike = async (item: MomentItem) => {
     if (actionBusy) return
@@ -129,38 +280,95 @@ export function MomentsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[84dvh] max-w-xl flex-col gap-3 overflow-hidden rounded-2xl border-border/80 bg-popover p-0 shadow-xl">
-        <DialogHeader className="flex flex-row items-center justify-between gap-2 border-b border-border/75 px-5 py-3.5 pr-12">
-          <div className="flex items-center gap-2">
-            <span className="flex size-8 items-center justify-center rounded-xl bg-primary/15 text-primary">
+      <DialogContent className="flex max-h-[86dvh] max-w-2xl flex-col gap-3 overflow-hidden rounded-[12px] border-border bg-background p-0 shadow-sm">
+        <DialogHeader className="flex flex-row items-center justify-between gap-2 border-b border-border px-5 py-3.5 pr-12">
+          <div className="flex items-center gap-2.5">
+            <span className="flex size-8 items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)]">
               <Compass className="size-4" />
             </span>
             <div className="flex flex-col text-left">
               <DialogTitle className="text-base">{t('微信朋友圈', 'WeChat Moments')}</DialogTitle>
-              <DialogDescription className="text-xs">{t('无需 Telegram，直接在 WebUI 浏览动态、点赞与评论', 'Browse, like, and comment on WeChat Moments right in WebUI')}</DialogDescription>
+              <DialogDescription className="text-xs">
+                {scope === 'saved'
+                  ? t('浏览本地已归档的朋友圈文字与照片（离线可用）', 'Browse locally archived Moments posts and photos (available offline)')
+                  : t('无需 Telegram，直接在 WebUI 浏览动态、点赞与评论', 'Browse, like, and comment on WeChat Moments right in WebUI')}
+              </DialogDescription>
             </div>
           </div>
-          <Button variant="ghost" size="icon" className="size-8 rounded-xl" aria-label={t('刷新朋友圈', 'Refresh Moments')} disabled={loading} onClick={() => void fetchPage(false)}>
-            {loading ? <Spinner className="size-4" /> : <RefreshCw className="size-4" />}
+          <Button variant="ghost" size="icon" className="size-8 rounded-full border border-border" aria-label={t('刷新朋友圈', 'Refresh Moments')} disabled={loading} onClick={refresh}>
+            {loading ? <Spinner className="size-3.5" /> : <RefreshCw className="size-3.5" />}
           </Button>
         </DialogHeader>
 
-        <div className="flex items-center justify-between gap-2 px-5">
-          {canViewContact && contact ? (
-            <Tabs value={scope} onValueChange={v => {if (v === 'contact' || v === 'all') setScope(v)}} className="w-full">
-              <TabsList className="h-8 w-full">
-                <TabsTrigger value="contact" className="h-7 flex-1 text-xs">{t('{name} 的朋友圈', "{name}'s Moments", {name: contact.name || contact.wxId})}</TabsTrigger>
-                <TabsTrigger value="all" className="h-7 flex-1 text-xs">{t('全部朋友圈', 'All Moments')}</TabsTrigger>
-              </TabsList>
-            </Tabs>
-          ) : (
-            <Badge variant="secondary" className="text-xs">{t('全部朋友圈', 'All Moments')}</Badge>
+        <div className="flex flex-col gap-2.5 px-5">
+          <Tabs value={scope} onValueChange={v => {if (v === 'saved' || v === 'contact' || v === 'all') setScope(v)}} className="w-full">
+            <TabsList className="h-8 w-full gap-1.5 bg-transparent p-0">
+              <TabsTrigger value="saved" className="h-8 flex-1 gap-1.5 rounded-full border border-border bg-background text-xs text-muted-foreground data-[state=active]:border-[var(--cf-ink)] data-[state=active]:bg-[var(--cf-ink)] data-[state=active]:text-[var(--cf-ink-foreground)] data-[state=active]:shadow-none">
+                <Archive className="size-3.5" />
+                {t('本地已保存', 'Saved Locally')}
+                {savedTotal > 0 && scope === 'saved' && <span className="tabular-nums opacity-80">({savedTotal})</span>}
+              </TabsTrigger>
+              {canViewContact && contact && (
+                <TabsTrigger value="contact" className="h-8 flex-1 truncate rounded-full border border-border bg-background text-xs text-muted-foreground data-[state=active]:border-[var(--cf-ink)] data-[state=active]:bg-[var(--cf-ink)] data-[state=active]:text-[var(--cf-ink-foreground)] data-[state=active]:shadow-none">
+                  {t('{name}', '{name}', {name: contact.name || contact.wxId})}
+                </TabsTrigger>
+              )}
+              <TabsTrigger value="all" className="h-8 flex-1 rounded-full border border-border bg-background text-xs text-muted-foreground data-[state=active]:border-[var(--cf-ink)] data-[state=active]:bg-[var(--cf-ink)] data-[state=active]:text-[var(--cf-ink-foreground)] data-[state=active]:shadow-none">
+                {t('实时朋友圈', 'Live Feed')}
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+
+          {scope === 'saved' && (
+            <div className="flex flex-col gap-2">
+              <div className="relative flex items-center">
+                <Search className="pointer-events-none absolute left-3 size-3.5 text-muted-foreground" />
+                <Input
+                  value={savedQuery}
+                  onChange={e => setSavedQuery(e.target.value)}
+                  placeholder={t('搜索已保存的朋友圈内容或好友…', 'Search saved Moments posts or contacts…')}
+                  className="h-8 rounded-full border-border bg-background pl-8 text-xs"
+                />
+              </div>
+              {savedContacts.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSavedFilterWxId('')}
+                    className={cn(
+                      'rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors',
+                      !savedFilterWxId
+                        ? 'border-[var(--cf-ink)] bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)]'
+                        : 'border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground',
+                    )}
+                  >
+                    {t('全部归档', 'All Archived')}
+                  </button>
+                  {savedContacts.map(c => (
+                    <button
+                      key={c.wxId}
+                      type="button"
+                      onClick={() => setSavedFilterWxId(prev => prev === c.wxId ? '' : c.wxId)}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors',
+                        savedFilterWxId === c.wxId
+                          ? 'border-[var(--cf-ink)] bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)]'
+                          : 'border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground',
+                      )}
+                    >
+                      <span className="max-w-28 truncate">{c.name}</span>
+                      <span className="tabular-nums opacity-75">{c.count}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
         </div>
 
         {feedback && (
           <div className="px-5">
-            <p className="rounded-xl border border-primary/25 bg-primary/10 px-3 py-1.5 text-xs text-foreground">{feedback}</p>
+            <p className="rounded-[10px] border border-border bg-[var(--cf-message-bg)] px-3 py-1.5 text-xs text-foreground">{feedback}</p>
           </div>
         )}
         {error && (
@@ -176,87 +384,131 @@ export function MomentsDialog({
             </div>
           ) : !items.length ? (
             <div className="flex flex-col items-center justify-center gap-1.5 py-12 text-center text-sm text-muted-foreground">
-              <p>{t('暂无可见动态', 'No moments available')}</p>
-              {tip && <p className="text-xs text-muted-foreground/80">{tip}</p>}
+              <p>{scope === 'saved' ? t('暂无本地已保存的朋友圈', 'No locally archived moments yet') : t('暂无可见动态', 'No moments available')}</p>
+              {scope === 'saved' ? (
+                <p className="text-xs text-muted-foreground/80">
+                  {t('在 Telegram 对应好友窗口发送 /savemoments 归档后，这里即可随时离线浏览文字与照片。', 'Archive a friend’s feed via /savemoments in Telegram to browse posts and photos here anytime.')}
+                </p>
+              ) : (
+                tip && <p className="text-xs text-muted-foreground/80">{tip}</p>
+              )}
             </div>
           ) : (
             <>
-              {items.map(item => (
-                <article key={item.id} className="flex flex-col gap-2 rounded-xl border border-border/75 bg-card/70 p-3.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-sm font-medium text-foreground">{item.name || item.username}</span>
-                    {item.time > 0 && (
-                      <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                        {formatConversationTime(item.time)}
-                      </span>
-                    )}
-                  </div>
-                  {item.text && (
-                    <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-foreground/90">
-                      {item.text}
-                    </p>
-                  )}
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                      {item.photoCount > 0 && (
-                        <Badge variant="outline" className="gap-1 text-[11px] font-normal">
-                          <ImageIcon className="size-3" /> {t('{n} 个媒体', '{n} media', {n: item.photoCount})}
-                        </Badge>
+              {items.map(item => {
+                const photos = item.savedPhotos || []
+                return (
+                  <article key={`${item.username}:${item.id}`} className="flex flex-col gap-2.5 rounded-[12px] bg-[var(--cf-message-bg)] p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-[13px] font-semibold text-foreground">{item.name || item.username}</span>
+                        {item.source === 'saved' && (
+                          <span className="shrink-0 rounded-full border border-border bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                            {t('本地', 'Saved')}
+                          </span>
+                        )}
+                      </div>
+                      {item.time > 0 && (
+                        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                          {formatConversationTime(item.time)}
+                        </span>
                       )}
-                      <span className="tabular-nums">{t('赞 {likes} · 评 {comments}', '{likes} likes · {comments} comments', {likes: item.likes, comments: item.comments})}</span>
                     </div>
-                    <div className="flex items-center gap-1">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 gap-1 rounded-lg px-2 text-xs"
-                        disabled={Boolean(actionBusy)}
-                        onClick={() => void handleLike(item)}
+                    {item.text && (
+                      <p className="whitespace-pre-wrap break-words text-[14px] leading-[1.5] text-foreground">
+                        {item.text}
+                      </p>
+                    )}
+                    {photos.length > 0 && (
+                      <div
+                        className={cn(
+                          'grid gap-1.5',
+                          photos.length === 1
+                            ? 'w-fit max-w-full grid-cols-1'
+                            : photos.length === 2 || photos.length === 4
+                              ? 'max-w-72 grid-cols-2'
+                              : 'max-w-96 grid-cols-3',
+                        )}
                       >
-                        <Heart className={`size-3.5 ${likedIds.has(item.id) ? 'fill-rose-500 text-rose-500' : ''}`} />
-                        {likedIds.has(item.id) ? t('已赞', 'Liked') : t('点赞', 'Like')}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 gap-1 rounded-lg px-2 text-xs"
-                        disabled={Boolean(actionBusy)}
-                        onClick={() => {
-                          setCommentTarget(prev => prev === item.id ? null : item.id)
-                          setCommentDraft('')
+                        {photos.map(idx => (
+                          <SavedMomentPhoto
+                            key={idx}
+                            token={token}
+                            wxId={item.username}
+                            postId={item.id}
+                            index={idx}
+                            single={photos.length === 1}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                        {item.photoCount > 0 && photos.length === 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-[11px]">
+                            <ImageIcon className="size-3" /> {t('{n} 个媒体', '{n} media', {n: item.photoCount})}
+                          </span>
+                        )}
+                        <span className="tabular-nums">{t('赞 {likes} · 评 {comments}', '{likes} likes · {comments} comments', {likes: item.likes, comments: item.comments})}</span>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 gap-1 rounded-full px-2.5 text-xs hover:bg-background"
+                          disabled={Boolean(actionBusy)}
+                          onClick={() => void handleLike(item)}
+                        >
+                          <Heart className={`size-3.5 ${likedIds.has(item.id) ? 'fill-rose-500 text-rose-500' : ''}`} />
+                          {likedIds.has(item.id) ? t('已赞', 'Liked') : t('点赞', 'Like')}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 gap-1 rounded-full px-2.5 text-xs hover:bg-background"
+                          disabled={Boolean(actionBusy)}
+                          onClick={() => {
+                            setCommentTarget(prev => prev === item.id ? null : item.id)
+                            setCommentDraft('')
+                          }}
+                        >
+                          <MessageCircle className="size-3.5" /> {t('评论', 'Comment')}
+                        </Button>
+                      </div>
+                    </div>
+                    {commentTarget === item.id && (
+                      <form
+                        className="flex items-center gap-2 pt-1"
+                        onSubmit={e => {
+                          e.preventDefault()
+                          void handleComment(item)
                         }}
                       >
-                        <MessageCircle className="size-3.5" /> {t('评论', 'Comment')}
-                      </Button>
-                    </div>
-                  </div>
-                  {commentTarget === item.id && (
-                    <form
-                      className="flex items-center gap-2 pt-1"
-                      onSubmit={e => {
-                        e.preventDefault()
-                        void handleComment(item)
-                      }}
-                    >
-                      <Input
-                        value={commentDraft}
-                        onChange={e => setCommentDraft(e.target.value)}
-                        placeholder={t('评论 {name}…', 'Comment on {name}…', {name: item.name})}
-                        className="h-8 flex-1 rounded-lg text-xs"
-                        autoFocus
-                      />
-                      <Button type="submit" size="sm" className="h-8 rounded-lg px-2.5 text-xs" disabled={!commentDraft.trim() || Boolean(actionBusy)}>
-                        {actionBusy === `comment:${item.id}` ? <Spinner className="size-3" /> : <Send className="size-3" />}
-                        {t('发送', 'Send')}
-                      </Button>
-                    </form>
-                  )}
-                </article>
-              ))}
-              {nextMaxId && (
-                <Button variant="outline" size="sm" className="self-center rounded-xl text-xs" disabled={loadingMore} onClick={() => void fetchPage(true, nextMaxId, md5)}>
+                        <Input
+                          value={commentDraft}
+                          onChange={e => setCommentDraft(e.target.value)}
+                          placeholder={t('评论 {name}…', 'Comment on {name}…', {name: item.name})}
+                          className="h-8 flex-1 rounded-full border-border bg-background text-xs"
+                          autoFocus
+                        />
+                        <Button type="submit" size="sm" className="h-8 rounded-full px-3 text-xs" disabled={!commentDraft.trim() || Boolean(actionBusy)}>
+                          {actionBusy === `comment:${item.id}` ? <Spinner className="size-3" /> : <Send className="size-3" />}
+                          {t('发送', 'Send')}
+                        </Button>
+                      </form>
+                    )}
+                  </article>
+                )
+              })}
+              {scope === 'saved' && savedHasMore && (
+                <Button variant="outline" size="sm" className="self-center rounded-full text-xs" disabled={loadingMore} onClick={() => void fetchSaved(true, items.length, savedFilterWxId, savedQuery)}>
+                  {loadingMore && <Spinner className="size-3" />} {t('加载更多已保存动态', 'Load more saved moments')}
+                </Button>
+              )}
+              {scope !== 'saved' && nextMaxId && (
+                <Button variant="outline" size="sm" className="self-center rounded-full text-xs" disabled={loadingMore} onClick={() => void fetchLive(true, nextMaxId, md5)}>
                   {loadingMore && <Spinner className="size-3" />} {t('加载更多动态', 'Load more moments')}
                 </Button>
               )}

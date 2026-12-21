@@ -3,7 +3,7 @@ import {Card, CardContent, CardDescription, CardHeader, CardTitle} from '@/compo
 import {Button} from '@/components/ui/button'
 import {Switch} from '@/components/ui/switch'
 import {Alert, AlertDescription} from '@/components/ui/alert'
-import {Message, MessageContent, MessageHeader} from '@/components/ui/message'
+import {Message, MessageContent} from '@/components/ui/message'
 import {Bubble, BubbleContent} from '@/components/ui/bubble'
 import {ContactDirectory} from './contact-directory'
 import {ThemePaletteContent} from './theme-palette'
@@ -36,7 +36,7 @@ export function ChatAppearance({
 
   return (
     <div className="flex flex-col gap-4">
-      <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
+      <Card className="rounded-[10px] border-border bg-card shadow-none">
         <CardHeader>
           <CardTitle>{t('界面语言', 'Interface Language')}</CardTitle>
           <CardDescription>{t('切换 WebUI 控制台显示语言，即时生效并自动保存。', 'Switch the WebUI display language immediately and persist locally.')}</CardDescription>
@@ -47,10 +47,10 @@ export function ChatAppearance({
               type="button"
               onClick={() => setLocale('zh-CN')}
               className={cn(
-                'flex items-center justify-center rounded-xl border px-3 py-2 text-sm font-medium transition-colors',
+                'flex items-center justify-center rounded-[6px] border px-3 py-2 text-sm font-medium transition-colors',
                 locale === 'zh-CN'
-                  ? 'border-primary/40 bg-primary/15 text-primary ring-1 ring-primary/25'
-                  : 'border-border/80 bg-background/50 text-foreground hover:bg-accent',
+                  ? 'border-primary/45 bg-primary/12 text-primary'
+                  : 'border-border bg-background text-foreground hover:bg-accent',
               )}
             >
               中文 (zh-CN)
@@ -59,10 +59,10 @@ export function ChatAppearance({
               type="button"
               onClick={() => setLocale('en-US')}
               className={cn(
-                'flex items-center justify-center rounded-xl border px-3 py-2 text-sm font-medium transition-colors',
+                'flex items-center justify-center rounded-[6px] border px-3 py-2 text-sm font-medium transition-colors',
                 locale === 'en-US'
-                  ? 'border-primary/40 bg-primary/15 text-primary ring-1 ring-primary/25'
-                  : 'border-border/80 bg-background/50 text-foreground hover:bg-accent',
+                  ? 'border-primary/45 bg-primary/12 text-primary'
+                  : 'border-border bg-background text-foreground hover:bg-accent',
               )}
             >
               English (en-US)
@@ -71,7 +71,7 @@ export function ChatAppearance({
         </CardContent>
       </Card>
       {themeSystem && (
-        <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
+        <Card className="rounded-[10px] border-border bg-card shadow-none">
           <CardHeader>
             <CardTitle>{t('OKLch 主题材质与强调色', 'OKLch Surfaces & Accent')}</CardTitle>
             <CardDescription>{t('单色相微染色系统，5 套深色材质与 6 套强调色实时生效并持久化。', 'Monochrome tinted system with 5 dark surfaces and 6 accents, applied live.')}</CardDescription>
@@ -81,9 +81,9 @@ export function ChatAppearance({
           </CardContent>
         </Card>
       )}
-      <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
+      <Card className="rounded-[10px] border-border bg-card shadow-none">
         <CardHeader>
-          <CardTitle>{t('通讯录分类与气泡预览', 'Directory Visibility & Bubble Preview')}</CardTitle>
+          <CardTitle>{t('通讯录分类与消息流预览', 'Directory Visibility & Stream Preview')}</CardTitle>
           <CardDescription>{t('点击眼睛图标显示或隐藏对应分类，即时生效。', 'Click the eye icon to show or hide categories immediately.')}</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
@@ -94,7 +94,7 @@ export function ChatAppearance({
           )}
           <label
             htmlFor="fold-official-accounts"
-            className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border/75 bg-muted/30 px-3.5 py-2.5"
+            className="flex cursor-pointer items-center justify-between gap-3 rounded-[6px] border border-border bg-sidebar px-3.5 py-2.5"
           >
             <div className="min-w-0">
               <p className="text-sm font-medium text-foreground">{t('归档折叠公众号与服务号', 'Archive Official & Service Accounts')}</p>
@@ -108,8 +108,8 @@ export function ChatAppearance({
               onCheckedChange={checked => onChange({...preferences, foldOfficialAccounts: checked})}
             />
           </label>
-          <section className="grid overflow-hidden rounded-2xl border border-border/80 md:grid-cols-[minmax(220px,300px)_1fr]" aria-label={t('聊天界面预览', 'Chat UI Preview')}>
-            <div className="border-b border-border/80 bg-sidebar/60 p-2 md:border-b-0 md:border-r">
+          <section className="grid overflow-hidden rounded-[10px] border border-border md:grid-cols-[minmax(220px,300px)_1fr]" aria-label={t('聊天界面预览', 'Chat UI Preview')}>
+            <div className="border-b border-border bg-sidebar p-2 md:border-b-0 md:border-r">
               <p className="px-3 py-2 text-sm font-medium">{t('通讯录 · 点击眼睛调整', 'Directory · Toggle visibility')}</p>
               <ContactDirectory
                 category={category}
@@ -124,45 +124,58 @@ export function ChatAppearance({
                 </p>
               </ContactDirectory>
             </div>
-            <div className="chat-stage-ambient flex min-w-0 flex-col gap-3.5 bg-background p-4">
-              <div className="flex justify-center">
-                <span className="rounded-full border border-border/70 bg-card/80 px-3 py-0.5 text-[11px] tabular-nums text-muted-foreground">
-                  {t('今天 10:25', 'Today 10:25')}
-                </span>
+            <div className="flex min-w-0 flex-col gap-4 bg-background p-4">
+              <div className="flex items-center gap-2">
+                <span className="rounded-[8px] bg-[var(--cf-ink)] px-3 py-1 text-xs font-bold text-[var(--cf-ink-foreground)]">{t('小林', 'Lin')}</span>
+                <span className="flex size-7 items-center justify-center rounded-full border border-border text-xs text-muted-foreground">···</span>
               </div>
               <div className="flex items-start gap-2.5">
-                <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-muted text-xs font-medium text-foreground/80 ring-1 ring-border/60">
+                <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-amber-600 text-xs font-semibold text-white">
                   {t('林', 'L')}
                 </span>
-                <Message data-layout="conversation" data-group-first="true" data-align="start">
-                  <MessageContent className="gap-0">
-                    <MessageHeader variant="sender">{t('小林', 'Lin')}</MessageHeader>
-                    <Bubble variant="received" layout="chat">
-                      <BubbleContent layout="conversation">{t('克制、低刺眼的 OKLch 气泡质感，长聊不累眼。', 'Restrained, low-glare OKLch bubbles designed for comfortable reading.')}</BubbleContent>
-                    </Bubble>
-                  </MessageContent>
-                </Message>
+                <div className="flex flex-col gap-1">
+                  <Message data-layout="conversation" data-group-first="true" data-align="start">
+                    <MessageContent className="gap-0">
+                      <Bubble variant="received" layout="chat">
+                        <BubbleContent layout="conversation">
+                          <div className="flex flex-col gap-0.5">
+                            <div className="flex items-baseline gap-1.5 text-[11px] leading-4">
+                              <span className="text-[12px] font-semibold text-foreground">{t('小林', 'Lin')}</span>
+                              <time className="tabular-nums text-muted-foreground">5:22 PM</time>
+                            </div>
+                            <span>{t('干净的纯白画布搭配暖灰石色无边框消息块。', 'Crisp white canvas with borderless warm-stone message blocks.')}</span>
+                          </div>
+                        </BubbleContent>
+                      </Bubble>
+                    </MessageContent>
+                  </Message>
+                </div>
               </div>
               <div className="flex flex-row-reverse items-start gap-2.5">
-                <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/15 text-xs font-semibold text-primary ring-1 ring-primary/25">
+                <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-slate-600 text-xs font-semibold text-white">
                   {t('我', 'Me')}
                 </span>
                 <Message align="end" data-layout="conversation" data-group-first="true" data-align="end">
-                  <MessageContent className="gap-0">
+                  <MessageContent className="items-end gap-0">
                     <Bubble variant="sent" layout="chat" align="end">
-                      <BubbleContent layout="conversation">{t('按 ⌘K 随时模糊搜索联系人、切换材质或直达设置。', 'Press ⌘K anytime to search contacts, switch themes, or jump to settings.')}</BubbleContent>
+                      <BubbleContent layout="conversation">
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex flex-row-reverse items-baseline justify-start gap-1.5 text-[11px] leading-4">
+                            <span className="text-[12px] font-semibold text-foreground">{t('我', 'Me')}</span>
+                            <time className="tabular-nums text-muted-foreground">5:23 PM</time>
+                          </div>
+                          <span>{t('按 ⌘K 随时搜索，底部胶囊输入框一键发送。', 'Press ⌘K to search, or type right in the pill composer.')}</span>
+                        </div>
+                      </BubbleContent>
                     </Bubble>
                   </MessageContent>
                 </Message>
               </div>
-              <p className="text-xs text-muted-foreground">
-                {t('隐藏同时作用于聊天列表和通讯录。引用回复、撤回、精确时间在悬停消息时出现在气泡外侧。', 'Hidden categories apply to both Chats and Directory. Hover messages for reply, recall, and exact timestamps.')}
-              </p>
             </div>
           </section>
           <Button
             variant="outline"
-            className="self-start rounded-xl"
+            className="self-start rounded-[6px]"
             disabled={!preferences.hiddenCategories.length}
             onClick={() => onChange({...preferences, hiddenCategories: []})}
           >

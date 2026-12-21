@@ -116,6 +116,16 @@ export interface MomentItem {
   likes: number
   comments: number
   photoCount: number
+  savedPhotos?: number[]
+  source?: 'live' | 'saved'
+}
+export interface SavedMomentContact {
+  wxId: string
+  name: string
+  count: number
+  latestTime: number
+  savedPhotoCount: number
+  dailyEnabled: boolean
 }
 export interface MomentsPage {
   ok: boolean
@@ -123,6 +133,14 @@ export interface MomentsPage {
   nextMaxId: string
   md5: string
   tip?: string
+}
+export interface SavedMomentsPage {
+  ok: boolean
+  items: MomentItem[]
+  contacts: SavedMomentContact[]
+  total: number
+  offset: number
+  hasMore: boolean
 }
 export interface TranscriptAttachment {path: string; id: string; type: string; name?: string; title?: string; size?: number}
 export interface Transcript {
@@ -333,6 +351,17 @@ export const messagesApi = {
     const qs = Object.keys(params).length ? `?${query(params)}` : ''
     return request<MomentsPage>(`/api/moments${qs}`, token, {signal: options?.signal, cache: 'no-store'})
   },
+  savedMoments: (token: string, options?: {wxId?: string; q?: string; offset?: number; limit?: number; signal?: AbortSignal}) => {
+    const params: Record<string, string | number | boolean> = {}
+    if (options?.wxId) params.wxId = options.wxId
+    if (options?.q?.trim()) params.q = options.q.trim()
+    if (options?.offset) params.offset = options.offset
+    if (options?.limit) params.limit = options.limit
+    const qs = Object.keys(params).length ? `?${query(params)}` : ''
+    return request<SavedMomentsPage>(`/api/moments/saved${qs}`, token, {signal: options?.signal, cache: 'no-store'})
+  },
+  momentPhotoPath: (wxId: string, postId: string, index: number) =>
+    `/api/moments/photo/${encodeURIComponent(wxId)}/${encodeURIComponent(postId)}/${index}`,
   commentMoment: (token: string, id: string, content: string, commentType: 1 | 2) =>
     request<{ok: boolean}>('/api/moments/comment', token, {
       method: 'POST',

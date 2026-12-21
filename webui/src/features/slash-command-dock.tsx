@@ -157,15 +157,15 @@ export function SlashCommandDock({
     <div
       role="region"
       aria-label={t('快捷指令结果', 'Slash command result')}
-      className="mb-2 flex flex-col overflow-hidden rounded-2xl border border-border/80 bg-card/95 shadow-md ring-1 ring-primary/10 backdrop-blur-md"
+      className="mx-auto mb-2 flex w-full max-w-4xl flex-col overflow-hidden rounded-[10px] border border-border bg-popover shadow-sm"
     >
       {/* Header bar */}
-      <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-muted/35 px-3 py-2">
+      <div className="flex items-center justify-between gap-2 border-b border-border bg-sidebar px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="flex size-6 shrink-0 items-center justify-center rounded-lg bg-primary/12">
+          <span className="flex size-6 shrink-0 items-center justify-center rounded-[6px] bg-primary/12">
             {headerIcon}
           </span>
-          <code className="truncate rounded-md bg-background/70 px-1.5 py-0.5 text-xs font-medium text-foreground">
+          <code className="truncate rounded-[4px] bg-background px-1.5 py-0.5 text-xs font-medium text-foreground">
             {state.command}
           </code>
           <span className="hidden text-[11px] text-muted-foreground sm:inline">{t('仅自己可见', 'Only visible to you')}</span>
@@ -243,10 +243,10 @@ export function SlashCommandDock({
                   disabled={state.loading}
                   onClick={() => onRunAi(presetPrompt, state.limit, {mode: preset.mode, focusMessage: state.focusMessage})}
                   className={cn(
-                    'rounded-lg border px-2 py-0.5 text-[11px] transition-colors disabled:opacity-50',
+                    'rounded-[6px] border px-2 py-0.5 text-[11px] transition-colors disabled:opacity-50',
                     state.prompt === presetPrompt && state.mode === preset.mode
-                      ? 'border-primary/40 bg-primary/15 font-medium text-primary'
-                      : 'border-border/75 bg-background/60 text-muted-foreground hover:border-primary/30 hover:text-foreground',
+                      ? 'border-primary/45 bg-primary/12 font-medium text-primary'
+                      : 'border-border bg-background text-muted-foreground hover:border-primary/35 hover:text-foreground',
                   )}
                 >
                   {isEn ? preset.enLabel : preset.label}

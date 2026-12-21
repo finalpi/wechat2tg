@@ -635,7 +635,7 @@ function MessageScrollerButton({
   className,
   children,
   variant = "secondary",
-  size = "icon",
+  size = "sm",
   ...props
 }: React.ComponentProps<typeof Button> & {
   direction?: "start" | "end"
@@ -664,18 +664,16 @@ function MessageScrollerButton({
         else scrollToEnd({ behavior: "smooth" })
       }}
       className={cn(
-        "absolute left-1/2 -translate-x-1/2 rounded-full border border-border bg-background/95 text-foreground shadow-sm backdrop-blur-xs transition-[transform,opacity] duration-200 hover:bg-muted hover:text-foreground data-[active=false]:pointer-events-none data-[active=false]:scale-95 data-[active=false]:opacity-0 data-[active=true]:translate-y-0 data-[active=true]:scale-100 data-[active=true]:opacity-100 data-[direction=end]:bottom-4 data-[direction=end]:data-[active=false]:translate-y-3 data-[direction=start]:top-4 data-[direction=start]:data-[active=false]:-translate-y-3",
+        "absolute left-1/2 -translate-x-1/2 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground shadow-sm transition-[transform,opacity] duration-200 hover:bg-muted hover:text-foreground data-[active=false]:pointer-events-none data-[active=false]:scale-95 data-[active=false]:opacity-0 data-[active=true]:translate-y-0 data-[active=true]:scale-100 data-[active=true]:opacity-100 data-[direction=end]:bottom-4 data-[direction=end]:data-[active=false]:translate-y-3 data-[direction=start]:top-4 data-[direction=start]:data-[active=false]:-translate-y-3",
         className
       )}
       {...props}
     >
       {children ?? (
-        <>
-          <ArrowDownIcon className={direction === "start" ? "rotate-180" : undefined} />
-          <span className="sr-only">
-            {direction === "end" ? t("最新消息", "Latest messages") : t("最早消息", "Earliest messages")}
-          </span>
-        </>
+        <span className="inline-flex items-center gap-1.5">
+          <ArrowDownIcon className={cn("size-3.5", direction === "start" && "rotate-180")} />
+          <span>{direction === "end" ? t("跳到最新", "Jump to latest") : t("最早消息", "Earliest")}</span>
+        </span>
       )}
     </Button>
   )

@@ -12,7 +12,7 @@ import {useI18n} from '@/lib/i18n'
 function emojiText(text: string): ReactNode {
   return text.split(/(\[[^\[\]\r\n]{1,30}\])/u).map((part, index) => {
     const emoji = wechatEmojiByText.get(part)
-    return emoji ? <img key={index} src={emoji.url} alt={part} title={emoji.name} className="inline-block size-6 align-text-bottom object-contain" /> : part
+    return emoji ? <img key={index} src={emoji.url} alt={part} title={emoji.name} className="inline-block size-[1.28em] align-[-0.22em] object-contain" /> : part
   })
 }
 
@@ -35,14 +35,14 @@ export const MessageText = memo(function MessageText({body, format}: {body: stri
       if (!(node instanceof Element)) return null
       const tag = node.tagName.toLowerCase()
       if (tag === 'script' || tag === 'style' || tag === 'iframe') return null
-      if (tag === 'code') return <code key={key}>{node.textContent}</code>
-      if (tag === 'pre') return <pre key={key} className="overflow-x-auto whitespace-pre-wrap">{node.textContent}</pre>
+      if (tag === 'code') return <code key={key} className="rounded-[4px] border border-border/70 bg-muted px-1 py-0.5 text-[0.86em]">{node.textContent}</code>
+      if (tag === 'pre') return <pre key={key} className="my-1 overflow-x-auto whitespace-pre-wrap rounded-[6px] border border-border bg-muted/60 px-2.5 py-2 text-[12.5px] leading-relaxed">{node.textContent}</pre>
       if (tag === 'br') return <br key={key} />
       if (tag === 'img') {
         const src = node.getAttribute('src') || ''
         const alt = node.getAttribute('alt') || ''
         return /^\/(?:assets\/wechat-emoji|emoji)\/emoji-[a-f0-9]{16}\.(png|webp)$/.test(src)
-          ? <img key={key} src={src} alt={alt} className="inline-block size-5 align-text-bottom" /> : alt
+          ? <img key={key} src={src} alt={alt} className="inline-block size-[1.28em] align-[-0.22em] object-contain" /> : alt
       }
       const children = Array.from(node.childNodes).map(render)
       switch (tag) {
@@ -126,7 +126,7 @@ export const ContactAvatar = memo(function ContactAvatar({token, wxId, name, ava
       }
     }
   }, [token, wxId, available, roomId, cache])
-  return <span role="img" aria-label={t('{name}的头像', "{name}'s avatar", {name: name || t('联系人', 'Contact')})} className={`flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-muted text-sm font-medium text-foreground/80 ring-1 ring-border/60 ${className || ''}`}>
+  return <span role="img" aria-label={t('{name}的头像', "{name}'s avatar", {name: name || t('联系人', 'Contact')})} className={`flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted text-xs font-medium text-foreground/85 ring-1 ring-border/70 ${className || ''}`}>
     {url ? <img src={url} alt="" onError={()=>setUrl('')} className="size-full object-cover" /> : group ? <Users className="size-4 text-muted-foreground" /> : Array.from(name || '?')[0]}
   </span>
 })
@@ -135,7 +135,7 @@ function TranscriptView({token, messageId, transcript}: {token: string; messageI
   const {t} = useI18n()
   const referencedFiles = new Set(transcript.entries?.map(entry => entry.attachmentId).filter(Boolean))
   const referencedChildren = new Set(transcript.entries?.map(entry => entry.nestedId).filter(Boolean))
-  return <details className="min-w-0 rounded-xl border border-border/70 bg-background/45 p-3">
+  return <details className="min-w-0 rounded-[10px] border border-border bg-card p-3">
     <summary className="cursor-pointer font-medium">{transcript.title || t('聊天记录', 'Chat History')}</summary>
     <div className="mt-3 flex flex-col gap-3">
       {transcript.entries?.length ? transcript.entries.map((entry, index) => <div key={`${entry.id}-${index}`} className="flex min-w-0 flex-col gap-1">
@@ -167,7 +167,7 @@ export function MessageQuoteChip({quote, onLocate}: {quote: NonNullable<ChatMess
     <button
       type="button"
       onClick={() => onLocate(quote)}
-      className="flex max-w-full items-start gap-1.5 rounded-lg border-l-2 border-primary/60 bg-background/45 px-2.5 py-1.5 text-left text-xs leading-snug text-muted-foreground transition-colors hover:bg-background/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className="flex max-w-full items-start gap-1.5 rounded-[6px] border-l-2 border-primary/60 bg-sidebar px-2.5 py-1.5 text-left text-xs leading-snug text-muted-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
     >
       <span className="line-clamp-2 min-w-0 break-words">
         {quote.name && <span className="font-medium text-foreground/85">{quote.name}{t('：', ': ')}</span>}
@@ -190,10 +190,16 @@ export const MessageBody = memo(function MessageBody({token, message, onLocate, 
   const hasRedPacket = message.type === 'red_packet'
   const hasVideoAccount = message.type === 'video_account' || message.type === 'video_channel'
   const hasVoice = message.type === 'voice' && !message.details?.attachmentUnavailable
-  const hasText = Boolean(message.body) && !hasRedPacket && !hasVideoAccount && !hasVoice && !message.transcript && !(['link', 'official_account', 'article'].includes(message.type) && articles.length)
+  const hasMedia = ['image', 'emoji', 'video', 'audio', 'file'].includes(message.type) && !message.details?.attachmentUnavailable
+  const normalizedBody = (message.body || '').trim()
+  const normalizedTitle = (message.details?.title || '').trim()
+  const duplicateMediaTitle = hasMedia && (
+    message.type === 'file'
+    || (Boolean(normalizedTitle) && normalizedBody === normalizedTitle)
+  )
+  const hasText = Boolean(message.body) && !hasRedPacket && !hasVideoAccount && !hasVoice && !duplicateMediaTitle && !message.transcript && !(['link', 'official_account', 'article'].includes(message.type) && articles.length)
   const hasArticles = articles.length > 0
   const hasTranscript = Boolean(message.transcript) || message.type === 'chat_histroy'
-  const hasMedia = ['image', 'emoji', 'video', 'audio', 'file'].includes(message.type) && !message.details?.attachmentUnavailable
   const hasUnavailable = Boolean(message.details?.attachmentUnavailable)
   const hasTranscriptAttachments = !message.transcript && Boolean(message.transcriptAttachments?.length)
   const hasAnyContent = Boolean(quote || hasRedPacket || hasVideoAccount || hasVoice || hasText || hasArticles || hasTranscript || hasMedia || hasUnavailable || hasTranscriptAttachments)
@@ -208,7 +214,7 @@ export const MessageBody = memo(function MessageBody({token, message, onLocate, 
     {hasArticles && <ArticleCards token={token} articles={articles} />}
     {message.transcript ? <TranscriptView token={token} messageId={message.id} transcript={message.transcript} />
       : message.type === 'chat_histroy' && <span className="text-xs text-muted-foreground">{t('聊天记录暂不可用。', 'Chat history unavailable.')}</span>}
-    {hasMedia && <MediaAttachment token={token} messageId={message.id} kind={message.type} title={message.details?.title || mediaLabels[message.type] || t('附件', 'Attachment')} />}
+    {hasMedia && <MediaAttachment token={token} messageId={message.id} kind={message.type} title={message.details?.title || (message.type === 'file' ? normalizedBody : '') || mediaLabels[message.type] || t('附件', 'Attachment')} size={message.details?.size} />}
     {hasUnavailable && <span className="text-xs text-muted-foreground">{t('附件暂不可用。', 'Attachment unavailable.')}</span>}
     {hasTranscriptAttachments && message.transcriptAttachments?.map(file => <MediaAttachment key={`${file.path}-${file.id}`} token={token} messageId={message.id} kind={file.type} transcriptPath={file.path} attachmentId={String(file.id)} title={file.title || file.name} />)}
     {!hasAnyContent && <span className="text-[13px] text-muted-foreground">[{fallbackLabel}]</span>}

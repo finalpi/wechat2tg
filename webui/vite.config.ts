@@ -11,6 +11,18 @@ export default defineConfig({
   build: {outDir: 'dist', emptyOutDir: true, sourcemap: false},
   server: {
     port: 5173,
-    proxy: {'/api': 'http://127.0.0.1:17863'},
+    proxy: {
+      '/api': {
+        target: 'http://127.0.0.1:17863',
+        changeOrigin: true,
+        configure(proxy) {
+          proxy.on('proxyReq', proxyReq => {
+            if (proxyReq.getHeader('origin')) {
+              proxyReq.setHeader('origin', 'http://127.0.0.1:17863')
+            }
+          })
+        },
+      },
+    },
   },
 })

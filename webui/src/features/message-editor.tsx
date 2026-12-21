@@ -148,8 +148,8 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
     aria-expanded={props.group ? props.expanded : undefined} aria-controls={props.controls} aria-activedescendant={props.activeDescendant}
     contentEditable suppressContentEditableWarning data-placeholder={t('输入消息…', 'Type a message…')} data-empty={composing.current ? 'false' : String(!props.value)}
     title={t('Enter 发送 · Shift + Enter 换行', 'Enter to send · Shift + Enter for new line')} spellCheck={false}
-    className={cn('wx-scroll relative min-h-[44px] md:min-h-[72px] w-full overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-transparent px-0 py-1 text-[15px] leading-[1.6] text-foreground outline-none md:text-[14.5px]',
-      'before:pointer-events-none before:absolute before:text-muted-foreground/70 data-[empty=true]:before:content-[attr(data-placeholder)]', props.disabled && 'cursor-not-allowed opacity-50')}
+    className={cn('wx-scroll relative min-h-[28px] max-h-40 w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-1 py-1 text-[15px] leading-[1.45] text-foreground outline-none md:text-[14.5px]',
+      'before:pointer-events-none before:absolute before:text-muted-foreground/65 data-[empty=true]:before:content-[attr(data-placeholder)]', props.disabled && 'cursor-not-allowed opacity-50')}
     onBeforeInput={event => {if (props.disabled) event.preventDefault()}}
     onDrop={event => {if (props.disabled) event.preventDefault()}}
     onInput={changed}

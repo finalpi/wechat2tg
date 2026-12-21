@@ -69,16 +69,16 @@ function Auth({onAuthed}: {onAuthed: (token: string) => void}) {
   }
 
   return (
-    <div className="chat-stage-ambient relative flex min-h-screen items-center justify-center bg-background p-4">
+    <div className="relative flex min-h-screen items-center justify-center bg-background p-4">
       <div className="absolute right-4 top-4">
-        <Button type="button" variant="outline" size="sm" className="rounded-xl" onClick={toggleLocale}>
+        <Button type="button" variant="outline" size="sm" className="rounded-[6px]" onClick={toggleLocale}>
           <Languages data-icon="inline-start" /> {isEn ? '中文' : 'English'}
         </Button>
       </div>
-      <Card className="w-full max-w-sm rounded-2xl border-border/80 bg-card/90 shadow-lg ring-1 ring-border/70">
+      <Card className="w-full max-w-sm rounded-[10px] border-border bg-card shadow-sm">
         <CardHeader className="items-center gap-3 pb-4 text-center">
-          <div className="flex size-12 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow-sm">
-            <MessageSquare className="size-6" />
+          <div className="flex size-11 items-center justify-center rounded-[10px] bg-primary text-primary-foreground">
+            <MessageSquare className="size-5" />
           </div>
           <div className="flex flex-col gap-1">
             <CardTitle className="text-lg tracking-tight">wechat2tg</CardTitle>
@@ -90,10 +90,10 @@ function Auth({onAuthed}: {onAuthed: (token: string) => void}) {
             <div className="flex flex-col gap-2">
               <Label htmlFor="token">{t('访问令牌', 'Access Token')}</Label>
               <Input id="token" type="password" value={token} autoFocus autoComplete="current-password"
-                placeholder={t('输入访问令牌', 'Enter access token')} className="rounded-xl" onChange={e => setToken(e.target.value)} />
+                placeholder={t('输入访问令牌', 'Enter access token')} className="rounded-[6px]" onChange={e => setToken(e.target.value)} />
             </div>
             {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
-            <Button type="submit" className="w-full rounded-xl" disabled={busy || !token.trim()}>
+            <Button type="submit" className="w-full rounded-[6px]" disabled={busy || !token.trim()}>
               {busy && <Spinner />} {t('进入控制台', 'Open Console')}
             </Button>
           </form>
@@ -385,7 +385,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
       return (
         <div className="flex flex-col items-center gap-3 py-12">
           {error ? <Alert variant="destructive" className="max-w-md"><AlertDescription>{error}</AlertDescription></Alert> : <Spinner />}
-          <Button variant="outline" className="rounded-xl" onClick={() => void reloadConfig()}>{t('重新加载', 'Reload')}</Button>
+          <Button variant="outline" className="rounded-[6px]" onClick={() => void reloadConfig()}>{t('重新加载', 'Reload')}</Button>
         </div>
       )
     }
@@ -411,7 +411,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
       )
     }
     return (
-      <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
+      <Card className="rounded-[10px] border-border bg-card shadow-none">
         <CardHeader className="flex flex-row items-center justify-between gap-2 pb-4">
           <CardTitle className="text-base">{activeGroup?.label}</CardTitle>
         </CardHeader>
@@ -436,8 +436,8 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
 
   const settingsPane = (
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-      <aside aria-label={t('设置分类侧栏', 'Settings sidebar')} className="hidden min-h-0 w-64 shrink-0 flex-col border-r border-border/80 bg-sidebar/60 md:flex lg:w-72">
-        <div className="flex h-14 shrink-0 items-center justify-between border-b border-border/75 px-4">
+      <aside aria-label={t('设置分类侧栏', 'Settings sidebar')} className="hidden min-h-0 w-64 shrink-0 flex-col border-r border-border bg-sidebar md:flex lg:w-72">
+        <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
           <span className="text-sm font-semibold tracking-tight">{t('设置', 'Settings')}</span>
           {snapshot?.runtimeAvailable
             ? <Badge variant="secondary" className="bg-success/15 text-success">{t('TG 已启用', 'TG Enabled')}</Badge>
@@ -448,22 +448,22 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
         </div>
       </aside>
 
-      <div className="chat-stage-ambient flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border/75 bg-card/75 px-4 backdrop-blur-md md:px-6">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+        <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-4 md:px-6">
           <div className="flex min-w-0 flex-col">
             <h2 className="truncate text-sm font-semibold tracking-tight">{activeGroup?.label || t('设置', 'Settings')}</h2>
             {activeGroup?.caption && <span className="hidden truncate text-[11px] text-muted-foreground sm:inline">{activeGroup.caption}</span>}
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <Button variant="ghost" size="sm" className="rounded-xl text-xs" onClick={toggleLocale} title={t('切换为英文界面', 'Switch to Chinese')}>
+            <Button variant="ghost" size="sm" className="rounded-[6px] text-xs" onClick={toggleLocale} title={t('切换为英文界面', 'Switch to Chinese')}>
               <Languages data-icon="inline-start" /> {isEn ? '中文' : 'EN'}
             </Button>
             {!miniApp && <NotificationSettingsDialog notifications={notifications} />}
             {snapshot && !snapshot.demo && (hasDraft || conflict) && (
               <>
-                {conflict && <Button variant="outline" size="sm" className="rounded-xl" disabled={busy} onClick={() => void reloadConfig()}>{t('重新加载', 'Reload')}</Button>}
-                {hasDraft && <Button variant="ghost" size="sm" className="rounded-xl" disabled={busy} onClick={() => {setDraft({}); setToast(''); setError('')}}>{t('放弃', 'Discard')}</Button>}
-                <Button size="sm" className="rounded-xl" disabled={busy || conflict || !hasDraft} onClick={() => void save()}>
+                {conflict && <Button variant="outline" size="sm" className="rounded-[6px]" disabled={busy} onClick={() => void reloadConfig()}>{t('重新加载', 'Reload')}</Button>}
+                {hasDraft && <Button variant="ghost" size="sm" className="rounded-[6px]" disabled={busy} onClick={() => {setDraft({}); setToast(''); setError('')}}>{t('放弃', 'Discard')}</Button>}
+                <Button size="sm" className="rounded-[6px]" disabled={busy || conflict || !hasDraft} onClick={() => void save()}>
                   {busy && <Spinner />} {t('保存更改', 'Save Changes')}
                 </Button>
               </>
@@ -471,7 +471,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
           </div>
         </header>
         {(error || toast || snapshot?.restartRequired) && !chatOnly && (
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-card/60 px-4 py-2 text-xs md:px-6">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-sidebar px-4 py-2 text-xs md:px-6">
             <span className={cn('text-muted-foreground', error && 'text-destructive', !error && snapshot?.restartRequired && 'text-warning')}>
               {error || toast || (snapshot?.restartRequired ? t('部分更改需重启容器后生效', 'Some changes require a container restart to take effect') : '')}
             </span>
@@ -489,7 +489,7 @@ function Workspace({token, themeSystem, onLogout, miniApp = false}: {
 
   return (
     <div className={cn('workspace-shell flex min-h-0 flex-col overflow-hidden', miniApp && 'mini-app-shell')} data-workspace={chatOnly ? 'chat' : 'manage'}>
-      {!miniApp && pwa.updateReady && <div role="status" className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-b border-border/75 bg-card/80 px-3 py-1.5 text-xs text-muted-foreground"><span className="inline-block size-2 rounded-full bg-success" /><span>{pwa.error || t('新版本已就绪', 'A new version is ready')}</span><Button size="sm" variant="outline" className="h-6 rounded-lg px-2.5 text-xs" onClick={() => void pwa.applyUpdate()}>{t('立即更新', 'Update now')}</Button></div>}
+      {!miniApp && pwa.updateReady && <div role="status" className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-b border-border bg-card px-3 py-1.5 text-xs text-muted-foreground"><span className="inline-block size-2 rounded-full bg-success" /><span>{pwa.error || t('新版本已就绪', 'A new version is ready')}</span><Button size="sm" variant="outline" className="h-6 rounded-[6px] px-2.5 text-xs" onClick={() => void pwa.applyUpdate()}>{t('立即更新', 'Update now')}</Button></div>}
       <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
         <AvatarCacheProvider key={token} token={token}>
           <MessagesPanel

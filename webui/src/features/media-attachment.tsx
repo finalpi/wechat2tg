@@ -1,5 +1,5 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react'
-import {Check, Download, FileText, Film, ImageIcon, Play, RefreshCw, X} from 'lucide-react'
+import {Check, Download, FileText, ImageIcon, Music, Play, RefreshCw, X} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Spinner} from '@/components/ui/spinner'
 import {Progress, formatTransferProgress, formatTransferSize} from '@/components/ui/progress'
@@ -34,8 +34,8 @@ const scheduleMedia = createMediaQueue(4, {lifo: true})
 
 type TransferStage = 'idle' | 'fetching' | 'downloading' | 'saved'
 
-export const MediaAttachment = memo(function MediaAttachment({token, messageId, title, kind, transcriptPath, attachmentId}: {
-  token: string; messageId: number; title?: string; kind?: string; transcriptPath?: string; attachmentId?: string
+export const MediaAttachment = memo(function MediaAttachment({token, messageId, title, kind, size, transcriptPath, attachmentId}: {
+  token: string; messageId: number; title?: string; kind?: string; size?: number; transcriptPath?: string; attachmentId?: string
 }) {
   const {t} = useI18n()
   const cacheKey = `${messageId}:${transcriptPath || ''}:${attachmentId || ''}`
@@ -66,9 +66,10 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
   const [previewFailed, setPreviewFailed] = useState(false)
   const lastAction = useRef<'preview' | 'open' | 'download'>('preview')
   const visual = ['image', 'emoji', 'video', 'voice'].includes(kind || '')
+  const isAudioName = /\.(mp3|wav|m4a|ogg|oga|opus|aac|flac|weba)$/i.test(media?.name || title || '')
   const image = media ? media.mime.startsWith('image/') && media.mime !== 'image/svg+xml' : kind === 'image' || kind === 'emoji'
   const video = media ? media.mime.startsWith('video/') : kind === 'video'
-  const audio = media ? media.mime.startsWith('audio/') : ['audio', 'voice'].includes(kind || '')
+  const audio = media ? media.mime.startsWith('audio/') || isAudioName : ['audio', 'voice'].includes(kind || '') || isAudioName
   const previewable = image || video || audio
 
   useLayoutEffect(() => {
@@ -270,16 +271,16 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         if (info.current) evictCachedMediaUrl(`/api/media/${encodeURIComponent(info.current.id)}`)
         pendingAnchor.current = captureScrollAnchor(host.current); setError(t('图片加载失败，请重试。', 'Failed to load image. Please retry.'))
       }} />
-      : video ? <div className="w-80 max-w-full overflow-hidden rounded-xl border border-border/75 bg-card/80 ring-1 ring-border/60">
-        {playing && url ? <video src={url} poster={poster || undefined} controls autoPlay playsInline preload="metadata" className="max-h-80 w-full bg-background" onError={() => {pendingAnchor.current = captureScrollAnchor(host.current); setError(t('浏览器无法播放此视频，请下载后查看。', 'Browser cannot play this video. Download it to view.'))}} />
-          : <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-muted text-foreground">
-            {poster && <img src={poster} alt={title || t('视频缩略图', 'Video thumbnail')} decoding="async" className="absolute inset-0 size-full object-contain" onError={() => {
+      : video ? <div className="group/video relative w-fit max-w-[min(100%,22rem)] overflow-hidden rounded-[12px] border border-border bg-muted">
+        {playing && url ? <video src={url} poster={poster || undefined} controls autoPlay playsInline preload="metadata" className="block max-h-80 max-w-full bg-black" onError={() => {pendingAnchor.current = captureScrollAnchor(host.current); setError(t('浏览器无法播放此视频，请下载后查看。', 'Browser cannot play this video. Download it to view.'))}} />
+          : <div className="relative flex min-h-36 min-w-44 items-center justify-center overflow-hidden bg-muted text-foreground">
+            {poster ? <img src={poster} alt={title || t('视频缩略图', 'Video thumbnail')} decoding="async" className="block max-h-80 max-w-full object-contain" onError={() => {
               if (info.current) evictCachedMediaUrl(`/api/media/${encodeURIComponent(info.current.id)}/thumbnail`)
               if (urls.current.poster && !isManagedMediaUrl(urls.current.poster)) URL.revokeObjectURL(urls.current.poster)
               urls.current.poster = ''; setPoster(''); setPreviewFailed(true)
-            }} />}
+            }} /> : <div className="aspect-video w-64 max-w-full" />}
             {busy && activeAction !== 'preview' ? (
-              <div role="status" className="relative z-10 flex items-center gap-2 rounded-full bg-background/85 px-3.5 py-1.5 text-xs font-medium text-foreground shadow-md ring-1 ring-border/80 backdrop-blur-sm tabular-nums">
+              <div role="status" className="absolute z-10 flex items-center gap-2 rounded-full border border-border bg-background/95 px-3.5 py-1.5 text-xs font-medium text-foreground shadow-sm tabular-nums">
                 <Spinner className="size-3.5 shrink-0" />
                 <span>{transferText || t('加载中…', 'Loading…')}</span>
                 <button type="button" onClick={cancelLoad} aria-label={t('取消', 'Cancel')} className="ml-0.5 rounded-full p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground">
@@ -289,11 +290,22 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
             ) : (
               <button type="button" aria-label={t('播放 {name}', 'Play {name}', {name: title || t('视频', 'video')})} disabled={busy} onClick={() => void load('open')}
                 className="absolute inset-0 flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
-                <span className="relative flex size-12 items-center justify-center rounded-full bg-background/75 text-foreground shadow-sm ring-1 ring-border/80 backdrop-blur-sm">{busy ? <Spinner /> : <Play className="ml-0.5 size-5 fill-current" />}</span>
+                <span className="relative flex size-11 items-center justify-center rounded-full border border-white/25 bg-black/65 text-white shadow-sm transition-transform duration-150 hover:scale-105">{busy ? <Spinner className="text-white" /> : <Play className="ml-0.5 size-5 fill-current" />}</span>
+              </button>
+            )}
+            {!busy && (
+              <button
+                type="button"
+                aria-label={t('下载视频', 'Download video')}
+                title={stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载视频', 'Download video')}
+                onClick={e => {e.stopPropagation(); void load('download')}}
+                className="absolute bottom-2 right-2 z-10 flex size-8 items-center justify-center rounded-full border border-white/25 bg-black/60 text-white opacity-0 transition-opacity hover:bg-black/80 group-hover/video:opacity-100 focus-visible:opacity-100"
+              >
+                {stage === 'saved' ? <Check className="size-4 text-success" /> : <Download className="size-4" />}
               </button>
             )}
             {showProgressBar && activeAction !== 'preview' && (
-              <div className="absolute inset-x-0 bottom-0 z-10 bg-background/40 backdrop-blur-xs">
+              <div className="absolute inset-x-0 bottom-0 z-10 bg-background/80">
                 <Progress
                   value={stage === 'downloading' ? progress?.percent : null}
                   indeterminate={stage === 'fetching'}
@@ -303,32 +315,17 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
               </div>
             )}
           </div>}
-        <div className="flex items-center gap-2 px-3 py-1.5">
-          <Film className="size-4 shrink-0 text-muted-foreground" />
-          <div className="flex min-w-0 flex-1 flex-col">
-            <span className="truncate text-sm">{media?.name || title || t('视频', 'Video')}</span>
-            {((busy && activeAction !== 'preview' && playing) || stage === 'saved') && (
-              <span className="truncate text-[11px] text-muted-foreground tabular-nums">{transferText}</span>
-            )}
-          </div>
-          {download}
-        </div>
-        {showProgressBar && activeAction !== 'preview' && playing && (
-          <div className="px-3 pb-2">
-            <Progress value={stage === 'downloading' ? progress?.percent : null} indeterminate={stage === 'fetching'} label={transferText} />
-          </div>
-        )}
-        {previewFailed && !playing && <p className="px-3 pb-2 text-xs text-muted-foreground">{t('缩略图暂不可用，可点击播放或下载。', 'Thumbnail unavailable. Click to play or download.')}</p>}
+        {previewFailed && !playing && <p className="px-3 py-1.5 text-xs text-muted-foreground">{t('缩略图暂不可用，可点击播放或下载。', 'Thumbnail unavailable. Click to play or download.')}</p>}
       </div>
       : image && !error ? <div
         role="status"
         aria-label={transferText || t('正在加载图片', 'Loading image')}
         style={placeholderSize && dims ? {width: placeholderSize.width, height: placeholderSize.height, aspectRatio: `${dims.width} / ${dims.height}`} : undefined}
         className={placeholderSize
-          ? 'wx-media-shimmer flex max-h-80 max-w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl bg-muted/60 px-3 ring-1 ring-border/70'
+          ? 'wx-media-shimmer flex max-h-80 max-w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-[10px] border border-border bg-muted/50 px-3'
           : isEmoji
-            ? 'wx-media-shimmer flex size-32 max-w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl bg-muted/60 px-3 ring-1 ring-border/70'
-            : 'wx-media-shimmer flex h-48 w-56 max-w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl bg-muted/60 px-3 ring-1 ring-border/70'}
+            ? 'wx-media-shimmer flex size-32 max-w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-[10px] border border-border bg-muted/50 px-3'
+            : 'wx-media-shimmer flex h-48 w-56 max-w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-[10px] border border-border bg-muted/50 px-3'}
       >
         <Spinner />
         {showProgressBar && stage === 'downloading' && progress?.percent !== null && progress && (progress.total === null || progress.total >= 150 * 1024) && (
@@ -338,27 +335,32 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
           </div>
         )}
       </div>
-      : audio && url && !error ? <div className="flex flex-col gap-1.5 rounded-xl border border-border/70 bg-background/50 px-2.5 py-1.5">
+      : audio && url && !error ? <div className="flex min-w-56 max-w-full flex-col gap-1.5">
+        {(media?.name || title) && <span className="truncate text-[13px] font-medium text-foreground">{media?.name || title}</span>}
         <div className="flex items-center gap-2">
-          <audio src={url} controls preload="metadata" className="h-9 max-w-full flex-1" />
+          <audio src={url} controls autoPlay={playing} preload="metadata" className="h-9 max-w-full flex-1" />
           {download}
         </div>
         {stage === 'saved' && <span className="text-[11px] text-muted-foreground">{transferText}</span>}
       </div>
-      : audio && busy && !error ? <div role="status" aria-label={transferText || t('正在加载语音', 'Loading audio')} className="flex w-52 max-w-full flex-col gap-1.5 rounded-xl border border-border/70 bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-        <div className="flex items-center gap-2 tabular-nums"><Spinner className="size-3.5 shrink-0" /><span className="truncate">{transferText || t('加载语音…', 'Loading audio…')}</span></div>
+      : audio && busy && !error ? <div role="status" aria-label={transferText || t('正在加载音频', 'Loading audio')} className="flex w-52 max-w-full flex-col gap-1.5 text-xs text-muted-foreground">
+        <div className="flex items-center gap-2 tabular-nums"><Spinner className="size-3.5 shrink-0" /><span className="truncate">{transferText || t('加载音频…', 'Loading audio…')}</span></div>
         <Progress value={stage === 'downloading' ? progress?.percent : null} indeterminate={stage === 'fetching'} className="h-1" label={transferText} />
       </div>
-      : <Attachment state={busy ? 'processing' : error ? 'error' : 'done'} className="min-w-56 max-w-full rounded-xl border-border/70 bg-background/45">
-        <AttachmentMedia className="rounded-xl bg-primary/15 text-primary"><FileText /></AttachmentMedia>
+      : <Attachment state={busy ? 'processing' : error ? 'error' : 'done'} className="w-full min-w-52 max-w-full gap-2.5 border-0 bg-transparent p-0">
+        <AttachmentMedia className="size-9 rounded-[8px] border border-border/70 bg-background/80 text-foreground/80">
+          {audio ? <Music className="size-4" /> : <FileText className="size-4" />}
+        </AttachmentMedia>
         <AttachmentContent>
-          <AttachmentTitle>{media?.name || title || t('附件', 'Attachment')}</AttachmentTitle>
-          <AttachmentDescription className="tabular-nums">
+          <AttachmentTitle className="line-clamp-2 whitespace-normal break-all text-[14px] font-medium leading-snug">{media?.name || title || t('附件', 'Attachment')}</AttachmentTitle>
+          <AttachmentDescription className="tabular-nums text-[12px]">
             {busy || stage === 'saved'
               ? transferText
-              : media
+              : media?.size
                 ? formatTransferSize(media.size)
-                : previewable ? t('点击查看或下载', 'Click to view or download') : t('点击下载附件', 'Click to download')}
+                : size && size > 0
+                  ? formatTransferSize(size)
+                  : audio ? t('音频文件', 'Audio file') : previewable ? t('点击查看或下载', 'Click to view or download') : t('点击下载', 'Download')}
           </AttachmentDescription>
           {showProgressBar && (
             <Progress
@@ -372,7 +374,9 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         <AttachmentActions>
           {download}
           {previewable && !url && !error && !busy && (
-            <Button variant="ghost" size="sm" onClick={() => void load('open')}><ImageIcon /> {t('查看', 'View')}</Button>
+            <Button variant="ghost" size="sm" className="rounded-full" onClick={() => void load('open')}>
+              {audio ? <><Play className="size-3.5" /> {t('播放', 'Play')}</> : <><ImageIcon className="size-3.5" /> {t('查看', 'View')}</>}
+            </Button>
           )}
         </AttachmentActions>
       </Attachment>}

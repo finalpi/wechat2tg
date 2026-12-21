@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {AtSign, CheckCircle2, Paperclip, Send, Smile, Sparkles, Terminal, X} from 'lucide-react'
+import {ArrowUp, AtSign, CheckCircle2, Paperclip, Search, Smile, Sparkles, Terminal, X} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Switch} from '@/components/ui/switch'
 import {Spinner} from '@/components/ui/spinner'
@@ -31,6 +31,35 @@ import {composerMentions, editMentions, insertMention, mentionQuery, replaceMent
 
 const MAX_FILES_PER_BATCH = 9
 const MAX_FILE_BYTES = 50 * 1024 * 1024
+const AUDIO_EXT_RE = /\.(mp3|wav|m4a|ogg|oga|opus|amr|silk|aac|flac|wma|weba)$/i
+
+function isAudioFile(file: File): boolean {
+  return file.type.startsWith('audio/') || AUDIO_EXT_RE.test(file.name)
+}
+const OPTIMISTIC_ID_BASE = 9_000_000_000_000
+let optimisticSeq = 0
+
+function createOptimisticTextMessage(wxId: string, body: string, quote: ChatMessage | null): ChatMessage {
+  return {
+    id: OPTIMISTIC_ID_BASE + (++optimisticSeq),
+    wxId,
+    body,
+    direction: 'outgoing',
+    type: 'text',
+    status: 'sending',
+    timestamp: Math.floor(Date.now() / 1000),
+    telegramStatus: 'none',
+    details: quote ? {
+      replyTo: {
+        id: quote.id,
+        remoteId: quote.remoteId || '',
+        name: quote.senderDisplayName || quote.senderName || '',
+        preview: quote.body || `[${quote.type}]`,
+        type: quote.type,
+      },
+    } : undefined,
+  }
+}
 
 type FileUploadPhase = 'queued' | 'uploading' | 'processing' | 'uploaded' | 'sending' | 'done' | 'error'
 interface FileUploadState {
@@ -78,10 +107,10 @@ export interface ComposerDraft {
   error?: string
 }
 
-export function MessageComposer({token, contact, online, quote, draft, droppedBatch, focusAiRequest, onClearQuote, onSent, onAuthError, onOpenInfo, onOpenSettings, onContactRenamed, offlineReason}: {
+export function MessageComposer({token, contact, online, quote, draft, droppedBatch, focusAiRequest, onClearQuote, onSending, onSent, onSendFailed, onAuthError, onOpenSettings, onContactRenamed, onToggleSearch, offlineReason}: {
   token: string; contact: Contact; online: boolean; quote: ChatMessage | null; draft: ComposerDraft; droppedBatch?: {id: number; files: File[]} | null; focusAiRequest?: {id: number; message: ChatMessage} | null; offlineReason?:string
-  onClearQuote: () => void; onSent: (row: ChatMessage) => void; onAuthError: (error: unknown) => void
-  onOpenInfo?: () => void; onOpenSettings?: () => void; onContactRenamed?: (wxId: string, newName: string) => void
+  onClearQuote: () => void; onSending?: (row: ChatMessage) => void; onSent: (row: ChatMessage, replacedTempId?: number) => void; onSendFailed?: (tempId: number) => void; onAuthError: (error: unknown) => void
+  onOpenSettings?: () => void; onContactRenamed?: (wxId: string, newName: string) => void; onToggleSearch?: () => void
 }) {
   const {t} = useI18n()
   const [body, setBody] = useState(draft.body || '')
@@ -372,11 +401,6 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         setSlashDock({kind: 'help', command: '/help'})
         return
       }
-      case 'info': {
-        onOpenInfo?.()
-        setSlashDock({kind: 'notice', command: '/info', tone: 'info', title: t('已打开当前会话信息抽屉', 'Opened chat info drawer')})
-        return
-      }
       case 'moments': {
         const wantAll = /^all$/i.test(arg.trim())
         setMomentsScope(wantAll ? 'all' : 'contact')
@@ -580,7 +604,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         return
       }
     }
-  }, [contact.kind, contact.wxId, online, offlineReason, token, onOpenInfo, onAuthError, onContactRenamed, onSent, runAiReply, t])
+  }, [contact.kind, contact.wxId, online, offlineReason, token, onAuthError, onContactRenamed, onSent, runAiReply, t])
 
   const chooseSlashCommand = useCallback((spec: SlashCommandSpec) => {
     setSlashDismissed(true)
@@ -604,22 +628,25 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     const trimmed = text.trim()
     if (!trimmed || busyRef.current || draft.inFlight || !online) return
     busyRef.current = true; draft.inFlight = true; setBusy(true); setError('')
+    const optimistic = createOptimisticTextMessage(contact.wxId, trimmed, null)
+    onSending?.(optimistic)
     try {
       const row = await messagesApi.send(token, {
         wxId: contact.wxId,
         body: trimmed,
         requestId: createRequestId(),
       })
-      onSent(row)
+      onSent(row, optimistic.id)
       if (mounted.current) closeSlashDock()
     } catch (e) {
+      onSendFailed?.(optimistic.id)
       onAuthError(e)
       if (mounted.current) setError(messageError(e))
     } finally {
       busyRef.current = false; draft.inFlight = false
       if (mounted.current) setBusy(false)
     }
-  }, [draft, online, token, contact.wxId, onSent, onAuthError, closeSlashDock])
+  }, [draft, online, token, contact.wxId, onSending, onSent, onSendFailed, onAuthError, closeSlashDock])
 
   const bodyRef = useRef(body)
   bodyRef.current = body
@@ -646,10 +673,17 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     const sentInlineMentions = inlineMentions
     const totalFiles = files.length
     const hasTextPart = Boolean(sentBody.trim())
-    // For pure-text sends, clear the editor DOM and draft synchronously BEFORE awaiting the
-    // network request so immediate follow-up Chinese IME typing never merges with the sent text.
+    // For pure-text sends, clear the editor DOM and push an optimistic message synchronously
+    // BEFORE awaiting the network request so the user sees it immediately and scrolls down.
     const optimisticTextSend = !attempt.current && totalFiles === 0 && hasTextPart
-    if (optimisticTextSend) {
+    const optimisticContent = optimisticTextSend
+      ? composerMentions(sentBody, sentSelected, sentAll, sentInlineMentions)
+      : null
+    let optimisticTempId: number | undefined
+    if (optimisticTextSend && optimisticContent) {
+      const optimisticRow = createOptimisticTextMessage(contact.wxId, optimisticContent.body, sentQuote)
+      optimisticTempId = optimisticRow.id
+      onSending?.(optimisticRow)
       textarea.current?.clear()
       selection.current = {start: 0, end: 0}
       Object.assign(draft, {body: '', quote: null, selected: [], all: false, inlineMentions: []})
@@ -676,18 +710,18 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       setSendSummary(alreadyUploaded ? t('准备重试发送…', 'Preparing retry…') : totalFiles > 1 ? t('准备上传 {n} 个文件…', 'Preparing {n} files…', {n: totalFiles}) : t('准备上传文件…', 'Preparing file…'))
     } else {
       setFileProgress({})
-      setSendSummary(t('正在发送…', 'Sending…'))
+      setSendSummary('')
     }
     try {
       if (!attempt.current) {
         const id = createRequestId()
         const parts: SendMessage[] = []
-        const content = composerMentions(sentBody, sentSelected, sentAll, sentInlineMentions)
+        const content = optimisticContent || composerMentions(sentBody, sentSelected, sentAll, sentInlineMentions)
         if (hasTextPart) parts.push({wxId: contact.wxId, body: content.body, requestId: `${id}-text`,
           ...(sentQuote ? {replyToId: sentQuote.id} : {}),
           ...(content.mentions ? {mentions: content.mentions} : {}),
         })
-        const sendAsVoice = files.length === 1 && voice
+        const sendAsVoice = files.length === 1 && isAudioFile(files[0]) && voice
         for (let idx = 0; idx < files.length; idx++) {
           activeFileIdx = idx
           const currentFile = files[idx]
@@ -733,7 +767,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           const fileTag = totalFiles > 1 ? ` (${fileIdx + 1}/${totalFiles})` : ''
           setOneFile(fileIdx, {phase: 'sending', loaded: f.size, total: f.size, percent: 100})
           if (mounted.current) setSendSummary(t('正在发送到微信{tag}…', 'Sending to WeChat{tag}…', {tag: fileTag}))
-        } else if (mounted.current) {
+        } else if (totalFiles > 0 && mounted.current) {
           setSendSummary(t('正在发送文字…', 'Sending text…'))
         }
         const row = await messagesApi.send(token, part)
@@ -742,7 +776,9 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           setOneFile(fileIdx, {phase: 'done', loaded: f.size, total: f.size, percent: 100})
         }
         current.next++
-        onSent(row)
+        const replaceId = !part.attachmentId ? optimisticTempId : undefined
+        if (replaceId !== undefined) optimisticTempId = undefined
+        onSent(row, replaceId)
       }
       attempt.current = null
       if (optimisticTextSend) {
@@ -762,6 +798,10 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         setPending(false); setBody(''); setFiles([]); setVoice(false); setSelected([]); setAll(false); setInlineMentions([]); setShowMembers(false); setMentionTarget(null); setShowEmoji(false); onClearQuote()
       }
     } catch (e) {
+      if (optimisticTempId !== undefined) {
+        onSendFailed?.(optimisticTempId)
+        optimisticTempId = undefined
+      }
       const text = messageError(e)
       draft.error = text
       onAuthError(e)
@@ -842,7 +882,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         }
         next.push(item)
       }
-      if (next.length !== 1) setVoice(false)
+      if (next.length !== 1 || !isAudioFile(next[0])) setVoice(false)
       return next
     })
     const notes: string[] = []
@@ -872,7 +912,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     ? !(busy || Boolean(draft.inFlight) || (parsedDraftSlash.spec.requiresOnline && !online))
     : !(busy || Boolean(draft.inFlight) || !online || (!pending && !body.trim() && !hasFiles))
 
-  return <div ref={composer} className="relative shrink-0 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 md:px-4 md:pb-4">
+  return <div ref={composer} className="relative shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1.5 md:px-5 md:pb-4">
     <MomentsDialog
       open={momentsOpen}
       onOpenChange={setMomentsOpen}
@@ -905,12 +945,12 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     )}
     {showEmoji && <EmojiPicker onClose={() => {setShowEmoji(false); textarea.current?.focus()}} onPick={text => {insertText(text); setShowEmoji(false)}} />}
     {showSlashMenu && slashOptions && (
-      <div className="absolute bottom-full left-3 z-20 mb-2 flex max-h-72 w-96 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground shadow-xl md:left-4" aria-label={t('快捷指令候选', 'Slash command suggestions')}>
-        <header className="flex items-center justify-between gap-2 border-b border-border/75 px-3 py-2">
+      <div className="absolute bottom-full left-3 z-20 mb-2 flex max-h-72 w-96 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-[10px] border border-border bg-popover text-popover-foreground shadow-sm md:left-5" aria-label={t('快捷指令候选', 'Slash command suggestions')}>
+        <header className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <Terminal className="size-3.5 text-primary" /> {t('快捷指令（无需 Telegram）', 'Slash Commands (No Telegram needed)')}
           </span>
-          <Button variant="ghost" size="icon" className="size-6 rounded-lg" aria-label={t('关闭指令菜单', 'Close command menu')} onClick={() => setSlashDismissed(true)}>
+          <Button variant="ghost" size="icon" className="size-6 rounded-[6px]" aria-label={t('关闭指令菜单', 'Close command menu')} onClick={() => setSlashDismissed(true)}>
             <X className="size-3.5" />
           </Button>
         </header>
@@ -924,7 +964,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               onPointerDown={event => event.preventDefault()}
               onMouseEnter={() => setActiveSlash(index)}
               onClick={() => chooseSlashCommand(cmd)}
-              className={`flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left outline-none transition-colors ${activeSlash === index ? 'bg-primary/15 text-foreground ring-1 ring-primary/25' : 'hover:bg-accent/60'}`}
+              className={`flex w-full items-start justify-between gap-2 rounded-[6px] px-2.5 py-2 text-left outline-none transition-colors ${activeSlash === index ? 'bg-primary/12 text-foreground' : 'hover:bg-accent/70'}`}
             >
               <span className="min-w-0 flex-1">
                 <span className="flex items-center gap-1.5">
@@ -934,22 +974,22 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
                 <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">{slashCommandDescription(cmd)}</span>
               </span>
               {cmd.instant && (
-                <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">{t('直达', 'Instant')}</span>
+                <span className="shrink-0 rounded-[4px] bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">{t('直达', 'Instant')}</span>
               )}
             </button>
           ))}
         </div>
-        <p className="border-t border-border/75 px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter / Tab 确认 · Esc 关闭', '↑ ↓ Select · Enter / Tab Confirm · Esc Close')}</p>
+        <p className="border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter / Tab 确认 · Esc 关闭', '↑ ↓ Select · Enter / Tab Confirm · Esc Close')}</p>
       </div>
     )}
-    {showMembers && <div className="wx-pop-in absolute bottom-full left-3 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground shadow-xl md:left-4" aria-label={t('群成员候选', 'Group member suggestions')}>
-      <header className="flex items-center gap-2 border-b border-border/75 px-3 py-2"><span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{memberQuery ? t('搜索“{q}”', 'Searching "{q}"', {q: memberQuery}) : t('选择要 @ 的成员', 'Select member to mention')}</span><Button variant="ghost" size="icon" className="size-7 rounded-lg" aria-label={t('关闭成员候选', 'Close member list')} onClick={closeMembers}><X className="size-3.5" /></Button></header>
+    {showMembers && <div className="wx-pop-in absolute bottom-full left-3 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-[10px] border border-border bg-popover text-popover-foreground shadow-sm md:left-5" aria-label={t('群成员候选', 'Group member suggestions')}>
+      <header className="flex items-center gap-2 border-b border-border px-3 py-2"><span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{memberQuery ? t('搜索“{q}”', 'Searching "{q}"', {q: memberQuery}) : t('选择要 @ 的成员', 'Select member to mention')}</span><Button variant="ghost" size="icon" className="size-7 rounded-[6px]" aria-label={t('关闭成员候选', 'Close member list')} onClick={closeMembers}><X className="size-3.5" /></Button></header>
       <div id={listId} role="listbox" aria-label={t('群成员', 'Group members')} aria-busy={membersBusy} className="wx-scroll min-h-0 overflow-y-auto overscroll-contain p-1.5">
         {memberOptions.map((member, index) => <button key={member.wxId} id={`${listId}-${index}`} type="button" role="option" aria-selected={activeMember === index}
           onPointerDown={event => event.preventDefault()} onMouseEnter={() => setActiveMember(index)} onClick={() => chooseMember(member)}
-          className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left outline-none transition-colors ${activeMember === index ? 'bg-primary/15 text-foreground ring-1 ring-primary/25' : 'hover:bg-accent/60'}`}>
-          {member.wxId === 'notify@all' ? <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-primary/15 text-primary"><AtSign className="size-4" /></span>
-            : <ContactAvatar token={token} wxId={member.wxId} name={member.displayName || member.name} available={member.hasAvatar} roomId={contact.wxId} className="size-8 rounded-xl" />}
+          className={`flex w-full items-center gap-2.5 rounded-[6px] px-2.5 py-1.5 text-left outline-none transition-colors ${activeMember === index ? 'bg-primary/12 text-foreground' : 'hover:bg-accent/70'}`}>
+          {member.wxId === 'notify@all' ? <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary/12 text-primary"><AtSign className="size-3.5" /></span>
+            : <ContactAvatar token={token} wxId={member.wxId} name={member.displayName || member.name} available={member.hasAvatar} roomId={contact.wxId} className="size-7 rounded-full" />}
           <span className="min-w-0"><span className="block truncate text-sm">{member.wxId === 'notify@all' ? t('所有人', 'Everyone') : (member.displayName || member.name || member.wxId)}</span><span className="block truncate text-[11px] text-muted-foreground">{member.wxId === 'notify@all' ? t('提醒群内所有成员', 'Notify all group members') : member.wxId}</span></span>
         </button>)}
         {membersBusy && <div role="status" className="flex items-center gap-2 px-3 py-3 text-xs text-muted-foreground"><Spinner />{t('搜索成员中…', 'Searching members…')}</div>}
@@ -957,62 +997,26 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         {!membersBusy && !memberError && !memberOptions.length && <span className="block p-3 text-sm text-muted-foreground">{t('未找到群成员。', 'No group members found.')}</span>}
         {hasMoreMembers && <Button variant="ghost" size="sm" disabled={membersBusy} onPointerDown={event => event.preventDefault()} onClick={moreMembers}>{t('更多成员', 'Load more')}</Button>}
       </div>
-      <p className="border-t border-border/75 px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter 确认 · Esc 关闭', '↑ ↓ Select · Enter Confirm · Esc Close')}</p>
+      <p className="border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter 确认 · Esc 关闭', '↑ ↓ Select · Enter Confirm · Esc Close')}</p>
     </div>}
 
-    {/* Floating rounded-2xl composer dock per docs/webui-design-spec.md */}
-    <div className="wx-composer-dock flex flex-col gap-2 rounded-2xl border border-border/80 bg-card/90 px-3 py-2.5 shadow-xs backdrop-blur-sm md:px-4 md:py-3">
+    {/* True ONCE Campfire signature bottom pill-capsule composer */}
+    <div className="flex w-full flex-col gap-2">
       {!online && <Alert><AlertDescription>{offlineReason || t('微信未连接，暂时无法发送。', 'WeChat is offline. Unable to send right now.')}</AlertDescription></Alert>}
 
-      {/* Top lightweight toolbar + closable quote preview */}
-      <div className="flex flex-wrap items-center gap-1">
-        <input ref={input} type="file" multiple className="hidden" aria-label={t('选择附件', 'Choose attachments')} onChange={e => {if (e.target.files?.length) addFiles(e.target.files); e.target.value = ''}} />
-        <Button variant="ghost" size="icon" className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground" aria-label={t('微信表情', 'WeChat emoji')} title={t('微信表情', 'WeChat emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}><Smile className="size-[18px]" /></Button>
-        <Button variant="ghost" size="icon" className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}><Paperclip className="size-[18px]" /></Button>
-        {contact.kind === 'group' && (
-          <Button variant="ghost" size="icon" className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground" aria-label={t('提及群成员', 'Mention group member')} title={t('@ 群成员', '@ Mention')} disabled={locked || !online || Boolean(quote) || hasFiles} onClick={() => {setShowEmoji(false); insertText('@')}}><AtSign className="size-[18px]" /></Button>
-        )}
-        <Button
-          variant="ghost"
-          size="icon"
-          className="size-8 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground"
-          aria-label={t('快捷指令', 'Slash commands')}
-          title={t('快捷指令（输入 / 也可呼出）', 'Slash commands (or type /)')}
-          disabled={locked || Boolean(quote) || hasFiles}
-          onClick={() => {
-            setShowEmoji(false); closeMembers()
-            setBody('/'); setInlineMentions([]); setSlashDismissed(false); setActiveSlash(0)
-            requestAnimationFrame(() => {textarea.current?.focus(); textarea.current?.setSelectionRange(1, 1)})
-          }}
-        >
-          <Terminal className="size-[17px]" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-8 gap-1 rounded-xl px-2 text-xs text-muted-foreground hover:bg-primary/12 hover:text-primary"
-          aria-label={t('AI 回复建议', 'AI reply suggestions')}
-          title={t('根据当前聊天记录生成 AI 回复建议（等同 /ai）', 'Generate AI reply suggestions from chat history (/ai)')}
-          disabled={locked}
-          onClick={() => {setShowEmoji(false); closeMembers(); void runAiReply('', undefined)}}
-        >
-          <Sparkles className="size-3.5" />
-          <span className="hidden sm:inline">AI</span>
-        </Button>
-        {quote && (
-          <div className="wx-pop-in ml-1 flex min-w-0 max-w-full flex-1 items-center justify-between gap-2 rounded-xl border border-border/70 bg-background/45 py-1 pl-2.5 pr-1 text-xs text-muted-foreground">
-            <span className="min-w-0 truncate border-l-2 border-primary/60 pl-2">
-              <span className="font-medium text-foreground/85">{quote.senderDisplayName || quote.senderName || t('引用', 'Quote')}{t('：', ': ')}</span>
-              {quote.body || `[${quote.type}]`}
-            </span>
-            <Button variant="ghost" size="icon" className="size-6 shrink-0 rounded-lg hover:bg-accent" aria-label={t('取消引用', 'Clear quote')} disabled={locked} onClick={onClearQuote}><X className="size-3.5" /></Button>
-          </div>
-        )}
-      </div>
+      {quote && (
+        <div className="wx-pop-in flex min-w-0 max-w-full items-center justify-between gap-2 rounded-[10px] border border-border bg-[var(--cf-message-bg)] py-1.5 pl-3 pr-1.5 text-xs text-muted-foreground">
+          <span className="min-w-0 truncate border-l-2 border-primary/60 pl-2">
+            <span className="font-medium text-foreground/85">{quote.senderDisplayName || quote.senderName || t('引用', 'Quote')}{t('：', ': ')}</span>
+            {quote.body || `[${quote.type}]`}
+          </span>
+          <Button variant="ghost" size="icon" className="size-6 shrink-0 rounded-full hover:bg-background" aria-label={t('取消引用', 'Clear quote')} disabled={locked} onClick={onClearQuote}><X className="size-3.5" /></Button>
+        </div>
+      )}
 
       {(all || selected.length > 0) && <div className="flex flex-wrap gap-1.5">
-        {all ? <Button size="sm" variant="secondary" className="h-6 rounded-lg px-2 text-xs" disabled={locked} onClick={() => setAll(false)}>{t('@所有人', '@Everyone')} <X className="size-3" /></Button>
-          : selected.map(member => <Button key={member.wxId} size="sm" variant="secondary" className="h-6 rounded-lg px-2 text-xs" disabled={locked} onClick={() => setSelected(rows => rows.filter(row => row.wxId !== member.wxId))}>@{member.displayName || member.name} <X className="size-3" /></Button>)}
+        {all ? <Button size="sm" variant="secondary" className="h-6 rounded-full px-2.5 text-xs" disabled={locked} onClick={() => setAll(false)}>{t('@所有人', '@Everyone')} <X className="size-3" /></Button>
+          : selected.map(member => <Button key={member.wxId} size="sm" variant="secondary" className="h-6 rounded-full px-2.5 text-xs" disabled={locked} onClick={() => setSelected(rows => rows.filter(row => row.wxId !== member.wxId))}>@{member.displayName || member.name} <X className="size-3" /></Button>)}
       </div>}
       {hasFiles && <div className="flex flex-col gap-2">
         <div className="flex max-h-48 flex-col gap-1.5 overflow-y-auto pr-0.5">
@@ -1043,31 +1047,33 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
                   {st?.phase === 'done' ? (
                     <span className="inline-flex size-8 items-center justify-center text-success" aria-label={t('已发送', 'Sent')}><CheckCircle2 className="size-4" /></span>
                   ) : (
-                    <Button variant="ghost" size="icon" aria-label={t('移除附件 {name}', 'Remove {name}', {name: item.name})} disabled={locked} onClick={() => {setFileProgress({}); setFiles(prev => {const next = prev.filter((_, i) => i !== idx); if (next.length !== 1) setVoice(false); return next})}}><X /></Button>
+                    <Button variant="ghost" size="icon" aria-label={t('移除附件 {name}', 'Remove {name}', {name: item.name})} disabled={locked} onClick={() => {setFileProgress({}); setFiles(prev => {const next = prev.filter((_, i) => i !== idx); if (next.length !== 1 || !isAudioFile(next[0])) setVoice(false); return next})}}><X /></Button>
                   )}
                 </AttachmentActions>
               </Attachment>
             )
           })}
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          {files.length === 1 ? (
-            <Field orientation="horizontal"><Switch id="send-as-voice" checked={voice} disabled={locked} onCheckedChange={setVoice} /><FieldLabel htmlFor="send-as-voice">{t('作为语音发送', 'Send as voice')}</FieldLabel></Field>
-          ) : (
-            <span className="text-xs text-muted-foreground">{t('已选择 {n} 个附件（最多 {max} 个）', '{n} attachments selected (max {max})', {n: files.length, max: MAX_FILES_PER_BATCH})}</span>
-          )}
-          {files.length > 1 && (
-            <Button variant="ghost" size="sm" className="h-7 rounded-lg px-2 text-xs text-muted-foreground hover:text-foreground" disabled={locked} onClick={() => {setFileProgress({}); setFiles([]); setVoice(false)}}>
-              {t('清空附件', 'Clear all')}
-            </Button>
-          )}
-        </div>
+        {(files.length > 1 || (files.length === 1 && isAudioFile(files[0]))) && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {files.length === 1 && isAudioFile(files[0]) ? (
+              <Field orientation="horizontal"><Switch id="send-as-voice" checked={voice} disabled={locked} onCheckedChange={setVoice} /><FieldLabel htmlFor="send-as-voice">{t('作为语音发送', 'Send as voice')}</FieldLabel></Field>
+            ) : (
+              <span className="text-xs text-muted-foreground">{t('已选择 {n} 个附件（最多 {max} 个）', '{n} attachments selected (max {max})', {n: files.length, max: MAX_FILES_PER_BATCH})}</span>
+            )}
+            {files.length > 1 && (
+              <Button variant="ghost" size="sm" className="h-7 rounded-[6px] px-2 text-xs text-muted-foreground hover:text-foreground" disabled={locked} onClick={() => {setFileProgress({}); setFiles([]); setVoice(false)}}>
+                {t('清空附件', 'Clear all')}
+              </Button>
+            )}
+          </div>
+        )}
       </div>}
       {error && <Alert variant="destructive"><AlertDescription>{error}{pending && t(' 重试会使用同一请求，不会重新提交已受理的部分。', ' Retrying reuses the same request ID and will not duplicate accepted parts.')}</AlertDescription></Alert>}
-      {pending && <Button variant="outline" size="sm" className="self-start rounded-xl" disabled={busy} onClick={() => {if (window.confirm(t('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？', 'Some parts may already be sent. Abandoning and resending may cause duplicates. Abandon anyway?'))) {attempt.current = null; draft.attempt = null; setFileProgress({}); setPending(false); setError('')}}}>{t('放弃重试', 'Abandon Retry')}</Button>}
+      {pending && <Button variant="outline" size="sm" className="self-start rounded-[6px]" disabled={busy} onClick={() => {if (window.confirm(t('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？', 'Some parts may already be sent. Abandoning and resending may cause duplicates. Abandon anyway?'))) {attempt.current = null; draft.attempt = null; setFileProgress({}); setPending(false); setError('')}}}>{t('放弃重试', 'Abandon Retry')}</Button>}
 
       {parsedDraftSlash && !showSlashMenu && (
-        <div className="wx-pop-in flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/8 px-2.5 py-1 text-[11px] text-muted-foreground">
+        <div className="wx-pop-in flex items-center justify-between gap-2 rounded-[6px] border border-primary/25 bg-primary/8 px-2.5 py-1 text-[11px] text-muted-foreground">
           <span className="min-w-0 truncate">
             <code className="mr-1.5 font-semibold text-primary">/{parsedDraftSlash.spec.name}</code>
             <span>{slashCommandSyntax(parsedDraftSlash.spec)}</span>
@@ -1075,98 +1081,147 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           <span className="shrink-0 text-[10px] text-primary">{t('按 Enter 执行指令', 'Press Enter to run')}</span>
         </div>
       )}
-      <FieldGroup className="min-w-0 gap-1"><Field>
-        <FieldLabel htmlFor="message-body" className="sr-only">{t('消息内容', 'Message body')}</FieldLabel>
-        <MessageEditor ref={textarea} value={body} disabled={pending || !online || (busy && hasFiles)} group={contact.kind === 'group'} expanded={showMembers}
-          controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
-          onChange={changeBody}
-          onSelect={updateMentionQuery}
-          onCompositionStart={() => {composing.current = true; setShowMembers(false)}}
-          onCompositionEnd={() => {composing.current = false}}
-          onPaste={e => {if (e.clipboardData.files.length && !locked) {e.preventDefault(); addFiles(e.clipboardData.files)}}}
-          onKeyDown={e => {
-            if (e.nativeEvent.isComposing || composing.current || e.keyCode === 229) return
-            if (showSlashMenu && slashOptions) {
-              if (e.key === 'Escape') {e.preventDefault(); setSlashDismissed(true); return}
-              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                e.preventDefault()
-                setActiveSlash(value => (value + (e.key === 'ArrowDown' ? 1 : slashOptions.length - 1)) % slashOptions.length)
-                return
-              }
-              if (e.key === 'Tab') {
-                e.preventDefault()
-                const picked = slashOptions[activeSlash] || slashOptions[0]
-                if (picked) chooseSlashCommand(picked)
-                return
-              }
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault()
-                const exact = parseSlashCommand(body)
-                if (exact) {
-                  textarea.current?.clear()
-                  setBody(''); setInlineMentions([]); setSlashDismissed(true)
-                  void executeSlashCommand(exact)
-                } else {
-                  const picked = slashOptions[activeSlash] || slashOptions[0]
-                  if (picked) chooseSlashCommand(picked)
-                }
-                return
-              }
-            }
-            if (showMembers) {
-              if (e.key === 'Escape') {e.preventDefault(); closeMembers(); return}
-              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {e.preventDefault(); setActiveMember(value => memberOptions.length ? (value + (e.key === 'ArrowDown' ? 1 : memberOptions.length - 1)) % memberOptions.length : 0); return}
-              if (e.key === 'Enter' || e.key === 'Tab') {
-                if (e.key === 'Tab' && !memberOptions[activeMember]) {closeMembers(); return}
-                e.preventDefault(); if (memberOptions[activeMember]) chooseMember(memberOptions[activeMember]); return
-              }
-            }
-            if (e.key === 'Escape' && showEmoji) {e.preventDefault(); setShowEmoji(false); return}
-            if (e.key === 'Enter') {
-              if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
-                e.preventDefault()
-                insertText('\n')
-                return
-              }
-              e.preventDefault()
-              void submit()
-            }
-          }} />
-      </Field></FieldGroup>
-
-      {/* Bottom row: hint + rounded-xl send button */}
-      <div className="flex items-center justify-between gap-2 pt-0.5">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+      {((busy && sendSummary) || body.length > 3600) && (
+        <div className="flex items-center justify-between gap-2 px-1">
           {busy && sendSummary ? (
             <span role="status" className="inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
               <Spinner className="size-3 shrink-0" />
               <span className="truncate">{sendSummary}</span>
             </span>
-          ) : (
-            <span className="hidden text-[11px] text-muted-foreground md:inline">{t('Enter 发送 · 输入 / 呼出指令 · 支持拖拽或粘贴文件', 'Enter to send · Type / for commands · Drag or paste files')}</span>
-          )}
+          ) : <span />}
           {body.length > 3600 && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{body.length}/4000</span>}
         </div>
-        <Button
-          size="sm"
-          variant={canSend ? 'default' : 'secondary'}
-          className="h-8 shrink-0 rounded-xl px-4 text-xs font-medium transition-[transform,background-color,color,box-shadow] duration-150 active:scale-95"
-          aria-label={parsedDraftSlash ? t('执行 {cmd}', 'Run {cmd}', {cmd: parsedDraftSlash.rawName}) : pending ? t('重试请求', 'Retry send') : t('发送', 'Send')}
-          disabled={!canSend}
-          onClick={submit}
-        >
-          {busy ? <Spinner className="size-3.5" /> : parsedDraftSlash ? (
-            <span className="inline-flex items-center gap-1.5">
-              {parsedDraftSlash.spec.name === 'ai' ? <Sparkles className="size-3.5" /> : <Terminal className="size-3.5" />}
-              <span className="hidden md:inline">{t('执行', 'Run')}</span>
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5">
-              <Send className="size-3.5" />
-              <span className="hidden md:inline">{pending ? t('重试', 'Retry') : t('发送', 'Send')}</span>
-            </span>
-          )}
-        </Button>
+      )}
+
+      <input ref={input} type="file" multiple className="hidden" aria-label={t('选择附件', 'Choose attachments')} onChange={e => {if (e.target.files?.length) addFiles(e.target.files); e.target.value = ''}} />
+
+      <div className="flex items-end gap-2">
+        {onToggleSearch && (
+          <button
+            type="button"
+            onClick={onToggleSearch}
+            aria-label={t('展开消息搜索', 'Search messages')}
+            title={t('搜索此会话消息', 'Search messages in this chat')}
+            className="flex size-10 shrink-0 items-center justify-center rounded-full border border-border bg-background text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <Search className="size-4" />
+          </button>
+        )}
+
+        <div className="flex min-h-[42px] min-w-0 flex-1 items-end gap-1 rounded-[22px] border border-foreground/20 bg-background py-1 pl-1.5 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
+          <Button variant="ghost" size="icon" className="size-8 shrink-0 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'WeChat emoji')} title={t('微信表情', 'WeChat emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
+            <Smile className="size-[18px]" />
+          </Button>
+
+          <FieldGroup className="min-w-0 flex-1 gap-0"><Field>
+            <FieldLabel htmlFor="message-body" className="sr-only">{t('消息内容', 'Message body')}</FieldLabel>
+            <MessageEditor ref={textarea} value={body} disabled={pending || !online || (busy && hasFiles)} group={contact.kind === 'group'} expanded={showMembers}
+              controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
+              onChange={changeBody}
+              onSelect={updateMentionQuery}
+              onCompositionStart={() => {composing.current = true; setShowMembers(false)}}
+              onCompositionEnd={() => {composing.current = false}}
+              onPaste={e => {if (e.clipboardData.files.length && !locked) {e.preventDefault(); addFiles(e.clipboardData.files)}}}
+              onKeyDown={e => {
+                if (e.nativeEvent.isComposing || composing.current || e.keyCode === 229) return
+                if (showSlashMenu && slashOptions) {
+                  if (e.key === 'Escape') {e.preventDefault(); setSlashDismissed(true); return}
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault()
+                    setActiveSlash(value => (value + (e.key === 'ArrowDown' ? 1 : slashOptions.length - 1)) % slashOptions.length)
+                    return
+                  }
+                  if (e.key === 'Tab') {
+                    e.preventDefault()
+                    const picked = slashOptions[activeSlash] || slashOptions[0]
+                    if (picked) chooseSlashCommand(picked)
+                    return
+                  }
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    const exact = parseSlashCommand(body)
+                    if (exact) {
+                      textarea.current?.clear()
+                      setBody(''); setInlineMentions([]); setSlashDismissed(true)
+                      void executeSlashCommand(exact)
+                    } else {
+                      const picked = slashOptions[activeSlash] || slashOptions[0]
+                      if (picked) chooseSlashCommand(picked)
+                    }
+                    return
+                  }
+                }
+                if (showMembers) {
+                  if (e.key === 'Escape') {e.preventDefault(); closeMembers(); return}
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {e.preventDefault(); setActiveMember(value => memberOptions.length ? (value + (e.key === 'ArrowDown' ? 1 : memberOptions.length - 1)) % memberOptions.length : 0); return}
+                  if (e.key === 'Enter' || e.key === 'Tab') {
+                    if (e.key === 'Tab' && !memberOptions[activeMember]) {closeMembers(); return}
+                    e.preventDefault(); if (memberOptions[activeMember]) chooseMember(memberOptions[activeMember]); return
+                  }
+                }
+                if (e.key === 'Escape' && showEmoji) {e.preventDefault(); setShowEmoji(false); return}
+                if (e.key === 'Enter') {
+                  if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
+                    e.preventDefault()
+                    insertText('\n')
+                    return
+                  }
+                  e.preventDefault()
+                  void submit()
+                }
+              }} />
+          </Field></FieldGroup>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            <Button variant="ghost" size="icon" className="size-8 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}>
+              <Paperclip className="size-[17px]" />
+            </Button>
+            {contact.kind === 'group' && (
+              <Button variant="ghost" size="icon" className="hidden size-8 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground sm:inline-flex" aria-label={t('提及群成员', 'Mention group member')} title={t('@ 群成员', '@ Mention')} disabled={locked || !online || Boolean(quote) || hasFiles} onClick={() => {setShowEmoji(false); insertText('@')}}>
+                <AtSign className="size-[17px]" />
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="icon"
+              className="hidden size-8 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground sm:inline-flex"
+              aria-label={t('快捷指令', 'Slash commands')}
+              title={t('快捷指令（输入 / 也可呼出）', 'Slash commands (or type /)')}
+              disabled={locked || Boolean(quote) || hasFiles}
+              onClick={() => {
+                setShowEmoji(false); closeMembers()
+                setBody('/'); setInlineMentions([]); setSlashDismissed(false); setActiveSlash(0)
+                requestAnimationFrame(() => {textarea.current?.focus(); textarea.current?.setSelectionRange(1, 1)})
+              }}
+            >
+              <Terminal className="size-[16px]" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="size-8 rounded-full text-muted-foreground hover:bg-muted hover:text-primary"
+              aria-label={t('AI 回复建议', 'AI reply suggestions')}
+              title={t('根据当前聊天记录生成 AI 回复建议（等同 /ai）', 'Generate AI reply suggestions from chat history (/ai)')}
+              disabled={locked}
+              onClick={() => {setShowEmoji(false); closeMembers(); void runAiReply('', undefined)}}
+            >
+              <Sparkles className="size-[16px]" />
+            </Button>
+            <button
+              type="button"
+              className="ml-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-all duration-150 hover:opacity-85 active:scale-95 disabled:opacity-25"
+              aria-label={parsedDraftSlash ? t('执行 {cmd}', 'Run {cmd}', {cmd: parsedDraftSlash.rawName}) : pending ? t('重试请求', 'Retry send') : t('发送', 'Send')}
+              disabled={!canSend}
+              onClick={submit}
+            >
+              {busy ? <Spinner className="size-3.5" /> : parsedDraftSlash ? (
+                parsedDraftSlash.spec.name === 'ai' ? <Sparkles className="size-4" /> : <Terminal className="size-4" />
+              ) : (
+                <ArrowUp className="size-4 stroke-[2.5]" />
+              )}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   </div>

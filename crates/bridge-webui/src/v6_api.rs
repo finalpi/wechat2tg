@@ -140,6 +140,11 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         .route("/media/{id}", get(handle_media_by_id))
         .route("/media/{id}/thumbnail", get(handle_media_thumbnail))
         .route("/moments", get(handle_moments_list))
+        .route("/moments/saved", get(handle_moments_saved))
+        .route(
+            "/moments/photo/{wxid}/{post_id}/{index}",
+            get(handle_moments_photo),
+        )
         .route("/moments/comment", post(handle_moments_comment))
         .route("/ai/status", get(handle_ai_status))
         .route(
