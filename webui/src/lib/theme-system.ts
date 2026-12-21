@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useRef, useState} from 'react'
 import {
-  runCircularThemeTransition,
+  runThemeTransition,
   type ResolvedTheme,
   type ThemePreference,
   type ThemeTransitionTrigger,
@@ -162,7 +162,7 @@ export function useThemeSystem(persist = true): ThemeSystem {
       setPreferenceState(next)
       return
     }
-    runCircularThemeTransition({
+    runThemeTransition({
       currentTheme: current,
       nextTheme: resolvedNext,
       trigger,
@@ -182,7 +182,7 @@ export function useThemeSystem(persist = true): ThemeSystem {
   const toggleTheme = useCallback((trigger?: ThemeTransitionTrigger) => {
     const current = themeRef.current
     const next: ThemeMode = current === 'dark' ? 'light' : 'dark'
-    runCircularThemeTransition({
+    runThemeTransition({
       currentTheme: current,
       nextTheme: next,
       trigger,

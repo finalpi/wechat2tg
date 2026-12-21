@@ -43,7 +43,7 @@ export interface ThemeToggleProps
 }
 
 /**
- * Reusable circular-ripple theme toggle button with synchronized 300ms
+ * Reusable 30° diagonal-blinds theme toggle button with synchronized 300ms
  * Sun/Moon rotate + scale micro-interaction.
  */
 export function ThemeToggle({
