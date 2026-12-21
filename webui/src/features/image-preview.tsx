@@ -7,14 +7,15 @@ import {fitPreviewDimensions, type MediaDimensions} from '@/lib/scroll-anchor'
 import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 
-export function ImagePreview({url, name, emoji = false, intrinsicSize, onError}: {
-  url: string; name: string; emoji?: boolean; intrinsicSize?: MediaDimensions | null; onError?: () => void
+export function ImagePreview({url, name, emoji = false, intrinsicSize, animateReveal = false, onError}: {
+  url: string; name: string; emoji?: boolean; intrinsicSize?: MediaDimensions | null; animateReveal?: boolean; onError?: () => void
 }) {
   const {t} = useI18n()
   const [open, setOpen] = useState(false)
   const [zoom, setZoom] = useState(1)
   const [rotation, setRotation] = useState(0)
   const [pan, setPan] = useState({x: 0, y: 0})
+  const [dragging, setDragging] = useState(false)
   const [size, setSize] = useState(() => intrinsicSize && intrinsicSize.width > 0 && intrinsicSize.height > 0 ? intrinsicSize : {width: 1, height: 1})
   const fitted = intrinsicSize ? fitPreviewDimensions(intrinsicSize.width, intrinsicSize.height, emoji) : null
   const [viewport, setViewport] = useState({width: 1, height: 1})
@@ -40,7 +41,7 @@ export function ImagePreview({url, name, emoji = false, intrinsicSize, onError}:
   const reset = () => {setZoom(1); setRotation(0); setPan({x: 0, y: 0})}
   return <Dialog open={open} onOpenChange={value => {setOpen(value); if (value) reset()}}>
     <DialogTrigger asChild>
-      <button type="button" className={cn('block w-fit max-w-full cursor-zoom-in overflow-hidden rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', !emoji && 'ring-1 ring-border/70')} aria-label={t('预览 {name}', 'Preview {name}', {name})}>
+      <button type="button" className={cn('group/img block w-fit max-w-full cursor-zoom-in overflow-hidden rounded-xl transition-[transform,box-shadow] duration-200 ease-out hover:shadow-md active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', !emoji && 'ring-1 ring-border/70', animateReveal && 'wx-media-reveal')} aria-label={t('预览 {name}', 'Preview {name}', {name})}>
         <img
           src={url}
           alt={name}
@@ -50,7 +51,7 @@ export function ImagePreview({url, name, emoji = false, intrinsicSize, onError}:
           style={intrinsicSize && intrinsicSize.width > 0 && intrinsicSize.height > 0 ? {aspectRatio: `${intrinsicSize.width} / ${intrinsicSize.height}`} : undefined}
           onError={onError}
           onLoad={event => setSize({width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight})}
-          className={cn('block h-auto max-h-80 max-w-full object-contain', emoji ? 'max-h-40 max-w-40' : 'max-w-[min(100%,24rem)]')}
+          className={cn('block h-auto max-h-80 max-w-full object-contain transition-transform duration-200 ease-out group-hover/img:scale-[1.015]', emoji ? 'max-h-40 max-w-40' : 'max-w-[min(100%,24rem)]')}
         />
       </button>
     </DialogTrigger>
@@ -66,14 +67,15 @@ export function ImagePreview({url, name, emoji = false, intrinsicSize, onError}:
         onPointerDown={event => {
           if (!canPan || event.button !== 0) return
           drag.current = {x: event.clientX, y: event.clientY, left: pan.x, top: pan.y}
+          setDragging(true)
           event.currentTarget.setPointerCapture(event.pointerId)
         }} onPointerMove={event => {
           if (!drag.current) return
           setPan(clampImagePan(drag.current.left + event.clientX - drag.current.x, drag.current.top + event.clientY - drag.current.y,
             layout.boundsWidth, layout.boundsHeight, viewport.width, viewport.height))
-        }} onPointerUp={() => {drag.current = null}} onPointerCancel={() => {drag.current = null}}>
+        }} onPointerUp={() => {drag.current = null; setDragging(false)}} onPointerCancel={() => {drag.current = null; setDragging(false)}}>
         <div className="pointer-events-none absolute inset-0">
-          <img src={url} alt={name} draggable={false} className="absolute left-1/2 top-1/2 max-w-none select-none object-contain"
+          <img src={url} alt={name} draggable={false} className={cn('absolute left-1/2 top-1/2 max-w-none select-none object-contain', !dragging && 'transition-[transform,width,height] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]')}
             style={{width: layout.width, height: layout.height, transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px)) rotate(${rotation}deg)`}} />
         </div>
       </div>

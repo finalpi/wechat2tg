@@ -17,6 +17,7 @@ export function ChatMessageCard({
   showAuthor = true,
   first = true,
   last = true,
+  animate,
   children,
   quote,
   aside,
@@ -30,6 +31,7 @@ export function ChatMessageCard({
   showAuthor?: boolean
   first?: boolean
   last?: boolean
+  animate?: 'sent' | 'received'
   children: ReactNode
   quote?: ReactNode
   aside?: ReactNode
@@ -42,6 +44,7 @@ export function ChatMessageCard({
       data-frameless={frameless ? 'true' : undefined}
       data-group-first={first}
       data-group-last={last}
+      data-animate={animate}
     >
       <MessageContent className="gap-0">
         {!publication && !outgoing && showAuthor && (

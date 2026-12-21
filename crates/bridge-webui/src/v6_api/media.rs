@@ -749,13 +749,32 @@ pub(super) async fn handle_media_thumbnail(
     }
     match tokio::fs::read(&thumb_path).await {
         Ok(bytes) if !bytes.is_empty() => {
+            let etag = format!("\"thumb-{id}-{}\"", bytes.len());
+            if headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == etag || v.split(',').any(|part| part.trim() == etag))
+            {
+                let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=86400, immutable"),
+                );
+                if let Ok(v) = HeaderValue::from_str(&etag) {
+                    resp.headers_mut().insert(header::ETAG, v);
+                }
+                return resp;
+            }
             let mut resp = bytes.into_response();
             resp.headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
             resp.headers_mut().insert(
                 header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-store"),
+                HeaderValue::from_static("private, max-age=86400, immutable"),
             );
+            if let Ok(v) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(header::ETAG, v);
+            }
             resp
         }
         _ => (

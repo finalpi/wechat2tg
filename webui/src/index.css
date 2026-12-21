@@ -291,13 +291,19 @@
   .message-actions-content {
     @apply hidden min-w-0 max-w-full items-center gap-0.5;
   }
+  .message-actions-content button {
+    transition: transform 130ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease, color 140ms ease;
+  }
+  .message-actions-content button:active {
+    transform: scale(0.9);
+  }
   .message-actions[data-open="true"] .message-actions-content {
     @apply flex;
   }
 
   .wx-hover-time {
     opacity: 0;
-    transition: opacity 120ms ease;
+    transition: opacity 140ms ease;
   }
   [data-slot="message"]:hover .wx-hover-time,
   [data-slot="message"]:focus-within .wx-hover-time {
@@ -311,13 +317,138 @@
     .message-actions-content {
       display: flex;
       opacity: 0;
+      transform: translate3d(-4px, 0, 0) scale(0.96);
       pointer-events: none;
-      transition: opacity 120ms ease;
+      transition: opacity 150ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    [data-slot="message"][data-align="end"] .message-actions-content {
+      transform: translate3d(4px, 0, 0) scale(0.96);
     }
     [data-slot="message"]:hover .message-actions-content,
     [data-slot="message"]:focus-within .message-actions-content {
       opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
       pointer-events: auto;
+    }
+  }
+
+  /* Chat pane micro-interactions & animations */
+  @keyframes wx-msg-in-sent {
+    from {
+      opacity: 0;
+      transform: translate3d(12px, 6px, 0) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+  @keyframes wx-msg-in-received {
+    from {
+      opacity: 0;
+      transform: translate3d(-12px, 6px, 0) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+  @keyframes wx-chat-enter {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 4px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+  @keyframes wx-pop-in {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 6px, 0) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+  @keyframes wx-media-reveal {
+    from {
+      opacity: 0;
+      transform: scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+  @keyframes wx-media-shimmer-sweep {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(100%);
+    }
+  }
+
+  [data-slot="message"][data-animate="sent"] {
+    transform-origin: right bottom;
+    animation: wx-msg-in-sent 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  [data-slot="message"][data-animate="received"] {
+    transform-origin: left bottom;
+    animation: wx-msg-in-received 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-chat-enter {
+    animation: wx-chat-enter 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-pop-in {
+    animation: wx-pop-in 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-media-reveal {
+    animation: wx-media-reveal 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wx-media-shimmer {
+    position: relative;
+    isolation: isolate;
+  }
+  .wx-media-shimmer::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background: linear-gradient(
+      110deg,
+      transparent 20%,
+      color-mix(in oklch, var(--foreground) 6%, transparent) 50%,
+      transparent 80%
+    );
+    animation: wx-media-shimmer-sweep 1.4s ease-in-out infinite;
+  }
+  .wx-media-shimmer > * {
+    position: relative;
+    z-index: 1;
+  }
+  .wx-composer-dock {
+    transition: border-color 180ms ease, box-shadow 200ms ease, background-color 180ms ease;
+  }
+  .wx-composer-dock:focus-within {
+    border-color: color-mix(in oklch, var(--primary) 42%, var(--border));
+    box-shadow: 0 0 0 3px color-mix(in oklch, var(--primary) 12%, transparent);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    [data-slot="message"][data-animate],
+    .wx-chat-enter,
+    .wx-pop-in,
+    .wx-media-reveal,
+    .wx-media-shimmer::after {
+      animation: none !important;
+    }
+    .message-actions-content {
+      transform: none !important;
     }
   }
 

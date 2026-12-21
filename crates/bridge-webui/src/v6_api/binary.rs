@@ -73,6 +73,25 @@ pub(super) async fn file_response(
         .as_ref()
         .and_then(|v| v["name"].as_str())
         .unwrap_or("attachment.bin");
+    let etag = format!("\"{id}-{len}\"");
+    let has_range = headers.contains_key(header::RANGE);
+    if !has_range
+        && headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == etag || v.split(',').any(|part| part.trim() == etag))
+    {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        let h = resp.headers_mut();
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=86400, immutable"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, v);
+        }
+        return resp;
+    }
     let (mime, _) = detect_mime_and_ext(&head, Some(title));
     let (status, start, count) = if let Some(raw) = headers.get(header::RANGE) {
         let Some((start, end)) = raw.to_str().ok().and_then(|v| range(v, len)) else {
@@ -95,8 +114,11 @@ pub(super) async fn file_response(
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store"),
+        HeaderValue::from_static("private, max-age=86400, immutable"),
     );
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, v);
+    }
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(count));
     headers.insert(

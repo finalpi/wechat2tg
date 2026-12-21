@@ -10,6 +10,7 @@ import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue} from '@/components/ui/select'
 import {Spinner} from '@/components/ui/spinner'
 import {api, request, ApiError, type ConfigSnapshot, type Field} from '@/lib/api'
+import {clearMediaCache} from '@/lib/media-cache'
 import {cn} from '@/lib/utils'
 import {McpPanel} from '@/features/mcp-panel'
 import {AccountConnectCard} from '@/features/account-connect-dialog'
@@ -573,6 +574,7 @@ export default function App() {
   },[token,clearSession])
 
   const logout = useCallback(() => {
+    clearMediaCache()
     if (launch.isMiniApp) {
       setMiniBlocked(true)
       if (token) void request('/api/auth/logout', token, {method: 'POST', body: '{}'}).catch(() => undefined)

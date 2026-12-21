@@ -277,8 +277,20 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
     setRows(liveRows.current)
   }, [])
 
-  const applyPage = useCallback((page: MessageUpdates, replace: boolean, baseline: ChatMessage[]) => {
+  const knownRowIds = useRef(new Set<number>())
+  const animatedRowIds = useRef(new Set<number>())
+  const historyHydrated = useRef(false)
+
+  const applyPage = useCallback((page: MessageUpdates, replace: boolean, baseline: ChatMessage[], animateNew = false) => {
     clockOffset.current = page.serverTime * 1000 - Date.now()
+    if (animateNew && historyHydrated.current) {
+      page.messages.forEach(row => {
+        if (!knownRowIds.current.has(row.id)) {
+          animatedRowIds.current.add(row.id)
+        }
+      })
+    }
+    page.messages.forEach(row => knownRowIds.current.add(row.id))
     // A GET started before a send/action must not roll its result back.
     const snapshot = new Map(baseline.map(row => [row.id, row]))
     updateRows(current => {
@@ -293,6 +305,9 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
     requests.current = controller
     const currentGeneration = ++generation.current
     contextGeneration.current++
+    knownRowIds.current.clear()
+    animatedRowIds.current.clear()
+    historyHydrated.current = false
     updateRows(() => [])
     setLoading(true); setError(''); setLocated(false); setLocation(null); setBefore(0); setHasMore(false); setMoreBusy(false)
     locating.current = false; locatePending.current = false
@@ -312,7 +327,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
         const page = await messagesApi.history(token, contact.wxId, query, 0, controller.signal)
         if (!valid(context)) return
         initial = false
-        applyPage(page, true, baseline); setBefore(page.before); setHasMore(page.hasMore); setLoading(false); setError('')
+        applyPage(page, true, baseline, false); historyHydrated.current = true; setBefore(page.before); setHasMore(page.hasMore); setLoading(false); setError('')
         return
       }
       let update: MessageUpdates = {messages: [], serverTime: (Date.now() + clockOffset.current) / 1000}
@@ -334,7 +349,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
         update = {messages: mergeMessages(update.messages, visible), serverTime: page.serverTime}
       }
       if (valid(context)) {
-        applyPage({...update, messages: update.messages.filter(row => !removed.has(row.id))}, false, baseline)
+        applyPage({...update, messages: update.messages.filter(row => !removed.has(row.id))}, false, baseline, true)
         if (removed.size) {
           const original = new Map(baseline.map(row => [row.id, row]))
           updateRows(current => current.filter(row => !removed.has(row.id) || row !== original.get(row.id) || actionIds.current.has(row.id)))
@@ -446,6 +461,10 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
   const queryRef = useRef(query)
   queryRef.current = query
   const sent = useCallback((row: ChatMessage) => {
+    if (!knownRowIds.current.has(row.id)) {
+      animatedRowIds.current.add(row.id)
+      knownRowIds.current.add(row.id)
+    }
     events.emit({event: 'change', data: {type: 'messages', wxId: contact.wxId, ids: [row.id]}})
     if (!mounted.current) return
     if (queryRef.current || locating.current) {setQuery(''); setReload(value => value + 1)}
@@ -558,7 +577,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
     {error && <Alert variant="destructive" className="shrink-0 rounded-none border-x-0"><AlertDescription>{error}</AlertDescription></Alert>}
     {loading ? <div className="flex flex-1 items-center justify-center"><Spinner /></div> : !rows.length ? <Placeholder title={query ? t('未找到消息', 'No messages found') : t('暂无消息', 'No messages yet')} detail={t('此处显示已保存的消息记录。', 'Saved message history appears here.')} /> : (
       <MessageScrollerProvider key={`${contact.wxId}:${query}:${reload}`} defaultScrollPosition="end" autoScroll={!located && visible}>
-        <MessageScroller className="flex-1 bg-transparent">
+        <MessageScroller className="wx-chat-enter flex-1 bg-transparent">
           <MessageScrollerViewport ref={messageViewport} className="wx-scroll [overflow-anchor:none]" aria-label={t('消息记录', 'Message history')}><MessageScrollerContent className="w-full gap-3 px-4 py-4 md:px-5 md:py-4">
             {hasMore && <MessageScrollerItem messageId="load-older"><div className="flex justify-center"><Button variant="ghost" size="sm" className="h-7 rounded-full text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy} onClick={more}>{moreBusy && <Spinner className="size-3" />} {t('查看更早消息', 'Load older messages')}</Button></div></MessageScrollerItem>}
             {messageGroups.map((group,groupIndex)=>{
@@ -664,6 +683,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                   showAuthor={index===0 && contact.kind==='group'}
                   first={index===0}
                   last={index===group.messages.length-1}
+                  animate={animatedRowIds.current.has(row.id) ? (outgoing ? 'sent' : 'received') : undefined}
                   author={outgoing?t('我', 'Me'):row.senderDisplayName || row.senderName || row.senderId || contact.name}
                   avatar={<ContactAvatar token={token} wxId={row.senderId || (!outgoing?contact.wxId:'')} name={outgoing?t('我', 'Me'):row.senderDisplayName || row.senderName || contact.name} available={row.senderHasAvatar || (!outgoing && contact.hasAvatar) || (contact.kind==='group' && Boolean(row.senderId))} roomId={contact.kind==='group'?contact.wxId:undefined} />}
                   quote={!publication && row.details?.replyTo ? <MessageQuoteChip quote={row.details.replyTo} onLocate={locate} /> : undefined}

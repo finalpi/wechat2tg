@@ -8,6 +8,15 @@ import {Attachment, AttachmentMedia, AttachmentContent, AttachmentTitle, Attachm
 import {messagesApi, messageError, type MediaFile, type TransferProgress} from '@/lib/messages-api'
 import {createMediaQueue} from '@/lib/media-queue'
 import {
+  evictCachedMediaUrl,
+  getCachedMediaInfo,
+  getCachedMediaUrl,
+  isManagedMediaUrl,
+  putCachedMediaBlob,
+  readPersistentMediaUrl,
+  setCachedMediaInfo,
+} from '@/lib/media-cache'
+import {
   captureScrollAnchor,
   compensateScrollAnchor,
   decodeImageSize,
@@ -32,13 +41,21 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
   const cacheKey = `${messageId}:${transcriptPath || ''}:${attachmentId || ''}`
   const host = useRef<HTMLDivElement>(null)
   const controller = useRef<AbortController | null>(null)
-  const info = useRef<MediaFile | null>(null)
-  const urls = useRef({file: '', poster: ''})
+  const initialInfo = getCachedMediaInfo(cacheKey)
+  const initialFilePath = initialInfo ? `/api/media/${encodeURIComponent(initialInfo.id)}` : ''
+  const initialPosterPath = initialInfo && initialInfo.mime.startsWith('video/')
+    ? `/api/media/${encodeURIComponent(initialInfo.id)}/thumbnail`
+    : ''
+  const initialFileUrl = initialFilePath ? (getCachedMediaUrl(initialFilePath) || '') : ''
+  const initialPosterUrl = initialPosterPath ? (getCachedMediaUrl(initialPosterPath) || '') : ''
+  const info = useRef<MediaFile | null>(initialInfo)
+  const urls = useRef({file: initialFileUrl, poster: initialPosterUrl})
   const pendingAnchor = useRef<ScrollAnchorSnapshot | null>(null)
   const savedTimer = useRef<number | null>(null)
-  const [media, setMedia] = useState<MediaFile | null>(null)
-  const [url, setUrl] = useState('')
-  const [poster, setPoster] = useState('')
+  const [media, setMedia] = useState<MediaFile | null>(initialInfo)
+  const [url, setUrl] = useState(initialFileUrl)
+  const [poster, setPoster] = useState(initialPosterUrl)
+  const [fromCache, setFromCache] = useState(Boolean(initialFileUrl))
   const [dims, setDims] = useState<MediaDimensions | null>(() => getCachedMediaSize(cacheKey))
   const [busy, setBusy] = useState(false)
   const [stage, setStage] = useState<TransferStage>('idle')
@@ -100,45 +117,68 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
       await scheduleMedia(async () => {
         if (request.signal.aborted) return
         if (!info.current) setStage('fetching')
-        const file = info.current || (transcriptPath && attachmentId
+        const file = info.current || getCachedMediaInfo(cacheKey) || (transcriptPath && attachmentId
           ? await messagesApi.transcriptMedia(token, messageId, transcriptPath, attachmentId, request.signal)
           : await messagesApi.media(token, messageId, request.signal))
         if (request.signal.aborted) return
+        setCachedMediaInfo(cacheKey, file)
         info.current = file; setMedia(file)
         const videoPreview = action === 'preview' && file.mime.startsWith('video/')
         const imagePreview = file.mime.startsWith('image/') && file.mime !== 'image/svg+xml'
         const audioPreview = file.mime.startsWith('audio/')
         if (action === 'preview' && !videoPreview && !imagePreview && !audioPreview) return
         const target = videoPreview ? 'poster' : 'file'
+        const path = `/api/media/${encodeURIComponent(file.id)}${videoPreview ? '/thumbnail' : ''}`
         if (!urls.current[target]) {
-          const path = `/api/media/${encodeURIComponent(file.id)}${videoPreview ? '/thumbnail' : ''}`
-          const totalHint = videoPreview ? undefined : file.size
-          setStage('downloading')
-          setProgress({loaded: 0, total: totalHint ?? null, percent: totalHint ? 0 : null})
-          const blob = await messagesApi.blob(token, path, request.signal, {
-            totalHint,
-            onProgress: p => {
-              if (!request.signal.aborted) setProgress(p)
-            },
-          })
+          // Check L2 in-memory LRU and L3 CacheStorage before hitting the network.
+          const cachedUrl = await readPersistentMediaUrl(path)
           if (request.signal.aborted) return
-          const objectUrl = URL.createObjectURL(blob)
-          let measured: MediaDimensions | null = null
-          if (!videoPreview && imagePreview) {
-            measured = await decodeImageSize(objectUrl, request.signal)
-            if (request.signal.aborted) {
-              URL.revokeObjectURL(objectUrl)
-              return
+          if (cachedUrl) {
+            let measured = getCachedMediaSize(cacheKey)
+            if (!videoPreview && imagePreview && !measured) {
+              measured = await decodeImageSize(cachedUrl, request.signal)
+              if (request.signal.aborted) return
+              if (measured) setCachedMediaSize(cacheKey, measured)
             }
-            if (measured) setCachedMediaSize(cacheKey, measured)
-          }
-          urls.current[target] = objectUrl
-          pendingAnchor.current = captureScrollAnchor(host.current)
-          if (videoPreview) {
-            setPoster(objectUrl); setPreviewFailed(false)
+            urls.current[target] = cachedUrl
+            pendingAnchor.current = captureScrollAnchor(host.current)
+            if (videoPreview) {
+              setPoster(cachedUrl); setPreviewFailed(false)
+            } else {
+              if (measured) setDims(measured)
+              setFromCache(true)
+              setUrl(cachedUrl)
+            }
           } else {
-            if (measured) setDims(measured)
-            setUrl(objectUrl)
+            const totalHint = videoPreview ? undefined : file.size
+            setStage('downloading')
+            setProgress({loaded: 0, total: totalHint ?? null, percent: totalHint ? 0 : null})
+            const blob = await messagesApi.blob(token, path, request.signal, {
+              totalHint,
+              onProgress: p => {
+                if (!request.signal.aborted) setProgress(p)
+              },
+            })
+            if (request.signal.aborted) return
+            const objectUrl = putCachedMediaBlob(path, blob)
+            let measured: MediaDimensions | null = null
+            if (!videoPreview && imagePreview) {
+              measured = await decodeImageSize(objectUrl, request.signal)
+              if (request.signal.aborted) {
+                if (!isManagedMediaUrl(objectUrl)) URL.revokeObjectURL(objectUrl)
+                return
+              }
+              if (measured) setCachedMediaSize(cacheKey, measured)
+            }
+            urls.current[target] = objectUrl
+            pendingAnchor.current = captureScrollAnchor(host.current)
+            if (videoPreview) {
+              setPoster(objectUrl); setPreviewFailed(false)
+            } else {
+              if (measured) setDims(measured)
+              setFromCache(false)
+              setUrl(objectUrl)
+            }
           }
         }
         if (action === 'open') {
@@ -171,11 +211,26 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
   }, [token, messageId, transcriptPath, attachmentId, cacheKey, markSaved])
 
   useEffect(() => {
-    info.current = null; pendingAnchor.current = null
-    setMedia(null); setUrl(''); setPoster(''); setDims(getCachedMediaSize(cacheKey)); setPlaying(false); setError(''); setBusy(false); setPreviewFailed(false)
+    const cachedInfo = getCachedMediaInfo(cacheKey)
+    const cachedFilePath = cachedInfo ? `/api/media/${encodeURIComponent(cachedInfo.id)}` : ''
+    const cachedPosterPath = cachedInfo && cachedInfo.mime.startsWith('video/')
+      ? `/api/media/${encodeURIComponent(cachedInfo.id)}/thumbnail`
+      : ''
+    const cachedFileUrl = cachedFilePath ? (getCachedMediaUrl(cachedFilePath) || '') : ''
+    const cachedPosterUrl = cachedPosterPath ? (getCachedMediaUrl(cachedPosterPath) || '') : ''
+    info.current = cachedInfo; pendingAnchor.current = null
+    urls.current = {file: cachedFileUrl, poster: cachedPosterUrl}
+    setMedia(cachedInfo); setUrl(cachedFileUrl); setPoster(cachedPosterUrl); setFromCache(Boolean(cachedFileUrl))
+    setDims(getCachedMediaSize(cacheKey)); setPlaying(false); setError(''); setBusy(false); setPreviewFailed(false)
     setStage('idle'); setProgress(null); setActiveAction(null)
+    const alreadyReady = Boolean(
+      cachedInfo && (
+        (cachedInfo.mime.startsWith('video/') && cachedPosterUrl) ||
+        (!cachedInfo.mime.startsWith('video/') && cachedFileUrl)
+      ),
+    )
     let observer: IntersectionObserver | undefined
-    if (visual && host.current) {
+    if (visual && !alreadyReady && host.current) {
       if (!('IntersectionObserver' in window)) void load('preview')
       else {
         const viewport = findMessageViewport(host.current)
@@ -188,7 +243,9 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
     return () => {
       observer?.disconnect(); controller.current?.abort(); controller.current = null
       if (savedTimer.current !== null) {window.clearTimeout(savedTimer.current); savedTimer.current = null}
-      Object.values(urls.current).forEach(value => {if (value) URL.revokeObjectURL(value)})
+      Object.values(urls.current).forEach(value => {
+        if (value && !isManagedMediaUrl(value)) URL.revokeObjectURL(value)
+      })
       urls.current = {file: '', poster: ''}
     }
   }, [load, visual, cacheKey])
@@ -209,11 +266,18 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
     : <Button variant="ghost" size="icon" disabled={busy} aria-label={t('下载附件', 'Download attachment')} title={stage === 'saved' ? t('已开始保存', 'Saving started') : t('下载附件', 'Download attachment')} onClick={() => void load('download')}>{stage === 'saved' ? <Check className="text-success" /> : <Download />}</Button>
 
   return <div ref={host} data-slot="media-attachment" data-kind={kind} className="flex min-w-0 max-w-full flex-col gap-2">
-    {image && url && !error ? <ImagePreview url={url} name={media?.name || title || t('图片', 'Image')} emoji={isEmoji} intrinsicSize={dims} onError={() => {pendingAnchor.current = captureScrollAnchor(host.current); setError(t('图片加载失败，请重试。', 'Failed to load image. Please retry.'))}} />
+    {image && url && !error ? <ImagePreview url={url} name={media?.name || title || t('图片', 'Image')} emoji={isEmoji} intrinsicSize={dims} animateReveal={!fromCache} onError={() => {
+        if (info.current) evictCachedMediaUrl(`/api/media/${encodeURIComponent(info.current.id)}`)
+        pendingAnchor.current = captureScrollAnchor(host.current); setError(t('图片加载失败，请重试。', 'Failed to load image. Please retry.'))
+      }} />
       : video ? <div className="w-80 max-w-full overflow-hidden rounded-xl border border-border/75 bg-card/80 ring-1 ring-border/60">
         {playing && url ? <video src={url} poster={poster || undefined} controls autoPlay playsInline preload="metadata" className="max-h-80 w-full bg-background" onError={() => {pendingAnchor.current = captureScrollAnchor(host.current); setError(t('浏览器无法播放此视频，请下载后查看。', 'Browser cannot play this video. Download it to view.'))}} />
           : <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-muted text-foreground">
-            {poster && <img src={poster} alt={title || t('视频缩略图', 'Video thumbnail')} decoding="async" className="absolute inset-0 size-full object-contain" onError={() => {if (urls.current.poster) {URL.revokeObjectURL(urls.current.poster); urls.current.poster = ''} setPoster(''); setPreviewFailed(true)}} />}
+            {poster && <img src={poster} alt={title || t('视频缩略图', 'Video thumbnail')} decoding="async" className="absolute inset-0 size-full object-contain" onError={() => {
+              if (info.current) evictCachedMediaUrl(`/api/media/${encodeURIComponent(info.current.id)}/thumbnail`)
+              if (urls.current.poster && !isManagedMediaUrl(urls.current.poster)) URL.revokeObjectURL(urls.current.poster)
+              urls.current.poster = ''; setPoster(''); setPreviewFailed(true)
+            }} />}
             {busy && activeAction !== 'preview' ? (
               <div role="status" className="relative z-10 flex items-center gap-2 rounded-full bg-background/85 px-3.5 py-1.5 text-xs font-medium text-foreground shadow-md ring-1 ring-border/80 backdrop-blur-sm tabular-nums">
                 <Spinner className="size-3.5 shrink-0" />
@@ -261,10 +325,10 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
         aria-label={transferText || t('正在加载图片', 'Loading image')}
         style={placeholderSize && dims ? {width: placeholderSize.width, aspectRatio: `${dims.width} / ${dims.height}`} : undefined}
         className={placeholderSize
-          ? 'flex max-h-80 max-w-full flex-col items-center justify-center gap-2 rounded-xl bg-muted/60 px-3 ring-1 ring-border/70'
+          ? 'wx-media-shimmer flex max-h-80 max-w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl bg-muted/60 px-3 ring-1 ring-border/70'
           : isEmoji
-            ? 'flex size-32 max-w-full flex-col items-center justify-center gap-2 rounded-xl bg-muted/60 px-3 ring-1 ring-border/70'
-            : 'flex h-48 w-56 max-w-full flex-col items-center justify-center gap-2 rounded-xl bg-muted/60 px-3 ring-1 ring-border/70'}
+            ? 'wx-media-shimmer flex size-32 max-w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl bg-muted/60 px-3 ring-1 ring-border/70'
+            : 'wx-media-shimmer flex h-48 w-56 max-w-full flex-col items-center justify-center gap-2 overflow-hidden rounded-xl bg-muted/60 px-3 ring-1 ring-border/70'}
       >
         <Spinner />
         {showProgressBar && stage === 'downloading' && progress?.percent !== null && progress && (progress.total === null || progress.total >= 150 * 1024) && (
@@ -316,9 +380,13 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
       <Button variant="ghost" size="sm" disabled={busy} onClick={() => {
         const retryAction = video ? (lastAction.current === 'download' ? 'download' : 'open') : lastAction.current || (visual ? 'preview' : 'open')
         if (retryAction === 'preview' && video) {
-          if (urls.current.poster) {URL.revokeObjectURL(urls.current.poster); urls.current.poster = ''; setPoster('')}
+          if (info.current) evictCachedMediaUrl(`/api/media/${encodeURIComponent(info.current.id)}/thumbnail`)
+          if (urls.current.poster && !isManagedMediaUrl(urls.current.poster)) URL.revokeObjectURL(urls.current.poster)
+          urls.current.poster = ''; setPoster('')
         } else if (urls.current.file) {
-          URL.revokeObjectURL(urls.current.file); urls.current.file = ''; setUrl(''); setPlaying(false)
+          if (info.current) evictCachedMediaUrl(`/api/media/${encodeURIComponent(info.current.id)}`)
+          if (!isManagedMediaUrl(urls.current.file)) URL.revokeObjectURL(urls.current.file)
+          urls.current.file = ''; setUrl(''); setPlaying(false)
         }
         void load(retryAction)
       }}><RefreshCw className="size-3" />{t('重试', 'Retry')}</Button>

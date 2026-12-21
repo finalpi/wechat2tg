@@ -942,7 +942,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         <p className="border-t border-border/75 px-3 py-1.5 text-[11px] text-muted-foreground">{t('↑ ↓ 选择 · Enter / Tab 确认 · Esc 关闭', '↑ ↓ Select · Enter / Tab Confirm · Esc Close')}</p>
       </div>
     )}
-    {showMembers && <div className="absolute bottom-full left-3 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground shadow-xl md:left-4" aria-label={t('群成员候选', 'Group member suggestions')}>
+    {showMembers && <div className="wx-pop-in absolute bottom-full left-3 z-20 mb-2 flex max-h-72 w-80 max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover text-popover-foreground shadow-xl md:left-4" aria-label={t('群成员候选', 'Group member suggestions')}>
       <header className="flex items-center gap-2 border-b border-border/75 px-3 py-2"><span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{memberQuery ? t('搜索“{q}”', 'Searching "{q}"', {q: memberQuery}) : t('选择要 @ 的成员', 'Select member to mention')}</span><Button variant="ghost" size="icon" className="size-7 rounded-lg" aria-label={t('关闭成员候选', 'Close member list')} onClick={closeMembers}><X className="size-3.5" /></Button></header>
       <div id={listId} role="listbox" aria-label={t('群成员', 'Group members')} aria-busy={membersBusy} className="wx-scroll min-h-0 overflow-y-auto overscroll-contain p-1.5">
         {memberOptions.map((member, index) => <button key={member.wxId} id={`${listId}-${index}`} type="button" role="option" aria-selected={activeMember === index}
@@ -961,7 +961,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     </div>}
 
     {/* Floating rounded-2xl composer dock per docs/webui-design-spec.md */}
-    <div className="flex flex-col gap-2 rounded-2xl border border-border/80 bg-card/90 px-3 py-2.5 shadow-xs backdrop-blur-sm md:px-4 md:py-3">
+    <div className="wx-composer-dock flex flex-col gap-2 rounded-2xl border border-border/80 bg-card/90 px-3 py-2.5 shadow-xs backdrop-blur-sm md:px-4 md:py-3">
       {!online && <Alert><AlertDescription>{offlineReason || t('微信未连接，暂时无法发送。', 'WeChat is offline. Unable to send right now.')}</AlertDescription></Alert>}
 
       {/* Top lightweight toolbar + closable quote preview */}
@@ -1000,7 +1000,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           <span className="hidden sm:inline">AI</span>
         </Button>
         {quote && (
-          <div className="ml-1 flex min-w-0 max-w-full flex-1 items-center justify-between gap-2 rounded-xl border border-border/70 bg-background/45 py-1 pl-2.5 pr-1 text-xs text-muted-foreground">
+          <div className="wx-pop-in ml-1 flex min-w-0 max-w-full flex-1 items-center justify-between gap-2 rounded-xl border border-border/70 bg-background/45 py-1 pl-2.5 pr-1 text-xs text-muted-foreground">
             <span className="min-w-0 truncate border-l-2 border-primary/60 pl-2">
               <span className="font-medium text-foreground/85">{quote.senderDisplayName || quote.senderName || t('引用', 'Quote')}{t('：', ': ')}</span>
               {quote.body || `[${quote.type}]`}
@@ -1067,7 +1067,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       {pending && <Button variant="outline" size="sm" className="self-start rounded-xl" disabled={busy} onClick={() => {if (window.confirm(t('部分消息可能已发送。放弃后再次发送可能重复，仍要放弃？', 'Some parts may already be sent. Abandoning and resending may cause duplicates. Abandon anyway?'))) {attempt.current = null; draft.attempt = null; setFileProgress({}); setPending(false); setError('')}}}>{t('放弃重试', 'Abandon Retry')}</Button>}
 
       {parsedDraftSlash && !showSlashMenu && (
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/8 px-2.5 py-1 text-[11px] text-muted-foreground">
+        <div className="wx-pop-in flex items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/8 px-2.5 py-1 text-[11px] text-muted-foreground">
           <span className="min-w-0 truncate">
             <code className="mr-1.5 font-semibold text-primary">/{parsedDraftSlash.spec.name}</code>
             <span>{slashCommandSyntax(parsedDraftSlash.spec)}</span>
@@ -1150,7 +1150,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         <Button
           size="sm"
           variant={canSend ? 'default' : 'secondary'}
-          className="h-8 shrink-0 rounded-xl px-4 text-xs font-medium"
+          className="h-8 shrink-0 rounded-xl px-4 text-xs font-medium transition-[transform,background-color,color,box-shadow] duration-150 active:scale-95"
           aria-label={parsedDraftSlash ? t('执行 {cmd}', 'Run {cmd}', {cmd: parsedDraftSlash.rawName}) : pending ? t('重试请求', 'Retry send') : t('发送', 'Send')}
           disabled={!canSend}
           onClick={submit}
