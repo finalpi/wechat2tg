@@ -1,6 +1,29 @@
 import {Parser} from 'htmlparser2'
 import {decodeHTML} from 'entities'
+import {EmojiConverter} from './EmojiUtils'
 import {WECHAT_CUSTOM_EMOJI, WECHAT_EMOJI_IMAGE_NAMES} from './WechatCustomEmojiData'
+
+export type WechatEmojiFallbackMode = 'links' | 'text' | 'emoji'
+
+// Aliases missing from the semantic mapping get an explicit readable emoji.
+const UNICODE_FALLBACK_OVERRIDES: Readonly<Record<string, string>> = {
+    '[加油加油]': '💪',
+    '[發]': '🀅',
+}
+
+/** Map every known WeChat alias to a single ordinary Unicode emoji. */
+function buildUnicodeEmojiMap(): ReadonlyMap<string, string> {
+    const byAlias = new Map<string, string>([
+        ...Object.entries(EmojiConverter.weChatToTelegramEmojiMapping),
+        ...Object.entries(UNICODE_FALLBACK_OVERRIDES),
+    ])
+    for (const [alias, emoji] of Object.entries(WECHAT_CUSTOM_EMOJI)) {
+        if (!byAlias.has(alias)) byAlias.set(alias, emoji.emoji)
+    }
+    return byAlias
+}
+
+const UNICODE_EMOJI_BY_ALIAS = buildUnicodeEmojiMap()
 
 const CUSTOM_EMOJI_BUDGET = 100
 const PROTECTED_TAGS = new Set(['a', 'code', 'pre', 'tg-emoji', 'tg-time', 'script', 'style'])
@@ -91,31 +114,37 @@ export function stripTelegramCustomEmoji(html: string): string {
 /** Compatibility renderer: ordinary HTML links need no Premium entitlement.
  * Preserve original aliases and existing links/code; never replace inside attributes.
  * Existing custom entities from a stored outbox are downgraded too. */
-export function renderWechatEmojiFallbackHtml(html:string,links = true):string {
-    const byId = new Map(Object.entries(WECHAT_CUSTOM_EMOJI).map(([alias,value])=>[value.id,alias]))
+export function renderWechatEmojiFallbackHtml(html: string, mode: WechatEmojiFallbackMode = 'links'): string {
+    const aliasById = new Map(Object.entries(WECHAT_CUSTOM_EMOJI).map(([alias, value]) => [value.id, alias]))
     const tokens = tokenize(html)
-    const stack:HtmlToken[] = []
-    let remaining = Math.max(0,100 - tokens.filter(token=>token.kind === 'open' && token.name === 'a').length)
-    const render = (alias:string):string=>{
+    const stack: HtmlToken[] = []
+    let remainingLinks = Math.max(0, CUSTOM_EMOJI_BUDGET - tokens.filter(token => token.kind === 'open' && token.name === 'a').length)
+    const renderAlias = (alias: string): string => {
+        if (mode === 'text') return alias
+        if (mode === 'emoji') return UNICODE_EMOJI_BY_ALIAS.get(alias) ?? alias
         const name = WECHAT_EMOJI_IMAGE_NAMES[alias]
-        if(!links || !name || remaining <= 0)return alias
-        remaining--
+        if (!name || remainingLinks <= 0) return alias
+        remainingLinks--
         return `<a href="https://raw.githubusercontent.com/finalpi/wechat-emoji/main/${encodeURIComponent(name)}.webp">${escapeText(alias)}</a>`
     }
-    const output:string[] = []
-    for(let i = 0;i < tokens.length;i++){
+    const output: string[] = []
+    for (let i = 0; i < tokens.length; i++) {
         const token = tokens[i]
-        if(token.kind === 'open' && token.name === 'tg-emoji'){
+        if (token.kind === 'open' && token.name === 'tg-emoji') {
             const id = token.raw.match(/emoji-id\s*=\s*["'](\d+)["']/)?.[1]
             let fallback = ''
-            while(i + 1 < tokens.length){const child = tokens[++i];if(child.kind === 'close' && child.name === 'tg-emoji')break;fallback += child.raw}
-            const alias = byId.get(id)
-            output.push(alias && !stack.some(item=>PROTECTED_TAGS.has(item.name)) ? render(alias) : fallback)
+            while (i + 1 < tokens.length) {
+                const child = tokens[++i]
+                if (child.kind === 'close' && child.name === 'tg-emoji') break
+                fallback += child.raw
+            }
+            const alias = aliasById.get(id)
+            output.push(alias && !stack.some(item => PROTECTED_TAGS.has(item.name)) ? renderAlias(alias) : fallback)
             continue
         }
-        output.push(token.kind === 'text' && !stack.some(item=>PROTECTED_TAGS.has(item.name))
-            ? token.raw.replace(/\[[^[\]\r\n]+\]/g,render) : token.raw)
-        updateStack(stack,token)
+        output.push(token.kind === 'text' && !stack.some(item => PROTECTED_TAGS.has(item.name))
+            ? token.raw.replace(/\[[^[\]\r\n]+\]/g, renderAlias) : token.raw)
+        updateStack(stack, token)
     }
     return output.join('')
 }

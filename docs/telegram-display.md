@@ -62,7 +62,7 @@ WebUI「消息转发」显示原生表情能力、检测时间和运行中的开
 
 ## 各内容的降级
 
-- **微信表情**：原生 `<tg-emoji>` 与普通 HTML 图片超链接共用映射。链接指向原有公开 `finalpi/wechat-emoji` WebP 图片，保留 `[微笑]` / `[Smile]` 等标签；未知编码、普通 Unicode emoji、已有链接和代码不被破坏。设 `TELEGRAM_EMOJI_FALLBACK=text` 可只保留文字；旧 `emojiPicture` 已生成的链接保持原样。详见 [表情映射](wechat-custom-emoji.md)。
+- **微信表情**：原生 `<tg-emoji>` 与普通 HTML 图片超链接共用映射。链接指向原有公开 `finalpi/wechat-emoji` WebP 图片，保留 `[微笑]` / `[Smile]` 等标签；未知编码、普通 Unicode emoji、已有链接和代码不被破坏。设 `TELEGRAM_EMOJI_FALLBACK=text` 可只保留文字，设为 `emoji` 可替换为普通 Unicode 表情（不显示文字编码，也不生成图片链接预览）；旧 `emojiPicture` 已生成的链接保持原样。详见 [表情映射](wechat-custom-emoji.md)。
 - **联系人 / 成员目录**：增强版使用已有富文本按钮；兼容版使用相同数据的 HTML / 普通文字及常规键盘。分页、查询、身份校验、返回和绑定操作共用。已有“兼容显示”按钮仍可用。
 - **个人资料**：增强版保留折叠头像；兼容版保留文字字段与返回按钮，不额外发送头像相册。
 - **公众号文章**：增强版保留图文封面 / collage；兼容版使用完整标题、摘要和链接的普通文本路径。长内容依旧分片，不为保留图片而把正文截成 1024 字符 caption。

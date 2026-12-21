@@ -224,7 +224,8 @@ export class EmojiConverter {
         '[Twirl]': `<a href="${EmojiConverter.emojiUrl}%E8%BD%AC%E5%9C%88.webp">[Twirl]</a>`
     }
 
-    public weChatToTelegramEmojiMapping: Record<string, string> = {
+    /** Ordinary Unicode emoji equivalents for WeChat aliases (used by the emoji fallback). */
+    public static readonly weChatToTelegramEmojiMapping: Record<string, string> = {
         '[微笑]': '🙂',
         '[撇嘴]': '😟',
         '[色]': '😍',

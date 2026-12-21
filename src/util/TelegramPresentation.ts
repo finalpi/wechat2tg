@@ -14,7 +14,7 @@ export const telegramDisplay = new TelegramDisplayPolicy('storage/telegram-displ
 /** One final rendering boundary shared by Bot API, MTProto, quotes and captions. */
 export function renderTelegramHtml(html:string,customEnabled:boolean,maxLength?:number,chatId?:string|number,transport:EmojiTransport = 'botApi'):string {
     if(customEnabled && telegramDisplay.allows('customEmoji',chatId,transport))return renderWechatCustomEmojiHtml(html,true,maxLength)
-    const fallback = renderWechatEmojiFallbackHtml(html,config.TELEGRAM_EMOJI_FALLBACK !== 'text')
+    const fallback = renderWechatEmojiFallbackHtml(html,config.TELEGRAM_EMOJI_FALLBACK)
     // Expanding a previously rendered custom emoji back to its alias must not
     // turn a valid caption into an oversized one. Unicode is always readable.
     if(maxLength && splitTelegramHtml(fallback,maxLength).length > 1 && splitTelegramHtml(html,maxLength).length <= 1)return stripTelegramCustomEmoji(html)

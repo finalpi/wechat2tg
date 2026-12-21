@@ -12,7 +12,7 @@ WECHAT_CUSTOM_EMOJI_ENABLED=true
 
 开启表示允许使用原生自定义表情，实际是否使用由 [Telegram 展示策略](telegram-display.md) 决定：默认 `auto`，通过自定义表情按钮图标预检测发送资格，正式消息返回的实体继续校验；未知或不支持时使用兼容展示。`/display compatible` 可让单个聊天始终兼容，`/display enhanced` 为主动启用增强（仍受 Telegram 真实权限限制）。
 
-兼容展示默认 `TELEGRAM_EMOJI_FALLBACK=links`，无需会员；设为 `text` 可保留微信文字编码。旧 `emojiPicture` 设置及既有链接仍保留，不重复嵌套转换；如需完全保留文字，应同时关闭旧图片链接开关。不会修改微信服务配置、数据库 schema、论坛设置或会话绑定；安装更新本身不会自动修改部署端 `.env`。当前版本中非空环境变量优先于 WebUI 保存的同名配置。
+兼容展示默认 `TELEGRAM_EMOJI_FALLBACK=links`，无需会员；设为 `text` 可保留微信文字编码，设为 `emoji` 可替换为普通 Unicode 表情（不显示文字编码，也不生成图片链接预览）。旧 `emojiPicture` 设置及既有链接仍保留，不重复嵌套转换；如需完全保留文字，应同时关闭旧图片链接开关。不会修改微信服务配置、数据库 schema、论坛设置或会话绑定；安装更新本身不会自动修改部署端 `.env`。当前版本中非空环境变量优先于 WebUI 保存的同名配置。
 
 ## 发送资格
 
