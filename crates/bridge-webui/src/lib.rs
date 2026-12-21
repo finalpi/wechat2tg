@@ -223,15 +223,27 @@ pub trait TelegramBridgePort: Send + Sync {
     }
 
     async fn request_tg_login_code(&self, _phone: &str) -> Result<TelegramAuthStatus> {
-        anyhow::bail!("Telegram 个人号登录不可用（请先配置 BOT_TOKEN、API_ID 和 API_HASH）")
+        anyhow::bail!(if bridge_core::is_default_language_en() {
+            "Telegram user login is unavailable (configure BOT_TOKEN, API_ID, and API_HASH first)"
+        } else {
+            "Telegram 个人号登录不可用（请先配置 BOT_TOKEN、API_ID 和 API_HASH）"
+        })
     }
 
     async fn submit_tg_login_code(&self, _code: &str) -> Result<TelegramAuthStatus> {
-        anyhow::bail!("Telegram 个人号登录不可用")
+        anyhow::bail!(if bridge_core::is_default_language_en() {
+            "Telegram user login is unavailable"
+        } else {
+            "Telegram 个人号登录不可用"
+        })
     }
 
     async fn submit_tg_2fa_password(&self, _password: &str) -> Result<TelegramAuthStatus> {
-        anyhow::bail!("Telegram 个人号登录不可用")
+        anyhow::bail!(if bridge_core::is_default_language_en() {
+            "Telegram user login is unavailable"
+        } else {
+            "Telegram 个人号登录不可用"
+        })
     }
 
     async fn cancel_tg_login(&self) -> Result<TelegramAuthStatus> {
@@ -239,7 +251,11 @@ pub trait TelegramBridgePort: Send + Sync {
     }
 
     async fn logout_tg_user(&self) -> Result<TelegramAuthStatus> {
-        anyhow::bail!("Telegram 个人号未启用")
+        anyhow::bail!(if bridge_core::is_default_language_en() {
+            "Telegram user account is not enabled"
+        } else {
+            "Telegram 个人号未启用"
+        })
     }
 }
 

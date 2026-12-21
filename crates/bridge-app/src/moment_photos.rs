@@ -49,7 +49,14 @@ fn resize(bytes: Vec<u8>) -> Result<Vec<u8>> {
     let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()?
         .into_dimensions()?;
-    ensure!(u64::from(w) * u64::from(h) <= 20_000_000, "图片过大");
+    ensure!(
+        u64::from(w) * u64::from(h) <= 20_000_000,
+        bridge_core::i18n_text(
+            bridge_core::is_default_language_en(),
+            "图片过大",
+            "Image is too large",
+        )
+    );
     let rgba = image::load_from_memory(&bytes)?
         .thumbnail(1400, 1400)
         .to_rgba8();
@@ -72,7 +79,14 @@ async fn fetch(client: &reqwest::Client, url: reqwest::Url) -> Result<Vec<u8>> {
     let mut r = client.get(url).send().await?.error_for_status()?;
     let mut bytes = vec![];
     while let Some(chunk) = r.chunk().await? {
-        ensure!(bytes.len() + chunk.len() <= 4 * 1024 * 1024, "图片过大");
+        ensure!(
+            bytes.len() + chunk.len() <= 4 * 1024 * 1024,
+            bridge_core::i18n_text(
+                bridge_core::is_default_language_en(),
+                "图片过大",
+                "Image is too large",
+            )
+        );
         bytes.extend_from_slice(&chunk);
     }
     tokio::task::spawn_blocking(move || resize(bytes)).await?
@@ -107,7 +121,11 @@ impl Bridge {
                 }
                 ensure!(
                     self.active_wxid().await.as_deref() == Some(account),
-                    "账号已改变"
+                    bridge_core::i18n_text(
+                        bridge_core::is_default_language_en(),
+                        "账号已改变",
+                        "Account has changed",
+                    )
                 );
                 let mut saved = false;
                 for key in ["url", "thumb"] {
@@ -142,16 +160,24 @@ impl Bridge {
                 images.push(bytes);
             }
         }
+        let en = bridge_core::is_default_language_en();
         ensure!(
             !images.is_empty(),
-            "没有已保存的照片，请先 /savemoments 归档"
+            bridge_core::i18n_text(
+                en,
+                "没有已保存的照片，请先 /savemoments 归档",
+                "No saved photos found. Please archive first with /savemoments",
+            )
         );
         ensure!(
             self.active_wxid().await.as_deref() == Some(account),
-            "账号已改变"
+            bridge_core::i18n_text(en, "账号已改变", "Account has changed")
         );
         if msg.chat.id < 0 {
-            ensure!(self.bound_target(msg, target).await, "绑定已改变");
+            ensure!(
+                self.bound_target(msg, target).await,
+                bridge_core::i18n_text(en, "绑定已改变", "Binding has changed")
+            );
         }
         let opts = SendOptions {
             topic_id: msg.message_thread_id,
@@ -163,7 +189,15 @@ impl Bridge {
             .send_photo_album(msg.chat.id, images, &opts)
             .await?
             .len();
-        Ok(format!("已取出 {count} 张本地照片。"))
+        Ok(if en {
+            if count == 1 {
+                "Retrieved 1 local photo.".to_string()
+            } else {
+                format!("Retrieved {count} local photos.")
+            }
+        } else {
+            format!("已取出 {count} 张本地照片。")
+        })
     }
 }
 

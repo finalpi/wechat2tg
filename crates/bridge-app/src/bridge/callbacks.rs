@@ -3,6 +3,7 @@ use super::*;
 impl Bridge {
     pub async fn handle_callback_query(self: &Arc<Self>, cb: TgCallbackQuery) {
         let data = cb.data.as_deref().unwrap_or("");
+        let en = self.is_en().await;
         let owner_id = self.owner_id();
         let unbound_private_onboarding = owner_id <= 0
             && data.starts_with("ob:")
@@ -13,7 +14,11 @@ impl Bridge {
         if !unbound_private_onboarding && (owner_id <= 0 || cb.from.id != owner_id) {
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("无权限"), true)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en { "Unauthorized" } else { "无权限" }),
+                    true,
+                )
                 .await;
             return;
         }
@@ -154,7 +159,7 @@ impl Bridge {
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("已取消"), false)
+                .answer_callback_query(&cb.id, Some(if en { "Cancelled" } else { "已取消" }), false)
                 .await;
             return;
         }
@@ -162,12 +167,21 @@ impl Bridge {
             if let Some(m) = msg {
                 let _ = self
                     .tg
-                    .edit_message_text(m.chat.id, m.message_id, "<i>已取消操作。</i>", &SendOptions::default())
+                    .edit_message_text(
+                        m.chat.id,
+                        m.message_id,
+                        if en {
+                            "<i>Operation cancelled.</i>"
+                        } else {
+                            "<i>已取消操作。</i>"
+                        },
+                        &SendOptions::default(),
+                    )
                     .await;
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("已取消"), false)
+                .answer_callback_query(&cb.id, Some(if en { "Cancelled" } else { "已取消" }), false)
                 .await;
             return;
         }
@@ -195,7 +209,11 @@ impl Bridge {
                 .tg
                 .answer_callback_query(
                     &cb.id,
-                    Some("旧卡片已失效，请重新打开相应菜单。涉及转账、红包请先在微信确认状态。"),
+                    Some(if en {
+                        "This card has expired. Please reopen the menu. For transfers or red packets, verify status in WeChat first."
+                    } else {
+                        "旧卡片已失效，请重新打开相应菜单。涉及转账、红包请先在微信确认状态。"
+                    }),
                     true,
                 )
                 .await;
@@ -217,7 +235,15 @@ impl Bridge {
                 if !bound_ok {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("当前绑定已更改。"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Current chat binding has changed."
+                            } else {
+                                "当前绑定已更改。"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 }
@@ -225,13 +251,14 @@ impl Bridge {
                 let cb_owned = cb.clone();
                 tokio::spawn(async move {
                     if let Err(err) = service.download_record_item(&cb_owned, &att).await {
+                        let err_msg = if en {
+                            format!("Attachment download failed: {}", clip_utf8(&err.to_string(), 140))
+                        } else {
+                            format!("附件下载失败：{}", clip_utf8(&err.to_string(), 140))
+                        };
                         let _ = service
                             .tg
-                            .answer_callback_query(
-                                &cb_owned.id,
-                                Some(&format!("附件下载失败：{}", clip_utf8(&err.to_string(), 140))),
-                                true,
-                            )
+                            .answer_callback_query(&cb_owned.id, Some(&err_msg), true)
                             .await;
                     }
                 });
@@ -239,7 +266,15 @@ impl Bridge {
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("附件记录已过期，请在微信查看。"), true)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Attachment record has expired. Please view it in WeChat."
+                    } else {
+                        "附件记录已过期，请在微信查看。"
+                    }),
+                    true,
+                )
                 .await;
             return;
         }
@@ -282,7 +317,15 @@ impl Bridge {
                     if !bound_ok {
                         let _ = self
                             .tg
-                            .answer_callback_query(&cb.id, Some("当前绑定已更改。"), true)
+                            .answer_callback_query(
+                                &cb.id,
+                                Some(if en {
+                                    "Current chat binding has changed."
+                                } else {
+                                    "当前绑定已更改。"
+                                }),
+                                true,
+                            )
                             .await;
                         return;
                     }
@@ -317,15 +360,56 @@ impl Bridge {
                                 };
                                 let many = totals.get(att.kind.as_str()).copied().unwrap_or(0) > 1;
                                 let label = match att.kind.as_str() {
-                                    "image" => if many { format!("📥 下载图片 {seq}") } else { "📥 下载图片".into() },
-                                    "emoji" => if many { format!("📥 下载表情 {seq}") } else { "📥 下载表情".into() },
-                                    "video" => if many { format!("📥 下载视频 {seq}") } else { "📥 下载视频".into() },
+                                    "image" => if many {
+                                        if en {
+                                            format!("📥 Download Image {seq}")
+                                        } else {
+                                            format!("📥 下载图片 {seq}")
+                                        }
+                                    } else if en {
+                                        "📥 Download Image".into()
+                                    } else {
+                                        "📥 下载图片".into()
+                                    },
+                                    "emoji" => if many {
+                                        if en {
+                                            format!("📥 Download Sticker {seq}")
+                                        } else {
+                                            format!("📥 下载表情 {seq}")
+                                        }
+                                    } else if en {
+                                        "📥 Download Sticker".into()
+                                    } else {
+                                        "📥 下载表情".into()
+                                    },
+                                    "video" => if many {
+                                        if en {
+                                            format!("📥 Download Video {seq}")
+                                        } else {
+                                            format!("📥 下载视频 {seq}")
+                                        }
+                                    } else if en {
+                                        "📥 Download Video".into()
+                                    } else {
+                                        "📥 下载视频".into()
+                                    },
                                     _ => {
-                                        let short: String = att.file_name.trim().chars().take(24).collect();
+                                        let short: String =
+                                            att.file_name.trim().chars().take(24).collect();
                                         if !short.is_empty() {
-                                            format!("📥 下载文件 {short}")
+                                            if en {
+                                                format!("📥 Download File {short}")
+                                            } else {
+                                                format!("📥 下载文件 {short}")
+                                            }
                                         } else if many {
-                                            format!("📥 下载文件 {seq}")
+                                            if en {
+                                                format!("📥 Download File {seq}")
+                                            } else {
+                                                format!("📥 下载文件 {seq}")
+                                            }
+                                        } else if en {
+                                            "📥 Download File".into()
                                         } else {
                                             "📥 下载文件".into()
                                         }
@@ -352,7 +436,17 @@ impl Bridge {
                                 let short: String = nr.title.chars().take(22).collect();
                                 rows.push(vec![
                                     InlineButton::callback(
-                                        format!("{}展开聊天记录 · {short}", telegram::bot_ui_prefix("📂 ")),
+                                        if en {
+                                            format!(
+                                                "{}Expand chat history · {short}",
+                                                telegram::bot_ui_prefix("📂 ")
+                                            )
+                                        } else {
+                                            format!(
+                                                "{}展开聊天记录 · {short}",
+                                                telegram::bot_ui_prefix("📂 ")
+                                            )
+                                        },
                                         format!("chrn:{ntok}"),
                                     )
                                     .with_style("primary"),
@@ -629,7 +723,15 @@ impl Bridge {
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("嵌套聊天记录已过期，请在微信查看。"), true)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Nested chat history has expired. Please view it in WeChat."
+                    } else {
+                        "嵌套聊天记录已过期，请在微信查看。"
+                    }),
+                    true,
+                )
                 .await;
             return;
         }
@@ -778,7 +880,11 @@ impl Bridge {
                     .tg
                     .answer_callback_query(
                         &cb.id,
-                        Some("旧卡片找不到原记录，或当前绑定已变更。请打开原聊天查看。"),
+                        Some(if en {
+                            "Original record not found or current binding has changed. Please open the original chat to view."
+                        } else {
+                            "旧卡片找不到原记录，或当前绑定已变更。请打开原聊天查看。"
+                        }),
                         true,
                     )
                     .await;
@@ -807,7 +913,11 @@ impl Bridge {
                     .tg
                     .answer_callback_query(
                         &cb.id,
-                        Some("旧卡片找不到原记录，或当前绑定已变更。请打开原聊天查看。"),
+                        Some(if en {
+                            "Original record not found or current binding has changed. Please open the original chat to view."
+                        } else {
+                            "旧卡片找不到原记录，或当前绑定已变更。请打开原聊天查看。"
+                        }),
                         true,
                     )
                     .await;
@@ -820,20 +930,21 @@ impl Bridge {
             let service = self.clone();
             tokio::spawn(async move {
                 if service.record_attachment(&cb, row, n).await.is_err() {
+                    let expired_msg = if en {
+                        "Attachment expired or exceeds transfer limit. Please view it in WeChat."
+                    } else {
+                        "附件失效或超过传输限制，请在微信查看。"
+                    };
                     let _ = service
                         .tg
-                        .answer_callback_query(
-                            &cb.id,
-                            Some("附件失效或超过传输限制，请在微信查看。"),
-                            true,
-                        )
+                        .answer_callback_query(&cb.id, Some(expired_msg), true)
                         .await;
                     if let Some(m) = cb.message {
                         let _ = service
                             .tg
                             .send_message(
                                 m.chat.id,
-                                "附件失效或超过传输限制，请在微信查看。",
+                                expired_msg,
                                 &SendOptions {
                                     topic_id: m.message_thread_id,
                                     reply_to_message_id: Some(m.message_id),
@@ -917,7 +1028,15 @@ impl Bridge {
                 let Some(wxid) = self.active_wxid().await else {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "WeChat is not logged in"
+                            } else {
+                                "微信未登录"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 };
@@ -934,7 +1053,15 @@ impl Bridge {
                 if !bound_ok {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("当前绑定已更改。"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Current chat binding has changed."
+                            } else {
+                                "当前绑定已更改。"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 }
@@ -945,18 +1072,39 @@ impl Bridge {
                         drop(inter);
                         let _ = self
                             .tg
-                            .answer_callback_query(&cb.id, Some("正在重试下载中，请稍候…"), false)
+                            .answer_callback_query(
+                                &cb.id,
+                                Some(if en {
+                                    "Retrying download, please wait..."
+                                } else {
+                                    "正在重试下载中，请稍候…"
+                                }),
+                                false,
+                            )
                             .await;
                         return;
                     }
                 }
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("正在重试下载…"), false)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Retrying download..."
+                        } else {
+                            "正在重试下载…"
+                        }),
+                        false,
+                    )
                     .await;
-                let busy_kb = InlineKeyboardMarkup::single_row(vec![
-                    InlineButton::callback("⏳ 正在重试下载…", "noop"),
-                ]);
+                let busy_kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
+                    if en {
+                        "⏳ Retrying download..."
+                    } else {
+                        "⏳ 正在重试下载…"
+                    },
+                    "noop",
+                )]);
                 let _ = self
                     .tg
                     .edit_message_reply_markup(m.chat.id, m.message_id, Some(&busy_kb))
@@ -1234,7 +1382,11 @@ impl Bridge {
                                 let voice_markup = row_id_opt.map(|rid| {
                                     InlineKeyboardMarkup::single_row(vec![
                                         InlineButton::callback(
-                                            "🎙 微信语音转文字",
+                                            if en {
+                                                "🎙 WeChat Voice to Text"
+                                            } else {
+                                                "🎙 微信语音转文字"
+                                            },
                                             format!("wvt:{rid}"),
                                         )
                                         .with_style("primary"),
@@ -1245,7 +1397,12 @@ impl Bridge {
                                 {
                                     let cb_btns = row_id_opt.map(|rid| {
                                         vec![(
-                                            "🎙 微信语音转文字".to_string(),
+                                            if en {
+                                                "🎙 WeChat Voice to Text"
+                                            } else {
+                                                "🎙 微信语音转文字"
+                                            }
+                                            .to_string(),
                                             format!("wvt:{rid}"),
                                         )]
                                     });
@@ -1414,7 +1571,11 @@ impl Bridge {
                                                 let pct = calc_percent(done, upload_total);
                                                 let html = build_transfer_progress_html(
                                                     None,
-                                                    "正在上传到 Telegram…",
+                                                    if en {
+                                                        "Uploading to Telegram..."
+                                                    } else {
+                                                        "正在上传到 Telegram…"
+                                                    },
                                                     Some(pct),
                                                     done,
                                                     Some(upload_total),
@@ -1687,23 +1848,33 @@ impl Bridge {
                     } else {
                         let mut retry_rows = remaining_kb.rows;
                         retry_rows.push(vec![
-                            InlineButton::callback("🔄 重试下载", format!("wmr:{tok_owned}"))
-                                .with_style("primary"),
+                            InlineButton::callback(
+                                if en {
+                                    "🔄 Retry Download"
+                                } else {
+                                    "🔄 重试下载"
+                                },
+                                format!("wmr:{tok_owned}"),
+                            )
+                            .with_style("primary"),
                         ]);
                         let retry_kb = InlineKeyboardMarkup { rows: retry_rows };
                         let kind_label = match kind.as_str() {
-                            "image" => "[图片]",
-                            "voice" => "[语音]",
-                            "video" => "[视频]",
-                            "emoji" => "[表情]",
-                            _ => "[媒体]",
+                            "image" => if en { "[Image]" } else { "[图片]" },
+                            "voice" => if en { "[Voice]" } else { "[语音]" },
+                            "video" => if en { "[Video]" } else { "[视频]" },
+                            "emoji" => if en { "[Sticker]" } else { "[表情]" },
+                            _ => if en { "[Media]" } else { "[媒体]" },
+                        };
+                        let fail_tail = if en {
+                            "Retry download failed. Please view it in WeChat or try again later."
+                        } else {
+                            "重试下载失败，请在微信客户端查看或稍后再试。"
                         };
                         let err_html = if prefix_html.is_empty() {
-                            format!("{kind_label}\n重试下载失败，请在微信客户端查看或稍后再试。")
+                            format!("{kind_label}\n{fail_tail}")
                         } else {
-                            format!(
-                                "{prefix_html}\n{kind_label}\n重试下载失败，请在微信客户端查看或稍后再试。"
-                            )
+                            format!("{prefix_html}\n{kind_label}\n{fail_tail}")
                         };
                         let err_opts = SendOptions {
                             reply_markup: Some(retry_kb.clone()),
@@ -1739,7 +1910,15 @@ impl Bridge {
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("原媒体下载记录已过期"), true)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Original media download record has expired"
+                    } else {
+                        "原媒体下载记录已过期"
+                    }),
+                    true,
+                )
                 .await;
             return;
         }
@@ -1798,16 +1977,32 @@ impl Bridge {
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("");
                                             if fee.is_empty() {
-                                                "✅ 已收款".to_string()
+                                                if en { "✅ Received" } else { "✅ 已收款" }
+                                                    .to_string()
+                                            } else if en {
+                                                format!("✅ Received {fee}")
                                             } else {
                                                 format!("✅ 已收款 {fee}")
                                             }
                                         }
-                                        "unknown" => "结果待核实，请在微信客户端查看。".to_string(),
-                                        "unavailable" => {
-                                            "当前协议不支持直接收款，请在微信客户端查看。".to_string()
+                                        "unknown" => if en {
+                                            "Status unconfirmed. Please check in WeChat."
+                                        } else {
+                                            "结果待核实，请在微信客户端查看。"
                                         }
-                                        "failed" => "接收失败，请在微信客户端查看。".to_string(),
+                                        .to_string(),
+                                        "unavailable" => if en {
+                                            "Current protocol does not support direct transfer acceptance. Please check in WeChat."
+                                        } else {
+                                            "当前协议不支持直接收款，请在微信客户端查看。"
+                                        }
+                                        .to_string(),
+                                        "failed" => if en {
+                                            "Receive failed. Please check in WeChat."
+                                        } else {
+                                            "接收失败，请在微信客户端查看。"
+                                        }
+                                        .to_string(),
                                         other => other.to_string(),
                                     })
                             });
@@ -1825,7 +2020,14 @@ impl Bridge {
                             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
                 if looks_like_token || status_key.trim().is_empty() {
                     if prefix == "rps" {
-                        "红包状态已过期，请在微信客户端查看。".to_string()
+                        if en {
+                            "Red packet status expired. Please check in WeChat."
+                        } else {
+                            "红包状态已过期，请在微信客户端查看。"
+                        }
+                        .to_string()
+                    } else if en {
+                        "Transfer status expired. Please check in WeChat.".to_string()
                     } else {
                         "转账状态已过期，请在微信客户端查看。".to_string()
                     }
@@ -1948,7 +2150,11 @@ impl Bridge {
                     .tg
                     .answer_callback_query(
                         &cb.id,
-                        Some("该文章预览按钮已失效，请直接打开微信原文。"),
+                        Some(if en {
+                            "This article preview button has expired. Please open the WeChat original directly."
+                        } else {
+                            "该文章预览按钮已失效，请直接打开微信原文。"
+                        }),
                         true,
                     )
                     .await;
@@ -1966,7 +2172,15 @@ impl Bridge {
             {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("当前绑定已更改。"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Current chat binding has changed."
+                        } else {
+                            "当前绑定已更改。"
+                        }),
+                        true,
+                    )
                     .await;
                 return;
             }
@@ -1976,14 +2190,30 @@ impl Bridge {
                     drop(inter);
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("正在生成即时预览，请稍候…"), false)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Generating Instant View, please wait..."
+                            } else {
+                                "正在生成即时预览，请稍候…"
+                            }),
+                            false,
+                        )
                         .await;
                     return;
                 }
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("⚡ 正在生成即时预览…"), false)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "⚡ Generating Instant View..."
+                    } else {
+                        "⚡ 正在生成即时预览…"
+                    }),
+                    false,
+                )
                 .await;
             let service = self.clone();
             let chat_id = m.chat.id;
@@ -1997,7 +2227,11 @@ impl Bridge {
                 .await;
                 service.interactions.lock().await.wap_active.remove(&dedup_key);
                 let orig_btn = InlineKeyboardMarkup::single_row(vec![InlineButton::url(
-                    "🔗 查看微信原文",
+                    if en {
+                        "🔗 View WeChat Original"
+                    } else {
+                        "🔗 查看微信原文"
+                    },
                     article.url.trim(),
                 )]);
                 match result {
@@ -2012,11 +2246,19 @@ impl Bridge {
                         } else {
                             page.title.trim()
                         };
-                        let html = format!(
-                            "⚡ <b>即时预览</b>{author_badge}\n<a href=\"{}\">{}</a>",
-                            escape_html(&page.url),
-                            escape_html(display_title),
-                        );
+                        let html = if en {
+                            format!(
+                                "⚡ <b>Instant View</b>{author_badge}\n<a href=\"{}\">{}</a>",
+                                escape_html(&page.url),
+                                escape_html(display_title),
+                            )
+                        } else {
+                            format!(
+                                "⚡ <b>即时预览</b>{author_badge}\n<a href=\"{}\">{}</a>",
+                                escape_html(&page.url),
+                                escape_html(display_title),
+                            )
+                        };
                         let opts = SendOptions {
                             topic_id,
                             reply_to_message_id: Some(msg_id),
@@ -2032,14 +2274,21 @@ impl Bridge {
                     other => {
                         let reason = match other {
                             Ok(Err(err)) => clip_utf8(&err.to_string(), 80),
-                            Err(_) => "抓取超时".to_string(),
+                            Err(_) => if en { "Fetch timed out" } else { "抓取超时" }.to_string(),
                             Ok(Ok(_)) => String::new(),
                         };
                         warn!(%reason, chat_id, msg_id, "Telegraph article preview callback failed");
-                        let html = format!(
-                            "⚠️ 暂无法生成即时预览（{}），请直接打开微信原文。",
-                            escape_html(&reason)
-                        );
+                        let html = if en {
+                            format!(
+                                "⚠️ Unable to generate Instant View ({}). Please open the WeChat original directly.",
+                                escape_html(&reason)
+                            )
+                        } else {
+                            format!(
+                                "⚠️ 暂无法生成即时预览（{}），请直接打开微信原文。",
+                                escape_html(&reason)
+                            )
+                        };
                         let opts = SendOptions {
                             topic_id,
                             reply_to_message_id: Some(msg_id),
@@ -2089,7 +2338,15 @@ impl Bridge {
                 let Some(wxid) = self.active_wxid().await else {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "WeChat is not logged in"
+                            } else {
+                                "微信未登录"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 };
@@ -2104,7 +2361,15 @@ impl Bridge {
                     if !bound_ok {
                         let _ = self
                             .tg
-                            .answer_callback_query(&cb.id, Some("当前绑定已更改。"), true)
+                            .answer_callback_query(
+                                &cb.id,
+                                Some(if en {
+                                    "Current chat binding has changed."
+                                } else {
+                                    "当前绑定已更改。"
+                                }),
+                                true,
+                            )
                             .await;
                         return;
                     }
@@ -2120,7 +2385,11 @@ impl Bridge {
                                 .tg
                                 .answer_callback_query(
                                     &cb.id,
-                                    Some("正在识别或已转写过该语音，请稍候。"),
+                                    Some(if en {
+                                        "This voice message is already being transcribed or has been transcribed. Please wait."
+                                    } else {
+                                        "正在识别或已转写过该语音，请稍候。"
+                                    }),
                                     false,
                                 )
                                 .await;
@@ -2132,7 +2401,15 @@ impl Bridge {
                     }
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("正在使用微信语音识别…"), false)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Transcribing via WeChat voice recognition..."
+                            } else {
+                                "正在使用微信语音识别…"
+                            }),
+                            false,
+                        )
                         .await;
                     // Preserve any non-`wvt:` inline buttons on this message when clearing the button.
                     let remaining_kb = remaining_markup_without_prefix(m.reply_markup.as_ref(), "wvt:");
@@ -2143,9 +2420,14 @@ impl Bridge {
                     let msg_id = m.message_id;
                     let topic_id = m.message_thread_id;
                     let retry_cb = format!("wvt:{tok}");
-                    let busy_kb = InlineKeyboardMarkup::single_row(vec![
-                        InlineButton::callback("⏳ 正在识别…", "noop"),
-                    ]);
+                    let busy_kb = InlineKeyboardMarkup::single_row(vec![InlineButton::callback(
+                        if en {
+                            "⏳ Transcribing..."
+                        } else {
+                            "⏳ 正在识别…"
+                        },
+                        "noop",
+                    )]);
                     let _ = service
                         .tg
                         .edit_message_reply_markup(chat_id, msg_id, Some(&busy_kb))
@@ -2287,11 +2569,17 @@ impl Bridge {
                                 // Allow immediate retry after failure.
                                 service.interactions.lock().await.wvt_recent.remove(&dedup_key);
                                 let mut retry_rows = remaining_kb.rows;
-                                retry_rows.push(vec![InlineButton::callback(
-                                    "🔄 转写未完成 · 点击重试",
-                                    retry_cb,
-                                )
-                                .with_style("primary")]);
+                                retry_rows.push(vec![
+                                    InlineButton::callback(
+                                        if en {
+                                            "🔄 Transcription failed · Tap to retry"
+                                        } else {
+                                            "🔄 转写未完成 · 点击重试"
+                                        },
+                                        retry_cb,
+                                    )
+                                    .with_style("primary"),
+                                ]);
                                 let retry_kb = InlineKeyboardMarkup { rows: retry_rows };
                                 let _ = service
                                     .tg
@@ -2304,7 +2592,15 @@ impl Bridge {
             } else {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("原语音记录已过期，请在微信查看。"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Original voice record has expired. Please view it in WeChat."
+                        } else {
+                            "原语音记录已过期，请在微信查看。"
+                        }),
+                        true,
+                    )
                     .await;
             }
             return;
@@ -2343,7 +2639,15 @@ impl Bridge {
                 let Some(wxid) = self.active_wxid().await else {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "WeChat is not logged in"
+                            } else {
+                                "微信未登录"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 };
@@ -2361,14 +2665,30 @@ impl Bridge {
                 if !allowed {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("当前绑定已更改。"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Current chat binding has changed."
+                            } else {
+                                "当前绑定已更改。"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 }
                 if send_id.is_empty() {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("红包参数无效，请在微信查看。"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Invalid red packet parameters. Please view in WeChat."
+                            } else {
+                                "红包参数无效，请在微信查看。"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 }
@@ -2386,7 +2706,11 @@ impl Bridge {
                         .tg
                         .answer_callback_query(
                             &cb.id,
-                            Some("请在微信核对领取状态，不能重复提交。"),
+                            Some(if en {
+                                "Please check claim status in WeChat; do not resubmit."
+                            } else {
+                                "请在微信核对领取状态，不能重复提交。"
+                            }),
                             true,
                         )
                         .await;
@@ -2399,7 +2723,15 @@ impl Bridge {
                         drop(inter);
                         let _ = self
                             .tg
-                            .answer_callback_query(&cb.id, Some("正在拆红包中，请稍候…"), false)
+                            .answer_callback_query(
+                                &cb.id,
+                                Some(if en {
+                                    "Opening red packet, please wait..."
+                                } else {
+                                    "正在拆红包中，请稍候…"
+                                }),
+                                false,
+                            )
                             .await;
                         return;
                     }
@@ -2415,7 +2747,11 @@ impl Bridge {
                         .tg
                         .answer_callback_query(
                             &cb.id,
-                            Some("请在微信核对领取状态，不能重复提交。"),
+                            Some(if en {
+                                "Please check claim status in WeChat; do not resubmit."
+                            } else {
+                                "请在微信核对领取状态，不能重复提交。"
+                            }),
                             true,
                         )
                         .await;
@@ -2458,7 +2794,15 @@ impl Bridge {
                 // Acknowledge callback immediately so Telegram doesn't time out during the 1-2s delay.
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("正在拆红包..."), false)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Opening red packet..."
+                        } else {
+                            "正在拆红包..."
+                        }),
+                        false,
+                    )
                     .await;
                 let jitter_ms = 1000 + (Utc::now().timestamp_subsec_millis() as u64 % 1500);
                 tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
@@ -2537,7 +2881,15 @@ impl Bridge {
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("红包已处理或已失效，请在微信查看。"), true)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Red packet already handled or expired. Please view in WeChat."
+                    } else {
+                        "红包已处理或已失效，请在微信查看。"
+                    }),
+                    true,
+                )
                 .await;
             return;
         }
@@ -2563,7 +2915,15 @@ impl Bridge {
             {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("原名片不可用或绑定已改变。"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Original contact card unavailable or binding changed."
+                        } else {
+                            "原名片不可用或绑定已改变。"
+                        }),
+                        true,
+                    )
                     .await;
                 return;
             }
@@ -2662,7 +3022,15 @@ impl Bridge {
             if !msg.is_some_and(|m| m.chat.id == self.owner_id() && m.chat.kind == "private") {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("请在机器人私聊中处理好友请求。"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Please handle friend requests in a private chat with the bot."
+                        } else {
+                            "请在机器人私聊中处理好友请求。"
+                        }),
+                        true,
+                    )
                     .await;
                 return;
             }
@@ -2714,7 +3082,15 @@ impl Bridge {
                 let Some(wxid) = self.active_wxid().await else {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "WeChat is not logged in"
+                            } else {
+                                "微信未登录"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 };
@@ -2727,7 +3103,15 @@ impl Bridge {
                         let _ = self.store.set_kv(&fr_kv_key, "").await;
                         let _ = self
                             .tg
-                            .answer_callback_query(&cb.id, Some("已通过好友请求"), false)
+                            .answer_callback_query(
+                                &cb.id,
+                                Some(if en {
+                                    "Friend request accepted"
+                                } else {
+                                    "已通过好友请求"
+                                }),
+                                false,
+                            )
                             .await;
                         if let Some(m) = msg {
                             let profile = if !from_username.trim().is_empty() {
@@ -2771,13 +3155,15 @@ impl Bridge {
                                 .unwrap_or_else(|| {
                                     if !from_username.trim().is_empty() {
                                         from_username.trim().to_string()
+                                    } else if en {
+                                        "New Friend".to_string()
                                     } else {
                                         "新好友".to_string()
                                     }
                                 });
                             let sex_tag = match profile.as_ref().map(|p| p.sex).unwrap_or(0) {
-                                1 => " · 男",
-                                2 => " · 女",
+                                1 => if en { " · Male" } else { " · 男" },
+                                2 => if en { " · Female" } else { " · 女" },
                                 _ => "",
                             };
                             let mut meta = Vec::new();
@@ -2786,7 +3172,11 @@ impl Bridge {
                                     && !c.nickname.trim().is_empty()
                                     && c.remark.trim() != c.nickname.trim()
                                 {
-                                    meta.push(format!("昵称：{}", escape_html(c.nickname.trim())));
+                                    meta.push(if en {
+                                        format!("Nickname: {}", escape_html(c.nickname.trim()))
+                                    } else {
+                                        format!("昵称：{}", escape_html(c.nickname.trim()))
+                                    });
                                 }
                                 let id_val = if !c.alias.trim().is_empty() {
                                     c.alias.trim()
@@ -2804,19 +3194,34 @@ impl Bridge {
                                     ""
                                 };
                                 if !id_val.is_empty() {
-                                    meta.push(format!("微信号：<code>{}</code>", escape_html(id_val)));
+                                    meta.push(if en {
+                                        format!("WeChat ID: <code>{}</code>", escape_html(id_val))
+                                    } else {
+                                        format!("微信号：<code>{}</code>", escape_html(id_val))
+                                    });
                                 }
                             } else if !from_username.trim().is_empty()
                                 && !from_username.contains('@')
                             {
-                                meta.push(format!(
-                                    "微信号：<code>{}</code>",
-                                    escape_html(from_username.trim())
-                                ));
+                                meta.push(if en {
+                                    format!(
+                                        "WeChat ID: <code>{}</code>",
+                                        escape_html(from_username.trim())
+                                    )
+                                } else {
+                                    format!(
+                                        "微信号：<code>{}</code>",
+                                        escape_html(from_username.trim())
+                                    )
+                                });
                             }
                             if let Some(p) = profile.as_ref() {
                                 if !p.region.trim().is_empty() {
-                                    meta.push(format!("地区：{}", escape_html(p.region.trim())));
+                                    meta.push(if en {
+                                        format!("Region: {}", escape_html(p.region.trim()))
+                                    } else {
+                                        format!("地区：{}", escape_html(p.region.trim()))
+                                    });
                                 }
                                 if !p.signature.trim().is_empty() {
                                     let sig: String = p.signature.trim().chars().take(140).collect();
@@ -2825,15 +3230,26 @@ impl Bridge {
                                     } else {
                                         ""
                                     };
-                                    meta.push(format!("签名：{}{suffix}", escape_html(&sig)));
+                                    meta.push(if en {
+                                        format!("Bio: {}{suffix}", escape_html(&sig))
+                                    } else {
+                                        format!("签名：{}{suffix}", escape_html(&sig))
+                                    });
                                 }
                             }
                             let mut card_lines = vec![
                                 format!("<b>{}</b>{sex_tag}", escape_html(&display_name)),
-                                format!(
-                                    "{}已通过好友验证，现在可以开始聊天了",
-                                    telegram::bot_ui_prefix("✅ ")
-                                ),
+                                if en {
+                                    format!(
+                                        "{}Friend request accepted. You can start chatting now",
+                                        telegram::bot_ui_prefix("✅ ")
+                                    )
+                                } else {
+                                    format!(
+                                        "{}已通过好友验证，现在可以开始聊天了",
+                                        telegram::bot_ui_prefix("✅ ")
+                                    )
+                                },
                             ];
                             if !meta.is_empty() {
                                 card_lines.push(String::new());
@@ -2852,8 +3268,15 @@ impl Bridge {
                             };
                             let reply_markup = remark_cb.map(|cb_data| {
                                 InlineKeyboardMarkup::single_row(vec![
-                                    InlineButton::callback("✏️ 修改备注", cb_data)
-                                        .with_style("primary"),
+                                    InlineButton::callback(
+                                        if en {
+                                            "✏️ Edit Remark"
+                                        } else {
+                                            "✏️ 修改备注"
+                                        },
+                                        cb_data,
+                                    )
+                                    .with_style("primary"),
                                 ])
                             });
                             let card_opts = SendOptions {
@@ -2904,14 +3327,30 @@ impl Bridge {
                     Err(e) => {
                         let _ = self
                             .tg
-                            .answer_callback_query(&cb.id, Some("通过好友请求失败"), false)
+                            .answer_callback_query(
+                                &cb.id,
+                                Some(if en {
+                                    "Failed to accept friend request"
+                                } else {
+                                    "通过好友请求失败"
+                                }),
+                                false,
+                            )
                             .await;
                         if let Some(m) = msg {
+                            let err_msg = if en {
+                                format!(
+                                    "Failed to accept friend request: {}",
+                                    escape_html(&e.to_string())
+                                )
+                            } else {
+                                format!("通过好友请求失败：{}", escape_html(&e.to_string()))
+                            };
                             let _ = self
                                 .tg
                                 .send_message(
                                     m.chat.id,
-                                    &format!("通过好友请求失败：{}", escape_html(&e.to_string())),
+                                    &err_msg,
                                     &SendOptions {
                                         topic_id: m.message_thread_id,
                                         ..Default::default()
@@ -2925,7 +3364,15 @@ impl Bridge {
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("好友请求已处理或已过期"), true)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Friend request already handled or expired"
+                    } else {
+                        "好友请求已处理或已过期"
+                    }),
+                    true,
+                )
                 .await;
             if let Some(m) = msg {
                 let _ = self.tg.delete_message(m.chat.id, m.message_id).await;
@@ -2949,21 +3396,45 @@ impl Bridge {
             if !allowed_chat {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("请在机器人私聊或对应好友群中修改备注。"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Please edit remarks in a private chat with the bot or the friend's bound chat."
+                        } else {
+                            "请在机器人私聊或对应好友群中修改备注。"
+                        }),
+                        true,
+                    )
                     .await;
                 return;
             }
             let Some(account) = self.active_wxid().await else {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "WeChat is not logged in"
+                        } else {
+                            "微信未登录"
+                        }),
+                        true,
+                    )
                     .await;
                 return;
             };
             if target_wxid.is_empty() {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("无效的好友 ID"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Invalid friend ID"
+                        } else {
+                            "无效的好友 ID"
+                        }),
+                        true,
+                    )
                     .await;
                 return;
             }
@@ -2995,20 +3466,36 @@ impl Bridge {
                 .unwrap_or_else(|| target_wxid.to_string());
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("请输入新备注"), false)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Please enter the new remark"
+                    } else {
+                        "请输入新备注"
+                    }),
+                    false,
+                )
                 .await;
+            let prompt_msg = if en {
+                format!(
+                    "Send the new remark for <b>{}</b> (send <code>-</code> to clear).",
+                    escape_html(&display)
+                )
+            } else {
+                format!(
+                    "请直接发送给 <b>{}</b> 设置的新备注（发送 <code>-</code> 清空备注）。",
+                    escape_html(&display)
+                )
+            };
             let _ = self
                 .tg
                 .send_message(
                     m.chat.id,
-                    &format!(
-                        "请直接发送给 <b>{}</b> 设置的新备注（发送 <code>-</code> 清空备注）。",
-                        escape_html(&display)
-                    ),
+                    &prompt_msg,
                     &SendOptions {
                         topic_id: m.message_thread_id,
                         reply_to_message_id: Some(m.message_id),
-                        reply_markup: Some(prompt_cancel_markup(false)),
+                        reply_markup: Some(prompt_cancel_markup(en)),
                         ..Default::default()
                     },
                 )
@@ -3074,14 +3561,30 @@ impl Bridge {
                 let Some(wxid) = active_wxid_opt else {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "WeChat is not logged in"
+                            } else {
+                                "微信未登录"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 };
                 if receiver_mismatch || payer == wxid {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("请在微信核对原转账。"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Please verify the original transfer in WeChat."
+                            } else {
+                                "请在微信核对原转账。"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 }
@@ -3096,7 +3599,15 @@ impl Bridge {
                     }
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("该转账已过期"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "This transfer has expired"
+                            } else {
+                                "该转账已过期"
+                            }),
+                            true,
+                        )
                         .await;
                     if let Some(m) = msg {
                         let tf_key = format!("tf-state:{wxid}:{transfer_id}");
@@ -3110,8 +3621,13 @@ impl Bridge {
                             .filter(|v| v.is_object())
                             .unwrap_or_else(|| serde_json::json!({}));
                         if state.get("status").and_then(|v| v.as_str()) != Some("received") {
+                            let expired_detail = if en {
+                                "This transfer has expired. Please view in WeChat"
+                            } else {
+                                "该转账已过期，请在微信查看"
+                            };
                             state["status"] = serde_json::json!("expired");
-                            state["detail"] = serde_json::json!("该转账已过期，请在微信查看");
+                            state["detail"] = serde_json::json!(expired_detail);
                             state["chatId"] = serde_json::json!(m.chat.id);
                             state["msgId"] = serde_json::json!(m.message_id);
                             state["feeDesc"] = serde_json::json!(fee_norm);
@@ -3127,13 +3643,17 @@ impl Bridge {
                             } else {
                                 let st_tok = self.interactions.lock().await.register_callback(
                                     PendingCallbackAction::StatusAlert {
-                                        text: "该转账已过期，请在微信查看".into(),
+                                        text: expired_detail.into(),
                                     },
                                 );
                                 format!("tfs:{st_tok}")
                             };
                             rows.push(vec![InlineButton::callback(
-                                "接收失败 · 请在微信查看",
+                                if en {
+                                    "Failed · View in WeChat"
+                                } else {
+                                    "接收失败 · 请在微信查看"
+                                },
                                 cb_data,
                             )]);
                             let _ = self
@@ -3167,7 +3687,15 @@ impl Bridge {
                 if !allowed {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("请在微信核对原转账。"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Please verify the original transfer in WeChat."
+                            } else {
+                                "请在微信核对原转账。"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 }
@@ -3182,7 +3710,11 @@ impl Bridge {
                         .tg
                         .answer_callback_query(
                             &cb.id,
-                            Some("请在微信核对转账状态，不能重复提交。"),
+                            Some(if en {
+                                "Please verify transfer status in WeChat; do not resubmit."
+                            } else {
+                                "请在微信核对转账状态，不能重复提交。"
+                            }),
                             true,
                         )
                         .await;
@@ -3199,31 +3731,59 @@ impl Bridge {
                 let (status_str, alert_msg, btn_label) = match outcome {
                     wechat_pad::TransferSubmitOutcome::SubmittedPendingReceipt => (
                         "unknown",
-                        "收款请求已提交，结果待微信回执确认，请以微信客户端为准。",
-                        "结果待核实 · 请在微信查看",
+                        if en {
+                            "Transfer acceptance submitted; awaiting WeChat confirmation. Please check WeChat."
+                        } else {
+                            "收款请求已提交，结果待微信回执确认，请以微信客户端为准。"
+                        },
+                        if en {
+                            "Pending · View in WeChat"
+                        } else {
+                            "结果待核实 · 请在微信查看"
+                        },
                     ),
                     wechat_pad::TransferSubmitOutcome::Unavailable(reason) => {
                         warn!(%reason, "confirm_transfer unavailable on current protocol");
                         (
                             "unavailable",
-                            "当前协议不支持直接收款，请在微信客户端查看。",
-                            "请在微信查看",
+                            if en {
+                                "Current protocol does not support direct transfer acceptance. Please check in WeChat."
+                            } else {
+                                "当前协议不支持直接收款，请在微信客户端查看。"
+                            },
+                            if en { "View in WeChat" } else { "请在微信查看" },
                         )
                     }
                     wechat_pad::TransferSubmitOutcome::Failed(reason) => {
                         warn!(%reason, "confirm_transfer rejected");
                         (
                             "failed",
-                            "接收失败，请在微信客户端查看。",
-                            "接收失败 · 请在微信查看",
+                            if en {
+                                "Receive failed. Please check in WeChat."
+                            } else {
+                                "接收失败，请在微信客户端查看。"
+                            },
+                            if en {
+                                "Failed · View in WeChat"
+                            } else {
+                                "接收失败 · 请在微信查看"
+                            },
                         )
                     }
                     wechat_pad::TransferSubmitOutcome::Unknown => {
                         warn!("confirm_transfer outcome unknown");
                         (
                             "unknown",
-                            "结果待核实，请在微信客户端查看。",
-                            "结果待核实 · 请在微信查看",
+                            if en {
+                                "Status unconfirmed. Please check in WeChat."
+                            } else {
+                                "结果待核实，请在微信客户端查看。"
+                            },
+                            if en {
+                                "Pending · View in WeChat"
+                            } else {
+                                "结果待核实 · 请在微信查看"
+                            },
                         )
                     }
                 };
@@ -3246,7 +3806,7 @@ impl Bridge {
                     let detail = latest_state
                         .as_ref()
                         .and_then(|s| s.get("detail").and_then(|v| v.as_str()))
-                        .unwrap_or("✅ 已收款");
+                        .unwrap_or(if en { "✅ Received" } else { "✅ 已收款" });
                     let _ = self
                         .tg
                         .answer_callback_query(&cb.id, Some(detail), true)
@@ -3298,7 +3858,15 @@ impl Bridge {
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("转账操作已处理或已过期"), false)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Transfer already handled or expired"
+                    } else {
+                        "转账操作已处理或已过期"
+                    }),
+                    false,
+                )
                 .await;
             return;
         }
@@ -3310,7 +3878,15 @@ impl Bridge {
                 let Some(wxid) = self.active_wxid().await else {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "WeChat is not logged in"
+                            } else {
+                                "微信未登录"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 };
@@ -3320,7 +3896,15 @@ impl Bridge {
                 {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("群绑定已改变，请重新操作"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Group binding has changed; please retry"
+                            } else {
+                                "群绑定已改变，请重新操作"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 }
@@ -3340,7 +3924,11 @@ impl Bridge {
                                 .tg
                                 .answer_callback_query(
                                     &cb.id,
-                                    Some("微信已退群，但本地解绑失败，请核对绑定。"),
+                                    Some(if en {
+                                        "Left the WeChat group, but local unbind failed. Please check bindings."
+                                    } else {
+                                        "微信已退群，但本地解绑失败，请核对绑定。"
+                                    }),
                                     true,
                                 )
                                 .await;
@@ -3348,16 +3936,32 @@ impl Bridge {
                         }
                         let _ = self
                             .tg
-                            .answer_callback_query(&cb.id, Some("已退出微信群并解除绑定"), false)
+                            .answer_callback_query(
+                                &cb.id,
+                                Some(if en {
+                                    "Left WeChat group and unbound"
+                                } else {
+                                    "已退出微信群并解除绑定"
+                                }),
+                                false,
+                            )
                             .await;
                         if let Some(m) = msg {
                             let card_ref = m.card_ref(Some(cb.from.id));
                             let compat = self.is_compat_mode(m.chat.id).await;
-                            let done_html = format!(
-                                "<b>✅ 已退出微信群聊</b>\n\n群聊：<code>{}</code> (<code>{}</code>)\n\n<i>已清理本地群缓存并解除绑定，Telegram 历史消息未删除。</i>",
-                                escape_html(&title),
-                                escape_html(&room_wxid)
-                            );
+                            let done_html = if en {
+                                format!(
+                                    "<b>✅ Left WeChat Group</b>\n\nGroup: <code>{}</code> (<code>{}</code>)\n\n<i>Local group cache cleared and binding removed. Telegram message history was not deleted.</i>",
+                                    escape_html(&title),
+                                    escape_html(&room_wxid)
+                                )
+                            } else {
+                                format!(
+                                    "<b>✅ 已退出微信群聊</b>\n\n群聊：<code>{}</code> (<code>{}</code>)\n\n<i>已清理本地群缓存并解除绑定，Telegram 历史消息未删除。</i>",
+                                    escape_html(&title),
+                                    escape_html(&room_wxid)
+                                )
+                            };
                             let _ = self
                                 .tg
                                 .deliver_rich_card_ref(
@@ -3376,17 +3980,29 @@ impl Bridge {
                         }
                     }
                     Err(e) => {
+                        let alert = if en {
+                            format!("Failed to leave group: {e}")
+                        } else {
+                            format!("退群失败：{e}")
+                        };
                         let _ = self
                             .tg
-                            .answer_callback_query(&cb.id, Some(&format!("退群失败：{e}")), true)
+                            .answer_callback_query(&cb.id, Some(&alert), true)
                             .await;
                         if let Some(m) = msg {
                             let card_ref = m.card_ref(Some(cb.from.id));
                             let compat = self.is_compat_mode(m.chat.id).await;
-                            let err_html = format!(
-                                "<b>❌ 退出群聊失败</b>\n\n{}",
-                                escape_html(&e.to_string())
-                            );
+                            let err_html = if en {
+                                format!(
+                                    "<b>❌ Failed to Leave Group</b>\n\n{}",
+                                    escape_html(&e.to_string())
+                                )
+                            } else {
+                                format!(
+                                    "<b>❌ 退出群聊失败</b>\n\n{}",
+                                    escape_html(&e.to_string())
+                                )
+                            };
                             let _ = self
                                 .tg
                                 .deliver_rich_card_ref(
@@ -3398,7 +4014,14 @@ impl Bridge {
                                     &SendOptions {
                                         topic_id: m.message_thread_id,
                                         reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
-                                            InlineButton::callback("返回群管理", "gm:cancel"),
+                                            InlineButton::callback(
+                                                if en {
+                                                    "Back to Group Panel"
+                                                } else {
+                                                    "返回群管理"
+                                                },
+                                                "gm:cancel",
+                                            ),
                                         ])),
                                         ..Default::default()
                                     },
@@ -3658,7 +4281,11 @@ impl Bridge {
                     .tg
                     .answer_callback_query(
                         &cb.id,
-                        Some("群管理菜单已过期或绑定已变化，请重新发送 /group。"),
+                        Some(if en {
+                            "Group menu expired or binding changed. Please send /group again."
+                        } else {
+                            "群管理菜单已过期或绑定已变化，请重新发送 /group。"
+                        }),
                         true,
                     )
                     .await;
@@ -3672,7 +4299,11 @@ impl Bridge {
                 }
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("已取消"), false)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en { "Cancelled" } else { "已取消" }),
+                        false,
+                    )
                     .await;
                 let card_ref = m.card_ref(Some(cb.from.id));
                 self.show_group_panel_card_ref(
@@ -3687,7 +4318,15 @@ impl Bridge {
             if binding.is_room == (action == "fremark") {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("当前会话不支持此操作"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "This operation is not supported in this chat"
+                        } else {
+                            "当前会话不支持此操作"
+                        }),
+                        true,
+                    )
                     .await;
                 return;
             }
@@ -3754,15 +4393,31 @@ impl Bridge {
                     None
                 };
                 let status = if let Some(cnt) = member_count {
-                    format!("<i>已从微信同步最新群信息（群成员 {cnt} 人）</i>")
+                    if en {
+                        format!("<i>Synced latest group info from WeChat ({cnt} members)</i>")
+                    } else {
+                        format!("<i>已从微信同步最新群信息（群成员 {cnt} 人）</i>")
+                    }
                 } else if updated {
-                    "<i>已刷新群信息</i>".to_string()
+                    if en {
+                        "<i>Group info refreshed</i>"
+                    } else {
+                        "<i>已刷新群信息</i>"
+                    }
+                    .to_string()
+                } else if en {
+                    "<i>Some group info could not be refreshed; cached data may still be shown.</i>"
+                        .to_string()
                 } else {
                     "<i>部分群信息未能刷新，可能仍显示缓存。</i>".to_string()
                 };
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("已刷新"), false)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en { "Refreshed" } else { "已刷新" }),
+                        false,
+                    )
                     .await;
                 self.show_group_panel_card(
                     m.chat.id,
@@ -3789,19 +4444,49 @@ impl Bridge {
                     },
                 );
                 let kb = InlineKeyboardMarkup::single_row(vec![
-                    InlineButton::callback("⚠️ 确认退出群聊", format!("qg:{qg_token}"))
-                        .with_style("danger"),
-                    InlineButton::callback("❌ 取消并返回", format!("gm:cancel:{token}")),
+                    InlineButton::callback(
+                        if en {
+                            "⚠️ Confirm Quit Group"
+                        } else {
+                            "⚠️ 确认退出群聊"
+                        },
+                        format!("qg:{qg_token}"),
+                    )
+                    .with_style("danger"),
+                    InlineButton::callback(
+                        if en {
+                            "❌ Cancel & Back"
+                        } else {
+                            "❌ 取消并返回"
+                        },
+                        format!("gm:cancel:{token}"),
+                    ),
                 ]);
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("请再次确认退出群聊"), false)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Please confirm leaving the group"
+                        } else {
+                            "请再次确认退出群聊"
+                        }),
+                        false,
+                    )
                     .await;
-                let confirm_html = format!(
-                    "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
-                    escape_html(&title),
-                    escape_html(room_wxid)
-                );
+                let confirm_html = if en {
+                    format!(
+                        "<b>⚠️ Confirm leaving WeChat group?</b>\n\nTarget group: <b>{}</b>\nWeChat group ID: <code>{}</code>\n\n<i>After leaving, you will no longer receive messages from this group and this cannot be undone. The local binding will be removed, while existing Telegram history will remain.</i>",
+                        escape_html(&title),
+                        escape_html(room_wxid)
+                    )
+                } else {
+                    format!(
+                        "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
+                        escape_html(&title),
+                        escape_html(room_wxid)
+                    )
+                };
                 let card_ref = m.card_ref(Some(cb.from.id));
                 let compat =
                     self.compatible_display(m.chat.id).await || !self.cfg.rich_messages_enabled;
@@ -3861,7 +4546,13 @@ impl Bridge {
                         && cached_owner.as_deref() == Some(account.as_str()));
                 if !is_admin {
                     let alert = if action == "rename" {
-                        "权限不足：仅群主或群管理员可以修改群名称"
+                        if en {
+                            "Permission denied: only group owner or admins can rename the group"
+                        } else {
+                            "权限不足：仅群主或群管理员可以修改群名称"
+                        }
+                    } else if en {
+                        "Permission denied: only group owner or admins can edit the announcement"
                     } else {
                         "权限不足：仅群主或群管理员可以修改群公告"
                     };
@@ -3875,33 +4566,77 @@ impl Bridge {
             let (command, prompt_title, prompt_body) = match action {
                 "remark" => (
                     "/remark",
-                    "✏️ 修改群备注",
-                    "请直接发送新的群备注（发送 <code>-</code> 清空，仅自己可见）。",
+                    if en {
+                        "✏️ Edit Group Remark"
+                    } else {
+                        "✏️ 修改群备注"
+                    },
+                    if en {
+                        "Send the new group remark (send <code>-</code> to clear; visible only to you)."
+                    } else {
+                        "请直接发送新的群备注（发送 <code>-</code> 清空，仅自己可见）。"
+                    },
                 ),
                 "fremark" => (
                     "/remark",
-                    "✏️ 修改好友备注",
-                    "请直接发送新的好友备注（发送 <code>-</code> 清空备注）。",
+                    if en {
+                        "✏️ Edit Friend Remark"
+                    } else {
+                        "✏️ 修改好友备注"
+                    },
+                    if en {
+                        "Send the new friend remark (send <code>-</code> to clear)."
+                    } else {
+                        "请直接发送新的好友备注（发送 <code>-</code> 清空备注）。"
+                    },
                 ),
                 "nick" => (
                     "/nick",
-                    "🪪 修改我的群昵称",
-                    "请直接发送你在本群内的新昵称（发送 <code>-</code> 清空自定义昵称）。",
+                    if en {
+                        "🪪 Edit My Group Nickname"
+                    } else {
+                        "🪪 修改我的群昵称"
+                    },
+                    if en {
+                        "Send your new nickname in this group (send <code>-</code> to clear)."
+                    } else {
+                        "请直接发送你在本群内的新昵称（发送 <code>-</code> 清空自定义昵称）。"
+                    },
                 ),
                 "rename" => (
                     "/rename",
-                    "🏷 修改群实际名称",
-                    "请直接发送新的微信群实际名称（仅群主/管理员可操作）。",
+                    if en {
+                        "🏷 Edit Group Name"
+                    } else {
+                        "🏷 修改群实际名称"
+                    },
+                    if en {
+                        "Send the new WeChat group name (group owner/admins only)."
+                    } else {
+                        "请直接发送新的微信群实际名称（仅群主/管理员可操作）。"
+                    },
                 ),
                 "announce" => (
                     "/announce",
-                    "📢 修改群公告",
-                    "请直接发送新的群公告内容（发送 <code>-</code> 清空，仅群主/管理员可操作）。",
+                    if en {
+                        "📢 Edit Group Announcement"
+                    } else {
+                        "📢 修改群公告"
+                    },
+                    if en {
+                        "Send the new group announcement (send <code>-</code> to clear; group owner/admins only)."
+                    } else {
+                        "请直接发送新的群公告内容（发送 <code>-</code> 清空，仅群主/管理员可操作）。"
+                    },
                 ),
                 _ => {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("未知操作"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en { "Unknown action" } else { "未知操作" }),
+                            true,
+                        )
                         .await;
                     return;
                 }
@@ -3929,14 +4664,29 @@ impl Bridge {
                     },
                 );
             }
-            let prompt_html = format!(
-                "<b>{prompt_title}</b>\n\n{prompt_body}\n\n<i>目标{}：{}</i>",
-                if binding.is_room { "群" } else { "好友" },
-                escape_html(&target_label)
-            );
+            let prompt_html = if en {
+                format!(
+                    "<b>{prompt_title}</b>\n\n{prompt_body}\n\n<i>Target {}: {}</i>",
+                    if binding.is_room { "group" } else { "friend" },
+                    escape_html(&target_label)
+                )
+            } else {
+                format!(
+                    "<b>{prompt_title}</b>\n\n{prompt_body}\n\n<i>目标{}：{}</i>",
+                    if binding.is_room { "群" } else { "好友" },
+                    escape_html(&target_label)
+                )
+            };
             let kb = InlineKeyboardMarkup::single_row(vec![
-                InlineButton::callback("❌ 取消并返回", format!("gm:cancel:{token}"))
-                    .with_style("danger"),
+                InlineButton::callback(
+                    if en {
+                        "❌ Cancel & Back"
+                    } else {
+                        "❌ 取消并返回"
+                    },
+                    format!("gm:cancel:{token}"),
+                )
+                .with_style("danger"),
             ]);
             let compat =
                 self.compatible_display(m.chat.id).await || !self.cfg.rich_messages_enabled;
@@ -3958,7 +4708,15 @@ impl Bridge {
                 .await;
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("请在输入框发送新内容"), false)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Send the new content in the input box"
+                    } else {
+                        "请在输入框发送新内容"
+                    }),
+                    false,
+                )
                 .await;
             return;
         }
@@ -3978,7 +4736,15 @@ impl Bridge {
             {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("原操作已失效。"), false)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Original action has expired."
+                        } else {
+                            "原操作已失效。"
+                        }),
+                        false,
+                    )
                     .await;
                 return;
             }
@@ -3987,7 +4753,7 @@ impl Bridge {
             }
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("已取消"), false)
+                .answer_callback_query(&cb.id, Some(if en { "Cancelled" } else { "已取消" }), false)
                 .await;
             return;
         }

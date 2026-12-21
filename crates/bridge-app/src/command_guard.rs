@@ -198,18 +198,30 @@ impl Bridge {
                         b.chars().take(500).collect::<String>()
                     } else {
                         match row.msg_type.as_deref() {
-                            Some("image") => "[图片]".into(),
-                            Some("video") => "[视频]".into(),
-                            Some("voice") => "[语音]".into(),
-                            Some("audio") => "[音频]".into(),
-                            Some("emoji" | "sticker") => "[表情]".into(),
-                            Some("file") => "[文件]".into(),
-                            Some("link" | "official_account" | "article") => "[链接]".into(),
-                            Some("chat_histroy") => "[聊天记录]".into(),
-                            Some("location") => "[位置]".into(),
-                            Some("red_packet") => "[红包]".into(),
-                            Some("transfer") => "[转账]".into(),
-                            _ => "[消息]".into(),
+                            Some("image") => bridge_core::i18n_text(en, "[图片]", "[Image]").into(),
+                            Some("video") => bridge_core::i18n_text(en, "[视频]", "[Video]").into(),
+                            Some("voice") => bridge_core::i18n_text(en, "[语音]", "[Voice]").into(),
+                            Some("audio") => bridge_core::i18n_text(en, "[音频]", "[Audio]").into(),
+                            Some("emoji" | "sticker") => {
+                                bridge_core::i18n_text(en, "[表情]", "[Sticker]").into()
+                            }
+                            Some("file") => bridge_core::i18n_text(en, "[文件]", "[File]").into(),
+                            Some("link" | "official_account" | "article") => {
+                                bridge_core::i18n_text(en, "[链接]", "[Link]").into()
+                            }
+                            Some("chat_histroy") => {
+                                bridge_core::i18n_text(en, "[聊天记录]", "[Chat History]").into()
+                            }
+                            Some("location") => {
+                                bridge_core::i18n_text(en, "[位置]", "[Location]").into()
+                            }
+                            Some("red_packet") => {
+                                bridge_core::i18n_text(en, "[红包]", "[Red Packet]").into()
+                            }
+                            Some("transfer") => {
+                                bridge_core::i18n_text(en, "[转账]", "[Transfer]").into()
+                            }
+                            _ => bridge_core::i18n_text(en, "[消息]", "[Message]").into(),
                         }
                     }
                 };
@@ -220,7 +232,8 @@ impl Bridge {
                     remote_id: Some(notice_remote),
                     sender_id: Some(wxid.to_string()),
                     sender_name: row.sender_name.clone(),
-                    body: "你撤回了一条消息".into(),
+                    body: bridge_core::i18n_text(en, "你撤回了一条消息", "You recalled a message")
+                        .into(),
                     direction: "outgoing".into(),
                     msg_type: Some("revoke_notice".into()),
                     status: "submitted".into(),
@@ -259,11 +272,16 @@ impl Bridge {
         Ok(())
     }
     pub(crate) async fn stale_command(&self, msg: &TgMessage) {
+        let en = self.is_en().await;
         let _ = self
             .tg
             .send_message(
                 msg.chat.id,
-                "原操作与当前绑定不一致，已取消。",
+                bridge_core::i18n_text(
+                    en,
+                    "原操作与当前绑定不一致，已取消。",
+                    "Action cancelled because the binding has changed.",
+                ),
                 &SendOptions {
                     topic_id: msg.message_thread_id,
                     ..Default::default()

@@ -138,7 +138,7 @@ pub(crate) fn fallback_self_label(
     if !room && !official && own {
         let escaped = escape_html(sender.trim());
         let label = if escaped.is_empty() {
-            "我".to_string()
+            bridge_core::i18n_text(bridge_core::is_default_language_en(), "我", "Me").to_string()
         } else {
             escaped
         };
@@ -273,7 +273,11 @@ impl Bridge {
             raw_sender
         };
         let resolved_name = if sender_id == "app" && official {
-            "服务通知"
+            bridge_core::i18n_text(
+                bridge_core::is_default_language_en(),
+                "服务通知",
+                "Service Notifications",
+            )
         } else if !raw_contact_name.is_empty() {
             raw_contact_name
         } else if !resolved_member.is_empty() {

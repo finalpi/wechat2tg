@@ -215,6 +215,9 @@ impl UserMtprotoClient {
     pub async fn request_login_code(&self, phone: &str) -> Result<UserAuthStep> {
         let normalized = phone.trim().to_string();
         if normalized.is_empty() {
+            if crate::is_default_language_en() {
+                bail!("Phone number cannot be empty, e.g. /tglogin +8613800138000");
+            }
             bail!("手机号不能为空，例如 /tglogin +8613800138000");
         }
         let token = self
@@ -234,6 +237,9 @@ impl UserMtprotoClient {
                 PendingAuth::AwaitingCode(t) => t,
                 other => {
                     *guard = other;
+                    if crate::is_default_language_en() {
+                        bail!("Please run /tglogin <phone> first to request a verification code");
+                    }
                     bail!("请先执行 /tglogin <手机号> 获取验证码");
                 }
             }
@@ -244,6 +250,9 @@ impl UserMtprotoClient {
                 let uid = user.id().bare_id().unwrap_or(0);
                 if self.expected_owner.is_some_and(|owner| owner != uid) {
                     self.sign_out().await?;
+                    if crate::is_default_language_en() {
+                        bail!("Signed-in Telegram account does not match the bot owner; aborted");
+                    }
                     bail!("登录的 Telegram 账号与机器人主人不一致，已中止");
                 }
                 self.store.set_kv("tg-user-signed-out", "0").await?;
@@ -266,10 +275,23 @@ impl UserMtprotoClient {
             }
             Err(SignInError::InvalidCode) => {
                 *self.pending_auth.lock().await = PendingAuth::AwaitingCode(token);
+                if crate::is_default_language_en() {
+                    bail!("Verification code is invalid or expired. Please enter /tgcode <code> again")
+                }
                 bail!("验证码无效或已过期，请重新输入 /tgcode <验证码>")
             }
-            Err(SignInError::SignUpRequired) => bail!("该手机号尚未注册 Telegram 账号"),
-            Err(err) => bail!("Telegram 登录失败: {err}"),
+            Err(SignInError::SignUpRequired) => {
+                if crate::is_default_language_en() {
+                    bail!("This phone number is not registered on Telegram")
+                }
+                bail!("该手机号尚未注册 Telegram 账号")
+            }
+            Err(err) => {
+                if crate::is_default_language_en() {
+                    bail!("Telegram sign-in failed: {err}")
+                }
+                bail!("Telegram 登录失败: {err}")
+            }
         }
     }
 
@@ -281,6 +303,9 @@ impl UserMtprotoClient {
                 PendingAuth::AwaitingPassword(t) => t,
                 other => {
                     *guard = other;
+                    if crate::is_default_language_en() {
+                        bail!("No 2FA password required right now. Please run /tglogin and /tgcode first");
+                    }
                     bail!("当前无需输入 2FA 密码，请先执行 /tglogin 与 /tgcode");
                 }
             }
@@ -295,6 +320,9 @@ impl UserMtprotoClient {
                 let uid = user.id().bare_id().unwrap_or(0);
                 if self.expected_owner.is_some_and(|owner| owner != uid) {
                     self.sign_out().await?;
+                    if crate::is_default_language_en() {
+                        bail!("Signed-in Telegram account does not match the bot owner; aborted");
+                    }
                     bail!("登录的 Telegram 账号与机器人主人不一致，已中止");
                 }
                 self.store.set_kv("tg-user-signed-out", "0").await?;
@@ -312,9 +340,17 @@ impl UserMtprotoClient {
             }
             Err(SignInError::InvalidPassword(retry_token)) => {
                 *self.pending_auth.lock().await = PendingAuth::AwaitingPassword(retry_token);
+                if crate::is_default_language_en() {
+                    bail!("Incorrect 2FA password. Please enter /tg2fa <password> again")
+                }
                 bail!("2FA 密码错误，请重新输入 /tg2fa <密码>")
             }
-            Err(err) => bail!("2FA 验证失败: {err}"),
+            Err(err) => {
+                if crate::is_default_language_en() {
+                    bail!("2FA verification failed: {err}")
+                }
+                bail!("2FA 验证失败: {err}")
+            }
         }
     }
 
@@ -676,7 +712,11 @@ impl UserMtprotoClient {
         bot_username: Option<&str>,
     ) -> Result<i64> {
         let safe_title = if title.trim().is_empty() {
-            "未命名".to_string()
+            if crate::is_default_language_en() {
+                "Untitled".to_string()
+            } else {
+                "未命名".to_string()
+            }
         } else {
             title.trim().chars().take(128).collect()
         };

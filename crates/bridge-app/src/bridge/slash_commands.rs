@@ -125,15 +125,43 @@ impl Bridge {
                         .await;
                     return;
                 }
+                let en = self.is_en().await;
                 if removed_at.is_some() {
-                    "已取消 @ 群成员。".into()
+                    if en {
+                        "Cancelled @ mention."
+                    } else {
+                        "已取消 @ 群成员。"
+                    }
+                    .into()
                 } else if let Some(cp) = removed_cmd {
                     match cp.command.as_str() {
-                        "/remark" => "已取消修改备注。".into(),
-                        "/nick" => "已取消修改群内昵称。".into(),
-                        "/follow" => "已取消扫码关注。".into(),
-                        _ => "已取消当前操作。".into(),
+                        "/remark" => if en {
+                            "Remark edit cancelled."
+                        } else {
+                            "已取消修改备注。"
+                        }
+                        .into(),
+                        "/nick" => if en {
+                            "Nickname edit cancelled."
+                        } else {
+                            "已取消修改群内昵称。"
+                        }
+                        .into(),
+                        "/follow" => if en {
+                            "Official follow cancelled."
+                        } else {
+                            "已取消扫码关注。"
+                        }
+                        .into(),
+                        _ => if en {
+                            "Cancelled."
+                        } else {
+                            "已取消当前操作。"
+                        }
+                        .into(),
                     }
+                } else if en {
+                    "Cancelled.".into()
                 } else {
                     "已取消当前操作。".into()
                 }
@@ -314,12 +342,22 @@ impl Bridge {
                             }
                         }
                         if !lines.is_empty() {
-                            let html = format!(
-                                "<b>跨群成员搜索</b>（<code>{}</code>，共 {} 条）\n\n{}",
-                                escape_html(q),
-                                lines.len(),
-                                lines.join("\n")
-                            );
+                            let en = self.is_en().await;
+                            let html = if en {
+                                format!(
+                                    "<b>Cross-group Member Search</b> (<code>{}</code>, {} results)\n\n{}",
+                                    escape_html(q),
+                                    lines.len(),
+                                    lines.join("\n")
+                                )
+                            } else {
+                                format!(
+                                    "<b>跨群成员搜索</b>（<code>{}</code>，共 {} 条）\n\n{}",
+                                    escape_html(q),
+                                    lines.len(),
+                                    lines.join("\n")
+                                )
+                            };
                             let _ = self
                                 .tg
                                 .deliver_rich_card_ref(
@@ -392,19 +430,35 @@ impl Bridge {
                                         title: b.title.clone(),
                                     },
                                 );
+                                let en = self.is_en().await;
                                 let kb = InlineKeyboardMarkup::single_row(vec![
                                     InlineButton::callback(
-                                        "⚠️ 确认退出群聊",
+                                        if en {
+                                            "⚠️ Confirm Quit Group"
+                                        } else {
+                                            "⚠️ 确认退出群聊"
+                                        },
                                         format!("qg:{qg_token}"),
                                     )
                                     .with_style("danger"),
-                                    InlineButton::callback("取消", "gm:cancel"),
+                                    InlineButton::callback(
+                                        if en { "Cancel" } else { "取消" },
+                                        "gm:cancel",
+                                    ),
                                 ]);
-                                let html = format!(
-                                    "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
-                                    escape_html(&b.title),
-                                    escape_html(&b.wxid)
-                                );
+                                let html = if en {
+                                    format!(
+                                        "<b>⚠️ Confirm leaving WeChat group?</b>\n\nTarget group: <b>{}</b>\nWeChat group ID: <code>{}</code>\n\n<i>After leaving, you will no longer receive messages from this group and this cannot be undone. The local binding will be removed, while existing Telegram history will remain.</i>",
+                                        escape_html(&b.title),
+                                        escape_html(&b.wxid)
+                                    )
+                                } else {
+                                    format!(
+                                        "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
+                                        escape_html(&b.title),
+                                        escape_html(&b.wxid)
+                                    )
+                                };
                                 let compat = self.compatible_display(msg.chat.id).await
                                     || !self.cfg.rich_messages_enabled;
                                 let _ = self
@@ -425,9 +479,18 @@ impl Bridge {
                                     .await;
                                 return;
                             }
+                            let en = self.is_en().await;
                             let _ = self
                                 .tg
-                                .send_message(msg.chat.id, "当前会话尚未绑定微信群。", &opts)
+                                .send_message(
+                                    msg.chat.id,
+                                    if en {
+                                        "This chat is not bound to a WeChat group."
+                                    } else {
+                                        "当前会话尚未绑定微信群。"
+                                    },
+                                    &opts,
+                                )
                                 .await;
                             return;
                         }
@@ -701,21 +764,42 @@ impl Bridge {
                             .await;
                         return;
                     }
-                    if is_fold {
+                    let en = self.is_en().await;
+                    let text = if is_fold {
                         if msg.chat.id < 0 && msg.message_thread_id.is_none() {
-                            "当前群尚未绑定微信会话。".into()
+                            if en {
+                                "This group is not bound to any WeChat chat."
+                            } else {
+                                "当前群尚未绑定微信会话。"
+                            }
+                        } else if en {
+                            "Use /fold inside a bound standalone group to fold it into a topic, or /popout inside a topic to extract it into a standalone group."
                         } else {
-                            "请在已绑定的独立群内使用 /fold 将该群收进话题；或在话题内使用 /popout 提取为独立群。".into()
+                            "请在已绑定的独立群内使用 /fold 将该群收进话题；或在话题内使用 /popout 提取为独立群。"
                         }
                     } else if msg.message_thread_id.is_some() {
-                        "当前话题尚未绑定微信会话。".into()
+                        if en {
+                            "This topic is not bound to any WeChat chat."
+                        } else {
+                            "当前话题尚未绑定微信会话。"
+                        }
+                    } else if en {
+                        "Use /popout inside a bound forum topic to extract it into a standalone group, or /fold inside a standalone group to fold it into a topic."
                     } else {
-                        "请在话题群的具体话题内使用 /popout 将该会话提取为独立群；或在独立群内使用 /fold 收入话题。".into()
-                    }
+                        "请在话题群的具体话题内使用 /popout 将该会话提取为独立群；或在独立群内使用 /fold 收入话题。"
+                    };
+                    text.into()
                 } else {
+                    let en = self.is_en().await;
                     self.switch_route(msg, cmd == "/fold", arg)
                         .await
-                        .unwrap_or_else(|e| format!("切换未完成：{}", escape_html(&e.to_string())))
+                        .unwrap_or_else(|e| {
+                            if en {
+                                format!("Switch failed: {}", escape_html(&e.to_string()))
+                            } else {
+                                format!("切换未完成：{}", escape_html(&e.to_string()))
+                            }
+                        })
                 }
             }
             "/add" | "/follow" | "/location" | "/creategroup" | "/remark" | "/nick" | "/at" => {
@@ -723,8 +807,9 @@ impl Bridge {
                 return;
             }
             "/invite" | "/rename" | "/announce" | "/quitgroup" => {
+                let en = self.is_en().await;
                 if self.active_wxid().await.is_none() {
-                    if self.is_en().await {
+                    if en {
                         "Please log in to WeChat first".into()
                     } else {
                         "请先登录微信".into()
@@ -737,10 +822,12 @@ impl Bridge {
                         .ok()
                         .flatten()
                     {
-                        None => {
+                        None => if en {
+                            "Please use /group inside a bound WeChat group or friend chat (use /creategroup to create a new group)."
+                        } else {
                             "请在已绑定的微信群或好友聊天中使用 /group（创建新群请使用 /creategroup）。"
-                                .into()
                         }
+                        .into(),
                         Some(b) if !b.is_room => {
                             self.show_group_panel_card(
                                 msg.chat.id,
@@ -763,15 +850,33 @@ impl Bridge {
                                 },
                             );
                             let kb = InlineKeyboardMarkup::single_row(vec![
-                                InlineButton::callback("⚠️ 确认退出群聊", format!("qg:{token}"))
-                                    .with_style("danger"),
-                                InlineButton::callback("取消", "gm:cancel"),
+                                InlineButton::callback(
+                                    if en {
+                                        "⚠️ Confirm Quit Group"
+                                    } else {
+                                        "⚠️ 确认退出群聊"
+                                    },
+                                    format!("qg:{token}"),
+                                )
+                                .with_style("danger"),
+                                InlineButton::callback(
+                                    if en { "Cancel" } else { "取消" },
+                                    "gm:cancel",
+                                ),
                             ]);
-                            let confirm_html = format!(
-                                "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
-                                escape_html(&b.title),
-                                escape_html(&b.wxid)
-                            );
+                            let confirm_html = if en {
+                                format!(
+                                    "<b>⚠️ Confirm leaving WeChat group?</b>\n\nTarget group: <b>{}</b>\nWeChat group ID: <code>{}</code>\n\n<i>After leaving, you will no longer receive messages from this group and this cannot be undone. The local binding will be removed, while existing Telegram history will remain.</i>",
+                                    escape_html(&b.title),
+                                    escape_html(&b.wxid)
+                                )
+                            } else {
+                                format!(
+                                    "<b>⚠️ 确认退出微信群聊？</b>\n\n目标群聊：<b>{}</b>\n微信群 ID：<code>{}</code>\n\n<i>退出后将无法再接收该群消息且不可撤销；本地绑定关系会同步解除，Telegram 已有历史记录不会被删除。</i>",
+                                    escape_html(&b.title),
+                                    escape_html(&b.wxid)
+                                )
+                            };
                             let compat = self.is_compat_mode(msg.chat.id).await;
                             let _ = self
                                 .tg
@@ -791,7 +896,12 @@ impl Bridge {
                                 .await;
                             return;
                         }
-                        Some(_) if cmd == "/quitgroup" => "当前会话尚未绑定微信群。".into(),
+                        Some(_) if cmd == "/quitgroup" => if en {
+                            "This chat is not bound to a WeChat group."
+                        } else {
+                            "当前会话尚未绑定微信群。"
+                        }
+                        .into(),
                         Some(_) => {
                             self.run_extra(msg, cmd, arg, false).await;
                             return;
@@ -1230,23 +1340,24 @@ impl Bridge {
                     } else {
                         "仅纯文本（不传图片）"
                     };
+                    let sep = if en { ": " } else { "：" };
                     let html = [
                         "<b>AI Status</b>".to_string(),
                         format!(
-                            "API Key：<code>{}</code>",
+                            "API Key{sep}<code>{}</code>",
                             if api_key.trim().is_empty() { unset } else { configured }
                         ),
                         format!(
-                            "API URL：<code>{}</code>",
+                            "API URL{sep}<code>{}</code>",
                             escape_html(if api_url.trim().is_empty() {
                                 unset
                             } else {
                                 api_url.trim()
                             })
                         ),
-                        format!("Model：<code>{}</code>", escape_html(model.trim())),
-                        format!("Vision：<code>{vision_label}</code>"),
-                        format!("Context：<code>{ctx_limit}</code>"),
+                        format!("Model{sep}<code>{}</code>", escape_html(model.trim())),
+                        format!("Vision{sep}<code>{vision_label}</code>"),
+                        format!("Context{sep}<code>{ctx_limit}</code>"),
                     ]
                     .join("\n");
                     let _ = self
@@ -1560,17 +1671,19 @@ impl Bridge {
                                     crate::commands::classify_blacklist_kind(target, verify_flag);
                                 (target.to_string(), title, kind)
                             } else {
-                                let _ = self
-                                    .tg
-                                    .send_message(
-                                        msg.chat.id,
-                                        &format!(
-                                            "未在通讯录中找到匹配「<b>{}</b>」的联系人或群聊，请先发送 /sync 同步或直接传入微信 ID。",
-                                            escape_html(target)
-                                        ),
-                                        &opts,
+                                let en = self.is_en().await;
+                                let not_found = if en {
+                                    format!(
+                                        "No contact or group matching \"<b>{}</b>\" found in contacts. Send /sync first or pass a WeChat ID directly.",
+                                        escape_html(target)
                                     )
-                                    .await;
+                                } else {
+                                    format!(
+                                        "未在通讯录中找到匹配「<b>{}</b>」的联系人或群聊，请先发送 /sync 同步或直接传入微信 ID。",
+                                        escape_html(target)
+                                    )
+                                };
+                                let _ = self.tg.send_message(msg.chat.id, &not_found, &opts).await;
                                 return;
                             };
                         let now = Utc::now().timestamp_millis();
@@ -1614,6 +1727,7 @@ impl Bridge {
                                 })
                                 .collect();
                             if hits.len() > 1 {
+                                let en = self.is_en().await;
                                 let mut kb_rows: Vec<Vec<InlineButton>> = {
                                     let mut inter = self.interactions.lock().await;
                                     hits.into_iter()
@@ -1625,21 +1739,33 @@ impl Bridge {
                                             } else {
                                                 e.name.as_str()
                                             };
+                                            let short: String = label.chars().take(20).collect();
                                             vec![InlineButton::callback(
-                                                format!(
-                                                    "🔓 移出 {}",
-                                                    label.chars().take(20).collect::<String>()
-                                                ),
+                                                if en {
+                                                    format!("🔓 Remove {short}")
+                                                } else {
+                                                    format!("🔓 移出 {short}")
+                                                },
                                                 format!("bl:rm:{tok}"),
                                             )]
                                         })
                                         .collect()
                                 };
-                                kb_rows.push(vec![InlineButton::callback("‹ 返回列表", "bl:list")]);
-                                let html = format!(
-                                    "<b>移出黑名单</b>\n\n找到多条匹配 <code>{}</code> 的黑名单记录，请点击要移出的条目：",
-                                    escape_html(target)
-                                );
+                                kb_rows.push(vec![InlineButton::callback(
+                                    if en { "‹ Back to List" } else { "‹ 返回列表" },
+                                    "bl:list",
+                                )]);
+                                let html = if en {
+                                    format!(
+                                        "<b>Remove from Blacklist</b>\n\nMultiple blacklist entries match <code>{}</code>. Tap an item to remove:",
+                                        escape_html(target)
+                                    )
+                                } else {
+                                    format!(
+                                        "<b>移出黑名单</b>\n\n找到多条匹配 <code>{}</code> 的黑名单记录，请点击要移出的条目：",
+                                        escape_html(target)
+                                    )
+                                };
                                 let compat = self.is_compat_mode(msg.chat.id).await;
                                 let _ = self
                                     .tg
@@ -1664,17 +1790,19 @@ impl Bridge {
                             hits.first().map(|e| e.wxid.clone())
                         };
                         let Some(resolved) = resolved else {
-                            let _ = self
-                                .tg
-                                .send_message(
-                                    msg.chat.id,
-                                    &format!(
-                                        "黑名单中未找到匹配「<b>{}</b>」的记录。",
-                                        escape_html(target)
-                                    ),
-                                    &opts,
+                            let en = self.is_en().await;
+                            let not_found = if en {
+                                format!(
+                                    "No blacklist entry matching \"<b>{}</b>\" found.",
+                                    escape_html(target)
                                 )
-                                .await;
+                            } else {
+                                format!(
+                                    "黑名单中未找到匹配「<b>{}</b>」的记录。",
+                                    escape_html(target)
+                                )
+                            };
+                            let _ = self.tg.send_message(msg.chat.id, &not_found, &opts).await;
                             return;
                         };
                         let _ = self.store.delete_blacklist(&resolved).await;
@@ -1886,7 +2014,11 @@ impl Bridge {
                 }
             }
             "/status" => {
-                let wx = self.active_wxid().await.unwrap_or_else(|| "未登录".into());
+                let en = self.is_en().await;
+                let wx = self
+                    .active_wxid()
+                    .await
+                    .unwrap_or_else(|| if en { "Not logged in" } else { "未登录" }.into());
                 let bindings = self
                     .store
                     .list_bindings()
@@ -1895,231 +2027,439 @@ impl Bridge {
                     .unwrap_or(0);
                 let bot_mtp_status = match &self.bot_mtproto {
                     Some(b) => match b.ensure_ready().await {
-                        Ok(()) => "已连接（支持 2GB 大文件与撤回同步）".to_string(),
-                        Err(_) => "未授权".to_string(),
+                        Ok(()) => if en {
+                            "Connected (2GB large files & recall sync)"
+                        } else {
+                            "已连接（支持 2GB 大文件与撤回同步）"
+                        }
+                        .to_string(),
+                        Err(_) => if en { "Unauthorized" } else { "未授权" }.to_string(),
                     },
-                    None => "未启用（未配置 TG_API_ID / TG_API_HASH）".to_string(),
+                    None => if en {
+                        "Disabled (TG_API_ID / TG_API_HASH not configured)"
+                    } else {
+                        "未启用（未配置 TG_API_ID / TG_API_HASH）"
+                    }
+                    .to_string(),
                 };
                 let user_mtp_status = match &self.user_mtproto {
-                    Some(u) if u.is_authorized().await => {
-                        u.me_summary().await.unwrap_or_else(|| "已登录".to_string())
+                    Some(u) if u.is_authorized().await => u
+                        .me_summary()
+                        .await
+                        .unwrap_or_else(|| if en { "Logged in" } else { "已登录" }.to_string()),
+                    Some(_) => if en {
+                        "Not logged in (use /tglogin +phone to log in)"
+                    } else {
+                        "未登录（使用 /tglogin +手机号 登录）"
                     }
-                    Some(_) => "未登录（使用 /tglogin +手机号 登录）".to_string(),
-                    None => "未启用（未配置 TG_API_ID / TG_API_HASH）".to_string(),
+                    .to_string(),
+                    None => if en {
+                        "Disabled (TG_API_ID / TG_API_HASH not configured)"
+                    } else {
+                        "未启用（未配置 TG_API_ID / TG_API_HASH）"
+                    }
+                    .to_string(),
                 };
-                format!(
-                    "<b>运行状态</b>\n\
-                     • 微信账号：<code>{}</code>\n\
-                     • Bot MTProto：{}\n\
-                     • User MTProto：{}\n\
-                     • 已绑定会话：<b>{}</b>\n\
-                     • 自动建群：{} | 富文本模式：{}",
-                    escape_html(&wx),
-                    escape_html(&bot_mtp_status),
-                    escape_html(&user_mtp_status),
-                    bindings,
-                    if self.cfg.auto_create_group {
-                        "开启"
-                    } else {
-                        "关闭"
-                    },
-                    if self.cfg.rich_messages_enabled {
-                        "开启"
-                    } else {
-                        "兼容"
-                    }
-                )
+                if en {
+                    format!(
+                        "<b>Status</b>\n\
+                         • WeChat account: <code>{}</code>\n\
+                         • Bot MTProto: {}\n\
+                         • User MTProto: {}\n\
+                         • Bound chats: <b>{}</b>\n\
+                         • Auto-create groups: {} | Rich mode: {}",
+                        escape_html(&wx),
+                        escape_html(&bot_mtp_status),
+                        escape_html(&user_mtp_status),
+                        bindings,
+                        if self.cfg.auto_create_group { "On" } else { "Off" },
+                        if self.cfg.rich_messages_enabled {
+                            "On"
+                        } else {
+                            "Compat"
+                        }
+                    )
+                } else {
+                    format!(
+                        "<b>运行状态</b>\n\
+                         • 微信账号：<code>{}</code>\n\
+                         • Bot MTProto：{}\n\
+                         • User MTProto：{}\n\
+                         • 已绑定会话：<b>{}</b>\n\
+                         • 自动建群：{} | 富文本模式：{}",
+                        escape_html(&wx),
+                        escape_html(&bot_mtp_status),
+                        escape_html(&user_mtp_status),
+                        bindings,
+                        if self.cfg.auto_create_group {
+                            "开启"
+                        } else {
+                            "关闭"
+                        },
+                        if self.cfg.rich_messages_enabled {
+                            "开启"
+                        } else {
+                            "兼容"
+                        }
+                    )
+                }
             }
-            "/tglogin" => match &self.user_mtproto {
-                None => "未配置 TG_API_ID / TG_API_HASH，无法启用 Telegram User MTProto。".into(),
-                Some(u) => {
-                    if arg.is_empty() {
-                        "用法：<code>/tglogin +8613800138000</code>".into()
+            "/tglogin" => {
+                let en = self.is_en().await;
+                match &self.user_mtproto {
+                    None => if en {
+                        "TG_API_ID / TG_API_HASH is not configured; cannot enable Telegram User MTProto."
                     } else {
-                        match u.request_login_code(arg).await {
-                            Ok(UserAuthStep::CodeSent { phone }) => format!(
-                                "验证码已发送至 <code>{}</code>，请在 Telegram 客户端查收后执行：<code>/tgcode 验证码</code>",
-                                escape_html(&phone)
-                            ),
-                            Ok(_) => "已登录。".into(),
-                            Err(e) => format!("发送验证码失败：{}", escape_html(&e.to_string())),
-                        }
+                        "未配置 TG_API_ID / TG_API_HASH，无法启用 Telegram User MTProto。"
                     }
-                }
-            },
-            "/tgcode" => match &self.user_mtproto {
-                None => "未配置 TG_API_ID / TG_API_HASH。".into(),
-                Some(u) => {
-                    if arg.is_empty() {
-                        "用法：<code>/tgcode 12345</code>".into()
-                    } else {
-                        match u.submit_code(arg).await {
-                            Ok(UserAuthStep::SignedIn {
-                                user_id,
-                                display_name,
-                            }) => {
-                                if self.cfg.auto_organize_folder {
-                                    let um = u.clone();
-                                    let bid = self.bot_id;
-                                    let buname = self.bot_username.clone();
-                                    tokio::spawn(async move {
-                                        let _ =
-                                            um.ensure_primary_folder(bid, buname.as_deref()).await;
-                                    });
-                                }
-                                format!(
-                                    "Telegram User MTProto 登录成功：<b>{}</b> (<code>{}</code>)",
-                                    escape_html(&display_name),
-                                    user_id
-                                )
+                    .into(),
+                    Some(u) => {
+                        if arg.is_empty() {
+                            if en {
+                                "Usage: <code>/tglogin +8613800138000</code>"
+                            } else {
+                                "用法：<code>/tglogin +8613800138000</code>"
                             }
-                            Ok(UserAuthStep::PasswordRequired { hint }) => format!(
-                                "账号已开启两步验证{}，请执行：<code>/tg2fa 你的密码</code>",
-                                hint.map(|h| format!("（提示：{}）", escape_html(&h)))
-                                    .unwrap_or_default()
-                            ),
-                            Ok(_) => "请继续完成登录。".into(),
-                            Err(e) => format!("验证码验证失败：{}", escape_html(&e.to_string())),
-                        }
-                    }
-                }
-            },
-            "/tg2fa" => match &self.user_mtproto {
-                None => "未配置 TG_API_ID / TG_API_HASH。".into(),
-                Some(u) => {
-                    if arg.is_empty() {
-                        "用法：<code>/tg2fa 你的两步验证密码</code>".into()
-                    } else {
-                        match u.submit_2fa_password(arg).await {
-                            Ok(UserAuthStep::SignedIn {
-                                user_id,
-                                display_name,
-                            }) => {
-                                if self.cfg.auto_organize_folder {
-                                    let um = u.clone();
-                                    let bid = self.bot_id;
-                                    let buname = self.bot_username.clone();
-                                    tokio::spawn(async move {
-                                        let _ =
-                                            um.ensure_primary_folder(bid, buname.as_deref()).await;
-                                    });
-                                }
-                                format!(
-                                    "Telegram User MTProto 登录成功：<b>{}</b> (<code>{}</code>)",
-                                    escape_html(&display_name),
-                                    user_id
-                                )
-                            }
-                            Ok(_) => "验证完成。".into(),
-                            Err(e) => format!("两步验证失败：{}", escape_html(&e.to_string())),
-                        }
-                    }
-                }
-            },
-            "/tglogout" => match &self.user_mtproto {
-                None => "未启用 Telegram User MTProto。".into(),
-                Some(u) => match u.sign_out().await {
-                    Ok(()) => "已退出并清除 Telegram User MTProto 会话。".into(),
-                    Err(e) => format!("退出失败：{}", escape_html(&e.to_string())),
-                },
-            },
-            "/createtggroup" => match &self.user_mtproto {
-                None => "未配置 TG_API_ID / TG_API_HASH，无法自动建群。".into(),
-                Some(u) if !u.is_authorized().await => {
-                    "请先使用 /tglogin 登录 Telegram 个人账号。".into()
-                }
-                Some(u) => {
-                    if arg.is_empty() {
-                        "用法：<code>/createtggroup wxid_xxx</code> 或 <code>/createtggroup 123@chatroom</code>".into()
-                    } else {
-                        let _guard = self.group_create_lock.write().await;
-                        if !matches!(self.store.get_binding_by_wxid(arg).await, Ok(None)) {
-                            let _ = self
-                                .tg
-                                .send_message(
-                                    msg.chat.id,
-                                    "目标已绑定或无法确认原绑定，未重复建群。",
-                                    &opts,
-                                )
-                                .await;
-                            return;
-                        }
-                        let is_room = arg.ends_with("@chatroom");
-                        let (title, avatar_url) = self.conversation_meta(arg, is_room).await;
-                        match u
-                            .create_bound_group(
-                                &title,
-                                self.owner_id(),
-                                self.bot_id,
-                                self.bot_username.as_deref(),
-                            )
-                            .await
-                        {
-                            Ok(chat_id) => {
-                                let binding = Binding {
-                                    wxid: arg.to_string(),
-                                    tg_chat_id: chat_id,
-                                    tg_topic_id: None,
-                                    title: title.clone(),
-                                    is_room,
-                                    enabled: true,
-                                    forward_others: false,
-                                    avatar_hash: String::new(),
-                                    updated_at: Utc::now().timestamp(),
-                                };
-                                if self.bind_route(&binding).await.is_err() {
-                                    let _ = self
-                                        .tg
-                                        .send_message(
-                                            msg.chat.id,
-                                            "群组已创建，但保存绑定失败，请先核对绑定。",
-                                            &opts,
-                                        )
-                                        .await;
-                                    return;
-                                }
-                                if self.cfg.auto_organize_folder {
-                                    let _ = u.add_chat_to_folder(chat_id).await;
-                                }
-                                if self.cfg.auto_sync_group_meta {
-                                    self.spawn_sync_group_avatar(
-                                        u.clone(),
-                                        binding.clone(),
-                                        avatar_url,
+                            .into()
+                        } else {
+                            match u.request_login_code(arg).await {
+                                Ok(UserAuthStep::CodeSent { phone }) => if en {
+                                    format!(
+                                        "Verification code sent to <code>{}</code>. Check your Telegram client and run: <code>/tgcode code</code>",
+                                        escape_html(&phone)
                                     )
-                                    .await;
+                                } else {
+                                    format!(
+                                        "验证码已发送至 <code>{}</code>，请在 Telegram 客户端查收后执行：<code>/tgcode 验证码</code>",
+                                        escape_html(&phone)
+                                    )
+                                },
+                                Ok(_) => if en { "Already logged in." } else { "已登录。" }.into(),
+                                Err(e) => if en {
+                                    format!(
+                                        "Failed to send verification code: {}",
+                                        escape_html(&e.to_string())
+                                    )
+                                } else {
+                                    format!("发送验证码失败：{}", escape_html(&e.to_string()))
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            "/tgcode" => {
+                let en = self.is_en().await;
+                match &self.user_mtproto {
+                    None => if en {
+                        "TG_API_ID / TG_API_HASH is not configured."
+                    } else {
+                        "未配置 TG_API_ID / TG_API_HASH。"
+                    }
+                    .into(),
+                    Some(u) => {
+                        if arg.is_empty() {
+                            if en {
+                                "Usage: <code>/tgcode 12345</code>"
+                            } else {
+                                "用法：<code>/tgcode 12345</code>"
+                            }
+                            .into()
+                        } else {
+                            match u.submit_code(arg).await {
+                                Ok(UserAuthStep::SignedIn {
+                                    user_id,
+                                    display_name,
+                                }) => {
+                                    if self.cfg.auto_organize_folder {
+                                        let um = u.clone();
+                                        let bid = self.bot_id;
+                                        let buname = self.bot_username.clone();
+                                        tokio::spawn(async move {
+                                            let _ = um
+                                                .ensure_primary_folder(bid, buname.as_deref())
+                                                .await;
+                                        });
+                                    }
+                                    if en {
+                                        format!(
+                                            "Telegram User MTProto logged in: <b>{}</b> (<code>{}</code>)",
+                                            escape_html(&display_name),
+                                            user_id
+                                        )
+                                    } else {
+                                        format!(
+                                            "Telegram User MTProto 登录成功：<b>{}</b> (<code>{}</code>)",
+                                            escape_html(&display_name),
+                                            user_id
+                                        )
+                                    }
                                 }
-                                let jump_kb =
-                                    self.build_chat_jump_url(chat_id, None).await.map(|url| {
-                                        InlineKeyboardMarkup::single_row(vec![
-                                            InlineButton::url("🚀 打开群组", url)
-                                                .with_style("primary"),
-                                        ])
-                                    });
-                                let html = format!(
-                                    "<b>创建群组成功</b>\n\n<b>{}</b>（<code>{}</code>）",
-                                    escape_html(&title),
-                                    escape_html(arg),
-                                );
+                                Ok(UserAuthStep::PasswordRequired { hint }) => if en {
+                                    format!(
+                                        "Two-step verification is enabled{}. Run: <code>/tg2fa your_password</code>",
+                                        hint.map(|h| format!(" (Hint: {})", escape_html(&h)))
+                                            .unwrap_or_default()
+                                    )
+                                } else {
+                                    format!(
+                                        "账号已开启两步验证{}，请执行：<code>/tg2fa 你的密码</code>",
+                                        hint.map(|h| format!("（提示：{}）", escape_html(&h)))
+                                            .unwrap_or_default()
+                                    )
+                                },
+                                Ok(_) => if en {
+                                    "Please continue completing login."
+                                } else {
+                                    "请继续完成登录。"
+                                }
+                                .into(),
+                                Err(e) => if en {
+                                    format!(
+                                        "Verification code check failed: {}",
+                                        escape_html(&e.to_string())
+                                    )
+                                } else {
+                                    format!("验证码验证失败：{}", escape_html(&e.to_string()))
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            "/tg2fa" => {
+                let en = self.is_en().await;
+                match &self.user_mtproto {
+                    None => if en {
+                        "TG_API_ID / TG_API_HASH is not configured."
+                    } else {
+                        "未配置 TG_API_ID / TG_API_HASH。"
+                    }
+                    .into(),
+                    Some(u) => {
+                        if arg.is_empty() {
+                            if en {
+                                "Usage: <code>/tg2fa your_2fa_password</code>"
+                            } else {
+                                "用法：<code>/tg2fa 你的两步验证密码</code>"
+                            }
+                            .into()
+                        } else {
+                            match u.submit_2fa_password(arg).await {
+                                Ok(UserAuthStep::SignedIn {
+                                    user_id,
+                                    display_name,
+                                }) => {
+                                    if self.cfg.auto_organize_folder {
+                                        let um = u.clone();
+                                        let bid = self.bot_id;
+                                        let buname = self.bot_username.clone();
+                                        tokio::spawn(async move {
+                                            let _ = um
+                                                .ensure_primary_folder(bid, buname.as_deref())
+                                                .await;
+                                        });
+                                    }
+                                    if en {
+                                        format!(
+                                            "Telegram User MTProto logged in: <b>{}</b> (<code>{}</code>)",
+                                            escape_html(&display_name),
+                                            user_id
+                                        )
+                                    } else {
+                                        format!(
+                                            "Telegram User MTProto 登录成功：<b>{}</b> (<code>{}</code>)",
+                                            escape_html(&display_name),
+                                            user_id
+                                        )
+                                    }
+                                }
+                                Ok(_) => if en {
+                                    "Verification completed."
+                                } else {
+                                    "验证完成。"
+                                }
+                                .into(),
+                                Err(e) => if en {
+                                    format!(
+                                        "Two-step verification failed: {}",
+                                        escape_html(&e.to_string())
+                                    )
+                                } else {
+                                    format!("两步验证失败：{}", escape_html(&e.to_string()))
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            "/tglogout" => {
+                let en = self.is_en().await;
+                match &self.user_mtproto {
+                    None => if en {
+                        "Telegram User MTProto is not enabled."
+                    } else {
+                        "未启用 Telegram User MTProto。"
+                    }
+                    .into(),
+                    Some(u) => match u.sign_out().await {
+                        Ok(()) => if en {
+                            "Signed out and cleared Telegram User MTProto session."
+                        } else {
+                            "已退出并清除 Telegram User MTProto 会话。"
+                        }
+                        .into(),
+                        Err(e) => if en {
+                            format!("Sign out failed: {}", escape_html(&e.to_string()))
+                        } else {
+                            format!("退出失败：{}", escape_html(&e.to_string()))
+                        },
+                    },
+                }
+            }
+            "/createtggroup" => {
+                let en = self.is_en().await;
+                match &self.user_mtproto {
+                    None => if en {
+                        "TG_API_ID / TG_API_HASH is not configured; cannot auto-create groups."
+                    } else {
+                        "未配置 TG_API_ID / TG_API_HASH，无法自动建群。"
+                    }
+                    .into(),
+                    Some(u) if !u.is_authorized().await => if en {
+                        "Please log in to your Telegram account with /tglogin first."
+                    } else {
+                        "请先使用 /tglogin 登录 Telegram 个人账号。"
+                    }
+                    .into(),
+                    Some(u) => {
+                        if arg.is_empty() {
+                            if en {
+                                "Usage: <code>/createtggroup wxid_xxx</code> or <code>/createtggroup 123@chatroom</code>"
+                            } else {
+                                "用法：<code>/createtggroup wxid_xxx</code> 或 <code>/createtggroup 123@chatroom</code>"
+                            }
+                            .into()
+                        } else {
+                            let _guard = self.group_create_lock.write().await;
+                            if !matches!(self.store.get_binding_by_wxid(arg).await, Ok(None)) {
                                 let _ = self
                                     .tg
                                     .send_message(
                                         msg.chat.id,
-                                        &html,
-                                        &SendOptions {
-                                            topic_id: msg.message_thread_id,
-                                            reply_markup: jump_kb,
-                                            ..Default::default()
+                                        if en {
+                                            "Target is already bound or existing binding could not be verified; group not recreated."
+                                        } else {
+                                            "目标已绑定或无法确认原绑定，未重复建群。"
                                         },
+                                        &opts,
                                     )
                                     .await;
                                 return;
                             }
-                            Err(e) => format!("创建群组失败：{}", escape_html(&e.to_string())),
+                            let is_room = arg.ends_with("@chatroom");
+                            let (title, avatar_url) = self.conversation_meta(arg, is_room).await;
+                            match u
+                                .create_bound_group(
+                                    &title,
+                                    self.owner_id(),
+                                    self.bot_id,
+                                    self.bot_username.as_deref(),
+                                )
+                                .await
+                            {
+                                Ok(chat_id) => {
+                                    let binding = Binding {
+                                        wxid: arg.to_string(),
+                                        tg_chat_id: chat_id,
+                                        tg_topic_id: None,
+                                        title: title.clone(),
+                                        is_room,
+                                        enabled: true,
+                                        forward_others: false,
+                                        avatar_hash: String::new(),
+                                        updated_at: Utc::now().timestamp(),
+                                    };
+                                    if self.bind_route(&binding).await.is_err() {
+                                        let _ = self
+                                            .tg
+                                            .send_message(
+                                                msg.chat.id,
+                                                if en {
+                                                    "Group created, but saving the binding failed. Please verify the binding."
+                                                } else {
+                                                    "群组已创建，但保存绑定失败，请先核对绑定。"
+                                                },
+                                                &opts,
+                                            )
+                                            .await;
+                                        return;
+                                    }
+                                    if self.cfg.auto_organize_folder {
+                                        let _ = u.add_chat_to_folder(chat_id).await;
+                                    }
+                                    if self.cfg.auto_sync_group_meta {
+                                        self.spawn_sync_group_avatar(
+                                            u.clone(),
+                                            binding.clone(),
+                                            avatar_url,
+                                        )
+                                        .await;
+                                    }
+                                    let jump_kb =
+                                        self.build_chat_jump_url(chat_id, None).await.map(|url| {
+                                            InlineKeyboardMarkup::single_row(vec![
+                                                InlineButton::url(
+                                                    if en {
+                                                        "🚀 Open Group"
+                                                    } else {
+                                                        "🚀 打开群组"
+                                                    },
+                                                    url,
+                                                )
+                                                .with_style("primary"),
+                                            ])
+                                        });
+                                    let html = if en {
+                                        format!(
+                                            "<b>Group Created</b>\n\n<b>{}</b> (<code>{}</code>)",
+                                            escape_html(&title),
+                                            escape_html(arg),
+                                        )
+                                    } else {
+                                        format!(
+                                            "<b>创建群组成功</b>\n\n<b>{}</b>（<code>{}</code>）",
+                                            escape_html(&title),
+                                            escape_html(arg),
+                                        )
+                                    };
+                                    let _ = self
+                                        .tg
+                                        .send_message(
+                                            msg.chat.id,
+                                            &html,
+                                            &SendOptions {
+                                                topic_id: msg.message_thread_id,
+                                                reply_markup: jump_kb,
+                                                ..Default::default()
+                                            },
+                                        )
+                                        .await;
+                                    return;
+                                }
+                                Err(e) => if en {
+                                    format!(
+                                        "Failed to create group: {}",
+                                        escape_html(&e.to_string())
+                                    )
+                                } else {
+                                    format!("创建群组失败：{}", escape_html(&e.to_string()))
+                                },
+                            }
                         }
                     }
                 }
-            },
+            }
             "/forum" if arg.split_whitespace().next() == Some("migrate") => self
                 .migrate_routes(msg, arg)
                 .await
@@ -2190,38 +2530,62 @@ impl Bridge {
                     .await;
                 return;
             }
-            "/createforum" => match &self.user_mtproto {
-                None => "未配置 TG_API_ID / TG_API_HASH。".into(),
-                Some(u) if !u.is_authorized().await => {
-                    "请先使用 /tglogin 登录 Telegram 个人账号。".into()
-                }
-                Some(u) => {
-                    let title = if arg.is_empty() {
-                        "WeChat Official Accounts"
+            "/createforum" => {
+                let en = self.is_en().await;
+                match &self.user_mtproto {
+                    None => if en {
+                        "TG_API_ID / TG_API_HASH is not configured."
                     } else {
-                        arg
-                    };
-                    match u
-                        .create_official_forum(title, self.bot_id, self.bot_username.as_deref())
-                        .await
-                    {
-                        Ok(chat_id) => {
-                            let _ = self.store.save_official_forum_chat_id(chat_id).await;
-                            let _ = self
-                                .store
-                                .set_kv("forum:official", &chat_id.to_string())
-                                .await;
-                            format!(
-                                "已创建 Forum 超级群 <b>{}</b> (<code>{}</code>) 并授予机器人管理员权限。",
-                                escape_html(title),
-                                chat_id
-                            )
+                        "未配置 TG_API_ID / TG_API_HASH。"
+                    }
+                    .into(),
+                    Some(u) if !u.is_authorized().await => if en {
+                        "Please log in to your Telegram account with /tglogin first."
+                    } else {
+                        "请先使用 /tglogin 登录 Telegram 个人账号。"
+                    }
+                    .into(),
+                    Some(u) => {
+                        let title = if arg.is_empty() {
+                            "WeChat Official Accounts"
+                        } else {
+                            arg
+                        };
+                        match u
+                            .create_official_forum(title, self.bot_id, self.bot_username.as_deref())
+                            .await
+                        {
+                            Ok(chat_id) => {
+                                let _ = self.store.save_official_forum_chat_id(chat_id).await;
+                                let _ = self
+                                    .store
+                                    .set_kv("forum:official", &chat_id.to_string())
+                                    .await;
+                                if en {
+                                    format!(
+                                        "Created Forum supergroup <b>{}</b> (<code>{}</code>) and granted admin permissions to the bot.",
+                                        escape_html(title),
+                                        chat_id
+                                    )
+                                } else {
+                                    format!(
+                                        "已创建 Forum 超级群 <b>{}</b> (<code>{}</code>) 并授予机器人管理员权限。",
+                                        escape_html(title),
+                                        chat_id
+                                    )
+                                }
+                            }
+                            Err(e) => if en {
+                                format!("Failed to create Forum: {}", escape_html(&e.to_string()))
+                            } else {
+                                format!("创建 Forum 失败：{}", escape_html(&e.to_string()))
+                            },
                         }
-                        Err(e) => format!("创建 Forum 失败：{}", escape_html(&e.to_string())),
                     }
                 }
-            },
+            }
             "/forwardothers" => {
+                let en = self.is_en().await;
                 match self
                     .store
                     .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
@@ -2232,15 +2596,18 @@ impl Bridge {
                             "on" | "1" | "true" => true,
                             "off" | "0" | "false" => false,
                             _ => {
-                                let status = if b.forward_others { "开启" } else { "关闭" };
-                                let _ = self
-                                    .tg
-                                    .send_message(
-                                        msg.chat.id,
-                                        &format!("当前群转发他人消息：<b>{status}</b>\n用法：<code>/forwardothers on</code> 或 <code>/forwardothers off</code>"),
-                                        &opts,
+                                let msg_text = if en {
+                                    let status = if b.forward_others { "On" } else { "Off" };
+                                    format!(
+                                        "Forward other members' messages: <b>{status}</b>\nUsage: <code>/forwardothers on</code> or <code>/forwardothers off</code>"
                                     )
-                                    .await;
+                                } else {
+                                    let status = if b.forward_others { "开启" } else { "关闭" };
+                                    format!(
+                                        "当前群转发他人消息：<b>{status}</b>\n用法：<code>/forwardothers on</code> 或 <code>/forwardothers off</code>"
+                                    )
+                                };
+                                let _ = self.tg.send_message(msg.chat.id, &msg_text, &opts).await;
                                 return;
                             }
                         };
@@ -2251,19 +2618,36 @@ impl Bridge {
                                 .tg
                                 .send_message(
                                     msg.chat.id,
-                                    "绑定已改变或保存失败，请重新检查。",
+                                    if en {
+                                        "Binding changed or failed to save. Please check again."
+                                    } else {
+                                        "绑定已改变或保存失败，请重新检查。"
+                                    },
                                     &opts,
                                 )
                                 .await;
                             return;
                         }
-                        format!(
-                            "已{}转发本群他人消息到微信 <code>{}</code>",
-                            if enable { "开启" } else { "关闭" },
-                            escape_html(&b.wxid)
-                        )
+                        if en {
+                            format!(
+                                "{} forwarding other members' messages to WeChat <code>{}</code>",
+                                if enable { "Enabled" } else { "Disabled" },
+                                escape_html(&b.wxid)
+                            )
+                        } else {
+                            format!(
+                                "已{}转发本群他人消息到微信 <code>{}</code>",
+                                if enable { "开启" } else { "关闭" },
+                                escape_html(&b.wxid)
+                            )
+                        }
                     }
-                    _ => "当前会话尚未绑定微信对象。".into(),
+                    _ => if en {
+                        "This chat is not bound to any WeChat target."
+                    } else {
+                        "当前会话尚未绑定微信对象。"
+                    }
+                    .into(),
                 }
             }
             "/user" => {
@@ -2400,6 +2784,7 @@ impl Bridge {
                 return;
             }
             "/bind" => {
+                let en = self.is_en().await;
                 let _guard = self.group_create_lock.write().await;
                 let is_managed_forum_general = msg.message_thread_id.is_none()
                     && (msg.chat.is_forum == Some(true)
@@ -2410,9 +2795,19 @@ impl Bridge {
                             .map(|ids| ids.contains(&msg.chat.id))
                             .unwrap_or(false));
                 if msg.chat.id >= 0 || is_managed_forum_general {
-                    "请在目标群或具体话题内绑定。".into()
+                    if en {
+                        "Please bind inside a target group or specific forum topic."
+                    } else {
+                        "请在目标群或具体话题内绑定。"
+                    }
+                    .into()
                 } else if arg.is_empty() || arg.split_whitespace().count() != 1 {
-                    "用法：<code>/bind wxid_xxx</code> 或 <code>/bind 12345@chatroom</code>".into()
+                    if en {
+                        "Usage: <code>/bind wxid_xxx</code> or <code>/bind 12345@chatroom</code>"
+                    } else {
+                        "用法：<code>/bind wxid_xxx</code> 或 <code>/bind 12345@chatroom</code>"
+                    }
+                    .into()
                 } else {
                     let is_room = arg.ends_with("@chatroom") || arg.ends_with("@im.chatroom");
                     let (title, avatar_url) = self.conversation_meta(arg, is_room).await;
@@ -2437,13 +2832,25 @@ impl Bridge {
                                 true,
                             )
                             .await;
-                            format!(
-                                "已将当前会话绑定到 <b>{}</b> (<code>{}</code>)",
-                                escape_html(&title),
-                                escape_html(arg)
-                            )
+                            if en {
+                                format!(
+                                    "Bound this chat to <b>{}</b> (<code>{}</code>)",
+                                    escape_html(&title),
+                                    escape_html(arg)
+                                )
+                            } else {
+                                format!(
+                                    "已将当前会话绑定到 <b>{}</b> (<code>{}</code>)",
+                                    escape_html(&title),
+                                    escape_html(arg)
+                                )
+                            }
                         }
-                        Err(e) => format!("绑定失败：{}", escape_html(&e.to_string())),
+                        Err(e) => if en {
+                            format!("Bind failed: {}", escape_html(&e.to_string()))
+                        } else {
+                            format!("绑定失败：{}", escape_html(&e.to_string()))
+                        },
                     }
                 }
             }

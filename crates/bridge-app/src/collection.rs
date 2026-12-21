@@ -166,22 +166,52 @@ fn check_legacy_sticker_collection_json(
     Some((set_name, status != "pending", unique_id))
 }
 
+#[derive(Debug)]
+struct UserFacingError(String);
+
+impl std::fmt::Display for UserFacingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UserFacingError {}
+
+fn user_err(en: bool, zh: &str, en_text: &str) -> UserFacingError {
+    UserFacingError(bridge_core::i18n_text(en, zh, en_text).to_string())
+}
+
 pub(crate) fn sanitize_collection_error(err: &anyhow::Error) -> String {
+    if let Some(user) = err
+        .downcast_ref::<UserFacingError>()
+        .or_else(|| err.chain().find_map(|c| c.downcast_ref::<UserFacingError>()))
+    {
+        return bridge_core::escape_html(&user.0);
+    }
     let msg = err.to_string();
-    // Only expose deliberate Chinese user-facing messages; replace internal Rust/HTTP/FFmpeg errors.
+    // Only expose deliberate user-facing messages; replace internal Rust/HTTP/FFmpeg errors.
     if msg.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) && msg.chars().count() <= 160 {
         bridge_core::escape_html(&msg)
     } else {
-        "收藏未完成，请稍后重试。".to_string()
+        bridge_core::i18n_text(
+            bridge_core::is_default_language_en(),
+            "收藏未完成，请稍后重试。",
+            "Failed to collect sticker. Please try again later.",
+        )
+        .to_string()
     }
 }
 
 fn encode_static_sticker_512(bytes: &[u8]) -> Result<Vec<u8>> {
     use image::ImageDecoder;
+    let en = bridge_core::is_default_language_en();
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut decoder = reader.into_decoder()?;
     let (w, h) = decoder.dimensions();
-    ensure!(u64::from(w) * u64::from(h) <= 40_000_000, "图片分辨率过大");
+    ensure!(
+        u64::from(w) * u64::from(h) <= 40_000_000,
+        user_err(en, "图片分辨率过大", "Image resolution is too large")
+    );
     let orientation = decoder.orientation().ok();
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     if let Some(orient) = orientation {
@@ -215,7 +245,11 @@ fn encode_static_sticker_512(bytes: &[u8]) -> Result<Vec<u8>> {
             return Ok(data);
         }
     }
-    bail!("静态表情压缩后仍超过 512 KB，未添加。")
+    bail!(user_err(
+        en,
+        "静态表情压缩后仍超过 512 KB，未添加。",
+        "Static sticker still exceeds 512 KB after compression; not added.",
+    ))
 }
 fn sha(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
@@ -225,9 +259,10 @@ fn media_key(bot: i64, chat: i64, msg: i64) -> String {
 }
 
 async fn prepare(bytes: &[u8], ffmpeg: &str) -> Result<(&'static str, Vec<u8>, bool)> {
+    let en = bridge_core::is_default_language_en();
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_SIZE as usize,
-        "原图过大或为空"
+        user_err(en, "原图过大或为空", "Source image is empty or too large")
     );
     let mut gif_trimmed_hint = None;
     let input = if bytes.starts_with(b"GIF8") {
@@ -313,6 +348,7 @@ impl Bridge {
         if !r.new_owner_thumb(owner, self.started_at) {
             return;
         }
+        let en = self.is_en().await;
         let chat = r.chat.id;
         let msg = r.message_id;
         let key = media_key(self.bot_id, chat, msg);
@@ -337,7 +373,11 @@ impl Bridge {
                 .tg
                 .send_message(
                     chat,
-                    "暂不支持收藏 TGS 矢量动画。",
+                    bridge_core::i18n_text(
+                        en,
+                        "暂不支持收藏 TGS 矢量动画。",
+                        "TGS animated vector stickers are not supported yet.",
+                    ),
                     &SendOptions {
                         topic_id: topic,
                         reply_to_message_id: Some(msg),
@@ -370,7 +410,11 @@ impl Bridge {
                     .tg
                     .send_message(
                         chat,
-                        "无法从这条消息读取原表情，请回复原消息发送 /collect。",
+                        bridge_core::i18n_text(
+                            en,
+                            "无法从这条消息读取原表情，请回复原消息发送 /collect。",
+                            "Could not read the original sticker from this message. Please reply to it with /collect.",
+                        ),
                         &SendOptions {
                             reply_to_message_id: Some(msg),
                             ..Default::default()
@@ -417,7 +461,11 @@ impl Bridge {
                         .tg
                         .send_message(
                             chat,
-                            "表情文件超过 20 MB，无法收藏。",
+                            bridge_core::i18n_text(
+                                en,
+                                "表情文件超过 20 MB，无法收藏。",
+                                "Sticker file exceeds 20 MB and cannot be collected.",
+                            ),
                             &SendOptions {
                                 topic_id: err_topic,
                                 reply_to_message_id: Some(msg),
@@ -436,7 +484,11 @@ impl Bridge {
                         .tg
                         .send_message(
                             chat,
-                            "暂不支持收藏 TGS 矢量动画。",
+                            bridge_core::i18n_text(
+                                en,
+                                "暂不支持收藏 TGS 矢量动画。",
+                                "TGS animated vector stickers are not supported yet.",
+                            ),
                             &SendOptions {
                                 topic_id: err_topic,
                                 reply_to_message_id: Some(msg),
@@ -458,7 +510,11 @@ impl Bridge {
                         .tg
                         .send_message(
                             chat,
-                            "无法从这条消息读取原表情，请回复原消息发送 /collect。",
+                            bridge_core::i18n_text(
+                                en,
+                                "无法从这条消息读取原表情，请回复原消息发送 /collect。",
+                                "Could not read the original sticker from this message. Please reply to it with /collect.",
+                            ),
                             &SendOptions {
                                 topic_id: err_topic,
                                 reply_to_message_id: Some(msg),
@@ -499,37 +555,76 @@ impl Bridge {
         {
             return Ok(None);
         }
-        let target = msg.real_reply()
+        let en = self.is_en().await;
+        let target = msg
+            .real_reply()
             .filter(|t| t.chat.id == msg.chat.id && t.message_thread_id == msg.message_thread_id)
-            .context("请回复图片、GIF 或视频贴纸发送“收藏”或 /collect。暂不支持 TGS 矢量动画。")?;
+            .with_context(|| {
+                user_err(
+                    en,
+                    "请回复图片、GIF 或视频贴纸发送“收藏”或 /collect。暂不支持 TGS 矢量动画。",
+                    "Please reply to an image, GIF, or video sticker with /collect. TGS animated vector stickers are not supported.",
+                )
+            })?;
         if target.sticker.as_ref().is_some_and(|s| s.is_animated) {
-            bail!("暂不支持收藏 TGS 矢量动画；微信 GIF 和 TG 视频贴纸可以收藏。");
+            bail!(user_err(
+                en,
+                "暂不支持收藏 TGS 矢量动画；微信 GIF 和 TG 视频贴纸可以收藏。",
+                "TGS animated vector stickers are not supported yet; WeChat GIFs and Telegram video stickers can be collected.",
+            ));
         }
-        let (file, size) = source(target).context(
-            "请回复图片、GIF 或视频贴纸发送“收藏”或 /collect。暂不支持 TGS 矢量动画。",
-        )?;
+        let (file, size) = source(target).with_context(|| {
+            user_err(
+                en,
+                "请回复图片、GIF 或视频贴纸发送“收藏”或 /collect。暂不支持 TGS 矢量动画。",
+                "Please reply to an image, GIF, or video sticker with /collect. TGS animated vector stickers are not supported.",
+            )
+        })?;
         self.remember_sticker(target).await;
         ensure!(
             size.unwrap_or_default() <= MAX_SIZE,
-            "原表情超过 20 MB，暂不支持收藏。"
+            user_err(
+                en,
+                "原表情超过 20 MB，暂不支持收藏。",
+                "Original sticker exceeds 20 MB and cannot be collected.",
+            )
         );
         let (_, bytes) = self
             .tg
             .download_file_bytes(file)
             .await
-            .context("表情下载失败、超时或超过 20 MB，请稍后再试。")?;
+            .with_context(|| {
+                user_err(
+                    en,
+                    "表情下载失败、超时或超过 20 MB，请稍后再试。",
+                    "Sticker download failed, timed out, or exceeded 20 MB. Please try again later.",
+                )
+            })?;
         self.collect_media(bytes).await.map(Some)
     }
     async fn collect_media(&self, bytes: Vec<u8>) -> Result<String> {
-        let _slot = QUEUE.try_acquire().context("收藏队列已满，请稍后再试。")?;
+        let en = self.is_en().await;
+        let _slot = QUEUE.try_acquire().with_context(|| {
+            user_err(
+                en,
+                "收藏队列已满，请稍后再试。",
+                "Collection queue is full. Please try again later.",
+            )
+        })?;
         let _guard = PACK_LOCK.lock().await;
         let owner = self.owner_id();
-        let user = self.bot_username.as_deref().context("请先配置机器人账号")?;
+        let user = self.bot_username.as_deref().with_context(|| {
+            user_err(en, "请先配置机器人账号", "Please configure the bot account first")
+        })?;
         ensure!(
             owner > 0
                 && user.to_ascii_lowercase().ends_with("bot")
                 && user.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
-            "无法确认收藏账号"
+            user_err(
+                en,
+                "无法确认收藏账号",
+                "Unable to verify sticker collection account",
+            )
         );
         let scope = format!("{}:{owner}", self.bot_id);
         let digest = sha(&bytes);
@@ -538,25 +633,40 @@ impl Bridge {
             && !s.is_empty()
         {
             let mut item: Value = serde_json::from_str(&s)?;
-            let name = item["set"].as_str().context("索引异常")?.to_owned();
+            let name = item["set"]
+                .as_str()
+                .with_context(|| user_err(en, "索引异常", "Invalid sticker index"))?
+                .to_owned();
             if item["done"] != true {
-                let pack = self
-                    .tg
-                    .get_sticker_pack(&name)
-                    .await?
-                    .context("上次收藏结果未知，请先核对贴纸包")?;
+                let pack = self.tg.get_sticker_pack(&name).await?.with_context(|| {
+                    user_err(
+                        en,
+                        "上次收藏结果未知，请先核对贴纸包",
+                        "Previous collection result is unknown; please check the sticker pack first",
+                    )
+                })?;
                 ensure!(
                     pack["stickers"]
                         .as_array()
                         .is_some_and(|list| list.iter().any(|s| s["file_unique_id"] == item["id"])),
-                    "上次结果未确认，不会重复添加"
+                    user_err(
+                        en,
+                        "上次结果未确认，不会重复添加",
+                        "Previous result unconfirmed; skipped duplicate upload",
+                    )
                 );
                 item["done"] = json!(true);
                 self.store.set_kv(&key, &item.to_string()).await?;
             }
-            return Ok(format!(
-                "已收藏过，不会重复添加。\nhttps://t.me/addstickers/{name}\n首次使用请打开链接添加贴纸包。有链接的人可能访问包内表情，请勿收藏私密图片。"
-            ));
+            return Ok(if en {
+                format!(
+                    "Already collected; skipped duplicate.\nhttps://t.me/addstickers/{name}\nOpen the link to add the sticker pack on first use. Anyone with the link may view stickers in the pack — please do not collect private images."
+                )
+            } else {
+                format!(
+                    "已收藏过，不会重复添加。\nhttps://t.me/addstickers/{name}\n首次使用请打开链接添加贴纸包。有链接的人可能访问包内表情，请勿收藏私密图片。"
+                )
+            });
         }
         if let Some((legacy_pack, is_done, unique_id)) =
             check_legacy_sticker_collection_json(self.bot_id, owner, &digest)
@@ -566,18 +676,34 @@ impl Bridge {
                     .tg
                     .get_sticker_pack(&legacy_pack)
                     .await?
-                    .context("上次收藏结果尚未确认，已停止重复上传；请检查贴纸包后再试。")?;
+                    .with_context(|| {
+                        user_err(
+                            en,
+                            "上次收藏结果尚未确认，已停止重复上传；请检查贴纸包后再试。",
+                            "Previous collection result is still unconfirmed; stopped duplicate upload. Please check the sticker pack and try again.",
+                        )
+                    })?;
                 ensure!(
                     !unique_id.is_empty()
                         && pack["stickers"]
                             .as_array()
                             .is_some_and(|list| list.iter().any(|s| s["file_unique_id"] == unique_id)),
-                    "上次收藏结果尚未确认，已停止重复上传；请检查贴纸包后再试。"
+                    user_err(
+                        en,
+                        "上次收藏结果尚未确认，已停止重复上传；请检查贴纸包后再试。",
+                        "Previous collection result is still unconfirmed; stopped duplicate upload. Please check the sticker pack and try again.",
+                    )
                 );
             }
-            return Ok(format!(
-                "已收藏过，不会重复添加。\nhttps://t.me/addstickers/{legacy_pack}\n首次使用请打开链接添加贴纸包。有链接的人可能访问包内表情，请勿收藏私密图片。"
-            ));
+            return Ok(if en {
+                format!(
+                    "Already collected; skipped duplicate.\nhttps://t.me/addstickers/{legacy_pack}\nOpen the link to add the sticker pack on first use. Anyone with the link may view stickers in the pack — please do not collect private images."
+                )
+            } else {
+                format!(
+                    "已收藏过，不会重复添加。\nhttps://t.me/addstickers/{legacy_pack}\n首次使用请打开链接添加贴纸包。有链接的人可能访问包内表情，请勿收藏私密图片。"
+                )
+            });
         }
         let (format, data, trimmed) = prepare(&bytes, &self.cfg.ffmpeg_bin).await?;
         let owner_key = &sha(scope.as_bytes())[..12];
@@ -593,10 +719,17 @@ impl Bridge {
             .unwrap_or(1);
         for idx in start_idx..=100 {
             let name = format!("wx_{owner_key}_{idx}_by_{user}");
-            ensure!(name.len() <= 64, "贴纸包名称太长");
+            ensure!(
+                name.len() <= 64,
+                user_err(en, "贴纸包名称太长", "Sticker pack name is too long")
+            );
             let set = self.tg.get_sticker_pack(&name).await?;
             if let Some(pack) = &set
-                && pack["stickers"].as_array().context("无法读取贴纸包")?.len() >= 120
+                && pack["stickers"]
+                    .as_array()
+                    .with_context(|| user_err(en, "无法读取贴纸包", "Unable to read sticker pack"))?
+                    .len()
+                    >= 120
             {
                 let _ = self.store.set_kv(&pack_idx_key, &(idx + 1).to_string()).await;
                 continue;
@@ -605,10 +738,12 @@ impl Bridge {
                 .tg
                 .upload_collected_sticker(owner, format, data)
                 .await?;
-            let file = uploaded["file_id"].as_str().context("上传回执不完整")?;
+            let file = uploaded["file_id"]
+                .as_str()
+                .with_context(|| user_err(en, "上传回执不完整", "Incomplete upload response"))?;
             let id = uploaded["file_unique_id"]
                 .as_str()
-                .context("上传回执不完整")?;
+                .with_context(|| user_err(en, "上传回执不完整", "Incomplete upload response"))?;
             let mut state = json!({"set":name,"id":id,"done":false});
             self.store.set_kv(&key, &state.to_string()).await?;
             match self
@@ -626,20 +761,39 @@ impl Bridge {
                 })
                 | Err(TelegramError::RateLimited { .. }) => {
                     self.store.set_kv(&key, "").await?;
-                    bail!("Telegram 拒绝添加，请检查权限或稍后重试");
+                    bail!(user_err(
+                        en,
+                        "Telegram 拒绝添加，请检查权限或稍后重试",
+                        "Telegram rejected adding the sticker. Please check permissions or try again later",
+                    ));
                 }
-                _ => bail!("结果未知，已停止重复添加，请先检查贴纸包"),
+                _ => bail!(user_err(
+                    en,
+                    "结果未知，已停止重复添加，请先检查贴纸包",
+                    "Unknown result; stopped duplicate upload. Please check the sticker pack first",
+                )),
             }
-            return Ok(format!(
-                "已加入微信收藏贴纸包。{}\nhttps://t.me/addstickers/{name}\n首次使用请打开链接添加贴纸包。有链接的人可能访问包内表情，请勿收藏私密图片。",
-                if trimmed {
-                    "\n动图最多保留前 3 秒，已按 TG 限制压缩。"
-                } else {
-                    ""
-                }
-            ));
+            return Ok(if en {
+                format!(
+                    "Added to your WeChat collected sticker pack.{}\nhttps://t.me/addstickers/{name}\nOpen the link to add the sticker pack on first use. Anyone with the link may view stickers in the pack — please do not collect private images.",
+                    if trimmed {
+                        "\nAnimated stickers are trimmed to the first 3 seconds and compressed to meet Telegram limits."
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                format!(
+                    "已加入微信收藏贴纸包。{}\nhttps://t.me/addstickers/{name}\n首次使用请打开链接添加贴纸包。有链接的人可能访问包内表情，请勿收藏私密图片。",
+                    if trimmed {
+                        "\n动图最多保留前 3 秒，已按 TG 限制压缩。"
+                    } else {
+                        ""
+                    }
+                )
+            });
         }
-        bail!("已有贴纸包已满")
+        bail!(user_err(en, "已有贴纸包已满", "All sticker packs are full"))
     }
 }
 
@@ -704,11 +858,19 @@ async fn transcode_video(
             ])
             .arg(&dst);
         let ok = tokio::time::timeout(Duration::from_secs(15), cmd.status()).await??;
-        ensure!(ok.success(), "动态表情转换失败");
+        let en = bridge_core::is_default_language_en();
+        ensure!(
+            ok.success(),
+            user_err(en, "动态表情转换失败", "Animated sticker conversion failed")
+        );
         let data = tokio::fs::read(&dst).await?;
         if !data.is_empty() && data.len() <= 256 * 1024 {
             return Ok(("video", data, trimmed));
         }
     }
-    bail!("动图压缩后超过 256 KB")
+    bail!(user_err(
+        bridge_core::is_default_language_en(),
+        "动图压缩后超过 256 KB",
+        "Animated sticker still exceeds 256 KB after compression",
+    ))
 }

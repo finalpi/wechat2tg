@@ -419,6 +419,9 @@ pub(super) async fn handle_v6_config_patch(
     if let Err(e) = state.store.save_v6_bot_config(&cfg).await {
         return internal_err(e);
     }
+    let lang_en = cfg.language.starts_with("en");
+    bridge_core::set_default_language_en(lang_en);
+    bridge_automation::set_default_language_en(lang_en);
     // Dynamically compute `restartRequired` by comparing restart-sensitive keys against startup baseline.
     let dynamic_restart = {
         let base_guard = state.startup_env.read().await;

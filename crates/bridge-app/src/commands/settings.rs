@@ -36,7 +36,11 @@ impl Bridge {
                     .tg
                     .send_message(
                         msg.chat.id,
-                        "请在具体话题内执行此命令，不要在 General 总话题操作。",
+                        if en {
+                            "Please run this command inside a specific topic, not in the General topic."
+                        } else {
+                            "请在具体话题内执行此命令，不要在 General 总话题操作。"
+                        },
                         &base_opts,
                     )
                     .await;
@@ -64,7 +68,13 @@ impl Bridge {
             };
             let compat = self.is_compat_mode(msg.chat.id).await;
             let start_html = if bound.is_room {
-                "<b>⏳ 正在同步微信群及全部群成员信息…</b>"
+                if en {
+                    "<b>⏳ Syncing WeChat group info and all members…</b>"
+                } else {
+                    "<b>⏳ 正在同步微信群及全部群成员信息…</b>"
+                }
+            } else if en {
+                "<b>⏳ Syncing WeChat contact profile…</b>"
             } else {
                 "<b>⏳ 正在同步微信联系人最新资料…</b>"
             };
@@ -126,32 +136,76 @@ impl Bridge {
                     .sync_telegram_binding_metadata_opts(&bound, &target_title, &avatar_url, false, true)
                     .await;
                 let tg_sync_label = if tg_synced {
-                    "已同步头像与群名"
+                    if en {
+                        "Synced avatar and group title"
+                    } else {
+                        "已同步头像与群名"
+                    }
+                } else if en {
+                    "Updated local binding metadata"
                 } else {
                     "已更新本地绑定资料"
                 };
-                let remark_label = if remark.is_empty() { "未设置" } else { &remark };
-                let sync_tip = "提示：在机器人私聊发送 /sync 或群内发送 /sync all 可全量同步全部联系人、群组及所有群成员。";
-                let done_html = [
-                    "<b>✅ 微信群信息同步完成</b>".to_string(),
+                let remark_label = if remark.is_empty() {
+                    if en { "Not set" } else { "未设置" }
+                } else {
+                    &remark
+                };
+                let sync_tip = if en {
+                    "Tip: Send /sync in a private chat with the bot or /sync all in a group to full-sync all contacts, groups, and members."
+                } else {
+                    "提示：在机器人私聊发送 /sync 或群内发送 /sync all 可全量同步全部联系人、群组及所有群成员。"
+                };
+                let done_title = if en {
+                    "✅ WeChat group sync complete"
+                } else {
+                    "✅ 微信群信息同步完成"
+                };
+                let done_html = if en {
                     [
-                        format!("群实际名称：<code>{}</code>", escape_html(&actual_name)),
-                        format!("群备注：<code>{}</code>", escape_html(remark_label)),
-                        format!("群成员资料：<code>共 {member_count} 人</code>"),
-                        format!("Telegram 群同步：<code>{tg_sync_label}</code>"),
+                        format!("<b>{done_title}</b>"),
+                        [
+                            format!("Group name: <code>{}</code>", escape_html(&actual_name)),
+                            format!("Group remark: <code>{}</code>", escape_html(remark_label)),
+                            format!("Members: <code>{member_count} total</code>"),
+                            format!("Telegram sync: <code>{tg_sync_label}</code>"),
+                        ]
+                        .join("\n"),
+                        format!("<i>{sync_tip}</i>"),
                     ]
-                    .join("\n"),
-                    format!("<i>{sync_tip}</i>"),
-                ]
-                .join("\n\n");
-                let done_rich = build_rich_table_card_html(
-                    &[
+                    .join("\n\n")
+                } else {
+                    [
+                        format!("<b>{done_title}</b>"),
+                        [
+                            format!("群实际名称：<code>{}</code>", escape_html(&actual_name)),
+                            format!("群备注：<code>{}</code>", escape_html(remark_label)),
+                            format!("群成员资料：<code>共 {member_count} 人</code>"),
+                            format!("Telegram 群同步：<code>{tg_sync_label}</code>"),
+                        ]
+                        .join("\n"),
+                        format!("<i>{sync_tip}</i>"),
+                    ]
+                    .join("\n\n")
+                };
+                let done_rows = if en {
+                    vec![
+                        RichTableRow::raw("Group name", format!("<code>{}</code>", escape_html(&actual_name))),
+                        RichTableRow::raw("Group remark", format!("<code>{}</code>", escape_html(remark_label))),
+                        RichTableRow::raw("Members", format!("<code>{member_count} total</code>")),
+                        RichTableRow::raw("Telegram sync", format!("<code>{tg_sync_label}</code>")),
+                    ]
+                } else {
+                    vec![
                         RichTableRow::raw("群实际名称", format!("<code>{}</code>", escape_html(&actual_name))),
                         RichTableRow::raw("群备注", format!("<code>{}</code>", escape_html(remark_label))),
                         RichTableRow::raw("群成员资料", format!("<code>共 {member_count} 人</code>")),
                         RichTableRow::raw("Telegram 群同步", format!("<code>{tg_sync_label}</code>")),
-                    ],
-                    Some("✅ 微信群信息同步完成"),
+                    ]
+                };
+                let done_rich = build_rich_table_card_html(
+                    &done_rows,
+                    Some(done_title),
                     None,
                     Some(sync_tip),
                     None,
@@ -209,49 +263,78 @@ impl Bridge {
                                 true,
                             )
                             .await;
-                        let remark_label = if c.remark.is_empty() { "未设置" } else { &c.remark };
+                        let remark_label = if c.remark.is_empty() {
+                            if en { "Not set" } else { "未设置" }
+                        } else {
+                            &c.remark
+                        };
                         let tg_sync_label = if tg_synced {
-                            "已同步头像与群名"
+                            if en {
+                                "Synced avatar and group title"
+                            } else {
+                                "已同步头像与群名"
+                            }
+                        } else if en {
+                            "Updated local binding metadata"
                         } else {
                             "已更新本地绑定资料"
                         };
+                        let sep = if en { ": " } else { "：" };
+                        let nick_lbl = if en { "Nickname" } else { "昵称" };
+                        let remark_lbl = if en { "Remark" } else { "备注" };
+                        let alias_lbl = if en { "WeChat ID" } else { "微信号" };
+                        let sync_lbl = if en { "Telegram sync" } else { "Telegram 群同步" };
+                        let done_title = if en {
+                            "✅ WeChat contact sync complete"
+                        } else {
+                            "✅ 微信联系人同步完成"
+                        };
                         let mut lines = vec![
-                            format!("昵称：<code>{}</code>", escape_html(&c.nickname)),
-                            format!("备注：<code>{}</code>", escape_html(remark_label)),
+                            format!("{nick_lbl}{sep}<code>{}</code>", escape_html(&c.nickname)),
+                            format!("{remark_lbl}{sep}<code>{}</code>", escape_html(remark_label)),
                         ];
                         let mut rows = vec![
-                            RichTableRow::raw("昵称", format!("<code>{}</code>", escape_html(&c.nickname))),
-                            RichTableRow::raw("备注", format!("<code>{}</code>", escape_html(remark_label))),
+                            RichTableRow::raw(nick_lbl, format!("<code>{}</code>", escape_html(&c.nickname))),
+                            RichTableRow::raw(remark_lbl, format!("<code>{}</code>", escape_html(remark_label))),
                         ];
                         if !c.alias.is_empty() {
-                            lines.push(format!("微信号：<code>{}</code>", escape_html(&c.alias)));
+                            lines.push(format!("{alias_lbl}{sep}<code>{}</code>", escape_html(&c.alias)));
                             rows.push(RichTableRow::raw(
-                                "微信号",
+                                alias_lbl,
                                 format!("<code>{}</code>", escape_html(&c.alias)),
                             ));
                         }
-                        lines.push(format!("Telegram 群同步：<code>{tg_sync_label}</code>"));
+                        lines.push(format!("{sync_lbl}{sep}<code>{tg_sync_label}</code>"));
                         rows.push(RichTableRow::raw(
-                            "Telegram 群同步",
+                            sync_lbl,
                             format!("<code>{tg_sync_label}</code>"),
                         ));
-                        let html = format!("<b>✅ 微信联系人同步完成</b>\n\n{}", lines.join("\n"));
+                        let html = format!("<b>{done_title}</b>\n\n{}", lines.join("\n"));
                         let rich = build_rich_table_card_html(
                             &rows,
-                            Some("✅ 微信联系人同步完成"),
+                            Some(done_title),
                             None,
                             None,
                             None,
                         );
                         (html, rich)
                     } else {
-                        let html = "<b>❌ 同步失败</b>\n\n未能从微信接口获取到该联系人的最新资料。".to_string();
+                        let html = if en {
+                            "<b>❌ Sync failed</b>\n\nCould not fetch the latest profile for this contact from WeChat."
+                        } else {
+                            "<b>❌ 同步失败</b>\n\n未能从微信接口获取到该联系人的最新资料。"
+                        }
+                        .to_string();
                         let rich = html_to_rich_html(&html);
                         (html, rich)
                     }
                 }
                 Err(e) => {
-                    let html = format!("<b>❌ 同步失败</b>\n\n{}", escape_html(&e.to_string()));
+                    let html = if en {
+                        format!("<b>❌ Sync failed</b>\n\n{}", escape_html(&e.to_string()))
+                    } else {
+                        format!("<b>❌ 同步失败</b>\n\n{}", escape_html(&e.to_string()))
+                    };
                     let rich = html_to_rich_html(&html);
                     (html, rich)
                 }
@@ -287,13 +370,21 @@ impl Bridge {
                 .tg
                 .send_message(
                     msg.chat.id,
-                    "⏳ 微信资料全量同步正在进行中，请稍候完成。",
+                    if en {
+                        "⏳ A full WeChat directory sync is already in progress. Please wait."
+                    } else {
+                        "⏳ 微信资料全量同步正在进行中，请稍候完成。"
+                    },
                     &base_opts,
                 )
                 .await;
             return;
         }
-        let start_html = "<b>⏳ 正在全量同步微信资料…</b>\n\n正在从微信接口同步：个人联系人、全部微信群以及群内所有成员信息，请稍候。";
+        let start_html = if en {
+            "<b>⏳ Running full WeChat directory sync…</b>\n\nSyncing personal contacts, all WeChat groups, and all group members from WeChat API. Please wait."
+        } else {
+            "<b>⏳ 正在全量同步微信资料…</b>\n\n正在从微信接口同步：个人联系人、全部微信群以及群内所有成员信息，请稍候。"
+        };
         let start_rich = html_to_rich_html(start_html);
         let compat = self.compatible_display(msg.chat.id).await || !self.cfg.rich_messages_enabled;
         let progress_id = self
@@ -400,29 +491,72 @@ impl Bridge {
             if let Some(ref wui) = bridge.webui_state {
                 wui.publish_event(bridge_webui::WebUiEvent::Contacts);
             }
-            let sync_done_footer = "已刷新本地缓存，可直接通过 /user、/official、/room、/info、/at 查看最新信息。";
-            let done_html = [
-                "<b>✅ 微信资料全量同步完成</b>".to_string(),
+            let en = bridge.is_en().await;
+            let sync_done_footer = if en {
+                "Local cache refreshed. Use /user, /official, /room, /info, or /at to view the latest data."
+            } else {
+                "已刷新本地缓存，可直接通过 /user、/official、/room、/info、/at 查看最新信息。"
+            };
+            let done_title = if en {
+                "✅ Full WeChat directory sync complete"
+            } else {
+                "✅ 微信资料全量同步完成"
+            };
+            let done_html = if en {
                 [
-                    format!("个人联系人：<code>{personal_cnt} 位</code>"),
-                    format!("公众号：<code>{official_cnt} 个</code>"),
-                    format!("微信群聊：<code>{room_cnt} 个</code>"),
-                    format!("Telegram 绑定群更新：<code>{tg_synced_cnt} 个</code>"),
-                    format!("耗时：<code>{elapsed_s:.1}s</code>"),
+                    format!("<b>{done_title}</b>"),
+                    [
+                        format!("Contacts: <code>{personal_cnt}</code>"),
+                        format!("Official accounts: <code>{official_cnt}</code>"),
+                        format!("WeChat groups: <code>{room_cnt}</code>"),
+                        format!("Bound Telegram chats updated: <code>{tg_synced_cnt}</code>"),
+                        format!("Elapsed: <code>{elapsed_s:.1}s</code>"),
+                    ]
+                    .join("\n"),
+                    format!("<i>{sync_done_footer}</i>"),
                 ]
-                .join("\n"),
-                format!("<i>{sync_done_footer}</i>"),
-            ]
-            .join("\n\n");
-            let done_rich = build_rich_table_card_html(
-                &[
+                .join("\n\n")
+            } else {
+                [
+                    format!("<b>{done_title}</b>"),
+                    [
+                        format!("个人联系人：<code>{personal_cnt} 位</code>"),
+                        format!("公众号：<code>{official_cnt} 个</code>"),
+                        format!("微信群聊：<code>{room_cnt} 个</code>"),
+                        format!("Telegram 绑定群更新：<code>{tg_synced_cnt} 个</code>"),
+                        format!("耗时：<code>{elapsed_s:.1}s</code>"),
+                    ]
+                    .join("\n"),
+                    format!("<i>{sync_done_footer}</i>"),
+                ]
+                .join("\n\n")
+            };
+            let done_rows = if en {
+                vec![
+                    RichTableRow::raw("Contacts", format!("<code>{personal_cnt}</code>")),
+                    RichTableRow::raw("Official accounts", format!("<code>{official_cnt}</code>")),
+                    RichTableRow::raw("WeChat groups", format!("<code>{room_cnt}</code>")),
+                    RichTableRow::raw(
+                        "Bound Telegram chats updated",
+                        format!("<code>{tg_synced_cnt}</code>"),
+                    ),
+                    RichTableRow::raw("Elapsed", format!("<code>{elapsed_s:.1}s</code>")),
+                ]
+            } else {
+                vec![
                     RichTableRow::raw("个人联系人", format!("<code>{personal_cnt} 位</code>")),
                     RichTableRow::raw("公众号", format!("<code>{official_cnt} 个</code>")),
                     RichTableRow::raw("微信群聊", format!("<code>{room_cnt} 个</code>")),
-                    RichTableRow::raw("Telegram 绑定群更新", format!("<code>{tg_synced_cnt} 个</code>")),
+                    RichTableRow::raw(
+                        "Telegram 绑定群更新",
+                        format!("<code>{tg_synced_cnt} 个</code>"),
+                    ),
                     RichTableRow::raw("耗时", format!("<code>{elapsed_s:.1}s</code>")),
-                ],
-                Some("✅ 微信资料全量同步完成"),
+                ]
+            };
+            let done_rich = build_rich_table_card_html(
+                &done_rows,
+                Some(done_title),
                 None,
                 Some(sync_done_footer),
                 None,
@@ -483,7 +617,13 @@ impl Bridge {
                 };
                 cfg.clone()
             };
+            let en_flag = snapshot.language.starts_with("en");
+            bridge_core::set_default_language_en(en_flag);
+            bridge_automation::set_default_language_en(en_flag);
+            telegram::set_default_language_en(en_flag);
+            telegram_mtproto::set_default_language_en(en_flag);
             let _ = self.store.save_v6_bot_config(&snapshot).await;
+            self.refresh_mini_app_menu(m.chat.id).await;
             let (html, rich_html, kb) = render_settings_card(&snapshot);
             let _ = self
                 .tg
@@ -728,6 +868,7 @@ impl Bridge {
             return true;
         }
         if let Some(menu) = data.strip_prefix("df:") {
+            let en = self.is_en().await;
             let _route_guard = self.group_create_lock.read().await;
             let self_wxid = self.active_wxid().await.unwrap_or_default();
             let binding = self.resolve_group_session(menu, m).await;
@@ -746,7 +887,15 @@ impl Bridge {
                 }) {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("公众号不支持删除好友操作"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Official accounts do not support deleting as a friend"
+                            } else {
+                                "公众号不支持删除好友操作"
+                            }),
+                            true,
+                        )
                         .await;
                     return true;
                 }
@@ -771,19 +920,45 @@ impl Bridge {
                         display_name: display_name.clone(),
                     });
                 let kb = InlineKeyboardMarkup::single_row(vec![
-                    InlineButton::callback("⚠️ 确认删除好友", format!("dfc:{tok}"))
-                        .with_style("danger"),
-                    InlineButton::callback("取消", format!("gm:cancel:{menu}")),
+                    InlineButton::callback(
+                        if en {
+                            "⚠️ Confirm Delete Friend"
+                        } else {
+                            "⚠️ 确认删除好友"
+                        },
+                        format!("dfc:{tok}"),
+                    )
+                    .with_style("danger"),
+                    InlineButton::callback(
+                        if en { "Cancel" } else { "取消" },
+                        format!("gm:cancel:{menu}"),
+                    ),
                 ]);
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("请再次确认删除操作"), false)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Please confirm deletion"
+                        } else {
+                            "请再次确认删除操作"
+                        }),
+                        false,
+                    )
                     .await;
-                let html = format!(
-                    "<b>⚠️ 确认删除微信好友？</b>\n\n目标好友：<b>{}</b>\n微信 ID：<code>{}</code>\n\n<i>此操作将在微信端直接删除该好友且不可撤销；本地联系人缓存和绑定关系会一并解除，Telegram 已有聊天记录不会被删除。</i>",
-                    escape_html(&display_name),
-                    escape_html(&wxid)
-                );
+                let html = if en {
+                    format!(
+                        "<b>⚠️ Confirm deleting WeChat friend?</b>\n\nFriend: <b>{}</b>\nWeChat ID: <code>{}</code>\n\n<i>This will permanently delete this friend on WeChat and cannot be undone. Local contact cache and binding will also be removed; existing Telegram chat history will be preserved.</i>",
+                        escape_html(&display_name),
+                        escape_html(&wxid)
+                    )
+                } else {
+                    format!(
+                        "<b>⚠️ 确认删除微信好友？</b>\n\n目标好友：<b>{}</b>\n微信 ID：<code>{}</code>\n\n<i>此操作将在微信端直接删除该好友且不可撤销；本地联系人缓存和绑定关系会一并解除，Telegram 已有聊天记录不会被删除。</i>",
+                        escape_html(&display_name),
+                        escape_html(&wxid)
+                    )
+                };
                 let rh = html_to_rich_html(&html);
                 let _ = self
                     .tg
@@ -804,12 +979,17 @@ impl Bridge {
             } else {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("操作已过期"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en { "Action expired" } else { "操作已过期" }),
+                        true,
+                    )
                     .await;
             }
             return true;
         }
         if let Some(tok) = data.strip_prefix("dfc:") {
+            let en = self.is_en().await;
             let action = self.interactions.lock().await.callbacks.remove(tok);
             if let Some(PendingCallbackAction::DeleteFriendConfirm {
                 wxid,
@@ -819,7 +999,15 @@ impl Bridge {
                 let Some(self_wxid) = self.active_wxid().await else {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("请先登录微信"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Please log in to WeChat first"
+                            } else {
+                                "请先登录微信"
+                            }),
+                            true,
+                        )
                         .await;
                     return true;
                 };
@@ -828,13 +1016,29 @@ impl Bridge {
                 {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("好友绑定已改变，请重新操作"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Friend binding changed. Please try again."
+                            } else {
+                                "好友绑定已改变，请重新操作"
+                            }),
+                            true,
+                        )
                         .await;
                     return true;
                 }
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("正在删除好友…"), false)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Deleting friend…"
+                        } else {
+                            "正在删除好友…"
+                        }),
+                        false,
+                    )
                     .await;
                 let res = self.wx.delete_friend(&self_wxid, &wxid).await;
                 let text = match res {
@@ -847,8 +1051,22 @@ impl Bridge {
                             ws.publish_event(bridge_webui::WebUiEvent::Contacts);
                         }
                         if !matches!(self.store.delete_binding(&wxid).await, Ok(true)) {
+                            if en {
+                                format!(
+                                    "<b>⚠️ WeChat friend deleted, but local unbind failed</b>\n\nFriend: <code>{}</code> (<code>{}</code>)\n\n<i>Please verify the current group binding manually.</i>",
+                                    escape_html(&display_name),
+                                    escape_html(&wxid)
+                                )
+                            } else {
+                                format!(
+                                    "<b>⚠️ 微信好友已删除，但本地解绑失败</b>\n\n好友：<code>{}</code> (<code>{}</code>)\n\n<i>请手动核对当前群组绑定。</i>",
+                                    escape_html(&display_name),
+                                    escape_html(&wxid)
+                                )
+                            }
+                        } else if en {
                             format!(
-                                "<b>⚠️ 微信好友已删除，但本地解绑失败</b>\n\n好友：<code>{}</code> (<code>{}</code>)\n\n<i>请手动核对当前群组绑定。</i>",
+                                "<b>✅ WeChat friend deleted</b>\n\nFriend: <code>{}</code> (<code>{}</code>)\n\n<i>Local contact cache and binding have been cleared.</i>",
                                 escape_html(&display_name),
                                 escape_html(&wxid)
                             )
@@ -860,10 +1078,17 @@ impl Bridge {
                             )
                         }
                     }
-                    Err(e) => format!(
-                        "<b>❌ 删除好友失败</b>\n\n{}",
-                        escape_html(&e.to_string())
-                    ),
+                    Err(e) => if en {
+                        format!(
+                            "<b>❌ Failed to delete friend</b>\n\n{}",
+                            escape_html(&e.to_string())
+                        )
+                    } else {
+                        format!(
+                            "<b>❌ 删除好友失败</b>\n\n{}",
+                            escape_html(&e.to_string())
+                        )
+                    },
                 };
                 let _ = self
                     .tg
@@ -883,7 +1108,11 @@ impl Bridge {
             } else {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("操作已过期"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en { "Action expired" } else { "操作已过期" }),
+                        true,
+                    )
                     .await;
             }
             return true;

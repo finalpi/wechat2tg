@@ -150,7 +150,32 @@ pub(super) fn build_transcript_json(xml: &str) -> Option<Value> {
     }
     let mut budget = 300usize;
     let mut text_budget = 100 * 1024usize;
-    transcript_json(&app.record_item, &app.title, "root", 0, &mut budget, &mut text_budget)
+    transcript_json(
+        &app.record_item,
+        &app.title,
+        "root",
+        0,
+        &mut budget,
+        &mut text_budget,
+    )
+}
+
+fn build_transcript_json_lang(xml: &str, is_en: bool) -> Option<Value> {
+    let app = bridge_core::parse_app_msg(xml)?;
+    if app.record_item.trim().is_empty() {
+        return None;
+    }
+    let mut budget = 300usize;
+    let mut text_budget = 100 * 1024usize;
+    transcript_json_lang(
+        &app.record_item,
+        &app.title,
+        "root",
+        0,
+        &mut budget,
+        &mut text_budget,
+        is_en,
+    )
 }
 
 pub(super) fn collect_flat_transcript_attachments(tr: &Value, out: &mut Vec<Value>) {
@@ -192,6 +217,26 @@ pub(super) fn transcript_json(
     budget: &mut usize,
     text_budget: &mut usize,
 ) -> Option<Value> {
+    transcript_json_lang(
+        xml,
+        fallback,
+        path,
+        depth,
+        budget,
+        text_budget,
+        bridge_core::is_default_language_en(),
+    )
+}
+
+fn transcript_json_lang(
+    xml: &str,
+    fallback: &str,
+    path: &str,
+    depth: usize,
+    budget: &mut usize,
+    text_budget: &mut usize,
+    is_en: bool,
+) -> Option<Value> {
     if *budget == 0 || depth > 6 {
         return None;
     }
@@ -200,21 +245,28 @@ pub(super) fn transcript_json(
     rec.entries.truncate(*budget);
     *budget -= rec.entries.len();
     let mut children = Vec::new();
+    let default_title = if is_en { "Chat History" } else { "聊天记录" };
     let title = rec
         .title
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| (!fallback.trim().is_empty()).then_some(fallback))
-        .unwrap_or("聊天记录")
+        .unwrap_or(default_title)
         .to_string();
 
     let mut entries = Vec::with_capacity(rec.entries.len());
     for e in &rec.entries {
         let nested_id = if let Some(child) = nested.remove(&e.index) {
             let key = child_path(path, e.index);
-            if let Some(tree) =
-                transcript_json(&child, "聊天记录", &key, depth + 1, budget, text_budget)
-            {
+            if let Some(tree) = transcript_json_lang(
+                &child,
+                default_title,
+                &key,
+                depth + 1,
+                budget,
+                text_budget,
+                is_en,
+            ) {
                 children.push(tree);
                 Some(key)
             } else {
@@ -266,15 +318,20 @@ pub(super) fn transcript_json(
             "image"
         } else if href.is_some() {
             "link"
-        } else if plain.starts_with("[语音]") {
+        } else if plain.starts_with("[语音]") || plain.starts_with("[Voice]") {
             "voice"
-        } else if plain.starts_with("[视频]") {
+        } else if plain.starts_with("[视频]") || plain.starts_with("[Video]") {
             "video"
-        } else if plain.starts_with("[表情]") || plain.starts_with("[动画表情]") {
+        } else if plain.starts_with("[表情]")
+            || plain.starts_with("[动画表情]")
+            || plain.starts_with("[Sticker]")
+            || plain.starts_with("[Emoji]")
+            || plain.starts_with("[Animated Sticker]")
+        {
             "emoji"
-        } else if plain.starts_with("[小程序]") {
+        } else if plain.starts_with("[小程序]") || plain.starts_with("[Mini Program]") {
             "mini_app"
-        } else if plain.starts_with("[文件]") {
+        } else if plain.starts_with("[文件]") || plain.starts_with("[File]") {
             "file"
         } else if plain.trim().is_empty() {
             "unknown"
@@ -395,6 +452,14 @@ pub(crate) fn inbox_to_chat_message(m: InboxMessage) -> Value {
 }
 
 pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageFormatCtx<'_>) -> Value {
+    inbox_to_chat_message_with_ctx_lang(m, ctx, bridge_core::is_default_language_en())
+}
+
+fn inbox_to_chat_message_with_ctx_lang(
+    m: InboxMessage,
+    ctx: &MessageFormatCtx<'_>,
+    is_en: bool,
+) -> Value {
     let (client_id, created_at, window) = revoke_receipt(&m);
     let article_revoked = m.revoke_status.as_deref() == Some("revoked");
     let mut details = m
@@ -455,7 +520,7 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
     if msg_type == "chat_histroy"
         && let Some(ref xml) = source_xml
     {
-        transcript = build_transcript_json(xml);
+        transcript = build_transcript_json_lang(xml, is_en);
     }
 
     let is_room_wx = m.wxid.ends_with("@chatroom") || m.wxid.ends_with("@im.chatroom");
@@ -557,7 +622,13 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
                         "replyTo": {
                             "remoteId": q.refer_svrid,
                             "name": q.refer_displayname,
-                            "preview": if q.refer_type == 1 { q.refer_content } else { "[引用消息]".into() },
+                            "preview": if q.refer_type == 1 {
+                                q.refer_content
+                            } else if is_en {
+                                "[Quoted Message]".into()
+                            } else {
+                                "[引用消息]".into()
+                            },
                         }
                     }));
                 }
@@ -637,7 +708,7 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
                 } else if !obj.contains_key("videoAccount") {
                     let fallback_desc = if matches!(
                         body.trim().to_ascii_lowercase().as_str(),
-                        "" | "[video_account]" | "[视频号]"
+                        "" | "[video_account]" | "[视频号]" | "[channels]" | "[video account]"
                     ) {
                         obj.get("description")
                             .and_then(Value::as_str)
@@ -676,7 +747,12 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
                     } else if !body.trim().is_empty() {
                         body.trim().to_string()
                     } else {
-                        "微信红包".into()
+                        if is_en {
+                            "WeChat Red Packet"
+                        } else {
+                            "微信红包"
+                        }
+                        .into()
                     };
                     let can_open = ctx.wechat_online
                         && !article_revoked
@@ -708,7 +784,11 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
                     obj.insert(
                         "redPacket".into(),
                         json!({
-                            "title": if body.trim().is_empty() { "微信红包" } else { body.trim() },
+                            "title": if body.trim().is_empty() {
+                                if is_en { "WeChat Red Packet" } else { "微信红包" }
+                            } else {
+                                body.trim()
+                            },
                             "canOpen": false,
                         }),
                     );
@@ -744,7 +824,7 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
         if !obj.contains_key("videoAccount") {
             let fallback_desc = if matches!(
                 body.trim().to_ascii_lowercase().as_str(),
-                "" | "[video_account]" | "[视频号]"
+                "" | "[video_account]" | "[视频号]" | "[channels]" | "[video account]"
             ) {
                 obj.get("description")
                     .and_then(Value::as_str)
@@ -780,7 +860,11 @@ pub(super) fn inbox_to_chat_message_with_ctx(m: InboxMessage, ctx: &MessageForma
             obj.insert(
                 "redPacket".into(),
                 json!({
-                    "title": if body.trim().is_empty() { "微信红包" } else { body.trim() },
+                    "title": if body.trim().is_empty() {
+                        if is_en { "WeChat Red Packet" } else { "微信红包" }
+                    } else {
+                        body.trim()
+                    },
                     "canOpen": false,
                 }),
             );
@@ -1025,6 +1109,12 @@ pub(super) async fn handle_v6_messages_get(
                 let next_after = rows.last().map(|m| m.id).unwrap_or(after.unwrap_or(0));
                 let (avatars, wechat_online, self_wxid) =
                     load_message_format_context(&state, &rows).await;
+                let fallback_lang = if bridge_core::is_default_language_en() {
+                    "en-US"
+                } else {
+                    "zh-CN"
+                };
+                let is_en = request_is_en(&headers, fallback_lang);
                 let fmt_ctx = MessageFormatCtx {
                     known_avatars: Some(&avatars),
                     wechat_online,
@@ -1032,7 +1122,7 @@ pub(super) async fn handle_v6_messages_get(
                 };
                 let messages: Vec<Value> = rows
                     .into_iter()
-                    .map(|r| inbox_to_chat_message_with_ctx(r, &fmt_ctx))
+                    .map(|r| inbox_to_chat_message_with_ctx_lang(r, &fmt_ctx, is_en))
                     .collect();
                 Json(json!({
                     "messages": messages,
@@ -1148,6 +1238,12 @@ pub(super) async fn handle_messages_updates(
     }
     let (avatars, wechat_online, self_wxid) =
         load_message_format_context(&state, &matched_rows).await;
+    let fallback_lang = if bridge_core::is_default_language_en() {
+        "en-US"
+    } else {
+        "zh-CN"
+    };
+    let is_en = request_is_en(&headers, fallback_lang);
     let fmt_ctx = MessageFormatCtx {
         known_avatars: Some(&avatars),
         wechat_online,
@@ -1155,7 +1251,7 @@ pub(super) async fn handle_messages_updates(
     };
     let messages: Vec<Value> = matched_rows
         .into_iter()
-        .map(|r| inbox_to_chat_message_with_ctx(r, &fmt_ctx))
+        .map(|r| inbox_to_chat_message_with_ctx_lang(r, &fmt_ctx, is_en))
         .collect();
     Json(json!({ "messages": messages, "serverTime": server_time })).into_response()
 }
@@ -1270,6 +1366,12 @@ pub(super) async fn handle_messages_locate(
         }
     }
     let (avatars, wechat_online, self_wxid) = load_message_format_context(&state, &rows).await;
+    let fallback_lang = if bridge_core::is_default_language_en() {
+        "en-US"
+    } else {
+        "zh-CN"
+    };
+    let is_en = request_is_en(&headers, fallback_lang);
     let fmt_ctx = MessageFormatCtx {
         known_avatars: Some(&avatars),
         wechat_online,
@@ -1277,7 +1379,7 @@ pub(super) async fn handle_messages_locate(
     };
     let messages: Vec<Value> = rows
         .into_iter()
-        .map(|r| inbox_to_chat_message_with_ctx(r, &fmt_ctx))
+        .map(|r| inbox_to_chat_message_with_ctx_lang(r, &fmt_ctx, is_en))
         .collect();
     Json(json!({
         "messages": messages,

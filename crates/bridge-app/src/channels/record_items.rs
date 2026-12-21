@@ -115,6 +115,7 @@ impl Bridge {
                     })
                     .take(50)
                     .collect();
+                let en = bridge_core::is_default_language_en();
                 if !downloadable_atts.is_empty() {
                     let mut inter = interactions.lock().await;
                     let many = downloadable_atts.len() > 1;
@@ -123,33 +124,57 @@ impl Bridge {
                         let label = match att.kind.as_str() {
                             "image" => {
                                 if many {
-                                    format!("📥 下载图片 {seq}")
+                                    if en {
+                                        format!("📥 Download image {seq}")
+                                    } else {
+                                        format!("📥 下载图片 {seq}")
+                                    }
                                 } else {
-                                    "📥 下载图片".into()
+                                    bridge_core::i18n_text(en, "📥 下载图片", "📥 Download image")
+                                        .into()
                                 }
                             }
                             "emoji" => {
                                 if many {
-                                    format!("📥 下载表情 {seq}")
+                                    if en {
+                                        format!("📥 Download sticker {seq}")
+                                    } else {
+                                        format!("📥 下载表情 {seq}")
+                                    }
                                 } else {
-                                    "📥 下载表情".into()
+                                    bridge_core::i18n_text(en, "📥 下载表情", "📥 Download sticker")
+                                        .into()
                                 }
                             }
                             "video" => {
                                 if many {
-                                    format!("📥 下载视频 {seq}")
+                                    if en {
+                                        format!("📥 Download video {seq}")
+                                    } else {
+                                        format!("📥 下载视频 {seq}")
+                                    }
                                 } else {
-                                    "📥 下载视频".into()
+                                    bridge_core::i18n_text(en, "📥 下载视频", "📥 Download video")
+                                        .into()
                                 }
                             }
                             _ => {
                                 let short: String = att.file_name.trim().chars().take(24).collect();
                                 if !short.is_empty() {
-                                    format!("📥 下载文件 {short}")
+                                    if en {
+                                        format!("📥 Download file {short}")
+                                    } else {
+                                        format!("📥 下载文件 {short}")
+                                    }
                                 } else if many {
-                                    format!("📥 下载文件 {seq}")
+                                    if en {
+                                        format!("📥 Download file {seq}")
+                                    } else {
+                                        format!("📥 下载文件 {seq}")
+                                    }
                                 } else {
-                                    "📥 下载文件".into()
+                                    bridge_core::i18n_text(en, "📥 下载文件", "📥 Download file")
+                                        .into()
                                 }
                             }
                         };
@@ -179,8 +204,9 @@ impl Bridge {
                         kb_rows.push(vec![
                             telegram::InlineButton::callback(
                                 format!(
-                                    "{}展开聊天记录 · {short}",
-                                    telegram::bot_ui_prefix("📂 ")
+                                    "{}{} · {short}",
+                                    telegram::bot_ui_prefix("📂 "),
+                                    bridge_core::i18n_text(en, "展开聊天记录", "Expand chat history")
                                 ),
                                 format!("chrn:{ntok}"),
                             )
@@ -617,10 +643,19 @@ impl Bridge {
             BOT_API_LIMIT
         };
         ensure!(att.data_len <= max_allowed, "attachment too large");
+        let en = bridge_core::is_default_language_en();
         let wxid = self.active_wxid().await.context("offline")?;
         let _ = self
             .tg
-            .answer_callback_query(&cb.id, Some("正在下载附件…"), false)
+            .answer_callback_query(
+                &cb.id,
+                Some(bridge_core::i18n_text(
+                    en,
+                    "正在下载附件…",
+                    "Downloading attachment…",
+                )),
+                false,
+            )
             .await;
         let kind = match att.kind.as_str() {
             "image" | "emoji" => 2,
@@ -628,7 +663,7 @@ impl Bridge {
             _ => 8,
         };
         let display_name = if att.file_name.trim().is_empty() {
-            "合并消息附件"
+            bridge_core::i18n_text(en, "合并消息附件", "Forwarded attachment")
         } else {
             att.file_name.as_str()
         };
@@ -678,7 +713,7 @@ impl Bridge {
                         let pct = calc_percent(done, total_dl);
                         let html = build_transfer_progress_html(
                             Some(&prefix_dl),
-                            "正在从微信下载…",
+                            bridge_core::i18n_text(en, "正在从微信下载…", "Downloading from WeChat…"),
                             Some(pct),
                             done,
                             (total_dl > 0).then_some(total_dl),
@@ -780,7 +815,7 @@ impl Bridge {
                     Some(0),
                     build_transfer_progress_html(
                         Some(&prefix_html),
-                        "正在上传到 Telegram…",
+                        bridge_core::i18n_text(en, "正在上传到 Telegram…", "Uploading to Telegram…"),
                         Some(0),
                         0,
                         Some(written),
@@ -799,7 +834,11 @@ impl Bridge {
                         let pct = calc_percent(done, written);
                         let html = build_transfer_progress_html(
                             Some(&prefix_ul),
-                            "正在上传到 Telegram…",
+                            bridge_core::i18n_text(
+                                en,
+                                "正在上传到 Telegram…",
+                                "Uploading to Telegram…",
+                            ),
                             Some(pct),
                             done,
                             Some(written),
@@ -873,7 +912,7 @@ impl Bridge {
                         let pct = calc_percent(done, total_dl);
                         let html = build_transfer_progress_html(
                             Some(&prefix_dl),
-                            "正在从微信下载…",
+                            bridge_core::i18n_text(en, "正在从微信下载…", "Downloading from WeChat…"),
                             Some(pct),
                             done,
                             Some(total_dl),
@@ -1043,7 +1082,7 @@ impl Bridge {
                     Some(0),
                     build_transfer_progress_html(
                         Some(&prefix_html),
-                        "正在上传到 Telegram…",
+                        bridge_core::i18n_text(en, "正在上传到 Telegram…", "Uploading to Telegram…"),
                         Some(0),
                         0,
                         Some(upload_total),
@@ -1062,7 +1101,11 @@ impl Bridge {
                         let pct = calc_percent(done, upload_total);
                         let html = build_transfer_progress_html(
                             Some(&prefix_ul),
-                            "正在上传到 Telegram…",
+                            bridge_core::i18n_text(
+                                en,
+                                "正在上传到 Telegram…",
+                                "Uploading to Telegram…",
+                            ),
                             Some(pct),
                             done,
                             Some(upload_total),
@@ -1128,7 +1171,7 @@ impl Bridge {
                 None,
                 build_transfer_progress_html(
                     Some(&prefix_html),
-                    "正在上传到 Telegram…",
+                    bridge_core::i18n_text(en, "正在上传到 Telegram…", "Uploading to Telegram…"),
                     None,
                     0,
                     Some(upload_total),
@@ -1227,7 +1270,8 @@ impl Bridge {
             Err(err) => {
                 let err_short: String = err.to_string().chars().take(160).collect();
                 let err_html = format!(
-                    "{prefix_html}\n下载失败：{}",
+                    "{prefix_html}\n{}{}",
+                    bridge_core::i18n_text(en, "下载失败：", "Download failed: "),
                     bridge_core::escape_html(&err_short)
                 );
                 tracker.finish_failure(&err_html, None).await;

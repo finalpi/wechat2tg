@@ -98,11 +98,16 @@ impl Bridge {
         }
         let owner = self.owner_id();
         if self.is_telegram_ready() && owner != 0 {
+            let en = self.is_en().await;
             let _ = self
                 .tg
                 .send_message(
                     owner,
-                    "微信尚未登录（或需要在手机端确认唤醒登录），如需扫码请发送 /login。",
+                    if en {
+                        "WeChat is not logged in yet (or needs phone wake-up confirmation). Send /login to scan a QR code."
+                    } else {
+                        "微信尚未登录（或需要在手机端确认唤醒登录），如需扫码请发送 /login。"
+                    },
                     &SendOptions::default(),
                 )
                 .await;
@@ -393,11 +398,16 @@ impl Bridge {
                         return;
                     } else if status == 4 {
                         let _ = bridge.tg.delete_message(notify_chat_id, qr_msg_id).await;
+                        let en = bridge.is_en().await;
                         let _ = bridge
                             .tg
                             .send_message(
                                 notify_chat_id,
-                                "已取消扫码登录，如需重新登录请发送 /login。",
+                                if en {
+                                    "QR code login cancelled. Send /login to log in again."
+                                } else {
+                                    "已取消扫码登录，如需重新登录请发送 /login。"
+                                },
                                 &SendOptions::default(),
                             )
                             .await;
@@ -450,11 +460,16 @@ impl Bridge {
                     }
                 }
                 let _ = bridge.tg.delete_message(notify_chat_id, qr_msg_id).await;
+                let en = bridge.is_en().await;
                 let _ = bridge
                     .tg
                     .send_message(
                         notify_chat_id,
-                        "二维码已过期或已取消，请重新发送 /login。",
+                        if en {
+                            "QR code expired or cancelled. Please send /login again."
+                        } else {
+                            "二维码已过期或已取消，请重新发送 /login。"
+                        },
                         &SendOptions::default(),
                     )
                     .await;
@@ -462,11 +477,16 @@ impl Bridge {
             }
         }
         let _ = bridge.tg.delete_message(notify_chat_id, qr_msg_id).await;
+        let en = bridge.is_en().await;
         let _ = bridge
             .tg
             .send_message(
                 notify_chat_id,
-                "二维码已过期，请重新发送 /login 获取新的登录二维码。",
+                if en {
+                    "QR code expired. Please send /login to get a new login QR code."
+                } else {
+                    "二维码已过期，请重新发送 /login 获取新的登录二维码。"
+                },
                 &SendOptions::default(),
             )
             .await;
@@ -501,9 +521,11 @@ impl Bridge {
                     InlineButton::callback("9", "num-9"),
                 ],
                 vec![
-                    InlineButton::callback("⌫ 删除", "num-100").with_style("danger"),
+                    InlineButton::callback(if en { "⌫ Delete" } else { "⌫ 删除" }, "num-100")
+                        .with_style("danger"),
                     InlineButton::callback("0", "num-0"),
-                    InlineButton::callback("✅ 提交", "num-#").with_style("primary"),
+                    InlineButton::callback(if en { "✅ Submit" } else { "✅ 提交" }, "num-#")
+                        .with_style("primary"),
                 ],
                 vec![prompt_cancel_button(en)],
             ],
@@ -517,13 +539,14 @@ impl Bridge {
         let Some(user) = self.user_mtproto.as_ref() else {
             if chain_wx {
                 if let Err(e) = self.start_qr_login(chat_id).await {
+                    let msg_text = if en {
+                        format!("Failed to fetch login QR code: {}", escape_html(&e.to_string()))
+                    } else {
+                        format!("获取登录二维码失败：{}", escape_html(&e.to_string()))
+                    };
                     let _ = self
                         .tg
-                        .send_message(
-                            chat_id,
-                            &format!("获取登录二维码失败：{}", escape_html(&e.to_string())),
-                            &SendOptions::default(),
-                        )
+                        .send_message(chat_id, &msg_text, &SendOptions::default())
                         .await;
                 }
             } else {
@@ -531,7 +554,11 @@ impl Bridge {
                     .tg
                     .send_message(
                         chat_id,
-                        "未配置 TG_API_ID / TG_API_HASH，无法启用 Telegram User MTProto。",
+                        if en {
+                            "TG_API_ID / TG_API_HASH is not configured; cannot enable Telegram User MTProto."
+                        } else {
+                            "未配置 TG_API_ID / TG_API_HASH，无法启用 Telegram User MTProto。"
+                        },
                         &SendOptions::default(),
                     )
                     .await;
@@ -550,19 +577,24 @@ impl Bridge {
                     .send_message(chat_id, ok_text, &SendOptions::default())
                     .await;
                 if let Err(e) = self.start_qr_login(chat_id).await {
+                    let msg_text = if en {
+                        format!("Failed to fetch login QR code: {}", escape_html(&e.to_string()))
+                    } else {
+                        format!("获取登录二维码失败：{}", escape_html(&e.to_string()))
+                    };
                     let _ = self
                         .tg
-                        .send_message(
-                            chat_id,
-                            &format!("获取登录二维码失败：{}", escape_html(&e.to_string())),
-                            &SendOptions::default(),
-                        )
+                        .send_message(chat_id, &msg_text, &SendOptions::default())
                         .await;
                 }
             } else {
                 let _ = self
                     .tg
-                    .send_message(chat_id, "已登录。", &SendOptions::default())
+                    .send_message(
+                        chat_id,
+                        if en { "Already logged in." } else { "已登录。" },
+                        &SendOptions::default(),
+                    )
                     .await;
             }
             return;
@@ -824,7 +856,15 @@ impl Bridge {
                             drop(inter);
                             let _ = self
                                 .tg
-                                .answer_callback_query(&cb.id, Some("请先输入验证码"), false)
+                                .answer_callback_query(
+                                    &cb.id,
+                                    Some(if en {
+                                        "Please enter the verification code first"
+                                    } else {
+                                        "请先输入验证码"
+                                    }),
+                                    false,
+                                )
                                 .await;
                             return;
                         }
@@ -850,7 +890,15 @@ impl Bridge {
         let Some((pid, code, chain_wx, submit)) = state else {
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("验证码输入已过期，请重新发送 /login。"), true)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Verification code entry expired. Please send /login again."
+                    } else {
+                        "验证码输入已过期，请重新发送 /login。"
+                    }),
+                    true,
+                )
                 .await;
             return;
         };
@@ -877,11 +925,22 @@ impl Bridge {
         let Some(user) = self.user_mtproto.as_ref() else {
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("未启用 User MTProto"), true)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en { "User MTProto is not enabled" } else { "未启用 User MTProto" }),
+                    true,
+                )
                 .await;
             return;
         };
-        let _ = self.tg.answer_callback_query(&cb.id, Some("正在验证…"), false).await;
+        let _ = self
+            .tg
+            .answer_callback_query(
+                &cb.id,
+                Some(if en { "Verifying…" } else { "正在验证…" }),
+                false,
+            )
+            .await;
         match user.submit_code(&code).await {
             Ok(UserAuthStep::SignedIn { .. }) => {
                 self.interactions.lock().await.tg_auth_state = None;
@@ -896,7 +955,11 @@ impl Bridge {
                     "请输入你的二步验证密码:"
                 };
                 let prompt = if let Some(h) = hint.filter(|s| !s.trim().is_empty()) {
-                    format!("{base}（提示：{}）", escape_html(h.trim()))
+                    if en {
+                        format!("{base} (Hint: {})", escape_html(h.trim()))
+                    } else {
+                        format!("{base}（提示：{}）", escape_html(h.trim()))
+                    }
                 } else {
                     base.to_string()
                 };
@@ -974,13 +1037,14 @@ impl Bridge {
                 .send_message(chat_id, ok_text, &SendOptions::default())
                 .await;
             if let Err(e) = self.start_qr_login(chat_id).await {
+                let msg_text = if en {
+                    format!("Failed to fetch login QR code: {}", escape_html(&e.to_string()))
+                } else {
+                    format!("获取登录二维码失败：{}", escape_html(&e.to_string()))
+                };
                 let _ = self
                     .tg
-                    .send_message(
-                        chat_id,
-                        &format!("获取登录二维码失败：{}", escape_html(&e.to_string())),
-                        &SendOptions::default(),
-                    )
+                    .send_message(chat_id, &msg_text, &SendOptions::default())
                     .await;
             }
         } else {
@@ -1113,16 +1177,21 @@ impl Bridge {
             && self.is_telegram_ready()
             && owner != 0
         {
+            let en = self.is_en().await;
+            let alert_text = if en {
+                format!(
+                    "⚠️ <b>WeChat connection lost</b>\nReason: <code>{}</code>\n\nSend /relogin to try automatic recovery, or /login to scan a new QR code.",
+                    escape_html(reason)
+                )
+            } else {
+                format!(
+                    "⚠️ <b>微信连接已断开</b>\n原因：<code>{}</code>\n\n请发送 /relogin 尝试自动恢复，或发送 /login 重新扫码登录。",
+                    escape_html(reason)
+                )
+            };
             let _ = self
                 .tg
-                .send_message(
-                    owner,
-                    &format!(
-                        "⚠️ <b>微信连接已断开</b>\n原因：<code>{}</code>\n\n请发送 /relogin 尝试自动恢复，或发送 /login 重新扫码登录。",
-                        escape_html(reason)
-                    ),
-                    &SendOptions::default(),
-                )
+                .send_message(owner, &alert_text, &SendOptions::default())
                 .await;
             if confirmed_expired {
                 let _ = self.start_qr_login(owner).await;
@@ -1260,8 +1329,12 @@ impl Bridge {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     + 1;
                 if n >= 3 {
-                    self.handle_wechat_session_loss(&wxid, "心跳检测失败，会话已失效")
-                        .await;
+                    let reason = if self.is_en().await {
+                        "Heartbeat check failed; session expired"
+                    } else {
+                        "心跳检测失败，会话已失效"
+                    };
+                    self.handle_wechat_session_loss(&wxid, reason).await;
                 }
             }
             Err(err) => {
@@ -1271,8 +1344,12 @@ impl Bridge {
                     + 1;
                 warn!(%err, failures = n, "WeChat heartbeat HTTP check failed");
                 if n >= 5 {
-                    self.handle_wechat_session_loss(&wxid, "连续心跳请求超时或服务端不可达")
-                        .await;
+                    let reason = if self.is_en().await {
+                        "Consecutive heartbeat requests timed out or server unreachable"
+                    } else {
+                        "连续心跳请求超时或服务端不可达"
+                    };
+                    self.handle_wechat_session_loss(&wxid, reason).await;
                 }
             }
         }

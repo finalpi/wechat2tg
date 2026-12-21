@@ -192,7 +192,7 @@ impl TelegramClient {
         self.pace_chat(chat).await;
         let mut body = json!({
             "chat_id": chat,
-            "text": text.filter(|s| !s.trim().is_empty()).unwrap_or("消息已撤回"),
+            "text": text.filter(|s| !s.trim().is_empty()).unwrap_or(if crate::is_default_language_en() { "Message recalled" } else { "消息已撤回" }),
             "reply_parameters": {
                 "message_id": message,
                 "allow_sending_without_reply": true

@@ -49,17 +49,26 @@ impl Bridge {
     }
 
     pub(crate) async fn change_forum_mode(&self, next: &str) -> Result<()> {
+        let en = self.is_en().await;
         ensure!(
             matches!(next, "off" | "official_only" | "categorized" | "unified"),
-            "无效模式"
+            if en { "Invalid mode" } else { "无效模式" }
         );
         ensure!(
             self.cfg.forum_override.is_none(),
-            "话题模式已由 FORUM_TOPICS_MODE 指定。"
+            if en {
+                "Topic mode is locked by FORUM_TOPICS_MODE."
+            } else {
+                "话题模式已由 FORUM_TOPICS_MODE 指定。"
+            }
         );
         ensure!(
             self.cfg.forum_mode(next) == next,
-            "公众号话题已由环境配置开启。"
+            if en {
+                "Official account topics are enabled by environment configuration."
+            } else {
+                "公众号话题已由环境配置开启。"
+            }
         );
         let mut locked = self.runtime_cfg.write().await;
         let mut config = locked.clone();
@@ -67,7 +76,11 @@ impl Bridge {
         self.store
             .save_v6_bot_config(&config)
             .await
-            .context("保存话题模式失败")?;
+            .context(if en {
+                "Failed to save topic mode"
+            } else {
+                "保存话题模式失败"
+            })?;
         *locked = config;
         Ok(())
     }
@@ -256,6 +269,7 @@ impl Bridge {
                     }
                 }
             }
+            let en = self.is_en().await;
             let id = forum_id.context("failed to resolve forum chat id")?;
             match self.provision_topic(id, title, wxid, Some(user)).await {
                 Ok(pair) => return Ok(pair),
@@ -270,7 +284,11 @@ impl Bridge {
                         .unwrap_or_default();
                     ensure!(
                         creating_val.is_empty(),
-                        "话题群上次创建结果待确认，请先检查 Telegram 群列表或配置固定话题群 ID"
+                        if en {
+                            "Previous forum creation is still unconfirmed; please check your Telegram group list or configure a fixed forum chat ID."
+                        } else {
+                            "话题群上次创建结果待确认，请先检查 Telegram 群列表或配置固定话题群 ID"
+                        }
                     );
                     let _ = self.store.set_kv(&key, "").await;
                     if category == "official" {
@@ -310,7 +328,12 @@ impl Bridge {
                 Err(err) => return Err(err),
             }
         }
-        let id = chat.context("请先登录 Telegram 个人账号或指定话题群")?;
+        let en = self.is_en().await;
+        let id = chat.context(if en {
+            "Please log in to your Telegram user account or configure a forum chat ID first."
+        } else {
+            "请先登录 Telegram 个人账号或指定话题群"
+        })?;
         let _ = self.store.set_kv(&creating_key, "").await;
         self.provision_topic(id, title, wxid, None).await
     }
@@ -322,7 +345,12 @@ impl Bridge {
         wxid: &str,
         user: Option<&telegram_mtproto::UserMtprotoClient>,
     ) -> Result<(i64, i64)> {
-        let account = self.active_wxid().await.context("微信未登录")?;
+        let en = self.is_en().await;
+        let account = self.active_wxid().await.context(if en {
+            "WeChat is not logged in"
+        } else {
+            "微信未登录"
+        })?;
         let key = format!("topic-intent:{account}:{chat}:{wxid}");
         let existing = self
             .store
@@ -334,14 +362,22 @@ impl Bridge {
             let current = self.store.get_binding_by_tg(chat, Some(topic)).await?;
             ensure!(
                 current.is_none_or(|b| b.wxid == wxid),
-                "原话题已被其他会话占用"
+                if en {
+                    "The original topic is already occupied by another chat"
+                } else {
+                    "原话题已被其他会话占用"
+                }
             );
             return Ok((chat, topic));
         }
         let result = if let Some(user) = user {
             let random_id = if let Some(raw) = existing {
                 raw.strip_prefix("processing:")
-                    .context("旧话题创建结果未知，请先检查 Telegram 并手动绑定。")?
+                    .context(if en {
+                        "Previous topic creation result is unknown; please check Telegram and bind manually."
+                    } else {
+                        "旧话题创建结果未知，请先检查 Telegram 并手动绑定。"
+                    })?
                     .parse::<i64>()?
             } else {
                 let random_id = (uuid::Uuid::new_v4().as_u128() as i64) | 1;
@@ -362,7 +398,11 @@ impl Bridge {
         } else {
             ensure!(
                 existing.is_none(),
-                "话题创建结果未知，请先检查 Telegram 并手动绑定。"
+                if en {
+                    "Topic creation result is unknown; please check Telegram and bind manually."
+                } else {
+                    "话题创建结果未知，请先检查 Telegram 并手动绑定。"
+                }
             );
             self.store.set_kv(&key, "checking").await?;
             match self.tg.create_forum_topic(chat, title).await {
@@ -502,15 +542,24 @@ impl Bridge {
         fold: bool,
         arg: &str,
     ) -> Result<String> {
+        let en = self.is_en().await;
         let _guard = self.group_create_lock.write().await;
         let current = self
             .store
             .get_binding_by_tg(msg.chat.id, msg.message_thread_id)
             .await?
-            .context("请在已绑定的会话中使用")?;
+            .context(if en {
+                "Please run this in a bound chat"
+            } else {
+                "请在已绑定的会话中使用"
+            })?;
         ensure!(
             arg.is_empty() || arg == "sync",
-            "不带参数仅切换会话，附加 sync 同步已保存历史"
+            if en {
+                "Run without arguments to switch chat only, or add sync to migrate saved history"
+            } else {
+                "不带参数仅切换会话，附加 sync 同步已保存历史"
+            }
         );
         if current.tg_topic_id.is_some() == fold && arg == "sync" {
             drop(_guard);
@@ -518,14 +567,30 @@ impl Bridge {
         }
         ensure!(
             current.tg_topic_id.is_none() == fold,
-            "请在独立群使用 /fold，在话题使用 /popout"
+            if en {
+                "Use /fold in a standalone group and /popout in a topic"
+            } else {
+                "请在独立群使用 /fold，在话题使用 /popout"
+            }
         );
         let next = self.move_route(current, fold).await?;
         drop(_guard);
         let mut lines = if fold {
+            if en {
+                vec![
+                    "Folded into the matching Forum topic (original standalone group history preserved).".to_string(),
+                    "New messages will go directly to that topic; run /popout inside the topic to restore the standalone group.".to_string(),
+                ]
+            } else {
+                vec![
+                    "已收进对应话题群（原独立群历史记录已保留）".to_string(),
+                    "后续新消息将直接进入该话题；如需恢复独立群，可在话题内发送 /popout。".to_string(),
+                ]
+            }
+        } else if en {
             vec![
-                "已收进对应话题群（原独立群历史记录已保留）".to_string(),
-                "后续新消息将直接进入该话题；如需恢复独立群，可在话题内发送 /popout。".to_string(),
+                "Popped out to a standalone group (auto-unarchived, old topic closed).".to_string(),
+                "New messages will go directly to this standalone group, and batch migration will skip it.".to_string(),
             ]
         } else {
             vec![
@@ -537,10 +602,17 @@ impl Bridge {
             match self.report_history(&next).await {
                 Ok(text) if !text.trim().is_empty() => lines.push(text.trim().to_string()),
                 Ok(_) => {}
-                Err(err) => lines.push(format!(
-                    "历史同步中断：{}。可在目标聊天再次发送原命令续传。",
-                    escape_html(&err.to_string())
-                )),
+                Err(err) => lines.push(if en {
+                    format!(
+                        "History sync interrupted: {}. Send the same command again in the target chat to resume.",
+                        escape_html(&err.to_string())
+                    )
+                } else {
+                    format!(
+                        "历史同步中断：{}。可在目标聊天再次发送原命令续传。",
+                        escape_html(&err.to_string())
+                    )
+                }),
             }
         }
         Ok(lines.join("\n"))
@@ -590,9 +662,13 @@ impl Bridge {
         } else {
             false
         };
+        let en = self.is_en().await;
         let to = if fold {
-            self.forum_for(official, old.is_room, &mode)
-                .context("请先通过 /forum 开启适用的话题模式")?
+            self.forum_for(official, old.is_room, &mode).context(if en {
+                "Please enable an applicable topic mode via /forum first"
+            } else {
+                "请先通过 /forum 开启适用的话题模式"
+            })?
         } else {
             "standalone"
         };
@@ -612,7 +688,11 @@ impl Bridge {
                     .get_binding_by_tg(prev.tg_chat_id, prev.tg_topic_id)
                     .await?
                     .is_none(),
-                "原会话已被其他绑定占用"
+                if en {
+                    "The original chat is already occupied by another binding"
+                } else {
+                    "原会话已被其他绑定占用"
+                }
             );
             next.tg_chat_id = prev.tg_chat_id;
             next.tg_topic_id = prev.tg_topic_id;
@@ -634,11 +714,13 @@ impl Bridge {
             next.tg_chat_id = chat;
             next.tg_topic_id = Some(topic);
         } else {
-            let user = self
-                .user_mtproto
-                .as_ref()
-                .context("请先登录 Telegram 个人账号")?;
-            ensure!(user.is_authorized().await, "请先登录 Telegram 个人账号");
+            let login_hint = if en {
+                "Please log in to your Telegram user account first"
+            } else {
+                "请先登录 Telegram 个人账号"
+            };
+            let user = self.user_mtproto.as_ref().context(login_hint)?;
+            ensure!(user.is_authorized().await, "{login_hint}");
             next.tg_chat_id = user
                 .create_bound_group(
                     &old.title,
@@ -699,13 +781,25 @@ impl Bridge {
             }
             // Post a zero-copy jump anchor into the new topic pointing back to the original group (`v6` parity).
             let jump_url = self.build_chat_jump_url(old.tg_chat_id, None).await;
-            let archive_note = if archive_legacy { "（已归档）" } else { "" };
-            let anchor_text = match jump_url {
-                Some(url) => format!(
+            let archive_note = if archive_legacy {
+                if en { " (archived)" } else { "（已归档）" }
+            } else {
+                ""
+            };
+            let anchor_text = match (jump_url, en) {
+                (Some(url), true) => format!(
+                    "📌 History is preserved in the original standalone group{archive_note}: <a href=\"{}\">Open original group</a>",
+                    escape_html(&url)
+                ),
+                (None, true) => format!(
+                    "📌 History is preserved in the original standalone group{archive_note} (Group ID <code>{}</code>).",
+                    old.tg_chat_id
+                ),
+                (Some(url), false) => format!(
                     "📌 历史记录保留在原独立群{archive_note}：<a href=\"{}\">点此直达原群查看历史</a>",
                     escape_html(&url)
                 ),
-                None => format!(
+                (None, false) => format!(
                     "📌 历史记录保留在原独立群{archive_note}（群 ID <code>{}</code>）。",
                     old.tg_chat_id
                 ),
@@ -735,9 +829,14 @@ impl Bridge {
 
     /// An explicit private command is required before changing any existing chat.
     pub(crate) async fn migrate_routes(&self, msg: &TgMessage, arg: &str) -> Result<String> {
+        let en = self.is_en().await;
         ensure!(
             msg.chat.kind == "private" && msg.chat.id == self.owner_id(),
-            "请在主人私聊中执行批量迁移"
+            if en {
+                "Please run batch migration in a private chat with the bot"
+            } else {
+                "请在主人私聊中执行批量迁移"
+            }
         );
         let mode = self
             .cfg
@@ -749,9 +848,20 @@ impl Bridge {
             "migrate" => (false, false),
             "migrate confirm" => (true, false),
             "migrate confirm sync" => (true, true),
-            _ => anyhow::bail!("用 /forum migrate 预览后再确认"),
+            _ => anyhow::bail!(
+                "{}",
+                if en {
+                    "Use /forum migrate to preview before confirming"
+                } else {
+                    "用 /forum migrate 预览后再确认"
+                }
+            ),
         };
-        let account = self.active_wxid().await.context("微信未登录")?;
+        let account = self.active_wxid().await.context(if en {
+            "WeChat is not logged in"
+        } else {
+            "微信未登录"
+        })?;
         let mut changes = Vec::new();
         let mut history = Vec::new();
         let mut unknown = 0;
@@ -829,19 +939,32 @@ impl Bridge {
                 context.is_some_and(|(token, checksum, when)| token == key
                     && checksum == mark
                     && when.elapsed() < std::time::Duration::from_secs(900)),
-                "迁移预览已过期或绑定已变化，请重新预览。"
+                if en {
+                    "Migration preview expired or bindings changed. Please preview again."
+                } else {
+                    "迁移预览已过期或绑定已变化，请重新预览。"
+                }
             );
         }
         if !apply {
             let token = uuid::Uuid::new_v4().simple().to_string();
             self.interactions.lock().await.forum_preview =
                 Some((token, mark, std::time::Instant::now()));
-            return Ok(format!(
-                "按当前模式 <code>{}</code> 预计调整 {} 条绑定，跳过未分类 {} 条。将收起原群并保留记录。仅切换请发 <code>/forum migrate confirm</code>，同时迁移可用历史请发 <code>/forum migrate confirm sync</code>。",
-                escape_html(&mode),
-                changes.len(),
-                unknown
-            ));
+            return Ok(if en {
+                format!(
+                    "Mode <code>{}</code> will adjust {} binding(s) and skip {} unclassified binding(s). Original groups will be archived with history preserved. Send <code>/forum migrate confirm</code> to switch only, or <code>/forum migrate confirm sync</code> to also sync available history.",
+                    escape_html(&mode),
+                    changes.len(),
+                    unknown
+                )
+            } else {
+                format!(
+                    "按当前模式 <code>{}</code> 预计调整 {} 条绑定，跳过未分类 {} 条。将收起原群并保留记录。仅切换请发 <code>/forum migrate confirm</code>，同时迁移可用历史请发 <code>/forum migrate confirm sync</code>。",
+                    escape_html(&mode),
+                    changes.len(),
+                    unknown
+                )
+            });
         }
         let mut count = 0;
         let mut copied = 0;
@@ -854,7 +977,11 @@ impl Bridge {
                         .cfg
                         .forum_mode(&self.runtime_cfg.read().await.forum_topics_mode)
                         == mode,
-                "登录或模式已改变，已中止"
+                if en {
+                    "Login or mode changed; aborted"
+                } else {
+                    "登录或模式已改变，已中止"
+                }
             );
             if !self.bound_id_matches(&b).await {
                 failed += 1;
@@ -880,9 +1007,15 @@ impl Bridge {
                 failed += 1;
             }
         }
-        Ok(format!(
-            "已切换 {count} 个会话，完成 {copied} 个历史同步，跳过未分类 {unknown} 条，失败 {failed} 个。可重新预览剩余任务。"
-        ))
+        Ok(if en {
+            format!(
+                "Switched {count} chat(s), synced history for {copied}, skipped {unknown} unclassified, failed {failed}. You can preview remaining items again."
+            )
+        } else {
+            format!(
+                "已切换 {count} 个会话，完成 {copied} 个历史同步，跳过未分类 {unknown} 条，失败 {failed} 个。可重新预览剩余任务。"
+            )
+        })
     }
 
     async fn bound_id_matches(&self, b: &Binding) -> bool {
@@ -895,15 +1028,27 @@ impl Bridge {
         )
     }
     async fn report_history(&self, b: &Binding) -> Result<String> {
+        let en = self.is_en().await;
         let (n, skipped) = self.copy_history(b).await?;
-        Ok(format!(
-            "已同步 {n} 条，略过已撤回、未确认或无可用内容的 {skipped} 条。"
-        ))
+        Ok(if en {
+            format!(
+                "Synced {n} message(s); skipped {skipped} recalled, unconfirmed, or empty message(s)."
+            )
+        } else {
+            format!(
+                "已同步 {n} 条，略过已撤回、未确认或无可用内容的 {skipped} 条。"
+            )
+        })
     }
     pub(crate) async fn copy_history(&self, b: &Binding) -> Result<(usize, usize)> {
         static JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _job = JOB.lock().await;
-        let account = self.active_wxid().await.context("请先登录微信")?;
+        let en = self.is_en().await;
+        let account = self.active_wxid().await.context(if en {
+            "Please log in to WeChat first"
+        } else {
+            "请先登录微信"
+        })?;
         let key = Self::history_key(b);
         let mut last = self
             .store
@@ -934,7 +1079,14 @@ impl Bridge {
         let mut skipped = 0;
         let mut last_cluster_ts: Option<i64> = None;
         for m in rows {
-            ensure!(m.id > last && m.wxid == b.wxid, "历史游标异常");
+            ensure!(
+                m.id > last && m.wxid == b.wxid,
+                if en {
+                    "Invalid history cursor"
+                } else {
+                    "历史游标异常"
+                }
+            );
             if copied > 0 {
                 let pause_ms = if copied % 15 == 0 { 1500 } else { 250 };
                 tokio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
@@ -943,7 +1095,11 @@ impl Bridge {
             ensure!(
                 self.active_wxid().await.as_deref() == Some(&account)
                     && self.bound_id_matches(b).await,
-                "会话已改变"
+                if en {
+                    "Chat binding changed"
+                } else {
+                    "会话已改变"
+                }
             );
             let mut sent = false;
             if m.hidden == 0
@@ -1014,16 +1170,17 @@ impl Bridge {
                     let ts_str = chrono::DateTime::from_timestamp(ts_secs, 0)
                         .map(|d| d.with_timezone(&tz).format("%m-%d %H:%M").to_string())
                         .unwrap_or_default();
+                    let fallback_sender = if en { "History" } else { "历史" };
                     let text = if ts_str.is_empty() {
                         format!(
                             "<b>{}</b>\n{}",
-                            escape_html(m.sender_name.as_deref().unwrap_or("历史")),
+                            escape_html(m.sender_name.as_deref().unwrap_or(fallback_sender)),
                             escape_html(&m.body)
                         )
                     } else {
                         format!(
                             "<b>{}</b> <code>{ts_str}</code>\n{}",
-                            escape_html(m.sender_name.as_deref().unwrap_or("历史")),
+                            escape_html(m.sender_name.as_deref().unwrap_or(fallback_sender)),
                             escape_html(&m.body)
                         )
                     };
@@ -1080,8 +1237,16 @@ impl Bridge {
         body: &str,
         opts: &SendOptions,
     ) -> Result<Option<i64>> {
+        let en = self.is_en().await;
         match self.store.get_kv(key).await?.as_deref() {
-            Some("unknown") => anyhow::bail!("有上一笔未确认的复制，已停止自动重发"),
+            Some("unknown") => anyhow::bail!(
+                "{}",
+                if en {
+                    "Previous copy is unconfirmed; stopped automatic retry"
+                } else {
+                    "有上一笔未确认的复制，已停止自动重发"
+                }
+            ),
             Some("missing") => return Ok(None),
             Some("retry") | None => (),
             Some(saved) => return Ok(saved.parse::<i64>().ok()),
@@ -1149,21 +1314,38 @@ impl Bridge {
             }
         }
         self.store.set_kv(key, "retry").await?;
-        anyhow::bail!("历史消息发送触发 Telegram 限流，请稍后重试")
+        anyhow::bail!(
+            "{}",
+            if en {
+                "History delivery hit Telegram rate limit. Please try again later."
+            } else {
+                "历史消息发送触发 Telegram 限流，请稍后重试"
+            }
+        )
     }
     pub(crate) async fn orphan_groups(&self, msg: &TgMessage, arg: &str) -> Result<String> {
+        let en = self.is_en().await;
         let owner_id = self.owner_id();
         ensure!(
             msg.chat.kind == "private" && msg.chat.id == owner_id,
-            "请在主人私聊中使用 /orphans"
+            if en {
+                "Please use /orphans in a private chat with the bot"
+            } else {
+                "请在主人私聊中使用 /orphans"
+            }
         );
-        let user = self
-            .user_mtproto
-            .as_ref()
-            .context("需要登录 Telegram 个人账号")?;
+        let user = self.user_mtproto.as_ref().context(if en {
+            "Please log in to your Telegram user account first"
+        } else {
+            "需要登录 Telegram 个人账号"
+        })?;
         ensure!(
             user.self_user_id().await == Some(owner_id),
-            "请登录主人账号"
+            if en {
+                "Please log in to the owner's Telegram account"
+            } else {
+                "请登录主人账号"
+            }
         );
         let _guard = self.group_create_lock.write().await;
         let mut protected = self
@@ -1182,13 +1364,22 @@ impl Bridge {
         let (action, choice, offset) = if arg.is_empty() {
             ("", None, 0)
         } else {
-            let (op, v) = arg
-                .split_once(' ')
-                .context("使用 /orphans 查看可处理的群")?;
+            let (op, v) = arg.split_once(' ').context(if en {
+                "Use /orphans to inspect eligible groups"
+            } else {
+                "使用 /orphans 查看可处理的群"
+            })?;
             match op {
                 "page" => (op, None, v.parse::<usize>()?),
                 "archive" | "confirm" => (op, Some(v.parse::<i64>()?), 0),
-                _ => anyhow::bail!("使用 /orphans 查看当前未绑定群"),
+                _ => anyhow::bail!(
+                    "{}",
+                    if en {
+                        "Use /orphans to view unbound groups"
+                    } else {
+                        "使用 /orphans 查看当前未绑定群"
+                    }
+                ),
             }
         };
         let mut rows = vec![];
@@ -1212,44 +1403,93 @@ impl Bridge {
                 ensure!(
                     !self.store.protected_group_ids().await?.contains(&id)
                         && self.store.get_binding_by_tg(id, None).await?.is_none(),
-                    "该群需保留"
+                    if en {
+                        "This group must be preserved"
+                    } else {
+                        "该群需保留"
+                    }
                 );
                 if action == "archive" {
                     user.archive_chats(&[id], true).await?;
-                    return Ok(format!("已归档 {id}，聊天记录保留。"));
+                    return Ok(if en {
+                        format!("Archived {id}; chat history preserved.")
+                    } else {
+                        format!("已归档 {id}，聊天记录保留。")
+                    });
                 }
-                ensure!(creator == Some(owner_id), "仅能删除你创建的群");
+                ensure!(
+                    creator == Some(owner_id),
+                    if en {
+                        "You can only delete groups you created"
+                    } else {
+                        "仅能删除你创建的群"
+                    }
+                );
                 user.delete_or_quit_group(id).await?;
-                return Ok(format!("已删除未绑定双人群 {id}。"));
+                return Ok(if en {
+                    format!("Deleted unbound 2-member group {id}.")
+                } else {
+                    format!("已删除未绑定双人群 {id}。")
+                });
             }
             index += 1;
             if index <= offset {
                 continue;
             }
             if rows.len() >= 12 {
-                rows.push(format!("下一页 <code>/orphans page {}</code>", index - 1));
+                rows.push(if en {
+                    format!("Next page <code>/orphans page {}</code>", index - 1)
+                } else {
+                    format!("下一页 <code>/orphans page {}</code>", index - 1)
+                });
                 break;
             }
             let mut text = format!(
                 "{} · <code>{id}</code> · {}",
                 escape_html(&title.chars().take(48).collect::<String>()),
-                if archived { "已归档" } else { "主列表" }
+                if archived {
+                    if en { "Archived" } else { "已归档" }
+                } else if en {
+                    "Main list"
+                } else {
+                    "主列表"
+                }
             );
             if !archived {
-                text += &format!("\n仅归档 <code>/orphans archive {id}</code>");
+                text += &if en {
+                    format!("\nArchive only <code>/orphans archive {id}</code>")
+                } else {
+                    format!("\n仅归档 <code>/orphans archive {id}</code>")
+                };
             }
             if creator == Some(owner_id) {
-                text += &format!("\n永久删除 <code>/orphans confirm {id}</code>");
+                text += &if en {
+                    format!("\nDelete permanently <code>/orphans confirm {id}</code>")
+                } else {
+                    format!("\n永久删除 <code>/orphans confirm {id}</code>")
+                };
             }
             rows.push(text);
         }
         if rows.is_empty() {
-            return Ok("未找到符合条件的未绑定双人群。".into());
+            return Ok(if en {
+                "No eligible unbound 2-member groups found."
+            } else {
+                "未找到符合条件的未绑定双人群。"
+            }
+            .into());
         }
-        Ok(format!(
-            "仅列出你和机器人的双人群。已排除回迁目标。删除将永久丢失聊天记录，请先核对。\n\n{}",
-            rows.join("\n\n")
-        ))
+        Ok(if en {
+            format!(
+                "Only 2-member groups containing you and this bot are listed. Protected/migration targets are excluded. Deleting permanently erases chat history — please review carefully.\n\n{}",
+                rows.join("\n\n")
+            )
+        } else {
+            format!(
+                "仅列出你和机器人的双人群。已排除回迁目标。删除将永久丢失聊天记录，请先核对。\n\n{}",
+                rows.join("\n\n")
+            )
+        })
     }
 }
 

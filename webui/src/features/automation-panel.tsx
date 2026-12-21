@@ -525,13 +525,16 @@ export function AutomationPanel({token}: {token: string}) {
 
   const buildSampleEventForEditor = () => {
     if (trigger === 'webhook.received') {
+      const sampleTitle = t('服务器告警', 'Server Alert')
+      const sampleMsg = t('CPU 使用率 92%', 'CPU usage 92%')
+      const sampleBody = {title: sampleTitle, message: sampleMsg}
       return JSON.stringify({
         id: 'test-webhook-1',
         source: 'webhook',
         accountId: 'webhook',
         groupId: 'test',
         type: 'webhook.received',
-        text: 'CPU 使用率 92%',
+        text: sampleMsg,
         sender: {id: 'webhook', name: 'Webhook'},
         timestamp: Date.now(),
         self: false,
@@ -540,22 +543,24 @@ export function AutomationPanel({token}: {token: string}) {
           method: 'POST',
           headers: {'content-type': 'application/json'},
           query: {},
-          body: {title: '服务器告警', message: 'CPU 使用率 92%'},
-          rawBody: '{"title":"服务器告警","message":"CPU 使用率 92%"}',
+          body: sampleBody,
+          rawBody: JSON.stringify(sampleBody),
         },
       }, null, 2)
     }
     const baseScope = scopes[0] || meta?.scopes[0] || {source: 'wechat', accountId: 'sample', groupId: 'sample@chatroom'}
     const isSol = trigger === 'solitaire.received'
+    const solTitle = t('#接龙\n今日午餐', '#Group Note\nToday\'s Lunch')
+    const solText = t('#接龙\n今日午餐\n1. 张三\n2. 李四', '#Group Note\nToday\'s Lunch\n1. Alice\n2. Bob')
     return JSON.stringify({
       ...cleanScope(baseScope),
       id: 'test-msg-1',
       type: isSol ? 'solitaire.received' : 'message.received',
-      text: isSol ? '#接龙\n今日午餐\n1. 张三\n2. 李四' : (keyword || '帮助'),
+      text: isSol ? solText : (keyword || t('帮助', 'help')),
       sender: {id: 'wxid_tester', name: t('测试成员', 'Test Member')},
       timestamp: Date.now(),
       self: false,
-      ...(isSol ? {solitaire: {id: 'round-1', title: '#接龙\n今日午餐', messageId: '90001', entryCount: 2}} : {}),
+      ...(isSol ? {solitaire: {id: 'round-1', title: solTitle, messageId: '90001', entryCount: 2}} : {}),
     }, null, 2)
   }
 

@@ -9,6 +9,18 @@ pub use events::{DownloadedGroupMedia, MtprotoEvent, MtprotoRole};
 pub use gramjs_import::GramJsImportStats;
 pub use user::{DialogFolderSnapshot, UserAuthStep, UserMtprotoClient};
 
+static DEFAULT_LANGUAGE_EN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_default_language_en(en: bool) {
+    DEFAULT_LANGUAGE_EN.store(en, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_default_language_en() -> bool {
+    DEFAULT_LANGUAGE_EN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 use grammers_mtsender::ConnectionParams;
 use std::path::PathBuf;
 

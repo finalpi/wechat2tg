@@ -39,7 +39,11 @@ impl Bridge {
                 let room = binding
                     .as_deref()
                     .filter(|v| v.ends_with("@chatroom"))
-                    .context("请在绑定微信群的会话中操作")?;
+                    .context(if en {
+                        "Please run this in a chat bound to a WeChat group"
+                    } else {
+                        "请在绑定微信群的会话中操作"
+                    })?;
                 if arg.is_empty() && !prompted {
                     if cmd == "/rename" {
                         // Bare `/rename` opens the group management panel directly without early admin blocking (`v6` parity).
@@ -80,11 +84,22 @@ impl Bridge {
                         || (!live_owner_known
                             && cached_owner.as_deref() == Some(account.as_str()));
                     if !is_admin {
-                        bail!("仅群主或群管理员可以修改群公告。");
+                        bail!(
+                            "{}",
+                            if en {
+                                "Only the group owner or admins can edit the group announcement."
+                            } else {
+                                "仅群主或群管理员可以修改群公告。"
+                            }
+                        );
                     }
                     self.prompt_for(msg, cmd, &account, binding).await;
-                    let html = "<b>📢 修改群公告</b>\n\n请直接回复新群公告内容（发送 <code>-</code> 清空）：";
-                    let kb = crate::bridge::prompt_cancel_markup(false);
+                    let html = if en {
+                        "<b>📢 Edit Group Announcement</b>\n\nReply with the new announcement (send <code>-</code> to clear):"
+                    } else {
+                        "<b>📢 修改群公告</b>\n\n请直接回复新群公告内容（发送 <code>-</code> 清空）："
+                    };
+                    let kb = crate::bridge::prompt_cancel_markup(en);
                     let compat = self.is_compat_mode(msg.chat.id).await;
                     let _ = self
                         .tg
@@ -104,7 +119,14 @@ impl Bridge {
                         .await;
                     return Ok(None);
                 }
-                ensure!(!arg.trim().is_empty(), "请输入文字内容");
+                ensure!(
+                    !arg.trim().is_empty(),
+                    if en {
+                        "Please enter text content"
+                    } else {
+                        "请输入文字内容"
+                    }
+                );
                 let cached_owner = self
                     .store
                     .get_kv(&format!("room-owner:{room}"))
@@ -144,10 +166,19 @@ impl Bridge {
                             .await;
                     }
                     let done = if tg_synced {
-                        format!(
-                            "✅ 群实际名称已更新为：<b>{}</b>\n已同步更新绑定的 Telegram 群名称。",
-                            escape_html(arg.trim())
-                        )
+                        if en {
+                            format!(
+                                "✅ Group name updated to: <b>{}</b>\nSynced bound Telegram group title.",
+                                escape_html(arg.trim())
+                            )
+                        } else {
+                            format!(
+                                "✅ 群实际名称已更新为：<b>{}</b>\n已同步更新绑定的 Telegram 群名称。",
+                                escape_html(arg.trim())
+                            )
+                        }
+                    } else if en {
+                        format!("✅ Group name updated to: <b>{}</b>", escape_html(arg.trim()))
                     } else {
                         format!("✅ 群实际名称已更新为：<b>{}</b>", escape_html(arg.trim()))
                     };
@@ -172,11 +203,22 @@ impl Bridge {
                     )
                     .await?;
                 let done = if arg == "-" || arg.eq_ignore_ascii_case("clear") {
-                    "✅ 已清空群公告".to_string()
+                    if en {
+                        "✅ Group announcement cleared".to_string()
+                    } else {
+                        "✅ 已清空群公告".to_string()
+                    }
                 } else {
                     let preview: String = arg.trim().chars().take(120).collect();
                     let suffix = if arg.trim().chars().count() > 120 { "…" } else { "" };
-                    format!("✅ 群公告已发布：<b>{}{suffix}</b>", escape_html(&preview))
+                    if en {
+                        format!(
+                            "✅ Group announcement posted: <b>{}{suffix}</b>",
+                            escape_html(&preview)
+                        )
+                    } else {
+                        format!("✅ 群公告已发布：<b>{}{suffix}</b>", escape_html(&preview))
+                    }
                 };
                 if !prompted && msg.chat.id < 0 {
                     self.show_group_panel_card(
@@ -201,7 +243,13 @@ impl Bridge {
                 let Some(target) = target else {
                     return Ok(Some(
                         if cmd == "/nick" {
-                            "请在微信群聊对应的 Telegram 群组/话题中使用 <code>/nick 新昵称</code>（传 <code>-</code> 清空），或直接发送 <code>/nick</code> 进入输入模式；\n也可在私聊中使用 <code>/nick 群ID@chatroom 新昵称</code>。"
+                            if en {
+                                "Use <code>/nick NewNickname</code> (or <code>-</code> to clear) in a bound WeChat group/topic, or send <code>/nick</code> to enter input mode;\nin DM you can also use <code>/nick groupID@chatroom NewNickname</code>."
+                            } else {
+                                "请在微信群聊对应的 Telegram 群组/话题中使用 <code>/nick 新昵称</code>（传 <code>-</code> 清空），或直接发送 <code>/nick</code> 进入输入模式；\n也可在私聊中使用 <code>/nick 群ID@chatroom 新昵称</code>。"
+                            }
+                        } else if en {
+                            "Use <code>/remark NewRemark</code> (or <code>-</code> to clear) in a bound friend's Telegram chat, or send <code>/remark</code> to enter input mode;\nin DM you can also use <code>/remark friend_wxid NewRemark</code>."
                         } else {
                             "请在好友对应的 Telegram 群组中使用 <code>/remark 新备注</code>（传 <code>-</code> 清空），或直接发送 <code>/remark</code> 进入输入模式；\n也可在私聊中使用 <code>/remark 好友wxid 新备注</code>。"
                         }
@@ -209,7 +257,14 @@ impl Bridge {
                     ));
                 };
                 if cmd == "/nick" && !target.ends_with("@chatroom") {
-                    bail!("仅支持在微信群聊对应的 Telegram 群组/话题中修改自己在群内的昵称。");
+                    bail!(
+                        "{}",
+                        if en {
+                            "Group nickname can only be edited in a Telegram group/topic bound to a WeChat group."
+                        } else {
+                            "仅支持在微信群聊对应的 Telegram 群组/话题中修改自己在群内的昵称。"
+                        }
+                    );
                 }
                 if cmd == "/remark" && !target.ends_with("@chatroom") {
                     let is_official = target.starts_with("gh_")
@@ -225,7 +280,14 @@ impl Bridge {
                                 .and_then(|c| bridge_core::is_official_verify_flag(c.verify_flag))
                                 == Some(true));
                     if is_official || crate::commands::is_system_wechat_id(&target) {
-                        bail!("暂不支持修改公众号或系统账号备注。");
+                        bail!(
+                            "{}",
+                            if en {
+                                "Editing remarks for official accounts or system accounts is not supported."
+                            } else {
+                                "暂不支持修改公众号或系统账号备注。"
+                            }
+                        );
                     }
                 }
                 let input = if override_target.is_some() {
@@ -276,12 +338,29 @@ impl Bridge {
                         p.subject = Some(target.clone());
                     }
                     let prompt = if cmd == "/nick" {
+                        if en {
+                            format!(
+                                "Send your new nickname for group <b>{}</b> (send <code>-</code> to clear).",
+                                escape_html(&target_name)
+                            )
+                        } else {
+                            format!(
+                                "请直接发送你在群 <b>{}</b> 内的新昵称（发送 <code>-</code> 清空自定义昵称）。",
+                                escape_html(&target_name)
+                            )
+                        }
+                    } else if target.ends_with("@chatroom") {
+                        if en {
+                            "Send the new group remark (send <code>-</code> to clear; visible only to you)."
+                        } else {
+                            "请直接发送新的群备注（发送 <code>-</code> 清空，仅自己可见）。"
+                        }
+                        .to_string()
+                    } else if en {
                         format!(
-                            "请直接发送你在群 <b>{}</b> 内的新昵称（发送 <code>-</code> 清空自定义昵称）。",
+                            "Send the new remark for <b>{}</b> (send <code>-</code> to clear).",
                             escape_html(&target_name)
                         )
-                    } else if target.ends_with("@chatroom") {
-                        "请直接发送新的群备注（发送 <code>-</code> 清空，仅自己可见）。".to_string()
                     } else {
                         format!(
                             "请直接发送给 <b>{}</b> 设置的新备注（发送 <code>-</code> 清空备注）。",
@@ -289,11 +368,18 @@ impl Bridge {
                         )
                     };
                     let mut opts = reply_opts(msg);
-                    opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(false));
+                    opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(en));
                     let _ = self.tg.send_message(msg.chat.id, &prompt, &opts).await;
                     return Ok(None);
                 }
-                ensure!(!input.is_empty(), "请输入要修改的内容");
+                ensure!(
+                    !input.is_empty(),
+                    if en {
+                        "Please enter the new value"
+                    } else {
+                        "请输入要修改的内容"
+                    }
+                );
                 let value = if input == "-" || input.eq_ignore_ascii_case("clear") {
                     ""
                 } else {
@@ -302,9 +388,22 @@ impl Bridge {
                 let tg_synced = self.edit_name(&account, &target, cmd, value).await?;
                 let done_text = if cmd == "/nick" {
                     if value.is_empty() {
+                        if en {
+                            format!(
+                                "✅ Cleared your custom nickname in group <b>{}</b> (restored to default WeChat nickname)",
+                                escape_html(&target_name)
+                            )
+                        } else {
+                            format!(
+                                "✅ 已清空你在群 <b>{}</b> 内的自定义昵称（恢复为默认微信昵称）",
+                                escape_html(&target_name)
+                            )
+                        }
+                    } else if en {
                         format!(
-                            "✅ 已清空你在群 <b>{}</b> 内的自定义昵称（恢复为默认微信昵称）",
-                            escape_html(&target_name)
+                            "✅ Updated your nickname in group <b>{}</b> to: <b>{}</b>",
+                            escape_html(&target_name),
+                            escape_html(value)
                         )
                     } else {
                         format!(
@@ -316,29 +415,61 @@ impl Bridge {
                 } else if target.ends_with("@chatroom") {
                     if value.is_empty() {
                         if tg_synced {
-                            "✅ 已清空群备注\n已同步更新绑定的 Telegram 群名称。".to_string()
+                            if en {
+                                "✅ Group remark cleared\nSynced bound Telegram group title."
+                            } else {
+                                "✅ 已清空群备注\n已同步更新绑定的 Telegram 群名称。"
+                            }
+                        } else if en {
+                            "✅ Group remark cleared"
                         } else {
-                            "✅ 已清空群备注".to_string()
+                            "✅ 已清空群备注"
                         }
+                        .to_string()
                     } else if tg_synced {
-                        format!(
-                            "✅ 群备注已更新为：<b>{}</b>\n已同步更新绑定的 Telegram 群名称。",
-                            escape_html(value)
-                        )
+                        if en {
+                            format!(
+                                "✅ Group remark updated to: <b>{}</b>\nSynced bound Telegram group title.",
+                                escape_html(value)
+                            )
+                        } else {
+                            format!(
+                                "✅ 群备注已更新为：<b>{}</b>\n已同步更新绑定的 Telegram 群名称。",
+                                escape_html(value)
+                            )
+                        }
+                    } else if en {
+                        format!("✅ Group remark updated to: <b>{}</b>", escape_html(value))
                     } else {
                         format!("✅ 群备注已更新为：<b>{}</b>", escape_html(value))
                     }
                 } else if value.is_empty() {
                     if tg_synced {
-                        "✅ 已清空好友备注\n已同步更新绑定的 Telegram 群名称。".to_string()
+                        if en {
+                            "✅ Friend remark cleared\nSynced bound Telegram group title."
+                        } else {
+                            "✅ 已清空好友备注\n已同步更新绑定的 Telegram 群名称。"
+                        }
+                    } else if en {
+                        "✅ Friend remark cleared"
                     } else {
-                        "✅ 已清空好友备注".to_string()
+                        "✅ 已清空好友备注"
                     }
+                    .to_string()
                 } else if tg_synced {
-                    format!(
-                        "✅ 好友备注已更新为：<b>{}</b>\n已同步更新绑定的 Telegram 群名称。",
-                        escape_html(value)
-                    )
+                    if en {
+                        format!(
+                            "✅ Friend remark updated to: <b>{}</b>\nSynced bound Telegram group title.",
+                            escape_html(value)
+                        )
+                    } else {
+                        format!(
+                            "✅ 好友备注已更新为：<b>{}</b>\n已同步更新绑定的 Telegram 群名称。",
+                            escape_html(value)
+                        )
+                    }
+                } else if en {
+                    format!("✅ Friend remark updated to: <b>{}</b>", escape_html(value))
                 } else {
                     format!("✅ 好友备注已更新为：<b>{}</b>", escape_html(value))
                 };
@@ -399,12 +530,16 @@ impl Bridge {
                                     self.prompt_for(msg, cmd, &account, binding.clone()).await;
                                 }
                                 let mut opts = reply_opts(msg);
-                                opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(false));
+                                opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(en));
                                 let _ = self
                                     .tg
                                     .send_message(
                                         msg.chat.id,
-                                        "请发送公众号二维码图片或有效的二维码链接（支持 http/https/weixin://）。",
+                                        if en {
+                                            "Please send an official account QR code image or a valid QR link (http/https/weixin://)."
+                                        } else {
+                                            "请发送公众号二维码图片或有效的二维码链接（支持 http/https/weixin://）。"
+                                        },
                                         &opts,
                                     )
                                     .await;
@@ -416,12 +551,16 @@ impl Bridge {
                                 self.prompt_for(msg, cmd, &account, binding.clone()).await;
                             }
                             let mut opts = reply_opts(msg);
-                            opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(false));
+                            opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(en));
                             let _ = self
                                 .tg
                                 .send_message(
                                     msg.chat.id,
-                                    "请发送公众号二维码图片（image/*）或二维码链接。",
+                                    if en {
+                                        "Please send an official account QR code image (image/*) or QR link."
+                                    } else {
+                                        "请发送公众号二维码图片（image/*）或二维码链接。"
+                                    },
                                     &opts,
                                 )
                                 .await;
@@ -430,12 +569,16 @@ impl Bridge {
                     } else {
                         self.prompt_for(msg, cmd, &account, binding).await;
                         let mut opts = reply_opts(msg);
-                        opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(false));
+                        opts.reply_markup = Some(crate::bridge::prompt_cancel_markup(en));
                         let _ = self
                             .tg
                             .send_message(
                                 msg.chat.id,
-                                "请直接发送公众号二维码图片或二维码链接（支持截图）。\n也可以回复已有二维码图片并发送 /follow，或直接发送 <code>/follow 二维码链接</code>。",
+                                if en {
+                                    "Send an official account QR code image or QR link directly (screenshots supported).\nYou can also reply to a QR code image with /follow, or send <code>/follow QR_link</code>."
+                                } else {
+                                    "请直接发送公众号二维码图片或二维码链接（支持截图）。\n也可以回复已有二维码图片并发送 /follow，或直接发送 <code>/follow 二维码链接</code>。"
+                                },
                                 &opts,
                             )
                             .await;
@@ -444,7 +587,6 @@ impl Bridge {
                 } else {
                     arg.to_string()
                 };
-                let en = self.is_en().await;
                 ensure!(
                     !input.is_empty(),
                     if en {
@@ -489,14 +631,15 @@ impl Bridge {
                     .flatten()
                     .map(|p| p.signature.trim().chars().take(200).collect::<String>())
                     .filter(|s| !s.is_empty());
+                let oa_tag = if en { "Official Account" } else { "公众号" };
                 heading = if let Some(ref s) = sig {
                     format!(
-                        "<b>{}</b> · 公众号\n\n<i>{}</i>",
+                        "<b>{}</b> · {oa_tag}\n\n<i>{}</i>",
                         escape_html(&display_title),
                         escape_html(s)
                     )
                 } else {
-                    format!("<b>{}</b> · 公众号", escape_html(&display_title))
+                    format!("<b>{}</b> · {oa_tag}", escape_html(&display_title))
                 };
                 Action::Friend {
                     official,
@@ -514,7 +657,11 @@ impl Bridge {
                     let room = binding
                         .as_deref()
                         .filter(|v| v.ends_with("@chatroom"))
-                        .context("请在已绑定的微信群聊中使用 /at。")?;
+                        .context(if en {
+                            "Please run /at inside a bound WeChat group chat."
+                        } else {
+                            "请在已绑定的微信群聊中使用 /at。"
+                        })?;
                     let raw_members = {
                         let cached = self.store.list_room_members(room).await?;
                         if !cached.is_empty() {
@@ -557,7 +704,11 @@ impl Bridge {
                     if let Some(raw_link) = reply_link {
                         ensure!(
                             raw_link.wx_sender_id != account,
-                            "这条消息是你自己发的，无法 @ 自己。"
+                            if en {
+                                "This message was sent by yourself; you cannot @ yourself."
+                            } else {
+                                "这条消息是你自己发的，无法 @ 自己。"
+                            }
                         );
                         people.retain(|(id, _)| *id == raw_link.wx_sender_id);
                         if people.is_empty() {
@@ -641,12 +792,25 @@ impl Bridge {
                     }
                     if !all && people.is_empty() {
                         if !filter_query.is_empty() {
+                            if en {
+                                bail!(
+                                    "No group member matched \"{}\". Send /at to browse all members.",
+                                    filter_query
+                                );
+                            }
                             bail!(
                                 "未找到匹配「{}」的群成员，发送 /at 查看全部成员。",
                                 filter_query
                             );
                         }
-                        bail!("当前微信群聊没有其他可 @ 的成员。");
+                        bail!(
+                            "{}",
+                            if en {
+                                "No other group members available to mention."
+                            } else {
+                                "当前微信群聊没有其他可 @ 的成员。"
+                            }
+                        );
                     }
                     if allow_direct {
                         let who = if all {
@@ -663,16 +827,28 @@ impl Bridge {
                         // and arm `pending_mentions` immediately.
                         let prompt_token = uuid::Uuid::new_v4().simple().to_string();
                         let label_text = if all {
-                            "@所有人".to_string()
+                            if en { "@All" } else { "@所有人" }.to_string()
                         } else {
                             format!("@{}", who[0].1)
                         };
-                        let prompt_html = format!(
-                            "已选择 <b>{}</b>，请直接发送消息内容。",
-                            escape_html(&label_text)
-                        );
+                        let prompt_html = if en {
+                            format!(
+                                "Selected <b>{}</b>. Send your message now.",
+                                escape_html(&label_text)
+                            )
+                        } else {
+                            format!(
+                                "已选择 <b>{}</b>，请直接发送消息内容。",
+                                escape_html(&label_text)
+                            )
+                        };
                         let kb = InlineKeyboardMarkup::single_row(vec![
-                            button("❌ 取消", &prompt_token, "cancel").with_style("danger"),
+                            button(
+                                if en { "❌ Cancel" } else { "❌ 取消" },
+                                &prompt_token,
+                                "cancel",
+                            )
+                            .with_style("danger"),
                         ]);
                         let user_id = msg
                             .from
@@ -701,7 +877,11 @@ impl Bridge {
                                 compat,
                             )
                             .await
-                            .context("无法打开操作面板")?;
+                            .context(if en {
+                                "Failed to open action panel"
+                            } else {
+                                "无法打开操作面板"
+                            })?;
                         let panel_ref = delivered.card_ref(msg.chat.id, user_id);
                         let (ids, labels): (Vec<_>, Vec<_>) = who.into_iter().unzip();
                         let room_wxid = room.to_string();
@@ -769,7 +949,11 @@ impl Bridge {
                         let room = binding
                             .as_deref()
                             .filter(|v| v.ends_with("@chatroom"))
-                            .context("请在绑定的微信群中邀请好友")?;
+                            .context(if en {
+                                "Please run /invite inside a bound WeChat group"
+                            } else {
+                                "请在绑定的微信群中邀请好友"
+                            })?;
                         let known = self
                             .store
                             .list_room_members(room)
@@ -788,17 +972,34 @@ impl Bridge {
                             .unwrap_or_else(|| room.to_string());
                         Purpose::Invite { room_name }
                     } else {
-                        ensure!(arg.encode_utf16().count() <= 64, "群名不能超过 64 个字符");
+                        ensure!(
+                            arg.encode_utf16().count() <= 64,
+                            if en {
+                                "Group name cannot exceed 64 characters"
+                            } else {
+                                "群名不能超过 64 个字符"
+                            }
+                        );
                         ensure!(
                             people.len() >= 2,
-                            "当前可用好友不足 2 位，无法创建微信群聊（至少需要选择 2 位好友）。"
+                            if en {
+                                "At least 2 friends are required to create a WeChat group."
+                            } else {
+                                "当前可用好友不足 2 位，无法创建微信群聊（至少需要选择 2 位好友）。"
+                            }
                         );
                         Purpose::Create(arg.trim().to_owned())
                     };
                     ensure!(
                         !people.is_empty(),
                         if cmd == "/invite" {
-                            "没有可邀请的新好友（你的好友均已在该群内）。"
+                            if en {
+                                "No eligible friends left to invite (all your friends are already in this group)."
+                            } else {
+                                "没有可邀请的新好友（你的好友均已在该群内）。"
+                            }
+                        } else if en {
+                            "No friends found. Please run /sync first."
                         } else {
                             "没有找到可选的好友，请先 /sync 同步"
                         }
@@ -814,7 +1015,7 @@ impl Bridge {
                     page: 0,
                 })
             }
-            _ => bail!("无法识别操作"),
+            _ => bail!("{}", if en { "Unknown action" } else { "无法识别操作" }),
         };
         let ephemeral = matches!(
             &action,
@@ -852,13 +1053,21 @@ impl Bridge {
                 let mut rh = format!(
                     "<h4><b>{}</b></h4>\n<footer>{}</footer>",
                     escape_html(title),
-                    if *official { "公众号" } else { "微信好友" }
+                    if *official {
+                        if en { "Official Account" } else { "公众号" }
+                    } else if en {
+                        "WeChat Friend"
+                    } else {
+                        "微信好友"
+                    }
                 );
                 if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
                     rh.push_str(&format!("\n<hr/>\n<p>{}</p>", escape_html(sig)));
                 }
                 let confirm_label = if *official {
-                    "✅ 确认关注"
+                    if en { "✅ Confirm Follow" } else { "✅ 确认关注" }
+                } else if en {
+                    "✅ Confirm Add"
                 } else {
                     "✅ 确认添加"
                 };
@@ -867,7 +1076,8 @@ impl Bridge {
                     Some(rh),
                     InlineKeyboardMarkup::single_row(vec![
                         button(confirm_label, &token, "go").with_style("primary"),
-                        button("❌ 取消", &token, "cancel").with_style("danger"),
+                        button(if en { "❌ Cancel" } else { "❌ 取消" }, &token, "cancel")
+                            .with_style("danger"),
                     ]),
                 )
             }
@@ -878,7 +1088,14 @@ impl Bridge {
             store
                 .command_cards
                 .retain(|_, c| c.created.elapsed() < Duration::from_secs(600));
-            ensure!(store.command_cards.len() < 64, "请先关闭其他选择面板");
+            ensure!(
+                store.command_cards.len() < 64,
+                if en {
+                    "Please close other selection panels first"
+                } else {
+                    "请先关闭其他选择面板"
+                }
+            );
             store.command_cards.insert(token.clone(), card);
         }
         let user_id = msg
@@ -916,7 +1133,14 @@ impl Bridge {
             Ok(res) => res,
             Err(_) => {
                 self.interactions.lock().await.command_cards.remove(&token);
-                bail!("无法打开操作面板");
+                bail!(
+                    "{}",
+                    if en {
+                        "Failed to open action panel"
+                    } else {
+                        "无法打开操作面板"
+                    }
+                );
             }
         };
         if let Some((room_wxid, at_wxids, at_labels)) = preselected_mention {
@@ -947,6 +1171,7 @@ impl Bridge {
             let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
             return;
         }
+        let en = self.is_en().await;
         let card_ref = msg.card_ref(Some(cb.from.id));
         if op == "cancel" {
             let removed = {
@@ -962,30 +1187,47 @@ impl Bridge {
                 }
                 removed
             };
+            let cancelled_toast = if en { "Cancelled" } else { "已取消" };
             let fallback = match removed.as_ref().map(|c| &c.action) {
                 Some(Action::Picker(Picker {
                     purpose: Purpose::Mention { .. },
                     ..
                 }))
                 | Some(Action::MentionPrompt)
-                | Some(Action::MentionDisambig { .. }) => "已取消 @ 群成员。",
+                | Some(Action::MentionDisambig { .. }) => {
+                    if en {
+                        "Mention cancelled."
+                    } else {
+                        "已取消 @ 群成员。"
+                    }
+                }
                 Some(Action::Friend {
                     official: true,
                     title,
                     ..
                 }) => {
-                    let fb = format!("已取消关注 <b>{}</b>", escape_html(title));
+                    let fb = if en {
+                        format!("Cancelled following <b>{}</b>", escape_html(title))
+                    } else {
+                        format!("已取消关注 <b>{}</b>", escape_html(title))
+                    };
                     let _ = self
                         .tg
                         .dismiss_rich_card(msg, Some(cb.from.id), Some(&fb))
                         .await;
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("已取消"), false)
+                        .answer_callback_query(&cb.id, Some(cancelled_toast), false)
                         .await;
                     return;
                 }
-                _ => "<i>已取消操作。</i>",
+                _ => {
+                    if en {
+                        "<i>Action cancelled.</i>"
+                    } else {
+                        "<i>已取消操作。</i>"
+                    }
+                }
             };
             let _ = self
                 .tg
@@ -993,7 +1235,7 @@ impl Bridge {
                 .await;
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("已取消"), false)
+                .answer_callback_query(&cb.id, Some(cancelled_toast), false)
                 .await;
             return;
         }
@@ -1043,9 +1285,16 @@ impl Bridge {
             }
             Err(e) => {
                 let msg_text = e.to_string();
-                let is_stale = msg_text.contains("过期") || msg_text.contains("无效操作");
+                let is_stale = msg_text.contains("过期")
+                    || msg_text.contains("无效操作")
+                    || msg_text.to_ascii_lowercase().contains("expired")
+                    || msg_text.contains("Invalid action");
                 if !is_stale && op == "go" {
-                    let err_html = format!("<b>❌ 操作失败</b>\n\n{}", escape_html(&msg_text));
+                    let err_html = if en {
+                        format!("<b>❌ Action failed</b>\n\n{}", escape_html(&msg_text))
+                    } else {
+                        format!("<b>❌ 操作失败</b>\n\n{}", escape_html(&msg_text))
+                    };
                     let compat = self.is_compat_mode(msg.chat.id).await;
                     let _ = self
                         .tg
@@ -1086,23 +1335,38 @@ impl Bridge {
             "请先登录微信"
         })?;
         let current = self.current_target(msg).await?;
+        let expired_short = if en { "Action expired" } else { "操作已过期" };
+        let not_bound_group = if en {
+            "Not bound to a WeChat group"
+        } else {
+            "未绑定微信群"
+        };
+        let cancel_lbl = if en { "❌ Cancel" } else { "❌ 取消" };
         let action = {
             let mut store = self.interactions.lock().await;
             let card = store
                 .command_cards
                 .get_mut(token)
-                .context("操作已过期，请重新发送命令")?;
+                .context(if en {
+                    "Action expired. Please run the command again."
+                } else {
+                    "操作已过期，请重新发送命令"
+                })?;
             ensure!(
                 card.scope == scope(msg)
                     && card.account == account
                     && card.binding == current
                     && card.created.elapsed() < Duration::from_secs(600),
-                "操作已过期或绑定有变，请重新发送命令"
+                if en {
+                    "Action expired or binding changed. Please run the command again."
+                } else {
+                    "操作已过期或绑定有变，请重新发送命令"
+                }
             );
 
             // Handle MentionDisambig callbacks (`raw` or `<idx>`)
             if matches!(card.action, Action::MentionDisambig { .. }) {
-                let removed = store.command_cards.remove(token).context("操作已过期")?;
+                let removed = store.command_cards.remove(token).context(expired_short)?;
                 removed.action
             } else if op == "all"
                 && matches!(
@@ -1120,7 +1384,7 @@ impl Bridge {
                     unreachable!()
                 };
                 if body.is_empty() {
-                    let room = current.clone().context("未绑定微信群")?;
+                    let room = current.clone().context(not_bound_group)?;
                     card.action = Action::MentionPrompt;
                     store.pending_mentions.insert(
                         scope(msg),
@@ -1133,16 +1397,28 @@ impl Bridge {
                         },
                     );
                     let kb = InlineKeyboardMarkup::single_row(vec![
-                        button("❌ 取消", token, "cancel").with_style("danger"),
+                        button(cancel_lbl, token, "cancel").with_style("danger"),
                     ]);
                     return Ok(CardOutcome::Edit {
-                        html: "已选择 <b>@所有人</b>，请直接发送消息内容。".into(),
+                        html: if en {
+                            "Selected <b>@All</b>. Send your message now."
+                        } else {
+                            "已选择 <b>@所有人</b>，请直接发送消息内容。"
+                        }
+                        .into(),
                         rich_html: None,
                         markup: Some(kb),
-                        toast: Some("请输入消息内容".into()),
+                        toast: Some(
+                            if en {
+                                "Please send your message"
+                            } else {
+                                "请输入消息内容"
+                            }
+                            .into(),
+                        ),
                     });
                 }
-                let mut removed = store.command_cards.remove(token).context("操作已过期")?;
+                let mut removed = store.command_cards.remove(token).context(expired_short)?;
                 if let Action::Picker(ref mut picker) = removed.action {
                     picker.selected.clear();
                     picker.all = true;
@@ -1150,7 +1426,7 @@ impl Bridge {
                 removed.action
             } else if op != "go" {
                 let Action::Picker(ref mut picker) = card.action else {
-                    bail!("无效操作")
+                    bail!("{}", if en { "Invalid action" } else { "无效操作" })
                 };
                 if let Err(error) = picker.toggle(op) {
                     return Ok(CardOutcome::AlertOnly(error.to_string()));
@@ -1188,9 +1464,20 @@ impl Bridge {
                     let toast = if op == "prev" || op == "next" {
                         None
                     } else if selected_count > 0 {
-                        Some(format!("已选 {selected_count} 人，直接发消息即可"))
+                        Some(if en {
+                            format!("{selected_count} selected — send your message now")
+                        } else {
+                            format!("已选 {selected_count} 人，直接发消息即可")
+                        })
                     } else {
-                        Some("已取消选择".into())
+                        Some(
+                            if en {
+                                "Selection cleared"
+                            } else {
+                                "已取消选择"
+                            }
+                            .into(),
+                        )
                     };
                     return Ok(CardOutcome::Edit {
                         html,
@@ -1210,17 +1497,22 @@ impl Bridge {
                 if let Action::Picker(ref picker) = card.action
                     && !picker.ready()
                 {
-                    let msg_toast = match picker.purpose {
-                        Purpose::Create(_) => "请至少选择 2 位好友",
-                        Purpose::Invite { .. } => "请至少选择 1 位好友",
-                        Purpose::Mention { .. } => "请先点击选择至少 1 位群成员",
+                    let msg_toast = match (&picker.purpose, en) {
+                        (Purpose::Create(_), true) => "Please select at least 2 friends",
+                        (Purpose::Invite { .. }, true) => "Please select at least 1 friend",
+                        (Purpose::Mention { .. }, true) => {
+                            "Please select at least 1 group member first"
+                        }
+                        (Purpose::Create(_), false) => "请至少选择 2 位好友",
+                        (Purpose::Invite { .. }, false) => "请至少选择 1 位好友",
+                        (Purpose::Mention { .. }, false) => "请先点击选择至少 1 位群成员",
                     };
                     return Ok(CardOutcome::AlertOnly(msg_toast.into()));
                 }
                 if let Action::Picker(ref picker) = card.action
                     && matches!(picker.purpose, Purpose::Mention { ref body, .. } if body.is_empty())
                 {
-                    let room = current.clone().context("未绑定微信群")?;
+                    let room = current.clone().context(not_bound_group)?;
                     let choices = picker.choices();
                     let (ids, labels): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
                     let display = labels
@@ -1240,28 +1532,51 @@ impl Bridge {
                         },
                     );
                     let kb = InlineKeyboardMarkup::single_row(vec![
-                        button("❌ 取消", token, "cancel").with_style("danger"),
+                        button(cancel_lbl, token, "cancel").with_style("danger"),
                     ]);
                     return Ok(CardOutcome::Edit {
-                        html: format!(
-                            "已选择 <b>{}</b>，请直接发送消息内容。",
-                            escape_html(&display)
-                        ),
+                        html: if en {
+                            format!(
+                                "Selected <b>{}</b>. Send your message now.",
+                                escape_html(&display)
+                            )
+                        } else {
+                            format!(
+                                "已选择 <b>{}</b>，请直接发送消息内容。",
+                                escape_html(&display)
+                            )
+                        },
                         rich_html: None,
                         markup: Some(kb),
-                        toast: Some("请输入消息内容".into()),
+                        toast: Some(
+                            if en {
+                                "Please send your message"
+                            } else {
+                                "请输入消息内容"
+                            }
+                            .into(),
+                        ),
                     });
                 }
                 store
                     .command_cards
                     .remove(token)
-                    .context("操作已过期")?
+                    .context(expired_short)?
                     .action
             }
         };
 
         let text = match action {
-            Action::MentionPrompt => return Ok(CardOutcome::ToastOnly("请直接发送消息内容".into())),
+            Action::MentionPrompt => {
+                return Ok(CardOutcome::ToastOnly(
+                    if en {
+                        "Please send your message directly"
+                    } else {
+                        "请直接发送消息内容"
+                    }
+                    .into(),
+                ));
+            }
             Action::MentionDisambig {
                 room_wxid,
                 original_text,
@@ -1310,13 +1625,22 @@ impl Bridge {
                                 .await;
                         }
                     }
-                    "✅ 已按原文本直接发送（未带 @ 提醒）。".into()
+                    if en {
+                        "✅ Sent as plain text (without @ mention)."
+                    } else {
+                        "✅ 已按原文本直接发送（未带 @ 提醒）。"
+                    }
+                    .into()
                 } else {
                     let idx = op
                         .parse::<usize>()
                         .ok()
                         .filter(|&i| i < candidates.len())
-                        .context("成员不存在")?;
+                        .context(if en {
+                            "Member not found"
+                        } else {
+                            "成员不存在"
+                        })?;
                     let (wxid, name) = candidates[idx].clone();
                     resolved_prefix.push('@');
                     resolved_prefix.push_str(&name);
@@ -1379,7 +1703,11 @@ impl Bridge {
                                     .set_message_reaction(msg.chat.id, source_msg_id, "👌")
                                     .await;
                             }
-                            format!("✅ 已发送并 @ <b>@{}</b>", escape_html(&name))
+                            if en {
+                                format!("✅ Sent with @<b>@{}</b>", escape_html(&name))
+                            } else {
+                                format!("✅ 已发送并 @ <b>@{}</b>", escape_html(&name))
+                            }
                         }
                         Err(next_err) => {
                             let next_tok = uuid::Uuid::new_v4().simple().to_string();
@@ -1409,15 +1737,31 @@ impl Bridge {
                                 .collect();
                             rows.extend(cand_buttons.chunks(2).map(|c| c.to_vec()));
                             rows.push(vec![
-                                button("📝 按原文本直接发送", &next_tok, "raw")
-                                    .with_style("primary"),
-                                button("❌ 取消", &next_tok, "cancel").with_style("danger"),
+                                button(
+                                    if en {
+                                        "📝 Send as plain text"
+                                    } else {
+                                        "📝 按原文本直接发送"
+                                    },
+                                    &next_tok,
+                                    "raw",
+                                )
+                                .with_style("primary"),
+                                button(cancel_lbl, &next_tok, "cancel").with_style("danger"),
                             ]);
-                            let html = format!(
-                                "已选 <b>@{}</b>，消息中还有多位匹配 <b>@{}</b> 的群成员，请继续选择：",
-                                escape_html(&name),
-                                escape_html(&next_err.token)
-                            );
+                            let html = if en {
+                                format!(
+                                    "Selected <b>@{}</b>. Multiple members also match <b>@{}</b> — please pick next:",
+                                    escape_html(&name),
+                                    escape_html(&next_err.token)
+                                )
+                            } else {
+                                format!(
+                                    "已选 <b>@{}</b>，消息中还有多位匹配 <b>@{}</b> 的群成员，请继续选择：",
+                                    escape_html(&name),
+                                    escape_html(&next_err.token)
+                                )
+                            };
                             self.interactions.lock().await.command_cards.insert(
                                 next_tok,
                                 CommandCard {
@@ -1441,7 +1785,11 @@ impl Bridge {
                                 html,
                                 rich_html: None,
                                 markup: Some(InlineKeyboardMarkup { rows }),
-                                toast: Some(format!("已选择 @{name}，请继续确认下一位")),
+                                toast: Some(if en {
+                                    format!("Selected @{name}; please pick the next match")
+                                } else {
+                                    format!("已选择 @{name}，请继续确认下一位")
+                                }),
                             });
                         }
                     }
@@ -1456,24 +1804,57 @@ impl Bridge {
             } => {
                 if official {
                     self.wx.follow_official(&account, &v1, &v2).await?;
-                    format!(
-                        "✅ 已关注公众号 <b>{}</b>\n<code>{}</code>",
-                        escape_html(&title),
-                        escape_html(&v1)
-                    )
+                    if en {
+                        format!(
+                            "✅ Followed official account <b>{}</b>\n<code>{}</code>",
+                            escape_html(&title),
+                            escape_html(&v1)
+                        )
+                    } else {
+                        format!(
+                            "✅ 已关注公众号 <b>{}</b>\n<code>{}</code>",
+                            escape_html(&title),
+                            escape_html(&v1)
+                        )
+                    }
                 } else {
                     self.wx.add_lookup_friend(&account, &v1, &v2).await?;
-                    format!("✅ 已向 <b>{}</b> 发送好友申请", escape_html(&title))
+                    if en {
+                        format!("✅ Sent friend request to <b>{}</b>", escape_html(&title))
+                    } else {
+                        format!("✅ 已向 <b>{}</b> 发送好友申请", escape_html(&title))
+                    }
                 }
             }
             Action::Picker(p) => {
-                ensure!(p.ready(), "请选择足够的成员后再确认");
+                ensure!(
+                    p.ready(),
+                    if en {
+                        "Please select enough members before confirming"
+                    } else {
+                        "请选择足够的成员后再确认"
+                    }
+                );
                 let choices = p.choices();
-                ensure!(!choices.is_empty(), "未选择任何成员");
+                ensure!(
+                    !choices.is_empty(),
+                    if en {
+                        "No members selected"
+                    } else {
+                        "未选择任何成员"
+                    }
+                );
                 let (ids, labels): (Vec<_>, Vec<_>) = choices.iter().cloned().unzip();
                 match p.purpose {
                     Purpose::Create(name) => {
-                        ensure!((2..=40).contains(&ids.len()), "请选择 2 至 40 位好友");
+                        ensure!(
+                            (2..=40).contains(&ids.len()),
+                            if en {
+                                "Please select between 2 and 40 friends"
+                            } else {
+                                "请选择 2 至 40 位好友"
+                            }
+                        );
                         let id = self.wx.create_chatroom(&account, &ids).await?;
                         let renamed = !name.is_empty()
                             && self
@@ -1503,35 +1884,64 @@ impl Bridge {
                             .take(6)
                             .cloned()
                             .collect::<Vec<_>>()
-                            .join("、");
+                            .join(if en { ", " } else { "、" });
                         let more = if labels.len() > 6 {
-                            format!(" 等 {} 人", labels.len())
+                            if en {
+                                format!(" ({} total)", labels.len())
+                            } else {
+                                format!(" 等 {} 人", labels.len())
+                            }
                         } else {
                             String::new()
                         };
-                        let name_line = if renamed {
-                            format!("群名称：<code>{}</code>\n", escape_html(&name))
-                        } else if !name.is_empty() {
-                            "群名称：<i>已创建但改名未确认，请在微信核对</i>\n".to_owned()
+                        if en {
+                            let name_line = if renamed {
+                                format!("Group name: <code>{}</code>\n", escape_html(&name))
+                            } else if !name.is_empty() {
+                                "Group name: <i>created, but renaming was unconfirmed — please verify in WeChat</i>\n"
+                                    .to_owned()
+                            } else {
+                                "Group name: <code>Unnamed Group</code>\n".to_owned()
+                            };
+                            format!(
+                                "<b>✅ WeChat group created</b>\n\n{name_line}Initial members: {} (including you; selected {}{})\nWeChat group ID: <code>{}</code>\n\n<i>Group cache refreshed. You can view and chat via <code>/room</code> or WebUI.</i>",
+                                ids.len() + 1,
+                                escape_html(&member_preview),
+                                more,
+                                escape_html(&id)
+                            )
                         } else {
-                            "群名称：<code>未命名群聊</code>\n".to_owned()
-                        };
-                        format!(
-                            "<b>✅ 微信群聊创建成功</b>\n\n{name_line}初始成员：{} 人（含自己，已选 {}{}）\n微信群 ID：<code>{}</code>\n\n<i>已自动刷新群聊缓存，可在 <code>/room</code> 或 WebUI 中直接查看和聊天。</i>",
-                            ids.len() + 1,
-                            escape_html(&member_preview),
-                            more,
-                            escape_html(&id)
-                        )
+                            let name_line = if renamed {
+                                format!("群名称：<code>{}</code>\n", escape_html(&name))
+                            } else if !name.is_empty() {
+                                "群名称：<i>已创建但改名未确认，请在微信核对</i>\n".to_owned()
+                            } else {
+                                "群名称：<code>未命名群聊</code>\n".to_owned()
+                            };
+                            format!(
+                                "<b>✅ 微信群聊创建成功</b>\n\n{name_line}初始成员：{} 人（含自己，已选 {}{}）\n微信群 ID：<code>{}</code>\n\n<i>已自动刷新群聊缓存，可在 <code>/room</code> 或 WebUI 中直接查看和聊天。</i>",
+                                ids.len() + 1,
+                                escape_html(&member_preview),
+                                more,
+                                escape_html(&id)
+                            )
+                        }
                     }
                     Purpose::Invite { room_name } => {
-                        let room = current.context("未绑定微信群")?;
+                        let room = current.context(not_bound_group)?;
                         let members = self.wx.get_chatroom_members(&account, &room).await?;
                         let ids = ids
                             .into_iter()
                             .filter(|id| !members.iter().any(|m| m.wxid == *id))
                             .collect::<Vec<_>>();
-                        ensure!(!ids.is_empty(), "所选成员已在群内");
+                        ensure!(
+                            !ids.is_empty(),
+                            if en {
+                                "Selected members are already in the group"
+                            } else {
+                                "所选成员已在群内"
+                            }
+                        );
                         let mode = self
                             .wx
                             .invite_chatroom_members(&account, &room, &ids, members.len())
@@ -1545,18 +1955,33 @@ impl Bridge {
                         if let Some(ws) = &self.webui_state {
                             ws.publish_event(bridge_webui::WebUiEvent::Contacts);
                         }
-                        let detail = if mode == "added" {
-                            format!("已直接拉入 {} 位好友进群", ids.len())
+                        if en {
+                            let detail = if mode == "added" {
+                                format!("Directly added {} friend(s) to the group", ids.len())
+                            } else {
+                                format!(
+                                    "Sent group invitations to {} friend(s) (requires confirmation or admin approval)",
+                                    ids.len()
+                                )
+                            };
+                            format!(
+                                "<b>✅ Invitation complete</b>\n\n{detail}\n\n<i>Target group: {}</i>",
+                                escape_html(&room_name)
+                            )
                         } else {
-                            format!("已向 {} 位好友发送入群邀请（需对方确认或群主审核）", ids.len())
-                        };
-                        format!(
-                            "<b>✅ 邀请操作已完成</b>\n\n{detail}\n\n<i>目标群：{}</i>",
-                            escape_html(&room_name)
-                        )
+                            let detail = if mode == "added" {
+                                format!("已直接拉入 {} 位好友进群", ids.len())
+                            } else {
+                                format!("已向 {} 位好友发送入群邀请（需对方确认或群主审核）", ids.len())
+                            };
+                            format!(
+                                "<b>✅ 邀请操作已完成</b>\n\n{detail}\n\n<i>目标群：{}</i>",
+                                escape_html(&room_name)
+                            )
+                        }
                     }
                     Purpose::Mention { body, .. } => {
-                        let room = current.context("未绑定微信群")?;
+                        let room = current.context(not_bound_group)?;
                         self.send_mention(msg, &account, &room, &choices, &body)
                             .await?;
                         let display = labels
@@ -1564,7 +1989,11 @@ impl Bridge {
                             .map(|n| format!("@{n}"))
                             .collect::<Vec<_>>()
                             .join(" ");
-                        format!("✅ 已发送并 @ <b>{}</b>", escape_html(&display))
+                        if en {
+                            format!("✅ Sent with @ <b>{}</b>", escape_html(&display))
+                        } else {
+                            format!("✅ 已发送并 @ <b>{}</b>", escape_html(&display))
+                        }
                     }
                 }
             }
@@ -1578,9 +2007,17 @@ impl Bridge {
     }
 
     pub(super) async fn edit_name(&self, account: &str, target: &str, cmd: &str, value: &str) -> Result<bool> {
+        let en = self.is_en().await;
         let room = target.ends_with("@chatroom");
         if cmd == "/nick" {
-            ensure!(room, "该操作仅适用于微信群");
+            ensure!(
+                room,
+                if en {
+                    "This action is only available in WeChat groups"
+                } else {
+                    "该操作仅适用于微信群"
+                }
+            );
             self.wx
                 .set_chatroom_nickname(account, target, value)
                 .await?;
@@ -1633,7 +2070,11 @@ impl Bridge {
                             .as_ref()
                             .and_then(|c| is_official_verify_flag(c.verify_flag))
                             != Some(true)),
-                "只支持修改好友的备注"
+                if en {
+                    "Remarks can only be edited for friends"
+                } else {
+                    "只支持修改好友的备注"
+                }
             );
             self.wx.set_friend_remark(account, target, value).await?;
             let _ = self.store.set_contact_remark(target, value).await;
@@ -1786,15 +2227,25 @@ impl Bridge {
         };
         let t_copy = clip_copy(&title);
         if !t_copy.is_empty() {
-            copy_row.push(InlineButton::copy_text("📋 复制地名", t_copy));
+            copy_row.push(InlineButton::copy_text(
+                if en { "📋 Copy Name" } else { "📋 复制地名" },
+                t_copy,
+            ));
         }
         let a_copy = clip_copy(&address);
         if !a_copy.is_empty() && a_copy != title.trim() {
-            copy_row.push(InlineButton::copy_text("📋 复制地址", a_copy));
+            copy_row.push(InlineButton::copy_text(
+                if en { "📋 Copy Address" } else { "📋 复制地址" },
+                a_copy,
+            ));
         }
         if copy_row.is_empty() {
             copy_row.push(InlineButton::copy_text(
-                "📋 复制坐标",
+                if en {
+                    "📋 Copy Coordinates"
+                } else {
+                    "📋 复制坐标"
+                },
                 format!("{lat:.6},{lon:.6}"),
             ));
         }

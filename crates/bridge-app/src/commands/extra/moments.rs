@@ -23,11 +23,12 @@ impl Bridge {
         {
             cursor = v.parse().unwrap_or_default();
         }
+        let en = self.is_en().await;
         while Instant::now() < deadline && pages < 200 {
             pages += 1;
             ensure!(
                 self.active_wxid().await.as_deref() == Some(account),
-                "账号已切换"
+                if en { "Account changed" } else { "账号已切换" }
             );
             let (page, next, hash) = self
                 .wx
@@ -54,7 +55,11 @@ impl Bridge {
             }
             ensure!(
                 cursor == 0 || next == 0 || next < cursor,
-                "微信返回了重复的朋友圈游标"
+                if en {
+                    "WeChat returned a duplicate Moments cursor"
+                } else {
+                    "微信返回了重复的朋友圈游标"
+                }
             );
             self.store
                 .set_kv(&key, &serde_json::to_string(&posts)?)
@@ -192,15 +197,22 @@ impl Bridge {
         arg: &str,
         previous_msg: Option<(i64, &'static str)>,
     ) -> Result<String> {
-        let account = self.active_wxid().await.context("微信未登录")?;
+        let en = self.is_en().await;
+        let account = self.active_wxid().await.context(if en {
+            "WeChat is not logged in"
+        } else {
+            "微信未登录"
+        })?;
         let (target, arg) = if msg.chat.id > 0 {
             let (id, extra) = arg_parts(arg);
             (id.to_string(), extra)
         } else {
             (
-                self.current_target(msg)
-                    .await?
-                    .context("请在绑定好友的会话中操作")?,
+                self.current_target(msg).await?.context(if en {
+                    "Please run this in a chat bound to a friend"
+                } else {
+                    "请在绑定好友的会话中操作"
+                })?,
                 arg,
             )
         };
@@ -215,7 +227,11 @@ impl Bridge {
                 && target
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@')),
-            "当前聊天未绑定单个微信联系人，请在已绑定该联系人的聊天或话题里使用此命令。"
+            if en {
+                "This chat is not bound to an individual WeChat contact. Please run this command inside a chat or topic bound to that contact."
+            } else {
+                "当前聊天未绑定单个微信联系人，请在已绑定该联系人的聊天或话题里使用此命令。"
+            }
         );
         let contact = self.store.get_contact(&target).await?;
         ensure!(
@@ -224,7 +240,11 @@ impl Bridge {
                     .as_ref()
                     .and_then(|c| is_official_verify_flag(c.verify_flag))
                     != Some(true),
-            "请指定普通好友"
+            if en {
+                "Please specify a regular friend"
+            } else {
+                "请指定普通好友"
+            }
         );
         let binding_title = self
             .store
@@ -252,7 +272,11 @@ impl Bridge {
             let cursor = if cursor.is_empty() {
                 0
             } else {
-                cursor.parse().context("请用 /moments 或 /moments local")?
+                cursor.parse().context(if en {
+                    "Usage: /moments or /moments local"
+                } else {
+                    "请用 /moments 或 /moments local"
+                })?
             };
             if previous_msg.is_none() && cursor == 0 {
                 // Fresh `/moments` or `/moments local` starts a clean screen at page 1
@@ -280,7 +304,11 @@ impl Bridge {
             if matches!(arg, "on" | "off") {
                 ensure!(
                     msg.chat.id < 0 || self.store.get_binding_by_wxid(&target).await?.is_some(),
-                    "请先绑定该好友"
+                    if en {
+                        "Please bind this friend first"
+                    } else {
+                        "请先绑定该好友"
+                    }
                 );
                 self.store
                     .set_kv(
@@ -289,7 +317,13 @@ impl Bridge {
                     )
                     .await?;
                 return Ok(if arg == "on" {
-                    "已开启该好友的每日图文归档。"
+                    if en {
+                        "Enabled daily Moments archiving for this friend."
+                    } else {
+                        "已开启该好友的每日图文归档。"
+                    }
+                } else if en {
+                    "Disabled daily Moments archiving."
                 } else {
                     "已关闭每日图文归档。"
                 }
@@ -297,16 +331,30 @@ impl Bridge {
             }
             ensure!(
                 arg.is_empty(),
-                "使用 /savemoments 保存，追加 on 或 off 切换每日图文归档"
+                if en {
+                    "Use /savemoments to archive now, or add on / off to toggle daily archiving"
+                } else {
+                    "使用 /savemoments 保存，追加 on 或 off 切换每日图文归档"
+                }
             );
             let job_key = format!("{account}:{target}");
             {
                 let mut inter = self.interactions.lock().await;
                 if inter.moment_save_jobs.contains(&job_key) {
-                    return Ok("该好友的朋友圈归档任务正在进行中，请稍候完成。".into());
+                    return Ok(if en {
+                        "A Moments archiving task is already running for this friend. Please wait."
+                    } else {
+                        "该好友的朋友圈归档任务正在进行中，请稍候完成。"
+                    }
+                    .into());
                 }
                 if inter.moment_save_jobs.len() >= 2 {
-                    return Ok("当前已有多个朋友圈归档任务在进行中，请稍后再试。".into());
+                    return Ok(if en {
+                        "Multiple Moments archiving tasks are already running. Please try again later."
+                    } else {
+                        "当前已有多个朋友圈归档任务在进行中，请稍后再试。"
+                    }
+                    .into());
                 }
                 inter.moment_save_jobs.insert(job_key.clone());
             }
@@ -317,7 +365,11 @@ impl Bridge {
                 .tg
                 .send_message(
                     chat,
-                    "⏳ 正在归档可见的朋友圈图文，请稍候…",
+                    if en {
+                        "⏳ Archiving visible Moments posts and photos, please wait…"
+                    } else {
+                        "⏳ 正在归档可见的朋友圈图文，请稍候…"
+                    },
                     &SendOptions {
                         topic_id: topic,
                         protect_content: true,
@@ -352,6 +404,7 @@ impl Bridge {
                 {
                     return;
                 }
+                let en = bridge.is_en().await;
                 let mut kb: Option<InlineKeyboardMarkup> = None;
                 let text = match result {
                     Ok((n, complete, skipped)) => {
@@ -360,20 +413,28 @@ impl Bridge {
                             if !complete {
                                 kb_rows.push(vec![
                                     InlineButton::callback(
-                                        "▶️ 继续保存",
+                                        if en { "▶️ Continue Saving" } else { "▶️ 继续保存" },
                                         format!("mom:{code}:save"),
                                     )
                                     .with_style("primary"),
                                 ]);
                             }
                             kb_rows.push(vec![
-                                InlineButton::callback("📦 本地归档", format!("mom:{code}:local")),
-                                InlineButton::callback("⚙️ 保存设置", format!("mom:{code}:cfg")),
+                                InlineButton::callback(
+                                    if en { "📦 Local Archive" } else { "📦 本地归档" },
+                                    format!("mom:{code}:local"),
+                                ),
+                                InlineButton::callback(
+                                    if en { "⚙️ Save Settings" } else { "⚙️ 保存设置" },
+                                    format!("mom:{code}:cfg"),
+                                ),
                             ]);
                             kb = Some(InlineKeyboardMarkup { rows: kb_rows });
                         }
                         let suffix = if complete {
                             ""
+                        } else if en {
+                            "\nReached time limit for this run; tap \"Continue Saving\" to resume from the current page."
                         } else {
                             "\n本次保存已到时间上限，点击「继续保存」可从当前页继续。"
                         };
@@ -382,11 +443,22 @@ impl Bridge {
                         } else {
                             String::new()
                         };
-                        format!(
-                            "<b>✅ 朋友圈归档完成</b>\n\n本地已保存 <b>{n}</b> 条朋友圈，{skipped} 张图片未能保存。{suffix}\n使用 <code>/moments {who}local</code> 查看。"
-                        )
+                        if en {
+                            format!(
+                                "<b>✅ Moments archive complete</b>\n\nSaved <b>{n}</b> post(s) locally ({skipped} photo(s) failed to save).{suffix}\nUse <code>/moments {who}local</code> to browse."
+                            )
+                        } else {
+                            format!(
+                                "<b>✅ 朋友圈归档完成</b>\n\n本地已保存 <b>{n}</b> 条朋友圈，{skipped} 张图片未能保存。{suffix}\n使用 <code>/moments {who}local</code> 查看。"
+                            )
+                        }
                     }
-                    Err(_) => "<b>❌ 归档未完成</b>\n\n请检查登录状态和本地空间。".to_string(),
+                    Err(_) => if en {
+                        "<b>❌ Archive incomplete</b>\n\nPlease check login status and local disk space."
+                    } else {
+                        "<b>❌ 归档未完成</b>\n\n请检查登录状态和本地空间。"
+                    }
+                    .to_string(),
                 };
                 let opts = SendOptions {
                     topic_id: topic,
@@ -412,9 +484,11 @@ impl Bridge {
         }
         let (kind, offset) = arg_parts(arg);
         if kind == "photo" {
-            let id = offset
-                .parse::<u64>()
-                .context("请从 /moments local 复制照片命令")?;
+            let id = offset.parse::<u64>().context(if en {
+                "Please copy the photo command from /moments local"
+            } else {
+                "请从 /moments local 复制照片命令"
+            })?;
             return self.send_post_photos(&account, &target, id, msg).await;
         }
         let local = kind == "local";
@@ -422,8 +496,11 @@ impl Bridge {
         let cursor = if raw.is_empty() {
             0
         } else {
-            raw.parse::<u64>()
-                .context("请使用 /moments 或 /moments local")?
+            raw.parse::<u64>().context(if en {
+                "Usage: /moments or /moments local"
+            } else {
+                "请使用 /moments 或 /moments local"
+            })?
         };
         let mut posts = if local {
             self.read_archive(&format!("moments:{account}:{target}"))
@@ -441,16 +518,25 @@ impl Bridge {
                 .0
         };
         if posts.is_empty() {
-            return Ok("当前没有可见的朋友圈内容。".into());
+            return Ok(if en {
+                "No visible Moments content right now."
+            } else {
+                "当前没有可见的朋友圈内容。"
+            }
+            .into());
         }
         posts.sort_by_key(|p| std::cmp::Reverse(p["id"].as_u64()));
-        let mut html = format!("<b>{} 的朋友圈</b>", escape_html(&display_name));
+        let mut html = if en {
+            format!("<b>{}'s Moments</b>", escape_html(&display_name))
+        } else {
+            format!("<b>{} 的朋友圈</b>", escape_html(&display_name))
+        };
         let mut last = 0;
         for post in posts.iter().take(5) {
             let text = post["text"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .unwrap_or("[非文字动态]");
+                .unwrap_or(if en { "[Non-text post]" } else { "[非文字动态]" });
             let ts = chrono::DateTime::from_timestamp(post["time"].as_i64().unwrap_or(0), 0)
                 .unwrap_or_default()
                 .with_timezone(&bridge_core::configured_tz_offset());
@@ -469,12 +555,23 @@ impl Bridge {
                     String::new()
                 };
                 if local {
-                    html += &format!(
-                        "\n📷 {} 张 · <code>/moments {who}photo {last}</code>",
-                        photos.len()
-                    );
+                    html += &if en {
+                        format!(
+                            "\n📷 {} photo(s) · <code>/moments {who}photo {last}</code>",
+                            photos.len()
+                        )
+                    } else {
+                        format!(
+                            "\n📷 {} 张 · <code>/moments {who}photo {last}</code>",
+                            photos.len()
+                        )
+                    };
                 } else {
-                    html += &format!("\n📷 {} 张，可先 /savemoments 归档", photos.len());
+                    html += &if en {
+                        format!("\n📷 {} photo(s) — run /savemoments to archive", photos.len())
+                    } else {
+                        format!("\n📷 {} 张，可先 /savemoments 归档", photos.len())
+                    };
                 }
             }
         }
@@ -484,10 +581,17 @@ impl Bridge {
             } else {
                 String::new()
             };
-            html += &format!(
-                "\n\n下一页 <code>/moments {who}{}{last}</code>",
-                if local { "local " } else { "" }
-            );
+            html += &if en {
+                format!(
+                    "\n\nNext page <code>/moments {who}{}{last}</code>",
+                    if local { "local " } else { "" }
+                )
+            } else {
+                format!(
+                    "\n\n下一页 <code>/moments {who}{}{last}</code>",
+                    if local { "local " } else { "" }
+                )
+            };
         }
         Ok(html)
     }
@@ -541,13 +645,25 @@ impl Bridge {
         previous_msg: Option<(i64, &'static str)>,
         is_photo_flip: bool,
     ) -> Result<String> {
+        let en = self.is_en().await;
         let code = if m.chat.id < 0 {
             let binding = self
                 .store
                 .get_binding_by_tg(m.chat.id, m.message_thread_id)
                 .await?
-                .context("会话未绑定")?;
-            ensure!(binding.wxid == target && !binding.is_room, "会话绑定已更改");
+                .context(if en {
+                    "Chat is not bound"
+                } else {
+                    "会话未绑定"
+                })?;
+            ensure!(
+                binding.wxid == target && !binding.is_room,
+                if en {
+                    "Chat binding changed"
+                } else {
+                    "会话绑定已更改"
+                }
+            );
             super::guard::toggle_key(&binding)
         } else {
             let tok = self
@@ -700,34 +816,50 @@ impl Bridge {
         };
         let button =
             |label: &str, op: &str| InlineButton::callback(label, format!("mom:{code}:{op}"));
+        let online_lbl = if en { "🌐 Online Moments" } else { "🌐 线上朋友圈" };
+        let local_lbl = if en { "📦 Local Archive" } else { "📦 本地归档" };
+        let cfg_lbl = if en { "⚙️ Save Settings" } else { "⚙️ 保存设置" };
         let Some(post) = posts.first() else {
             let empty_msg = if local {
-                format!("<b>{} · 本地归档</b>\n暂无已保存动态。", escape_html(&short_name))
+                if en {
+                    format!(
+                        "<b>{} · Local Archive</b>\nNo saved posts yet.",
+                        escape_html(&short_name)
+                    )
+                } else {
+                    format!("<b>{} · 本地归档</b>\n暂无已保存动态。", escape_html(&short_name))
+                }
             } else {
-                let mut msg_html = format!(
-                    "<b>{} · 朋友圈</b>\n{}",
-                    escape_html(&short_name),
-                    if cursor == 0 {
-                        "没有可查看的朋友圈。对方可能未发布，或当前微信账号不可见。"
-                    } else {
-                        "没有更多可查看的动态。"
-                    }
-                );
+                let mut msg_html = if en {
+                    format!(
+                        "<b>{} · Moments</b>\n{}",
+                        escape_html(&short_name),
+                        if cursor == 0 {
+                            "No visible Moments. The contact may not have posted, or Moments are restricted."
+                        } else {
+                            "No more posts to view."
+                        }
+                    )
+                } else {
+                    format!(
+                        "<b>{} · 朋友圈</b>\n{}",
+                        escape_html(&short_name),
+                        if cursor == 0 {
+                            "没有可查看的朋友圈。对方可能未发布，或当前微信账号不可见。"
+                        } else {
+                            "没有更多可查看的动态。"
+                        }
+                    )
+                };
                 if let Some(tip) = tip_text.filter(|t| !t.trim().is_empty()) {
                     msg_html.push_str(&format!("\n\n<i>{}</i>", escape_html(tip.trim())));
                 }
                 msg_html
             };
             let kb = InlineKeyboardMarkup::single_row(if local {
-                vec![
-                    button("🌐 线上朋友圈", "online"),
-                    button("⚙️ 保存设置", "cfg"),
-                ]
+                vec![button(online_lbl, "online"), button(cfg_lbl, "cfg")]
             } else {
-                vec![
-                    button("📦 本地归档", "local"),
-                    button("⚙️ 保存设置", "cfg"),
-                ]
+                vec![button(local_lbl, "local"), button(cfg_lbl, "cfg")]
             });
             let empty_opts = SendOptions {
                 topic_id: m.message_thread_id,
@@ -770,7 +902,11 @@ impl Bridge {
             }
             return Ok(String::new());
         };
-        let id = post["id"].as_u64().context("无效的朋友圈 ID")?;
+        let id = post["id"].as_u64().context(if en {
+            "Invalid Moments post ID"
+        } else {
+            "无效的朋友圈 ID"
+        })?;
         let photos = super::moment_photos::preview(account, target, post, local).await;
         // Auto-archive viewed online posts unconditionally so `本地归档` count stays in sync (`v6:MomentsTelegram.ts:450`).
         if !local {
@@ -791,7 +927,11 @@ impl Bridge {
         ensure!(
             self.active_wxid().await.as_deref() == Some(account)
                 && (m.chat.id > 0 || self.bound_target(m, target).await),
-            "账号或绑定已改变"
+            if en {
+                "Account or binding changed"
+            } else {
+                "账号或绑定已改变"
+            }
         );
         let has_prev = {
             let mut inter = self.interactions.lock().await;
@@ -803,14 +943,16 @@ impl Bridge {
         };
         let mut nav = Vec::new();
         if has_prev {
-            nav.push(button("‹ 上一条", "prev"));
+            nav.push(button(if en { "‹ Prev" } else { "‹ 上一条" }, "prev"));
         }
         if !position_label.is_empty() {
             nav.push(button(&position_label, "noop"));
         }
         if more {
             let next_label = if !local && posts.len() <= 1 {
-                "加载更多 ›"
+                if en { "Load More ›" } else { "加载更多 ›" }
+            } else if en {
+                "Next ›"
             } else {
                 "下一条 ›"
             };
@@ -828,11 +970,11 @@ impl Bridge {
         }
         base_rows.push(vec![
             if local {
-                button("🌐 线上朋友圈", "online")
+                button(online_lbl, "online")
             } else {
-                button("📦 本地归档", "local")
+                button(local_lbl, "local")
             },
-            button("⚙️ 保存设置", "cfg"),
+            button(cfg_lbl, "cfg"),
         ]);
         let opts = SendOptions {
             topic_id: m.message_thread_id,
@@ -860,32 +1002,60 @@ impl Bridge {
         };
         let meta_html = if position_label.is_empty() {
             time_html.clone()
+        } else if en {
+            format!("{time_html} · #{position_label}")
         } else {
             format!("{time_html} · 第 {position_label} 条")
         };
         let post_title = format!(
             "{} · {}",
             short_name,
-            if local { "本地归档" } else { "朋友圈" }
+            if local {
+                if en { "Local Archive" } else { "本地归档" }
+            } else if en {
+                "Moments"
+            } else {
+                "朋友圈"
+            }
         );
         let expected_photos = post["photos"]
             .as_array()
             .map(Vec::len)
             .unwrap_or(photos.len());
         let photo_stat = if expected_photos > 0 {
-            format!("  ·  图片 {}/{}", photos.len(), expected_photos)
+            if en {
+                format!("  ·  Photos {}/{}", photos.len(), expected_photos)
+            } else {
+                format!("  ·  图片 {}/{}", photos.len(), expected_photos)
+            }
         } else {
             String::new()
         };
-        let stats = format!(
-            "赞 {}  ·  评论 {}{}",
-            post["likes"].as_u64().unwrap_or(0),
-            post["comments"].as_u64().unwrap_or(0),
-            photo_stat
-        );
+        let stats = if en {
+            format!(
+                "Likes {}  ·  Comments {}{}",
+                post["likes"].as_u64().unwrap_or(0),
+                post["comments"].as_u64().unwrap_or(0),
+                photo_stat
+            )
+        } else {
+            format!(
+                "赞 {}  ·  评论 {}{}",
+                post["likes"].as_u64().unwrap_or(0),
+                post["comments"].as_u64().unwrap_or(0),
+                photo_stat
+            )
+        };
         let mut notes: Vec<String> = Vec::new();
         if has_other_media {
-            notes.push("另有暂不支持预览的附件。".to_string());
+            notes.push(
+                if en {
+                    "Contains additional attachments that cannot be previewed."
+                } else {
+                    "另有暂不支持预览的附件。"
+                }
+                .to_string(),
+            );
         }
         if let Some(tip) = tip_text.as_deref().filter(|t| !t.trim().is_empty()) {
             notes.push(tip.trim().to_string());
@@ -953,7 +1123,14 @@ impl Bridge {
                     self.tg.reject_rich(m.chat.id);
                 }
                 Err(telegram::TelegramError::Api { code: 400, .. }) => {}
-                Err(_) => return Ok("动态发送结果未确认，请核对当前会话。".into()),
+                Err(_) => {
+                    return Ok(if en {
+                        "Post delivery status could not be confirmed; please check the current chat."
+                    } else {
+                        "动态发送结果未确认，请核对当前会话。"
+                    }
+                    .into());
+                }
             }
         }
         let safe_idx = if photos.is_empty() {
@@ -964,18 +1141,33 @@ impl Bridge {
         let compat_stats = if expected_photos > 0 {
             if photos.len() > 1 {
                 let extra_exp = if photos.len() < expected_photos {
-                    format!("（共 {expected_photos} 张）")
+                    if en {
+                        format!(" ({expected_photos} total)")
+                    } else {
+                        format!("（共 {expected_photos} 张）")
+                    }
                 } else {
                     String::new()
                 };
-                format!(
-                    "赞 {}  ·  评论 {}  ·  图片 {}/{}{}",
-                    post["likes"].as_u64().unwrap_or(0),
-                    post["comments"].as_u64().unwrap_or(0),
-                    safe_idx + 1,
-                    photos.len(),
-                    extra_exp
-                )
+                if en {
+                    format!(
+                        "Likes {}  ·  Comments {}  ·  Photo {}/{}{}",
+                        post["likes"].as_u64().unwrap_or(0),
+                        post["comments"].as_u64().unwrap_or(0),
+                        safe_idx + 1,
+                        photos.len(),
+                        extra_exp
+                    )
+                } else {
+                    format!(
+                        "赞 {}  ·  评论 {}  ·  图片 {}/{}{}",
+                        post["likes"].as_u64().unwrap_or(0),
+                        post["comments"].as_u64().unwrap_or(0),
+                        safe_idx + 1,
+                        photos.len(),
+                        extra_exp
+                    )
+                }
             } else {
                 stats.clone()
             }
@@ -991,14 +1183,14 @@ impl Bridge {
                 let mut pager_row = Vec::new();
                 if safe_idx > 0 {
                     pager_row.push(button(
-                        "‹ 上一张",
+                        if en { "‹ Prev Photo" } else { "‹ 上一张" },
                         &format!("pic:{local_flag}:{cursor}:{}", safe_idx - 1),
                     ));
                 }
                 pager_row.push(button(&format!("{}/{}", safe_idx + 1, photos.len()), "noop"));
                 if safe_idx + 1 < photos.len() {
                     pager_row.push(button(
-                        "下一张 ›",
+                        if en { "Next Photo ›" } else { "下一张 ›" },
                         &format!("pic:{local_flag}:{cursor}:{}", safe_idx + 1),
                     ));
                 }
@@ -1220,9 +1412,18 @@ impl Bridge {
             let mut inter = self.interactions.lock().await;
             if !inter.moment_busy.insert(owner) {
                 drop(inter);
+                let en = self.is_en().await;
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("正在处理，请稍候。"), false)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Processing, please wait."
+                        } else {
+                            "正在处理，请稍候。"
+                        }),
+                        false,
+                    )
                     .await;
                 return;
             }
@@ -1234,6 +1435,17 @@ impl Bridge {
     pub(super) async fn moment_action_inner(self: &Arc<Self>, cb: &TgCallbackQuery, data: &str) {
         let Some(m) = cb.message.as_ref() else {
             return;
+        };
+        let en = self.is_en().await;
+        let wx_offline_msg = if en {
+            "WeChat is not logged in"
+        } else {
+            "微信未登录"
+        };
+        let binding_changed_msg = if en {
+            "Binding changed. Please run /moments again."
+        } else {
+            "原绑定已更改，请重新发送 /moments"
         };
         let lock = self.group_create_lock.read().await;
         let Some((code, operation)) = data.split_once(':') else {
@@ -1247,7 +1459,11 @@ impl Bridge {
             if m.chat.id != self.owner_id() {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("无权操作"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en { "Not authorized" } else { "无权操作" }),
+                        true,
+                    )
                     .await;
                 return;
             }
@@ -1259,7 +1475,15 @@ impl Bridge {
             else {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("原卡片已过期，请重新发送 /moments"), true)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Card expired. Please run /moments again."
+                        } else {
+                            "原卡片已过期，请重新发送 /moments"
+                        }),
+                        true,
+                    )
                     .await;
                 return;
             };
@@ -1272,14 +1496,14 @@ impl Bridge {
             else {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("原绑定已更改，请重新发送 /moments"), true)
+                    .answer_callback_query(&cb.id, Some(binding_changed_msg), true)
                     .await;
                 return;
             };
             if super::guard::toggle_key(&binding) != code || binding.is_room {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("原绑定已更改，请重新发送 /moments"), true)
+                    .answer_callback_query(&cb.id, Some(binding_changed_msg), true)
                     .await;
                 return;
             }
@@ -1300,7 +1524,7 @@ impl Bridge {
             let Some(account) = self.active_wxid().await else {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                    .answer_callback_query(&cb.id, Some(wx_offline_msg), true)
                     .await;
                 return;
             };
@@ -1350,7 +1574,7 @@ impl Bridge {
             let Some(account) = self.active_wxid().await else {
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("微信未登录"), true)
+                    .answer_callback_query(&cb.id, Some(wx_offline_msg), true)
                     .await;
                 return;
             };
@@ -1402,7 +1626,13 @@ impl Bridge {
                     .answer_callback_query(
                         &cb.id,
                         Some(if enable {
-                            "已开启该好友的每日图文归档"
+                            if en {
+                                "Enabled daily Moments archiving for this friend"
+                            } else {
+                                "已开启该好友的每日图文归档"
+                            }
+                        } else if en {
+                            "Disabled daily Moments archiving"
                         } else {
                             "已关闭每日图文归档"
                         }),
@@ -1422,7 +1652,11 @@ impl Bridge {
                         .tg
                         .answer_callback_query(
                             &cb.id,
-                            Some("朋友圈正在归档，请完成后再清空。"),
+                            Some(if en {
+                                "Moments archiving is in progress. Please wait until it finishes before clearing."
+                            } else {
+                                "朋友圈正在归档，请完成后再清空。"
+                            }),
                             true,
                         )
                         .await;
@@ -1439,18 +1673,41 @@ impl Bridge {
                 super::moment_photos::clear_images(&account, &target).await;
                 let _ = self
                     .tg
-                    .answer_callback_query(&cb.id, Some("已清空本地朋友圈归档"), false)
+                    .answer_callback_query(
+                        &cb.id,
+                        Some(if en {
+                            "Cleared local Moments archive"
+                        } else {
+                            "已清空本地朋友圈归档"
+                        }),
+                        false,
+                    )
                     .await;
                 // Fall through directly to settings screen (`v6:MomentsTelegram.ts:588`).
             } else if action == "clearask" {
                 let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
-                let html = format!(
-                    "确定删除 <b>{}</b> 的本地归档？不会影响微信里的朋友圈，也不会删除已发送到 Telegram 的消息。",
-                    escape_html(&friend_name)
-                );
+                let html = if en {
+                    format!(
+                        "Delete local archive for <b>{}</b>? This will not affect Moments on WeChat or messages already sent to Telegram.",
+                        escape_html(&friend_name)
+                    )
+                } else {
+                    format!(
+                        "确定删除 <b>{}</b> 的本地归档？不会影响微信里的朋友圈，也不会删除已发送到 Telegram 的消息。",
+                        escape_html(&friend_name)
+                    )
+                };
                 let kb = InlineKeyboardMarkup::single_row(vec![
-                    btn("🗑 确认清空归档", "clearconfirm").with_style("danger"),
-                    btn("❌ 取消", "cfg"),
+                    btn(
+                        if en {
+                            "🗑 Confirm Clear Archive"
+                        } else {
+                            "🗑 确认清空归档"
+                        },
+                        "clearconfirm",
+                    )
+                    .with_style("danger"),
+                    btn(if en { "❌ Cancel" } else { "❌ 取消" }, "cfg"),
                 ]);
                 let _ = self
                     .tg
@@ -1487,11 +1744,19 @@ impl Bridge {
                 .await
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let html = format!(
-                "<b>{} · 朋友圈保存</b>\n\n每日同步：<b>{}</b>\n本地归档：<b>{archived_cnt}</b> 条\n\n<i>每天最多检查一次。关闭不会删除已有内容。</i>",
-                escape_html(&friend_name),
-                if daily { "已开启" } else { "已关闭" }
-            );
+            let html = if en {
+                format!(
+                    "<b>{} · Moments Archive</b>\n\nDaily sync: <b>{}</b>\nLocal archive: <b>{archived_cnt}</b> post(s)\n\n<i>Checks at most once per day. Turning off will not delete saved posts.</i>",
+                    escape_html(&friend_name),
+                    if daily { "On" } else { "Off" }
+                )
+            } else {
+                format!(
+                    "<b>{} · 朋友圈保存</b>\n\n每日同步：<b>{}</b>\n本地归档：<b>{archived_cnt}</b> 条\n\n<i>每天最多检查一次。关闭不会删除已有内容。</i>",
+                    escape_html(&friend_name),
+                    if daily { "已开启" } else { "已关闭" }
+                )
+            };
             let has_checkpoint = self
                 .store
                 .get_kv(&format!("moments-cursor:{account}:{target}"))
@@ -1502,7 +1767,13 @@ impl Bridge {
                 .is_some_and(|c| c > 0);
             let mut cfg_rows = vec![vec![btn(
                 if has_checkpoint {
-                    "▶️ 继续上次未完成的保存"
+                    if en {
+                        "▶️ Resume Unfinished Save"
+                    } else {
+                        "▶️ 继续上次未完成的保存"
+                    }
+                } else if en {
+                    "💾 Save All Currently Visible Posts"
                 } else {
                     "💾 立即保存当前可见的全部动态"
                 },
@@ -1510,16 +1781,49 @@ impl Bridge {
             )
             .with_style("primary")]];
             cfg_rows.push(vec![if daily {
-                btn("⏹ 停止每日同步", "cfgoff").with_style("danger")
+                btn(
+                    if en {
+                        "⏹ Stop Daily Sync"
+                    } else {
+                        "⏹ 停止每日同步"
+                    },
+                    "cfgoff",
+                )
+                .with_style("danger")
             } else {
-                btn("▶️ 开启每日同步", "cfgon").with_style("primary")
+                btn(
+                    if en {
+                        "▶️ Enable Daily Sync"
+                    } else {
+                        "▶️ 开启每日同步"
+                    },
+                    "cfgon",
+                )
+                .with_style("primary")
             }]);
             cfg_rows.push(vec![
-                btn("📦 本地归档", "local"),
-                btn("🌐 线上朋友圈", "online"),
+                btn(if en { "📦 Local Archive" } else { "📦 本地归档" }, "local"),
+                btn(
+                    if en {
+                        "🌐 Online Moments"
+                    } else {
+                        "🌐 线上朋友圈"
+                    },
+                    "online",
+                ),
             ]);
             if archived_cnt > 0 {
-                cfg_rows.push(vec![btn("🗑 清空此人归档…", "clearask").with_style("danger")]);
+                cfg_rows.push(vec![
+                    btn(
+                        if en {
+                            "🗑 Clear Archive…"
+                        } else {
+                            "🗑 清空此人归档…"
+                        },
+                        "clearask",
+                    )
+                    .with_style("danger"),
+                ]);
             }
             let kb = InlineKeyboardMarkup { rows: cfg_rows };
             let _ = self
@@ -1590,7 +1894,15 @@ impl Bridge {
                 let Some((was_local, prev_cursor)) = prev else {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("已经是第一条了"), false)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Already on the first post"
+                            } else {
+                                "已经是第一条了"
+                            }),
+                            false,
+                        )
                         .await;
                     return;
                 };

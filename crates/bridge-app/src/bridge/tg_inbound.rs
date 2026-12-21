@@ -176,11 +176,12 @@ impl Bridge {
                     {
                         return;
                     }
+                    let en = self.is_en().await;
                     let label_title = title
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("位置")
+                        .unwrap_or(if en { "Location" } else { "位置" })
                         .to_string();
                     let label_addr = addr.unwrap_or_default();
                     let conv_lock = self.conversation_send_lock(&binding.wxid).await;
@@ -219,9 +220,24 @@ impl Bridge {
                     if !confirmed {
                         let notice = match send_res {
                             Err(e) if definite_fail => {
-                                format!("❌ 转发群成员位置失败：{}", escape_html(&e.to_string()))
+                                if en {
+                                    format!(
+                                        "❌ Failed to forward member location: {}",
+                                        escape_html(&e.to_string())
+                                    )
+                                } else {
+                                    format!(
+                                        "❌ 转发群成员位置失败：{}",
+                                        escape_html(&e.to_string())
+                                    )
+                                }
                             }
-                            _ => "位置发送结果未确认，请先在微信中核对，避免重复发送。".into(),
+                            _ => if en {
+                                "Location delivery unconfirmed. Please check WeChat before retrying."
+                            } else {
+                                "位置发送结果未确认，请先在微信中核对，避免重复发送。"
+                            }
+                            .into(),
                         };
                         let _ = self
                             .tg
@@ -541,12 +557,27 @@ impl Bridge {
                             .await;
                             drop(_echo_guard);
                             if !confirmed {
+                                let en = self.is_en().await;
                                 let err_text = match send_res {
-                                    Err(e) if definite_fail => format!(
-                                        "❌ 转发群成员媒体失败：{}",
-                                        escape_html(&e.to_string())
-                                    ),
-                                    _ => "未拿到微信发送回执，请先在微信核对，避免重复发送。".into(),
+                                    Err(e) if definite_fail => {
+                                        if en {
+                                            format!(
+                                                "❌ Failed to forward member media: {}",
+                                                escape_html(&e.to_string())
+                                            )
+                                        } else {
+                                            format!(
+                                                "❌ 转发群成员媒体失败：{}",
+                                                escape_html(&e.to_string())
+                                            )
+                                        }
+                                    }
+                                    _ => if en {
+                                        "WeChat send receipt not received. Please check WeChat before retrying."
+                                    } else {
+                                        "未拿到微信发送回执，请先在微信核对，避免重复发送。"
+                                    }
+                                    .into(),
                                 };
                                 let _ = self
                                     .tg
@@ -628,11 +659,21 @@ impl Bridge {
                 .await;
                 drop(_echo_guard);
                 if !confirmed {
+                    let en = self.is_en().await;
                     let err_text = match send_res {
                         Err(e) if definite_fail => {
-                            format!("❌ 发送失败：{}", escape_html(&e.to_string()))
+                            if en {
+                                format!("❌ Send failed: {}", escape_html(&e.to_string()))
+                            } else {
+                                format!("❌ 发送失败：{}", escape_html(&e.to_string()))
+                            }
                         }
-                        _ => "未拿到微信发送回执，请先在微信核对，避免重复发送。".into(),
+                        _ => if en {
+                            "WeChat send receipt not received. Please check WeChat before retrying."
+                        } else {
+                            "未拿到微信发送回执，请先在微信核对，避免重复发送。"
+                        }
+                        .into(),
                     };
                     let _ = self
                         .tg
@@ -659,7 +700,14 @@ impl Bridge {
         name: &str,
         size: u64,
     ) -> Result<wechat_pad::SendReceipt> {
-        anyhow::ensure!(size <= 1024 * 1024 * 1024, "微信文件上限 1 GiB");
+        if size > 1024 * 1024 * 1024 {
+            let msg = if self.is_en().await {
+                "WeChat file size limit is 1 GiB"
+            } else {
+                "微信文件上限 1 GiB"
+            };
+            anyhow::bail!("{msg}");
+        }
         let path = spool_path(&uuid::Uuid::new_v4().to_string())?;
         tokio::fs::create_dir_all(path.parent().unwrap()).await?;
 
@@ -829,11 +877,16 @@ impl Bridge {
             && msg.text.as_deref().is_some_and(|t| t.starts_with('/'))
         {
             if msg.from.as_ref().is_some_and(|u| u.id == self.owner_id()) {
+                let en = self.is_en().await;
                 let _ = self
                     .tg
                     .send_message(
                         msg.chat.id,
-                        "切换前的操作未执行，请核对后重新发命令。",
+                        if en {
+                            "The action before switching was not executed. Please check and resend the command."
+                        } else {
+                            "切换前的操作未执行，请核对后重新发命令。"
+                        },
                         &SendOptions {
                             topic_id: msg.message_thread_id,
                             reply_to_message_id: Some(msg.message_id),
@@ -1100,20 +1153,43 @@ impl Bridge {
                             let kind = crate::commands::classify_blacklist_kind(q, verify_flag);
                             (q.to_string(), title, kind)
                         } else {
-                            let html = format!(
-                                "<b>添加黑名单</b>\n\n未在通讯录中找到匹配「<code>{}</code>」的群聊或联系人。\n\n<i>可先发送 /sync 同步通讯录，或点击下方按分类浏览，也可直接输入完整微信 ID（如 <code>wxid_...</code> / <code>...@chatroom</code>）。</i>",
-                                escape_html(q)
-                            );
+                            let en = self.is_en().await;
+                            let html = if en {
+                                format!(
+                                    "<b>Add to Blacklist</b>\n\nNo matching group or contact found for \"<code>{}</code>\".\n\n<i>Send /sync to refresh contacts, browse by category below, or enter a full WeChat ID (e.g. <code>wxid_...</code> / <code>...@chatroom</code>).</i>",
+                                    escape_html(q)
+                                )
+                            } else {
+                                format!(
+                                    "<b>添加黑名单</b>\n\n未在通讯录中找到匹配「<code>{}</code>」的群聊或联系人。\n\n<i>可先发送 /sync 同步通讯录，或点击下方按分类浏览，也可直接输入完整微信 ID（如 <code>wxid_...</code> / <code>...@chatroom</code>）。</i>",
+                                    escape_html(q)
+                                )
+                            };
                             let kb = InlineKeyboardMarkup {
                                 rows: vec![
                                     vec![
-                                        InlineButton::callback("👥 浏览群聊", "bl:ab:room:0"),
-                                        InlineButton::callback("👤 浏览好友", "bl:ab:contact:0"),
-                                        InlineButton::callback("📰 浏览公众号", "bl:ab:official:0"),
+                                        InlineButton::callback(
+                                            if en { "👥 Browse Groups" } else { "👥 浏览群聊" },
+                                            "bl:ab:room:0",
+                                        ),
+                                        InlineButton::callback(
+                                            if en { "👤 Browse Friends" } else { "👤 浏览好友" },
+                                            "bl:ab:contact:0",
+                                        ),
+                                        InlineButton::callback(
+                                            if en { "📰 Browse Officials" } else { "📰 浏览公众号" },
+                                            "bl:ab:official:0",
+                                        ),
                                     ],
                                     vec![
-                                        InlineButton::callback("重新输入", "bl:add"),
-                                        InlineButton::callback("‹ 返回列表", "bl:list"),
+                                        InlineButton::callback(
+                                            if en { "Re-enter" } else { "重新输入" },
+                                            "bl:add",
+                                        ),
+                                        InlineButton::callback(
+                                            if en { "‹ Back to List" } else { "‹ 返回列表" },
+                                            "bl:list",
+                                        ),
                                     ],
                                 ],
                             };
@@ -1304,11 +1380,16 @@ impl Bridge {
             && (link.wx_conversation_id != binding.wxid
                 || link.tg_topic_id != msg.message_thread_id)
         {
+            let en = self.is_en().await;
             let _ = self
                 .tg
                 .send_message(
                     msg.chat.id,
-                    "原消息与当前绑定不一致，已取消发送。",
+                    if en {
+                        "Original message does not match current binding; sending cancelled."
+                    } else {
+                        "原消息与当前绑定不一致，已取消发送。"
+                    },
                     &SendOptions {
                         topic_id: msg.message_thread_id,
                         ..Default::default()
@@ -1431,14 +1512,23 @@ impl Bridge {
             && size > 1_073_741_824
         {
             let fname = video.file_name.as_deref().unwrap_or("video.mp4");
+            let en = self.is_en().await;
+            let limit_msg = if en {
+                format!(
+                    "Video exceeds WeChat's 1GB send limit and cannot be sent\n{}",
+                    escape_html(fname)
+                )
+            } else {
+                format!(
+                    "视频超过微信 1GB 发送上限，无法发送到微信\n{}",
+                    escape_html(fname)
+                )
+            };
             let _ = self
                 .tg
                 .send_message(
                     msg.chat.id,
-                    &format!(
-                        "视频超过微信 1GB 发送上限，无法发送到微信\n{}",
-                        escape_html(fname)
-                    ),
+                    &limit_msg,
                     &SendOptions {
                         topic_id: msg.message_thread_id,
                         reply_to_message_id: Some(msg.message_id),
@@ -1453,14 +1543,23 @@ impl Bridge {
             && size > 1_073_741_824
         {
             let fname = doc.file_name.as_deref().unwrap_or("file.bin");
+            let en = self.is_en().await;
+            let limit_msg = if en {
+                format!(
+                    "File exceeds WeChat's 1GB send limit and cannot be sent\n{}",
+                    escape_html(fname)
+                )
+            } else {
+                format!(
+                    "文件超过微信 1GB 发送上限，无法发送到微信\n{}",
+                    escape_html(fname)
+                )
+            };
             let _ = self
                 .tg
                 .send_message(
                     msg.chat.id,
-                    &format!(
-                        "文件超过微信 1GB 发送上限，无法发送到微信\n{}",
-                        escape_html(fname)
-                    ),
+                    &limit_msg,
                     &SendOptions {
                         topic_id: msg.message_thread_id,
                         reply_to_message_id: Some(msg.message_id),
@@ -1558,8 +1657,19 @@ impl Bridge {
                             .collect::<Vec<_>>()
                             .join(" ");
                         let preview: String = text.trim().chars().take(80).collect();
+                        let en = self.is_en().await;
                         let done_html = if preview.is_empty() {
-                            format!("✅ 已发送给 <b>{}</b>", escape_html(&labels_display))
+                            if en {
+                                format!("✅ Sent to <b>{}</b>", escape_html(&labels_display))
+                            } else {
+                                format!("✅ 已发送给 <b>{}</b>", escape_html(&labels_display))
+                            }
+                        } else if en {
+                            format!(
+                                "✅ Sent to <b>{}</b>: {}",
+                                escape_html(&labels_display),
+                                escape_html(&preview)
+                            )
                         } else {
                             format!(
                                 "✅ 已发送给 <b>{}</b>：{}",
@@ -1625,11 +1735,16 @@ impl Bridge {
                     }
                     Some(link) if link.wx_sender_id == wxid => {
                         let _ = self.store.complete_send(&send_journal_key, "aborted").await;
+                        let en = self.is_en().await;
                         let _ = self
                             .tg
                             .send_message(
                                 msg.chat.id,
-                                "这条消息是你自己发的，无法回复 @ 自己。",
+                                if en {
+                                    "This message was sent by you; cannot reply-@ yourself."
+                                } else {
+                                    "这条消息是你自己发的，无法回复 @ 自己。"
+                                },
                                 &SendOptions {
                                     topic_id: msg.message_thread_id,
                                     reply_to_message_id: Some(msg.message_id),
@@ -1641,11 +1756,16 @@ impl Bridge {
                     }
                     _ => {
                         let _ = self.store.complete_send(&send_journal_key, "aborted").await;
+                        let en = self.is_en().await;
                         let _ = self
                             .tg
                             .send_message(
                                 msg.chat.id,
-                                "未找到被回复消息对应的微信群成员，请改用 @昵称 或 /at 选人。",
+                                if en {
+                                    "Could not find the WeChat group member for the replied message. Use @nickname or /at instead."
+                                } else {
+                                    "未找到被回复消息对应的微信群成员，请改用 @昵称 或 /at 选人。"
+                                },
                                 &SendOptions {
                                     topic_id: msg.message_thread_id,
                                     reply_to_message_id: Some(msg.message_id),
@@ -1746,11 +1866,16 @@ impl Bridge {
                     {
                         body
                     } else {
+                        let fallback_msg = if self.is_en().await {
+                            "[Message]"
+                        } else {
+                            "[消息]"
+                        };
                         let raw = reply
                             .text
                             .as_deref()
                             .or(reply.caption.as_deref())
-                            .unwrap_or("[消息]");
+                            .unwrap_or(fallback_msg);
                         raw.strip_prefix(&format!("{refer_display_name}:\n"))
                             .or_else(|| raw.strip_prefix(&format!("{refer_display_name}: ")))
                             .unwrap_or(raw)
@@ -1826,11 +1951,16 @@ impl Bridge {
                 {
                     body
                 } else {
+                    let fallback_msg = if self.is_en().await {
+                        "[Message]"
+                    } else {
+                        "[消息]"
+                    };
                     let raw = reply
                         .text
                         .as_deref()
                         .or(reply.caption.as_deref())
-                        .unwrap_or("[消息]");
+                        .unwrap_or(fallback_msg);
                     if binding.is_room {
                         raw.strip_prefix(&format!("{refer_display_name}:\n"))
                             .or_else(|| raw.strip_prefix(&format!("{refer_display_name}: ")))
@@ -1874,7 +2004,19 @@ impl Bridge {
                 Some(last) => format!("{} {}", contact.first_name, last),
                 None => contact.first_name.clone(),
             };
-            let card_text = format!("[联系人] {}\n电话: {}", full_name.trim(), contact.phone_number);
+            let card_text = if self.is_en().await {
+                format!(
+                    "[Contact] {}\nPhone: {}",
+                    full_name.trim(),
+                    contact.phone_number
+                )
+            } else {
+                format!(
+                    "[联系人] {}\n电话: {}",
+                    full_name.trim(),
+                    contact.phone_number
+                )
+            };
             let out_text = apply_telegram_sender_prefix(
                 self.cfg.telegram_sender_name_prefix,
                 is_owner,
@@ -1909,13 +2051,14 @@ impl Bridge {
                 non_owner_name.as_deref(),
             )
             .await;
+            let loc_label = if self.is_en().await { "Location" } else { "位置" };
             self.wx
                 .share_location(
                     &wxid,
                     &binding.wxid,
                     loc.latitude,
                     loc.longitude,
-                    "位置",
+                    loc_label,
                     "",
                 )
                 .await
@@ -2634,6 +2777,7 @@ impl Bridge {
                 }
             } else {
                 let kw = rest.trim().to_ascii_lowercase();
+                let en = self.is_en().await;
                 for (i, r) in rooms.iter().enumerate() {
                     let title = r.display_name();
                     if !kw.is_empty() && !title.to_ascii_lowercase().contains(&kw) {
@@ -2642,11 +2786,15 @@ impl Bridge {
                     results.push(InlineQueryResultArticle {
                         id: format!("r_{i}"),
                         title: format!("#{} {}", i + 1, title),
-                        description: Some(format!("{} 位成员", r.member_count)),
+                        description: Some(if en {
+                            format!("{} members", r.member_count)
+                        } else {
+                            format!("{} 位成员", r.member_count)
+                        }),
                         message_text_html: format!("<b>{}</b>", escape_html(title)),
                         reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
                             InlineButton::switch_inline_current(
-                                "选择群成员",
+                                if en { "Select Member" } else { "选择群成员" },
                                 format!("#{} ", i + 1),
                             ),
                         ])),

@@ -186,13 +186,20 @@ impl Bridge {
             return Ok(self.build_wechat_auth_status().await);
         }
 
+        let en = self.is_en().await;
         let target_dt = match requested_device_type
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             Some(raw) => normalize_device_type(raw)
-                .ok_or_else(|| anyhow::anyhow!("不支持的登录协议: {raw}"))?
+                .ok_or_else(|| {
+                    if en {
+                        anyhow::anyhow!("Unsupported login protocol: {raw}")
+                    } else {
+                        anyhow::anyhow!("不支持的登录协议: {raw}")
+                    }
+                })?
                 .to_string(),
             None => self.effective_device_type().await,
         };
@@ -230,7 +237,14 @@ impl Bridge {
                 device_type: target_dt.clone(),
                 qr_data_url: Some(data_url),
                 expires_at: Some(expires_at),
-                message: Some("请使用手机微信扫描二维码登录".into()),
+                message: Some(
+                    if en {
+                        "Please scan the QR code with WeChat on your phone to log in"
+                    } else {
+                        "请使用手机微信扫描二维码登录"
+                    }
+                    .into(),
+                ),
                 cancel_flag: Some(Arc::clone(&cancel_flag)),
             };
         }
@@ -254,6 +268,7 @@ impl Bridge {
 
     pub(crate) async fn cancel_all_qr_logins(&self) {
         self.cancel_active_qr_login().await;
+        let en = self.is_en().await;
         let mut st = self.webui_qr_auth.lock().await;
         if let Some(flag) = st.cancel_flag.take() {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -262,7 +277,14 @@ impl Bridge {
             st.state = "cancelled".into();
             st.qr_data_url = None;
             st.expires_at = None;
-            st.message = Some("已取消扫码登录".into());
+            st.message = Some(
+                if en {
+                    "QR login cancelled"
+                } else {
+                    "已取消扫码登录"
+                }
+                .into(),
+            );
         }
         drop(st);
         self.publish_wechat_auth_event();
@@ -295,6 +317,7 @@ impl Bridge {
                 };
                 if !resp.success || resp.code != 0 {
                     if resp.message.contains("验证码") || resp.message.contains("风控") {
+                        let en = self.is_en().await;
                         let mut st = self.webui_qr_auth.lock().await;
                         if st
                             .cancel_flag
@@ -306,8 +329,12 @@ impl Bridge {
                             st.expires_at = None;
                             st.cancel_flag = None;
                             st.message = Some(
-                                "触发微信风控校验，请尝试切换 ipadX 协议或配置常用地微信代理后重新扫码。"
-                                    .into(),
+                                if en {
+                                    "WeChat risk control triggered. Try switching to the ipadX protocol or configuring a local WeChat proxy, then scan again."
+                                } else {
+                                    "触发微信风控校验，请尝试切换 ipadX 协议或配置常用地微信代理后重新扫码。"
+                                }
+                                .into(),
                             );
                         }
                         drop(st);
@@ -355,6 +382,7 @@ impl Bridge {
                             .await
                         {
                             Ok(()) => {
+                                let en = self.is_en().await;
                                 let mut st = self.webui_qr_auth.lock().await;
                                 if st
                                     .cancel_flag
@@ -365,7 +393,14 @@ impl Bridge {
                                     st.qr_data_url = None;
                                     st.expires_at = None;
                                     st.cancel_flag = None;
-                                    st.message = Some("微信登录成功，正在同步联系人…".into());
+                                    st.message = Some(
+                                        if en {
+                                            "WeChat logged in successfully, syncing contacts..."
+                                        } else {
+                                            "微信登录成功，正在同步联系人…"
+                                        }
+                                        .into(),
+                                    );
                                 }
                                 drop(st);
                                 self.publish_wechat_auth_event();
@@ -391,6 +426,7 @@ impl Bridge {
                         }
                     } else if status == 1 && !scanned_notified {
                         scanned_notified = true;
+                        let en = self.is_en().await;
                         let scan_nick = data
                             .get("nickName")
                             .or_else(|| data.get("NickName"))
@@ -398,7 +434,14 @@ impl Bridge {
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
                         let msg = match scan_nick {
+                            Some(n) if en => {
+                                format!("QR scanned ({n}). Please confirm login in WeChat on your phone.")
+                            }
                             Some(n) => format!("已扫码（{n}），请在手机微信上点击确认登录"),
+                            None if en => {
+                                "QR scanned. Please confirm login in WeChat on your phone."
+                                    .to_string()
+                            }
                             None => "已扫码，请在手机微信上点击确认登录".to_string(),
                         };
                         let mut st = self.webui_qr_auth.lock().await;
@@ -413,6 +456,7 @@ impl Bridge {
                         drop(st);
                         self.publish_wechat_auth_event();
                     } else if status == 4 {
+                        let en = self.is_en().await;
                         let mut st = self.webui_qr_auth.lock().await;
                         if st
                             .cancel_flag
@@ -423,7 +467,14 @@ impl Bridge {
                             st.qr_data_url = None;
                             st.expires_at = None;
                             st.cancel_flag = None;
-                            st.message = Some("已在手机端取消登录，可点击刷新重新扫码".into());
+                            st.message = Some(
+                                if en {
+                                    "Login cancelled on phone. Click Refresh to scan again."
+                                } else {
+                                    "已在手机端取消登录，可点击刷新重新扫码"
+                                }
+                                .into(),
+                            );
                         }
                         drop(st);
                         self.publish_wechat_auth_event();
@@ -447,6 +498,7 @@ impl Bridge {
                     qr_issued_at = std::time::Instant::now();
                     let next_data_url = format!("data:image/png;base64,{}", B64.encode(&next_png));
                     let next_exp = Utc::now().timestamp() + 240;
+                    let en = self.is_en().await;
                     let mut st = self.webui_qr_auth.lock().await;
                     if st
                         .cancel_flag
@@ -457,12 +509,20 @@ impl Bridge {
                         st.uuid = Some(uuid.clone());
                         st.qr_data_url = Some(next_data_url);
                         st.expires_at = Some(next_exp);
-                        st.message = Some("二维码已自动刷新，请使用手机微信扫码".into());
+                        st.message = Some(
+                            if en {
+                                "QR code refreshed automatically. Please scan with WeChat on your phone."
+                            } else {
+                                "二维码已自动刷新，请使用手机微信扫码"
+                            }
+                            .into(),
+                        );
                     }
                     drop(st);
                     self.publish_wechat_auth_event();
                     continue;
                 }
+                let en = self.is_en().await;
                 let mut st = self.webui_qr_auth.lock().await;
                 if st
                     .cancel_flag
@@ -473,13 +533,21 @@ impl Bridge {
                     st.qr_data_url = None;
                     st.expires_at = None;
                     st.cancel_flag = None;
-                    st.message = Some("二维码已过期，请点击刷新获取新的登录二维码".into());
+                    st.message = Some(
+                        if en {
+                            "QR code expired. Click Refresh to get a new login QR code."
+                        } else {
+                            "二维码已过期，请点击刷新获取新的登录二维码"
+                        }
+                        .into(),
+                    );
                 }
                 drop(st);
                 self.publish_wechat_auth_event();
                 return;
             }
         }
+        let en = self.is_en().await;
         let mut st = self.webui_qr_auth.lock().await;
         if st
             .cancel_flag
@@ -490,7 +558,14 @@ impl Bridge {
             st.qr_data_url = None;
             st.expires_at = None;
             st.cancel_flag = None;
-            st.message = Some("二维码已超时，请点击刷新重试".into());
+            st.message = Some(
+                if en {
+                    "QR code timed out. Click Refresh to try again."
+                } else {
+                    "二维码已超时，请点击刷新重试"
+                }
+                .into(),
+            );
         }
         drop(st);
         self.publish_wechat_auth_event();
@@ -521,7 +596,12 @@ impl Bridge {
                 .flatten()
                 .is_some_and(|old| !old.is_empty() && old != wxid)
         {
-            anyhow::bail!("扫码账号和原有会话不同，已停止接管。请使用原微信账号。");
+            let en = self.is_en().await;
+            anyhow::bail!(if en {
+                "Scanned account differs from the existing session; takeover aborted. Please use the original WeChat account."
+            } else {
+                "扫码账号和原有会话不同，已停止接管。请使用原微信账号。"
+            });
         }
 
         let (cached_id, cached_name) = self
@@ -588,8 +668,13 @@ impl Bridge {
                 },
             },
         };
+        let en = self.is_en().await;
         let Some(wxid) = candidate_wxid else {
-            anyhow::bail!("未找到可恢复的历史微信会话，请直接扫码登录");
+            anyhow::bail!(if en {
+                "No saved WeChat session found to restore. Please scan a QR code to log in."
+            } else {
+                "未找到可恢复的历史微信会话，请直接扫码登录"
+            });
         };
 
         let _ = self.store.set_kv("wx-signed-out", "0").await;
@@ -602,7 +687,12 @@ impl Bridge {
                 Ok(reauth) => self.verify_reauth_live(&wxid, &reauth).await,
                 Err(_) => false,
             },
-            Err(err) => anyhow::bail!("连接 wx2tg-server 失败: {err}"),
+            Err(err) => {
+                if en {
+                    anyhow::bail!("Failed to connect to wx2tg-server: {err}");
+                }
+                anyhow::bail!("连接 wx2tg-server 失败: {err}");
+            }
         };
 
         if alive {
@@ -612,7 +702,14 @@ impl Bridge {
             st.state = "logged_in".into();
             st.qr_data_url = None;
             st.expires_at = None;
-            st.message = Some("微信会话已恢复上线".into());
+            st.message = Some(
+                if en {
+                    "WeChat session restored and online"
+                } else {
+                    "微信会话已恢复上线"
+                }
+                .into(),
+            );
             drop(st);
             self.publish_wechat_auth_event();
             return Ok(self.build_wechat_auth_status().await);
@@ -622,8 +719,14 @@ impl Bridge {
         let awaken = self.wx.awaken_login(&wxid).await;
         let awaken_ok = awaken.as_ref().is_ok_and(|r| r.code == 0 && r.success);
         let msg = if awaken_ok {
-            "已发送手机唤醒登录通知，请在手机微信上点击确认登录（约 90 秒内自动检测上线）"
-                .to_string()
+            if en {
+                "Wake-up login notification sent to your phone. Please confirm in WeChat (auto-detecting online status within ~90s)."
+            } else {
+                "已发送手机唤醒登录通知，请在手机微信上点击确认登录（约 90 秒内自动检测上线）"
+            }
+            .to_string()
+        } else if en {
+            "Automatic session restore failed. Please scan a QR code to log in.".to_string()
         } else {
             "自动恢复会话失败，请直接使用二维码扫码登录".to_string()
         };
@@ -654,9 +757,17 @@ impl Bridge {
                                 &dev_name,
                             )
                             .await;
+                        let bg_en = bridge.is_en().await;
                         let mut st = bridge.webui_qr_auth.lock().await;
                         st.state = "logged_in".into();
-                        st.message = Some("手机确认唤醒成功，微信已上线".into());
+                        st.message = Some(
+                            if bg_en {
+                                "Phone wake-up login confirmed; WeChat is now online"
+                            } else {
+                                "手机确认唤醒成功，微信已上线"
+                            }
+                            .into(),
+                        );
                         drop(st);
                         bridge.publish_wechat_auth_event();
                         return;
@@ -681,12 +792,20 @@ impl Bridge {
         let _ = self.store.set_kv("wx-signed-out", "1").await;
         let _ = self.store.clear_session().await;
         crate::notify::wechat_online(false);
+        let en = self.is_en().await;
         {
             let mut st = self.webui_qr_auth.lock().await;
             *st = WebuiQrAuthState {
                 state: "idle".into(),
                 device_type: self.effective_device_type().await,
-                message: Some("已退出微信登录".into()),
+                message: Some(
+                    if en {
+                        "Logged out of WeChat"
+                    } else {
+                        "已退出微信登录"
+                    }
+                    .into(),
+                ),
                 ..Default::default()
             };
         }

@@ -16,6 +16,7 @@ impl Bridge {
         remaining: String,
         candidates: Vec<(String, String)>,
     ) {
+        let en = self.is_en().await;
         let candidates: Vec<(String, String)> = candidates.into_iter().take(12).collect();
         let token = uuid::Uuid::new_v4().simple().to_string();
         let nick_map: BTreeMap<String, String> = self
@@ -40,13 +41,30 @@ impl Bridge {
             .collect();
         rows.extend(cand_buttons.chunks(2).map(|c| c.to_vec()));
         rows.push(vec![
-            button("📝 按原文本直接发送", &token, "raw").with_style("primary"),
-            button("❌ 取消", &token, "cancel").with_style("danger"),
+            button(
+                if en {
+                    "📝 Send as plain text"
+                } else {
+                    "📝 按原文本直接发送"
+                },
+                &token,
+                "raw",
+            )
+            .with_style("primary"),
+            button(if en { "❌ Cancel" } else { "❌ 取消" }, &token, "cancel")
+                .with_style("danger"),
         ]);
-        let html = format!(
-            "找到多位匹配 <b>@{}</b> 的群成员，请选择要 @ 的人：",
-            escape_html(mention_token)
-        );
+        let html = if en {
+            format!(
+                "Multiple group members match <b>@{}</b>. Please pick who to mention:",
+                escape_html(mention_token)
+            )
+        } else {
+            format!(
+                "找到多位匹配 <b>@{}</b> 的群成员，请选择要 @ 的人：",
+                escape_html(mention_token)
+            )
+        };
         {
             let mut store = self.interactions.lock().await;
             store
@@ -113,9 +131,14 @@ impl Bridge {
         who: &[(String, String)],
         body: &str,
     ) -> Result<()> {
+        let en = self.is_en().await;
         ensure!(
             self.current_target(msg).await?.as_deref() == Some(room),
-            "群绑定已改变，消息未发送"
+            if en {
+                "Group binding changed; message not sent"
+            } else {
+                "群绑定已改变，消息未发送"
+            }
         );
         let prefix = who
             .iter()
@@ -135,7 +158,11 @@ impl Bridge {
             .await?;
         ensure!(
             !receipt.new_msg_id.is_empty() && receipt.new_msg_id != "0",
-            "未收到微信回执，请先核对，避免重复发送"
+            if en {
+                "No WeChat delivery receipt received. Please check before resending to avoid duplicates."
+            } else {
+                "未收到微信回执，请先核对，避免重复发送"
+            }
         );
         if let Ok(Some(binding)) = self.store.get_binding_by_wxid(room).await {
             self.journal_telegram(

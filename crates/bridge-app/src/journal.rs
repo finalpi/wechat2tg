@@ -149,7 +149,14 @@ impl Bridge {
             wxid: binding.wxid.clone(),
             remote_id: confirmed.then(|| id.to_owned()),
             sender_id: Some(account.into()),
-            sender_name: Some("我".into()),
+            sender_name: Some(
+                if bridge_core::is_default_language_en() {
+                    "Me"
+                } else {
+                    "我"
+                }
+                .into(),
+            ),
             body: body.to_owned(),
             direction: "outgoing".into(),
             msg_type: Some(kind.into()),

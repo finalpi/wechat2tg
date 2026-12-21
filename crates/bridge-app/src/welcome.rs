@@ -575,12 +575,13 @@ impl Bridge {
             Some(footer),
             None,
         );
+        let sep = if en { ": " } else { "：" };
         let html = format!(
             "<b>{}</b> · {}\n\n{}\n\n{}",
             escape_html(title),
             escape_html(subtitle),
             rows.iter()
-                .map(|r| format!("{}：{}", escape_html(&r.label), escape_html(&r.value)))
+                .map(|r| format!("{}{sep}{}", escape_html(&r.label), escape_html(&r.value)))
                 .collect::<Vec<_>>()
                 .join("\n"),
             escape_html(footer)
@@ -699,12 +700,13 @@ impl Bridge {
             Some(footer),
             None,
         );
+        let sep = if en { ": " } else { "：" };
         let html = format!(
             "<b>{}</b> · {}\n\n{}\n\n{}",
             escape_html(title),
             escape_html(subtitle),
             rows.iter()
-                .map(|r| format!("{}：{}", escape_html(&r.label), escape_html(&r.value)))
+                .map(|r| format!("{}{sep}{}", escape_html(&r.label), escape_html(&r.value)))
                 .collect::<Vec<_>>()
                 .join("\n"),
             escape_html(footer)
@@ -842,12 +844,13 @@ impl Bridge {
             Some(footer),
             None,
         );
+        let sep = if en { ": " } else { "：" };
         let html = format!(
             "<b>{}</b> · {}\n\n{}\n\n{}",
             escape_html(title),
             escape_html(subtitle),
             rows.iter()
-                .map(|r| format!("{}：{}", escape_html(&r.label), escape_html(&r.value)))
+                .map(|r| format!("{}{sep}{}", escape_html(&r.label), escape_html(&r.value)))
                 .collect::<Vec<_>>()
                 .join("\n"),
             escape_html(footer)
@@ -976,9 +979,14 @@ impl Bridge {
         let Some(mini_url) = raw.as_deref().and_then(normalize_mini_app_url) else {
             return;
         };
+        let label = if self.is_en().await {
+            "Console"
+        } else {
+            "控制台"
+        };
         let _ = self
             .tg
-            .set_chat_menu_button_webapp(chat_id, "控制台", &mini_url)
+            .set_chat_menu_button_webapp(chat_id, label, &mini_url)
             .await;
     }
 
@@ -1104,8 +1112,14 @@ impl Bridge {
                 };
                 cfg.clone()
             };
+            let en_flag = snapshot.language.starts_with("en");
+            bridge_core::set_default_language_en(en_flag);
+            bridge_automation::set_default_language_en(en_flag);
+            telegram::set_default_language_en(en_flag);
+            telegram_mtproto::set_default_language_en(en_flag);
             let _ = self.store.save_v6_bot_config(&snapshot).await;
             let _ = self.tg.set_my_commands(&commands_for(&snapshot.language)).await;
+            self.refresh_mini_app_menu(m.chat.id).await;
             let tg_ok = match &self.user_mtproto {
                 Some(u) => u.is_authorized().await,
                 None => false,
@@ -1489,11 +1503,20 @@ impl Bridge {
         let card_ref = m.card_ref(Some(cb.from.id));
         let mut lock = self.runtime_cfg.write().await;
         let mut cfg = lock.clone();
+        let en = cfg.language.starts_with("en");
         if cfg.onboarding_completed {
             drop(lock);
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("请使用 /settings 或 /forum"), false)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en {
+                        "Please use /settings or /forum"
+                    } else {
+                        "请使用 /settings 或 /forum"
+                    }),
+                    false,
+                )
                 .await;
             return;
         }
@@ -1510,7 +1533,15 @@ impl Bridge {
                     drop(lock);
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, Some("当前话题模式由配置指定。"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            Some(if en {
+                                "Topic mode is locked by configuration."
+                            } else {
+                                "当前话题模式由配置指定。"
+                            }),
+                            true,
+                        )
                         .await;
                     return;
                 }
@@ -1526,18 +1557,30 @@ impl Bridge {
             drop(lock);
             let _ = self
                 .tg
-                .answer_callback_query(&cb.id, Some("保存失败"), true)
+                .answer_callback_query(
+                    &cb.id,
+                    Some(if en { "Failed to save" } else { "保存失败" }),
+                    true,
+                )
                 .await;
             return;
         }
         *lock = cfg.clone();
         drop(lock);
+        if key == "lang" {
+            let en_flag = cfg.language.starts_with("en");
+            bridge_core::set_default_language_en(en_flag);
+            bridge_automation::set_default_language_en(en_flag);
+            telegram::set_default_language_en(en_flag);
+            telegram_mtproto::set_default_language_en(en_flag);
+        }
         if key == "autoArchive" && cfg.auto_archive {
             self.trigger_auto_archive_sweep();
         }
         let _ = self.tg.answer_callback_query(&cb.id, None, false).await;
         if key == "lang" {
             let _ = self.tg.set_my_commands(&commands_for(&cfg.language)).await;
+            self.refresh_mini_app_menu(m.chat.id).await;
         }
         let compat = self.is_compat_mode(m.chat.id).await;
         if cfg.onboarding_completed {

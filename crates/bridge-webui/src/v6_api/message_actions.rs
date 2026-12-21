@@ -999,19 +999,34 @@ pub(super) async fn handle_message_revoke(
                 .store
                 .complete_send(&req_id_key, "revoked")
                 .await;
+            let fallback_lang = state
+                .store
+                .get_v6_bot_config()
+                .await
+                .ok()
+                .flatten()
+                .map(|c| c.language)
+                .unwrap_or_else(|| {
+                    if bridge_core::is_default_language_en() {
+                        "en-US".into()
+                    } else {
+                        "zh-CN".into()
+                    }
+                });
+            let en = request_is_en(&headers, &fallback_lang);
             let orig_type = msg.msg_type.as_deref().unwrap_or("text").to_ascii_lowercase();
             let type_label = match orig_type.as_str() {
-                "image" => Some("图片"),
-                "video" => Some("视频"),
-                "voice" => Some("语音"),
-                "audio" => Some("音频"),
-                "emoji" => Some("表情"),
-                "file" => Some("文件"),
-                "link" => Some("链接"),
-                "quote" => Some("引用消息"),
-                "chat_histroy" => Some("聊天记录"),
-                "contact" => Some("名片"),
-                "location" => Some("位置"),
+                "image" => Some(if en { "Image" } else { "图片" }),
+                "video" => Some(if en { "Video" } else { "视频" }),
+                "voice" => Some(if en { "Voice" } else { "语音" }),
+                "audio" => Some(if en { "Audio" } else { "音频" }),
+                "emoji" => Some(if en { "Sticker" } else { "表情" }),
+                "file" => Some(if en { "File" } else { "文件" }),
+                "link" => Some(if en { "Link" } else { "链接" }),
+                "quote" => Some(if en { "Quoted Message" } else { "引用消息" }),
+                "chat_histroy" => Some(if en { "Chat History" } else { "聊天记录" }),
+                "contact" => Some(if en { "Contact Card" } else { "名片" }),
+                "location" => Some(if en { "Location" } else { "位置" }),
                 _ => None,
             };
             let type_code: i32 = match orig_type.as_str() {
@@ -1074,7 +1089,10 @@ pub(super) async fn handle_message_revoke(
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_else(|| json!({}));
-            let mut preview = format!("[{}]", type_label.unwrap_or("消息"));
+            let mut preview = format!(
+                "[{}]",
+                type_label.unwrap_or(if en { "Message" } else { "消息" })
+            );
             if matches!(orig_type.as_str(), "text" | "0" | "1" | "quote") {
                 let candidate = if orig_type == "quote" {
                     orig_details
@@ -1114,6 +1132,19 @@ pub(super) async fn handle_message_revoke(
                                     | "[名片]"
                                     | "[位置]"
                                     | "[消息]"
+                                    | "[Image]"
+                                    | "[Video]"
+                                    | "[Voice]"
+                                    | "[Audio]"
+                                    | "[Sticker]"
+                                    | "[Emoji]"
+                                    | "[File]"
+                                    | "[Link]"
+                                    | "[Quoted Message]"
+                                    | "[Chat History]"
+                                    | "[Contact Card]"
+                                    | "[Location]"
+                                    | "[Message]"
                             )
                         {
                             String::new()
@@ -1145,7 +1176,12 @@ pub(super) async fn handle_message_revoke(
                 remote_id: Some(format!("revoke:{remote_id}")),
                 sender_id: Some(session.wxid.clone()),
                 sender_name: msg.sender_name.clone(),
-                body: "你撤回了一条消息".into(),
+                body: if en {
+                    "You recalled a message"
+                } else {
+                    "你撤回了一条消息"
+                }
+                .into(),
                 direction: "outgoing".into(),
                 msg_type: Some("revoke_notice".into()),
                 status: "submitted".into(),
@@ -1437,13 +1473,21 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
     {
         return Json(json!({"id":id,"telegramStatus":"synced"})).into_response();
     }
+    let en = state
+        .store
+        .get_v6_bot_config()
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.language.starts_with("en"))
+        .unwrap_or_else(bridge_core::is_default_language_en);
     let sender = msg
         .sender_name
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("我");
+        .unwrap_or(if en { "Me" } else { "我" });
     let body_text = if msg.body.trim().is_empty() {
-        format!("[{}]", localized_msg_type_label(msg.msg_type.as_deref()))
+        format!("[{}]", localized_msg_type_label_lang(msg.msg_type.as_deref(), en))
     } else {
         msg.body.clone()
     };
@@ -1638,7 +1682,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("引用消息")
+                    .unwrap_or(if en { "Quoted Message" } else { "引用消息" })
                     .to_string();
                 let q_preview = rt
                     .get("preview")
@@ -1651,12 +1695,14 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
             .or_else(|| {
                 parsed_source_quote.as_ref().map(|q| {
                     let q_name = if q.refer_displayname.trim().is_empty() {
-                        "引用消息".to_string()
+                        if en { "Quoted Message" } else { "引用消息" }.to_string()
                     } else {
                         q.refer_displayname.trim().to_string()
                     };
                     let q_preview = if q.refer_type == 1 {
                         q.refer_content.trim().to_string()
+                    } else if en {
+                        "[Quoted Message]".to_string()
                     } else {
                         "[引用消息]".to_string()
                     };
@@ -1824,13 +1870,6 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
             },
         }
     } else if is_wechat_file_notice {
-        let en = state
-            .store
-            .get_v6_bot_config()
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|c| c.language.starts_with("en"));
         let app = extract_source_xml(msg.source.as_deref())
             .and_then(|xml| bridge_core::parse_app_msg(&xml));
         let title = app
@@ -1908,7 +1947,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
             latitude: loc.wgs84_lat,
             longitude: loc.wgs84_lon,
             title: if loc.poi_name.is_empty() {
-                "位置".into()
+                if en { "Location" } else { "位置" }.into()
             } else {
                 loc.poi_name
             },
@@ -1943,15 +1982,61 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
             };
             let many = att_totals.get(att.kind.as_str()).copied().unwrap_or(0) > 1;
             let label = match att.kind.as_str() {
-                "image" => if many { format!("📥 下载图片 {seq}") } else { "📥 下载图片".into() },
-                "emoji" => if many { format!("📥 下载表情 {seq}") } else { "📥 下载表情".into() },
-                "video" => if many { format!("📥 下载视频 {seq}") } else { "📥 下载视频".into() },
+                "image" => {
+                    if many {
+                        if en {
+                            format!("📥 Download Image {seq}")
+                        } else {
+                            format!("📥 下载图片 {seq}")
+                        }
+                    } else if en {
+                        "📥 Download Image".into()
+                    } else {
+                        "📥 下载图片".into()
+                    }
+                }
+                "emoji" => {
+                    if many {
+                        if en {
+                            format!("📥 Download Sticker {seq}")
+                        } else {
+                            format!("📥 下载表情 {seq}")
+                        }
+                    } else if en {
+                        "📥 Download Sticker".into()
+                    } else {
+                        "📥 下载表情".into()
+                    }
+                }
+                "video" => {
+                    if many {
+                        if en {
+                            format!("📥 Download Video {seq}")
+                        } else {
+                            format!("📥 下载视频 {seq}")
+                        }
+                    } else if en {
+                        "📥 Download Video".into()
+                    } else {
+                        "📥 下载视频".into()
+                    }
+                }
                 _ => {
                     let short: String = att.file_name.trim().chars().take(24).collect();
                     if !short.is_empty() {
-                        format!("📥 下载文件 {short}")
+                        if en {
+                            format!("📥 Download File {short}")
+                        } else {
+                            format!("📥 下载文件 {short}")
+                        }
                     } else if many {
-                        format!("📥 下载文件 {seq}")
+                        if en {
+                            format!("📥 Download File {seq}")
+                        } else {
+                            format!("📥 下载文件 {seq}")
+                        }
+                    } else if en {
+                        "📥 Download File".into()
                     } else {
                         "📥 下载文件".into()
                     }
@@ -1968,7 +2053,11 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
         for (idx, nr) in rec.nested_records.iter().take(6).enumerate() {
             let short: String = nr.title.chars().take(22).collect();
             buttons.push(vec![bridge_core::OutboxButton {
-                text: format!("📂 展开聊天记录 · {short}"),
+                text: if en {
+                    format!("📂 Expand Chat History · {short}")
+                } else {
+                    format!("📂 展开聊天记录 · {short}")
+                },
                 callback_data: Some(format!("chrn:row:{id}:{idx}")),
                 url: None,
                 copy_text: None,
@@ -2080,10 +2169,17 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
         && let Some(xml) = extract_source_xml(msg.source.as_deref())
         && let Some(card) = bridge_core::parse_friend_card_xml(&xml)
     {
-        let card_html = format!(
-            "推荐给你一位联系人 <b>{}</b>",
-            bridge_core::escape_html(&card.nickname)
-        );
+        let card_html = if en {
+            format!(
+                "Recommended a contact <b>{}</b>",
+                bridge_core::escape_html(&card.nickname)
+            )
+        } else {
+            format!(
+                "推荐给你一位联系人 <b>{}</b>",
+                bridge_core::escape_html(&card.nickname)
+            )
+        };
         let final_html = if identity.is_empty() {
             card_html
         } else {
@@ -2091,7 +2187,12 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
         };
         let buttons = if !card.username.is_empty() && !card.antispam_ticket.is_empty() {
             vec![vec![bridge_core::OutboxButton {
-                text: "➕ 添加好友".into(),
+                text: if en {
+                    "➕ Add Contact"
+                } else {
+                    "➕ 添加好友"
+                }
+                .into(),
                 callback_data: Some(format!("af:row:{id}")),
                 url: None,
                 copy_text: None,
@@ -2111,11 +2212,22 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
         && let Some(rp) = bridge_core::parse_red_packet_xml(&xml)
     {
         let wishing = if rp.wishing.trim().is_empty() {
-            "恭喜发财，大吉大利"
+            if en {
+                "Best Wishes"
+            } else {
+                "恭喜发财，大吉大利"
+            }
         } else {
             rp.wishing.trim()
         };
-        let rp_html = format!("🧧 <b>微信红包</b>\n{}", bridge_core::escape_html(wishing));
+        let rp_html = if en {
+            format!(
+                "🧧 <b>WeChat Red Packet</b>\n{}",
+                bridge_core::escape_html(wishing)
+            )
+        } else {
+            format!("🧧 <b>微信红包</b>\n{}", bridge_core::escape_html(wishing))
+        };
         let final_html = if identity.is_empty() {
             rp_html
         } else {
@@ -2135,7 +2247,12 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
             && (msg.direction != "outgoing" || is_room_wx);
         let buttons = if can_claim {
             vec![vec![bridge_core::OutboxButton {
-                text: "🧧 拆红包".into(),
+                text: if en {
+                    "🧧 Open Red Packet"
+                } else {
+                    "🧧 拆红包"
+                }
+                .into(),
                 callback_data: Some(format!("rp:row:{id}")),
                 url: None,
                 copy_text: None,
@@ -2260,6 +2377,14 @@ pub(super) async fn handle_message_location(
     {
         Ok(receipt) => {
             let ts_sec = Utc::now().timestamp();
+            let en = request_is_en(
+                &headers,
+                if bridge_core::is_default_language_en() {
+                    "en-US"
+                } else {
+                    "zh-CN"
+                },
+            );
             let self_name = state
                 .store
                 .get_contact(&session.wxid)
@@ -2268,9 +2393,13 @@ pub(super) async fn handle_message_location(
                 .flatten()
                 .map(|c| c.display_name().to_string())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "我".to_string());
+                .unwrap_or_else(|| if en { "Me" } else { "我" }.to_string());
             let loc_body = if effective_address != effective_title {
-                format!("📍 {effective_title}（{effective_address}）")
+                if en {
+                    format!("📍 {effective_title} ({effective_address})")
+                } else {
+                    format!("📍 {effective_title}（{effective_address}）")
+                }
             } else {
                 format!("📍 {effective_title}")
             };
@@ -2317,29 +2446,33 @@ pub(super) async fn handle_message_location(
 }
 
 fn localized_msg_type_label(msg_type: Option<&str>) -> &'static str {
+    localized_msg_type_label_lang(msg_type, bridge_core::is_default_language_en())
+}
+
+fn localized_msg_type_label_lang(msg_type: Option<&str>, en: bool) -> &'static str {
     match msg_type
         .map(str::trim)
         .unwrap_or("")
         .to_ascii_lowercase()
         .as_str()
     {
-        "image" => "图片",
-        "video" => "视频",
-        "voice" => "语音",
-        "audio" => "音频",
-        "emoji" | "sticker" => "表情",
-        "file" => "文件",
-        "link" | "official_account" | "article" => "链接",
-        "miniapp" | "mini_app" => "小程序",
-        "quote" => "引用消息",
-        "chat_histroy" | "chat_history" => "聊天记录",
-        "contact" => "名片",
-        "location" => "位置",
-        "red_packet" => "红包",
-        "transfer" => "转账",
-        "video_channel" | "video_account" => "视频号",
-        "solitaire" => "接龙",
-        _ => "消息",
+        "image" => if en { "Image" } else { "图片" },
+        "video" => if en { "Video" } else { "视频" },
+        "voice" => if en { "Voice" } else { "语音" },
+        "audio" => if en { "Audio" } else { "音频" },
+        "emoji" | "sticker" => if en { "Sticker" } else { "表情" },
+        "file" => if en { "File" } else { "文件" },
+        "link" | "official_account" | "article" => if en { "Link" } else { "链接" },
+        "miniapp" | "mini_app" => if en { "Mini Program" } else { "小程序" },
+        "quote" => if en { "Quoted Message" } else { "引用消息" },
+        "chat_histroy" | "chat_history" => if en { "Chat History" } else { "聊天记录" },
+        "contact" => if en { "Contact Card" } else { "名片" },
+        "location" => if en { "Location" } else { "位置" },
+        "red_packet" => if en { "Red Packet" } else { "红包" },
+        "transfer" => if en { "Transfer" } else { "转账" },
+        "video_channel" | "video_account" => if en { "Channels" } else { "视频号" },
+        "solitaire" => if en { "Group Note" } else { "接龙" },
+        _ => if en { "Message" } else { "消息" },
     }
 }
 
@@ -2356,16 +2489,19 @@ fn is_media_placeholder_body(body: &str, msg_type: Option<&str>, file_name: Opti
             | "[video]"
             | "[视频]"
             | "[voice]"
+            | "[voice message]"
             | "[语音]"
             | "[语音消息]"
             | "[audio]"
             | "[音频]"
             | "[emoji]"
             | "[sticker]"
+            | "[animated sticker]"
             | "[表情]"
             | "[动画表情]"
             | "[file]"
             | "[文件]"
+            | "[message]"
             | "[消息]"
     ) {
         return true;

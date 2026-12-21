@@ -302,14 +302,23 @@ fn collapse_whitespace(s: &str) -> String {
 }
 
 pub(crate) fn extract_wechat_article_content(html: &str) -> Result<ParsedWechatArticle> {
+    let en = bridge_core::is_default_language_en();
     if html.contains("环境异常") && !html.contains("js_content") {
-        bail!("微信触发安全验证，暂无法直接抓取");
+        bail!(bridge_core::i18n_text(
+            en,
+            "微信触发安全验证，暂无法直接抓取",
+            "WeChat triggered security verification; unable to fetch directly",
+        ));
     }
     if html.contains("该内容已被发布者删除")
         || html.contains("此内容因违规无法查看")
         || html.contains("此内容已被发布者删除")
     {
-        bail!("文章已被删除或无法公开访问");
+        bail!(bridge_core::i18n_text(
+            en,
+            "文章已被删除或无法公开访问",
+            "Article has been deleted or is not publicly accessible",
+        ));
     }
 
     let title = extract_js_var(html, &["var msg_title =", "msg_title ="])
@@ -330,7 +339,11 @@ pub(crate) fn extract_wechat_article_content(html: &str) -> Result<ParsedWechatA
         .unwrap_or_default();
 
     let Some(content_html) = extract_js_content_inner(html) else {
-        bail!("未找到文章正文内容");
+        bail!(bridge_core::i18n_text(
+            en,
+            "未找到文章正文内容",
+            "Article body content not found",
+        ));
     };
 
     let mut nodes: Vec<serde_json::Value> = Vec::new();
@@ -513,7 +526,11 @@ pub(crate) fn extract_wechat_article_content(html: &str) -> Result<ParsedWechatA
     );
 
     if nodes.is_empty() {
-        bail!("未能提取出文章正文或图片");
+        bail!(bridge_core::i18n_text(
+            en,
+            "未能提取出文章正文或图片",
+            "Could not extract article text or images",
+        ));
     }
 
     Ok(ParsedWechatArticle {
@@ -550,7 +567,15 @@ impl Bridge {
     }
 
     async fn fetch_wechat_article_html(&self, raw_url: &str) -> Result<String> {
-        ensure!(is_wechat_article_url(raw_url), "仅支持微信公众号文章链接");
+        let en = bridge_core::is_default_language_en();
+        ensure!(
+            is_wechat_article_url(raw_url),
+            bridge_core::i18n_text(
+                en,
+                "仅支持微信公众号文章链接",
+                "Only WeChat Official Account article links are supported",
+            )
+        );
         let mut current = reqwest::Url::parse(raw_url.trim())?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -574,31 +599,47 @@ impl Bridge {
                     .headers()
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
-                    .context("重定向地址无效")?;
+                    .context(bridge_core::i18n_text(
+                        en,
+                        "重定向地址无效",
+                        "Invalid redirect location",
+                    ))?;
                 current = current.join(loc)?;
                 ensure!(
                     is_allowed_wechat_article_redirect(&current),
-                    "重定向目标域名受限"
+                    bridge_core::i18n_text(
+                        en,
+                        "重定向目标域名受限",
+                        "Redirect target domain is restricted",
+                    )
                 );
                 continue;
             }
             resp_opt = Some(r);
             break;
         }
-        let mut resp = resp_opt.context("文章页面重定向过多")?;
+        let mut resp = resp_opt.context(bridge_core::i18n_text(
+            en,
+            "文章页面重定向过多",
+            "Too many redirects while fetching article",
+        ))?;
         ensure!(
             resp.status().is_success(),
-            "抓取文章失败 (HTTP {})",
+            "{} (HTTP {})",
+            bridge_core::i18n_text(en, "抓取文章失败", "Failed to fetch article"),
             resp.status()
         );
         if let Some(len) = resp.content_length() {
-            ensure!(len <= MAX_ARTICLE_HTML_BYTES as u64, "文章页面过大");
+            ensure!(
+                len <= MAX_ARTICLE_HTML_BYTES as u64,
+                bridge_core::i18n_text(en, "文章页面过大", "Article page is too large")
+            );
         }
         let mut raw = Vec::new();
         while let Some(chunk) = resp.chunk().await? {
             ensure!(
                 raw.len().saturating_add(chunk.len()) <= MAX_ARTICLE_HTML_BYTES,
-                "文章页面过大"
+                bridge_core::i18n_text(en, "文章页面过大", "Article page is too large")
             );
             raw.extend_from_slice(&chunk);
         }
@@ -627,16 +668,25 @@ impl Bridge {
             .error_for_status()?
             .json()
             .await?;
+        let en = bridge_core::is_default_language_en();
         ensure!(
             resp.get("ok").and_then(|v| v.as_bool()) == Some(true),
-            "Telegraph createAccount 失败"
+            bridge_core::i18n_text(
+                en,
+                "Telegraph createAccount 失败",
+                "Telegraph createAccount failed",
+            )
         );
         let token = resp
             .pointer("/result/access_token")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .context("Telegraph 未返回 access_token")?
+            .context(bridge_core::i18n_text(
+                en,
+                "Telegraph 未返回 access_token",
+                "Telegraph did not return an access_token",
+            ))?
             .to_string();
         let _ = self.store.set_kv(TELEGRAPH_ACCOUNT_KV_KEY, &token).await;
         Ok(token)
@@ -678,7 +728,11 @@ impl Bridge {
             .map(str::trim)
             .filter(|s| s.starts_with("https://telegra.ph/"))
             .map(String::from)
-            .context("Telegraph 未返回有效链接")
+            .context(bridge_core::i18n_text(
+                bridge_core::is_default_language_en(),
+                "Telegraph 未返回有效链接",
+                "Telegraph did not return a valid URL",
+            ))
     }
 
     /// Resolves a cached or freshly published Telegraph Instant View page for a WeChat article.
@@ -687,8 +741,16 @@ impl Bridge {
         article: &OfficialArticleItem,
         fallback_author: &str,
     ) -> Result<PublishedTelegraphPage> {
+        let en = bridge_core::is_default_language_en();
         let source_url = article.url.trim();
-        ensure!(is_wechat_article_url(source_url), "仅支持微信公众号文章链接");
+        ensure!(
+            is_wechat_article_url(source_url),
+            bridge_core::i18n_text(
+                en,
+                "仅支持微信公众号文章链接",
+                "Only WeChat Official Account article links are supported",
+            )
+        );
 
         let kv_key = cache_key_for_url(source_url);
         if let Ok(Some(cached)) = self.store.get_kv(&kv_key).await
@@ -705,14 +767,14 @@ impl Bridge {
         } else if !article.title.trim().is_empty() {
             article.title.trim().to_string()
         } else {
-            "微信公众号文章".to_string()
+            bridge_core::i18n_text(en, "微信公众号文章", "WeChat Article").to_string()
         };
         let author_raw = if !parsed.author.is_empty() {
             parsed.author
         } else if !fallback_author.trim().is_empty() {
             fallback_author.trim().to_string()
         } else {
-            "微信公众号".to_string()
+            bridge_core::i18n_text(en, "微信公众号", "WeChat Official Account").to_string()
         };
         let title: String = title_raw.chars().take(250).collect();
         let author: String = author_raw.chars().take(120).collect();
@@ -749,18 +811,27 @@ impl Bridge {
         if parsed.truncated {
             content.push(serde_json::json!({
                 "tag": "p",
-                "children": ["（文章篇幅较长，已截断显示，请点击下方链接阅读完整微信原文）"]
+                "children": [bridge_core::i18n_text(
+                    en,
+                    "（文章篇幅较长，已截断显示，请点击下方链接阅读完整微信原文）",
+                    "(Article is too long and has been truncated; click the link below to read the full original post on WeChat)",
+                )]
             }));
         }
         content.push(serde_json::json!({ "tag": "hr" }));
+        let source_prefix = if en {
+            format!("Source: {author} · ")
+        } else {
+            format!("来源：{author} · ")
+        };
         content.push(serde_json::json!({
             "tag": "p",
             "children": [
-                format!("来源：{author} · "),
+                source_prefix,
                 {
                     "tag": "a",
                     "attrs": { "href": source_url },
-                    "children": ["查看微信原文"]
+                    "children": [bridge_core::i18n_text(en, "查看微信原文", "View Original on WeChat")]
                 }
             ]
         }));

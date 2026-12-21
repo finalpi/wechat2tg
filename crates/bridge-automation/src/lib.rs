@@ -7,8 +7,22 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
+
+static DEFAULT_LANGUAGE_EN: AtomicBool = AtomicBool::new(false);
+
+/// Updates the process-wide fallback language flag (`true` for `en*`, `false` for `zh*`)
+/// used by automation dry-run and execution logs.
+pub fn set_default_language_en(en: bool) {
+    DEFAULT_LANGUAGE_EN.store(en, Ordering::Relaxed);
+}
+
+/// Returns whether automation logs default to English.
+#[inline]
+pub fn is_default_language_en() -> bool {
+    DEFAULT_LANGUAGE_EN.load(Ordering::Relaxed)
+}
 
 const FORBIDDEN_STATE_KEYS: &[&str] = &["__proto__", "constructor", "prototype"];
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
@@ -1543,6 +1557,7 @@ impl AutomationEngine {
             })
             .unwrap_or_default();
 
+        let en = is_default_language_en();
         if event.is_self {
             return Ok(json!({
                 "ok": true,
@@ -1550,7 +1565,11 @@ impl AutomationEngine {
                 "dryRun": true,
                 "matched": false,
                 "actions": [],
-                "logs": ["事件来自自身（self=true），规则不会触发。"],
+                "logs": [if en {
+                    "Event is from self (self=true); rule will not trigger."
+                } else {
+                    "事件来自自身（self=true），规则不会触发。"
+                }],
             }));
         }
         let effective_trigger = if trigger == "keyword" {
@@ -1565,7 +1584,11 @@ impl AutomationEngine {
                 "dryRun": true,
                 "matched": false,
                 "actions": [],
-                "logs": [format!("触发类型不匹配：规则要求 {trigger}，测试事件为 {}。", event.event_type)],
+                "logs": [if en {
+                    format!("Trigger mismatch: rule requires {trigger}, test event is {}.", event.event_type)
+                } else {
+                    format!("触发类型不匹配：规则要求 {trigger}，测试事件为 {}。", event.event_type)
+                }],
             }));
         }
         if !keyword.is_empty()
@@ -1581,7 +1604,11 @@ impl AutomationEngine {
                 "dryRun": true,
                 "matched": false,
                 "actions": [],
-                "logs": [format!("消息或接龙标题未包含筛选关键词「{keyword}」。")],
+                "logs": [if en {
+                    format!("Message or solitaire title does not contain filter keyword \"{keyword}\".")
+                } else {
+                    format!("消息或接龙标题未包含筛选关键词「{keyword}」。")
+                }],
             }));
         }
         if !senders.is_empty() && !senders.iter().any(|s| s == &event.sender.id) {
@@ -1591,7 +1618,11 @@ impl AutomationEngine {
                 "dryRun": true,
                 "matched": false,
                 "actions": [],
-                "logs": ["发送者不在指定发送者白名单中。"],
+                "logs": [if en {
+                    "Sender is not in the configured sender whitelist."
+                } else {
+                    "发送者不在指定发送者白名单中。"
+                }],
             }));
         }
 
@@ -1612,7 +1643,11 @@ impl AutomationEngine {
                 "dryRun": true,
                 "matched": false,
                 "actions": [],
-                "logs": ["测试事件不在规则配置的监听范围内。"],
+                "logs": [if en {
+                    "Test event is outside the rule's configured scopes."
+                } else {
+                    "测试事件不在规则配置的监听范围内。"
+                }],
             }));
         }
 
@@ -2201,9 +2236,14 @@ impl AutomationEngine {
                 let join_key = match action {
                     PlannedAction::SolitaireJoin { solitaire_id, .. } => {
                         if event.solitaire.as_ref().and_then(|s| s.joined) == Some(true) {
-                            record
-                                .logs
-                                .push("当前账号已在该接龙名单中，已跳过。".into());
+                            record.logs.push(
+                                if is_default_language_en() {
+                                    "Current account is already in this solitaire list; skipped."
+                                } else {
+                                    "当前账号已在该接龙名单中，已跳过。"
+                                }
+                                .into(),
+                            );
                             continue;
                         }
                         let sid = event
@@ -2242,7 +2282,12 @@ impl AutomationEngine {
                     if let Some(ref jk) = join_key {
                         if guard.claims.contains_key(jk) {
                             record.logs.push(
-                                "该账号/群/轮次已有参加尝试，已跳过；不确定结果需人工确认。".into(),
+                                if is_default_language_en() {
+                                    "A join attempt already exists for this account/group/round; skipped. Verify uncertain outcomes manually."
+                                } else {
+                                    "该账号/群/轮次已有参加尝试，已跳过；不确定结果需人工确认。"
+                                }
+                                .into(),
                             );
                             continue;
                         }
@@ -2305,9 +2350,14 @@ impl AutomationEngine {
                 final_state_to_save = Some(plan.state);
             }
         } else if rule_snapshot.mode == "preview" {
-            record
-                .logs
-                .push("模拟模式：动作与状态均未写入真实账号。".into());
+            record.logs.push(
+                if is_default_language_en() {
+                    "Preview mode: actions and state were not written to the real account."
+                } else {
+                    "模拟模式：动作与状态均未写入真实账号。"
+                }
+                .into(),
+            );
         }
 
         let res = make_result(&record, plan.response);
@@ -2337,9 +2387,14 @@ impl AutomationEngine {
                     r.failures += 1;
                     if r.failures >= 3 || record.status == "unknown" {
                         r.enabled = false;
-                        record
-                            .logs
-                            .push("规则已自动暂停，请检查后手动启用。".into());
+                        record.logs.push(
+                            if is_default_language_en() {
+                                "Rule auto-paused; please inspect and re-enable manually."
+                            } else {
+                                "规则已自动暂停，请检查后手动启用。"
+                            }
+                            .into(),
+                        );
                     }
                 } else {
                     r.failures = 0;

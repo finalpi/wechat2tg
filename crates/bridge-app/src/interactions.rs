@@ -950,50 +950,95 @@ pub fn render_settings_card(cfg: &BotRuntimeConfig) -> (String, String, InlineKe
 }
 
 pub fn apply_settings_toggle(cfg: &mut BotRuntimeConfig, key: &str) -> Option<&'static str> {
+    let en = cfg.language.starts_with("en");
     match key {
         "receivePublicAccount" | "receive_public_account" => {
             cfg.receive_public_account = !cfg.receive_public_account;
-            Some("接收公众号消息")
+            Some(if en {
+                "Receive official account messages"
+            } else {
+                "接收公众号消息"
+            })
         }
         "onlyReceiveOfficialNotify" | "only_receive_official_notify" => {
             cfg.only_receive_official_notify = !cfg.only_receive_official_notify;
-            Some("公众号仅接收通知消息")
+            Some(if en {
+                "Official accounts: notifications only"
+            } else {
+                "公众号仅接收通知消息"
+            })
         }
         "emojiPicture" | "emoji_picture" => {
             cfg.emoji_picture = !cfg.emoji_picture;
-            Some("微信emoji以图片链接显示")
+            Some(if en {
+                "Show WeChat emoji as image links"
+            } else {
+                "微信emoji以图片链接显示"
+            })
         }
         "selfMessage" | "self_message" => {
             cfg.self_message = !cfg.self_message;
-            Some("转发自己在微信发送的消息")
+            Some(if en {
+                "Forward your own WeChat messages"
+            } else {
+                "转发自己在微信发送的消息"
+            })
         }
         "syncWechat" | "sync_wechat" => {
             cfg.sync_wechat = !cfg.sync_wechat;
-            Some("启动时同步群组信息")
+            Some(if en {
+                "Sync group info on startup"
+            } else {
+                "启动时同步群组信息"
+            })
         }
         "deleteAvatarNotices" | "delete_avatar_notices" => {
             cfg.delete_avatar_notices = !cfg.delete_avatar_notices;
-            Some("自动删除联系人头像更换通知")
+            Some(if en {
+                "Auto-delete avatar change notices"
+            } else {
+                "自动删除联系人头像更换通知"
+            })
         }
         "deleteTitleNotices" | "delete_title_notices" => {
             cfg.delete_title_notices = !cfg.delete_title_notices;
-            Some("自动删除名称更改通知")
+            Some(if en {
+                "Auto-delete name change notices"
+            } else {
+                "自动删除名称更改通知"
+            })
         }
         "autoTranscript" | "auto_transcript" => {
             cfg.auto_transcript = !cfg.auto_transcript;
-            Some("语音转文字")
+            Some(if en {
+                "Voice to text"
+            } else {
+                "语音转文字"
+            })
         }
         "botUiEmoji" | "bot_ui_emoji" => {
             cfg.bot_ui_emoji = !cfg.bot_ui_emoji;
-            Some("Bot 界面展示 Emoji")
+            Some(if en {
+                "Show Bot UI Emoji"
+            } else {
+                "Bot 界面展示 Emoji"
+            })
         }
         "collapseConsecutiveSender" | "collapse_consecutive_sender" => {
             cfg.collapse_consecutive_sender = !cfg.collapse_consecutive_sender;
-            Some("折叠连续发言人名称")
+            Some(if en {
+                "Collapse consecutive sender names"
+            } else {
+                "折叠连续发言人名称"
+            })
         }
         "autoArchive" | "auto_archive" => {
             cfg.auto_archive = !cfg.auto_archive;
-            Some("7 天无消息自动归档")
+            Some(if en {
+                "Auto-archive after 7 days inactive"
+            } else {
+                "7 天无消息自动归档"
+            })
         }
         _ => None,
     }
@@ -1033,8 +1078,9 @@ pub fn render_receive_status_card(
         "是否接收该群组消息"
     };
     let status_label = if en { "Current" } else { "当前状态" };
+    let sep = if en { ": " } else { "：" };
     let html = format!(
-        "<b>{}</b>\n{status_label}：<b>{}</b>",
+        "<b>{}</b>\n{status_label}{sep}<b>{}</b>",
         escape_html(title),
         escape_html(status)
     );
@@ -1089,8 +1135,9 @@ pub fn render_forward_status_card(
         "是否转发群组内其他人的消息"
     };
     let status_label = if en { "Current" } else { "当前状态" };
+    let sep = if en { ": " } else { "：" };
     let html = format!(
-        "<b>{}</b>\n{status_label}：<b>{}</b>",
+        "<b>{}</b>\n{status_label}{sep}<b>{}</b>",
         escape_html(title),
         escape_html(status)
     );

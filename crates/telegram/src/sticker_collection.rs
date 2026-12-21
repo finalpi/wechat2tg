@@ -52,7 +52,12 @@ impl TelegramClient {
             )
             .await
         } else {
-            self.post_json("createNewStickerSet",&json!({"user_id":owner,"name":name,"title":format!("微信收藏 {index:02}"),"stickers":[sticker],"sticker_type":"regular"})).await
+            let pack_title = if crate::is_default_language_en() {
+                format!("WeChat Stickers {index:02}")
+            } else {
+                format!("微信收藏 {index:02}")
+            };
+            self.post_json("createNewStickerSet",&json!({"user_id":owner,"name":name,"title":pack_title,"stickers":[sticker],"sticker_type":"regular"})).await
         }
     }
 }

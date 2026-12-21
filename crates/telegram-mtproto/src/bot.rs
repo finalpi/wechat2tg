@@ -387,7 +387,11 @@ impl BotMtprotoClient {
                 }
                 Err(_) => {
                     warn!(attempt = attempt + 1, chat_id, message_id, "MTProto document metadata fetch timed out; reconnecting");
-                    last_meta_err = Some(anyhow!("MTProto 获取 Telegram 文件信息超时"));
+                    last_meta_err = Some(anyhow!(if crate::is_default_language_en() {
+                        "Timed out fetching Telegram file metadata via MTProto"
+                    } else {
+                        "MTProto 获取 Telegram 文件信息超时"
+                    }));
                 }
             }
             self.disconnect_all_dcs();
@@ -505,6 +509,9 @@ impl BotMtprotoClient {
                     Err(_) => {
                         retry_count += 1;
                         if retry_count > MAX_CHUNK_RETRIES {
+                            if crate::is_default_language_en() {
+                                bail!("Timed out downloading from Telegram (offset={offset}, DC={dc}). Please try again later");
+                            }
                             bail!("从 Telegram 下载超时（offset={offset}, DC={dc}），请稍后重试");
                         }
                         warn!(chat_id, message_id, dc, offset, retry_count, "MTProto download chunk timed out; disconnecting stale DC");

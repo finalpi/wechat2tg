@@ -1019,7 +1019,12 @@ impl Bridge {
 
     pub(crate) async fn conversation_meta(&self, wxid: &str, is_room: bool) -> (String, String) {
         if !is_room && wxid == "app" {
-            return ("服务通知".to_string(), String::new());
+            let label = if self.is_en().await {
+                "Service Notifications"
+            } else {
+                "服务通知"
+            };
+            return (label.to_string(), String::new());
         }
         if is_room {
             match self.store.get_room(wxid).await.ok().flatten() {
@@ -1060,7 +1065,7 @@ impl Bridge {
             {
                 return s.nickname;
             }
-            return "我".into();
+            return if self.is_en().await { "Me" } else { "我" }.into();
         }
         if msg.is_room {
             if let Ok(Some(m)) = self
@@ -1253,7 +1258,7 @@ impl Bridge {
             return String::new();
         }
         if uid == self_wxid {
-            return "我".into();
+            return if self.is_en().await { "Me" } else { "我" }.into();
         }
         if let Ok(Some(c)) = self.store.get_contact(uid).await
             && !c.remark.trim().is_empty()

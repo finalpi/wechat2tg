@@ -170,45 +170,63 @@ impl Alerts {
         if ok {
             counter.store(0, Ordering::Relaxed);
         } else if counter.fetch_add(1, Ordering::Relaxed) == self.threshold - 1 {
-            self.publish(
-                title,
-                &format!(
+            let body = if bridge_core::is_default_language_en() {
+                format!(
+                    "{} consecutive delivery failures. Please check the connection and message status. If the outcome is uncertain, verify with the recipient before resending.",
+                    self.threshold
+                )
+            } else {
+                format!(
                     "连续 {} 次发送失败，请检查连接和消息状态。结果不确定时，请先核对收件方再补发。",
                     self.threshold
-                ),
-                "error",
-            );
+                )
+            };
+            self.publish(title, &body, "error");
         }
     }
 
     fn delivery_failure(&self, counter: &AtomicU32, attempts: u32, title: &str) {
         let prev = counter.fetch_add(1, Ordering::Relaxed);
+        let en = bridge_core::is_default_language_en();
         if attempts == self.threshold {
-            self.publish(
-                title,
-                &format!(
+            let body = if en {
+                format!(
+                    "A single message has failed {} times in a row. Please check the connection and message status. If the outcome is uncertain, verify with the recipient before resending.",
+                    self.threshold
+                )
+            } else {
+                format!(
                     "单条消息已连续 {} 次发送失败，请检查连接和消息状态。结果不确定时，请先核对收件方再补发。",
                     self.threshold
-                ),
-                "error",
-            );
+                )
+            };
+            self.publish(title, &body, "error");
         } else if prev == self.threshold - 1 {
-            self.publish(
-                title,
-                &format!(
+            let body = if en {
+                format!(
+                    "{} consecutive delivery failures. Please check the connection and message status. If the outcome is uncertain, verify with the recipient before resending.",
+                    self.threshold
+                )
+            } else {
+                format!(
                     "连续 {} 次发送失败，请检查连接和消息状态。结果不确定时，请先核对收件方再补发。",
                     self.threshold
-                ),
-                "error",
-            );
+                )
+            };
+            self.publish(title, &body, "error");
         }
     }
 
     fn online(&self, online: bool) {
         if !self.offline.swap(!online, Ordering::Relaxed) && !online {
+            let en = bridge_core::is_default_language_en();
             self.publish(
-                "微信已离线",
-                "请检查微信登录状态，必要时在机器人私聊中重新登录。",
+                bridge_core::i18n_text(en, "微信已离线", "WeChat Offline"),
+                bridge_core::i18n_text(
+                    en,
+                    "请检查微信登录状态，必要时在机器人私聊中重新登录。",
+                    "Please check your WeChat login status and log in again in the bot DM if needed.",
+                ),
                 "error",
             );
         }
@@ -217,17 +235,41 @@ impl Alerts {
 
 pub(crate) fn telegram_delivery(ok: bool) {
     if let Some(Some(alerts)) = ALERTS.get() {
-        alerts.delivery(&alerts.telegram_failures, ok, "Telegram 转发尚未完成");
+        alerts.delivery(
+            &alerts.telegram_failures,
+            ok,
+            bridge_core::i18n_text(
+                bridge_core::is_default_language_en(),
+                "Telegram 转发尚未完成",
+                "Telegram Forwarding Incomplete",
+            ),
+        );
     }
 }
 pub(crate) fn telegram_delivery_failure(attempts: u32) {
     if let Some(Some(alerts)) = ALERTS.get() {
-        alerts.delivery_failure(&alerts.telegram_failures, attempts, "Telegram 转发尚未完成");
+        alerts.delivery_failure(
+            &alerts.telegram_failures,
+            attempts,
+            bridge_core::i18n_text(
+                bridge_core::is_default_language_en(),
+                "Telegram 转发尚未完成",
+                "Telegram Forwarding Incomplete",
+            ),
+        );
     }
 }
 pub(crate) fn wechat_delivery(ok: bool) {
     if let Some(Some(alerts)) = ALERTS.get() {
-        alerts.delivery(&alerts.wechat_failures, ok, "微信发送尚未完成");
+        alerts.delivery(
+            &alerts.wechat_failures,
+            ok,
+            bridge_core::i18n_text(
+                bridge_core::is_default_language_en(),
+                "微信发送尚未完成",
+                "WeChat Delivery Incomplete",
+            ),
+        );
     }
 }
 pub(crate) fn wechat_online(online: bool) {

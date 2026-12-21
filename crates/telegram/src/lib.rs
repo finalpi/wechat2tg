@@ -11,3 +11,15 @@ pub use client::{
     is_not_modified_err, is_rich_rejected_err, is_uneditable_err,
 };
 pub use types::*;
+
+static DEFAULT_LANGUAGE_EN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_default_language_en(en: bool) {
+    DEFAULT_LANGUAGE_EN.store(en, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_default_language_en() -> bool {
+    DEFAULT_LANGUAGE_EN.load(std::sync::atomic::Ordering::Relaxed)
+}

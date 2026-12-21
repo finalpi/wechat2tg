@@ -356,13 +356,14 @@ struct RecordHeader {
 }
 
 fn build_record_header(record: &ChatRecord, hide_participants: bool) -> RecordHeader {
+    let en = crate::is_default_language_en();
     let raw_title = record.title.as_deref().unwrap_or("").trim();
     let escaped_raw = escape_html(raw_title);
     // Exact parity with `origin/v6:src/util/handleMsg.ts:105-108`
     let title = if !raw_title.is_empty() {
         escaped_raw
     } else {
-        "聊天记录".to_string()
+        crate::i18n_text(en, "聊天记录", "Chat History").to_string()
     };
     let rich_title = title.clone();
     let compat_title = title;
@@ -377,7 +378,11 @@ fn build_record_header(record: &ChatRecord, hide_participants: bool) -> RecordHe
         .collect();
     let multi_days = days.len() > 1;
     let title_date = if multi_days {
-        format!("{} ～ {}", days[0], days[days.len() - 1])
+        if en {
+            format!("{} – {}", days[0], days[days.len() - 1])
+        } else {
+            format!("{} ～ {}", days[0], days[days.len() - 1])
+        }
     } else if let Some(day) = days.first() {
         let day_unix = record
             .entries
@@ -402,8 +407,15 @@ fn build_record_header(record: &ChatRecord, hide_participants: bool) -> RecordHe
     }
 
     let participants = if speaker_names.len() > 1 {
+        let sep = if en { ", " } else { "、" };
         if speaker_names.len() <= 4 {
-            speaker_names.join("、")
+            speaker_names.join(sep)
+        } else if en {
+            format!(
+                "{} and {} others",
+                speaker_names[..3].join(", "),
+                speaker_names.len() - 3
+            )
         } else {
             format!(
                 "{} 等 {} 人",
@@ -419,7 +431,15 @@ fn build_record_header(record: &ChatRecord, hide_participants: bool) -> RecordHe
     if !title_date.is_empty() {
         meta_parts.push(title_date);
     }
-    meta_parts.push(format!("共 {} 条", record.entries.len()));
+    meta_parts.push(if en {
+        if record.entries.len() == 1 {
+            "1 message".to_string()
+        } else {
+            format!("{} messages", record.entries.len())
+        }
+    } else {
+        format!("共 {} 条", record.entries.len())
+    });
     if !participants.is_empty() {
         meta_parts.push(participants);
     }
@@ -715,17 +735,28 @@ fn render_record_rich_html_inner(
 
     flush_lines(&mut pending_lines, &mut body_blocks);
     flush_photos(&mut pending_photos, &mut body_blocks);
+    let en = crate::is_default_language_en();
     if truncated_rest > 0 {
-        body_blocks.push(format!(
-            "<footer>… 其余 {truncated_rest} 条已省略</footer>"
-        ));
+        body_blocks.push(if en {
+            if truncated_rest == 1 {
+                "<footer>… 1 more message omitted</footer>".to_string()
+            } else {
+                format!("<footer>… {truncated_rest} more messages omitted</footer>")
+            }
+        } else {
+            format!("<footer>… 其余 {truncated_rest} 条已省略</footer>")
+        });
     }
 
     let total_chars: usize = record.entries.iter().map(|e| e.body_html.len()).sum();
     if record.entries.len() > COLLAPSE_ROW_THRESHOLD || total_chars > COLLAPSE_CHAR_THRESHOLD {
+        let summary = if en {
+            format!("Show all {} messages", record.entries.len())
+        } else {
+            format!("展开全部 {} 条消息", record.entries.len())
+        };
         blocks.push(format!(
-            "<details><summary>展开全部 {} 条消息</summary>\n{}\n</details>",
-            record.entries.len(),
+            "<details><summary>{summary}</summary>\n{}\n</details>",
             body_blocks.join("\n")
         ));
     } else {
@@ -755,8 +786,9 @@ pub fn render_record_compat_html_with_display(
     let standard = display_tpl.is_none() || display_tpl == Some("#[identity]#[br]#[body]");
     let header = build_record_header(record, body_only);
     if record.entries.is_empty() {
+        let empty_label = crate::i18n_text(crate::is_default_language_en(), "共 0 条", "0 messages");
         return format!(
-            "<blockquote expandable><b>{}</b>\n<i>共 0 条</i></blockquote>",
+            "<blockquote expandable><b>{}</b>\n<i>{empty_label}</i></blockquote>",
             header.compat_title
         );
     }
@@ -958,8 +990,9 @@ pub fn build_rich_status_card_html(
         blocks.push(format!("<footer>{}</footer>", escape_html(sub)));
     }
     blocks.push("<hr/>".to_string());
+    let sep = crate::i18n_text(crate::is_default_language_en(), "：", ": ");
     blocks.push(format!(
-        "<p>{}：<b>{}</b></p>",
+        "<p>{}{sep}<b>{}</b></p>",
         escape_html(status_label),
         escape_html(status_value)
     ));

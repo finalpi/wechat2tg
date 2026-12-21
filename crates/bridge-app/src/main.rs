@@ -134,7 +134,11 @@ impl TelegramBridgePort for AttachedTelegramPort {
 
     async fn probe_custom_emoji(&self) -> Result<bool> {
         if !self.runtime.read().await.bot_connected {
-            anyhow::bail!("Telegram Bot 尚未连接");
+            anyhow::bail!(if bridge_core::is_default_language_en() {
+                "Telegram Bot is not connected yet"
+            } else {
+                "Telegram Bot 尚未连接"
+            });
         }
         let owner = self
             .mini_app_owner_id()
@@ -254,6 +258,11 @@ impl TelegramBridgePort for AttachedTelegramPort {
     }
 
     async fn on_bot_config_updated(&self, cfg: &bridge_core::BotRuntimeConfig) {
+        let lang_en = cfg.language.starts_with("en");
+        bridge_core::set_default_language_en(lang_en);
+        bridge_automation::set_default_language_en(lang_en);
+        telegram::set_default_language_en(lang_en);
+        telegram_mtproto::set_default_language_en(lang_en);
         telegram::set_bot_ui_emoji_enabled(cfg.bot_ui_emoji);
         let (enabled_now, lang_changed) = {
             let mut guard = self.runtime_cfg.write().await;
@@ -313,41 +322,76 @@ impl TelegramBridgePort for AttachedTelegramPort {
     }
 
     async fn request_tg_login_code(&self, phone: &str) -> Result<TelegramAuthStatus> {
+        let en = bridge_core::is_default_language_en();
         let user = self
             .runtime
             .read()
             .await
             .user_mtproto
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("Telegram 个人号客户端尚未就绪（请先配置 API_ID / API_HASH 并确保 Telegram 网络连通）"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(if en {
+                    "Telegram user account client is not ready yet (configure API_ID / API_HASH and verify Telegram network connectivity)"
+                } else {
+                    "Telegram 个人号客户端尚未就绪（请先配置 API_ID / API_HASH 并确保 Telegram 网络连通）"
+                })
+            })?;
         if user.is_authorized().await {
             return Ok(self.telegram_auth_status().await);
         }
         user.request_login_code(phone).await?;
         let mut st = self.telegram_auth_status().await;
-        st.message = Some("验证码已发送到你的 Telegram 客户端或手机短信，请输入验证码".into());
+        st.message = Some(
+            if en {
+                "Verification code sent to your Telegram app or via SMS. Please enter the code."
+            } else {
+                "验证码已发送到你的 Telegram 客户端或手机短信，请输入验证码"
+            }
+            .into(),
+        );
         Ok(st)
     }
 
     async fn submit_tg_login_code(&self, code: &str) -> Result<TelegramAuthStatus> {
+        let en = bridge_core::is_default_language_en();
         let user = self
             .runtime
             .read()
             .await
             .user_mtproto
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("Telegram 个人号客户端尚未就绪"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(if en {
+                    "Telegram user account client is not ready yet"
+                } else {
+                    "Telegram 个人号客户端尚未就绪"
+                })
+            })?;
         match user.submit_code(code).await? {
             telegram_mtproto::UserAuthStep::SignedIn { user_id, .. } => {
                 self.finalize_tg_user_signin(user_id).await;
                 let mut st = self.telegram_auth_status().await;
-                st.message = Some("Telegram 个人号登录成功".into());
+                st.message = Some(
+                    if en {
+                        "Telegram user account logged in successfully"
+                    } else {
+                        "Telegram 个人号登录成功"
+                    }
+                    .into(),
+                );
                 Ok(st)
             }
             telegram_mtproto::UserAuthStep::PasswordRequired { hint } => {
                 let mut st = self.telegram_auth_status().await;
                 st.password_hint = hint;
-                st.message = Some("该账号开启了两步验证，请输入 2FA 云密码".into());
+                st.message = Some(
+                    if en {
+                        "Two-step verification is enabled on this account. Please enter your 2FA cloud password."
+                    } else {
+                        "该账号开启了两步验证，请输入 2FA 云密码"
+                    }
+                    .into(),
+                );
                 Ok(st)
             }
             telegram_mtproto::UserAuthStep::CodeSent { .. } => {
@@ -357,18 +401,32 @@ impl TelegramBridgePort for AttachedTelegramPort {
     }
 
     async fn submit_tg_2fa_password(&self, password: &str) -> Result<TelegramAuthStatus> {
+        let en = bridge_core::is_default_language_en();
         let user = self
             .runtime
             .read()
             .await
             .user_mtproto
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("Telegram 个人号客户端尚未就绪"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(if en {
+                    "Telegram user account client is not ready yet"
+                } else {
+                    "Telegram 个人号客户端尚未就绪"
+                })
+            })?;
         match user.submit_2fa_password(password).await? {
             telegram_mtproto::UserAuthStep::SignedIn { user_id, .. } => {
                 self.finalize_tg_user_signin(user_id).await;
                 let mut st = self.telegram_auth_status().await;
-                st.message = Some("Telegram 个人号登录成功".into());
+                st.message = Some(
+                    if en {
+                        "Telegram user account logged in successfully"
+                    } else {
+                        "Telegram 个人号登录成功"
+                    }
+                    .into(),
+                );
                 Ok(st)
             }
             _ => Ok(self.telegram_auth_status().await),
@@ -376,22 +434,37 @@ impl TelegramBridgePort for AttachedTelegramPort {
     }
 
     async fn cancel_tg_login(&self) -> Result<TelegramAuthStatus> {
+        let en = bridge_core::is_default_language_en();
         if let Some(user) = self.runtime.read().await.user_mtproto.clone() {
             user.cancel_pending_auth().await;
         }
         let mut st = self.telegram_auth_status().await;
-        st.message = Some("已取消 Telegram 登录".into());
+        st.message = Some(
+            if en {
+                "Telegram login cancelled"
+            } else {
+                "已取消 Telegram 登录"
+            }
+            .into(),
+        );
         Ok(st)
     }
 
     async fn logout_tg_user(&self) -> Result<TelegramAuthStatus> {
+        let en = bridge_core::is_default_language_en();
         let user = self
             .runtime
             .read()
             .await
             .user_mtproto
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("Telegram 个人号未启用"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(if en {
+                    "Telegram user account is not enabled"
+                } else {
+                    "Telegram 个人号未启用"
+                })
+            })?;
         user.sign_out().await?;
         if let Some(wui) = self.webui_state.get() {
             let bridge_opt = self.bridge.read().await.clone();
@@ -403,7 +476,14 @@ impl TelegramBridgePort for AttachedTelegramPort {
             });
         }
         let mut st = self.telegram_auth_status().await;
-        st.message = Some("已退出 Telegram 个人号登录".into());
+        st.message = Some(
+            if en {
+                "Logged out of Telegram user account"
+            } else {
+                "已退出 Telegram 个人号登录"
+            }
+            .into(),
+        );
         Ok(st)
     }
 }
@@ -677,6 +757,13 @@ async fn run_standalone_webui() -> Result<()> {
         let _ = bridge_webui::migrate_legacy_message_templates(store.as_ref()).await;
     }
     let saved = bridge_webui::v6_environment(store.as_ref()).await?;
+    if let Ok(Some(bot_cfg)) = store.get_v6_bot_config().await {
+        let en = bot_cfg.language.starts_with("en");
+        bridge_core::set_default_language_en(en);
+        bridge_automation::set_default_language_en(en);
+        telegram::set_default_language_en(en);
+        telegram_mtproto::set_default_language_en(en);
+    }
     let option = |key: &str| std::env::var(key).ok().filter(|v| !v.trim().is_empty());
     if option("WEBUI_ENABLED").is_some_and(|v| {
         matches!(
@@ -909,6 +996,11 @@ async fn run_bridge() -> Result<()> {
         "TG_ENABLED and WEBUI_ENABLED are both false"
     );
     let previous = store.get_v6_bot_config().await?.unwrap_or_default();
+    let initial_lang_en = previous.language.starts_with("en");
+    bridge_core::set_default_language_en(initial_lang_en);
+    bridge_automation::set_default_language_en(initial_lang_en);
+    telegram::set_default_language_en(initial_lang_en);
+    telegram_mtproto::set_default_language_en(initial_lang_en);
     if cfg.tg_owner_id == 0 {
         cfg.tg_owner_id = previous.chat_id;
     }
@@ -1072,6 +1164,13 @@ async fn run_bridge() -> Result<()> {
     }
 
     initial_bridge.init_runtime_config().await;
+    {
+        let lang_en = shared_runtime_cfg.read().await.language.starts_with("en");
+        bridge_core::set_default_language_en(lang_en);
+        bridge_automation::set_default_language_en(lang_en);
+        telegram::set_default_language_en(lang_en);
+        telegram_mtproto::set_default_language_en(lang_en);
+    }
     initial_bridge.restore_or_prompt_login().await?;
 
     // 1. WeChat receiver (callback server OR polling) — ALWAYS active, independent of Telegram!
@@ -1308,8 +1407,14 @@ async fn run_telegram_runtime(
                     retry_in_secs = backoff_secs,
                     "Telegram Bot API get_me timed out; WebUI, MCP, and WeChat remain active while retrying Telegram"
                 );
-                tg_port_runtime.write().await.bot_error =
-                    Some("Telegram Bot API 连接超时，正在后台重试".into());
+                tg_port_runtime.write().await.bot_error = Some(
+                    if bridge_core::is_default_language_en() {
+                        "Telegram Bot API connection timed out; retrying in background"
+                    } else {
+                        "Telegram Bot API 连接超时，正在后台重试"
+                    }
+                    .into(),
+                );
             }
         }
         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
@@ -1457,7 +1562,7 @@ async fn run_telegram_runtime(
         }
     }
 
-    // Install Telegram Mini App menu button ("控制台") for owner if WEBUI_MINI_APP_URL is configured.
+    // Install Telegram Mini App menu button for owner if WEBUI_MINI_APP_URL is configured.
     if cfg.webui_enabled
         && cfg.tg_owner_id > 0
         && let Some(mini_url) = cfg
@@ -1465,8 +1570,13 @@ async fn run_telegram_runtime(
             .as_deref()
             .and_then(commands::welcome::normalize_mini_app_url)
     {
+        let menu_label = if bridge_core::is_default_language_en() {
+            "Console"
+        } else {
+            "控制台"
+        };
         match tg
-            .set_chat_menu_button_webapp(cfg.tg_owner_id, "控制台", &mini_url)
+            .set_chat_menu_button_webapp(cfg.tg_owner_id, menu_label, &mini_url)
             .await
         {
             Ok(_) => {
@@ -1513,6 +1623,13 @@ async fn run_telegram_runtime(
         rt.user_mtproto = user_mtproto;
     }
     tg_bridge.init_runtime_config().await;
+    {
+        let lang_en = shared_runtime_cfg.read().await.language.starts_with("en");
+        bridge_core::set_default_language_en(lang_en);
+        bridge_automation::set_default_language_en(lang_en);
+        telegram::set_default_language_en(lang_en);
+        telegram_mtproto::set_default_language_en(lang_en);
+    }
     let wx_online = tg_bridge.active_wxid().await.is_some();
     webui_state.publish_event(WebUiEvent::StatusChanged {
         wechat_logged_in: wx_online,

@@ -17,10 +17,19 @@ impl Bridge {
         let xml = bridge_webui::extract_source_xml(row.source.as_deref()).context("missing XML")?;
         let feed = bridge_core::parse_channels_xml(&xml).context("missing XML")?;
         ensure!(!feed.object_id.is_empty(), "missing object");
+        let en = bridge_core::is_default_language_en();
         let wxid = self.active_wxid().await.context("offline")?;
         let _ = self
             .tg
-            .answer_callback_query(&cb.id, Some("正在解析视频号…"), false)
+            .answer_callback_query(
+                &cb.id,
+                Some(bridge_core::i18n_text(
+                    en,
+                    "正在解析视频号…",
+                    "Resolving Channels post…",
+                )),
+                false,
+            )
             .await;
         let is_media_card = msg.photo.is_some()
             || msg.document.is_some()
@@ -234,7 +243,12 @@ impl Bridge {
                 }
             }
         };
-        update_progress("⏳ 正在获取视频号链接…").await;
+        update_progress(bridge_core::i18n_text(
+            en,
+            "⏳ 正在获取视频号链接…",
+            "⏳ Fetching Channels media URL…",
+        ))
+        .await;
         let is_allowed_channels_host = |url: &reqwest::Url| -> bool {
             let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
             matches!(url.scheme(), "https" | "http")
@@ -329,7 +343,10 @@ impl Bridge {
                     }
                 }
             }
-            ensure!(!images.is_empty(), "视频号图片下载失败");
+            ensure!(
+                !images.is_empty(),
+                bridge_core::i18n_text(en, "视频号图片下载失败", "Failed to download Channels image")
+            );
             let opts = SendOptions {
                 topic_id: msg.message_thread_id,
                 reply_to_message_id: Some(msg.message_id),
@@ -677,7 +694,11 @@ impl Bridge {
             Some(0),
             build_transfer_progress_html(
                 card_prefix_opt,
-                "正在下载并解密视频…",
+                bridge_core::i18n_text(
+                    en,
+                    "正在下载并解密视频…",
+                    "Downloading and decrypting video…",
+                ),
                 Some(0),
                 0,
                 None,
@@ -709,7 +730,7 @@ impl Bridge {
                     let pct = calc_percent(written as u64, total_size as u64);
                     let html = build_transfer_progress_html(
                         card_prefix_opt,
-                        "正在下载视频…",
+                        bridge_core::i18n_text(en, "正在下载视频…", "Downloading video…"),
                         Some(pct),
                         written as u64,
                         Some(total_size as u64),
@@ -758,7 +779,7 @@ impl Bridge {
             },
             build_transfer_progress_html(
                 card_prefix_opt,
-                "正在上传到 Telegram…",
+                bridge_core::i18n_text(en, "正在上传到 Telegram…", "Uploading to Telegram…"),
                 if written > 48 * 1024 * 1024 {
                     Some(0)
                 } else {
@@ -999,7 +1020,7 @@ impl Bridge {
                     let pct = calc_percent(done, upload_total);
                     let html = build_transfer_progress_html(
                         (!ul_prefix.is_empty()).then_some(ul_prefix.as_str()),
-                        "正在上传到 Telegram…",
+                        bridge_core::i18n_text(en, "正在上传到 Telegram…", "Uploading to Telegram…"),
                         Some(pct),
                         done,
                         Some(upload_total),
@@ -1338,14 +1359,28 @@ impl Bridge {
         retry_cb: &str,
         err: &anyhow::Error,
     ) {
+        let en = bridge_core::is_default_language_en();
         let retry_kb = telegram::InlineKeyboardMarkup::single_row(vec![
-            telegram::InlineButton::callback("🔄 重试解析视频", retry_cb).with_style("primary"),
+            telegram::InlineButton::callback(
+                bridge_core::i18n_text(en, "🔄 重试解析视频", "🔄 Retry resolving video"),
+                retry_cb,
+            )
+            .with_style("primary"),
         ]);
         let reason = err.to_string();
         let err_line = if reason.trim().is_empty() {
-            "解析失败：原消息已过期或接口不可用".to_string()
+            bridge_core::i18n_text(
+                en,
+                "解析失败：原消息已过期或接口不可用",
+                "Failed to resolve: original message expired or API unavailable",
+            )
+            .to_string()
         } else {
-            format!("解析失败: {}", bridge_core::escape_html(reason.trim()))
+            format!(
+                "{}{}",
+                bridge_core::i18n_text(en, "解析失败: ", "Failed to resolve: "),
+                bridge_core::escape_html(reason.trim())
+            )
         };
         let rebuilt_base = if let Ok(Some(row)) = self.store.get_inbox_message(row_id).await
             && let Some(xml) = bridge_webui::extract_source_xml(row.source.as_deref())
@@ -1394,6 +1429,9 @@ impl Bridge {
                 .next()
                 .unwrap_or("")
                 .split("\n\n解析失败")
+                .next()
+                .unwrap_or("")
+                .split("\n\nFailed to resolve")
                 .next()
                 .unwrap_or("");
             if base.is_empty() {

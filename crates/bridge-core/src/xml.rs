@@ -392,6 +392,7 @@ fn collect_record(
 }
 
 fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
+    let en = crate::is_default_language_en();
     let mut entries = Vec::with_capacity(items.len());
     let mut attachments = Vec::new();
     let mut nested_records = Vec::new();
@@ -416,7 +417,7 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                     attachments.push(RecordAttachmentRef {
                         id: id.clone(),
                         kind: "image".into(),
-                        title: "图片".into(),
+                        title: crate::i18n_text(en, "图片", "Image").into(),
                         file_name: format!(
                             "{}.{ext}",
                             if item.data_id.is_empty() {
@@ -443,7 +444,7 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                 }
                 image_id = Some(id.clone());
                 is_image_only = true;
-                "[图片]".to_string()
+                crate::i18n_text(en, "[图片]", "[Image]").to_string()
             }
             4 => {
                 if !item.cdn_url.is_empty() && !item.cdn_key.is_empty() {
@@ -451,7 +452,7 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                         id: id.clone(),
                         kind: "video".into(),
                         title: if item.data_title.is_empty() {
-                            "视频".into()
+                            crate::i18n_text(en, "视频", "Video").into()
                         } else {
                             item.data_title.clone()
                         },
@@ -475,9 +476,13 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                     });
                 }
                 if item.data_title.is_empty() {
-                    "[视频]".to_string()
+                    crate::i18n_text(en, "[视频]", "[Video]").to_string()
                 } else {
-                    format!("[视频] {}", escape_html(&item.data_title))
+                    format!(
+                        "{} {}",
+                        crate::i18n_text(en, "[视频]", "[Video]"),
+                        escape_html(&item.data_title)
+                    )
                 }
             }
             5 => {
@@ -495,7 +500,7 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                         id: id.clone(),
                         kind: "file".into(),
                         title: if item.data_title.is_empty() {
-                            "文件".into()
+                            crate::i18n_text(en, "文件", "File").into()
                         } else {
                             item.data_title.clone()
                         },
@@ -517,9 +522,13 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                     });
                 }
                 if item.data_title.is_empty() {
-                    "[文件]".to_string()
+                    crate::i18n_text(en, "[文件]", "[File]").to_string()
                 } else {
-                    format!("[文件] {}", escape_html(&item.data_title))
+                    format!(
+                        "{} {}",
+                        crate::i18n_text(en, "[文件]", "[File]"),
+                        escape_html(&item.data_title)
+                    )
                 }
             }
             17 => {
@@ -527,7 +536,7 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                     nested_records.push(NestedChatRecord {
                         id: id.clone(),
                         title: if item.data_title.is_empty() {
-                            "聊天记录".into()
+                            crate::i18n_text(en, "聊天记录", "Chat History").into()
                         } else {
                             item.data_title.clone()
                         },
@@ -535,16 +544,20 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                     });
                 }
                 if item.data_title.is_empty() {
-                    "[聊天记录]".to_string()
+                    crate::i18n_text(en, "[聊天记录]", "[Chat History]").to_string()
                 } else {
                     escape_html(&item.data_title)
                 }
             }
             19 => {
                 if item.data_title.is_empty() {
-                    "[小程序]".to_string()
+                    crate::i18n_text(en, "[小程序]", "[Mini Program]").to_string()
                 } else {
-                    format!("[小程序] {}", escape_html(&item.data_title))
+                    format!(
+                        "{} {}",
+                        crate::i18n_text(en, "[小程序]", "[Mini Program]"),
+                        escape_html(&item.data_title)
+                    )
                 }
             }
             37 => {
@@ -572,7 +585,7 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                     attachments.push(RecordAttachmentRef {
                         id: id.clone(),
                         kind: "emoji".into(),
-                        title: "表情".into(),
+                        title: crate::i18n_text(en, "表情", "Sticker").into(),
                         file_name: format!("emoji-{id}.gif"),
                         data_id: if item.data_id.is_empty() {
                             id.clone()
@@ -595,10 +608,10 @@ fn render_items(items: Vec<RawRecordItem>, title: String) -> ChatRecord {
                 if !item.data_desc.trim().is_empty() {
                     escape_html(item.data_desc.trim())
                 } else {
-                    "[动画表情]".to_string()
+                    crate::i18n_text(en, "[动画表情]", "[Sticker]").to_string()
                 }
             }
-            _ => "[未知类型]".to_string(),
+            _ => crate::i18n_text(en, "[未知类型]", "[Unsupported Message]").to_string(),
         };
 
         entries.push(RecordEntry {

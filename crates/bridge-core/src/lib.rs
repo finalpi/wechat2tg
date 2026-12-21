@@ -37,3 +37,24 @@ pub use xml::{
 };
 
 pub use wechat_emoji::{restore_wechat_aliases,may_have_pack_emoji};
+
+static DEFAULT_LANGUAGE_EN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Updates the process-wide fallback language flag (`true` for `en*`, `false` for `zh*`),
+/// used by pure formatting helpers and background notifications without async config access.
+pub fn set_default_language_en(en: bool) {
+    DEFAULT_LANGUAGE_EN.store(en, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether the process-wide fallback language is English.
+#[inline]
+pub fn is_default_language_en() -> bool {
+    DEFAULT_LANGUAGE_EN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tiny bilingual selector for concise Rust i18n branches.
+#[inline]
+pub const fn i18n_text<'a>(en: bool, zh: &'a str, en_text: &'a str) -> &'a str {
+    if en { en_text } else { zh }
+}

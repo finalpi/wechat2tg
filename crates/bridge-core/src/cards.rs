@@ -149,7 +149,7 @@ pub fn render_mini_program_html(mp: &ParsedMiniProgram) -> String {
         lines.push(format!("<i>{}</i>", escape_html(&mp.description)));
     }
     if lines.is_empty() {
-        "[小程序]".to_string()
+        crate::i18n_text(crate::is_default_language_en(), "[小程序]", "[Mini Program]").to_string()
     } else {
         lines.join("\n")
     }
@@ -354,7 +354,7 @@ pub fn parse_location_xml(xml: &str) -> Option<ParsedLocation> {
         return None;
     }
     let (wgs84_lat, wgs84_lon) = gcj02_to_wgs84(lat, lon);
-    if poi_name == "[位置]" {
+    if poi_name == "[位置]" || poi_name == "[Location]" {
         poi_name.clear();
     }
     Some(ParsedLocation {
@@ -1173,7 +1173,11 @@ pub fn format_channels_body_html_ex(
     } else {
         String::new()
     };
-    let badge = if is_live { "直播".to_string() } else { dur };
+    let badge = if is_live {
+        crate::i18n_text(crate::is_default_language_en(), "直播", "Live").to_string()
+    } else {
+        dur
+    };
     if !author.is_empty() && !badge.is_empty() {
         lines.push(format!("<b>{}</b> · <code>{badge}</code>", escape_html(author)));
     } else if !author.is_empty() {

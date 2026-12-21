@@ -38,7 +38,12 @@ impl Bridge {
                     + 1;
                 debug!(code = resp.code, msg = %resp.message, failures = n, "WeChat Sync non-zero response");
                 if n >= 10 {
-                    let reason = format!("Sync 连续异常({n}): {}", resp.message);
+                    let en = self.is_en().await;
+                    let reason = if en {
+                        format!("Consecutive sync errors ({n}): {}", resp.message)
+                    } else {
+                        format!("Sync 连续异常({n}): {}", resp.message)
+                    };
                     self.handle_wechat_session_loss(&wxid, &reason).await;
                 }
             }
@@ -49,8 +54,12 @@ impl Bridge {
                     + 1;
                 warn!(%err, failures = n, "WeChat Sync HTTP call failed");
                 if n >= 10 {
-                    self.handle_wechat_session_loss(&wxid, "Sync 连续请求失败")
-                        .await;
+                    let reason = if self.is_en().await {
+                        "Consecutive sync request failures"
+                    } else {
+                        "Sync 连续请求失败"
+                    };
+                    self.handle_wechat_session_loss(&wxid, reason).await;
                 }
             }
         }
@@ -230,6 +239,7 @@ impl Bridge {
             return Ok(());
         }
         let rt_cfg = self.runtime_cfg.read().await.clone();
+        let en = rt_cfg.language.starts_with("en");
         // Historical startup cutoff (`v6:WechatClient.ts:599-602`): do not forward pre-login WeChat replay bursts
         // to Telegram, while still recording them in WebUI inbox as `excluded`.
         let login_cutoff = self
@@ -323,7 +333,9 @@ impl Bridge {
                 if matches_existing {
                     let mut state = existing_state.unwrap_or_else(|| serde_json::json!({}));
                     let summary = if fee_norm.is_empty() {
-                        "✅ 已收款".to_string()
+                        if en { "✅ Received" } else { "✅ 已收款" }.to_string()
+                    } else if en {
+                        format!("✅ Received {fee_norm}")
                     } else {
                         format!("✅ 已收款 {fee_norm}")
                     };
@@ -522,7 +534,6 @@ impl Bridge {
                 rt_cfg.chat_id
             };
             if self.is_telegram_ready() && owner_chat != 0 {
-                let en = rt_cfg.language.starts_with("en");
                 let token = self.interactions.lock().await.register_callback(
                     PendingCallbackAction::FriendRequest {
                         from_username: from_username.clone(),
@@ -930,7 +941,6 @@ impl Bridge {
                             title.clone(),
                         ),
                     );
-                    let en = rt_cfg.language.starts_with("en");
                     buttons.push(vec![
                         OutboxButton {
                             text: if en { "🙋 Join solitaire" } else { "🙋 参与接龙" }.into(),
@@ -970,7 +980,7 @@ impl Bridge {
                     let is_self_refer = !refer_sender_id.trim().is_empty()
                         && refer_sender_id.trim() == self_wxid;
                     let resolved_refer = if is_self_refer && !msg.is_room {
-                        "我".to_string()
+                        if en { "Me" } else { "我" }.to_string()
                     } else if msg.is_room
                         || !self
                             .template("CONTACT_MESSAGE_GROUP", "")
@@ -1154,21 +1164,39 @@ impl Bridge {
                             let label = match att.kind.as_str() {
                                 "image" => {
                                     if many {
-                                        format!("📥 下载图片 {seq}")
+                                        if en {
+                                            format!("📥 Download Image {seq}")
+                                        } else {
+                                            format!("📥 下载图片 {seq}")
+                                        }
+                                    } else if en {
+                                        "📥 Download Image".into()
                                     } else {
                                         "📥 下载图片".into()
                                     }
                                 }
                                 "emoji" => {
                                     if many {
-                                        format!("📥 下载表情 {seq}")
+                                        if en {
+                                            format!("📥 Download Sticker {seq}")
+                                        } else {
+                                            format!("📥 下载表情 {seq}")
+                                        }
+                                    } else if en {
+                                        "📥 Download Sticker".into()
                                     } else {
                                         "📥 下载表情".into()
                                     }
                                 }
                                 "video" => {
                                     if many {
-                                        format!("📥 下载视频 {seq}")
+                                        if en {
+                                            format!("📥 Download Video {seq}")
+                                        } else {
+                                            format!("📥 下载视频 {seq}")
+                                        }
+                                    } else if en {
+                                        "📥 Download Video".into()
                                     } else {
                                         "📥 下载视频".into()
                                     }
@@ -1177,9 +1205,19 @@ impl Bridge {
                                     let short: String =
                                         att.file_name.trim().chars().take(24).collect();
                                     if !short.is_empty() {
-                                        format!("📥 下载文件 {short}")
+                                        if en {
+                                            format!("📥 Download File {short}")
+                                        } else {
+                                            format!("📥 下载文件 {short}")
+                                        }
                                     } else if many {
-                                        format!("📥 下载文件 {seq}")
+                                        if en {
+                                            format!("📥 Download File {seq}")
+                                        } else {
+                                            format!("📥 下载文件 {seq}")
+                                        }
+                                    } else if en {
+                                        "📥 Download File".into()
                                     } else {
                                         "📥 下载文件".into()
                                     }
@@ -1211,7 +1249,17 @@ impl Bridge {
                         };
                         let short: String = nr.title.chars().take(22).collect();
                         nested_btns.push(vec![OutboxButton {
-                            text: format!("{}展开聊天记录 · {short}", telegram::bot_ui_prefix("📂 ")),
+                            text: if en {
+                                format!(
+                                    "{}Expand chat history · {short}",
+                                    telegram::bot_ui_prefix("📂 ")
+                                )
+                            } else {
+                                format!(
+                                    "{}展开聊天记录 · {short}",
+                                    telegram::bot_ui_prefix("📂 ")
+                                )
+                            },
                             callback_data: Some(cb_data),
                             url: None,
                             copy_text: None,
@@ -1382,9 +1430,13 @@ impl Bridge {
                         };
                         placeholder_document_payload(
                             format!("{}.jpg", msg.new_msg_id),
-                            with_prefix("[图片]\n下载失败，可点击下方按钮重试。"),
+                            with_prefix(if en {
+                                "[Image]\nDownload failed. Tap the button below to retry."
+                            } else {
+                                "[图片]\n下载失败，可点击下方按钮重试。"
+                            }),
                             vec![vec![OutboxButton {
-                                text: "🔄 重试下载".into(),
+                                text: if en { "🔄 Retry Download" } else { "🔄 重试下载" }.into(),
                                 callback_data: Some(cb_key),
                                 url: None,
                                 copy_text: None,
@@ -1393,7 +1445,7 @@ impl Bridge {
                         )
                     }
                     Ok(_) => TelegramDeliveryPayload::HtmlText {
-                        html: with_prefix("[图片]"),
+                        html: with_prefix(if en { "[Image]" } else { "[图片]" }),
                         buttons: Vec::new(),
                         enable_link_preview: false,
                         raw_wechat_content: false,
@@ -1426,7 +1478,12 @@ impl Bridge {
                         format!("wvt:{tok}")
                     };
                     voice_buttons.push(vec![OutboxButton {
-                        text: "🎙 微信语音转文字".into(),
+                        text: if en {
+                            "🎙 WeChat Voice to Text"
+                        } else {
+                            "🎙 微信语音转文字"
+                        }
+                        .into(),
                         callback_data: Some(cb_data),
                         url: None,
                         copy_text: None,
@@ -1483,18 +1540,25 @@ impl Bridge {
                                 };
                                 let mut btns = voice_buttons;
                                 btns.push(vec![OutboxButton {
-                                    text: "🔄 重试下载".into(),
+                                    text: if en { "🔄 Retry Download" } else { "🔄 重试下载" }
+                                        .into(),
                                     callback_data: Some(retry_cb),
                                     url: None,
                                     copy_text: None,
                                     style: Some("primary".into()),
                                 }]);
+                                let dur = (*duration_ms / 1000).max(1);
                                 placeholder_document_payload(
                                     format!("{}.ogg", msg.new_msg_id),
-                                    with_prefix(&format!(
-                                        "[语音] {}\"\n下载失败，可点击下方按钮重试。",
-                                        (*duration_ms / 1000).max(1)
-                                    )),
+                                    with_prefix(&if en {
+                                        format!(
+                                            "[Voice] {dur}\"\nDownload failed. Tap the button below to retry."
+                                        )
+                                    } else {
+                                        format!(
+                                            "[语音] {dur}\"\n下载失败，可点击下方按钮重试。"
+                                        )
+                                    }),
                                     btns,
                                 )
                             }
@@ -1517,18 +1581,22 @@ impl Bridge {
                         };
                         let mut btns = voice_buttons;
                         btns.push(vec![OutboxButton {
-                            text: "🔄 重试下载".into(),
+                            text: if en { "🔄 Retry Download" } else { "🔄 重试下载" }.into(),
                             callback_data: Some(retry_cb),
                             url: None,
                             copy_text: None,
                             style: Some("primary".into()),
                         }]);
+                        let dur = (*duration_ms / 1000).max(1);
                         placeholder_document_payload(
                             format!("{}.ogg", msg.new_msg_id),
-                            with_prefix(&format!(
-                                "[语音] {}\"\n下载失败，可点击下方按钮重试。",
-                                (*duration_ms / 1000).max(1)
-                            )),
+                            with_prefix(&if en {
+                                format!(
+                                    "[Voice] {dur}\"\nDownload failed. Tap the button below to retry."
+                                )
+                            } else {
+                                format!("[语音] {dur}\"\n下载失败，可点击下方按钮重试。")
+                            }),
                             btns,
                         )
                     }
@@ -1658,15 +1726,19 @@ impl Bridge {
                             format!("wmr:{tok}")
                         };
                         let retry_buttons = vec![vec![OutboxButton {
-                            text: "🔄 重试下载".into(),
+                            text: if en { "🔄 Retry Download" } else { "🔄 重试下载" }.into(),
                             callback_data: Some(cb_key),
                             url: None,
                             copy_text: None,
                             style: Some("primary".into()),
                         }]];
-                        let retry_caption = with_prefix(&format!(
-                            "[视频] {duration_sec}s\n下载失败，可点击下方按钮重试。"
-                        ));
+                        let retry_caption = with_prefix(&if en {
+                            format!(
+                                "[Video] {duration_sec}s\nDownload failed. Tap the button below to retry."
+                            )
+                        } else {
+                            format!("[视频] {duration_sec}s\n下载失败，可点击下方按钮重试。")
+                        });
                         let raw_thumb = (!thumb_b64.is_empty())
                             .then(|| B64.decode(thumb_b64).ok())
                             .flatten()
@@ -1700,7 +1772,6 @@ impl Bridge {
                 tp_auth_key,
                 ..
             } => {
-                let en = self.is_en().await;
                 let display_title = if title.trim().is_empty() {
                     if en { "Untitled file" } else { "未命名文件" }
                 } else {
@@ -1921,9 +1992,13 @@ impl Bridge {
                         };
                         placeholder_document_payload(
                             format!("{}.png", msg.new_msg_id),
-                            with_prefix("[表情]\n下载失败，可点击下方按钮重试。"),
+                            with_prefix(if en {
+                                "[Sticker]\nDownload failed. Tap the button below to retry."
+                            } else {
+                                "[表情]\n下载失败，可点击下方按钮重试。"
+                            }),
                             vec![vec![OutboxButton {
-                                text: "🔄 重试下载".into(),
+                                text: if en { "🔄 Retry Download" } else { "🔄 重试下载" }.into(),
                                 callback_data: Some(cb_key),
                                 url: None,
                                 copy_text: None,
@@ -1970,7 +2045,7 @@ impl Bridge {
                 let mut row = Vec::new();
                 if !poi.is_empty() {
                     row.push(OutboxButton {
-                        text: "📋 复制地名".into(),
+                        text: if en { "📋 Copy Name" } else { "📋 复制地名" }.into(),
                         callback_data: None,
                         url: None,
                         copy_text: Some(clip_utf8(poi, 256)),
@@ -1979,7 +2054,7 @@ impl Bridge {
                 }
                 if !addr.is_empty() && addr != poi {
                     row.push(OutboxButton {
-                        text: "📋 复制地址".into(),
+                        text: if en { "📋 Copy Address" } else { "📋 复制地址" }.into(),
                         callback_data: None,
                         url: None,
                         copy_text: Some(clip_utf8(addr, 256)),
@@ -1988,7 +2063,7 @@ impl Bridge {
                 }
                 if row.is_empty() {
                     row.push(OutboxButton {
-                        text: "📋 复制坐标".into(),
+                        text: if en { "📋 Copy Coordinates" } else { "📋 复制坐标" }.into(),
                         callback_data: None,
                         url: None,
                         copy_text: Some(clip_utf8(&coords, 256)),
@@ -2044,7 +2119,12 @@ impl Bridge {
                                     escape_html(label)
                                 )),
                                 buttons: vec![vec![OutboxButton {
-                                    text: "🔗 打开微信原文".into(),
+                                    text: if en {
+                                        "🔗 Open WeChat Original"
+                                    } else {
+                                        "🔗 打开微信原文"
+                                    }
+                                    .into(),
                                     callback_data: None,
                                     url: Some(url.trim().to_string()),
                                     copy_text: None,
@@ -2093,14 +2173,16 @@ impl Bridge {
                                 html: with_prefix(&format!("{title_html}{desc}")),
                                 buttons: vec![vec![
                                     OutboxButton {
-                                        text: "⚡ 即时预览".into(),
+                                        text: if en { "⚡ Instant View" } else { "⚡ 即时预览" }
+                                            .into(),
                                         callback_data: Some(cb_data),
                                         url: None,
                                         copy_text: None,
                                         style: Some("primary".into()),
                                     },
                                     OutboxButton {
-                                        text: "🔗 微信原文".into(),
+                                        text: if en { "🔗 WeChat Original" } else { "🔗 微信原文" }
+                                            .into(),
                                         callback_data: None,
                                         url: Some(url.trim().to_string()),
                                         copy_text: None,
@@ -2172,7 +2254,12 @@ impl Bridge {
                                     escape_html(label)
                                 )),
                                 buttons: vec![vec![OutboxButton {
-                                    text: "🔗 打开微信原文".into(),
+                                    text: if en {
+                                        "🔗 Open WeChat Original"
+                                    } else {
+                                        "🔗 打开微信原文"
+                                    }
+                                    .into(),
                                     callback_data: None,
                                     url: Some(article.url.trim().to_string()),
                                     copy_text: None,
@@ -2226,14 +2313,14 @@ impl Bridge {
                         };
                         article_buttons.push(vec![
                             OutboxButton {
-                                text: "⚡ 即时预览".into(),
+                                text: if en { "⚡ Instant View" } else { "⚡ 即时预览" }.into(),
                                 callback_data: Some(cb_data),
                                 url: None,
                                 copy_text: None,
                                 style: Some("primary".into()),
                             },
                             OutboxButton {
-                                text: "🔗 微信原文".into(),
+                                text: if en { "🔗 WeChat Original" } else { "🔗 微信原文" }.into(),
                                 callback_data: None,
                                 url: Some(article.url.trim().to_string()),
                                 copy_text: None,
@@ -2265,7 +2352,11 @@ impl Bridge {
                                 .collect::<Vec<_>>()
                                 .join(" ");
                             let short_title = if cleaned.is_empty() {
-                                format!("第 {} 篇", orig_idx + 1)
+                                if en {
+                                    format!("Article #{}", orig_idx + 1)
+                                } else {
+                                    format!("第 {} 篇", orig_idx + 1)
+                                }
                             } else {
                                 let mut chars = cleaned.chars();
                                 let head: String = chars.by_ref().take(max_title_chars).collect();
@@ -2481,7 +2572,7 @@ impl Bridge {
                 let card_html = render_mini_program_html(&mp);
                 let buttons = match web_url {
                     Some(u) => vec![vec![OutboxButton {
-                        text: "🔗 打开页面".into(),
+                        text: if en { "🔗 Open Page" } else { "🔗 打开页面" }.into(),
                         callback_data: None,
                         url: Some(u.clone()),
                         copy_text: None,
@@ -2509,7 +2600,7 @@ impl Bridge {
                     inbox_row_id
                         .map(|id| {
                             vec![vec![OutboxButton {
-                                text: "▶️ 解析视频".into(),
+                                text: if en { "▶️ Parse Video" } else { "▶️ 解析视频" }.into(),
                                 callback_data: Some(format!("channel:{id}")),
                                 url: None,
                                 copy_text: None,
@@ -2528,7 +2619,11 @@ impl Bridge {
                     true,
                     920,
                 );
-                let caption = with_prefix(if body.is_empty() { "[视频号]" } else { &body });
+                let caption = with_prefix(if body.is_empty() {
+                    if en { "[Channels]" } else { "[视频号]" }
+                } else {
+                    &body
+                });
                 if !cover_url.is_empty()
                     && let Some(bytes) = crate::channels::cover(cover_url).await
                     && !bytes.is_empty()
@@ -2570,6 +2665,8 @@ impl Bridge {
                 if xml.trim().is_empty() && send_id.trim().is_empty() {
                     let notice = if !title.trim().is_empty() {
                         title.trim()
+                    } else if en {
+                        "Received a red packet. Please view it in WeChat."
                     } else {
                         "收到红包，请在微信客户端查看。"
                     };
@@ -2585,6 +2682,8 @@ impl Bridge {
                         wishing.as_str()
                     } else if !title.is_empty() {
                         title.as_str()
+                    } else if en {
+                        "WeChat Red Packet"
                     } else {
                         "微信红包"
                     };
@@ -2615,7 +2714,12 @@ impl Bridge {
                             format!("rp:{token}")
                         };
                         vec![vec![OutboxButton {
-                            text: "🧧 拆红包".into(),
+                            text: if en {
+                                "🧧 Open Red Packet"
+                            } else {
+                                "🧧 拆红包"
+                            }
+                            .into(),
                             callback_data: Some(cb_data),
                             url: None,
                             copy_text: None,
@@ -2625,7 +2729,11 @@ impl Bridge {
                         Vec::new()
                     };
                     let note = if is_wecom_rp {
-                        "\n企微群红包暂不支持代领，请在微信领取"
+                        if en {
+                            "\nWeCom group red packets cannot be claimed here. Please open in WeChat."
+                        } else {
+                            "\n企微群红包暂不支持代领，请在微信领取"
+                        }
                     } else {
                         ""
                     };
@@ -2674,10 +2782,17 @@ impl Bridge {
                 // Unparseable 49/2000 transfer fallback (`v6:TransferMessage.ts`).
                 let fee_norm = fee_desc.trim().replace('￥', "¥");
                 if fee_norm.is_empty() && *pay_sub_type == 0 {
-                    let fallback = format!(
-                        "{}<b>转账</b>\n<i>请在微信查看详情（当前消息缺少可安全操作的转账信息）。</i>",
-                        telegram::bot_ui_prefix("💰 ")
-                    );
+                    let fallback = if en {
+                        format!(
+                            "{}<b>Transfer</b>\n<i>Please view details in WeChat (this message lacks safe transfer fields).</i>",
+                            telegram::bot_ui_prefix("💰 ")
+                        )
+                    } else {
+                        format!(
+                            "{}<b>转账</b>\n<i>请在微信查看详情（当前消息缺少可安全操作的转账信息）。</i>",
+                            telegram::bot_ui_prefix("💰 ")
+                        )
+                    };
                     TelegramDeliveryPayload::HtmlText {
                         html: with_prefix(&fallback),
                         buttons: Vec::new(),
@@ -2709,13 +2824,15 @@ impl Bridge {
                 let payer_matches_envelope = payer_username.trim().is_empty()
                     || payer_username.trim() == envelope_payer;
                 let label = if parsed_tf.is_received_receipt() {
-                    "收款通知"
+                    if en { "Transfer Receipt" } else { "收款通知" }
                 } else if !parsed_tf.is_claimable() {
-                    "请在微信查看"
+                    if en { "View in WeChat" } else { "请在微信查看" }
                 } else if msg.is_self {
-                    "已转出"
+                    if en { "Transfer Sent" } else { "已转出" }
                 } else if msg.is_room && !is_explicit_receiver {
-                    "群内转账"
+                    if en { "Group Transfer" } else { "群内转账" }
+                } else if en {
+                    "Transfer Received"
                 } else {
                     "收到转账"
                 };
@@ -2778,7 +2895,14 @@ impl Bridge {
                             format!("tr:{token}")
                         };
                         let btn_text = if fee_norm.is_empty() {
-                            "✅ 接收转账".into()
+                            if en {
+                                "✅ Accept Transfer"
+                            } else {
+                                "✅ 接收转账"
+                            }
+                            .into()
+                        } else if en {
+                            format!("✅ Accept Transfer {fee_norm}")
                         } else {
                             format!("✅ 接收转账 {fee_norm}")
                         };
@@ -2809,16 +2933,25 @@ impl Bridge {
                 antispam_ticket,
                 scene,
             } => {
-                let mut lines = vec![format!(
-                    "推荐联系人：<b>{}</b>",
-                    escape_html(nickname)
-                )];
+                let mut lines = vec![if en {
+                    format!("Recommended contact: <b>{}</b>", escape_html(nickname))
+                } else {
+                    format!("推荐联系人：<b>{}</b>", escape_html(nickname))
+                }];
                 if !alias.is_empty() {
-                    lines.push(format!("微信号：<code>{}</code>", escape_html(alias)));
+                    lines.push(if en {
+                        format!("WeChat ID: <code>{}</code>", escape_html(alias))
+                    } else {
+                        format!("微信号：<code>{}</code>", escape_html(alias))
+                    });
                 }
                 let region = format!("{province} {city}").trim().to_string();
                 if !region.is_empty() {
-                    lines.push(format!("地区：{}", escape_html(&region)));
+                    lines.push(if en {
+                        format!("Region: {}", escape_html(&region))
+                    } else {
+                        format!("地区：{}", escape_html(&region))
+                    });
                 }
                 let buttons = if !username.trim().is_empty() {
                     let cb_data = if let Some(row_id) = inbox_row_id {
@@ -2834,7 +2967,7 @@ impl Bridge {
                         format!("af:{token}")
                     };
                     vec![vec![OutboxButton {
-                        text: "➕ 添加为好友".into(),
+                        text: if en { "➕ Add Friend" } else { "➕ 添加为好友" }.into(),
                         callback_data: Some(cb_data),
                         url: None,
                         copy_text: None,
@@ -2889,15 +3022,23 @@ impl Bridge {
                 } else {
                     content.trim()
                 };
-                let text = format!(
-                    "👋 <b>{}</b> 请求添加您为好友\n\n<blockquote>{}</blockquote>",
-                    escape_html(from_nickname),
-                    escape_html(hello)
-                );
+                let text = if en {
+                    format!(
+                        "👋 <b>{}</b> wants to add you as a friend\n\n<blockquote>{}</blockquote>",
+                        escape_html(from_nickname),
+                        escape_html(hello)
+                    )
+                } else {
+                    format!(
+                        "👋 <b>{}</b> 请求添加您为好友\n\n<blockquote>{}</blockquote>",
+                        escape_html(from_nickname),
+                        escape_html(hello)
+                    )
+                };
                 TelegramDeliveryPayload::HtmlText {
                     html: text,
                     buttons: vec![vec![OutboxButton {
-                        text: "✅ 接受".into(),
+                        text: if en { "✅ Accept" } else { "✅ 接受" }.into(),
                         callback_data: Some(format!("fr:{token}")),
                         url: None,
                         copy_text: None,
@@ -2931,7 +3072,9 @@ impl Bridge {
             }
             MessageContent::CallStatus { text } => {
                 let body = if text.trim().is_empty() {
-                    "[视频/语音]".to_string()
+                    if en { "[Video/Voice Call]" } else { "[视频/语音]" }.to_string()
+                } else if en {
+                    format!("[Video/Voice Call] {}", escape_html(text.trim()))
                 } else {
                     format!("[视频/语音] {}", escape_html(text.trim()))
                 };
@@ -2946,7 +3089,6 @@ impl Bridge {
                 target_msg_id,
                 replace_text,
             } => {
-                let en = rt_cfg.language.starts_with("en");
                 let text = if replace_text.trim().is_empty() {
                     if en {
                         "Message recalled"
@@ -3062,6 +3204,7 @@ impl Bridge {
         attachment_id: Option<String>,
         telegram_status: &str,
     ) -> Option<i64> {
+        let en = self.is_en().await;
         let (msg_type, body, mut details_val) = match &msg.content {
             MessageContent::Text { text } => ("text", text.clone(), None),
             MessageContent::Quote {
@@ -3082,24 +3225,33 @@ impl Bridge {
                 })),
             ),
             MessageContent::Image { .. } => ("image", String::new(), None),
-            MessageContent::Voice { duration_ms, .. } => (
-                "voice",
-                String::new(),
-                Some(
-                    serde_json::json!({ "title": format!("语音 {}\"", (*duration_ms / 1000).max(1)) }),
-                ),
-            ),
+            MessageContent::Voice { duration_ms, .. } => {
+                let dur = (*duration_ms / 1000).max(1);
+                (
+                    "voice",
+                    String::new(),
+                    Some(serde_json::json!({
+                        "title": if en { format!("Voice {dur}\"") } else { format!("语音 {dur}\"") }
+                    })),
+                )
+            }
             MessageContent::Video { duration_sec, .. } => (
                 "video",
                 String::new(),
-                Some(serde_json::json!({ "title": format!("视频 {duration_sec}s") })),
+                Some(serde_json::json!({
+                    "title": if en {
+                        format!("Video {duration_sec}s")
+                    } else {
+                        format!("视频 {duration_sec}s")
+                    }
+                })),
             ),
             MessageContent::ChatRecord { record, .. } => {
                 let title = record
                     .title
                     .clone()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "聊天记录".into());
+                    .unwrap_or_else(|| if en { "Chat History" } else { "聊天记录" }.into());
                 (
                     "chat_histroy",
                     title.clone(),
@@ -3164,6 +3316,8 @@ impl Bridge {
                     wishing.trim()
                 } else if !title.trim().is_empty() {
                     title.trim()
+                } else if en {
+                    "WeChat Red Packet"
                 } else {
                     "微信红包"
                 };
@@ -3209,7 +3363,14 @@ impl Bridge {
                 let first_title = articles
                     .first()
                     .map(|a| a.title.clone())
-                    .unwrap_or_else(|| "[公众号文章]".into());
+                    .unwrap_or_else(|| {
+                        if en {
+                            "[Official Account Article]"
+                        } else {
+                            "[公众号文章]"
+                        }
+                        .into()
+                    });
                 let mapped: Vec<serde_json::Value> = articles
                     .iter()
                     .map(|a| {
@@ -3257,18 +3418,30 @@ impl Bridge {
                                 b.chars().take(500).collect::<String>()
                             } else {
                                 match orig.msg_type.as_deref() {
-                                    Some("image") => "[图片]".into(),
-                                    Some("video") => "[视频]".into(),
-                                    Some("voice") => "[语音]".into(),
-                                    Some("audio") => "[音频]".into(),
-                                    Some("emoji" | "sticker") => "[表情]".into(),
-                                    Some("file") => "[文件]".into(),
-                                    Some("link" | "official_account" | "article") => "[链接]".into(),
-                                    Some("chat_histroy") => "[聊天记录]".into(),
-                                    Some("location") => "[位置]".into(),
-                                    Some("red_packet") => "[红包]".into(),
-                                    Some("transfer") => "[转账]".into(),
-                                    _ => "[消息]".into(),
+                                    Some("image") => if en { "[Image]" } else { "[图片]" }.into(),
+                                    Some("video") => if en { "[Video]" } else { "[视频]" }.into(),
+                                    Some("voice") => if en { "[Voice]" } else { "[语音]" }.into(),
+                                    Some("audio") => if en { "[Audio]" } else { "[音频]" }.into(),
+                                    Some("emoji" | "sticker") => {
+                                        if en { "[Sticker]" } else { "[表情]" }.into()
+                                    }
+                                    Some("file") => if en { "[File]" } else { "[文件]" }.into(),
+                                    Some("link" | "official_account" | "article") => {
+                                        if en { "[Link]" } else { "[链接]" }.into()
+                                    }
+                                    Some("chat_histroy") => {
+                                        if en { "[Chat History]" } else { "[聊天记录]" }.into()
+                                    }
+                                    Some("location") => {
+                                        if en { "[Location]" } else { "[位置]" }.into()
+                                    }
+                                    Some("red_packet") => {
+                                        if en { "[Red Packet]" } else { "[红包]" }.into()
+                                    }
+                                    Some("transfer") => {
+                                        if en { "[Transfer]" } else { "[转账]" }.into()
+                                    }
+                                    _ => if en { "[Message]" } else { "[消息]" }.into(),
                                 }
                             }
                         };
@@ -3287,7 +3460,7 @@ impl Bridge {
                                 "remoteId": target_msg_id,
                                 "wxId": msg.conversation_id,
                                 "name": sender_name,
-                                "preview": "[消息]",
+                                "preview": if en { "[Message]" } else { "[消息]" },
                             }
                         }))
                     }
@@ -3437,9 +3610,10 @@ impl Bridge {
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or_else(|| friend_wxid.to_string());
+        let en = self.is_en().await;
         let sex_tag = match profile.as_ref().map(|p| p.sex).unwrap_or(0) {
-            1 => " · 男",
-            2 => " · 女",
+            1 => if en { " · Male" } else { " · 男" },
+            2 => if en { " · Female" } else { " · 女" },
             _ => "",
         };
         let mut lines = vec![
@@ -3454,23 +3628,43 @@ impl Bridge {
         let mut has_alias = false;
         if let Some(ref p) = profile {
             if !p.nickname.trim().is_empty() && p.nickname.trim() != name {
-                meta.push(format!("昵称：{}", escape_html(p.nickname.trim())));
+                meta.push(if en {
+                    format!("Nickname: {}", escape_html(p.nickname.trim()))
+                } else {
+                    format!("昵称：{}", escape_html(p.nickname.trim()))
+                });
             }
             if !p.alias.trim().is_empty() {
                 has_alias = true;
-                meta.push(format!("微信号：<code>{}</code>", escape_html(p.alias.trim())));
+                meta.push(if en {
+                    format!("WeChat ID: <code>{}</code>", escape_html(p.alias.trim()))
+                } else {
+                    format!("微信号：<code>{}</code>", escape_html(p.alias.trim()))
+                });
             }
             if !p.region.trim().is_empty() {
-                meta.push(format!("地区：{}", escape_html(p.region.trim())));
+                meta.push(if en {
+                    format!("Region: {}", escape_html(p.region.trim()))
+                } else {
+                    format!("地区：{}", escape_html(p.region.trim()))
+                });
             }
             if !p.signature.trim().is_empty() {
                 let sig: String = p.signature.trim().chars().take(140).collect();
                 let suffix = if p.signature.trim().chars().count() > 140 { "…" } else { "" };
-                meta.push(format!("签名：{}{suffix}", escape_html(&sig)));
+                meta.push(if en {
+                    format!("Bio: {}{suffix}", escape_html(&sig))
+                } else {
+                    format!("签名：{}{suffix}", escape_html(&sig))
+                });
             }
         }
         if !has_alias && !friend_wxid.trim().is_empty() && !friend_wxid.contains('@') {
-            meta.push(format!("微信号：<code>{}</code>", escape_html(friend_wxid.trim())));
+            meta.push(if en {
+                format!("WeChat ID: <code>{}</code>", escape_html(friend_wxid.trim()))
+            } else {
+                format!("微信号：<code>{}</code>", escape_html(friend_wxid.trim()))
+            });
         }
         if !meta.is_empty() {
             lines.push(String::new());
@@ -3482,8 +3676,11 @@ impl Bridge {
             && format!("rmk:{friend_wxid}").len() <= 64
         {
             Some(InlineKeyboardMarkup::single_row(vec![
-                InlineButton::callback("✏️ 修改备注", format!("rmk:{friend_wxid}"))
-                    .with_style("primary"),
+                InlineButton::callback(
+                    if en { "✏️ Edit Remark" } else { "✏️ 修改备注" },
+                    format!("rmk:{friend_wxid}"),
+                )
+                .with_style("primary"),
             ]))
         } else {
             None

@@ -80,7 +80,11 @@ impl TelegramClient {
             "createForumTopic",
             &json!({
                 "chat_id": chat_id,
-                "name": if clipped.trim().is_empty() { "微信会话" } else { clipped.trim() }
+                "name": if clipped.trim().is_empty() {
+                    if crate::is_default_language_en() { "WeChat Chat" } else { "微信会话" }
+                } else {
+                    clipped.trim()
+                }
             }),
         )
         .await

@@ -346,12 +346,13 @@ impl Bridge {
         } else {
             format!("<b>{}</b>", escape_html(&title))
         };
+        let sep = if en { ": " } else { "：" };
         let mut field_lines: Vec<String> = Vec::new();
 
         if let Some(gn) = group_nickname.filter(|s| !s.trim().is_empty() && s.trim() != title) {
             let lbl = if en { "Name in group" } else { "群内名称" };
             rows.push(RichTableRow::plain(lbl, gn.trim()));
-            field_lines.push(format!("{lbl}：{}", escape_html(gn.trim())));
+            field_lines.push(format!("{lbl}{sep}{}", escape_html(gn.trim())));
         }
         if let Some(bn) = bound_name.filter(|s| {
             !s.trim().is_empty()
@@ -362,7 +363,7 @@ impl Bridge {
         }) {
             let lbl = if en { "Binding name" } else { "绑定名称" };
             rows.push(RichTableRow::plain(lbl, bn.trim()));
-            field_lines.push(format!("{lbl}：{}", escape_html(bn.trim())));
+            field_lines.push(format!("{lbl}{sep}{}", escape_html(bn.trim())));
         }
         if !nickname.is_empty()
             && nickname != title
@@ -370,12 +371,12 @@ impl Bridge {
         {
             let lbl = if en { "Nickname" } else { "昵称" };
             rows.push(RichTableRow::plain(lbl, &nickname));
-            field_lines.push(format!("{lbl}：{}", escape_html(&nickname)));
+            field_lines.push(format!("{lbl}{sep}{}", escape_html(&nickname)));
         }
         if !remark.is_empty() && remark != title {
             let lbl = if en { "Remark" } else { "备注" };
             rows.push(RichTableRow::plain(lbl, &remark));
-            field_lines.push(format!("{lbl}：{}", escape_html(&remark)));
+            field_lines.push(format!("{lbl}{sep}{}", escape_html(&remark)));
         }
         if !alias.is_empty() {
             let lbl = if en { "WeChat username" } else { "微信号" };
@@ -383,7 +384,7 @@ impl Bridge {
                 lbl,
                 format!("<code>{}</code>", escape_html(&alias)),
             ));
-            field_lines.push(format!("{lbl}：<code>{}</code>", escape_html(&alias)));
+            field_lines.push(format!("{lbl}{sep}<code>{}</code>", escape_html(&alias)));
         }
         if let Some(ref p) = profile {
             let sex_str = match p.sex {
@@ -394,12 +395,12 @@ impl Bridge {
             if let Some(sx) = sex_str {
                 let lbl = if en { "Gender" } else { "性别" };
                 rows.push(RichTableRow::plain(lbl, sx));
-                field_lines.push(format!("{lbl}：{}", escape_html(sx)));
+                field_lines.push(format!("{lbl}{sep}{}", escape_html(sx)));
             }
             if !p.region.trim().is_empty() {
                 let lbl = if en { "Region" } else { "地区" };
                 rows.push(RichTableRow::plain(lbl, p.region.trim()));
-                field_lines.push(format!("{lbl}：{}", escape_html(p.region.trim())));
+                field_lines.push(format!("{lbl}{sep}{}", escape_html(p.region.trim())));
             }
             if !p.signature.trim().is_empty() {
                 let lbl = if en { "Signature" } else { "个性签名" };
@@ -407,7 +408,7 @@ impl Bridge {
                     lbl,
                     format!("<i>{}</i>", escape_html(p.signature.trim())),
                 ));
-                field_lines.push(format!("{lbl}：<i>{}</i>", escape_html(p.signature.trim())));
+                field_lines.push(format!("{lbl}{sep}<i>{}</i>", escape_html(p.signature.trim())));
             }
             if !p.description.trim().is_empty() {
                 let lbl = if en { "Description" } else { "描述" };
@@ -416,7 +417,7 @@ impl Bridge {
                     format!("<i>{}</i>", escape_html(p.description.trim())),
                 ));
                 field_lines.push(format!(
-                    "{lbl}：<i>{}</i>",
+                    "{lbl}{sep}<i>{}</i>",
                     escape_html(p.description.trim())
                 ));
             }
@@ -426,7 +427,7 @@ impl Bridge {
             wxid_lbl,
             format!("<code>{}</code>", escape_html(wxid)),
         ));
-        let wxid_html = format!("{wxid_lbl}：<code>{}</code>", escape_html(wxid));
+        let wxid_html = format!("{wxid_lbl}{sep}<code>{}</code>", escape_html(wxid));
 
         let avatar_url = contact
             .as_ref()
@@ -759,7 +760,15 @@ impl Bridge {
                         if is_managed_forum_general {
                             let _ = self
                                 .tg
-                                .send_message(m.chat.id, "请在目标群或具体话题内绑定。", &reply_opts)
+                                .send_message(
+                                    m.chat.id,
+                                    if en {
+                                        "Please bind inside the target group or a specific topic."
+                                    } else {
+                                        "请在目标群或具体话题内绑定。"
+                                    },
+                                    &reply_opts,
+                                )
                                 .await;
                             return;
                         }
@@ -847,15 +856,24 @@ impl Bridge {
                             let jump_url = self
                                 .build_chat_jump_url(existing.tg_chat_id, existing.tg_topic_id)
                                 .await;
-                            let loc = match existing.tg_topic_id {
-                                Some(tid) => format!("群 <code>{}</code> · 话题 <code>#{}</code>", existing.tg_chat_id, tid),
-                                None => format!("群 <code>{}</code>", existing.tg_chat_id),
+                            let loc = match (existing.tg_topic_id, en) {
+                                (Some(tid), true) => format!(
+                                    "Group <code>{}</code> · Topic <code>#{}</code>",
+                                    existing.tg_chat_id, tid
+                                ),
+                                (None, true) => format!("Group <code>{}</code>", existing.tg_chat_id),
+                                (Some(tid), false) => format!(
+                                    "群 <code>{}</code> · 话题 <code>#{}</code>",
+                                    existing.tg_chat_id, tid
+                                ),
+                                (None, false) => format!("群 <code>{}</code>", existing.tg_chat_id),
                             };
                             let html = if en {
                                 format!(
-                                    "<b>Already Bound</b>\n\n<b>{}</b> (<code>{}</code>) is already bound.",
+                                    "<b>Already Bound</b>\n\n<b>{}</b> (<code>{}</code>) is already bound to {}.",
                                     escape_html(&item.remark),
                                     escape_html(&item.action),
+                                    loc
                                 )
                             } else {
                                 format!(
@@ -923,7 +941,7 @@ impl Bridge {
                                         avatar_hash: String::new(),
                                         updated_at: Utc::now().timestamp(),
                                     }).await.is_err() {
-                                        let _ = self.tg.send_message(m.chat.id, "话题已创建，但保存绑定失败，请先核对绑定。", &reply_opts).await;
+                                        let _ = self.tg.send_message(m.chat.id, if en { "Topic created, but saving binding failed. Please verify the binding." } else { "话题已创建，但保存绑定失败，请先核对绑定。" }, &reply_opts).await;
                                         return;
                                     }
                                     if state.kind == DirectoryKind::Of {
@@ -954,7 +972,11 @@ impl Bridge {
                                         )
                                     }
                                 }
-                                Err(e) => format!("<b>❌ 创建话题失败</b>\n\n{}", escape_html(&e.to_string())),
+                                Err(e) => if en {
+                                    format!("<b>❌ Failed to create topic</b>\n\n{}", escape_html(&e.to_string()))
+                                } else {
+                                    format!("<b>❌ 创建话题失败</b>\n\n{}", escape_html(&e.to_string()))
+                                },
                             };
                             kb_rows.push(vec![back_btn]);
                             let rh = html_to_rich_html(&html);

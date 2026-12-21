@@ -336,18 +336,25 @@ impl Bridge {
         if forum_deleted && new_chat != old_chat_id {
             let owner = self.owner_id();
             if owner > 0 {
+                let en = self.is_en().await;
+                let msg_text = if en {
+                    format!(
+                        "⚠️ Original forum group unavailable (<code>{}</code>). Automatically recreated a new forum group (<code>{}</code>) and migrated <b>{}</b>.",
+                        old_chat_id,
+                        new_chat,
+                        escape_html(&binding.title)
+                    )
+                } else {
+                    format!(
+                        "⚠️ 原话题群不可用（<code>{}</code>），已自动重建新话题群（<code>{}</code>）并迁移「<b>{}</b>」。",
+                        old_chat_id,
+                        new_chat,
+                        escape_html(&binding.title)
+                    )
+                };
                 let _ = self
                     .tg
-                    .send_message(
-                        owner,
-                        &format!(
-                            "⚠️ 原话题群不可用（<code>{}</code>），已自动重建新话题群（<code>{}</code>）并迁移「<b>{}</b>」。",
-                            old_chat_id,
-                            new_chat,
-                            escape_html(&binding.title)
-                        ),
-                        &SendOptions::default(),
-                    )
+                    .send_message(owner, &msg_text, &SendOptions::default())
                     .await;
             }
         }
@@ -489,21 +496,29 @@ impl Bridge {
                         if let Some((_spool_id, file_name, retry_prefix)) = spool_meta
                             && let Some(row) = row_opt
                         {
+                            let en = self.is_en().await;
                             let notice_opts = SendOptions {
                                 topic_id: item.tg_topic_id,
                                 reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
                                     InlineButton::callback(
-                                        "🔄 重试下载",
+                                        if en { "🔄 Retry Download" } else { "🔄 重试下载" },
                                         format!("{retry_prefix}{}", row.id),
                                     )
                                     .with_style("primary"),
                                 ])),
                                 ..Default::default()
                             };
-                            let notice_caption = format!(
-                                "⚠️ <b>大文件上传状态未确认</b>（{}），请核对后再决定是否重试。",
-                                escape_html(file_name)
-                            );
+                            let notice_caption = if en {
+                                format!(
+                                    "⚠️ <b>Large file upload status unconfirmed</b> ({}). Please check before deciding whether to retry.",
+                                    escape_html(file_name)
+                                )
+                            } else {
+                                format!(
+                                    "⚠️ <b>大文件上传状态未确认</b>（{}），请核对后再决定是否重试。",
+                                    escape_html(file_name)
+                                )
+                            };
                             if self
                                 .tg
                                 .send_document(
@@ -591,21 +606,29 @@ impl Bridge {
                         if let Some((_spool_id, file_name, retry_prefix)) = spool_meta
                             && let Some(row) = row_opt
                         {
+                            let en = self.is_en().await;
                             let notice_opts = SendOptions {
                                 topic_id: item.tg_topic_id,
                                 reply_markup: Some(InlineKeyboardMarkup::single_row(vec![
                                     InlineButton::callback(
-                                        "🔄 重试下载",
+                                        if en { "🔄 Retry Download" } else { "🔄 重试下载" },
                                         format!("{retry_prefix}{}", row.id),
                                     )
                                     .with_style("primary"),
                                 ])),
                                 ..Default::default()
                             };
-                            let notice_caption = format!(
-                                "⚠️ <b>大文件上传失败</b>（{}），可点击下方按钮重新下载发送。",
-                                escape_html(file_name)
-                            );
+                            let notice_caption = if en {
+                                format!(
+                                    "⚠️ <b>Large file upload failed</b> ({}). Tap the button below to re-download and send.",
+                                    escape_html(file_name)
+                                )
+                            } else {
+                                format!(
+                                    "⚠️ <b>大文件上传失败</b>（{}），可点击下方按钮重新下载发送。",
+                                    escape_html(file_name)
+                                )
+                            };
                             if self
                                 .tg
                                 .send_document(

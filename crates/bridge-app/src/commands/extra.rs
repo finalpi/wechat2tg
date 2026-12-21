@@ -202,13 +202,21 @@ fn parse_ai(arg: &str, default: i32, en: bool) -> Result<(i64, String, bool)> {
 }
 impl Picker {
     fn render(&self, tok: &str) -> (String, Option<String>, InlineKeyboardMarkup) {
+        let en = bridge_core::is_default_language_en();
         let pages = self.members.len().div_ceil(PAGE).max(1);
         let page = self.page.min(pages.saturating_sub(1));
         let mut rows = vec![];
+        let prev_lbl = if en { "‹ Prev" } else { "‹ 上一页" };
+        let next_lbl = if en { "Next ›" } else { "下一页 ›" };
+        let list_sep = if en { ", " } else { "、" };
 
         match &self.purpose {
             Purpose::Mention { body, query } => {
-                rows.push(vec![button("@所有人", tok, "all")]);
+                rows.push(vec![button(
+                    if en { "@All" } else { "@所有人" },
+                    tok,
+                    "all",
+                )]);
                 let buttons = self
                     .members
                     .iter()
@@ -231,28 +239,35 @@ impl Picker {
                 if pages > 1 {
                     let mut nav = vec![];
                     if page > 0 {
-                        nav.push(button("‹ 上一页", tok, "prev"));
+                        nav.push(button(prev_lbl, tok, "prev"));
                     }
                     nav.push(button(format!("{} / {pages}", page + 1), tok, "noop"));
                     if page + 1 < pages {
-                        nav.push(button("下一页 ›", tok, "next"));
+                        nav.push(button(next_lbl, tok, "next"));
                     }
                     rows.push(nav);
                 }
                 let selected_count = self.selected.len();
                 let next_btn = if selected_count > 0 {
                     let label = if !body.is_empty() {
-                        format!("确认发送（已选 {selected_count} 人）")
+                        if en {
+                            format!("Send ({selected_count} selected)")
+                        } else {
+                            format!("确认发送（已选 {selected_count} 人）")
+                        }
+                    } else if en {
+                        format!("Next ({selected_count} selected)")
                     } else {
                         format!("下一步（已选 {selected_count} 人）")
                     };
                     button(label, tok, "go").with_style("primary")
                 } else {
-                    button("下一步", tok, "go")
+                    button(if en { "Next" } else { "下一步" }, tok, "go")
                 };
                 rows.push(vec![
                     next_btn,
-                    button("❌ 取消", tok, "cancel").with_style("danger"),
+                    button(if en { "❌ Cancel" } else { "❌ 取消" }, tok, "cancel")
+                        .with_style("danger"),
                 ]);
 
                 let chosen_names: Vec<String> = self
@@ -262,53 +277,98 @@ impl Picker {
                     .map(|(_, label)| format!("@{label}"))
                     .collect();
                 let meta_text = if !query.is_empty() {
-                    format!("筛选：{query} · 共 {} 人", self.members.len())
+                    if en {
+                        format!("Filter: {query} · {} member(s)", self.members.len())
+                    } else {
+                        format!("筛选：{query} · 共 {} 人", self.members.len())
+                    }
+                } else if en {
+                    format!("{} member(s) · Multi-select", self.members.len())
                 } else {
                     format!("共 {} 人 · 支持多选", self.members.len())
                 };
-                let header = format!(
-                    "<b>选择要 @ 的群成员</b>（{}）",
-                    escape_html(&meta_text)
-                );
+                let title = if en {
+                    "Select group members to @"
+                } else {
+                    "选择要 @ 的群成员"
+                };
+                let header = if en {
+                    format!("<b>{title}</b> ({})", escape_html(&meta_text))
+                } else {
+                    format!("<b>{title}</b>（{}）", escape_html(&meta_text))
+                };
                 let selected_line = if !chosen_names.is_empty() {
-                    format!(
-                        "\n已选 {} 人：<b>{}</b>\n直接发消息即可发出，或点下方按钮继续。",
-                        chosen_names.len(),
-                        escape_html(&chosen_names.join("、"))
-                    )
+                    if en {
+                        format!(
+                            "\nSelected {}: <b>{}</b>\nSend your message directly, or tap Next below.",
+                            chosen_names.len(),
+                            escape_html(&chosen_names.join(list_sep))
+                        )
+                    } else {
+                        format!(
+                            "\n已选 {} 人：<b>{}</b>\n直接发消息即可发出，或点下方按钮继续。",
+                            chosen_names.len(),
+                            escape_html(&chosen_names.join(list_sep))
+                        )
+                    }
+                } else if en {
+                    "\nTap one or more members, then send your message.".to_string()
                 } else {
                     "\n点选 1 位或多位成员后，直接发送消息内容即可。".to_string()
                 };
                 let mut html = format!("{header}{selected_line}");
+                let body_lbl = if en { "Message: " } else { "内容：" };
                 if !body.is_empty() {
-                    html += &format!("\n内容：{}", escape_html(&truncate_label(body, 460)));
+                    html += &format!("\n{body_lbl}{}", escape_html(&truncate_label(body, 460)));
                 }
                 let mut rich_blocks = vec![
-                    "<h4><b>选择要 @ 的群成员</b></h4>".to_string(),
+                    format!("<h4><b>{title}</b></h4>"),
                     format!("<footer>{}</footer>", escape_html(&meta_text)),
                     "<hr/>".to_string(),
                 ];
                 if !chosen_names.is_empty() {
-                    rich_blocks.push(format!(
-                        "<p>已选 {} 人：<b>{}</b></p>",
-                        chosen_names.len(),
-                        escape_html(&chosen_names.join("、"))
-                    ));
+                    rich_blocks.push(if en {
+                        format!(
+                            "<p>Selected {}: <b>{}</b></p>",
+                            chosen_names.len(),
+                            escape_html(&chosen_names.join(list_sep))
+                        )
+                    } else {
+                        format!(
+                            "<p>已选 {} 人：<b>{}</b></p>",
+                            chosen_names.len(),
+                            escape_html(&chosen_names.join(list_sep))
+                        )
+                    });
                     if !body.is_empty() {
                         rich_blocks.push(format!(
-                            "<p>内容：{}</p>",
+                            "<p>{body_lbl}{}</p>",
                             escape_html(&truncate_label(body, 460))
                         ));
                     }
-                    rich_blocks.push("<footer>直接发消息即可发出，或点下方按钮继续</footer>".to_string());
+                    rich_blocks.push(
+                        if en {
+                            "<footer>Send your message directly, or tap Next below</footer>"
+                        } else {
+                            "<footer>直接发消息即可发出，或点下方按钮继续</footer>"
+                        }
+                        .to_string(),
+                    );
                 } else {
                     if !body.is_empty() {
                         rich_blocks.push(format!(
-                            "<p>内容：{}</p>",
+                            "<p>{body_lbl}{}</p>",
                             escape_html(&truncate_label(body, 460))
                         ));
                     }
-                    rich_blocks.push("<footer>点选 1 位或多位成员后，直接发送消息内容即可</footer>".to_string());
+                    rich_blocks.push(
+                        if en {
+                            "<footer>Tap one or more members, then send your message</footer>"
+                        } else {
+                            "<footer>点选 1 位或多位成员后，直接发送消息内容即可</footer>"
+                        }
+                        .to_string(),
+                    );
                 }
                 (html, Some(rich_blocks.join("\n")), InlineKeyboardMarkup { rows })
             }
@@ -335,31 +395,61 @@ impl Picker {
                 if pages > 1 {
                     let mut nav = vec![];
                     if page > 0 {
-                        nav.push(button("‹ 上一页", tok, "prev"));
+                        nav.push(button(prev_lbl, tok, "prev"));
                     }
                     nav.push(button(format!("{}/{pages}", page + 1), tok, "noop"));
                     if page + 1 < pages {
-                        nav.push(button("下一页 ›", tok, "next"));
+                        nav.push(button(next_lbl, tok, "next"));
                     }
                     rows.push(nav);
                 }
                 let ready = self.ready();
                 let go_btn = if ready {
-                    button(format!("✅ 创建群聊 ({}人)", self.selected.len()), tok, "go")
-                        .with_style("success")
+                    button(
+                        if en {
+                            format!("✅ Create Group ({})", self.selected.len())
+                        } else {
+                            format!("✅ 创建群聊 ({}人)", self.selected.len())
+                        },
+                        tok,
+                        "go",
+                    )
+                    .with_style("success")
                 } else {
-                    button("至少选 2 人", tok, "go")
+                    button(
+                        if en {
+                            "Select at least 2"
+                        } else {
+                            "至少选 2 人"
+                        },
+                        tok,
+                        "go",
+                    )
                 };
-                rows.push(vec![go_btn, button("取消", tok, "cancel")]);
+                rows.push(vec![
+                    go_btn,
+                    button(if en { "Cancel" } else { "取消" }, tok, "cancel"),
+                ]);
 
                 let selected_names: Vec<&str> = self
                     .selected
                     .iter()
                     .filter_map(|idx| self.members.get(*idx).map(|(_, n)| n.as_str()))
                     .collect();
-                let mut lines = vec!["<b>👥 发起微信群聊</b>".to_string()];
+                let mut lines = vec![
+                    if en {
+                        "<b>👥 Create WeChat Group</b>"
+                    } else {
+                        "<b>👥 发起微信群聊</b>"
+                    }
+                    .to_string(),
+                ];
                 if !name.is_empty() {
-                    lines.push(format!("预设群名称：<code>{}</code>", escape_html(name)));
+                    lines.push(if en {
+                        format!("Preset group name: <code>{}</code>", escape_html(name))
+                    } else {
+                        format!("预设群名称：<code>{}</code>", escape_html(name))
+                    });
                 }
                 if !selected_names.is_empty() {
                     let preview = selected_names
@@ -367,23 +457,43 @@ impl Picker {
                         .take(8)
                         .copied()
                         .collect::<Vec<_>>()
-                        .join("、");
+                        .join(list_sep);
                     let more = if selected_names.len() > 8 {
-                        format!(" 等 {} 人", selected_names.len())
+                        if en {
+                            format!(" ({} total)", selected_names.len())
+                        } else {
+                            format!(" 等 {} 人", selected_names.len())
+                        }
                     } else {
                         String::new()
                     };
-                    lines.push(format!(
-                        "已选 <b>{}</b> 人：{}{more}",
-                        selected_names.len(),
-                        escape_html(&preview)
-                    ));
+                    lines.push(if en {
+                        format!(
+                            "Selected <b>{}</b>: {}{more}",
+                            selected_names.len(),
+                            escape_html(&preview)
+                        )
+                    } else {
+                        format!(
+                            "已选 <b>{}</b> 人：{}{more}",
+                            selected_names.len(),
+                            escape_html(&preview)
+                        )
+                    });
                 } else {
-                    lines.push(format!(
-                        "<i>请点选至少 2 位好友（共 {} 位可选，第 {}/{pages} 页）</i>",
-                        self.members.len(),
-                        page + 1
-                    ));
+                    lines.push(if en {
+                        format!(
+                            "<i>Tap at least 2 friends ({} available, Page {}/{pages})</i>",
+                            self.members.len(),
+                            page + 1
+                        )
+                    } else {
+                        format!(
+                            "<i>请点选至少 2 位好友（共 {} 位可选，第 {}/{pages} 页）</i>",
+                            self.members.len(),
+                            page + 1
+                        )
+                    });
                 }
                 let html = lines.join("\n\n");
                 let rich = bridge_core::html_to_rich_html(&html);
@@ -412,55 +522,95 @@ impl Picker {
                 if pages > 1 {
                     let mut nav = vec![];
                     if page > 0 {
-                        nav.push(button("‹ 上一页", tok, "prev"));
+                        nav.push(button(prev_lbl, tok, "prev"));
                     }
                     nav.push(button(format!("{}/{pages}", page + 1), tok, "noop"));
                     if page + 1 < pages {
-                        nav.push(button("下一页 ›", tok, "next"));
+                        nav.push(button(next_lbl, tok, "next"));
                     }
                     rows.push(nav);
                 }
                 let ready = self.ready();
                 let go_btn = if ready {
-                    button(format!("✅ 确认邀请 ({}人)", self.selected.len()), tok, "go")
-                        .with_style("success")
+                    button(
+                        if en {
+                            format!("✅ Confirm Invite ({})", self.selected.len())
+                        } else {
+                            format!("✅ 确认邀请 ({}人)", self.selected.len())
+                        },
+                        tok,
+                        "go",
+                    )
+                    .with_style("success")
                 } else {
-                    button("请选择好友", tok, "go")
+                    button(
+                        if en {
+                            "Select friends"
+                        } else {
+                            "请选择好友"
+                        },
+                        tok,
+                        "go",
+                    )
                 };
-                rows.push(vec![go_btn, button("取消", tok, "cancel")]);
+                rows.push(vec![
+                    go_btn,
+                    button(if en { "Cancel" } else { "取消" }, tok, "cancel"),
+                ]);
 
                 let selected_names: Vec<&str> = self
                     .selected
                     .iter()
                     .filter_map(|idx| self.members.get(*idx).map(|(_, n)| n.as_str()))
                     .collect();
-                let mut lines = vec![format!(
-                    "<b>➕ 邀请好友进群 · {}</b>",
-                    escape_html(room_name)
-                )];
+                let mut lines = vec![if en {
+                    format!("<b>➕ Invite Friends · {}</b>", escape_html(room_name))
+                } else {
+                    format!("<b>➕ 邀请好友进群 · {}</b>", escape_html(room_name))
+                }];
                 if !selected_names.is_empty() {
                     let preview = selected_names
                         .iter()
                         .take(8)
                         .copied()
                         .collect::<Vec<_>>()
-                        .join("、");
+                        .join(list_sep);
                     let more = if selected_names.len() > 8 {
-                        format!(" 等 {} 人", selected_names.len())
+                        if en {
+                            format!(" ({} total)", selected_names.len())
+                        } else {
+                            format!(" 等 {} 人", selected_names.len())
+                        }
                     } else {
                         String::new()
                     };
-                    lines.push(format!(
-                        "已选 <b>{}</b> 人：{}{more}",
-                        selected_names.len(),
-                        escape_html(&preview)
-                    ));
+                    lines.push(if en {
+                        format!(
+                            "Selected <b>{}</b>: {}{more}",
+                            selected_names.len(),
+                            escape_html(&preview)
+                        )
+                    } else {
+                        format!(
+                            "已选 <b>{}</b> 人：{}{more}",
+                            selected_names.len(),
+                            escape_html(&preview)
+                        )
+                    });
                 } else {
-                    lines.push(format!(
-                        "<i>请点选至少 1 位好友（共 {} 位可选，第 {}/{pages} 页）</i>",
-                        self.members.len(),
-                        page + 1
-                    ));
+                    lines.push(if en {
+                        format!(
+                            "<i>Tap at least 1 friend ({} available, Page {}/{pages})</i>",
+                            self.members.len(),
+                            page + 1
+                        )
+                    } else {
+                        format!(
+                            "<i>请点选至少 1 位好友（共 {} 位可选，第 {}/{pages} 页）</i>",
+                            self.members.len(),
+                            page + 1
+                        )
+                    });
                 }
                 let html = lines.join("\n\n");
                 let rich = bridge_core::html_to_rich_html(&html);
@@ -476,6 +626,7 @@ impl Picker {
         }
     }
     fn toggle(&mut self, op: &str) -> Result<()> {
+        let en = bridge_core::is_default_language_en();
         match op {
             "noop" => return Ok(()),
             "next" if (self.page + 1) * PAGE < self.members.len() => self.page += 1,
@@ -489,13 +640,31 @@ impl Picker {
                     .parse::<usize>()
                     .ok()
                     .filter(|i| *i < self.members.len())
-                    .context("选项已失效")?;
+                    .context(if en {
+                        "Selection expired"
+                    } else {
+                        "选项已失效"
+                    })?;
                 self.all = false;
                 if !self.selected.remove(&idx) {
                     if matches!(self.purpose, Purpose::Mention { .. }) {
-                        ensure!(self.selected.len() < 20, "单条消息最多 @ 20 位成员");
+                        ensure!(
+                            self.selected.len() < 20,
+                            if en {
+                                "You can mention at most 20 members in one message"
+                            } else {
+                                "单条消息最多 @ 20 位成员"
+                            }
+                        );
                     } else {
-                        ensure!(self.selected.len() < 40, "单次最多选择 40 位好友");
+                        ensure!(
+                            self.selected.len() < 40,
+                            if en {
+                                "You can select at most 40 friends at once"
+                            } else {
+                                "单次最多选择 40 位好友"
+                            }
+                        );
                     }
                     self.selected.insert(idx);
                 }
@@ -529,12 +698,24 @@ fn decode_qr_luma(img: image::GrayImage) -> Result<Vec<String>> {
 }
 
 fn decode_qr(bytes: Vec<u8>) -> Result<String> {
-    ensure!(bytes.len() <= 10 * 1024 * 1024, "二维码图片过大");
+    let en = bridge_core::is_default_language_en();
+    ensure!(
+        bytes.len() <= 10 * 1024 * 1024,
+        if en {
+            "QR code image is too large"
+        } else {
+            "二维码图片过大"
+        }
+    );
     let reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()?;
     let (w, h) = reader.into_dimensions()?;
     ensure!(
         u64::from(w) * u64::from(h) <= 25_000_000,
-        "二维码图片分辨率过高"
+        if en {
+            "QR code image resolution is too high"
+        } else {
+            "二维码图片分辨率过高"
+        }
     );
     let img = image::load_from_memory(&bytes)?
         .thumbnail(2048, 2048)
@@ -575,11 +756,25 @@ fn decode_qr(bytes: Vec<u8>) -> Result<String> {
     for pass in candidates {
         let decoded = decode_qr_luma(pass)?;
         if !decoded.is_empty() {
-            ensure!(decoded.len() == 1, "请一次只提供一个二维码");
+            ensure!(
+                decoded.len() == 1,
+                if en {
+                    "Please provide only one QR code at a time"
+                } else {
+                    "请一次只提供一个二维码"
+                }
+            );
             return Ok(decoded.into_iter().next().unwrap());
         }
     }
-    anyhow::bail!("无法识别二维码，请发送清晰截图或链接")
+    anyhow::bail!(
+        "{}",
+        if en {
+            "Could not recognize QR code. Please send a clearer screenshot or link."
+        } else {
+            "无法识别二维码，请发送清晰截图或链接"
+        }
+    )
 }
 impl Bridge {
     pub(crate) async fn effective_ai_context_limit(&self) -> i32 {
@@ -683,6 +878,7 @@ impl Bridge {
         else {
             return false;
         };
+        let en = self.is_en().await;
         let _route_guard = self.group_create_lock.read().await;
         let binding_ok = (p.command == "/remark" && p.subject.is_some())
             || matches!(self.current_target(msg).await, Ok(t) if t == p.binding);
@@ -694,7 +890,11 @@ impl Bridge {
                 .tg
                 .send_message(
                     msg.chat.id,
-                    "操作已过期或绑定已改变，消息未发送。",
+                    if en {
+                        "Action expired or binding changed; message not sent."
+                    } else {
+                        "操作已过期或绑定已改变，消息未发送。"
+                    },
                     &reply_opts(msg),
                 )
                 .await;
@@ -718,7 +918,11 @@ impl Bridge {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    let banner = format!("❌ 操作失败：{}", escape_html(&e.to_string()));
+                    let banner = if en {
+                        format!("❌ Action failed: {}", escape_html(&e.to_string()))
+                    } else {
+                        format!("❌ 操作失败：{}", escape_html(&e.to_string()))
+                    };
                     self.show_group_panel_card_ref(
                         msg.chat.id,
                         msg.message_thread_id,
