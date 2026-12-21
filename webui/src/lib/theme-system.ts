@@ -1,6 +1,13 @@
-import {useCallback, useEffect, useState} from 'react'
+import {useCallback, useEffect, useRef, useState} from 'react'
+import {
+  runCircularThemeTransition,
+  type ResolvedTheme,
+  type ThemePreference,
+  type ThemeTransitionTrigger,
+} from './theme-transition'
 
-export type ThemeMode = 'light' | 'dark'
+export type ThemeMode = ResolvedTheme
+export type {ThemePreference, ThemeTransitionTrigger}
 export type SurfaceMaterial = 'carbon' | 'onyx' | 'slate' | 'midnight' | 'graphite'
 export type AccentPalette = 'emerald' | 'sky' | 'indigo' | 'amber' | 'rose' | 'cyan'
 
@@ -37,61 +44,166 @@ export const ACCENT_OPTIONS: ReadonlyArray<{
   {id: 'cyan', label: '青碧', enLabel: 'Cyan', swatchClass: 'swatch-accent-cyan'},
 ]
 
-function readInitialTheme(): ThemeMode {
-  const saved = localStorage.getItem(THEME_KEY)
-  if (saved === 'dark' || saved === 'light') return saved
-  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+function readSystemTheme(): ThemeMode {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+}
+
+function readInitialPreference(): ThemePreference {
+  try {
+    const saved = localStorage.getItem(THEME_KEY)
+    if (saved === 'dark' || saved === 'light' || saved === 'system') return saved
+  } catch {
+    // Ignore storage access errors in restricted contexts.
+  }
+  return 'system'
 }
 
 function readInitialSurface(): SurfaceMaterial {
-  const saved = localStorage.getItem(SURFACE_KEY) as SurfaceMaterial | null
-  return SURFACE_OPTIONS.some(o => o.id === saved) ? saved! : 'carbon'
+  try {
+    const saved = localStorage.getItem(SURFACE_KEY) as SurfaceMaterial | null
+    return SURFACE_OPTIONS.some(o => o.id === saved) ? saved! : 'carbon'
+  } catch {
+    return 'carbon'
+  }
 }
 
 function readInitialAccent(): AccentPalette {
-  const saved = localStorage.getItem(ACCENT_KEY) as AccentPalette | null
-  return ACCENT_OPTIONS.some(o => o.id === saved) ? saved! : 'emerald'
+  try {
+    const saved = localStorage.getItem(ACCENT_KEY) as AccentPalette | null
+    return ACCENT_OPTIONS.some(o => o.id === saved) ? saved! : 'emerald'
+  } catch {
+    return 'emerald'
+  }
+}
+
+function applyThemeDom(theme: ThemeMode, preference?: ThemePreference): void {
+  const root = document.documentElement
+  root.classList.toggle('dark', theme === 'dark')
+  if (preference) {
+    root.setAttribute('data-theme-preference', preference)
+  }
+  const meta = document.querySelector('meta[name="theme-color"]')
+  if (meta) {
+    meta.setAttribute('content', theme === 'dark' ? '#0f1117' : '#ffffff')
+  }
 }
 
 export interface ThemeSystem {
   theme: ThemeMode
+  preference: ThemePreference
   surface: SurfaceMaterial
   accent: AccentPalette
-  setTheme: (next: ThemeMode) => void
-  toggleTheme: () => void
+  setTheme: (next: ThemeMode, trigger?: ThemeTransitionTrigger) => void
+  setPreference: (next: ThemePreference, trigger?: ThemeTransitionTrigger) => void
+  toggleTheme: (trigger?: ThemeTransitionTrigger) => void
   setSurface: (next: SurfaceMaterial) => void
   setAccent: (next: AccentPalette) => void
 }
 
 export function useThemeSystem(persist = true): ThemeSystem {
-  const [theme, setThemeState] = useState<ThemeMode>(readInitialTheme)
+  const [preference, setPreferenceState] = useState<ThemePreference>(readInitialPreference)
+  const [systemTheme, setSystemTheme] = useState<ThemeMode>(readSystemTheme)
   const [surface, setSurfaceState] = useState<SurfaceMaterial>(readInitialSurface)
   const [accent, setAccentState] = useState<AccentPalette>(readInitialAccent)
 
+  const theme: ThemeMode = preference === 'system' ? systemTheme : preference
+  const themeRef = useRef<ThemeMode>(theme)
+  themeRef.current = theme
+  const systemThemeRef = useRef<ThemeMode>(systemTheme)
+  systemThemeRef.current = systemTheme
+
   useEffect(() => {
-    const root = document.documentElement
-    root.classList.toggle('dark', theme === 'dark')
-    const meta = document.querySelector('meta[name="theme-color"]')
-    if (meta) {
-      meta.setAttribute('content', theme === 'dark' ? '#0f1117' : '#ffffff')
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)')
+    if (!media) return
+    const onChange = (event: MediaQueryListEvent) => {
+      setSystemTheme(event.matches ? 'dark' : 'light')
     }
-    if (persist) localStorage.setItem(THEME_KEY, theme)
-  }, [theme, persist])
+    media.addEventListener('change', onChange)
+    return () => media.removeEventListener('change', onChange)
+  }, [])
+
+  useEffect(() => {
+    applyThemeDom(theme, preference)
+    if (persist) {
+      try {
+        localStorage.setItem(THEME_KEY, preference)
+      } catch {
+        // Ignore quota / privacy mode write errors.
+      }
+    }
+  }, [theme, preference, persist])
 
   useEffect(() => {
     document.documentElement.setAttribute('data-surface', surface)
-    if (persist) localStorage.setItem(SURFACE_KEY, surface)
+    if (persist) {
+      try {
+        localStorage.setItem(SURFACE_KEY, surface)
+      } catch {
+        // Ignore storage errors.
+      }
+    }
   }, [surface, persist])
 
   useEffect(() => {
     document.documentElement.setAttribute('data-accent', accent)
-    if (persist) localStorage.setItem(ACCENT_KEY, accent)
+    if (persist) {
+      try {
+        localStorage.setItem(ACCENT_KEY, accent)
+      } catch {
+        // Ignore storage errors.
+      }
+    }
   }, [accent, persist])
 
-  const setTheme = useCallback((next: ThemeMode) => setThemeState(next), [])
-  const toggleTheme = useCallback(() => setThemeState(prev => (prev === 'dark' ? 'light' : 'dark')), [])
+  const setPreference = useCallback((next: ThemePreference, trigger?: ThemeTransitionTrigger) => {
+    const resolvedNext: ThemeMode = next === 'system' ? systemThemeRef.current : next
+    const current = themeRef.current
+    if (resolvedNext === current) {
+      setPreferenceState(next)
+      return
+    }
+    runCircularThemeTransition({
+      currentTheme: current,
+      nextTheme: resolvedNext,
+      trigger,
+      animate: trigger !== undefined,
+      applyDom: resolved => applyThemeDom(resolved, next),
+      commitState: () => setPreferenceState(next),
+    })
+  }, [])
+
+  const setTheme = useCallback(
+    (next: ThemeMode, trigger?: ThemeTransitionTrigger) => {
+      setPreference(next, trigger)
+    },
+    [setPreference],
+  )
+
+  const toggleTheme = useCallback((trigger?: ThemeTransitionTrigger) => {
+    const current = themeRef.current
+    const next: ThemeMode = current === 'dark' ? 'light' : 'dark'
+    runCircularThemeTransition({
+      currentTheme: current,
+      nextTheme: next,
+      trigger,
+      animate: true,
+      applyDom: resolved => applyThemeDom(resolved, next),
+      commitState: () => setPreferenceState(next),
+    })
+  }, [])
+
   const setSurface = useCallback((next: SurfaceMaterial) => setSurfaceState(next), [])
   const setAccent = useCallback((next: AccentPalette) => setAccentState(next), [])
 
-  return {theme, surface, accent, setTheme, toggleTheme, setSurface, setAccent}
+  return {
+    theme,
+    preference,
+    surface,
+    accent,
+    setTheme,
+    setPreference,
+    toggleTheme,
+    setSurface,
+    setAccent,
+  }
 }

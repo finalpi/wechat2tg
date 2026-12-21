@@ -1,4 +1,4 @@
-import {Check, Moon, Palette, Sun} from 'lucide-react'
+import {Check, Monitor, Moon, Palette, Sun} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger} from '@/components/ui/dialog'
 import {ACCENT_OPTIONS, SURFACE_OPTIONS, type ThemeSystem} from '@/lib/theme-system'
@@ -7,18 +7,18 @@ import {cn} from '@/lib/utils'
 
 export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
   const {t, isEn} = useI18n()
-  const {theme, surface, accent, setTheme, setSurface, setAccent} = themeSystem
+  const {theme, preference, surface, accent, setTheme, setPreference, setSurface, setAccent} = themeSystem
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-col gap-2">
         <span className="text-xs font-medium text-muted-foreground">{t('外观模式', 'Color Mode')}</span>
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-3 gap-2">
           <button
             type="button"
-            onClick={() => setTheme('light')}
+            onClick={e => setPreference('light', e)}
             className={cn(
-              'flex items-center justify-center gap-2 rounded-xl border px-3 py-2 text-sm font-medium transition-colors',
-              theme === 'light'
+              'flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-sm font-medium transition-colors',
+              preference === 'light'
                 ? 'border-primary/40 bg-primary/15 text-primary ring-1 ring-primary/25'
                 : 'border-border/80 bg-background/50 text-foreground hover:bg-accent',
             )}
@@ -27,15 +27,27 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
           </button>
           <button
             type="button"
-            onClick={() => setTheme('dark')}
+            onClick={e => setPreference('dark', e)}
             className={cn(
-              'flex items-center justify-center gap-2 rounded-xl border px-3 py-2 text-sm font-medium transition-colors',
-              theme === 'dark'
+              'flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-sm font-medium transition-colors',
+              preference === 'dark'
                 ? 'border-primary/40 bg-primary/15 text-primary ring-1 ring-primary/25'
                 : 'border-border/80 bg-background/50 text-foreground hover:bg-accent',
             )}
           >
             <Moon className="size-4" /> {t('深色', 'Dark')}
+          </button>
+          <button
+            type="button"
+            onClick={e => setPreference('system', e)}
+            className={cn(
+              'flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-sm font-medium transition-colors',
+              preference === 'system'
+                ? 'border-primary/40 bg-primary/15 text-primary ring-1 ring-primary/25'
+                : 'border-border/80 bg-background/50 text-foreground hover:bg-accent',
+            )}
+          >
+            <Monitor className="size-4" /> {t('跟随系统', 'System')}
           </button>
         </div>
       </div>
@@ -54,9 +66,9 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
               <button
                 key={option.id}
                 type="button"
-                onClick={() => {
+                onClick={e => {
                   setSurface(option.id)
-                  if (theme !== 'dark') setTheme('dark')
+                  if (theme !== 'dark') setTheme('dark', e)
                 }}
                 className={cn(
                   'flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors',

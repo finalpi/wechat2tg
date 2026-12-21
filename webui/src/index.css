@@ -331,3 +331,29 @@
     transform: translateX(260%);
   }
 }
+
+/* Circular-ripple theme switch (View Transitions API, Telegram / VitePress style) */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html[data-theme-transition="to-dark"]::view-transition-old(root) {
+  z-index: 1;
+}
+html[data-theme-transition="to-dark"]::view-transition-new(root) {
+  z-index: 9999;
+}
+
+html[data-theme-transition="to-light"]::view-transition-old(root) {
+  z-index: 9999;
+}
+html[data-theme-transition="to-light"]::view-transition-new(root) {
+  z-index: 1;
+}
+
+html[data-theme-transition="reduced"],
+html[data-theme-transition="reduced"] body {
+  transition: background-color 150ms ease, color 150ms ease;
+}

@@ -1,6 +1,7 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {AlertCircle, Archive, ArrowDown, ArrowLeft, Command, Languages, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRight, Users, Settings, Sun, Moon, LogOut, QrCode, Send, Sparkles, Upload} from 'lucide-react'
+import {AlertCircle, Archive, ArrowDown, ArrowLeft, Command, Languages, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, PanelRight, Users, Settings, LogOut, QrCode, Send, Sparkles, Upload} from 'lucide-react'
+import {ThemeToggle} from '@/components/theme-toggle'
 import {AccountConnectDialog} from './account-connect-dialog'
 import {NotificationSettingsDialog} from './notification-settings'
 import {ChatInfoDialog, CreateGroupDialog} from './chat-management-dialogs'
@@ -1441,16 +1442,15 @@ export function MessagesPanel({
           >
             <Languages className="size-[18px]" />
           </Button>
-          <Button
+          <ThemeToggle
+            theme={theme}
+            onToggle={onToggleTheme}
             variant="ghost"
             size="icon"
             aria-label={t('侧栏切换主题', 'Toggle theme')}
             title={theme === 'dark' ? t('切换浅色主题', 'Switch to light mode') : t('切换深色主题', 'Switch to dark mode')}
-            onClick={onToggleTheme}
             className="size-10 rounded-xl text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-          >
-            {theme === 'dark' ? <Sun className="size-[18px]" /> : <Moon className="size-[18px]" />}
-          </Button>
+          />
           <ThemePaletteDialog themeSystem={themeSystem} />
           {onManage && (
             <Button

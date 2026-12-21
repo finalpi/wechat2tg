@@ -1,6 +1,8 @@
 import {useEffect,useState} from 'react'
-import {Menu,Settings,Sun,Moon,Download,RefreshCw,LogOut,Maximize,Minimize,Languages} from 'lucide-react'
+import {Menu,Settings,Download,RefreshCw,LogOut,Maximize,Minimize,Languages} from 'lucide-react'
 import {Button} from '@/components/ui/button'
+import {ThemeToggle} from '@/components/theme-toggle'
+import type {ThemeTransitionTrigger} from '@/lib/theme-system'
 import {Dialog,DialogTrigger,DialogContent,DialogHeader,DialogTitle,DialogDescription,DialogClose} from '@/components/ui/dialog'
 import {Alert,AlertDescription} from '@/components/ui/alert'
 import type {usePwa} from '@/lib/use-pwa'
@@ -8,7 +10,7 @@ import {useI18n} from '@/lib/i18n'
 import {TelegramHomeScreen} from './telegram-home-screen'
 
 export function ChatMenu({theme,onToggleTheme,onManage,onLogout,miniApp,pwa}:{
-  theme:'light'|'dark';onToggleTheme:()=>void;onManage:()=>void;onLogout:()=>void;miniApp:boolean;pwa:ReturnType<typeof usePwa>
+  theme:'light'|'dark';onToggleTheme:(trigger?:ThemeTransitionTrigger)=>void;onManage:()=>void;onLogout:()=>void;miniApp:boolean;pwa:ReturnType<typeof usePwa>
 }) {
   const {isEn, toggleLocale, t} = useI18n()
   const [help,setHelp] = useState(false)
@@ -24,7 +26,7 @@ export function ChatMenu({theme,onToggleTheme,onManage,onLogout,miniApp,pwa}:{
       <div className="flex flex-col gap-2">
         <DialogClose asChild><Button variant="outline" onClick={onManage}><Settings data-icon="inline-start" />{t('管理设置', 'Manage Settings')}</Button></DialogClose>
         <Button variant="outline" onClick={toggleLocale}><Languages data-icon="inline-start" />{isEn ? '语言：切换到中文' : 'Language: Switch to English'}</Button>
-        <Button variant="outline" aria-label={t('切换主题', 'Toggle theme')} onClick={onToggleTheme}>{theme==='dark'?<Sun data-icon="inline-start" />:<Moon data-icon="inline-start" />}{t('切换主题', 'Toggle Theme')}</Button>
+        <ThemeToggle theme={theme} onToggle={onToggleTheme} variant="outline" iconClassName="size-4" aria-label={t('切换主题', 'Toggle theme')}>{t('切换主题', 'Toggle Theme')}</ThemeToggle>
         {!miniApp && document.fullscreenEnabled && <Button variant="outline" onClick={()=>void toggleFullscreen()}>{fullscreen?<Minimize />:<Maximize />}{fullscreen?t('退出浏览器全屏', 'Exit Fullscreen'):t('浏览器全屏', 'Browser Fullscreen')}</Button>}
         {miniApp && <TelegramHomeScreen />}
         {!miniApp && !pwa.installed && <Button variant="outline" onClick={()=>{setHelp(true);void pwa.install().then(ok=>{if(ok)setHelp(false)})}}><Download data-icon="inline-start" />{t('安装应用', 'Install App')}</Button>}
