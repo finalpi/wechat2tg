@@ -12,7 +12,7 @@ import {MessageService} from '../service/MessageService'
 import {WeChatClient} from './WechatClient'
 import {DeletedMessage} from 'telegram/events/DeletedMessage'
 import {BindGroupService} from '../service/BindGroupService'
-import {NewMessage} from 'telegram/events'
+import {NewMessage, Raw} from 'telegram/events'
 import {returnBigInt} from 'telegram/Helpers'
 import sharp from 'sharp'
 import fs from 'node:fs'
@@ -24,6 +24,7 @@ import {getTelegramThreadId} from '../util/TelegramTopicUtils'
 import {TelegramChatFolderService} from '../service/TelegramChatFolderService'
 import {TelegramAutoArchiveService} from '../service/TelegramAutoArchiveService'
 import {telegramLocationFields} from '../util/WechatLocation'
+import {TelegramMessageMapService} from '../service/TelegramMessageMapService'
 
 export class UserMTProtoClient extends AbstractClient {
     private handlersAttached = false
@@ -31,18 +32,58 @@ export class UserMTProtoClient extends AbstractClient {
     private attachEventHandlers() {
         if (this.handlersAttached) return
         this.handlersAttached = true
+        this.client?.addEventHandler(async (update: any) => {
+            const kind = update?.className
+            if (kind !== 'UpdateNewMessage' && kind !== 'UpdateNewChannelMessage') return
+            const m = update.message
+            const from = m?.fromId
+            const fromId = from?.className === 'PeerUser'
+                ? String(from.userId)
+                : from?.className === 'PeerChat'
+                    ? `chat:${from.chatId}`
+                    : from?.className === 'PeerChannel'
+                        ? `channel:${from.channelId}`
+                        : ''
+            const chatId = Number(String(m?.chatId ?? ''))
+            if (!Number.isSafeInteger(chatId)) return
+            TelegramMessageMapService.getInstance().recordUserMessage({
+                chatId,
+                fromId,
+                date: Number(m?.date) || 0,
+                text: String(m?.message ?? ''),
+                userMsgId: Number(m?.id),
+            })
+        }, new Raw({types: [Api.UpdateNewMessage, Api.UpdateNewChannelMessage]}))
         this.client?.addEventHandler(async event => {
-            // Telegram omits the peer for some delete events. IDs alone are not globally unique.
-            const chatId = Number(event.chatId?.toString())
-            if (!Number.isSafeInteger(chatId) || !chatId) return
+            // Telegram omits the peer for delete updates in private chats and basic
+            // groups (UpdateDeleteMessages); supergroups/channels include it. For the
+            // peerless case resolve stored outgoing receipts by message ID alone.
+            const rawChatId = Number(event.chatId?.toString())
+            const chatId = Number.isSafeInteger(rawChatId) && rawChatId ? rawChatId : undefined
+            const wxClient: WeChatClient = UserMTProtoClient.getSpyClient('wxClient') as WeChatClient
+            if (!wxClient?.wxInfo?.wxid) return
+
             for (const deletedId of event.deletedIds) {
-                const msg = await MessageService.getInstance().getByBotMsgId(chatId, deletedId)
-                if (!msg || msg.chatId !== chatId) continue
+                const byUser = await MessageService.getInstance().getAllByUserMsgId(deletedId)
+                const byBot = chatId
+                    ? [await MessageService.getInstance().getByBotMsgId(chatId, deletedId)]
+                    : await MessageService.getInstance().getAllByBotMsgId(deletedId)
+                const candidates = [...byUser]
+                for (const row of byBot) {
+                    if (row && !candidates.some(candidate => candidate.id === row.id)) candidates.push(row)
+                }
+                for (const msg of candidates) {
+                    if (!msg) continue
+                    if (chatId && msg.chatId !== chatId) continue
+                    if (!chatId && String(msg.chatId).startsWith('-100')) continue
+                    if (wxClient.wxInfo.wxid !== msg.wxSenderId) continue
 
-                const wxClient: WeChatClient = UserMTProtoClient.getSpyClient('wxClient') as WeChatClient
-                if (!wxClient?.wxInfo?.wxid || wxClient.wxInfo.wxid !== msg.wxSenderId) continue
-
-                await wxClient.revokeMessage(msg)
+                    try {
+                        await wxClient.revokeMessage(msg)
+                    } catch (error: any) {
+                        console.warn(`Telegram 删除消息同步微信失败: chatId=${msg.chatId}, tgMsgId=${deletedId}: ${error?.message || error}`)
+                    }
+                }
             }
         }, new DeletedMessage({}))
 
