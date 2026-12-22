@@ -1,20 +1,17 @@
 import {useEffect, useState} from 'react'
+import {Archive, Lock, MapPin, Megaphone} from 'lucide-react'
 import {
-  Archive,
-  Check,
-  Compass,
-  Copy,
-  Lock,
-  LogOut,
-  MapPin,
-  Megaphone,
-  Pencil,
-  Plus,
-  Trash2,
-  UserPlus,
-  Users,
-  X,
-} from 'lucide-react'
+  CfAdd as Plus,
+  CfCheck as Check,
+  CfCopy as Copy,
+  CfEveryone as Users,
+  CfGlobe as Compass,
+  CfLogout as LogOut,
+  CfPencil as Pencil,
+  CfPersonAdd as UserPlus,
+  CfRemove as X,
+  CfTrash as Trash2,
+} from '@/components/campfire-icons'
 import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'
 import {Textarea} from '@/components/ui/textarea'

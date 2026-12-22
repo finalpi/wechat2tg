@@ -1,5 +1,13 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react'
-import {Check, Download, FileText, ImageIcon, Music, Play, RefreshCw, X} from 'lucide-react'
+import {ImageIcon, Music} from 'lucide-react'
+import {
+  CfCheck as Check,
+  CfDownload as Download,
+  CfFileText as FileText,
+  CfPlay as Play,
+  CfRefresh as RefreshCw,
+  CfRemove as X,
+} from '@/components/campfire-icons'
 import {Button} from '@/components/ui/button'
 import {Spinner} from '@/components/ui/spinner'
 import {Progress, formatTransferProgress, formatTransferSize} from '@/components/ui/progress'

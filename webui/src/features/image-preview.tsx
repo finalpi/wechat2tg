@@ -1,5 +1,6 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react'
-import {Download, RotateCw, X} from 'lucide-react'
+import {RotateCw} from 'lucide-react'
+import {CfDownload, CfRemove} from '@/components/campfire-icons'
 import {Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger} from '@/components/ui/dialog'
 import {clampImagePan, imageLayout} from '@/lib/image-viewer'
 import {fitPreviewDimensions, type MediaDimensions} from '@/lib/scroll-anchor'
@@ -86,7 +87,7 @@ export function ImagePreview({url, name, emoji = false, intrinsicSize, animateRe
           aria-label={t('关闭预览', 'Close preview')}
           className="fixed right-4 top-4 z-20 flex size-10 items-center justify-center rounded-full border border-white/30 bg-black/60 text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 md:right-6 md:top-6"
         >
-          <X className="size-5" />
+          <CfRemove className="size-4" />
         </button>
       </DialogClose>
 
@@ -111,7 +112,7 @@ export function ImagePreview({url, name, emoji = false, intrinsicSize, animateRe
           title={t('下载图片', 'Download image')}
           className="flex size-10 items-center justify-center rounded-full border border-white/30 bg-black/60 text-white transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
         >
-          <Download className="size-4" />
+          <CfDownload className="size-4" />
         </a>
       </div>
 

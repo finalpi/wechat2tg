@@ -1,4 +1,5 @@
-import {Bell, BellOff, BellRing, Volume2} from 'lucide-react'
+import {Volume2} from 'lucide-react'
+import {CfBell, CfBellAlert, CfBellOff} from '@/components/campfire-icons'
 import {Button} from '@/components/ui/button'
 import {Switch} from '@/components/ui/switch'
 import {Label} from '@/components/ui/label'
@@ -37,12 +38,12 @@ export function NotificationSettingsDialog({
           aria-label={t('浏览器消息通知', 'Browser notifications')}
           title={active ? t('浏览器通知已开启（点击设置）', 'Notifications enabled (click to configure)') : t('开启浏览器消息通知', 'Enable browser notifications')}
           className={cn(
-            'relative shrink-0 rounded-xl',
-            rail && 'size-10 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground',
-            rail && active && 'bg-primary/15 text-primary ring-1 ring-primary/25 hover:bg-primary/20 hover:text-primary',
+            'relative shrink-0 rounded-full',
+            rail && 'size-9 border border-transparent text-muted-foreground hover:bg-muted hover:text-foreground',
+            rail && active && 'border-border bg-muted text-foreground',
           )}
         >
-          {active ? <BellRing className="size-[18px]" /> : permission === 'denied' ? <BellOff className="size-[18px]" /> : <Bell className="size-[18px]" />}
+          {active ? <CfBellAlert className="size-[17px]" /> : permission === 'denied' ? <CfBellOff className="size-[17px]" /> : <CfBell className="size-[17px]" />}
           {active && (
             <span
               aria-hidden="true"

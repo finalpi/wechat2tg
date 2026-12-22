@@ -1,18 +1,16 @@
 import {useEffect, useMemo, useState} from 'react'
+import {Lock, Megaphone, ShieldCheck} from 'lucide-react'
 import {
-  Check,
-  Lock,
-  LogOut,
-  Megaphone,
-  MoreHorizontal,
-  Plus,
-  Search,
-  ShieldCheck,
-  Trash2,
-  UserPlus,
-  Users,
-  X,
-} from 'lucide-react'
+  CfAdd as Plus,
+  CfCheck as Check,
+  CfEveryone as Users,
+  CfLogout as LogOut,
+  CfMenuDots as MoreHorizontal,
+  CfPersonAdd as UserPlus,
+  CfRemove as X,
+  CfSearch as Search,
+  CfTrash as Trash2,
+} from '@/components/campfire-icons'
 import {Button} from '@/components/ui/button'
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger} from '@/components/ui/dialog'
 import {Input} from '@/components/ui/input'

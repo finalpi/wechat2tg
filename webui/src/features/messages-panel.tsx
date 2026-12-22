@@ -1,6 +1,24 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {AlertCircle, Archive, ArrowDown, ArrowLeft, Command, Compass, Languages, RefreshCw, Search, MessageSquare, Reply, Undo2, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Users, Settings, LogOut, QrCode, Send, Sparkles, Upload} from 'lucide-react'
+import {Archive, Command, Languages, PanelLeftClose, PanelLeftOpen, Send, Undo2, Upload} from 'lucide-react'
+import {
+  CfAlert as AlertCircle,
+  CfArrowDown as ArrowDown,
+  CfArrowLeft as ArrowLeft,
+  CfBoost as Sparkles,
+  CfEveryone as Users,
+  CfGlobe as Compass,
+  CfLogout as LogOut,
+  CfMenuDots as MoreHorizontal,
+  CfMessages as MessageSquare,
+  CfMessagesEmpty,
+  CfMessagesOutlined,
+  CfQrCode as QrCode,
+  CfRefresh as RefreshCw,
+  CfReply as Reply,
+  CfSearch as Search,
+  CfSettings as Settings,
+} from '@/components/campfire-icons'
 import {ThemeToggle} from '@/components/theme-toggle'
 import {AccountConnectDialog} from './account-connect-dialog'
 import {NotificationSettingsDialog} from './notification-settings'
@@ -29,7 +47,7 @@ import {Badge} from '@/components/ui/badge'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Spinner} from '@/components/ui/spinner'
 import {Tabs, TabsList, TabsTrigger} from '@/components/ui/tabs'
-import {Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription} from '@/components/ui/empty'
+import {Empty, EmptyHeader, EmptyTitle, EmptyDescription} from '@/components/ui/empty'
 import {MessageGroup} from '@/components/ui/message'
 import {groupChatMessages} from '@/lib/message-groups'
 import {ChatMessageCard} from './chat-message-card'
@@ -98,9 +116,7 @@ function Placeholder({title, detail}: {title: string; detail?: string}) {
   return (
     <Empty>
       <EmptyHeader>
-        <EmptyMedia variant="icon" className="rounded-2xl bg-primary/15 text-primary ring-1 ring-primary/25">
-          <MessageSquare />
-        </EmptyMedia>
+        <CfMessagesEmpty className="size-16 text-foreground/20" />
         <EmptyTitle className="text-foreground/90">{title}</EmptyTitle>
         {detail && <EmptyDescription>{detail}</EmptyDescription>}
       </EmptyHeader>
@@ -1445,7 +1461,7 @@ export function MessagesPanel({
                 !settingsOpen && view === 'chats' && 'border-border bg-muted text-foreground',
               )}
             >
-              <MessageSquare className="size-[18px]" />
+              {!settingsOpen && view === 'chats' ? <MessageSquare className="size-[17px]" /> : <CfMessagesOutlined className="size-[17px]" />}
               {totalUnread > 0 && (
                 <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--cf-ink)] px-1 text-[9px] font-semibold tabular-nums text-[var(--cf-ink-foreground)]">
                   {totalUnread > 99 ? '99+' : totalUnread}

@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react'
-import {ArrowLeft, ArrowUp, Eraser, Search} from 'lucide-react'
+import {CfArrowLeft, CfArrowUp, CfBroom, CfSearch} from '@/components/campfire-icons'
 import {Spinner} from '@/components/ui/spinner'
 import {ContactAvatar} from './message-content'
 import {messagesApi, messageError, type ChatMessage, type Contact} from '@/lib/messages-api'
@@ -186,9 +186,9 @@ export function CampfireSearch({
         <div className="wx-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-6 pt-6 md:px-8">
           {!submitted ? (
             <div className="flex flex-1 flex-col items-center justify-center select-none">
-              <Search
+              <CfSearch
                 aria-hidden="true"
-                className="size-40 stroke-[2.2] text-foreground/[0.08] md:size-56"
+                className="size-40 text-foreground/[0.08] md:size-56"
               />
               <p className="mt-4 text-xs text-muted-foreground/70">
                 {t('在「{name}」中搜索历史消息', 'Search messages in "{name}"', {name: contact.name || contact.wxId})}
@@ -204,7 +204,7 @@ export function CampfireSearch({
             </div>
           ) : !results.length ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center">
-              <Search aria-hidden="true" className="size-16 stroke-[1.75] text-foreground/15" />
+              <CfSearch aria-hidden="true" className="size-16 text-foreground/15" />
               <p className="text-sm font-medium text-foreground">
                 {t('未找到包含“{q}”的消息', 'No messages matching "{q}"', {q: submitted})}
               </p>
@@ -297,7 +297,7 @@ export function CampfireSearch({
               title={t('清空最近搜索', 'Clear recent searches')}
               className="mt-1 flex size-8 items-center justify-center rounded-full border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <Eraser className="size-3.5" />
+              <CfBroom className="size-4" />
             </button>
           </aside>
         )}
@@ -315,11 +315,11 @@ export function CampfireSearch({
           title={t('返回会话 (Esc)', 'Back to chat (Esc)')}
           className="flex size-10 shrink-0 items-center justify-center rounded-[10px] border border-border bg-background text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <ArrowLeft className="size-4" />
+          <CfArrowLeft className="size-4" />
         </button>
 
         <div className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-[10px] border border-foreground/20 bg-background pl-3 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
-          <Search className="size-4 shrink-0 text-muted-foreground" />
+          <CfSearch className="size-4 shrink-0 text-muted-foreground" />
           <input
             ref={inputRef}
             type="search"
@@ -336,7 +336,7 @@ export function CampfireSearch({
             aria-label={t('执行搜索', 'Run search')}
             className="flex size-7 shrink-0 items-center justify-center rounded-[7px] bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-opacity hover:opacity-85 disabled:opacity-30"
           >
-            {loading ? <Spinner className="size-3.5" /> : <ArrowUp className="size-4 stroke-[2.5]" />}
+            {loading ? <Spinner className="size-3.5" /> : <CfArrowUp className="size-3.5" />}
           </button>
         </div>
       </form>

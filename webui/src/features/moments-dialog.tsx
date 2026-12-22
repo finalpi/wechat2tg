@@ -1,5 +1,13 @@
 import {memo, useCallback, useEffect, useRef, useState} from 'react'
-import {Archive, Compass, Download, Heart, Image as ImageIcon, MessageCircle, Play, RefreshCw, Search, Send} from 'lucide-react'
+import {Archive, Heart, Image as ImageIcon, MessageCircle} from 'lucide-react'
+import {
+  CfArrowUp as Send,
+  CfDownload as Download,
+  CfGlobe as Compass,
+  CfPlay as Play,
+  CfRefresh as RefreshCw,
+  CfSearch as Search,
+} from '@/components/campfire-icons'
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle} from '@/components/ui/dialog'
 import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'

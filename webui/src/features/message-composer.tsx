@@ -1,6 +1,13 @@
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {ArrowUp, AtSign, CheckCircle2, Maximize2, Minimize2, Paperclip, Smile, Sparkles, Terminal, X} from 'lucide-react'
+import {AtSign, Maximize2, Minimize2, Smile, Terminal} from 'lucide-react'
+import {
+  CfArrowUp as ArrowUp,
+  CfAttachment as Paperclip,
+  CfBoost as Sparkles,
+  CfCheck as CheckCircle2,
+  CfRemove as X,
+} from '@/components/campfire-icons'
 import {Button} from '@/components/ui/button'
 import {Switch} from '@/components/ui/switch'
 import {Spinner} from '@/components/ui/spinner'

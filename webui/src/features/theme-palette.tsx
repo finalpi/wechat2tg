@@ -1,4 +1,5 @@
-import {Check, Monitor, Moon, Palette, Sun} from 'lucide-react'
+import {Monitor} from 'lucide-react'
+import {CfArt, CfCheck, CfMoon, CfSun} from '@/components/campfire-icons'
 import {Button} from '@/components/ui/button'
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger} from '@/components/ui/dialog'
 import {ACCENT_OPTIONS, SURFACE_OPTIONS, type ThemeSystem} from '@/lib/theme-system'
@@ -23,7 +24,7 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                 : 'border-border bg-background text-foreground hover:bg-accent',
             )}
           >
-            <Sun className="size-4" /> {t('浅色', 'Light')}
+            <CfSun className="size-4" /> {t('浅色', 'Light')}
           </button>
           <button
             type="button"
@@ -35,7 +36,7 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                 : 'border-border bg-background text-foreground hover:bg-accent',
             )}
           >
-            <Moon className="size-4" /> {t('深色', 'Dark')}
+            <CfMoon className="size-4" /> {t('深色', 'Dark')}
           </button>
           <button
             type="button"
@@ -82,7 +83,7 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
                   <span className="truncate text-xs font-medium text-foreground">{isEn ? option.enLabel : option.label}</span>
                   <span className="truncate text-[11px] text-muted-foreground">{isEn ? option.enHint : option.hint}</span>
                 </span>
-                {active && <Check className="size-3.5 shrink-0 text-primary" />}
+                {active && <CfCheck className="size-3.5 shrink-0 text-primary" />}
               </button>
             )
           })}
@@ -138,9 +139,9 @@ export function ThemePaletteDialog({
             size="icon"
             aria-label={t('材质与调色盘', 'Surface & Palette')}
             title={t('OKLch 材质与强调色', 'OKLch Surfaces & Accents')}
-            className="size-9 rounded-[6px] text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+            className="size-9 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
           >
-            <Palette className="size-[18px]" />
+            <CfArt className="size-[17px]" />
           </Button>
         </DialogTrigger>
       )}
