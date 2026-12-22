@@ -354,7 +354,7 @@ export function OfficialAccountMenu({
               <DialogContent className="rounded-2xl sm:max-w-md">
                 <DialogHeader>
                   <DialogTitle>{contact.name} · {button.name}</DialogTitle>
-                  <DialogDescription>{t('点击菜单可在微信 H5 模拟视图打开，也可复制或外部打开链接。', 'Open menu items in WeChat H5 view, copy links, or open externally.')}</DialogDescription>
+                  <DialogDescription className="sr-only">{button.name}</DialogDescription>
                 </DialogHeader>
                 {toastText && <p className="truncate text-xs text-primary">{toastText}</p>}
                 <div className="wx-scroll max-h-[55dvh] overflow-y-auto pr-1">

@@ -1,5 +1,5 @@
 import {useEffect,useLayoutEffect,useRef,useState} from 'react'
-import {Smartphone} from 'lucide-react'
+import {CfWechat} from '@/components/campfire-icons'
 import {Spinner} from '@/components/ui/spinner'
 import {messagesApi,type Article} from '@/lib/messages-api'
 import {captureScrollAnchor,compensateScrollAnchorDelta,findMessageViewport,type ScrollAnchorSnapshot} from '@/lib/scroll-anchor'
@@ -78,7 +78,7 @@ export function ArticleCards({token,articles}:{token:string;articles:Article[]})
       return <section
         key={index}
         data-slot="article-item"
-        className={cn(index > 0 && 'mt-2 border-t border-border/60 pt-2')}
+        className={cn('group/item relative', index > 0 && 'mt-2 border-t border-border/60 pt-2')}
       >
         <Wrapper
           href={href}
@@ -104,16 +104,15 @@ export function ArticleCards({token,articles}:{token:string;articles:Article[]})
           {!useHero && <Cover key={article.coverPath} token={token} path={article.coverPath} variant={single ? 'compact' : 'mini'} />}
         </Wrapper>
         {href && (
-          <div className="mt-1 flex items-center justify-end">
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              onClick={()=>setH5Target({title,url:href})}
-            >
-              <Smartphone className="size-3" />
-              {t('微信模拟打开', 'Open in WeChat View')}
-            </button>
-          </div>
+          <button
+            type="button"
+            aria-label={t('站内打开', 'Open in built-in viewer')}
+            title={t('站内打开', 'Open in built-in viewer')}
+            className="absolute bottom-1 right-1 flex size-6 items-center justify-center rounded-full border border-border bg-background/95 text-muted-foreground opacity-0 shadow-2xs transition-opacity hover:text-foreground group-hover/item:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={e => {e.preventDefault(); e.stopPropagation(); setH5Target({title,url:href})}}
+          >
+            <CfWechat className="size-3.5" />
+          </button>
         )}
       </section>
     })}
