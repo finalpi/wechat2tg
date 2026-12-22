@@ -281,8 +281,8 @@ export const MediaAttachment = memo(function MediaAttachment({token, messageId, 
       }} />
       : video ? <div className="group/video relative w-fit max-w-[min(100%,22rem)] overflow-hidden rounded-[12px] border border-border bg-muted">
         {playing && url ? <video src={url} poster={poster || undefined} controls autoPlay playsInline preload="metadata" className="block max-h-80 max-w-full bg-black" onError={() => {pendingAnchor.current = captureScrollAnchor(host.current); setError(t('浏览器无法播放此视频，请下载后查看。', 'Browser cannot play this video. Download it to view.'))}} />
-          : <div className="relative flex min-h-36 min-w-44 items-center justify-center overflow-hidden bg-muted text-foreground">
-            {poster ? <img src={poster} alt={title || t('视频缩略图', 'Video thumbnail')} decoding="async" className="block max-h-80 max-w-full object-contain" onError={() => {
+          : <div className="relative flex min-h-24 min-w-20 items-center justify-center overflow-hidden bg-muted text-foreground">
+            {poster ? <img src={poster} alt={title || t('视频缩略图', 'Video thumbnail')} decoding="async" className="block max-h-[clamp(10.5rem,24dvh,15rem)] max-w-full object-contain" onError={() => {
               if (info.current) evictCachedMediaUrl(`/api/media/${encodeURIComponent(info.current.id)}/thumbnail`)
               if (urls.current.poster && !isManagedMediaUrl(urls.current.poster)) URL.revokeObjectURL(urls.current.poster)
               urls.current.poster = ''; setPoster(''); setPreviewFailed(true)

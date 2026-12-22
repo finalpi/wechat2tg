@@ -16,7 +16,7 @@
     var rawSurface = localStorage.getItem('webui-surface') || '';
     var rawAccent = localStorage.getItem('webui-accent') || '';
     var surface = surfaces.indexOf(rawSurface) >= 0 ? rawSurface : 'carbon';
-    var accent = accents.indexOf(rawAccent) >= 0 ? rawAccent : 'emerald';
+    var accent = accents.indexOf(rawAccent) >= 0 ? rawAccent : 'sky';
     root.setAttribute('data-surface', surface);
     root.setAttribute('data-accent', accent);
     var meta = document.querySelector('meta[name="theme-color"]');

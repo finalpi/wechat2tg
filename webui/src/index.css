@@ -245,9 +245,64 @@
 }
 
 @layer components {
-  /* Campfire canvas: flat neutral ground, zero SaaS glow/mesh gradients */
+  /* Share the reading width across the header, history and editor. The viewport
+     itself stays full width so scrolling and drag/drop work in the gutters. */
+  .wx-inbox {
+    --wx-accent: var(--cf-accent);
+    --wx-solid: color-mix(in oklch, var(--wx-accent) 88%, black);
+    --wx-selected: color-mix(in srgb, var(--wx-accent) 11%, var(--wx-surface));
+    --wx-surface: var(--card);
+    --wx-stage: #f4f7fb;
+    --wx-line: #e4e9f0;
+    --foreground: #19273b;
+    --muted-foreground: #637187;
+    color: var(--foreground);
+  }
+
+  .dark .wx-inbox {
+    --wx-stage: var(--cf-bg-canvas);
+    --wx-line: var(--cf-border);
+    --wx-solid: color-mix(in oklch, var(--wx-accent) 72%, black);
+    --wx-selected: color-mix(in srgb, var(--wx-accent) 20%, var(--wx-surface));
+    --foreground: var(--cf-text-primary);
+    --muted-foreground: var(--cf-text-muted);
+  }
+
+  [data-accent="sky"] .wx-inbox {
+    --wx-accent: #275fc4;
+    --wx-solid: #3369d7;
+  }
+  .dark[data-accent="sky"] .wx-inbox {
+    --wx-accent: #8db6ff;
+    --wx-solid: #3166c6;
+  }
+
+  .wx-inbox .wx-reading-column,
+  .wx-inbox .wx-chat-composer {
+    width: 100%;
+    max-width: 940px;
+    margin-inline: auto;
+    padding-inline: clamp(12px, 3%, 34px);
+  }
+
   .chat-stage-ambient {
-    background-image: none;
+    background: var(--wx-stage);
+  }
+  .wx-inbox [data-slot="message-scroller-content"] {
+    container: timeline / inline-size;
+  }
+  .wx-inbox [data-slot="marker"][data-variant="separator"]::before,
+  .wx-inbox [data-slot="marker"][data-variant="separator"]::after {
+    content: "";
+    width: 40px;
+    height: 1px;
+    background: var(--wx-line);
+  }
+  .wx-inbox [data-slot="marker"][data-variant="separator"] [data-slot="marker-content"] {
+    padding: 0;
+    background: transparent;
+    border: 0;
+    font-size: 12px;
   }
 
   .message-location-highlight {
@@ -260,7 +315,6 @@
     contain: layout style;
   }
 
-  /* True ONCE Campfire left/right burst alignment with circular top avatar & tight 4px block stack */
   .chat-message-group {
     @apply flex-row items-start gap-2.5;
   }
@@ -270,15 +324,25 @@
   .chat-avatar-rail {
     @apply flex w-8 shrink-0 flex-col justify-start pt-0.5;
   }
-  .chat-sticky-avatar {
-    align-self: flex-start;
-  }
   .chat-group-messages {
-    @apply flex min-w-0 flex-1 flex-col gap-1;
+    @apply flex min-w-0 flex-1 flex-col gap-2;
   }
 
   .chat-bubble {
-    transition: background-color 120ms ease;
+    overflow-wrap: anywhere;
+  }
+  .wx-inbox [data-accented="true"] > .chat-bubble {
+    color: white;
+    background: var(--wx-solid);
+  }
+  .wx-inbox [data-accented="true"] > .chat-bubble :is(code, pre) {
+    background: rgb(0 0 0 / 16%);
+    border-color: rgb(255 255 255 / 24%);
+    color: inherit;
+  }
+  .wx-inbox [data-outgoing="true"] .wx-message-meta {
+    flex-shrink: 0;
+    margin-inline-end: 2px;
   }
 
   /* Actions on demand: hidden until hover/focus-within with zero layout shift */
@@ -326,6 +390,33 @@
       opacity: 1;
       transform: translate3d(0, 0, 0) scale(1);
       pointer-events: auto;
+    }
+  }
+
+  /* A dragged sidebar can leave a desktop conversation as narrow as a phone. */
+  @container timeline (max-width: 480px) {
+    .wx-inbox .message-actions .message-actions-toggle {
+      display: inline-flex;
+    }
+    .wx-inbox .message-actions:not([data-open="true"]) .message-actions-content {
+      display: none;
+    }
+    .wx-inbox .message-actions[data-open="true"] .message-actions-content {
+      opacity: 1;
+      transform: none;
+      pointer-events: auto;
+    }
+    .wx-bubble-row:has(.message-actions[data-open="true"]) {
+      flex-wrap: wrap;
+    }
+    .wx-bubble-row:has(.message-actions[data-open="true"]) .wx-bubble-aside {
+      flex-basis: 100%;
+    }
+    .wx-bubble-aside, .message-actions-content {
+      flex-wrap: wrap;
+    }
+    .wx-bubble-row [data-slot="media-attachment"] > :is([data-slot="attachment"], :has(audio)) {
+      min-width: min(54cqw, 13rem);
     }
   }
 

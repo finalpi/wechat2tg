@@ -304,9 +304,9 @@ export function ChatInfoDrawer({
   return (
     <aside
       aria-label={t('会话信息抽屉', 'Chat info drawer')}
-      className="hidden w-80 shrink-0 flex-col border-l border-border bg-background lg:flex"
+      className="hidden w-80 shrink-0 flex-col border-l border-[var(--wx-line)] bg-[var(--wx-surface)] lg:flex lg:max-xl:absolute lg:max-xl:inset-y-0 lg:max-xl:right-0 lg:max-xl:z-20 lg:max-xl:shadow-xl"
     >
-      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
+      <header className="flex h-[66px] shrink-0 items-center justify-between gap-2 border-b border-[var(--wx-line)] px-4">
         <span className="truncate text-sm font-semibold text-foreground">
           {contact.kind === 'group' ? t('群聊信息', 'Group Info') : t('联系人信息', 'Contact Info')}
         </span>

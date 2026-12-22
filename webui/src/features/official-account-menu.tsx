@@ -262,7 +262,7 @@ export function OfficialAccountMenu({
   }
 
   return (
-    <nav className="shrink-0 bg-background px-3 pt-1.5 pb-1 md:px-5" aria-label={t('公众号菜单', 'Official account menu')}>
+    <nav className="wx-reading-column shrink-0 pt-1.5 pb-1" aria-label={t('公众号菜单', 'Official account menu')}>
       {toastText && <p className="truncate px-1 pb-1 text-[11px] text-primary">{toastText}</p>}
       <div className="flex items-center gap-1.5">
         {result.menu.buttons.map((button, index) => {

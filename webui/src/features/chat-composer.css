@@ -1,0 +1,88 @@
+@media (min-width: 768px) {
+  .wx-inbox .wx-chat-composer {
+    background: transparent;
+  }
+
+  .wx-inbox .wx-compose-panel {
+    container: composer / inline-size;
+    background: var(--wx-surface);
+    border: 1px solid color-mix(in srgb, var(--wx-line) 82%, var(--muted-foreground));
+    border-radius: 16px;
+    box-shadow: 0 3px 12px rgb(35 54 83 / 4%);
+  }
+
+  .wx-inbox .wx-compose-panel:focus-within {
+    border-color: var(--wx-accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--wx-accent) 12%, transparent);
+  }
+
+  .wx-inbox .wx-compose-default {
+    flex-wrap: wrap;
+    padding: 8px 11px 9px;
+  }
+
+  .wx-inbox .wx-compose-input {
+    order: -1;
+    flex: 0 0 100%;
+    min-height: 36px;
+  }
+
+  .wx-inbox .wx-compose-actions {
+    flex: 1;
+    gap: 4px;
+  }
+
+  .wx-inbox .wx-compose-expand {
+    margin-inline-start: auto;
+  }
+
+  .wx-inbox .wx-compose-ai {
+    position: relative;
+    margin-inline-start: 10px;
+    color: var(--wx-accent);
+  }
+
+  .wx-inbox .wx-compose-ai::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: -7px;
+    height: 15px;
+    width: 1px;
+    background: var(--wx-line);
+  }
+
+  .wx-inbox .wx-compose-send {
+    background: var(--wx-solid);
+    color: white;
+    border-radius: 9px;
+    font-size: 13px;
+    gap: 7px;
+  }
+
+  .wx-inbox .wx-compose-send:disabled {
+    opacity: 0.55;
+  }
+
+  /* The resized conversation can be narrow even on a desktop viewport. */
+  @container composer (min-width: 310px) {
+    .wx-inbox .wx-compose-send {
+      width: auto;
+      padding-inline: 14px;
+    }
+
+    .wx-inbox .wx-compose-send-label {
+      display: inline;
+    }
+  }
+
+  @container composer (max-width: 309px) {
+    .wx-inbox .wx-compose-tools {
+      gap: 2px;
+      padding-inline: 3px;
+    }
+
+    .wx-inbox .wx-compose-tools button {
+      width: 27px;
+    }
+  }
+}
