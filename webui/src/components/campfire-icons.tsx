@@ -74,3 +74,28 @@ export const CfBrandLogo = createCampfireIcon('0 0 24 24', 'currentColor', () =>
     <path d="M21.85 2.45a.85.85 0 0 0-.9-.14L10.9 6.62a.82.82 0 0 0 .04 1.53l3.18 1.24 4.82-3.42a.28.28 0 0 1 .38.39l-3.43 4.12 1.44 3.23a.82.82 0 0 0 1.52-.04l3.18-10.3a.85.85 0 0 0-.18-.92Z" />
   </>
 ))
+
+/** Authentic ONCE Campfire-style WeChat twin-bubble icon (monochrome solid silhouette). */
+export const CfWechat = createCampfireIcon('0 0 24 24', 'currentColor', () => (
+  <>
+    {/* Larger back bubble (upper-left) with two eye cutouts and clean moat for front bubble */}
+    <path
+      fillRule="evenodd"
+      clipRule="evenodd"
+      d="M9.4 3C4.76 3 1 6.13 1 10c0 2.08 1.08 3.94 2.82 5.22l-.86 2.52a.45.45 0 0 0 .64.55l2.8-1.45c.94.28 1.95.43 3 .43.26 0 .52-.01.77-.03a6.55 6.55 0 0 1-.47-2.44c0-3.52 3.35-6.3 7.5-6.3.18 0 .35.01.52.02C17.07 5.34 13.59 3 9.4 3ZM6.55 8.1a1.15 1.15 0 1 0 0 2.3 1.15 1.15 0 0 0 0-2.3Zm5.7 0a1.15 1.15 0 1 0 0 2.3 1.15 1.15 0 0 0 0-2.3Z"
+    />
+    {/* Smaller front bubble (lower-right) with two eye cutouts */}
+    <path
+      fillRule="evenodd"
+      clipRule="evenodd"
+      d="M17.2 10.1c-3.37 0-6.1 2.25-6.1 5.02 0 2.78 2.73 5.03 6.1 5.03.78 0 1.52-.12 2.2-.34l2.12 1.1a.4.4 0 0 0 .56-.48l-.64-1.88A4.77 4.77 0 0 0 23.3 15.12c0-2.77-2.73-5.02-6.1-5.02Zm-2.1 3.7a.95.95 0 1 0 0 1.9.95.95 0 0 0 0-1.9Zm4.2 0a.95.95 0 1 0 0 1.9.95.95 0 0 0 0-1.9Z"
+    />
+  </>
+))
+
+/** Authentic ONCE Campfire-style Telegram paper-plane icon (monochrome solid silhouette). */
+export const CfTelegram = createCampfireIcon('0 0 24 24', 'currentColor', () => (
+  <>
+    <path d="M21.95 3.68a1.15 1.15 0 0 0-1.22-.2L2.46 10.72a1.1 1.1 0 0 0 .06 2.07l4.64 1.65 1.72 5.26a.85.85 0 0 0 1.4.35l2.58-2.46 4.78 3.5a1.15 1.15 0 0 0 1.8-.68l2.84-15.48a1.15 1.15 0 0 0-.33-1.25ZM18.02 7.5 10.3 14.3a.6.6 0 0 0-.19.37l-.34 2.6a.12.12 0 0 1-.23.02l-1.08-3.44a.55.55 0 0 1 .24-.64l8.96-5.98a.22.22 0 0 1 .36.27Z" />
+  </>
+))

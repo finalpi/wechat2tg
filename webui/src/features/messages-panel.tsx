@@ -1,6 +1,6 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {Archive, Command, Languages, PanelLeftClose, PanelLeftOpen, Send, Undo2, Upload} from 'lucide-react'
+import {Archive, Command, Languages, PanelLeftClose, PanelLeftOpen, Undo2, Upload} from 'lucide-react'
 import {
   CfAlert as AlertCircle,
   CfArrowDown as ArrowDown,
@@ -19,6 +19,8 @@ import {
   CfReply as Reply,
   CfSearch as Search,
   CfSettings as Settings,
+  CfTelegram as Send,
+  CfWechat,
 } from '@/components/campfire-icons'
 import {ThemeToggle} from '@/components/theme-toggle'
 import {AccountConnectDialog} from './account-connect-dialog'
@@ -179,7 +181,7 @@ function ConnectionDetails({state, status, onOpenAccount}: {state: MessageConnec
     {!status.demo && onOpenAccount && (
       <div className="flex flex-wrap gap-2 pt-1">
         <Button size="sm" variant={status.wechatOnline ? 'outline' : 'default'} onClick={() => onOpenAccount('wechat')}>
-          <QrCode className="size-3.5" /> {status.wechatOnline ? t('管理微信账号', 'Manage WeChat') : t('扫码登录微信', 'WeChat QR Sign In')}
+          <CfWechat className="size-4" /> {status.wechatOnline ? t('管理微信账号', 'Manage WeChat') : t('扫码登录微信', 'WeChat QR Sign In')}
         </Button>
         <Button size="sm" variant="outline" onClick={() => onOpenAccount('telegram')}>
           <Send className="size-3.5" /> {t('管理 / 登录 Telegram', 'Manage Telegram')}
@@ -1737,7 +1739,7 @@ export function MessagesPanel({
           {!status?.demo && !status?.wechatOnline ? (
             <div className="flex max-w-sm flex-col items-center gap-4 rounded-[10px] border border-border bg-card p-6 text-center">
               <div className="flex size-11 items-center justify-center rounded-[10px] bg-primary/10 text-primary">
-                <QrCode className="size-5" />
+                <CfWechat className="size-6" />
               </div>
               <div className="flex flex-col gap-1">
                 <h2 className="text-base font-semibold">{t('登录微信开始使用', 'Sign in to WeChat to get started')}</h2>
@@ -1747,7 +1749,7 @@ export function MessagesPanel({
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2">
                 <Button className="rounded-[6px]" onClick={() => openAccountDialog('wechat')}>
-                  <QrCode className="size-4" /> {t('扫码登录微信', 'WeChat QR Sign In')}
+                  <CfWechat className="size-4" /> {t('扫码登录微信', 'WeChat QR Sign In')}
                 </Button>
                 <Button variant="outline" className="rounded-[6px]" onClick={() => openAccountDialog('telegram')}>
                   <Send className="size-4" /> {t('Telegram 连接', 'Telegram Setup')}

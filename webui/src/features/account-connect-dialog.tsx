@@ -12,7 +12,15 @@ import {ApiError} from '@/lib/api'
 import {tr, useI18n} from '@/lib/i18n'
 import type {MessageEventHub} from '@/lib/message-events'
 import {messagesApi, type TelegramAuthStatus, type WechatAuthStatus} from '@/lib/messages-api'
-import {CheckCircle2, LogOut, QrCode, RefreshCw, Send, Smartphone} from 'lucide-react'
+import {Smartphone} from 'lucide-react'
+import {
+  CfCheck as CheckCircle2,
+  CfLogout as LogOut,
+  CfQrCode as QrCode,
+  CfRefresh as RefreshCw,
+  CfTelegram,
+  CfWechat,
+} from '@/components/campfire-icons'
 
 function deviceTypeLabel(dt: string) {
   switch (dt) {
@@ -312,14 +320,14 @@ export function AccountConnectDialog({
         <Tabs value={tab} onValueChange={v => setTab(v as 'wechat' | 'telegram')} className="w-full">
           <TabsList className="grid w-full grid-cols-2 rounded-xl">
             <TabsTrigger value="wechat" className="gap-1.5 rounded-lg">
-              <QrCode className="size-3.5" />
+              <CfWechat className="size-4" />
               <span>{t('微信', 'WeChat')}</span>
               {wx && (
                 <span className={`size-2 rounded-full ${wx.online ? 'bg-success' : 'bg-warning'}`} />
               )}
             </TabsTrigger>
             <TabsTrigger value="telegram" className="gap-1.5 rounded-lg">
-              <Send className="size-3.5" />
+              <CfTelegram className="size-4" />
               <span>Telegram</span>
               {tg && (
                 <span
@@ -749,7 +757,7 @@ export function AccountConnectCard({
               setDialogOpen(true)
             }}
           >
-            <QrCode className="size-3.5" />
+            <CfWechat className="size-4" />
             {wx?.online ? t('管理微信账号', 'Manage WeChat') : t('扫码登录微信', 'WeChat QR Login')}
           </Button>
           <Button
@@ -760,7 +768,7 @@ export function AccountConnectCard({
               setDialogOpen(true)
             }}
           >
-            <Send className="size-3.5" />
+            <CfTelegram className="size-4" />
             {tg?.userAuthorized ? t('管理 Telegram', 'Manage Telegram') : t('登录 Telegram', 'Sign In Telegram')}
           </Button>
         </div>
