@@ -117,6 +117,19 @@ export interface MomentVideo {
   thumb?: string
   duration?: number
 }
+export interface MomentLike {
+  username?: string
+  name: string
+  time?: number
+}
+export interface MomentComment {
+  id?: number
+  username?: string
+  name: string
+  content: string
+  replyToName?: string
+  time?: number
+}
 export interface MomentItem {
   id: string
   username: string
@@ -126,6 +139,8 @@ export interface MomentItem {
   title?: string
   likes: number
   comments: number
+  likeList?: MomentLike[]
+  commentList?: MomentComment[]
   photoCount: number
   videoCount?: number
   photos?: MomentPhoto[]

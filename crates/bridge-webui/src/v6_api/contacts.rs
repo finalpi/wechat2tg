@@ -702,6 +702,11 @@ fn parse_timeline_moment_item(row: &Value) -> Option<Value> {
     }
     let photos = parsed["photos"].as_array().cloned().unwrap_or_default();
     let videos = parsed["videos"].as_array().cloned().unwrap_or_default();
+    let like_list = parsed["likeList"].as_array().cloned().unwrap_or_default();
+    let comment_list = parsed["commentList"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     Some(json!({
         "id": id_str,
         "username": parsed["username"].as_str().unwrap_or(""),
@@ -711,6 +716,8 @@ fn parse_timeline_moment_item(row: &Value) -> Option<Value> {
         "title": parsed["title"].as_str().unwrap_or(""),
         "likes": parsed["likes"].as_u64().unwrap_or(0),
         "comments": parsed["comments"].as_u64().unwrap_or(0),
+        "likeList": like_list,
+        "commentList": comment_list,
         "photoCount": photos.len(),
         "videoCount": videos.len(),
         "photos": photos,
@@ -755,6 +762,8 @@ pub(super) async fn handle_moments_list(
                         let saved_photos = saved_photos_map.get(&id_num).cloned().unwrap_or_default();
                         let photos = p["photos"].as_array().cloned().unwrap_or_default();
                         let videos = p["videos"].as_array().cloned().unwrap_or_default();
+                        let like_list = p["likeList"].as_array().cloned().unwrap_or_default();
+                        let comment_list = p["commentList"].as_array().cloned().unwrap_or_default();
                         let photo_count = photos.len().max(saved_photos.len());
                         json!({
                             "id": id_str,
@@ -765,6 +774,8 @@ pub(super) async fn handle_moments_list(
                             "title": p["title"].as_str().unwrap_or(""),
                             "likes": p["likes"].as_u64().unwrap_or(0),
                             "comments": p["comments"].as_u64().unwrap_or(0),
+                            "likeList": like_list,
+                            "commentList": comment_list,
                             "photoCount": photo_count,
                             "videoCount": videos.len(),
                             "photos": photos,
@@ -930,6 +941,8 @@ pub(super) async fn handle_moments_saved(
             }
             let photos = post["photos"].as_array().cloned().unwrap_or_default();
             let videos = post["videos"].as_array().cloned().unwrap_or_default();
+            let like_list = post["likeList"].as_array().cloned().unwrap_or_default();
+            let comment_list = post["commentList"].as_array().cloned().unwrap_or_default();
             let photo_count = photos.len().max(saved_photos.len());
             all_posts.push((
                 ts,
@@ -943,6 +956,8 @@ pub(super) async fn handle_moments_saved(
                     "title": title,
                     "likes": post["likes"].as_u64().unwrap_or(0),
                     "comments": post["comments"].as_u64().unwrap_or(0),
+                    "likeList": like_list,
+                    "commentList": comment_list,
                     "photoCount": photo_count,
                     "videoCount": videos.len(),
                     "photos": photos,

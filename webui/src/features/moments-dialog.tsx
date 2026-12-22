@@ -384,7 +384,11 @@ export function MomentsDialog({
     try {
       await messagesApi.commentMoment(token, item.id, '', 1)
       setLikedIds(prev => new Set(prev).add(item.id))
-      setItems(prev => prev.map(row => row.id === item.id ? {...row, likes: row.likes + 1} : row))
+      setItems(prev => prev.map(row => row.id === item.id ? {
+        ...row,
+        likes: row.likes + 1,
+        likeList: [...(row.likeList || []), {name: t('我', 'Me')}],
+      } : row))
       setFeedback(t('已为 {name} 的动态点赞', 'Liked {name}’s moment', {name: item.name}))
     } catch (e) {
       setError(messageError(e))
@@ -401,7 +405,11 @@ export function MomentsDialog({
     setFeedback('')
     try {
       await messagesApi.commentMoment(token, item.id, content, 2)
-      setItems(prev => prev.map(row => row.id === item.id ? {...row, comments: row.comments + 1} : row))
+      setItems(prev => prev.map(row => row.id === item.id ? {
+        ...row,
+        comments: row.comments + 1,
+        commentList: [...(row.commentList || []), {name: t('我', 'Me'), content, time: Math.floor(Date.now() / 1000)}],
+      } : row))
       setCommentDraft('')
       setCommentTarget(null)
       setFeedback(t('已评论 {name} 的动态', 'Commented on {name}’s moment', {name: item.name}))
@@ -660,6 +668,38 @@ export function MomentsDialog({
                         </Button>
                       </div>
                     </div>
+                    {((item.likeList && item.likeList.length > 0) || (item.commentList && item.commentList.length > 0)) && (
+                      <div className="flex flex-col gap-1.5 rounded-[10px] border border-border/70 bg-background/75 px-3 py-2 text-xs">
+                        {item.likeList && item.likeList.length > 0 && (
+                          <div className="flex items-start gap-1.5 text-muted-foreground">
+                            <Heart className="mt-0.5 size-3 shrink-0 text-rose-500/80" />
+                            <span className="leading-relaxed text-foreground/85">
+                              {item.likeList.map(l => l.name).join('、')}
+                            </span>
+                          </div>
+                        )}
+                        {item.likeList && item.likeList.length > 0 && item.commentList && item.commentList.length > 0 && (
+                          <span className="h-px bg-border/60" />
+                        )}
+                        {item.commentList && item.commentList.length > 0 && (
+                          <div className="flex flex-col gap-1">
+                            {item.commentList.map((c, idx) => (
+                              <p key={c.id || idx} className="whitespace-pre-wrap break-words leading-relaxed text-foreground/90">
+                                <span className="font-semibold text-foreground">{c.name}</span>
+                                {c.replyToName && (
+                                  <>
+                                    <span className="mx-1 text-muted-foreground">{t('回复', 'replied to')}</span>
+                                    <span className="font-semibold text-foreground">{c.replyToName}</span>
+                                  </>
+                                )}
+                                <span className="text-muted-foreground">{t('：', ': ')}</span>
+                                <span>{c.content}</span>
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {commentTarget === item.id && (
                       <form
                         className="flex items-center gap-2 pt-1"

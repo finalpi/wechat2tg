@@ -633,14 +633,86 @@ pub fn parse_moment_row(row: &Value, expected_target: Option<&str>) -> Option<Va
     } else {
         nick
     };
+    let like_list: Vec<Value> = row["LikeUserList"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["DeleteFlag"].as_i64().unwrap_or(0) == 0)
+        .filter_map(|item| {
+            let username = string_value(&item["Username"]);
+            let nickname = string_value(&item["Nickname"]);
+            let display = if !nickname.is_empty() {
+                nickname
+            } else {
+                username
+            };
+            if display.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "username": username,
+                "name": display.chars().take(100).collect::<String>(),
+                "time": item["CreateTime"].as_u64().unwrap_or(0),
+            }))
+        })
+        .take(50)
+        .collect();
+    let comment_list: Vec<Value> = row["CommentUserList"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["DeleteFlag"].as_i64().unwrap_or(0) == 0)
+        .filter_map(|item| {
+            let content = string_value(&item["Content"]);
+            if content.is_empty() {
+                return None;
+            }
+            let username = string_value(&item["Username"]);
+            let nickname = string_value(&item["Nickname"]);
+            let display = if !nickname.is_empty() {
+                nickname
+            } else {
+                username
+            };
+            let reply_user = string_value(&item["ReferUsername"]);
+            let reply_nick = string_value(&item["ReferNickname"]);
+            let reply_name = if !reply_nick.is_empty() {
+                reply_nick
+            } else {
+                reply_user
+            };
+            let mut entry = json!({
+                "id": item["CommentId"].as_u64().unwrap_or(0),
+                "username": username,
+                "name": display.chars().take(100).collect::<String>(),
+                "content": content.chars().take(2000).collect::<String>(),
+                "time": item["CreateTime"].as_u64().unwrap_or(0),
+            });
+            if !reply_name.is_empty() {
+                entry["replyToName"] = json!(reply_name.chars().take(100).collect::<String>());
+            }
+            Some(entry)
+        })
+        .take(50)
+        .collect();
+    let likes_count = row["LikeCount"]
+        .as_u64()
+        .unwrap_or(0)
+        .max(like_list.len() as u64);
+    let comments_count = row["CommentCount"]
+        .as_u64()
+        .unwrap_or(0)
+        .max(comment_list.len() as u64);
     let mut obj = json!({
         "id": id,
         "username": author,
         "name": name,
         "time": ts,
         "text": combined_text.chars().take(2600).collect::<String>(),
-        "likes": row["LikeCount"].as_u64().unwrap_or(0),
-        "comments": row["CommentCount"].as_u64().unwrap_or(0),
+        "likes": likes_count,
+        "comments": comments_count,
+        "likeList": like_list,
+        "commentList": comment_list,
         "photos": photos,
         "videos": videos
     });
