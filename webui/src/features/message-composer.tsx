@@ -1101,38 +1101,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       <input ref={input} type="file" multiple className="hidden" aria-label={t('选择附件', 'Choose attachments')} onChange={e => {if (e.target.files?.length) addFiles(e.target.files); e.target.value = ''}} />
 
       {halfScreen ? (
-        <div className="flex h-[46dvh] min-h-[250px] max-h-[520px] w-full flex-col overflow-hidden rounded-[20px] border border-foreground/20 bg-background transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3.5 py-2">
-            <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-              <MessageCircle className="size-3.5 shrink-0" />
-              <span className="truncate font-medium text-foreground">
-                {t('半屏编辑 · {name}', 'Expanded Editor · {name}', {name: contact.name || contact.wxId})}
-              </span>
-              <span className="hidden text-[11px] opacity-75 sm:inline">
-                {t('Shift+Enter 换行 · Enter 发送', 'Shift+Enter newline · Enter send')}
-              </span>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              {body.length > 0 && (
-                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                  {body.length}/4000
-                </span>
-              )}
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-7 gap-1 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
-                aria-label={t('收起输入框', 'Collapse editor')}
-                title={t('收起半屏编辑', 'Collapse editor')}
-                onClick={() => {setHalfScreen(false); requestAnimationFrame(() => textarea.current?.focus())}}
-              >
-                <Minimize2 className="size-3.5" />
-                {t('收起', 'Collapse')}
-              </Button>
-            </div>
-          </div>
-
+        <div className="flex h-[46dvh] min-h-[240px] max-h-[520px] w-full flex-col overflow-hidden rounded-[20px] border border-foreground/20 bg-background transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
           <div className="flex min-h-0 flex-1 flex-col">
             <MessageEditor ref={textarea} value={body} disabled={pending || !online || (busy && hasFiles)} group={contact.kind === 'group'} expanded={showMembers} fullHeight
               controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
@@ -1191,23 +1160,23 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               }} />
           </div>
 
-          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/60 px-2.5 py-2">
+          <div className="flex shrink-0 items-center justify-between gap-2 px-2 py-1.5">
             <div className="flex items-center gap-0.5">
-              <Button variant="ghost" size="icon" className="size-8 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'WeChat emoji')} title={t('微信表情', 'WeChat emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
+              <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'WeChat emoji')} title={t('微信表情', 'WeChat emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
                 <Smile className="size-[18px]" />
               </Button>
-              <Button variant="ghost" size="icon" className="size-8 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}>
+              <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}>
                 <Paperclip className="size-[17px]" />
               </Button>
               {contact.kind === 'group' && (
-                <Button variant="ghost" size="icon" className="size-8 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('提及群成员', 'Mention group member')} title={t('@ 群成员', '@ Mention')} disabled={locked || !online || Boolean(quote) || hasFiles} onClick={() => {setShowEmoji(false); insertText('@')}}>
+                <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('提及群成员', 'Mention group member')} title={t('@ 群成员', '@ Mention')} disabled={locked || !online || Boolean(quote) || hasFiles} onClick={() => {setShowEmoji(false); insertText('@')}}>
                   <AtSign className="size-[17px]" />
                 </Button>
               )}
               <Button
                 variant="ghost"
                 size="icon"
-                className="size-8 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
+                className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground"
                 aria-label={t('快捷指令', 'Slash commands')}
                 title={t('快捷指令（输入 / 也可呼出）', 'Slash commands (or type /)')}
                 disabled={locked || Boolean(quote) || hasFiles}
@@ -1222,28 +1191,41 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               <Button
                 variant="ghost"
                 size="icon"
-                className="size-8 rounded-full text-muted-foreground hover:bg-muted hover:text-primary"
+                className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-primary"
                 aria-label={t('AI 回复建议', 'AI reply suggestions')}
-                title={t('根据当前聊天记录生成 AI 回复建议（等同 /ai）', 'Generate AI reply suggestions from chat history (/ai)')}
+                title={t('AI 回复建议（等同 /ai）', 'AI reply suggestions (/ai)')}
                 disabled={locked}
                 onClick={() => {setShowEmoji(false); closeMembers(); void runAiReply('', undefined)}}
               >
                 <Sparkles className="size-[16px]" />
               </Button>
             </div>
-            <button
-              type="button"
-              className="flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-all duration-150 hover:opacity-85 active:scale-95 disabled:opacity-25"
-              aria-label={parsedDraftSlash ? t('执行 {cmd}', 'Run {cmd}', {cmd: parsedDraftSlash.rawName}) : pending ? t('重试请求', 'Retry send') : t('发送', 'Send')}
-              disabled={!canSend}
-              onClick={submit}
-            >
-              {busy ? <Spinner className="size-3.5" /> : parsedDraftSlash ? (
-                parsedDraftSlash.spec.name === 'ai' ? <Sparkles className="size-4" /> : <Terminal className="size-4" />
-              ) : (
-                <ArrowUp className="size-4 stroke-[2.5]" />
-              )}
-            </button>
+            <div className="flex items-center gap-0.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground"
+                aria-label={t('收起输入框', 'Collapse editor')}
+                title={t('收起', 'Collapse')}
+                onClick={() => {setHalfScreen(false); requestAnimationFrame(() => textarea.current?.focus())}}
+              >
+                <Minimize2 className="size-[16px]" />
+              </Button>
+              <button
+                type="button"
+                className="ml-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-all duration-150 hover:opacity-85 active:scale-95 disabled:opacity-25"
+                aria-label={parsedDraftSlash ? t('执行 {cmd}', 'Run {cmd}', {cmd: parsedDraftSlash.rawName}) : pending ? t('重试请求', 'Retry send') : t('发送', 'Send')}
+                disabled={!canSend}
+                onClick={submit}
+              >
+                {busy ? <Spinner className="size-3.5" /> : parsedDraftSlash ? (
+                  parsedDraftSlash.spec.name === 'ai' ? <Sparkles className="size-4" /> : <Terminal className="size-4" />
+                ) : (
+                  <ArrowUp className="size-4 stroke-[2.5]" />
+                )}
+              </button>
+            </div>
           </div>
         </div>
       ) : (
