@@ -1427,7 +1427,7 @@ export function MessagesPanel({
       onOpenChange={setMomentsOpen}
       token={token}
       contact={active}
-      initialScope="saved"
+      initialScope="all"
       onAuthError={onAuthError}
     />
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">

@@ -4,6 +4,7 @@ import {
   CfArrowUp as Send,
   CfDownload as Download,
   CfGlobe as Compass,
+  CfPerson,
   CfPlay as Play,
   CfRefresh as RefreshCw,
   CfSearch as Search,
@@ -292,7 +293,7 @@ export function MomentsDialog({
   onOpenChange,
   token,
   contact,
-  initialScope = 'saved',
+  initialScope = 'all',
   onAuthError,
 }: {
   open: boolean
@@ -584,18 +585,20 @@ export function MomentsDialog({
         <div className="flex flex-col gap-2.5 px-5">
           <Tabs value={scope} onValueChange={v => {if (v === 'saved' || v === 'contact' || v === 'all') setScope(v)}} className="w-full">
             <TabsList className="h-8 w-full gap-1.5 bg-transparent p-0">
-              <TabsTrigger value="saved" className="h-8 flex-1 gap-1.5 rounded-full border border-border bg-background text-xs text-muted-foreground data-[state=active]:border-[var(--cf-ink)] data-[state=active]:bg-[var(--cf-ink)] data-[state=active]:text-[var(--cf-ink-foreground)] data-[state=active]:shadow-none">
-                <Archive className="size-3.5" />
-                {t('本地已保存', 'Saved Locally')}
-                {savedTotal > 0 && scope === 'saved' && <span className="tabular-nums opacity-80">({savedTotal})</span>}
+              <TabsTrigger value="all" className="h-8 flex-1 gap-1.5 rounded-full border border-border bg-background text-xs text-muted-foreground data-[state=active]:border-[var(--cf-ink)] data-[state=active]:bg-[var(--cf-ink)] data-[state=active]:text-[var(--cf-ink-foreground)] data-[state=active]:shadow-none">
+                <Compass className="size-3.5 shrink-0" />
+                {t('实时朋友圈', 'Live Feed')}
               </TabsTrigger>
               {canViewContact && contact && (
-                <TabsTrigger value="contact" className="h-8 flex-1 truncate rounded-full border border-border bg-background text-xs text-muted-foreground data-[state=active]:border-[var(--cf-ink)] data-[state=active]:bg-[var(--cf-ink)] data-[state=active]:text-[var(--cf-ink-foreground)] data-[state=active]:shadow-none">
-                  {t('{name}', '{name}', {name: contact.name || contact.wxId})}
+                <TabsTrigger value="contact" className="h-8 flex-1 gap-1.5 truncate rounded-full border border-border bg-background text-xs text-muted-foreground data-[state=active]:border-[var(--cf-ink)] data-[state=active]:bg-[var(--cf-ink)] data-[state=active]:text-[var(--cf-ink-foreground)] data-[state=active]:shadow-none">
+                  <CfPerson className="size-3.5 shrink-0" />
+                  <span className="truncate">{t('{name}', '{name}', {name: contact.name || contact.wxId})}</span>
                 </TabsTrigger>
               )}
-              <TabsTrigger value="all" className="h-8 flex-1 rounded-full border border-border bg-background text-xs text-muted-foreground data-[state=active]:border-[var(--cf-ink)] data-[state=active]:bg-[var(--cf-ink)] data-[state=active]:text-[var(--cf-ink-foreground)] data-[state=active]:shadow-none">
-                {t('实时朋友圈', 'Live Feed')}
+              <TabsTrigger value="saved" className="h-8 flex-1 gap-1.5 rounded-full border border-border bg-background text-xs text-muted-foreground data-[state=active]:border-[var(--cf-ink)] data-[state=active]:bg-[var(--cf-ink)] data-[state=active]:text-[var(--cf-ink-foreground)] data-[state=active]:shadow-none">
+                <Archive className="size-3.5 shrink-0" />
+                {t('本地已保存', 'Saved Locally')}
+                {savedTotal > 0 && scope === 'saved' && <span className="tabular-nums opacity-80">({savedTotal})</span>}
               </TabsTrigger>
             </TabsList>
           </Tabs>
