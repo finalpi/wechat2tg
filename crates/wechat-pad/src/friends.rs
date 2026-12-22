@@ -100,7 +100,9 @@ pub fn moments_video_url(raw: &str) -> Option<String> {
         return None;
     }
     let path = url.path();
-    let path_ok = path.contains("snsvideodownload") || path.starts_with("/mmsns/");
+    let path_ok = path.contains("snsvideodownload")
+        || path.contains("stodownload")
+        || path.starts_with("/mmsns/");
     if !path_ok {
         return None;
     }
@@ -474,6 +476,9 @@ pub fn parse_moment_row(row: &Value, expected_target: Option<&str>) -> Option<Va
     let mut other_media = false;
     let mut content_title = String::new();
     let mut content_url = String::new();
+    let mut finder_nickname = String::new();
+    let mut finder_desc = String::new();
+    let mut finder_media = Value::Null;
     let mut media = Value::Null;
     loop {
         let event = reader.read_event().ok()?;
@@ -482,6 +487,16 @@ pub fn parse_moment_row(row: &Value, expected_target: Option<&str>) -> Option<Va
                 path.push(std::str::from_utf8(el.name().as_ref()).ok()?.to_string());
                 if path == ["TimelineObject", "ContentObject", "mediaList", "media"] {
                     media = json!({});
+                } else if path
+                    == [
+                        "TimelineObject",
+                        "ContentObject",
+                        "finderFeed",
+                        "mediaList",
+                        "media",
+                    ]
+                {
+                    finder_media = json!({});
                 }
                 if path.len() > 64 {
                     return None;
@@ -494,11 +509,11 @@ pub fn parse_moment_row(row: &Value, expected_target: Option<&str>) -> Option<Va
                     if media_count > 9 {
                         other_media = true;
                         media = Value::Null;
-                    } else if media["type"] == "2" {
+                    } else if media["type"] == "2" || media["type"] == "0" {
                         let valid_url = media["url"].as_str().and_then(moments_photo_url);
                         let valid_thumb = media["thumb"].as_str().and_then(moments_photo_url);
                         if valid_url.is_some() || valid_thumb.is_some() {
-                            let mut entry = json!({ "type": "2" });
+                            let mut entry = json!({ "type": media["type"].as_str().unwrap_or("2") });
                             if let Some(u) = valid_url {
                                 entry["url"] = json!(u);
                             }
@@ -539,6 +554,23 @@ pub fn parse_moment_row(row: &Value, expected_target: Option<&str>) -> Option<Va
                         other_media = true;
                         media = Value::Null;
                     }
+                } else if path
+                    == [
+                        "TimelineObject",
+                        "ContentObject",
+                        "finderFeed",
+                        "mediaList",
+                        "media",
+                    ]
+                {
+                    if photos.len() < 9
+                        && let Some(thumb) = finder_media["thumbUrl"]
+                            .as_str()
+                            .and_then(|u| moments_video_url(u).or_else(|| moments_photo_url(u)))
+                    {
+                        photos.push(json!({ "type": "finder", "url": thumb, "thumb": thumb }));
+                    }
+                    finder_media = Value::Null;
                 }
                 path.pop()?;
                 continue;
@@ -557,6 +589,32 @@ pub fn parse_moment_row(row: &Value, expected_target: Option<&str>) -> Option<Va
             if existing.len().saturating_add(text.len()) <= 1500 {
                 let combined = format!("{existing}{text}");
                 media[&path[4]] = json!(combined.trim());
+            }
+        }
+        if path.len() == 6
+            && path[..5]
+                == [
+                    "TimelineObject",
+                    "ContentObject",
+                    "finderFeed",
+                    "mediaList",
+                    "media",
+                ]
+            && path[5] == "thumbUrl"
+        {
+            let existing = finder_media["thumbUrl"].as_str().unwrap_or("");
+            if existing.len().saturating_add(text.len()) <= 1500 {
+                let combined = format!("{existing}{text}");
+                finder_media["thumbUrl"] = json!(combined.trim());
+            }
+        }
+        if path.len() == 4
+            && path[..3] == ["TimelineObject", "ContentObject", "finderFeed"]
+        {
+            match path[3].as_str() {
+                "nickname" if finder_nickname.len() < 120 => finder_nickname.push_str(&text),
+                "desc" if finder_desc.len() < 512 => finder_desc.push_str(&text),
+                _ => {}
             }
         }
         if path.len() == 3
@@ -611,17 +669,30 @@ pub fn parse_moment_row(row: &Value, expected_target: Option<&str>) -> Option<Va
     }
     let content_title = content_title.trim().to_string();
     let content_url = content_url.trim().to_string();
+    let finder_nickname = finder_nickname.trim().to_string();
+    let finder_desc = finder_desc.trim().to_string();
+    let is_upgrade_placeholder = content_title.contains("当前微信版本不支持展示该内容")
+        || content_url.contains("common_page__upgrade");
     let raw_desc = fields.get("contentDesc").map(String::as_str).unwrap_or("").trim();
     let combined_text = if !raw_desc.is_empty() {
         raw_desc.to_string()
     } else if !videos.is_empty() {
         String::new()
-    } else if !content_title.is_empty() && !content_url.is_empty() {
+    } else if !finder_nickname.is_empty() || !finder_desc.is_empty() {
+        match (finder_nickname.is_empty(), finder_desc.is_empty()) {
+            (false, false) => format!("[视频号 · {finder_nickname}] {finder_desc}"),
+            (false, true) => format!("[视频号 · {finder_nickname}]"),
+            (true, false) => format!("[视频号] {finder_desc}"),
+            (true, true) => String::new(),
+        }
+    } else if !is_upgrade_placeholder && !content_title.is_empty() && !content_url.is_empty() {
         format!("{content_title}\n{content_url}")
-    } else if !content_title.is_empty() {
+    } else if !is_upgrade_placeholder && !content_title.is_empty() {
         content_title.clone()
-    } else {
+    } else if !is_upgrade_placeholder {
         content_url.clone()
+    } else {
+        String::new()
     };
     let nick: String = string_value(&row["Nickname"])
         .chars()
@@ -657,11 +728,28 @@ pub fn parse_moment_row(row: &Value, expected_target: Option<&str>) -> Option<Va
         })
         .take(50)
         .collect();
-    let comment_list: Vec<Value> = row["CommentUserList"]
+    let raw_comments: Vec<&Value> = row["CommentUserList"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|item| item["DeleteFlag"].as_i64().unwrap_or(0) == 0)
+        .collect();
+    let comment_author_by_id: std::collections::HashMap<u64, String> = raw_comments
+        .iter()
+        .filter_map(|item| {
+            let cid = item["CommentId"].as_u64().filter(|n| *n > 0)?;
+            let nickname = string_value(&item["Nickname"]);
+            let username = string_value(&item["Username"]);
+            let display = if !nickname.is_empty() {
+                nickname
+            } else {
+                username
+            };
+            (!display.is_empty()).then(|| (cid, display.chars().take(100).collect()))
+        })
+        .collect();
+    let comment_list: Vec<Value> = raw_comments
+        .into_iter()
         .filter_map(|item| {
             let content = string_value(&item["Content"]);
             if content.is_empty() {
@@ -676,10 +764,18 @@ pub fn parse_moment_row(row: &Value, expected_target: Option<&str>) -> Option<Va
             };
             let reply_user = string_value(&item["ReferUsername"]);
             let reply_nick = string_value(&item["ReferNickname"]);
+            let reply_id = item["ReplyCommentId"].as_u64().unwrap_or(0);
             let reply_name = if !reply_nick.is_empty() {
-                reply_nick
+                reply_nick.to_string()
+            } else if !reply_user.is_empty() {
+                reply_user.to_string()
+            } else if reply_id > 0 {
+                comment_author_by_id
+                    .get(&reply_id)
+                    .cloned()
+                    .unwrap_or_default()
             } else {
-                reply_user
+                String::new()
             };
             let mut entry = json!({
                 "id": item["CommentId"].as_u64().unwrap_or(0),
@@ -771,5 +867,28 @@ mod tests {
         );
         assert!((videos[0]["duration"].as_f64().unwrap() - 13.334).abs() < 0.01);
         assert!(moments_video_url("http://127.0.0.1/snsvideodownload").is_none());
+    }
+    #[test]
+    fn parses_finder_feed_article_cover_and_reply_comments() {
+        let row = json!({
+            "Username": "wxid_demo",
+            "Nickname": "Demo",
+            "Id": 15081235144791233061u64,
+            "LikeCount": 1,
+            "LikeUserList": [{"Username": "wxid_l1", "Nickname": "Alice", "CreateTime": 100, "DeleteFlag": 0}],
+            "CommentCount": 2,
+            "CommentUserList": [
+                {"Username": "wxid_c1", "Nickname": "Bob", "Content": "Nice!", "CreateTime": 101, "CommentId": 10, "ReplyCommentId": 0, "DeleteFlag": 0},
+                {"Username": "wxid_c2", "Nickname": "Carol", "Content": "Agree", "CreateTime": 102, "CommentId": 11, "ReplyCommentId": 10, "DeleteFlag": 0}
+            ],
+            "ObjectDesc": {
+                "buffer": "<TimelineObject><id>15081235144791233061</id><username>wxid_demo</username><createTime>1797823327</createTime><contentDesc></contentDesc><ContentObject><contentStyle>3</contentStyle><title>当前微信版本不支持展示该内容，请升级至最新版本</title><contentUrl>https://support.weixin.qq.com/cgi-bin/mmsupport-bin/readtemplate?t=page/common_page__upgrade</contentUrl><mediaList></mediaList><finderFeed><mediaList><media><thumbUrl>https://wxapp.tc.qq.com/251/20350/stodownload?encfilekey=abc&amp;hy=SZ</thumbUrl></media></mediaList><nickname>Tester</nickname><desc>Hello Finder</desc></finderFeed></ContentObject></TimelineObject>"
+            }
+        });
+        let post = parse_moment_row(&row, None).expect("finder post should parse");
+        assert_eq!(post["text"], "[视频号 · Tester] Hello Finder");
+        assert_eq!(post["photos"].as_array().unwrap().len(), 1);
+        assert_eq!(post["likeList"][0]["name"], "Alice");
+        assert_eq!(post["commentList"][1]["replyToName"], "Bob");
     }
 }

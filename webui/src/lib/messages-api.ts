@@ -146,6 +146,7 @@ export interface MomentItem {
   photos?: MomentPhoto[]
   videos?: MomentVideo[]
   savedPhotos?: number[]
+  savedVideos?: {index: number; hasThumb: boolean}[]
   source?: 'live' | 'saved'
 }
 export interface ContactProfileInfo {
@@ -166,6 +167,7 @@ export interface MomentsArchiveResult {
   total: number
   added: number
   savedPhotos: number
+  savedVideos?: number
   complete: boolean
 }
 export interface SavedMomentContact {
@@ -411,6 +413,10 @@ export const messagesApi = {
   },
   momentPhotoPath: (wxId: string, postId: string, index: number) =>
     `/api/moments/photo/${encodeURIComponent(wxId)}/${encodeURIComponent(postId)}/${index}`,
+  momentVideoPath: (wxId: string, postId: string, index: number) =>
+    `/api/moments/video/${encodeURIComponent(wxId)}/${encodeURIComponent(postId)}/${index}`,
+  momentVideoThumbPath: (wxId: string, postId: string, index: number) =>
+    `/api/moments/video-thumb/${encodeURIComponent(wxId)}/${encodeURIComponent(postId)}/${index}`,
   momentMediaProxyPath: (url: string) => `/api/moments/media?${query({url})}`,
   archiveMoments: (token: string, wxId: string) =>
     request<MomentsArchiveResult>('/api/moments/archive', token, {

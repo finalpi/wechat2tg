@@ -6,7 +6,7 @@ import {Input} from '@/components/ui/input'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Spinner} from '@/components/ui/spinner'
 import {Tabs, TabsList, TabsTrigger} from '@/components/ui/tabs'
-import {messagesApi, messageError, type Contact, type MomentItem, type MomentVideo, type SavedMomentContact} from '@/lib/messages-api'
+import {messagesApi, messageError, type Contact, type MomentItem, type SavedMomentContact} from '@/lib/messages-api'
 import {
   evictCachedMediaUrl,
   getCachedMediaUrl,
@@ -102,16 +102,18 @@ const MomentPhotoTile = memo(function MomentPhotoTile({
 
 const MomentVideoPlayer = memo(function MomentVideoPlayer({
   token,
-  video,
+  videoPath,
+  thumbPath,
+  duration,
   filename,
 }: {
   token: string
-  video: MomentVideo
+  videoPath: string
+  thumbPath: string
+  duration?: number
   filename: string
 }) {
   const {t} = useI18n()
-  const thumbPath = video.thumb ? messagesApi.momentMediaProxyPath(video.thumb) : ''
-  const videoPath = video.url ? messagesApi.momentMediaProxyPath(video.url) : ''
   const [posterUrl, setPosterUrl] = useState(() => (thumbPath ? getCachedMediaUrl(thumbPath) || '' : ''))
   const [videoUrl, setVideoUrl] = useState(() => (videoPath ? getCachedMediaUrl(videoPath) || '' : ''))
   const [loadingVideo, setLoadingVideo] = useState(false)
@@ -207,7 +209,7 @@ const MomentVideoPlayer = memo(function MomentVideoPlayer({
     link.remove()
   }
 
-  const durationLabel = formatDuration(video.duration)
+  const durationLabel = formatDuration(duration)
 
   return (
     <div className="group/mvideo relative w-fit max-w-[min(100%,20rem)] overflow-hidden rounded-[12px] border border-border bg-black">
@@ -429,10 +431,44 @@ export function MomentsDialog({
     setError('')
     try {
       const res = await messagesApi.archiveMoments(token, contact.wxId)
+      const videoNote = res.savedVideos ? t('、{videos} 个本地视频', ', {videos} local videos', {videos: res.savedVideos}) : ''
       setFeedback(
-        t('已归档 {name} 的朋友圈：新增 {added} 条（共 {total} 条），下载 {photos} 张本地照片。',
-          'Archived {name}’s Moments: {added} new ({total} total), {photos} local photos saved.',
-          {name: contact.name || contact.wxId, added: res.added, total: res.total, photos: res.savedPhotos}),
+        t('已归档 {name} 的朋友圈：新增 {added} 条（共 {total} 条），保存 {photos} 张本地照片{videoNote}。',
+          'Archived {name}’s Moments: {added} new ({total} total), {photos} local photos{videoNote} saved.',
+          {name: contact.name || contact.wxId, added: res.added, total: res.total, photos: res.savedPhotos, videoNote}),
+      )
+    } catch (e) {
+      setError(messageError(e))
+      onAuthError(e)
+    } finally {
+      setActionBusy(null)
+    }
+  }
+
+  const handleSyncSaved = async () => {
+    if (actionBusy) return
+    const targets = savedFilterWxId
+      ? [savedFilterWxId]
+      : savedContacts.map(c => c.wxId)
+    if (!targets.length) return
+    setActionBusy('sync-saved')
+    setFeedback('')
+    setError('')
+    try {
+      let totalAdded = 0
+      let totalPhotos = 0
+      let totalVideos = 0
+      for (const wxId of targets) {
+        const res = await messagesApi.archiveMoments(token, wxId)
+        totalAdded += res.added || 0
+        totalPhotos += res.savedPhotos || 0
+        totalVideos += res.savedVideos || 0
+      }
+      await fetchSaved(false, 0, savedFilterWxId, savedQuery)
+      setFeedback(
+        t('已同步 {count} 位好友的归档：新增 {added} 条动态，下载 {photos} 张照片、{videos} 个视频。',
+          'Synced {count} archived contacts: {added} new posts, {photos} photos, {videos} videos saved.',
+          {count: targets.length, added: totalAdded, photos: totalPhotos, videos: totalVideos}),
       )
     } catch (e) {
       setError(messageError(e))
@@ -504,6 +540,18 @@ export function MomentsDialog({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            {scope === 'saved' && savedContacts.length > 0 && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 rounded-full px-3 text-xs"
+                disabled={Boolean(actionBusy) || loading}
+                onClick={() => void handleSyncSaved()}
+              >
+                {actionBusy === 'sync-saved' ? <Spinner className="size-3" /> : <Archive className="size-3.5" />}
+                {t('同步最新', 'Sync Latest')}
+              </Button>
+            )}
             {scope === 'contact' && canViewContact && contact && (
               <Button
                 variant="outline"
@@ -639,8 +687,35 @@ export function MomentsDialog({
                             : null
                         })
                         .filter((v): v is {key: string; path: string; filename: string} => v !== null)
-                const videos = item.videos || []
-                const totalRenderedMedia = photoTiles.length + videos.length
+                const liveVideos = item.videos || []
+                const savedVideos = item.savedVideos || []
+                const savedVideoMap = new Map(savedVideos.map(v => [v.index, v]))
+                const videoCount = Math.max(liveVideos.length, savedVideos.length)
+                const videoTiles: {key: string; videoPath: string; thumbPath: string; duration?: number; filename: string}[] = []
+                for (let idx = 0; idx < videoCount; idx += 1) {
+                  const live = liveVideos[idx]
+                  const saved = savedVideoMap.get(idx)
+                  const videoPath = saved
+                    ? messagesApi.momentVideoPath(item.username, item.id, idx)
+                    : live?.url
+                      ? messagesApi.momentMediaProxyPath(live.url)
+                      : ''
+                  const thumbPath = saved?.hasThumb
+                    ? messagesApi.momentVideoThumbPath(item.username, item.id, idx)
+                    : live?.thumb
+                      ? messagesApi.momentMediaProxyPath(live.thumb)
+                      : ''
+                  if (videoPath || thumbPath) {
+                    videoTiles.push({
+                      key: `video-${idx}`,
+                      videoPath,
+                      thumbPath,
+                      duration: live?.duration,
+                      filename: `${item.username}-${item.id}-${idx + 1}.mp4`,
+                    })
+                  }
+                }
+                const totalRenderedMedia = photoTiles.length + videoTiles.length
                 return (
                   <article key={`${item.username}:${item.id}`} className="flex flex-col gap-2.5 rounded-[12px] bg-[var(--cf-message-bg)] p-3.5">
                     <div className="flex items-center justify-between gap-2">
@@ -685,14 +760,16 @@ export function MomentsDialog({
                         ))}
                       </div>
                     )}
-                    {videos.length > 0 && (
+                    {videoTiles.length > 0 && (
                       <div className="flex flex-col gap-2">
-                        {videos.map((v, idx) => (
+                        {videoTiles.map(v => (
                           <MomentVideoPlayer
-                            key={`video-${idx}`}
+                            key={v.key}
                             token={token}
-                            video={v}
-                            filename={`${item.username}-${item.id}-${idx + 1}.mp4`}
+                            videoPath={v.videoPath}
+                            thumbPath={v.thumbPath}
+                            duration={v.duration}
+                            filename={v.filename}
                           />
                         ))}
                       </div>

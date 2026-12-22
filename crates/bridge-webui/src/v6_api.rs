@@ -149,6 +149,14 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             "/moments/photo/{wxid}/{post_id}/{index}",
             get(handle_moments_photo),
         )
+        .route(
+            "/moments/video/{wxid}/{post_id}/{index}",
+            get(handle_moments_video),
+        )
+        .route(
+            "/moments/video-thumb/{wxid}/{post_id}/{index}",
+            get(handle_moments_video_thumb),
+        )
         .route("/moments/comment", post(handle_moments_comment))
         .route("/ai/status", get(handle_ai_status))
         .route(

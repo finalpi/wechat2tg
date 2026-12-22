@@ -670,6 +670,50 @@ async fn scan_saved_moment_photos(account: &str, target: &str) -> HashMap<u64, V
     map
 }
 
+async fn scan_saved_moment_videos(account: &str, target: &str) -> HashMap<u64, Vec<Value>> {
+    let mut mp4s: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut thumbs: std::collections::HashSet<(u64, usize)> = std::collections::HashSet::new();
+    let folder = moments_photo_dir(account, target);
+    let Ok(mut entries) = tokio::fs::read_dir(&folder).await else {
+        return HashMap::new();
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(stem) = name_str.strip_suffix(".mp4")
+            && let Some((id_part, idx_part)) = stem.rsplit_once("-v")
+            && let (Ok(post_id), Ok(idx)) = (id_part.parse::<u64>(), idx_part.parse::<usize>())
+            && idx < 9
+        {
+            mp4s.entry(post_id).or_default().push(idx);
+        } else if let Some(stem) = name_str.strip_suffix(".jpg")
+            && let Some((id_part, idx_part)) = stem.rsplit_once("-v")
+            && let (Ok(post_id), Ok(idx)) = (id_part.parse::<u64>(), idx_part.parse::<usize>())
+            && idx < 9
+        {
+            thumbs.insert((post_id, idx));
+        }
+    }
+    let mut out = HashMap::new();
+    for (post_id, mut indices) in mp4s {
+        indices.sort_unstable();
+        indices.dedup();
+        let items: Vec<Value> = indices
+            .into_iter()
+            .map(|idx| {
+                json!({
+                    "index": idx,
+                    "hasThumb": thumbs.contains(&(post_id, idx)),
+                })
+            })
+            .collect();
+        out.insert(post_id, items);
+    }
+    out
+}
+
 async fn resolve_moments_account(state: &WebUiState) -> Option<String> {
     if let Ok(Some(session)) = state.store.get_session().await {
         let wxid = session.wxid.trim();
@@ -747,6 +791,7 @@ pub(super) async fn handle_moments_list(
         {
             Ok((posts, next_max_id, next_md5, tip)) => {
                 let saved_photos_map = scan_saved_moment_photos(&session.wxid, target).await;
+                let saved_videos_map = scan_saved_moment_videos(&session.wxid, target).await;
                 let items: Vec<Value> = posts
                     .into_iter()
                     .map(|p| {
@@ -760,11 +805,13 @@ pub(super) async fn handle_moments_list(
                             p["id"].as_str().unwrap_or_default().to_string()
                         };
                         let saved_photos = saved_photos_map.get(&id_num).cloned().unwrap_or_default();
+                        let saved_videos = saved_videos_map.get(&id_num).cloned().unwrap_or_default();
                         let photos = p["photos"].as_array().cloned().unwrap_or_default();
                         let videos = p["videos"].as_array().cloned().unwrap_or_default();
                         let like_list = p["likeList"].as_array().cloned().unwrap_or_default();
                         let comment_list = p["commentList"].as_array().cloned().unwrap_or_default();
                         let photo_count = photos.len().max(saved_photos.len());
+                        let video_count = videos.len().max(saved_videos.len());
                         json!({
                             "id": id_str,
                             "username": target,
@@ -777,10 +824,11 @@ pub(super) async fn handle_moments_list(
                             "likeList": like_list,
                             "commentList": comment_list,
                             "photoCount": photo_count,
-                            "videoCount": videos.len(),
+                            "videoCount": video_count,
                             "photos": photos,
                             "videos": videos,
                             "savedPhotos": saved_photos,
+                            "savedVideos": saved_videos,
                             "source": "live",
                         })
                     })
@@ -903,6 +951,7 @@ pub(super) async fn handle_moments_saved(
             _ => String::new(),
         };
         let saved_photos_map = scan_saved_moment_photos(&account, target).await;
+        let saved_videos_map = scan_saved_moment_videos(&account, target).await;
         let mut latest_time = 0u64;
         let mut fallback_name = String::new();
         let mut total_saved_photos = 0usize;
@@ -918,6 +967,7 @@ pub(super) async fn handle_moments_saved(
                 fallback_name = n.to_string();
             }
             let saved_photos = saved_photos_map.get(post_id).cloned().unwrap_or_default();
+            let saved_videos = saved_videos_map.get(post_id).cloned().unwrap_or_default();
             total_saved_photos += saved_photos.len();
 
             if !filter_wxid.is_empty() && filter_wxid != target {
@@ -944,6 +994,7 @@ pub(super) async fn handle_moments_saved(
             let like_list = post["likeList"].as_array().cloned().unwrap_or_default();
             let comment_list = post["commentList"].as_array().cloned().unwrap_or_default();
             let photo_count = photos.len().max(saved_photos.len());
+            let video_count = videos.len().max(saved_videos.len());
             all_posts.push((
                 ts,
                 *post_id,
@@ -959,10 +1010,11 @@ pub(super) async fn handle_moments_saved(
                     "likeList": like_list,
                     "commentList": comment_list,
                     "photoCount": photo_count,
-                    "videoCount": videos.len(),
+                    "videoCount": video_count,
                     "photos": photos,
                     "videos": videos,
                     "savedPhotos": saved_photos,
+                    "savedVideos": saved_videos,
                     "source": "saved",
                 }),
             ));
@@ -1029,6 +1081,74 @@ pub(super) async fn handle_moments_photo(
         return error(StatusCode::NOT_FOUND, "mediaMissing");
     };
     let path = moments_photo_dir(&account, target).join(format!("{post_id}-{index}.jpg"));
+    match tokio::fs::read(&path).await {
+        Ok(bytes) if !bytes.is_empty() => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg")),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=604800, immutable"),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        _ => error(StatusCode::NOT_FOUND, "mediaMissing"),
+    }
+}
+
+pub(super) async fn handle_moments_video(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    axum::extract::Path((wxid, post_id, index)): axum::extract::Path<(String, u64, usize)>,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let target = wxid.trim();
+    if !is_valid_moment_wxid(target) || index >= 9 {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let Some(account) = resolve_moments_account(&state).await else {
+        return error(StatusCode::NOT_FOUND, "mediaMissing");
+    };
+    let path = moments_photo_dir(&account, target).join(format!("{post_id}-v{index}.mp4"));
+    match tokio::fs::read(&path).await {
+        Ok(bytes) if !bytes.is_empty() => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("video/mp4")),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=604800, immutable"),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        _ => error(StatusCode::NOT_FOUND, "mediaMissing"),
+    }
+}
+
+pub(super) async fn handle_moments_video_thumb(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    axum::extract::Path((wxid, post_id, index)): axum::extract::Path<(String, u64, usize)>,
+    Query(auth): Query<TokenOnly>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let target = wxid.trim();
+    if !is_valid_moment_wxid(target) || index >= 9 {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let Some(account) = resolve_moments_account(&state).await else {
+        return error(StatusCode::NOT_FOUND, "mediaMissing");
+    };
+    let path = moments_photo_dir(&account, target).join(format!("{post_id}-v{index}.jpg"));
     match tokio::fs::read(&path).await {
         Ok(bytes) if !bytes.is_empty() => (
             StatusCode::OK,
@@ -1213,35 +1333,71 @@ pub(super) async fn handle_moments_archive(
         let _ = state.store.set_kv(&key, &serialized).await;
     }
 
-    // Best-effort download local photo copies for newly archived posts (up to 40 photos per request).
+    // Best-effort download local photo & video copies for archived posts.
     let folder = moments_photo_dir(&account, target);
     let _ = tokio::fs::create_dir_all(&folder).await;
     let mut saved_photos = 0usize;
+    let mut saved_videos = 0usize;
     if let Ok(client) = reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         for (id, post) in posts.iter().rev() {
-            if saved_photos >= 40 {
-                break;
-            }
-            for (idx, photo) in post["photos"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .take(9)
-                .enumerate()
-            {
-                let dest = folder.join(format!("{id}-{idx}.jpg"));
-                if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
-                    continue;
-                }
-                for field in ["url", "thumb"] {
-                    if let Some(url) = photo[field].as_str().and_then(wechat_pad::moments_photo_url)
-                        && let Ok(resp) = client
+            if saved_photos < 40 {
+                for (idx, photo) in post["photos"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(9)
+                    .enumerate()
+                {
+                    let dest = folder.join(format!("{id}-{idx}.jpg"));
+                    if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+                        continue;
+                    }
+                    for field in ["url", "thumb"] {
+                        if let Some(url) = photo[field].as_str().and_then(|u| {
+                            wechat_pad::moments_photo_url(u)
+                                .or_else(|| wechat_pad::moments_video_url(u))
+                        }) && let Ok(resp) = client
                             .get(&url)
+                            .header(header::USER_AGENT, "MicroMessenger Client")
+                            .send()
+                            .await
+                            && resp.status().is_success()
+                            && let Ok(bytes) = resp.bytes().await
+                            && !bytes.is_empty()
+                            && bytes.len() <= 5 * 1024 * 1024
+                        {
+                            let tmp = dest.with_extension("tmp");
+                            if tokio::fs::write(&tmp, &bytes).await.is_ok()
+                                && tokio::fs::rename(&tmp, &dest).await.is_ok()
+                            {
+                                saved_photos += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if saved_videos < 5 {
+                for (idx, video) in post["videos"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(3)
+                    .enumerate()
+                {
+                    let thumb_dest = folder.join(format!("{id}-v{idx}.jpg"));
+                    if !tokio::fs::try_exists(&thumb_dest).await.unwrap_or(false)
+                        && let Some(thumb_url) = video["thumb"].as_str().and_then(|u| {
+                            wechat_pad::moments_video_url(u)
+                                .or_else(|| wechat_pad::moments_photo_url(u))
+                        })
+                        && let Ok(resp) = client
+                            .get(&thumb_url)
                             .header(header::USER_AGENT, "MicroMessenger Client")
                             .send()
                             .await
@@ -1250,12 +1406,33 @@ pub(super) async fn handle_moments_archive(
                         && !bytes.is_empty()
                         && bytes.len() <= 5 * 1024 * 1024
                     {
-                        let tmp = dest.with_extension("tmp");
+                        let tmp = thumb_dest.with_extension("tmp");
+                        if tokio::fs::write(&tmp, &bytes).await.is_ok() {
+                            let _ = tokio::fs::rename(&tmp, &thumb_dest).await;
+                        }
+                    }
+                    let video_dest = folder.join(format!("{id}-v{idx}.mp4"));
+                    if tokio::fs::try_exists(&video_dest).await.unwrap_or(false) {
+                        continue;
+                    }
+                    if let Some(video_url) = video["url"]
+                        .as_str()
+                        .and_then(wechat_pad::moments_video_url)
+                        && let Ok(resp) = client
+                            .get(&video_url)
+                            .header(header::USER_AGENT, "MicroMessenger Client")
+                            .send()
+                            .await
+                        && resp.status().is_success()
+                        && let Ok(bytes) = resp.bytes().await
+                        && !bytes.is_empty()
+                        && bytes.len() <= 25 * 1024 * 1024
+                    {
+                        let tmp = video_dest.with_extension("tmp");
                         if tokio::fs::write(&tmp, &bytes).await.is_ok()
-                            && tokio::fs::rename(&tmp, &dest).await.is_ok()
+                            && tokio::fs::rename(&tmp, &video_dest).await.is_ok()
                         {
-                            saved_photos += 1;
-                            break;
+                            saved_videos += 1;
                         }
                     }
                 }
@@ -1269,6 +1446,7 @@ pub(super) async fn handle_moments_archive(
         "total": posts.len(),
         "added": added,
         "savedPhotos": saved_photos,
+        "savedVideos": saved_videos,
         "complete": complete,
     }))
     .into_response()
