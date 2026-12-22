@@ -6,7 +6,7 @@ import {Switch} from '@/components/ui/switch'
 import {Spinner} from '@/components/ui/spinner'
 import {Progress, formatTransferProgress, formatTransferSize} from '@/components/ui/progress'
 import {Alert, AlertDescription} from '@/components/ui/alert'
-import {Field, FieldGroup, FieldLabel} from '@/components/ui/field'
+import {Field, FieldLabel} from '@/components/ui/field'
 import {Attachment, AttachmentMedia, AttachmentContent, AttachmentTitle, AttachmentDescription, AttachmentActions} from '@/components/ui/attachment'
 import {ApiError} from '@/lib/api'
 import {messagesApi, messageError, type ChatMessage, type Contact, type Member, type SendMessage} from '@/lib/messages-api'
@@ -1129,8 +1129,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
             </div>
           </div>
 
-          <FieldGroup className="min-h-0 flex-1 gap-0"><Field className="flex h-full min-h-0 flex-1 flex-col">
-            <FieldLabel htmlFor="message-body" className="sr-only">{t('消息内容', 'Message body')}</FieldLabel>
+          <div className="flex min-h-0 flex-1 flex-col">
             <MessageEditor ref={textarea} value={body} disabled={pending || !online || (busy && hasFiles)} group={contact.kind === 'group'} expanded={showMembers} fullHeight
               controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
               onChange={changeBody}
@@ -1186,7 +1185,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
                   void submit()
                 }
               }} />
-          </Field></FieldGroup>
+          </div>
 
           <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/60 px-2.5 py-2">
             <div className="flex items-center gap-0.5">
@@ -1257,11 +1256,11 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
             </button>
           )}
 
-          <div className="flex min-h-[44px] min-w-0 flex-1 items-end gap-1 rounded-[22px] border border-foreground/20 bg-background py-1.5 pl-2 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
+          <div className="flex min-h-[44px] min-w-0 flex-1 items-center gap-1 rounded-[22px] border border-foreground/20 bg-background py-1 pl-1.5 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
             <Button
               variant="ghost"
               size="icon"
-              className="size-8 shrink-0 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground"
+              className="size-8 shrink-0 self-end rounded-full text-foreground/80 hover:bg-muted hover:text-foreground"
               aria-label={t('微信表情', 'WeChat emoji')}
               title={t('微信表情（输入 / 可呼出快捷指令）', 'WeChat emoji (type / for commands)')}
               aria-expanded={showEmoji}
@@ -1271,8 +1270,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               <MessageCircle className="size-[18px]" />
             </Button>
 
-            <FieldGroup className="min-w-0 flex-1 gap-0"><Field>
-              <FieldLabel htmlFor="message-body" className="sr-only">{t('消息内容', 'Message body')}</FieldLabel>
+            <div className="min-w-0 flex-1">
               <MessageEditor ref={textarea} value={body} disabled={pending || !online || (busy && hasFiles)} group={contact.kind === 'group'} expanded={showMembers}
                 controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
                 onChange={changeBody}
@@ -1328,9 +1326,9 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
                     void submit()
                   }
                 }} />
-            </Field></FieldGroup>
+            </div>
 
-            <div className="flex shrink-0 items-center gap-0.5">
+            <div className="flex shrink-0 items-center gap-0.5 self-end">
               <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}>
                 <Paperclip className="size-[17px]" />
               </Button>
