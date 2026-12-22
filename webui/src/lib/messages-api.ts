@@ -106,6 +106,17 @@ export interface AiStatusResult {
   contextLimit: number
   supportsVision?: boolean
 }
+export interface MomentPhoto {
+  type?: string
+  url?: string
+  thumb?: string
+}
+export interface MomentVideo {
+  type?: string
+  url?: string
+  thumb?: string
+  duration?: number
+}
 export interface MomentItem {
   id: string
   username: string
@@ -116,8 +127,31 @@ export interface MomentItem {
   likes: number
   comments: number
   photoCount: number
+  videoCount?: number
+  photos?: MomentPhoto[]
+  videos?: MomentVideo[]
   savedPhotos?: number[]
   source?: 'live' | 'saved'
+}
+export interface ContactProfileInfo {
+  ok: boolean
+  wxId: string
+  nickname: string
+  remark: string
+  alias: string
+  sex: number
+  region: string
+  signature: string
+  description: string
+  savedMomentsCount: number
+  dailyMomentsEnabled: boolean
+}
+export interface MomentsArchiveResult {
+  ok: boolean
+  total: number
+  added: number
+  savedPhotos: number
+  complete: boolean
 }
 export interface SavedMomentContact {
   wxId: string
@@ -362,6 +396,21 @@ export const messagesApi = {
   },
   momentPhotoPath: (wxId: string, postId: string, index: number) =>
     `/api/moments/photo/${encodeURIComponent(wxId)}/${encodeURIComponent(postId)}/${index}`,
+  momentMediaProxyPath: (url: string) => `/api/moments/media?${query({url})}`,
+  momentMediaStreamUrl: (token: string, url: string) =>
+    `/api/moments/media?${query({url, ...(token ? {token} : {})})}`,
+  archiveMoments: (token: string, wxId: string) =>
+    request<MomentsArchiveResult>('/api/moments/archive', token, {
+      method: 'POST',
+      body: JSON.stringify({wxId}),
+    }),
+  setMomentsDaily: (token: string, wxId: string, enabled: boolean) =>
+    request<{ok: boolean; wxId: string; enabled: boolean}>('/api/moments/daily', token, {
+      method: 'PATCH',
+      body: JSON.stringify({wxId, enabled}),
+    }),
+  contactProfile: (token: string, wxId: string, signal?: AbortSignal) =>
+    request<ContactProfileInfo>(`/api/contacts/profile?${query({wxId})}`, token, {signal, cache: 'no-store'}),
   commentMoment: (token: string, id: string, content: string, commentType: 1 | 2) =>
     request<{ok: boolean}>('/api/moments/comment', token, {
       method: 'POST',

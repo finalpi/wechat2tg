@@ -1,6 +1,7 @@
 use crate::types::{ApiResponse, ChatRoomMeta, ProxyInfo, QrLoginInfo, SendReceipt, SyncData};
 #[path = "friends.rs"]
 mod friends;
+pub use friends::{moments_photo_url, moments_video_url, parse_moment_row};
 #[path = "group_management.rs"]
 mod group_management;
 use anyhow::{Context, Result, bail};

@@ -1,12 +1,12 @@
 import {memo, useCallback, useEffect, useRef, useState} from 'react'
-import {Archive, Compass, Heart, Image as ImageIcon, MessageCircle, RefreshCw, Search, Send} from 'lucide-react'
+import {Archive, Compass, Download, Heart, Image as ImageIcon, MessageCircle, Play, RefreshCw, Search, Send} from 'lucide-react'
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle} from '@/components/ui/dialog'
 import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Spinner} from '@/components/ui/spinner'
 import {Tabs, TabsList, TabsTrigger} from '@/components/ui/tabs'
-import {messagesApi, messageError, type Contact, type MomentItem, type SavedMomentContact} from '@/lib/messages-api'
+import {messagesApi, messageError, type Contact, type MomentItem, type MomentVideo, type SavedMomentContact} from '@/lib/messages-api'
 import {
   evictCachedMediaUrl,
   getCachedMediaUrl,
@@ -19,20 +19,25 @@ import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
 import {ImagePreview} from './image-preview'
 
-const SavedMomentPhoto = memo(function SavedMomentPhoto({
+function formatDuration(seconds?: number): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return ''
+  const total = Math.round(seconds)
+  const mins = Math.floor(total / 60)
+  const secs = total % 60
+  return `${mins}:${String(secs).padStart(2, '0')}`
+}
+
+const MomentPhotoTile = memo(function MomentPhotoTile({
   token,
-  wxId,
-  postId,
-  index,
+  path,
+  filename,
   single,
 }: {
   token: string
-  wxId: string
-  postId: string
-  index: number
+  path: string
+  filename: string
   single: boolean
 }) {
-  const path = messagesApi.momentPhotoPath(wxId, postId, index)
   const [url, setUrl] = useState(() => getCachedMediaUrl(path) || '')
   const [failed, setFailed] = useState(false)
 
@@ -85,12 +90,122 @@ const SavedMomentPhoto = memo(function SavedMomentPhoto({
     <div className={cn('overflow-hidden rounded-[10px]', !single && 'aspect-square w-full [&>button]:size-full [&_img]:size-full [&_img]:max-h-none [&_img]:max-w-none [&_img]:object-cover')}>
       <ImagePreview
         url={url}
-        name={`${wxId}-${postId}-${index + 1}.jpg`}
+        name={filename}
         onError={() => {
           evictCachedMediaUrl(path)
           setFailed(true)
         }}
       />
+    </div>
+  )
+})
+
+const MomentVideoPlayer = memo(function MomentVideoPlayer({
+  token,
+  video,
+  filename,
+}: {
+  token: string
+  video: MomentVideo
+  filename: string
+}) {
+  const {t} = useI18n()
+  const thumbPath = video.thumb ? messagesApi.momentMediaProxyPath(video.thumb) : ''
+  const [posterUrl, setPosterUrl] = useState(() => (thumbPath ? getCachedMediaUrl(thumbPath) || '' : ''))
+  const [playing, setPlaying] = useState(false)
+  const [videoError, setVideoError] = useState(false)
+
+  useEffect(() => {
+    if (!thumbPath) return
+    const cached = getCachedMediaUrl(thumbPath)
+    if (cached) {
+      setPosterUrl(cached)
+      return
+    }
+    const controller = new AbortController()
+    let localUrl = ''
+    void (async () => {
+      try {
+        const persisted = await readPersistentMediaUrl(thumbPath)
+        if (controller.signal.aborted) return
+        if (persisted) {
+          setPosterUrl(persisted)
+          return
+        }
+        const blob = await messagesApi.blob(token, thumbPath, controller.signal)
+        if (controller.signal.aborted) return
+        const cachedUrl = putCachedMediaBlob(thumbPath, blob)
+        localUrl = cachedUrl
+        setPosterUrl(cachedUrl)
+      } catch {
+        // Ignore missing thumbnail; play button still works
+      }
+    })()
+    return () => {
+      controller.abort()
+      if (localUrl && !isManagedMediaUrl(localUrl)) URL.revokeObjectURL(localUrl)
+    }
+  }, [token, thumbPath])
+
+  const streamUrl = video.url ? messagesApi.momentMediaStreamUrl(token, video.url) : ''
+  const durationLabel = formatDuration(video.duration)
+
+  return (
+    <div className="group/mvideo relative w-fit max-w-[min(100%,20rem)] overflow-hidden rounded-[12px] border border-border bg-black">
+      {playing && streamUrl && !videoError ? (
+        <video
+          src={streamUrl}
+          poster={posterUrl || undefined}
+          controls
+          autoPlay
+          playsInline
+          preload="metadata"
+          className="block max-h-80 max-w-full bg-black"
+          onError={() => setVideoError(true)}
+        />
+      ) : (
+        <div className="relative flex min-h-36 min-w-44 items-center justify-center overflow-hidden bg-muted">
+          {posterUrl ? (
+            <img src={posterUrl} alt={filename} decoding="async" className="block max-h-80 max-w-full object-contain" />
+          ) : (
+            <div className="aspect-video w-60 max-w-full bg-muted" />
+          )}
+          {streamUrl && (
+            <button
+              type="button"
+              onClick={() => {setVideoError(false); setPlaying(true)}}
+              aria-label={t('播放朋友圈视频', 'Play Moments video')}
+              className="absolute inset-0 flex items-center justify-center bg-black/15 transition-colors hover:bg-black/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              <span className="flex size-11 items-center justify-center rounded-full border border-white/25 bg-black/65 text-white shadow-sm transition-transform duration-150 hover:scale-105">
+                <Play className="ml-0.5 size-5 fill-current" />
+              </span>
+            </button>
+          )}
+          {durationLabel && (
+            <span className="pointer-events-none absolute bottom-2 left-2 rounded-full bg-black/70 px-2 py-0.5 font-mono text-[11px] tabular-nums text-white">
+              {durationLabel}
+            </span>
+          )}
+          {streamUrl && (
+            <a
+              href={streamUrl}
+              download={filename}
+              aria-label={t('下载视频', 'Download video')}
+              title={t('下载视频', 'Download video')}
+              onClick={e => e.stopPropagation()}
+              className="absolute bottom-2 right-2 z-10 flex size-8 items-center justify-center rounded-full border border-white/25 bg-black/60 text-white opacity-0 transition-opacity hover:bg-black/80 group-hover/mvideo:opacity-100 focus-visible:opacity-100"
+            >
+              <Download className="size-4" />
+            </a>
+          )}
+        </div>
+      )}
+      {videoError && (
+        <p className="bg-background px-3 py-1.5 text-xs text-destructive">
+          {t('视频播放失败或链接已过期。', 'Failed to play video or link expired.')}
+        </p>
+      )}
     </div>
   )
 })
@@ -242,6 +357,26 @@ export function MomentsDialog({
     else void fetchLive(false)
   }
 
+  const handleArchiveContact = async () => {
+    if (!canViewContact || !contact || actionBusy) return
+    setActionBusy('archive')
+    setFeedback('')
+    setError('')
+    try {
+      const res = await messagesApi.archiveMoments(token, contact.wxId)
+      setFeedback(
+        t('已归档 {name} 的朋友圈：新增 {added} 条（共 {total} 条），下载 {photos} 张本地照片。',
+          'Archived {name}’s Moments: {added} new ({total} total), {photos} local photos saved.',
+          {name: contact.name || contact.wxId, added: res.added, total: res.total, photos: res.savedPhotos}),
+      )
+    } catch (e) {
+      setError(messageError(e))
+      onAuthError(e)
+    } finally {
+      setActionBusy(null)
+    }
+  }
+
   const handleLike = async (item: MomentItem) => {
     if (actionBusy) return
     setActionBusy(`like:${item.id}`)
@@ -295,9 +430,23 @@ export function MomentsDialog({
               </DialogDescription>
             </div>
           </div>
-          <Button variant="ghost" size="icon" className="size-8 rounded-full border border-border" aria-label={t('刷新朋友圈', 'Refresh Moments')} disabled={loading} onClick={refresh}>
-            {loading ? <Spinner className="size-3.5" /> : <RefreshCw className="size-3.5" />}
-          </Button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {scope === 'contact' && canViewContact && contact && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 rounded-full px-3 text-xs"
+                disabled={Boolean(actionBusy) || loading}
+                onClick={() => void handleArchiveContact()}
+              >
+                {actionBusy === 'archive' ? <Spinner className="size-3" /> : <Archive className="size-3.5" />}
+                {t('归档到本地', 'Save Locally')}
+              </Button>
+            )}
+            <Button variant="ghost" size="icon" className="size-8 rounded-full border border-border" aria-label={t('刷新朋友圈', 'Refresh Moments')} disabled={loading} onClick={refresh}>
+              {loading ? <Spinner className="size-3.5" /> : <RefreshCw className="size-3.5" />}
+            </Button>
+          </div>
         </DialogHeader>
 
         <div className="flex flex-col gap-2.5 px-5">
@@ -396,7 +545,29 @@ export function MomentsDialog({
           ) : (
             <>
               {items.map(item => {
-                const photos = item.savedPhotos || []
+                const savedIndices = item.savedPhotos || []
+                const livePhotos = item.photos || []
+                const photoTiles: {key: string; path: string; filename: string}[] =
+                  savedIndices.length > 0
+                    ? savedIndices.map(idx => ({
+                        key: `saved-${idx}`,
+                        path: messagesApi.momentPhotoPath(item.username, item.id, idx),
+                        filename: `${item.username}-${item.id}-${idx + 1}.jpg`,
+                      }))
+                    : livePhotos
+                        .map((p, idx) => {
+                          const rawUrl = p.url || p.thumb || ''
+                          return rawUrl
+                            ? {
+                                key: `live-${idx}`,
+                                path: messagesApi.momentMediaProxyPath(rawUrl),
+                                filename: `${item.username}-${item.id}-${idx + 1}.jpg`,
+                              }
+                            : null
+                        })
+                        .filter((v): v is {key: string; path: string; filename: string} => v !== null)
+                const videos = item.videos || []
+                const totalRenderedMedia = photoTiles.length + videos.length
                 return (
                   <article key={`${item.username}:${item.id}`} className="flex flex-col gap-2.5 rounded-[12px] bg-[var(--cf-message-bg)] p-3.5">
                     <div className="flex items-center justify-between gap-2">
@@ -419,32 +590,43 @@ export function MomentsDialog({
                         {item.text}
                       </p>
                     )}
-                    {photos.length > 0 && (
+                    {photoTiles.length > 0 && (
                       <div
                         className={cn(
                           'grid gap-1.5',
-                          photos.length === 1
+                          photoTiles.length === 1
                             ? 'w-fit max-w-full grid-cols-1'
-                            : photos.length === 2 || photos.length === 4
+                            : photoTiles.length === 2 || photoTiles.length === 4
                               ? 'max-w-72 grid-cols-2'
                               : 'max-w-96 grid-cols-3',
                         )}
                       >
-                        {photos.map(idx => (
-                          <SavedMomentPhoto
-                            key={idx}
+                        {photoTiles.map(tile => (
+                          <MomentPhotoTile
+                            key={tile.key}
                             token={token}
-                            wxId={item.username}
-                            postId={item.id}
-                            index={idx}
-                            single={photos.length === 1}
+                            path={tile.path}
+                            filename={tile.filename}
+                            single={photoTiles.length === 1}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    {videos.length > 0 && (
+                      <div className="flex flex-col gap-2">
+                        {videos.map((v, idx) => (
+                          <MomentVideoPlayer
+                            key={`video-${idx}`}
+                            token={token}
+                            video={v}
+                            filename={`${item.username}-${item.id}-${idx + 1}.mp4`}
                           />
                         ))}
                       </div>
                     )}
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                       <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                        {item.photoCount > 0 && photos.length === 0 && (
+                        {item.photoCount > 0 && totalRenderedMedia === 0 && (
                           <span className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-[11px]">
                             <ImageIcon className="size-3" /> {t('{n} 个媒体', '{n} media', {n: item.photoCount})}
                           </span>

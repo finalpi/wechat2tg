@@ -691,80 +691,31 @@ async fn resolve_moments_account(state: &WebUiState) -> Option<String> {
 }
 
 fn parse_timeline_moment_item(row: &Value) -> Option<Value> {
-    if row["DeleteFlag"].as_i64().unwrap_or(0) != 0 {
+    let parsed = wechat_pad::parse_moment_row(row, None)?;
+    let id_str = parsed["id"]
+        .as_u64()
+        .map(|n| n.to_string())
+        .or_else(|| parsed["id"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    if id_str.is_empty() {
         return None;
     }
-    let id = row["Id"]
-        .as_u64()
-        .or_else(|| row["Id"].as_str().and_then(|s| s.parse::<u64>().ok()))
-        .unwrap_or(0);
-    if id == 0 {
-        return None;
-    }
-    let username = row["Username"]
-        .as_str()
-        .or_else(|| row["Username"]["string"].as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let nickname = row["Nickname"]
-        .as_str()
-        .or_else(|| row["Nickname"]["string"].as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let xml = row["ObjectDesc"]["buffer"].as_str().unwrap_or("");
-    let extract_tag = |tag: &str| -> String {
-        let open = format!("<{tag}>");
-        let close = format!("</{tag}>");
-        let Some(start) = xml.find(&open) else {
-            return String::new();
-        };
-        let rest = &xml[start + open.len()..];
-        let Some(end) = rest.find(&close) else {
-            return String::new();
-        };
-        let raw = rest[..end].trim();
-        raw.strip_prefix("<![CDATA[")
-            .and_then(|v| v.strip_suffix("]]>"))
-            .unwrap_or(raw)
-            .trim()
-            .to_string()
-    };
-    let desc = extract_tag("contentDesc");
-    let title = extract_tag("title");
-    let url = extract_tag("contentUrl");
-    let text = if !desc.is_empty() {
-        desc
-    } else if !title.is_empty() && !url.is_empty() {
-        format!("{title}\n{url}")
-    } else if !title.is_empty() {
-        title.clone()
-    } else {
-        url
-    };
-    let create_time = row["CreateTime"]
-        .as_u64()
-        .or_else(|| extract_tag("createTime").parse::<u64>().ok())
-        .unwrap_or(0);
-    let photo_count = xml.matches("<media>").count();
-    let likes = row["LikeCount"].as_u64().unwrap_or(0);
-    let comments = row["CommentCount"].as_u64().unwrap_or(0);
-    let display_name = if nickname.is_empty() {
-        username.clone()
-    } else {
-        nickname
-    };
+    let photos = parsed["photos"].as_array().cloned().unwrap_or_default();
+    let videos = parsed["videos"].as_array().cloned().unwrap_or_default();
     Some(json!({
-        "id": id.to_string(),
-        "username": username,
-        "name": display_name,
-        "time": create_time,
-        "text": text.chars().take(2000).collect::<String>(),
-        "title": title,
-        "likes": likes,
-        "comments": comments,
-        "photoCount": photo_count,
+        "id": id_str,
+        "username": parsed["username"].as_str().unwrap_or(""),
+        "name": parsed["name"].as_str().unwrap_or(""),
+        "time": parsed["time"].as_u64().unwrap_or(0),
+        "text": parsed["text"].as_str().unwrap_or("").chars().take(2000).collect::<String>(),
+        "title": parsed["title"].as_str().unwrap_or(""),
+        "likes": parsed["likes"].as_u64().unwrap_or(0),
+        "comments": parsed["comments"].as_u64().unwrap_or(0),
+        "photoCount": photos.len(),
+        "videoCount": videos.len(),
+        "photos": photos,
+        "videos": videos,
+        "source": "live",
     }))
 }
 
@@ -802,11 +753,9 @@ pub(super) async fn handle_moments_list(
                             p["id"].as_str().unwrap_or_default().to_string()
                         };
                         let saved_photos = saved_photos_map.get(&id_num).cloned().unwrap_or_default();
-                        let photo_count = p["photos"]
-                            .as_array()
-                            .map(|a| a.len())
-                            .unwrap_or(0)
-                            .max(saved_photos.len());
+                        let photos = p["photos"].as_array().cloned().unwrap_or_default();
+                        let videos = p["videos"].as_array().cloned().unwrap_or_default();
+                        let photo_count = photos.len().max(saved_photos.len());
                         json!({
                             "id": id_str,
                             "username": target,
@@ -817,6 +766,9 @@ pub(super) async fn handle_moments_list(
                             "likes": p["likes"].as_u64().unwrap_or(0),
                             "comments": p["comments"].as_u64().unwrap_or(0),
                             "photoCount": photo_count,
+                            "videoCount": videos.len(),
+                            "photos": photos,
+                            "videos": videos,
                             "savedPhotos": saved_photos,
                             "source": "live",
                         })
@@ -976,11 +928,9 @@ pub(super) async fn handle_moments_saved(
             {
                 continue;
             }
-            let photo_count = post["photos"]
-                .as_array()
-                .map(|a| a.len())
-                .unwrap_or(0)
-                .max(saved_photos.len());
+            let photos = post["photos"].as_array().cloned().unwrap_or_default();
+            let videos = post["videos"].as_array().cloned().unwrap_or_default();
+            let photo_count = photos.len().max(saved_photos.len());
             all_posts.push((
                 ts,
                 *post_id,
@@ -994,6 +944,9 @@ pub(super) async fn handle_moments_saved(
                     "likes": post["likes"].as_u64().unwrap_or(0),
                     "comments": post["comments"].as_u64().unwrap_or(0),
                     "photoCount": photo_count,
+                    "videoCount": videos.len(),
+                    "photos": photos,
+                    "videos": videos,
                     "savedPhotos": saved_photos,
                     "source": "saved",
                 }),
@@ -1020,7 +973,7 @@ pub(super) async fn handle_moments_saved(
         ));
     }
 
-    contacts_meta.sort_by(|a, b| b.0.cmp(&a.0));
+    contacts_meta.sort_by_key(|a| std::cmp::Reverse(a.0));
     all_posts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
     let total = all_posts.len();
@@ -1076,6 +1029,368 @@ pub(super) async fn handle_moments_photo(
             .into_response(),
         _ => error(StatusCode::NOT_FOUND, "mediaMissing"),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct MomentsMediaProxyQuery {
+    url: String,
+    token: Option<String>,
+}
+
+/// Authenticated, SSRF-safe proxy for live WeChat Moments photos and videos.
+/// Injects `User-Agent: MicroMessenger Client` (required by `*.video.qq.com/snsvideodownload`)
+/// and forwards `Range` headers so HTML5 `<video>` streams & seeks natively.
+pub(super) async fn handle_moments_media_proxy(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(q): Query<MomentsMediaProxyQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let validated = wechat_pad::moments_video_url(&q.url)
+        .or_else(|| wechat_pad::moments_photo_url(&q.url));
+    let Some(target_url) = validated else {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    };
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return internal_err(e.into()),
+    };
+    let mut req = client
+        .get(&target_url)
+        .header(header::USER_AGENT, "MicroMessenger Client");
+    if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        req = req.header(header::RANGE, range);
+    }
+    let upstream = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return internal_err(e.into()),
+    };
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
+        return error(StatusCode::BAD_GATEWAY, "mediaMissing");
+    }
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if target_url.contains(".video.qq.com") {
+                "video/mp4".to_string()
+            } else {
+                "image/jpeg".to_string()
+            }
+        });
+    let content_range = upstream
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_length = upstream
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let accept_ranges = upstream
+        .headers()
+        .get(header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let stream = upstream.bytes_stream();
+    let mut builder = axum::http::Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "private, max-age=3600");
+    if let Some(v) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, v);
+    }
+    if let Some(v) = content_length {
+        builder = builder.header(header::CONTENT_LENGTH, v);
+    }
+    if let Some(v) = accept_ranges {
+        builder = builder.header(header::ACCEPT_RANGES, v);
+    }
+    builder
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "serverError"))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct MomentsArchiveBody {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+}
+
+pub(super) async fn handle_moments_archive(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<MomentsArchiveBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let target = body.wx_id.trim();
+    if !is_valid_moment_wxid(target)
+        || target.ends_with("@chatroom")
+        || target.ends_with("@im.chatroom")
+        || target.starts_with("gh_")
+    {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let session = match state.require_live_wechat_session().await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let account = session.wxid.clone();
+    let key = format!("moments:{account}:{target}");
+    let mut posts: BTreeMap<u64, Value> = state
+        .store
+        .get_kv(&key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let before_count = posts.len();
+
+    let mut cursor = 0u64;
+    let mut md5 = String::new();
+    let mut complete = false;
+    for _ in 0..15 {
+        let Ok((page, next, hash)) = state
+            .wx
+            .moments_for_contact(&account, target, cursor, &md5)
+            .await
+        else {
+            break;
+        };
+        let empty = page.is_empty();
+        let mut newly_added = 0usize;
+        for p in page {
+            if let Some(id) = p["id"].as_u64() {
+                if !posts.contains_key(&id) {
+                    newly_added += 1;
+                }
+                posts.insert(id, p);
+            }
+        }
+        while posts.len() > 2000 {
+            posts.pop_first();
+        }
+        if empty || next == 0 || next == cursor || (before_count > 0 && newly_added == 0) {
+            complete = true;
+            break;
+        }
+        cursor = next;
+        md5 = hash;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    if let Ok(serialized) = serde_json::to_string(&posts) {
+        let _ = state.store.set_kv(&key, &serialized).await;
+    }
+
+    // Best-effort download local photo copies for newly archived posts (up to 40 photos per request).
+    let folder = moments_photo_dir(&account, target);
+    let _ = tokio::fs::create_dir_all(&folder).await;
+    let mut saved_photos = 0usize;
+    if let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        for (id, post) in posts.iter().rev() {
+            if saved_photos >= 40 {
+                break;
+            }
+            for (idx, photo) in post["photos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(9)
+                .enumerate()
+            {
+                let dest = folder.join(format!("{id}-{idx}.jpg"));
+                if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+                    continue;
+                }
+                for field in ["url", "thumb"] {
+                    if let Some(url) = photo[field].as_str().and_then(wechat_pad::moments_photo_url)
+                        && let Ok(resp) = client
+                            .get(&url)
+                            .header(header::USER_AGENT, "MicroMessenger Client")
+                            .send()
+                            .await
+                        && resp.status().is_success()
+                        && let Ok(bytes) = resp.bytes().await
+                        && !bytes.is_empty()
+                        && bytes.len() <= 5 * 1024 * 1024
+                    {
+                        let tmp = dest.with_extension("tmp");
+                        if tokio::fs::write(&tmp, &bytes).await.is_ok()
+                            && tokio::fs::rename(&tmp, &dest).await.is_ok()
+                        {
+                            saved_photos += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let added = posts.len().saturating_sub(before_count);
+    Json(json!({
+        "ok": true,
+        "total": posts.len(),
+        "added": added,
+        "savedPhotos": saved_photos,
+        "complete": complete,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct MomentsDailyBody {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    enabled: bool,
+}
+
+pub(super) async fn handle_moments_daily(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<MomentsDailyBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    let target = body.wx_id.trim();
+    if !is_valid_moment_wxid(target) {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let Some(account) = resolve_moments_account(&state).await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "wechatOffline");
+    };
+    let key = format!("moments-daily:{account}:{target}");
+    if let Err(e) = state
+        .store
+        .set_kv(&key, if body.enabled { "true" } else { "false" })
+        .await
+    {
+        return internal_err(e);
+    }
+    Json(json!({ "ok": true, "wxId": target, "enabled": body.enabled })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ContactProfileQuery {
+    #[serde(rename = "wxId", alias = "wxid")]
+    wx_id: String,
+    token: Option<String>,
+}
+
+pub(super) async fn handle_contact_profile(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(q): Query<ContactProfileQuery>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, q.token.as_deref()) {
+        return resp;
+    }
+    let target = q.wx_id.trim();
+    if !is_valid_moment_wxid(target) {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let local_contact = state.store.get_contact(target).await.ok().flatten();
+    let live_profile = match state.require_live_wechat_session().await {
+        Ok(session) => state
+            .wx
+            .get_contact_profile(&session.wxid, target)
+            .await
+            .ok()
+            .flatten(),
+        Err(_) => None,
+    };
+
+    let mut saved_moments_count = 0usize;
+    let mut daily_moments_enabled = false;
+    if let Some(account) = resolve_moments_account(&state).await {
+        let key = format!("moments:{account}:{target}");
+        if let Ok(Some(raw)) = state.store.get_kv(&key).await
+            && let Ok(map) = serde_json::from_str::<BTreeMap<u64, Value>>(&raw)
+        {
+            saved_moments_count = map.len();
+        }
+        let daily_key = format!("moments-daily:{account}:{target}");
+        daily_moments_enabled = state
+            .store
+            .get_kv(&daily_key)
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("true");
+    }
+
+    let nickname = live_profile
+        .as_ref()
+        .map(|p| p.nickname.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            local_contact
+                .as_ref()
+                .map(|c| c.nickname.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let remark = live_profile
+        .as_ref()
+        .map(|p| p.remark.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            local_contact
+                .as_ref()
+                .map(|c| c.remark.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let alias = live_profile
+        .as_ref()
+        .map(|p| p.alias.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            local_contact
+                .as_ref()
+                .map(|c| c.alias.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+
+    Json(json!({
+        "ok": true,
+        "wxId": target,
+        "nickname": nickname,
+        "remark": remark,
+        "alias": alias,
+        "sex": live_profile.as_ref().map(|p| p.sex).unwrap_or(0),
+        "region": live_profile.as_ref().map(|p| p.region.as_str()).unwrap_or(""),
+        "signature": live_profile.as_ref().map(|p| p.signature.as_str()).unwrap_or(""),
+        "description": live_profile.as_ref().map(|p| p.description.as_str()).unwrap_or(""),
+        "savedMomentsCount": saved_moments_count,
+        "dailyMomentsEnabled": daily_moments_enabled,
+    }))
+    .into_response()
 }
 
 pub(super) async fn handle_wechat_qrcode(

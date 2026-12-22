@@ -93,6 +93,7 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             get(handle_red_packet_info).post(handle_red_packet_open),
         )
         .route("/contacts/menu", get(handle_contacts_menu))
+        .route("/contacts/profile", get(handle_contact_profile))
         .route(
             "/contacts/remark",
             patch(handle_contact_remark).post(handle_contact_remark),
@@ -141,6 +142,9 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
         .route("/media/{id}/thumbnail", get(handle_media_thumbnail))
         .route("/moments", get(handle_moments_list))
         .route("/moments/saved", get(handle_moments_saved))
+        .route("/moments/media", get(handle_moments_media_proxy))
+        .route("/moments/archive", post(handle_moments_archive))
+        .route("/moments/daily", patch(handle_moments_daily))
         .route(
             "/moments/photo/{wxid}/{post_id}/{index}",
             get(handle_moments_photo),

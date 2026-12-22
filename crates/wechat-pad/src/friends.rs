@@ -27,7 +27,7 @@ fn valid_official_url(input: &str) -> bool {
     })
 }
 
-fn moments_photo_url(raw: &str) -> Option<String> {
+pub fn moments_photo_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 {
         return None;
@@ -69,6 +69,41 @@ fn moments_photo_url(raw: &str) -> Option<String> {
         return None;
     }
     let _ = url.set_scheme("https");
+    Some(url.to_string())
+}
+
+/// Validates a WeChat Moments video or video-thumbnail CDN URL (e.g.
+/// `shzjwxsns.video.qq.com/.../snsvideodownload?...`, `vweixinthumb.tc.qq.com/...`).
+pub fn moments_video_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1500 {
+        return None;
+    }
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let valid_chars = host
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
+    let host_ok = valid_chars
+        && (host.ends_with(".video.qq.com")
+            || host.ends_with(".tc.qq.com")
+            || host.ends_with(".qpic.cn"));
+    if !host_ok {
+        return None;
+    }
+    let path = url.path();
+    let path_ok = path.contains("snsvideodownload") || path.starts_with("/mmsns/");
+    if !path_ok {
+        return None;
+    }
     Some(url.to_string())
 }
 
@@ -411,7 +446,19 @@ impl WechatPadClient {
 }
 
 fn parse_post(row: &Value, target: &str) -> Option<Value> {
-    if string_value(&row["Username"]) != target || row["DeleteFlag"].as_i64().unwrap_or(0) != 0 {
+    parse_moment_row(row, Some(target))
+}
+
+/// Parses a WeChat Moments `ObjectList` entry into normalized JSON including
+/// both `photos` (type=2) and `videos` (type=6 / Sight).
+pub fn parse_moment_row(row: &Value, expected_target: Option<&str>) -> Option<Value> {
+    if row["DeleteFlag"].as_i64().unwrap_or(0) != 0 {
+        return None;
+    }
+    let row_username = string_value(&row["Username"]);
+    if let Some(target) = expected_target
+        && row_username != target
+    {
         return None;
     }
     let xml = row["ObjectDesc"]["buffer"].as_str()?;
@@ -422,6 +469,7 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
     let mut path = Vec::<String>::new();
     let mut fields: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut photos = Vec::new();
+    let mut videos = Vec::new();
     let mut media_count = 0usize;
     let mut other_media = false;
     let mut content_title = String::new();
@@ -462,6 +510,31 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
                             other_media = true;
                         }
                         media = Value::Null;
+                    } else if media["type"] == "6" {
+                        let valid_url = media["url"].as_str().and_then(moments_video_url);
+                        let valid_thumb = media["thumb"]
+                            .as_str()
+                            .and_then(|u| moments_video_url(u).or_else(|| moments_photo_url(u)));
+                        if valid_url.is_some() || valid_thumb.is_some() {
+                            let mut entry = json!({ "type": "6" });
+                            if let Some(u) = valid_url {
+                                entry["url"] = json!(u);
+                            }
+                            if let Some(t) = valid_thumb {
+                                entry["thumb"] = json!(t);
+                            }
+                            if let Some(dur) = media["videoDuration"]
+                                .as_str()
+                                .and_then(|s| s.trim().parse::<f64>().ok())
+                                .filter(|d| d.is_finite() && *d > 0.0 && *d < 36000.0)
+                            {
+                                entry["duration"] = json!(dur);
+                            }
+                            videos.push(entry);
+                        } else {
+                            other_media = true;
+                        }
+                        media = Value::Null;
                     } else if media.get("type").is_some() {
                         other_media = true;
                         media = Value::Null;
@@ -478,10 +551,10 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
         };
         if path.len() == 5
             && path[..4] == ["TimelineObject", "ContentObject", "mediaList", "media"]
-            && matches!(path[4].as_str(), "type" | "url" | "thumb")
+            && matches!(path[4].as_str(), "type" | "url" | "thumb" | "videoDuration")
         {
             let existing = media[&path[4]].as_str().unwrap_or("");
-            if existing.len().saturating_add(text.len()) <= 768 {
+            if existing.len().saturating_add(text.len()) <= 1500 {
                 let combined = format!("{existing}{text}");
                 media[&path[4]] = json!(combined.trim());
             }
@@ -506,15 +579,33 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
             fields.entry(path[1].clone()).or_default().push_str(&text);
         }
     }
-    let id = fields.get("id")?.trim().parse::<u64>().ok()?;
-    let ts = fields.get("createTime")?.trim().parse::<u64>().ok()?;
-    if id == 0
-        || fields.get("username")?.trim() != target
-        || !(1..=4102444800).contains(&ts)
-        || row["Id"]
-            .as_u64()
-            .or_else(|| row["Id"].as_str()?.parse().ok())
-            != Some(id)
+    let id = fields
+        .get("id")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| {
+            row["Id"]
+                .as_u64()
+                .or_else(|| row["Id"].as_str().and_then(|s| s.parse::<u64>().ok()))
+        })?;
+    let ts = fields
+        .get("createTime")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| row["CreateTime"].as_u64())?;
+    let xml_username = fields.get("username").map(|s| s.trim()).unwrap_or("");
+    let author = if !xml_username.is_empty() {
+        xml_username
+    } else {
+        row_username
+    };
+    if id == 0 || author.is_empty() || !(1..=4102444800).contains(&ts) {
+        return None;
+    }
+    if let Some(target) = expected_target
+        && (author != target
+            || row["Id"]
+                .as_u64()
+                .or_else(|| row["Id"].as_str()?.parse().ok())
+                != Some(id))
     {
         return None;
     }
@@ -523,6 +614,8 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
     let raw_desc = fields.get("contentDesc").map(String::as_str).unwrap_or("").trim();
     let combined_text = if !raw_desc.is_empty() {
         raw_desc.to_string()
+    } else if !videos.is_empty() {
+        String::new()
     } else if !content_title.is_empty() && !content_url.is_empty() {
         format!("{content_title}\n{content_url}")
     } else if !content_title.is_empty() {
@@ -536,23 +629,25 @@ fn parse_post(row: &Value, target: &str) -> Option<Value> {
         .take(100)
         .collect();
     let name = if nick.is_empty() {
-        target.to_string()
+        author.to_string()
     } else {
         nick
     };
     let mut obj = json!({
         "id": id,
+        "username": author,
         "name": name,
         "time": ts,
         "text": combined_text.chars().take(2600).collect::<String>(),
-        "likes": row["LikeCount"],
-        "comments": row["CommentCount"],
-        "photos": photos
+        "likes": row["LikeCount"].as_u64().unwrap_or(0),
+        "comments": row["CommentCount"].as_u64().unwrap_or(0),
+        "photos": photos,
+        "videos": videos
     });
     if other_media {
         obj["otherMedia"] = json!(true);
     }
-    if !content_title.is_empty() {
+    if !content_title.is_empty() && videos.is_empty() {
         obj["title"] = json!(content_title);
     }
     Some(obj)
@@ -577,5 +672,32 @@ mod tests {
             "https://weixin.qq.com.example.com/r/abc"
         ));
         assert!(!valid_official_url("https://weixin.qq.com/"));
+    }
+    #[test]
+    fn parses_wechat_moments_sight_video_xml() {
+        let row = json!({
+            "Username": "wxid_demo",
+            "Nickname": "Demo",
+            "Id": 15079961958072062456u64,
+            "LikeCount": 3,
+            "CommentCount": 1,
+            "ObjectDesc": {
+                "buffer": "<TimelineObject><id>15079961958072062456</id><username>wxid_demo</username><createTime>1797671551</createTime><contentDesc>今晚还会下吗？</contentDesc><ContentObject><contentStyle>15</contentStyle><title>微信小视频</title><mediaList><media><type>6</type><url type=\"1\">http://shzjwxsns.video.qq.com/102/20202/snsvideodownload?filekey=abc&amp;hy=SH</url><thumb type=\"1\">http://vweixinthumb.tc.qq.com/150/20250/snsvideodownload?filekey=def&amp;hy=SH</thumb><videoDuration>13.334000</videoDuration></media></mediaList></ContentObject></TimelineObject>"
+            }
+        });
+        let post = parse_moment_row(&row, Some("wxid_demo")).expect("video post should parse");
+        assert_eq!(post["text"], "今晚还会下吗？");
+        let videos = post["videos"].as_array().expect("videos array");
+        assert_eq!(videos.len(), 1);
+        assert_eq!(
+            videos[0]["url"],
+            "http://shzjwxsns.video.qq.com/102/20202/snsvideodownload?filekey=abc&hy=SH"
+        );
+        assert_eq!(
+            videos[0]["thumb"],
+            "http://vweixinthumb.tc.qq.com/150/20250/snsvideodownload?filekey=def&hy=SH"
+        );
+        assert!((videos[0]["duration"].as_f64().unwrap() - 13.334).abs() < 0.01);
+        assert!(moments_video_url("http://127.0.0.1/snsvideodownload").is_none());
     }
 }

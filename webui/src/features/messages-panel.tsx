@@ -1200,17 +1200,20 @@ export function MessagesPanel({
         aria-pressed={isSelected}
         aria-label={contact.name || contact.wxId}
         className={cn(
-          'flex min-h-[42px] w-full cursor-pointer select-none items-center gap-2.5 rounded-[10px] px-2.5 py-1.5 text-left transition-colors',
+          'flex w-full cursor-pointer select-none items-center text-left transition-colors',
+          view === 'directory'
+            ? 'min-h-[36px] gap-2 rounded-[8px] px-2 py-1'
+            : 'min-h-[42px] gap-2.5 rounded-[10px] px-2.5 py-1.5',
           isSelected
             ? 'bg-[var(--cf-message-bg)] text-foreground font-medium'
             : 'text-foreground hover:bg-[var(--cf-message-bg)]/60',
         )}
         onClick={()=>selectContact(contact)}
       >
-        <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} group={contact.kind==='group'} className="size-7 rounded-full" />
+        <ContactAvatar token={token} wxId={contact.wxId} name={contact.name} available={contact.hasAvatar} group={contact.kind==='group'} className={view === 'directory' ? 'size-6 rounded-full' : 'size-7 rounded-full'} />
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex items-center justify-between gap-2">
-            <span className={cn('truncate text-[13.5px] leading-snug text-foreground', isSelected ? 'font-semibold' : 'font-medium')}>{contact.name || contact.wxId}</span>
+            <span className={cn('truncate leading-snug text-foreground', view === 'directory' ? 'text-[13px]' : 'text-[13.5px]', isSelected ? 'font-semibold' : 'font-medium')}>{contact.name || contact.wxId}</span>
             {view==='chats' && contact.lastActivity>0 && <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">{formatConversationTime(contact.lastActivity)}</span>}
           </span>
           {view==='chats' && (
@@ -1322,7 +1325,7 @@ export function MessagesPanel({
   }, [officialArchiveContacts, unreadByWxId, active?.wxId, isEn, t])
   const renderedChatContacts = inOfficialArchive ? visibleContacts : normalChatContacts
   const contactRows = <>{loading?<div className="flex justify-center p-6"><Spinner /></div>:!renderedChatContacts.length && !pinnedOfficialRow?<Placeholder title={view==='directory'?t('暂无匹配的缓存记录', 'No cached matches'):inOfficialArchive?t('暂无公众号与服务号', 'No official accounts'):t('暂无可见会话', 'No visible chats')} detail={chatFilter==='unread'?t('目前没有未读消息。', 'No unread messages.'):status?.directoryAvailable?undefined:t('联系人目录尚未加载。', 'Contact directory not loaded yet.')} />:view==='directory'?<LetterContacts contacts={visibleContacts} renderContact={renderContact} />:renderedChatContacts.map(renderContact)}
-    {hasMore && <Button variant="ghost" size="sm" className="rounded-xl" disabled={moreBusy || loading || refreshing} onClick={more}>{moreBusy && <Spinner />} {t('更多会话', 'Load more')}</Button>}
+    {hasMore && <Button variant="ghost" size="sm" className="mt-1 rounded-full text-xs text-muted-foreground hover:text-foreground" disabled={moreBusy || loading || refreshing} onClick={more}>{moreBusy && <Spinner />} {t('更多会话', 'Load more')}</Button>}
   </>
   const liveBadge = <ConnectionBadge state={connection} />
   if (!status?.available && !settingsOpen) return <div className="flex h-full flex-col gap-4 bg-background p-4"><div className="flex items-center gap-2">{controls}{liveBadge}</div>{error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}{!status && !error?<div className="flex flex-1 items-center justify-center"><Spinner /></div>:<Placeholder title={t('消息服务未连接', 'Messaging service unavailable')} detail={t('启动服务后即可收发消息，也可进入设置完成连接配置。', 'Start the service to send/receive messages, or open Settings to configure connections.')} />}<div className="flex items-center gap-2"><Button variant="outline" className="rounded-xl" onClick={() => setReload(value => value + 1)}><RefreshCw /> {t('刷新', 'Refresh')}</Button>{onManage && <Button variant="secondary" className="rounded-xl" onClick={onManage}><Settings /> {t('打开设置', 'Open Settings')}</Button>}</div></div>

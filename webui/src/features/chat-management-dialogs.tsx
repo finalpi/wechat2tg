@@ -40,7 +40,7 @@ function isSelectableFriend(c: Contact, excluded?: Set<string>): boolean {
   return true
 }
 
-function FriendPickerList({
+export function FriendPickerList({
   token,
   open,
   excluded,
@@ -316,6 +316,7 @@ export function ChatInfoDialog({
   const [members, setMembers] = useState<Member[]>([])
   const [loading, setLoading] = useState(false)
   const [nameInput, setNameInput] = useState(contact.name || '')
+  const [remarkInput, setRemarkInput] = useState(contact.name && contact.name !== contact.nickname ? contact.name : '')
   const [announceInput, setAnnounceInput] = useState('')
   const [inviteSelected, setInviteSelected] = useState<Map<string, Contact>>(new Map())
   const [confirmDanger, setConfirmDanger] = useState(false)
@@ -357,6 +358,26 @@ export function ChatInfoDialog({
       setConfirmDanger(false)
       setFeedback(null)
       setInviteSelected(new Map())
+      setRemarkInput(contact.name && contact.name !== contact.nickname ? contact.name : '')
+    }
+  }
+
+  const saveFriendRemark = async (clear = false) => {
+    if (busyAction) return
+    const nextRemark = clear ? '' : remarkInput.trim()
+    setBusyAction('remark')
+    setFeedback(null)
+    try {
+      await messagesApi.setRemark(token, contact.wxId, nextRemark)
+      setRemarkInput(nextRemark)
+      onRenamed?.(nextRemark || contact.nickname || contact.wxId)
+      setFeedback({kind: 'ok', text: nextRemark ? t('备注已更新为「{name}」', 'Remark updated to "{name}"', {name: nextRemark}) : t('备注已清空', 'Remark cleared')})
+      onChanged?.()
+    } catch (err) {
+      setFeedback({kind: 'err', text: messageError(err)})
+      onAuthError(err)
+    } finally {
+      setBusyAction('')
     }
   }
 
@@ -664,6 +685,29 @@ export function ChatInfoDialog({
                   <AlertDescription className="text-xs">{feedback.text}</AlertDescription>
                 </Alert>
               )}
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="wx-friend-remark-dialog" className="text-xs font-medium text-foreground">{t('备注名称', 'Remark')}</label>
+                <div className="flex gap-2">
+                  <Input
+                    id="wx-friend-remark-dialog"
+                    value={remarkInput}
+                    maxLength={100}
+                    placeholder={contact.nickname || t('输入好友备注…', 'Enter remark…')}
+                    disabled={!online || Boolean(demo) || Boolean(busyAction)}
+                    onChange={e => setRemarkInput(e.target.value)}
+                    onKeyDown={e => {if (e.key === 'Enter') {e.preventDefault(); void saveFriendRemark(false)}}}
+                    className="h-8 flex-1 text-[13px]"
+                  />
+                  <Button
+                    size="sm"
+                    className="h-8 rounded-full px-3 text-xs"
+                    disabled={!online || Boolean(demo) || Boolean(busyAction)}
+                    onClick={() => void saveFriendRemark(false)}
+                  >
+                    {busyAction === 'remark' ? <Spinner className="size-3" /> : t('保存', 'Save')}
+                  </Button>
+                </div>
+              </div>
               <div className="border-t pt-3">
                 {confirmDanger ? (
                   <div className="flex flex-col gap-2 rounded-md border border-destructive/30 bg-destructive/5 p-3">
