@@ -111,9 +111,13 @@ const MomentVideoPlayer = memo(function MomentVideoPlayer({
 }) {
   const {t} = useI18n()
   const thumbPath = video.thumb ? messagesApi.momentMediaProxyPath(video.thumb) : ''
+  const videoPath = video.url ? messagesApi.momentMediaProxyPath(video.url) : ''
   const [posterUrl, setPosterUrl] = useState(() => (thumbPath ? getCachedMediaUrl(thumbPath) || '' : ''))
+  const [videoUrl, setVideoUrl] = useState(() => (videoPath ? getCachedMediaUrl(videoPath) || '' : ''))
+  const [loadingVideo, setLoadingVideo] = useState(false)
   const [playing, setPlaying] = useState(false)
   const [videoError, setVideoError] = useState(false)
+  const abortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     if (!thumbPath) return
@@ -147,21 +151,81 @@ const MomentVideoPlayer = memo(function MomentVideoPlayer({
     }
   }, [token, thumbPath])
 
-  const streamUrl = video.url ? messagesApi.momentMediaStreamUrl(token, video.url) : ''
+  useEffect(() => () => {abortRef.current?.abort()}, [])
+
+  const loadVideoBlobUrl = useCallback(async (): Promise<string | null> => {
+    if (!videoPath) return null
+    const cached = getCachedMediaUrl(videoPath)
+    if (cached) {
+      setVideoUrl(cached)
+      return cached
+    }
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    setLoadingVideo(true)
+    setVideoError(false)
+    try {
+      const persisted = await readPersistentMediaUrl(videoPath)
+      if (controller.signal.aborted) return null
+      if (persisted) {
+        setVideoUrl(persisted)
+        return persisted
+      }
+      const blob = await messagesApi.blob(token, videoPath, controller.signal)
+      if (controller.signal.aborted) return null
+      const url = putCachedMediaBlob(videoPath, blob)
+      setVideoUrl(url)
+      return url
+    } catch {
+      if (!controller.signal.aborted) setVideoError(true)
+      return null
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null
+      setLoadingVideo(false)
+    }
+  }, [token, videoPath])
+
+  const handlePlay = async () => {
+    if (loadingVideo) return
+    const url = videoUrl || await loadVideoBlobUrl()
+    if (url) {
+      setVideoError(false)
+      setPlaying(true)
+    }
+  }
+
+  const handleDownload = async () => {
+    if (loadingVideo) return
+    const url = videoUrl || await loadVideoBlobUrl()
+    if (!url) return
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+  }
+
   const durationLabel = formatDuration(video.duration)
 
   return (
     <div className="group/mvideo relative w-fit max-w-[min(100%,20rem)] overflow-hidden rounded-[12px] border border-border bg-black">
-      {playing && streamUrl && !videoError ? (
+      {playing && videoUrl && !videoError ? (
         <video
-          src={streamUrl}
+          src={videoUrl}
           poster={posterUrl || undefined}
           controls
           autoPlay
           playsInline
           preload="metadata"
           className="block max-h-80 max-w-full bg-black"
-          onError={() => setVideoError(true)}
+          onError={() => {
+            if (videoPath) evictCachedMediaUrl(videoPath)
+            setVideoUrl('')
+            setPlaying(false)
+            setVideoError(true)
+          }}
         />
       ) : (
         <div className="relative flex min-h-36 min-w-44 items-center justify-center overflow-hidden bg-muted">
@@ -170,15 +234,16 @@ const MomentVideoPlayer = memo(function MomentVideoPlayer({
           ) : (
             <div className="aspect-video w-60 max-w-full bg-muted" />
           )}
-          {streamUrl && (
+          {videoPath && (
             <button
               type="button"
-              onClick={() => {setVideoError(false); setPlaying(true)}}
+              disabled={loadingVideo}
+              onClick={() => void handlePlay()}
               aria-label={t('播放朋友圈视频', 'Play Moments video')}
               className="absolute inset-0 flex items-center justify-center bg-black/15 transition-colors hover:bg-black/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               <span className="flex size-11 items-center justify-center rounded-full border border-white/25 bg-black/65 text-white shadow-sm transition-transform duration-150 hover:scale-105">
-                <Play className="ml-0.5 size-5 fill-current" />
+                {loadingVideo ? <Spinner className="size-5 text-white" /> : <Play className="ml-0.5 size-5 fill-current" />}
               </span>
             </button>
           )}
@@ -187,17 +252,17 @@ const MomentVideoPlayer = memo(function MomentVideoPlayer({
               {durationLabel}
             </span>
           )}
-          {streamUrl && (
-            <a
-              href={streamUrl}
-              download={filename}
+          {videoPath && (
+            <button
+              type="button"
+              disabled={loadingVideo}
               aria-label={t('下载视频', 'Download video')}
               title={t('下载视频', 'Download video')}
-              onClick={e => e.stopPropagation()}
+              onClick={e => {e.stopPropagation(); void handleDownload()}}
               className="absolute bottom-2 right-2 z-10 flex size-8 items-center justify-center rounded-full border border-white/25 bg-black/60 text-white opacity-0 transition-opacity hover:bg-black/80 group-hover/mvideo:opacity-100 focus-visible:opacity-100"
             >
               <Download className="size-4" />
-            </a>
+            </button>
           )}
         </div>
       )}

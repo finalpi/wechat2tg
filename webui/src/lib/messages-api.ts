@@ -412,8 +412,6 @@ export const messagesApi = {
   momentPhotoPath: (wxId: string, postId: string, index: number) =>
     `/api/moments/photo/${encodeURIComponent(wxId)}/${encodeURIComponent(postId)}/${index}`,
   momentMediaProxyPath: (url: string) => `/api/moments/media?${query({url})}`,
-  momentMediaStreamUrl: (token: string, url: string) =>
-    `/api/moments/media?${query({url, ...(token ? {token} : {})})}`,
   archiveMoments: (token: string, wxId: string) =>
     request<MomentsArchiveResult>('/api/moments/archive', token, {
       method: 'POST',
