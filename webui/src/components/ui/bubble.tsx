@@ -3,6 +3,8 @@ import {cva, type VariantProps} from 'class-variance-authority'
 import {Slot} from '@radix-ui/react-slot'
 import {cn} from '@/lib/utils'
 
+// True ONCE Campfire flat warm-stone message blocks:
+// Borderless, zero drop shadow, crisp rounded-[12px], utilitarian warmth & legibility.
 const bubbleVariants = cva(
   'group/bubble relative flex min-w-0 flex-col gap-1',
   {
@@ -13,8 +15,8 @@ const bubbleVariants = cva(
       },
       variant: {
         default: '[&>[data-slot=bubble-content]]:rounded-[12px] [&>[data-slot=bubble-content]]:bg-primary [&>[data-slot=bubble-content]]:px-3 [&>[data-slot=bubble-content]]:py-2 [&>[data-slot=bubble-content]]:text-primary-foreground',
-        sent: '[&>.chat-bubble]:rounded-tr-[4px]',
-        received: '[&>.chat-bubble]:rounded-tl-[4px]',
+        sent: '[&>[data-slot=bubble-content]]:rounded-[12px] [&>[data-slot=bubble-content]]:bg-[var(--cf-message-bg)] [&>[data-slot=bubble-content]]:px-3 [&>[data-slot=bubble-content]]:py-2 [&>[data-slot=bubble-content]]:text-foreground hover:[&>[data-slot=bubble-content]]:bg-[var(--cf-message-bg-hover)]',
+        received: '[&>[data-slot=bubble-content]]:rounded-[12px] [&>[data-slot=bubble-content]]:bg-[var(--cf-message-bg)] [&>[data-slot=bubble-content]]:px-3 [&>[data-slot=bubble-content]]:py-2 [&>[data-slot=bubble-content]]:text-foreground hover:[&>[data-slot=bubble-content]]:bg-[var(--cf-message-bg-hover)]',
         frameless: '[&>[data-slot=bubble-content]]:border-none [&>[data-slot=bubble-content]]:bg-transparent [&>[data-slot=bubble-content]]:p-0 [&>[data-slot=bubble-content]]:shadow-none [&>[data-slot=bubble-content]]:ring-0',
         secondary: '[&>[data-slot=bubble-content]]:rounded-[12px] [&>[data-slot=bubble-content]]:bg-secondary [&>[data-slot=bubble-content]]:text-secondary-foreground',
         muted: '[&>[data-slot=bubble-content]]:rounded-[12px] [&>[data-slot=bubble-content]]:bg-muted',
@@ -65,7 +67,7 @@ function BubbleContent({
           : layout === 'frameless'
             ? 'w-fit overflow-visible rounded-[12px] p-0'
             : layout === 'conversation'
-              ? 'chat-bubble flex w-fit flex-col overflow-visible rounded-[14px] bg-[var(--wx-surface)] px-3 py-2 text-foreground shadow-[0_1px_3px_rgb(32_61_96_/_5%)]'
+              ? 'chat-bubble flex w-fit flex-col overflow-visible'
               : 'w-fit overflow-hidden rounded-[10px] px-3 py-2 text-sm',
         className,
       )}

@@ -3,14 +3,18 @@ import {Message, MessageContent} from '@/components/ui/message'
 import {Bubble, BubbleContent} from '@/components/ui/bubble'
 import {cn} from '@/lib/utils'
 
-/** Keep sender and time outside the bubble so cards and media share the same baseline. */
+/** True ONCE Campfire message card:
+ *  - Left (received) / Right (sent) ping-pong layout with circular avatar on first burst item
+ *  - Flat, borderless warm-stone block (#F3F2EE) with zero drop shadows
+ *  - Official account publications share the exact same compact flat block without nested card borders
+ *  - Author + timestamp tucked cleanly inside the top of the first block; compact timestamp inside follow-ups
+ *  - Hover actions float right outside the block with zero layout shift */
 export const ChatMessageCard = memo(function ChatMessageCard({
   author,
   avatar,
   outgoing,
   publication,
   frameless = false,
-  accent = false,
   showAuthor = true,
   first = true,
   last = true,
@@ -26,7 +30,6 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   outgoing: boolean
   publication: boolean
   frameless?: boolean
-  accent?: boolean
   showAuthor?: boolean
   first?: boolean
   last?: boolean
@@ -37,10 +40,16 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   aside?: ReactNode
   footer?: ReactNode
 }) {
-  const meta = (Boolean(timestamp) || (first && showAuthor)) && (
-    <div className="wx-message-meta flex min-w-0 max-w-full items-baseline gap-2 text-[11px] leading-4 select-none">
+  const inlineMeta = !publication && (Boolean(timestamp) || (first && showAuthor)) && (
+    <div
+      className={cn(
+        'flex items-baseline gap-1.5 text-[11px] leading-4 select-none',
+        outgoing ? 'flex-row-reverse justify-start' : 'justify-start',
+        frameless && 'px-0.5 pb-1',
+      )}
+    >
       {first && showAuthor && (
-        <span className="truncate text-xs font-semibold text-foreground/80" title={author}>
+        <span className="truncate text-[12px] font-semibold text-foreground" title={author}>
           {author}
         </span>
       )}
@@ -64,7 +73,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
     >
       <MessageContent className={cn('gap-0.5', outgoing ? 'items-end' : 'items-start')}>
         {publication ? (
-          <div className="wx-bubble-row flex max-w-full items-center gap-1.5">
+          <div className="flex max-w-full items-center gap-1.5">
             <div
               data-message-card
               className="flex w-full max-w-[min(86vw,25rem)] min-w-0 flex-col gap-2 rounded-[12px] bg-[var(--cf-message-bg)] px-3.5 py-2.5 text-foreground"
@@ -92,24 +101,23 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           </div>
         ) : (
           <div className={cn('flex w-full min-w-0 flex-col gap-1', outgoing ? 'items-end' : 'items-start')}>
-            {!outgoing && meta}
-            <div className={cn('wx-bubble-row flex max-w-full items-center gap-1.5', outgoing ? 'flex-row-reverse' : 'flex-row')}>
-              <div className="min-w-0 max-w-[min(78vw,660px)]">
+            {frameless && inlineMeta}
+            <div className={cn('flex max-w-full items-center gap-1.5', outgoing ? 'flex-row-reverse' : 'flex-row')}>
+              <div className="min-w-0 max-w-[min(78vw,46ch)]">
                 <Bubble
                   variant={frameless ? 'frameless' : outgoing ? 'sent' : 'received'}
                   layout="chat"
                   align={outgoing ? 'end' : 'start'}
-                  data-accented={accent || undefined}
                 >
                   <BubbleContent layout={frameless ? 'frameless' : 'conversation'} data-message-card>
                     <div data-slot="message-body" className="flex min-w-0 flex-col gap-1">
+                      {!frameless && inlineMeta}
                       {!frameless && quote}
                       {children}
                     </div>
                   </BubbleContent>
                 </Bubble>
               </div>
-              {outgoing && meta}
               {aside && (
                 <div className="wx-bubble-aside flex shrink-0 items-center gap-0.5 self-center">
                   {aside}

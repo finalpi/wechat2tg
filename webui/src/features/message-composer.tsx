@@ -35,7 +35,6 @@ import {MessageEditor, type MessageEditorHandle} from './message-editor'
 import {MomentsDialog} from './moments-dialog'
 import {SlashCommandDock, type AiRunMode, type SlashDockState} from './slash-command-dock'
 import {composerMentions, editMentions, insertMention, mentionQuery, replaceMentionRange, type InlineMention, type MentionQuery} from '@/lib/composer-mentions'
-import './chat-composer.css'
 
 const MAX_FILES_PER_BATCH = 9
 const MAX_FILE_BYTES = 50 * 1024 * 1024
@@ -925,24 +924,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     ? !(busy || Boolean(draft.inFlight) || (parsedDraftSlash.spec.requiresOnline && !online))
     : !(busy || Boolean(draft.inFlight) || !online || (!pending && !body.trim() && !hasFiles))
 
-  const sendButton = (
-    <button
-      type="button"
-      className="wx-compose-send ml-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-all duration-150 hover:opacity-85 active:scale-95 disabled:opacity-25"
-      aria-label={parsedDraftSlash ? t('执行 {cmd}', 'Run {cmd}', {cmd: parsedDraftSlash.rawName}) : pending ? t('重试请求', 'Retry send') : t('发送', 'Send')}
-      disabled={!canSend}
-      onClick={submit}
-    >
-      <span className="wx-compose-send-label hidden">{parsedDraftSlash ? t('执行', 'Run') : pending ? t('重试', 'Retry') : t('发送', 'Send')}</span>
-      {busy ? <Spinner className="size-3.5" /> : parsedDraftSlash ? (
-        parsedDraftSlash.spec.name === 'ai' ? <Sparkles className="size-4" /> : <Terminal className="size-4" />
-      ) : (
-        <ArrowUp className="size-4 stroke-[2.5]" />
-      )}
-    </button>
-  )
-
-  return <div ref={composer} className="wx-chat-composer relative shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1.5 md:px-5 md:pb-4">
+  return <div ref={composer} className="relative shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1.5 md:px-5 md:pb-4">
     <MomentsDialog
       open={momentsOpen}
       onOpenChange={setMomentsOpen}
@@ -1126,7 +1108,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       <input ref={input} type="file" multiple className="hidden" aria-label={t('选择附件', 'Choose attachments')} onChange={e => {if (e.target.files?.length) addFiles(e.target.files); e.target.value = ''}} />
 
       {halfScreen ? (
-        <div className="wx-compose-panel flex h-[46dvh] min-h-[240px] max-h-[520px] w-full flex-col overflow-hidden rounded-[20px] border border-foreground/20 bg-background transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
+        <div className="flex h-[46dvh] min-h-[240px] max-h-[520px] w-full flex-col overflow-hidden rounded-[20px] border border-foreground/20 bg-background transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
           <div className="flex min-h-0 flex-1 flex-col">
             <MessageEditor ref={textarea} value={body} disabled={pending || !online || (busy && hasFiles)} group={contact.kind === 'group'} expanded={showMembers} fullHeight
               controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
@@ -1185,7 +1167,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               }} />
           </div>
 
-          <div className="wx-compose-tools flex shrink-0 items-center justify-between gap-2 px-2 py-1.5">
+          <div className="flex shrink-0 items-center justify-between gap-2 px-2 py-1.5">
             <div className="flex items-center gap-0.5">
               <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('微信表情', 'WeChat emoji')} title={t('微信表情', 'WeChat emoji')} aria-expanded={showEmoji} disabled={locked} onClick={() => {setShowEmoji(value => !value); closeMembers()}}>
                 <Smile className="size-[18px]" />
@@ -1216,7 +1198,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               <Button
                 variant="ghost"
                 size="icon"
-                className="wx-compose-ai size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-primary"
+                className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-primary"
                 aria-label={t('AI 回复建议', 'AI reply suggestions')}
                 title={t('AI 回复建议（等同 /ai）', 'AI reply suggestions (/ai)')}
                 disabled={locked}
@@ -1237,13 +1219,25 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               >
                 <Minimize2 className="size-[16px]" />
               </Button>
-              {sendButton}
+              <button
+                type="button"
+                className="ml-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-all duration-150 hover:opacity-85 active:scale-95 disabled:opacity-25"
+                aria-label={parsedDraftSlash ? t('执行 {cmd}', 'Run {cmd}', {cmd: parsedDraftSlash.rawName}) : pending ? t('重试请求', 'Retry send') : t('发送', 'Send')}
+                disabled={!canSend}
+                onClick={submit}
+              >
+                {busy ? <Spinner className="size-3.5" /> : parsedDraftSlash ? (
+                  parsedDraftSlash.spec.name === 'ai' ? <Sparkles className="size-4" /> : <Terminal className="size-4" />
+                ) : (
+                  <ArrowUp className="size-4 stroke-[2.5]" />
+                )}
+              </button>
             </div>
           </div>
         </div>
       ) : (
         <div className="flex items-end">
-          <div className="wx-compose-panel wx-compose-default flex min-h-[44px] min-w-0 flex-1 items-center gap-1 rounded-[22px] border border-foreground/20 bg-background py-1 pl-1.5 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
+          <div className="flex min-h-[44px] min-w-0 flex-1 items-center gap-1 rounded-[22px] border border-foreground/20 bg-background py-1 pl-1.5 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
             <Button
               variant="ghost"
               size="icon"
@@ -1257,7 +1251,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               <Smile className="size-[18px]" />
             </Button>
 
-            <div className="wx-compose-input min-w-0 flex-1">
+            <div className="min-w-0 flex-1">
               <MessageEditor ref={textarea} value={body} disabled={pending || !online || (busy && hasFiles)} group={contact.kind === 'group'} expanded={showMembers}
                 controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
                 onChange={changeBody}
@@ -1315,14 +1309,14 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
                 }} />
             </div>
 
-            <div className="wx-compose-actions flex shrink-0 items-center gap-0.5 self-end">
+            <div className="flex shrink-0 items-center gap-0.5 self-end">
               <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}>
                 <Paperclip className="size-[17px]" />
               </Button>
               <Button
                 variant="ghost"
                 size="icon"
-                className="wx-compose-ai size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-primary"
+                className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-primary"
                 aria-label={t('AI 回复建议', 'AI reply suggestions')}
                 title={t('AI 回复建议（等同 /ai）', 'AI reply suggestions (/ai)')}
                 disabled={locked}
@@ -1333,7 +1327,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               <Button
                 variant="ghost"
                 size="icon"
-                className="wx-compose-expand size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground"
+                className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground"
                 aria-label={t('放大为半屏编辑', 'Expand to half-screen editor')}
                 title={t('半屏编辑', 'Expand to half-screen editor')}
                 disabled={locked}
@@ -1341,7 +1335,19 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               >
                 <Maximize2 className="size-[16px]" />
               </Button>
-              {sendButton}
+              <button
+                type="button"
+                className="ml-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-all duration-150 hover:opacity-85 active:scale-95 disabled:opacity-25"
+                aria-label={parsedDraftSlash ? t('执行 {cmd}', 'Run {cmd}', {cmd: parsedDraftSlash.rawName}) : pending ? t('重试请求', 'Retry send') : t('发送', 'Send')}
+                disabled={!canSend}
+                onClick={submit}
+              >
+                {busy ? <Spinner className="size-3.5" /> : parsedDraftSlash ? (
+                  parsedDraftSlash.spec.name === 'ai' ? <Sparkles className="size-4" /> : <Terminal className="size-4" />
+                ) : (
+                  <ArrowUp className="size-4 stroke-[2.5]" />
+                )}
+              </button>
             </div>
           </div>
         </div>

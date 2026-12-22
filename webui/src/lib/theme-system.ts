@@ -70,9 +70,9 @@ function readInitialSurface(): SurfaceMaterial {
 function readInitialAccent(): AccentPalette {
   try {
     const saved = localStorage.getItem(ACCENT_KEY) as AccentPalette | null
-    return ACCENT_OPTIONS.some(o => o.id === saved) ? saved! : 'sky'
+    return ACCENT_OPTIONS.some(o => o.id === saved) ? saved! : 'emerald'
   } catch {
-    return 'sky'
+    return 'emerald'
   }
 }
 
