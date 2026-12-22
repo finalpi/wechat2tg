@@ -2,10 +2,10 @@ import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState
 import {createRequestId} from '@/lib/request-id'
 import {Archive, Command, Languages, PanelLeftClose, PanelLeftOpen, Undo2, Upload} from 'lucide-react'
 import {
+  CfAiSparkle as Sparkles,
   CfAlert as AlertCircle,
   CfArrowDown as ArrowDown,
   CfArrowLeft as ArrowLeft,
-  CfBoost as Sparkles,
   CfBrandLogo,
   CfEveryone as Users,
   CfGlobe as Compass,

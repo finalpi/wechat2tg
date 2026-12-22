@@ -2,9 +2,9 @@ import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useStat
 import {createRequestId} from '@/lib/request-id'
 import {AtSign, Maximize2, Minimize2, Smile, Terminal} from 'lucide-react'
 import {
+  CfAiSparkle as Sparkles,
   CfArrowUp as ArrowUp,
   CfAttachment as Paperclip,
-  CfBoost as Sparkles,
   CfCheck as CheckCircle2,
   CfRemove as X,
 } from '@/components/campfire-icons'

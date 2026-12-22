@@ -12,10 +12,10 @@ import {
   RefreshCw,
   Send,
   Settings,
-  Sparkles,
   Terminal,
   X,
 } from 'lucide-react'
+import {CfAiSparkle as Sparkles} from '@/components/campfire-icons'
 import {Button} from '@/components/ui/button'
 import {Badge} from '@/components/ui/badge'
 import {Input} from '@/components/ui/input'
