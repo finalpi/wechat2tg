@@ -1162,10 +1162,14 @@ impl Bridge {
                     None
                 };
                 let rich_html = rich_html_opt.clone().unwrap_or_default();
-                let compat_html = with_prefix(&bridge_core::render_record_compat_html_with_display(
-                    record,
-                    display_opt,
-                ));
+                let compat_html = if matches!(template.trim(), "" | "#[identity]#[br]#[body]") {
+                    bridge_core::render_record_compat_html_with_forwarder(record, &prefix)
+                } else {
+                    with_prefix(&bridge_core::render_record_compat_html_with_display(
+                        record,
+                        display_opt,
+                    ))
+                };
                 let build_record_buttons = |hide_embedded: bool| -> Vec<Vec<OutboxButton>> {
                     let Some(row) = inbox_row_id else {
                         return Vec::new();

@@ -14,7 +14,8 @@ pub use directory::{
 pub use html::{
     RenderedRecord, RichTableRow, SENDER_LINK_URL, SenderLinkPreview, build_rich_status_card_html,
     build_rich_table_card_html, escape_html, format_quote_html, html_to_rich_html,
-    render_record_compat_html, render_record_compat_html_with_display, render_record_rich_html,
+    render_record_compat_html, render_record_compat_html_with_display,
+    render_record_compat_html_with_forwarder, render_record_rich_html,
     render_record_rich_html_with_display, resolve_sender_link_preview, split_telegram_html,
     strip_blockquote_tags, strip_tg_time_tags, try_render_record_rich_html,
     try_render_record_rich_html_with_display, visible_utf16_len,

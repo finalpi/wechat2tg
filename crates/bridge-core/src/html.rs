@@ -353,7 +353,9 @@ struct RecordHeader {
     multi_days: bool,
 }
 
-fn build_record_header(record: &ChatRecord) -> RecordHeader {
+fn build_record_header(record: &ChatRecord, standard: bool) -> RecordHeader {
+    use chrono::{Datelike, NaiveDate, Utc};
+
     let en = crate::is_default_language_en();
     let raw_title = record.title.as_deref().unwrap_or("").trim();
     let escaped_raw = escape_html(raw_title);
@@ -384,7 +386,21 @@ fn build_record_header(record: &ChatRecord) -> RecordHeader {
             .iter()
             .find(|e| e.day == *day && e.unix_ts.is_some_and(|t| t > 0))
             .and_then(|e| e.unix_ts);
-        format_record_time_html(day_unix, day, "d")
+        // Keep native Telegram dates and the year on older records. WeChat also
+        // supplies local wall-clock dates without an epoch or time zone.
+        if standard
+            && !en
+            && day_unix.is_none()
+            && let Ok(date) = NaiveDate::parse_from_str(day, "%Y/%m/%d")
+            && date.year()
+                == Utc::now()
+                    .with_timezone(&crate::configured_tz_offset())
+                    .year()
+        {
+            date.format("%-m月%-d日").to_string()
+        } else {
+            format_record_time_html(day_unix, day, "d")
+        }
     } else {
         String::new()
     };
@@ -397,35 +413,29 @@ fn build_record_header(record: &ChatRecord) -> RecordHeader {
 }
 
 /// Only the outer message knows who forwarded it. Nested records have no forwarder.
-fn record_summary(header: &RecordHeader, count: usize, prefix: Option<&str>, en: bool) -> String {
-    let quantity = if en {
+fn record_meta(date: &str, count: usize, forwarder: Option<&str>, en: bool) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if !date.is_empty() {
+        parts.push(date.to_string());
+    }
+    parts.push(if en {
         if count == 1 {
             "1 message".into()
         } else {
             format!("{count} messages")
         }
     } else {
-        format!("{count} 条")
-    };
-    let mut line = match prefix {
-        Some(name) if matches!(header.title.as_str(), "聊天记录" | "Chat History") => {
-            if en {
-                format!("{name} forwarded {quantity}")
-            } else {
-                format!("{name} 转发了 {quantity}聊天记录")
-            }
-        }
-        Some(name) => {
-            let verb = crate::i18n_text(en, "转发了", "forwarded");
-            format!("{name} {verb} <b>{}</b> · {quantity}", header.title)
-        }
-        None => format!("<b>{}</b> · {quantity}", header.title),
-    };
-    if !header.date.is_empty() {
-        line.push_str(" · ");
-        line.push_str(&header.date);
+        format!("{count} 条消息")
+    });
+    if let Some(name) = forwarder.map(str::trim).filter(|s| !s.is_empty()) {
+        // The sender template already escaped the name and may include a link.
+        parts.push(if en {
+            format!("Forwarded by {name}")
+        } else {
+            format!("{name} 转发")
+        });
     }
-    line
+    parts.join(" · ")
 }
 
 /// Preserve the original metadata layout for custom MESSAGE_DISPLAY templates.
@@ -589,21 +599,19 @@ fn render_record_rich_html_inner(
         .filter(|t| !t.is_empty() && t.contains("#[body]"));
     let body_only = display_tpl == Some("#[body]");
     let standard = display_tpl.is_none() || display_tpl == Some("#[identity]#[br]#[body]");
-    let header = build_record_header(record);
-    let prefix = forwarder_prefix.map(str::trim).filter(|s| !s.is_empty());
+    let header = build_record_header(record, standard);
     let en = crate::is_default_language_en();
     let mut blocks: Vec<String> = Vec::new();
-    if standard {
-        let summary = record_summary(&header, record.entries.len(), prefix, en);
-        blocks.push(format!("<p>{summary}</p>"));
+    let meta = if standard {
+        record_meta(&header.date, record.entries.len(), forwarder_prefix, en)
     } else {
-        if let Some(prefix) = prefix {
+        if let Some(prefix) = forwarder_prefix.map(str::trim).filter(|s| !s.is_empty()) {
             blocks.push(format!("<p>{prefix}</p>"));
         }
-        blocks.push(format!("<h4>{}</h4>", header.title));
-        let meta = custom_record_meta(record, &header.date, body_only);
-        blocks.push(format!("<footer>{meta}</footer>"));
-    }
+        custom_record_meta(record, &header.date, body_only)
+    };
+    blocks.push(format!("<h4>{}</h4>", header.title));
+    blocks.push(format!("<footer>{meta}</footer>"));
     blocks.push("<hr/>".to_string());
 
     let mut body_blocks: Vec<String> = Vec::new();
@@ -824,40 +832,45 @@ pub fn render_record_compat_html(record: &ChatRecord) -> String {
     render_record_compat_html_with_display(record, None)
 }
 
+/// Default layout with the already formatted sender inside the metadata line.
+pub fn render_record_compat_html_with_forwarder(record: &ChatRecord, forwarder: &str) -> String {
+    render_record_compat_html_inner(record, None, Some(forwarder))
+}
+
 /// Compatibility fallback renderer that optionally honors a custom `MESSAGE_DISPLAY` template
 /// (matching `v6:TelegramRecordMessage.ts`).
 pub fn render_record_compat_html_with_display(
     record: &ChatRecord,
     message_display: Option<&str>,
 ) -> String {
+    render_record_compat_html_inner(record, message_display, None)
+}
+
+fn render_record_compat_html_inner(
+    record: &ChatRecord,
+    message_display: Option<&str>,
+    forwarder: Option<&str>,
+) -> String {
     let display_tpl = message_display
         .map(str::trim)
         .filter(|t| !t.is_empty() && t.contains("#[body]"));
     let body_only = display_tpl == Some("#[body]");
     let standard = display_tpl.is_none() || display_tpl == Some("#[identity]#[br]#[body]");
-    let header = build_record_header(record);
-    if record.entries.is_empty() {
-        let empty_label =
-            crate::i18n_text(crate::is_default_language_en(), "共 0 条", "0 messages");
-        return format!(
-            "<blockquote expandable><b>{}</b>\n<i>{empty_label}</i></blockquote>",
-            header.title
-        );
-    }
-
-    // The caller already applies the sender template outside this blockquote.
-    let mut lines = if standard {
-        vec![record_summary(
-            &header,
+    let header = build_record_header(record, standard);
+    let meta = if standard {
+        record_meta(
+            &header.date,
             record.entries.len(),
-            None,
+            forwarder,
             crate::is_default_language_en(),
-        )]
+        )
     } else {
-        let meta = custom_record_meta(record, &header.date, body_only);
-        vec![format!("<b>{}</b>", header.title), format!("<i>{meta}</i>")]
+        custom_record_meta(record, &header.date, body_only)
     };
-    lines.push(String::new());
+    let mut lines = vec![format!("<b>{}</b>", header.title), format!("<i>{meta}</i>")];
+    if !record.entries.is_empty() {
+        lines.push(String::new());
+    }
 
     let mut last_shown_day = String::new();
     let mut previous: Option<&RecordEntry> = None;
@@ -1106,14 +1119,18 @@ mod tests {
 
     #[test]
     fn forwarded_record_groups_speakers_around_the_inline_photo() {
+        let this_year = chrono::Utc::now()
+            .with_timezone(&crate::configured_tz_offset())
+            .format("%Y")
+            .to_string();
         let record = crate::parse_chat_record_top_level(
-            r#"<recordinfo><title>聊天记录</title><datalist>
+            &r#"<recordinfo><title>聊天记录</title><datalist>
                 <dataitem datatype="4"><sourcename>A</sourcename><sourcetime>2026-12-22 14:03</sourcetime></dataitem>
                 <dataitem datatype="2"><sourcename>A</sourcename><sourcetime>2026-12-22 14:03</sourcetime></dataitem>
                 <dataitem datatype="1"><sourcename>B</sourcename><sourcetime>2026-12-22 14:08</sourcetime><datadesc>联网了吗？</datadesc></dataitem>
                 <dataitem datatype="1"><sourcename>A</sourcename><sourcetime>2026-12-22 14:09</sourcetime><datadesc>有信号</datadesc></dataitem>
                 <dataitem datatype="1"><sourcename>A</sourcename><sourcetime>2026-12-22 14:10</sourcetime><datadesc>我再看看</datadesc></dataitem>
-            </datalist></recordinfo>"#,
+            </datalist></recordinfo>"#.replace("2026", &this_year),
         );
         let sender = r#"<a href="https://wx.invalid">C &amp; D</a>"#;
         let html = try_render_record_rich_html_with_display(
@@ -1126,7 +1143,8 @@ mod tests {
         assert_eq!(
             html,
             [
-                r#"<p><a href="https://wx.invalid">C &amp; D</a> 转发了 5 条聊天记录 · 2026/12/22</p>"#,
+                "<h4>聊天记录</h4>",
+                r#"<footer>12月22日 · 5 条消息 · <a href="https://wx.invalid">C &amp; D</a> 转发</footer>"#,
                 "<hr/>",
                 "<p><b>A</b><br><code>14:03</code>  [视频]</p>",
                 r#"<img src="tg://photo?id=img_2"/>"#,
@@ -1137,7 +1155,15 @@ mod tests {
         );
         let without_media = render_record_rich_html(&record, &HashSet::new(), None);
         assert!(without_media.contains("<code>14:03</code>  [图片]"));
-        assert!(!without_media.contains("转发了"));
+        assert!(
+            without_media
+                .starts_with("<h4>聊天记录</h4>\n<footer>12月22日 · 5 条消息</footer>\n<hr/>")
+        );
+        let compat = render_record_compat_html_with_forwarder(&record, sender);
+        assert!(compat.starts_with(&format!(
+            "<blockquote expandable><b>聊天记录</b>\n<i>12月22日 · 5 条消息 · {sender} 转发</i>\n\n<b>A</b>"
+        )));
+        assert_eq!(compat.matches(sender).count(), 1);
     }
 
     #[test]
@@ -1192,11 +1218,9 @@ mod tests {
 
         let embedded: HashSet<String> = ["3".into(), "4".into()].into_iter().collect();
         let html = render_record_rich_html(&record, &embedded, None);
-        assert!(
-            html.starts_with(
-                "<p><b>群聊的聊天记录</b> · 6 条 · 2026/12/01 ～ 2026/12/02</p>\n<hr/>"
-            )
-        );
+        assert!(html.starts_with(
+            "<h4>群聊的聊天记录</h4>\n<footer>2026/12/01 ～ 2026/12/02 · 6 条消息</footer>\n<hr/>"
+        ));
         assert!(html.contains(
             "<p><b>张三</b><br><code>09:10</code>  早安<br><code>09:10</code>  开会吗</p>"
         ));
@@ -1208,7 +1232,7 @@ mod tests {
     #[test]
     fn long_record_collapses_into_details() {
         let entries = (1..=14)
-            .map(|i| sample_entry(i, "甲", "2026/12/03", "09:10", &format!("消息 {i}")))
+            .map(|i| sample_entry(i, "甲", "2020/12/03", "09:10", &format!("消息 {i}")))
             .collect();
         let record = ChatRecord {
             title: None,
@@ -1217,7 +1241,9 @@ mod tests {
             nested_records: vec![],
         };
         let html = render_record_rich_html(&record, &HashSet::new(), None);
-        assert!(html.starts_with("<p><b>聊天记录</b> · 14 条 · 2026/12/03</p>"));
+        assert!(
+            html.starts_with("<h4>聊天记录</h4>\n<footer>2020/12/03 · 14 条消息</footer>\n<hr/>")
+        );
         assert!(html.contains("<details><summary>展开全部 14 条消息</summary>"));
         assert!(!html.contains("🔵"));
     }
@@ -1259,7 +1285,7 @@ mod tests {
             nested_records: vec![],
         };
         let rich = render_record_rich_html(&record, &HashSet::new(), Some("C"));
-        assert!(rich.starts_with("<p>C 转发了 <b>项目 &lt;一&gt;</b> · 3 条"));
+        assert!(rich.starts_with("<h4>项目 &lt;一&gt;</h4>\n<footer>2026/12/22 ～ 2026/12/23 · 3 条消息 · C 转发</footer>\n<hr/>"));
         for html in [rich, render_record_compat_html(&record)] {
             assert_eq!(html.matches("<b>A&amp;B</b>").count(), 3);
             assert!(
@@ -1268,6 +1294,46 @@ mod tests {
             assert!(html.contains("&lt;第一人&gt;"));
             assert!(!html.contains("<code></code>"));
         }
+    }
+
+    #[test]
+    fn forwarded_header_handles_missing_dates_and_english_counts() {
+        assert_eq!(record_meta("", 9, Some("  "), false), "9 条消息");
+        assert_eq!(
+            record_meta("Dec 22", 1, Some("A"), true),
+            "Dec 22 · 1 message · Forwarded by A"
+        );
+        assert_eq!(record_meta("", 2, None, true), "2 messages");
+        let mut record = ChatRecord {
+            title: None,
+            entries: vec![],
+            attachments: vec![],
+            nested_records: vec![],
+        };
+        assert_eq!(
+            render_record_compat_html_with_forwarder(&record, "甲"),
+            "<blockquote expandable><b>聊天记录</b>\n<i>0 条消息 · 甲 转发</i></blockquote>"
+        );
+        let mut entry = sample_entry(1, "甲", "2026/12/22", "11:10", "好");
+        entry.unix_ts = Some(1_798_000_000);
+        record.entries.push(entry);
+        let rich = render_record_rich_html(&record, &HashSet::new(), Some("乙"));
+        assert!(rich.contains(r#"<footer><tg-time unix="1798000000" format="d">2026/12/22</tg-time> · 1 条消息 · 乙 转发</footer>"#));
+    }
+
+    #[test]
+    fn compat_split_keeps_a_single_forwarder_and_the_complete_body() {
+        let record = ChatRecord {
+            title: None,
+            entries: vec![sample_entry(1, "甲", "", "", &"好".repeat(4500))],
+            attachments: vec![],
+            nested_records: vec![],
+        };
+        let html = render_record_compat_html_with_forwarder(&record, "乙");
+        let parts = split_telegram_html(&html, 4096);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts.concat().matches("乙 转发").count(), 1);
+        assert_eq!(parts.concat().matches('好').count(), 4500);
     }
 
     #[test]

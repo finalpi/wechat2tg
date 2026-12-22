@@ -1960,12 +1960,7 @@ pub(super) async fn sync_message(state: &WebUiState, id: i64, confirm: bool) -> 
         && !app.record_item.trim().is_empty()
     {
         let rec = bridge_core::parse_chat_record_top_level(&app.record_item);
-        let compat_body = bridge_core::render_record_compat_html(&rec);
-        let compat_html = if identity.is_empty() {
-            compat_body
-        } else {
-            format!("{identity}\n{compat_body}")
-        };
+        let compat_html = bridge_core::render_record_compat_html_with_forwarder(&rec, &identity);
         let mut buttons: Vec<Vec<bridge_core::OutboxButton>> = Vec::new();
         let mut att_totals: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
