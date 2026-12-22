@@ -8,6 +8,7 @@ pub use bot_ui_emoji::{
 };
 pub use client::{
     RichMediaAttachment, SendOptions, TelegramClient, TelegramError, is_custom_emoji_rejected_err,
+    is_photo_rejected_err,
     is_not_modified_err, is_rich_rejected_err, is_uneditable_err,
 };
 pub use types::*;

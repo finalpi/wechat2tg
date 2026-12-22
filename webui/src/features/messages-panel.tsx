@@ -699,8 +699,12 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                   )}
                   {(failedSend || failedSync) && (
                     <span
-                      title={failedSend ? (labelOf(sendLabelPairs, row.status) || row.status) : (labelOf(syncLabelPairs, row.telegramStatus) || row.telegramStatus)}
-                      className="inline-flex items-center text-destructive"
+                      title={
+                        failedSend
+                          ? (labelOf(sendLabelPairs, row.status) || row.status)
+                          : t('微信已发送，但同步到 Telegram 失败（悬停右侧可重试）', 'Sent to WeChat, but Telegram sync failed')
+                      }
+                      className={cn('inline-flex items-center', failedSend ? 'text-destructive' : 'text-warning/85')}
                     >
                       <AlertCircle className="size-4" />
                     </span>

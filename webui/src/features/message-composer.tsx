@@ -38,9 +38,13 @@ import {composerMentions, editMentions, insertMention, mentionQuery, replaceMent
 const MAX_FILES_PER_BATCH = 9
 const MAX_FILE_BYTES = 50 * 1024 * 1024
 const AUDIO_EXT_RE = /\.(mp3|wav|m4a|ogg|oga|opus|amr|silk|aac|flac|wma|weba)$/i
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|avif|svg)$/i
 
 function isAudioFile(file: File): boolean {
   return file.type.startsWith('audio/') || AUDIO_EXT_RE.test(file.name)
+}
+function isImageFile(file: File): boolean {
+  return file.type.startsWith('image/') || IMAGE_EXT_RE.test(file.name)
 }
 const OPTIMISTIC_ID_BASE = 9_000_000_000_000
 let optimisticSeq = 0
@@ -88,14 +92,23 @@ function fileUploadLabel(state: FileUploadState): string {
 }
 
 function DraftFileThumb({file}: {file: File}) {
-  const isImage = file.type.startsWith('image/')
-  const url = useMemo(() => (isImage ? URL.createObjectURL(file) : ''), [file, isImage])
+  const isImage = isImageFile(file)
+  const [url, setUrl] = useState('')
+  const [failed, setFailed] = useState(false)
   useEffect(() => {
-    if (!url) return
-    return () => URL.revokeObjectURL(url)
-  }, [url])
-  if (url) {
-    return <img src={url} alt={file.name} className="size-10 shrink-0 rounded-lg object-cover" />
+    setFailed(false)
+    if (!isImage) {
+      setUrl('')
+      return
+    }
+    const next = URL.createObjectURL(file)
+    setUrl(next)
+    return () => {
+      URL.revokeObjectURL(next)
+    }
+  }, [file, isImage])
+  if (url && !failed) {
+    return <img src={url} alt={file.name} onError={() => setFailed(true)} className="size-10 shrink-0 rounded-lg object-cover" />
   }
   return <Paperclip />
 }
@@ -900,6 +913,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     if (skippedSize > 0) notes.push(t('已跳过 {n} 个空文件或超过 50 MB 的文件', 'Skipped {n} empty or >50 MB files', {n: skippedSize}))
     if (truncated) notes.push(t('单次最多添加 {max} 个文件', 'Up to {max} files per batch', {max: MAX_FILES_PER_BATCH}))
     setError(notes.length ? `${notes.join(t('；', '; '))}${t('。', '.')}` : '')
+    requestAnimationFrame(() => textarea.current?.focus())
   }, [locked, online, offlineReason, quote, all, selected.length, inlineMentions.length, t])
 
   const lastDropId = useRef(0)

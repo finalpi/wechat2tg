@@ -1027,6 +1027,25 @@ pub fn is_custom_emoji_rejected_err(err: &TelegramError) -> bool {
     }
 }
 
+/// Telegram Bot API `sendPhoto` rejects extreme aspect ratios (e.g. >20:1 banners),
+/// oversized pixel sums (>10000), or unsupported image variants with 400 errors that
+/// succeed cleanly when delivered as `sendDocument`.
+pub fn is_photo_rejected_err(err: &TelegramError) -> bool {
+    match err {
+        TelegramError::Api {
+            code: 400,
+            description,
+        } => {
+            let d = description.to_ascii_lowercase();
+            d.contains("photo_invalid_dimensions")
+                || d.contains("image_process_failed")
+                || d.contains("photo_ext_invalid")
+                || d.contains("photo_save_file_invalid")
+        }
+        _ => false,
+    }
+}
+
 fn reply_markup_has_icon_id(markup: &Option<Value>, icon_id: &str) -> bool {
     markup
         .as_ref()

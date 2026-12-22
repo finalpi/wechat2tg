@@ -1157,6 +1157,74 @@ impl Bridge {
                         Err(err) => return Err(err),
                     }
                 } else {
+                    let send_doc_fallback = |bytes: Vec<u8>, caption: Option<String>| {
+                        let file_name = &file_name;
+                        let opts = &opts;
+                        let tg_chat_id = item.tg_chat_id;
+                        async move {
+                            match self
+                                .tg
+                                .send_document(
+                                    tg_chat_id,
+                                    file_name,
+                                    bytes.clone(),
+                                    caption.as_deref(),
+                                    opts,
+                                )
+                                .await
+                            {
+                                Ok(m) => {
+                                    if let Some(ref c) = caption
+                                        && self.tg.observe_custom_emoji_result(tg_chat_id, c, &m)
+                                    {
+                                        let cache_json =
+                                            self.tg.export_custom_emoji_cache().to_string();
+                                        let _ = self
+                                            .store
+                                            .set_kv("telegram-emoji-probe", &cache_json)
+                                            .await;
+                                        let fb = render_caption_fallback(c);
+                                        let _ = self
+                                            .tg
+                                            .edit_message_caption_with_pos(
+                                                tg_chat_id,
+                                                m.message_id,
+                                                &fb,
+                                                opts,
+                                                false,
+                                            )
+                                            .await;
+                                    }
+                                    Ok(m)
+                                }
+                                Err(ref err)
+                                    if telegram::is_custom_emoji_rejected_err(err)
+                                        && caption
+                                            .as_deref()
+                                            .is_some_and(|c| c.contains("<tg-emoji")) =>
+                                {
+                                    self.tg.mark_custom_emoji_rejected(tg_chat_id);
+                                    let cache_json =
+                                        self.tg.export_custom_emoji_cache().to_string();
+                                    let _ = self
+                                        .store
+                                        .set_kv("telegram-emoji-probe", &cache_json)
+                                        .await;
+                                    let fb = caption.as_deref().map(render_caption_fallback);
+                                    self.tg
+                                        .send_document(
+                                            tg_chat_id,
+                                            file_name,
+                                            bytes,
+                                            fb.as_deref(),
+                                            opts,
+                                        )
+                                        .await
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                    };
                     match self
                         .tg
                         .send_photo(
@@ -1182,6 +1250,15 @@ impl Bridge {
                             }
                             m
                         }
+                        Err(ref err) if telegram::is_photo_rejected_err(err) => {
+                            tracing::info!(
+                                outbox_id = item.id,
+                                file = %file_name,
+                                err = %err,
+                                "sendPhoto rejected image dimensions/format; falling back to sendDocument"
+                            );
+                            send_doc_fallback(bytes, caption_rendered.clone()).await?
+                        }
                         Err(ref err)
                             if telegram::is_custom_emoji_rejected_err(err)
                                 && caption_rendered
@@ -1192,15 +1269,29 @@ impl Bridge {
                             let cache_json = self.tg.export_custom_emoji_cache().to_string();
                             let _ = self.store.set_kv("telegram-emoji-probe", &cache_json).await;
                             let fb = caption_rendered.as_deref().map(render_caption_fallback);
-                            self.tg
+                            match self
+                                .tg
                                 .send_photo(
                                     item.tg_chat_id,
                                     &file_name,
-                                    bytes,
+                                    bytes.clone(),
                                     fb.as_deref(),
                                     &opts,
                                 )
-                                .await?
+                                .await
+                            {
+                                Ok(m) => m,
+                                Err(ref err2) if telegram::is_photo_rejected_err(err2) => {
+                                    tracing::info!(
+                                        outbox_id = item.id,
+                                        file = %file_name,
+                                        err = %err2,
+                                        "sendPhoto fallback retry rejected image dimensions/format; falling back to sendDocument"
+                                    );
+                                    send_doc_fallback(bytes, fb).await?
+                                }
+                                Err(err2) => return Err(err2),
+                            }
                         }
                         Err(err) => return Err(err),
                     }
