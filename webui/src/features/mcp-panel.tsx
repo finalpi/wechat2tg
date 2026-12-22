@@ -1,4 +1,5 @@
 import {useEffect, useState} from 'react'
+import {ChevronRight} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Input} from '@/components/ui/input'
 import {Textarea} from '@/components/ui/textarea'
@@ -7,6 +8,7 @@ import {Switch} from '@/components/ui/switch'
 import {Card, CardContent, CardDescription, CardHeader, CardTitle} from '@/components/ui/card'
 import {Badge} from '@/components/ui/badge'
 import {Alert, AlertDescription} from '@/components/ui/alert'
+import {Collapsible, CollapsibleContent, CollapsibleTrigger} from '@/components/ui/collapsible'
 import {Spinner} from '@/components/ui/spinner'
 import {api, type McpMetadata} from '@/lib/api'
 import {useI18n} from '@/lib/i18n'
@@ -105,6 +107,35 @@ export function McpPanel({token}: {token: string}) {
   }
 
   const tokenPlaceholder = revealed?.token || t('<粘贴上方读写或只读 Token>', '<paste read/write or read-only token>')
+  const resolvedUrl = endpoint.trim() || `${window.location.origin}/mcp`
+  const httpConfigJson = JSON.stringify({
+    mcpServers: {
+      wechat2tg: {
+        url: resolvedUrl,
+        headers: {
+          Authorization: `Bearer ${tokenPlaceholder}`,
+        },
+      },
+    },
+  }, null, 2)
+  const stdioConfigJson = JSON.stringify({
+    mcpServers: {
+      wechat2tg: {
+        command: 'node',
+        args: [scriptPath.trim() || '/absolute/path/to/wechat2tg/scripts/wechat-mcp.cjs'],
+        env: {
+          WECHAT_MCP_URL: resolvedUrl,
+          WECHAT_MCP_TOKEN: tokenPlaceholder,
+        },
+      },
+    },
+  }, null, 2)
+  const copySnippet = (text: string, label: string) => {
+    void navigator.clipboard?.writeText(text).then(
+      () => setToast(t('已复制 {label}。', 'Copied {label}.', {label})),
+      () => setError(t('复制失败，请手动复制下方配置。', 'Copy failed. Please copy the JSON below manually.')),
+    )
+  }
 
   return (
     <Card className="rounded-2xl border-border/80 bg-card/90 shadow-xs">
@@ -127,11 +158,6 @@ export function McpPanel({token}: {token: string}) {
           <p className="text-xs text-muted-foreground">{t('远程访问需 HTTPS 结尾为 /mcp。', 'Remote access requires HTTPS ending with /mcp.')}</p>
         </div>
 
-        <div className="flex flex-col gap-2">
-          <Label>{t('本地桥接脚本路径', 'Local Bridge Script Path')}</Label>
-          <Input value={scriptPath} onChange={e => setScriptPath(e.target.value)} />
-        </div>
-
         <TokenRow scope="write" configured={meta.writeConfigured} envOverride={meta.envOverridden?.includes('MCP_TOKEN')} onAction={action => tokenAction('write', action)} />
         <TokenRow scope="read" configured={meta.readConfigured} envOverride={meta.envOverridden?.includes('MCP_READ_TOKEN')} onAction={action => tokenAction('read', action)} />
 
@@ -142,53 +168,68 @@ export function McpPanel({token}: {token: string}) {
             </AlertDescription>
           </Alert>
         )}
+
         <div className="flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2">
-            <Label>{t('客户端配置示例（Claude Desktop / Cursor）', 'Client Config Example (Claude Desktop / Cursor)')}</Label>
+            <div className="flex flex-col gap-0.5">
+              <Label>{t('HTTP 直连配置（推荐 · Cursor / Claude Code / Antigravity）', 'HTTP Direct Config (Recommended · Cursor / Claude Code / Antigravity)')}</Label>
+              <p className="text-xs text-muted-foreground">{t('支持 Streamable HTTP 的现代 AI 客户端直接粘贴即可，无需本地脚本。', 'Modern Streamable HTTP MCP clients connect directly without any local script.')}</p>
+            </div>
             <Button
               variant="outline"
               size="sm"
-              onClick={() => {
-                const resolvedUrl = endpoint.trim() || `${window.location.origin}/mcp`
-                const snippet = JSON.stringify({
-                  mcpServers: {
-                    wechat2tg: {
-                      command: 'node',
-                      args: [scriptPath.trim() || '/absolute/path/to/wechat2tg/scripts/wechat-mcp.cjs'],
-                      env: {
-                        WECHAT_MCP_URL: resolvedUrl,
-                        WECHAT_MCP_TOKEN: tokenPlaceholder,
-                      },
-                    },
-                  },
-                }, null, 2)
-                void navigator.clipboard?.writeText(snippet).then(
-                  () => setToast(t('已复制 MCP 客户端配置 JSON。', 'Copied MCP client config JSON.')),
-                  () => setError(t('复制失败，请手动复制下方配置。', 'Copy failed. Please copy the JSON below manually.')),
-                )
-              }}
+              className="shrink-0"
+              onClick={() => copySnippet(httpConfigJson, t('HTTP 直连配置 JSON', 'HTTP config JSON'))}
             >
               {t('复制 JSON', 'Copy JSON')}
             </Button>
           </div>
           <Textarea
             readOnly
-            aria-label={t('MCP 客户端配置 JSON', 'MCP client config JSON')}
-            className="min-h-40 font-mono text-xs"
-            value={JSON.stringify({
-              mcpServers: {
-                wechat2tg: {
-                  command: 'node',
-                  args: [scriptPath.trim() || '/absolute/path/to/wechat2tg/scripts/wechat-mcp.cjs'],
-                  env: {
-                    WECHAT_MCP_URL: endpoint.trim() || `${window.location.origin}/mcp`,
-                    WECHAT_MCP_TOKEN: tokenPlaceholder,
-                  },
-                },
-              },
-            }, null, 2)}
+            aria-label={t('MCP HTTP 直连配置 JSON', 'MCP HTTP client config JSON')}
+            className="min-h-36 font-mono text-xs"
+            value={httpConfigJson}
           />
         </div>
+
+        <Collapsible className="rounded-xl border border-border/70 bg-background/40">
+          <CollapsibleTrigger className="group flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
+            <span>{t('旧版客户端 stdio 桥接模式（仅不支持 HTTP MCP 时需要）', 'Legacy stdio Bridge Mode (only for clients without HTTP MCP)')}</span>
+            <ChevronRight className="size-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
+          </CollapsibleTrigger>
+          <CollapsibleContent className="flex flex-col gap-4 border-t border-border/60 px-3.5 py-3.5">
+            <div className="flex flex-col gap-1.5">
+              <Label>{t('本地桥接脚本路径（wechat-mcp.cjs）', 'Local Bridge Script Path (wechat-mcp.cjs)')}</Label>
+              <Input
+                value={scriptPath}
+                placeholder="/absolute/path/to/wechat2tg/scripts/wechat-mcp.cjs"
+                onChange={e => setScriptPath(e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t('仅用于生成下方 stdio 转发配置，不影响服务端运行；不使用旧版 Claude Desktop 等 stdio 客户端可留空。', 'Only used to render the stdio snippet below; does not affect the server. Leave blank if using HTTP directly.')}
+              </p>
+            </div>
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <Label>{t('stdio 客户端配置示例', 'stdio Client Config Example')}</Label>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => copySnippet(stdioConfigJson, t('stdio 桥接配置 JSON', 'stdio config JSON'))}
+                >
+                  {t('复制 JSON', 'Copy JSON')}
+                </Button>
+              </div>
+              <Textarea
+                readOnly
+                aria-label={t('MCP stdio 客户端配置 JSON', 'MCP stdio client config JSON')}
+                className="min-h-40 font-mono text-xs"
+                value={stdioConfigJson}
+              />
+            </div>
+          </CollapsibleContent>
+        </Collapsible>
+
         {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
         {toast && <p className="text-sm text-muted-foreground">{toast}</p>}
 
