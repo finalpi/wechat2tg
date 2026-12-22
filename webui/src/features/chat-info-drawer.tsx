@@ -1,5 +1,5 @@
 import {useEffect, useState} from 'react'
-import {Archive, Lock, MapPin, Megaphone} from 'lucide-react'
+import {Archive, Lock, Megaphone} from 'lucide-react'
 import {
   CfAdd as Plus,
   CfCheck as Check,
@@ -7,7 +7,6 @@ import {
   CfEveryone as Users,
   CfGlobe as Compass,
   CfLogout as LogOut,
-  CfPencil as Pencil,
   CfPersonAdd as UserPlus,
   CfRemove as X,
   CfTrash as Trash2,
@@ -322,80 +321,81 @@ export function ChatInfoDrawer({
         </Button>
       </header>
 
-      <div className="wx-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
-        {/* Identity Section */}
-        <div className="flex items-center gap-3 rounded-[12px] bg-[var(--cf-message-bg)] p-3.5">
-          <ContactAvatar
-            token={token}
-            wxId={contact.wxId}
-            name={contact.name}
-            available={contact.hasAvatar}
-            group={contact.kind === 'group'}
-            className="size-12 shrink-0 rounded-full text-base"
-          />
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <div className="flex items-center gap-1.5">
-              <span className="truncate text-[14px] font-semibold text-foreground">{contact.name || contact.wxId}</span>
-              {(info?.isOwner || info?.isAdmin) && (
-                <Badge variant="secondary" className="h-4 shrink-0 rounded-full px-1.5 text-[10px]">
-                  {info.isOwner ? t('群主', 'Owner') : t('管理', 'Admin')}
-                </Badge>
+      <div className="wx-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-4">
+        {/* Identity Section — clean borderless profile header */}
+        <div className="flex flex-col gap-2.5 py-4">
+          <div className="flex items-center gap-3">
+            <ContactAvatar
+              token={token}
+              wxId={contact.wxId}
+              name={contact.name}
+              available={contact.hasAvatar}
+              group={contact.kind === 'group'}
+              className="size-11 shrink-0 rounded-full text-base"
+            />
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-[15px] font-semibold leading-tight text-foreground">{contact.name || contact.wxId}</span>
+                {(info?.isOwner || info?.isAdmin) && (
+                  <Badge variant="secondary" className="h-4 shrink-0 rounded-full px-1.5 text-[10px]">
+                    {info.isOwner ? t('群主', 'Owner') : t('管理', 'Admin')}
+                  </Badge>
+                )}
+              </div>
+              {contact.nickname && contact.nickname !== contact.name && (
+                <span className="truncate text-xs text-muted-foreground">
+                  {t('昵称：{name}', 'Nickname: {name}', {name: contact.nickname})}
+                </span>
               )}
+              <button
+                type="button"
+                onClick={copyWxId}
+                title={t('点击复制微信 ID', 'Copy WeChat ID')}
+                className="inline-flex w-fit max-w-full cursor-pointer items-center gap-1 font-mono text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <span className="truncate">{contact.wxId}</span>
+                {copiedId ? <Check className="size-3 shrink-0 text-success" /> : <Copy className="size-3 shrink-0 opacity-65" />}
+              </button>
             </div>
-            {contact.nickname && contact.nickname !== contact.name && (
-              <span className="truncate text-xs text-muted-foreground">
-                {t('昵称：{name}', 'Nickname: {name}', {name: contact.nickname})}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={copyWxId}
-              title={t('点击复制微信 ID', 'Copy WeChat ID')}
-              className="mt-0.5 inline-flex w-fit max-w-full cursor-pointer items-center gap-1 font-mono text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <span className="truncate">{contact.wxId}</span>
-              {copiedId ? <Check className="size-3 shrink-0 text-success" /> : <Copy className="size-3 shrink-0 opacity-70" />}
-            </button>
           </div>
+          {isRegularFriend && profile?.signature && (
+            <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
+              {profile.signature}
+            </p>
+          )}
         </div>
 
         {feedback && (
-          <Alert variant={feedback.kind === 'err' ? 'destructive' : 'default'} className="rounded-[10px] py-2">
+          <Alert variant={feedback.kind === 'err' ? 'destructive' : 'default'} className="mb-3 rounded-[10px] py-2">
             <AlertDescription className="text-xs">{feedback.text}</AlertDescription>
           </Alert>
         )}
 
-        {/* Friend Extended Profile Details (Alias / Region / Signature) */}
-        {isRegularFriend && profile && (profile.alias || profile.region || profile.signature) && (
-          <div className="flex flex-col gap-1.5 rounded-[10px] border border-border bg-background px-3 py-2.5 text-xs">
+        {/* Friend Basic Details (Alias / Region) — clean hairline rows, no nested box */}
+        {isRegularFriend && profile && (profile.alias || profile.region) && (
+          <dl className="flex flex-col gap-2 border-t border-border/60 py-3.5 text-xs">
             {profile.alias && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-muted-foreground">{t('微信号', 'WeChat ID')}</span>
-                <span className="truncate font-mono text-foreground">{profile.alias}</span>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="shrink-0 text-muted-foreground">{t('微信号', 'WeChat ID')}</dt>
+                <dd className="truncate font-mono text-foreground">{profile.alias}</dd>
               </div>
             )}
             {profile.region && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1 text-muted-foreground"><MapPin className="size-3" /> {t('地区', 'Region')}</span>
-                <span className="truncate text-foreground">{profile.region}</span>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="shrink-0 text-muted-foreground">{t('地区', 'Region')}</dt>
+                <dd className="truncate text-foreground">{profile.region}</dd>
               </div>
             )}
-            {profile.signature && (
-              <div className="flex flex-col gap-0.5 pt-0.5">
-                <span className="text-muted-foreground">{t('个性签名', 'Bio')}</span>
-                <p className="whitespace-pre-wrap break-words leading-relaxed text-foreground/90">{profile.signature}</p>
-              </div>
-            )}
-          </div>
+          </dl>
         )}
 
-        {/* Friend Direct Management: Remark + Moments + Archive */}
+        {/* Friend Direct Management: Remark + Moments — flat hairline sections */}
         {isRegularFriend && (
           <>
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-2 border-t border-border/60 py-3.5">
               <div className="flex items-center justify-between">
-                <label htmlFor="drawer-friend-remark" className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                  <Pencil className="size-3 text-muted-foreground" /> {t('修改备注', 'Remark')}
+                <label htmlFor="drawer-friend-remark" className="text-xs font-medium text-muted-foreground">
+                  {t('备注名', 'Remark')}
                 </label>
                 {remarkInput && (
                   <button
@@ -417,11 +417,11 @@ export function ChatInfoDrawer({
                   disabled={!canEdit || Boolean(busyAction)}
                   onChange={e => setRemarkInput(e.target.value)}
                   onKeyDown={e => {if (e.key === 'Enter') {e.preventDefault(); void saveRemark(false)}}}
-                  className="h-8 flex-1 rounded-[8px] border-border bg-background text-xs"
+                  className="h-8 flex-1 rounded-full border-border bg-background px-3 text-xs"
                 />
                 <Button
                   size="sm"
-                  className="h-8 shrink-0 rounded-full bg-[var(--cf-ink)] px-3 text-xs text-[var(--cf-ink-foreground)] hover:opacity-90"
+                  className="h-8 shrink-0 rounded-full bg-[var(--cf-ink)] px-3.5 text-xs text-[var(--cf-ink-foreground)] hover:opacity-90"
                   disabled={!canEdit || Boolean(busyAction)}
                   onClick={() => void saveRemark(false)}
                 >
@@ -430,11 +430,10 @@ export function ChatInfoDrawer({
               </div>
             </div>
 
-            <div className="flex flex-col gap-2 rounded-[10px] border border-border bg-background p-3">
+            <div className="flex flex-col gap-2.5 border-t border-border/60 py-3.5">
               <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                  <Compass className="size-3.5 text-muted-foreground" />
-                  {t('朋友圈与本地归档', 'Moments & Archive')}
+                <span className="text-xs font-medium text-muted-foreground">
+                  {t('朋友圈', 'Moments')}
                 </span>
                 {profile && profile.savedMomentsCount > 0 && (
                   <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
@@ -442,12 +441,12 @@ export function ChatInfoDrawer({
                   </span>
                 )}
               </div>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-2 gap-2">
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-8 rounded-full text-xs"
+                  className="h-8 rounded-full border-border bg-background text-xs hover:bg-muted"
                   onClick={() => setMomentsOpen(true)}
                 >
                   <Compass className="size-3.5" /> {t('查看朋友圈', 'View')}
@@ -456,7 +455,7 @@ export function ChatInfoDrawer({
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-8 rounded-full text-xs"
+                  className="h-8 rounded-full border-border bg-background text-xs hover:bg-muted"
                   title={t('立即拉取该好友可见朋友圈（文字、照片、视频）保存到本地', 'Fetch and save this friend’s visible Moments locally now')}
                   disabled={!canEdit || Boolean(busyAction)}
                   onClick={() => void archiveFriendMoments()}
@@ -465,8 +464,8 @@ export function ChatInfoDrawer({
                   {t('立即备份', 'Back Up Now')}
                 </Button>
               </div>
-              <label htmlFor="drawer-daily-moments" className="flex cursor-pointer items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
-                <span>{t('每日自动归档朋友圈', 'Daily auto-archive')}</span>
+              <label htmlFor="drawer-daily-moments" className="flex cursor-pointer items-center justify-between gap-2 pt-0.5 text-xs text-foreground/85">
+                <span>{t('每日自动归档', 'Daily auto-archive')}</span>
                 <Switch
                   id="drawer-daily-moments"
                   checked={Boolean(profile?.dailyMomentsEnabled)}
@@ -480,7 +479,7 @@ export function ChatInfoDrawer({
 
         {/* Group Direct Management */}
         {isManageableGroup && (
-          <>
+          <div className="flex flex-col gap-4 border-t border-border/60 py-3.5">
             {/* Group Members Grid + Invite */}
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between text-xs font-medium text-foreground">
@@ -682,12 +681,12 @@ export function ChatInfoDrawer({
                 </p>
               )}
             </div>
-          </>
+          </div>
         )}
 
         {/* Danger Zone: Delete Friend / Leave Group */}
         {(isRegularFriend || isManageableGroup) && (
-          <div className="mt-auto border-t border-border pt-3">
+          <div className="mt-auto border-t border-border/60 py-3.5">
             {confirmDanger ? (
               <div className="flex flex-col gap-2 rounded-[10px] border border-destructive/30 bg-destructive/5 p-3">
                 <p className="text-xs leading-relaxed text-destructive">

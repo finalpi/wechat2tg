@@ -1,9 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#4F46E5"/>
-  <g transform="translate(8 8) scale(2)" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M8 3 4 7l4 4"/>
-    <path d="M4 7h16"/>
-    <path d="m16 21 4-4-4-4"/>
-    <path d="M20 17H4"/>
+  <style>
+    .bg { fill: #111111; }
+    .fg { fill: #ffffff; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #f3f2ee; }
+      .fg { fill: #111111; }
+    }
+  </style>
+  <circle class="bg" cx="32" cy="32" r="30"/>
+  <g class="fg" transform="translate(11 11) scale(1.75)">
+    <path fill-rule="evenodd" clip-rule="evenodd" d="M9.1 9.2c-3.95 0-7.1 2.48-7.1 5.65 0 1.65.85 3.13 2.22 4.16l-.96 2.52a.45.45 0 0 0 .61.57l2.9-1.3c.74.2 1.52.3 2.33.3 3.95 0 7.1-2.48 7.1-5.65 0-.86-.23-1.68-.66-2.42l-2.36-1.02a1.75 1.75 0 0 1-.82-2.46l.06-.12A8.1 8.1 0 0 0 9.1 9.2ZM6.9 13.7a1.15 1.15 0 1 0 0 2.3 1.15 1.15 0 0 0 0-2.3Zm4.4 0a1.15 1.15 0 1 0 0 2.3 1.15 1.15 0 0 0 0-2.3Z"/>
+    <path d="M21.85 2.45a.85.85 0 0 0-.9-.14L10.9 6.62a.82.82 0 0 0 .04 1.53l3.18 1.24 4.82-3.42a.28.28 0 0 1 .38.39l-3.43 4.12 1.44 3.23a.82.82 0 0 0 1.52-.04l3.18-10.3a.85.85 0 0 0-.18-.92Z"/>
   </g>
 </svg>

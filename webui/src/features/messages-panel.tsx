@@ -6,6 +6,7 @@ import {
   CfArrowDown as ArrowDown,
   CfArrowLeft as ArrowLeft,
   CfBoost as Sparkles,
+  CfBrandLogo,
   CfEveryone as Users,
   CfGlobe as Compass,
   CfLogout as LogOut,
@@ -1440,7 +1441,7 @@ export function MessagesPanel({
             title={status?.wechatOnline ? t('账号与连接管理', 'Accounts & Connections') : t('点击登录微信', 'Sign in to WeChat')}
             aria-label={t('账号与连接管理', 'Accounts & Connections')}
           >
-            <MessageSquare className="size-4" />
+            <CfBrandLogo className="size-5" />
             <span
               aria-hidden="true"
               className={cn(
