@@ -356,16 +356,18 @@ impl Bridge {
         if let Some(user_mtp) = &self.user_mtproto
             && user_mtp.is_authorized().await
         {
-            match user_mtp
-                .create_bound_group(
+            match tokio::time::timeout(
+                Duration::from_secs(30),
+                user_mtp.create_bound_group(
                     &title,
                     self.owner_id(),
                     self.bot_id,
                     self.bot_username.as_deref(),
-                )
-                .await
+                ),
+            )
+            .await
             {
-                Ok(chat_id) => {
+                Ok(Ok(chat_id)) => {
                     let binding = Binding {
                         wxid: msg.conversation_id.clone(),
                         tg_chat_id: chat_id,
@@ -392,8 +394,12 @@ impl Bridge {
                     }
                     return Ok(Some(binding));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     warn!(%err, wxid = %msg.conversation_id, "User MTProto auto-create group failed; falling back");
+                }
+                Err(_) => {
+                    user_mtp.disconnect_all_dcs();
+                    warn!(wxid = %msg.conversation_id, "User MTProto auto-create group timed out; disconnected stale DCs and falling back");
                 }
             }
         }
@@ -606,6 +612,16 @@ impl Bridge {
         if is_topic || tg_chat_id >= 0 {
             return;
         }
+        // Fast-path in-memory check before touching DB or MTProto: 99%+ of active chats are not archived.
+        let tracked = self.archived.lock().await.contains(&tg_chat_id)
+            || self
+                .in_flight_unarchives
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&tg_chat_id);
+        if !tracked {
+            return;
+        }
         if self
             .store
             .managed_forum_ids()
@@ -644,8 +660,13 @@ impl Bridge {
             UnarchiveSlot::NotArchived => return,
             UnarchiveSlot::Claimed(guard) => guard,
         };
-        match user.archive_chats(&[tg_chat_id], false).await {
-            Ok(()) => {
+        match tokio::time::timeout(
+            Duration::from_secs(12),
+            user.archive_chats(&[tg_chat_id], false),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
                 let snapshot = self.archived.lock().await.clone();
                 save_auto_archived_state(&snapshot);
                 info!(chat_id = tg_chat_id, "auto-unarchived active Telegram chat");
@@ -654,7 +675,7 @@ impl Bridge {
                 // racing against the old archived folder (`folder_id = 1`).
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 if let Some(wait) = crate::commands::parse_flood_wait_secs(&err.to_string()) {
                     let backoff = (wait as i64).saturating_add(10).max(60);
                     self.archive_flood_until.store(
@@ -664,6 +685,11 @@ impl Bridge {
                 }
                 self.archived.lock().await.insert(tg_chat_id);
                 warn!(chat_id = tg_chat_id, %err, "auto-unarchive failed");
+            }
+            Err(_) => {
+                user.disconnect_all_dcs();
+                self.archived.lock().await.insert(tg_chat_id);
+                warn!(chat_id = tg_chat_id, "auto-unarchive timed out; continuing message delivery");
             }
         }
     }

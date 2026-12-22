@@ -73,17 +73,26 @@ impl BotMtprotoClient {
             warn!("Bot MTProto SenderPoolRunner exited");
         });
 
-        let (bot_id, bot_username) = if client.is_authorized().await? {
-            let me = client.get_me().await?;
+        const STARTUP_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        let is_auth = tokio::time::timeout(STARTUP_RPC_TIMEOUT, client.is_authorized())
+            .await
+            .map_err(|_| anyhow!("Bot MTProto is_authorized timed out"))??;
+        let (bot_id, bot_username) = if is_auth {
+            let me = tokio::time::timeout(STARTUP_RPC_TIMEOUT, client.get_me())
+                .await
+                .map_err(|_| anyhow!("Bot MTProto get_me timed out"))??;
             let id = me.id().bare_id().unwrap_or(0);
             let username = me.username().map(ToString::to_string);
             info!(bot_id = id, username = ?username, "Bot MTProto session restored");
             (id, username)
         } else {
-            let me = client
-                .bot_sign_in(bot_token, &cfg.api_hash)
-                .await
-                .map_err(|e| anyhow!("Bot MTProto sign-in failed: {e}"))?;
+            let me = tokio::time::timeout(
+                STARTUP_RPC_TIMEOUT,
+                client.bot_sign_in(bot_token, &cfg.api_hash),
+            )
+            .await
+            .map_err(|_| anyhow!("Bot MTProto sign-in timed out"))?
+            .map_err(|e| anyhow!("Bot MTProto sign-in failed: {e}"))?;
             session.save_now().await?;
             let id = me.id().bare_id().unwrap_or(0);
             let username = me.username().map(ToString::to_string);

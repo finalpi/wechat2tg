@@ -7,7 +7,7 @@ use bridge_storage::BridgeStore;
 use grammers_client::client::{LoginToken, PasswordToken};
 use grammers_client::update::Update;
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::{InvocationError, SenderPool, UpdatesConfiguration};
+use grammers_mtsender::{InvocationError, SenderPool, SenderPoolHandle, UpdatesConfiguration};
 use grammers_session::Session;
 use grammers_session::types::{PeerAuth, PeerId, PeerInfo, PeerKind, PeerRef};
 use grammers_session::updates::UpdatesLike;
@@ -15,9 +15,15 @@ use grammers_tl_types as tl;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};
+
+const AUTH_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTH_REPROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTH_REPROBE_COOLDOWN: Duration = Duration::from_secs(15);
+const ARCHIVE_RPC_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Snapshot of a Telegram group/channel dialog across Main (`folder_id = 0`) and Archived (`folder_id = 1`).
 #[derive(Debug, Clone)]
@@ -69,6 +75,7 @@ enum ServiceNoticeKind {
 #[derive(Clone)]
 pub struct UserMtprotoClient {
     client: Client,
+    pool_handle: SenderPoolHandle,
     session: Arc<BridgeMtprotoSession>,
     api_hash: String,
     expected_owner: Option<i64>,
@@ -77,6 +84,9 @@ pub struct UserMtprotoClient {
     updates_rx: Arc<Mutex<Option<mpsc::Receiver<UpdatesLike>>>>,
     event_tx: mpsc::Sender<MtprotoEvent>,
     self_user_id: Arc<Mutex<Option<i64>>>,
+    authorized: Arc<AtomicBool>,
+    auth_probe_needed: Arc<AtomicBool>,
+    last_auth_probe: Arc<Mutex<Option<Instant>>>,
     metadata_cooldown: Arc<Mutex<MetadataCooldown>>,
     folder_lock: Arc<Mutex<()>>,
     folder_caps: Arc<Mutex<Option<FolderCaps>>>,
@@ -112,6 +122,7 @@ impl UserMtprotoClient {
             cfg.api_id,
             cfg.connection_params("user"),
         );
+        let pool_handle = pool.handle.thin.clone();
         let client = Client::new(pool.handle);
         let runner = pool.runner;
         let updates_rx = pool.updates;
@@ -123,6 +134,7 @@ impl UserMtprotoClient {
 
         let this = Self {
             client,
+            pool_handle,
             session,
             api_hash: cfg.api_hash.clone(),
             expected_owner,
@@ -131,6 +143,9 @@ impl UserMtprotoClient {
             updates_rx: Arc::new(Mutex::new(Some(updates_rx))),
             event_tx,
             self_user_id: Arc::new(Mutex::new(None)),
+            authorized: Arc::new(AtomicBool::new(false)),
+            auth_probe_needed: Arc::new(AtomicBool::new(false)),
+            last_auth_probe: Arc::new(Mutex::new(None)),
             metadata_cooldown: Arc::new(Mutex::new(MetadataCooldown {
                 blocked_until: None,
             })),
@@ -138,9 +153,12 @@ impl UserMtprotoClient {
             folder_caps: Arc::new(Mutex::new(None)),
         };
 
-        match this.client.is_authorized().await {
-            Ok(true) => {
-                if let Ok(me) = this.client.get_me().await {
+        match tokio::time::timeout(AUTH_RPC_TIMEOUT, this.client.is_authorized()).await {
+            Ok(Ok(true)) => {
+                this.authorized.store(true, Ordering::Release);
+                if let Ok(Ok(me)) =
+                    tokio::time::timeout(AUTH_RPC_TIMEOUT, this.client.get_me()).await
+                {
                     let uid = me.id().bare_id().unwrap_or(0);
                     *this.self_user_id.lock().await = Some(uid);
                     info!(user_id = uid, "User MTProto session restored");
@@ -153,26 +171,82 @@ impl UserMtprotoClient {
                     }
                 });
             }
-            Ok(false) => {
+            Ok(Ok(false)) => {
                 info!("User MTProto connected (not logged in yet; use /tglogin <phone>)");
             }
-            Err(err) => {
+            Ok(Err(err)) => {
+                this.auth_probe_needed.store(true, Ordering::Release);
                 warn!(%err, "failed to check initial User MTProto auth status");
+            }
+            Err(_) => {
+                this.auth_probe_needed.store(true, Ordering::Release);
+                this.disconnect_all_dcs();
+                warn!("initial User MTProto auth status check timed out; will re-probe lazily");
             }
         }
 
         Ok(this)
     }
 
-    pub async fn has_server_authorization(&self) -> Result<bool> {
-        self.client.is_authorized().await.map_err(Into::into)
+    pub fn disconnect_all_dcs(&self) {
+        for dc in 1..=5 {
+            let _ = self.pool_handle.disconnect_from_dc(dc);
+        }
     }
-    pub async fn is_authorized(&self) -> bool {
-        self.client.is_authorized().await.unwrap_or(false)
-            && match self.expected_owner {
-                Some(owner) => self.self_user_id().await == Some(owner),
-                None => true,
+
+    pub async fn has_server_authorization(&self) -> Result<bool> {
+        match tokio::time::timeout(AUTH_RPC_TIMEOUT, self.client.is_authorized()).await {
+            Ok(Ok(auth)) => {
+                self.authorized.store(auth, Ordering::Release);
+                self.auth_probe_needed.store(false, Ordering::Release);
+                Ok(auth)
             }
+            Ok(Err(err)) => Err(err.into()),
+            Err(_) => {
+                self.disconnect_all_dcs();
+                bail!("User MTProto authorization check timed out");
+            }
+        }
+    }
+
+    pub async fn is_authorized(&self) -> bool {
+        if !self.authorized.load(Ordering::Acquire) {
+            if !self.auth_probe_needed.load(Ordering::Acquire) {
+                return false;
+            }
+            {
+                let mut last = self.last_auth_probe.lock().await;
+                if last.is_some_and(|t| t.elapsed() < AUTH_REPROBE_COOLDOWN) {
+                    return false;
+                }
+                *last = Some(Instant::now());
+            }
+            match tokio::time::timeout(AUTH_REPROBE_TIMEOUT, self.client.is_authorized()).await {
+                Ok(Ok(true)) => {
+                    self.authorized.store(true, Ordering::Release);
+                    self.auth_probe_needed.store(false, Ordering::Release);
+                    let _ = self.self_user_id().await;
+                    self.spawn_update_listener().await;
+                }
+                Ok(Ok(false)) => {
+                    self.auth_probe_needed.store(false, Ordering::Release);
+                    return false;
+                }
+                Ok(Err(err)) => {
+                    debug!(%err, "lazy User MTProto auth re-probe failed");
+                    return false;
+                }
+                Err(_) => {
+                    self.disconnect_all_dcs();
+                    warn!("lazy User MTProto auth re-probe timed out; disconnected stale DCs");
+                    return false;
+                }
+            }
+        }
+        match self.expected_owner {
+            Some(owner) => self.self_user_id().await == Some(owner),
+            None => true,
+        }
     }
 
     pub fn session_peer_count(&self) -> usize {
@@ -181,7 +255,14 @@ impl UserMtprotoClient {
 
     /// Returns whether the logged-in Telegram owner account has Telegram Premium (`Some(bool)`).
     pub async fn is_self_premium(&self) -> Option<bool> {
-        let me = self.client.get_me().await.ok()?;
+        let me = match tokio::time::timeout(AUTH_RPC_TIMEOUT, self.client.get_me()).await {
+            Ok(Ok(me)) => me,
+            Ok(Err(_)) => return None,
+            Err(_) => {
+                self.disconnect_all_dcs();
+                return None;
+            }
+        };
         let tl::enums::User::User(raw) = &me.raw else {
             return None;
         };
@@ -192,16 +273,30 @@ impl UserMtprotoClient {
         if let Some(id) = *self.self_user_id.lock().await {
             return Some(id);
         }
-        if let Ok(me) = self.client.get_me().await {
-            let id = me.id().bare_id();
-            *self.self_user_id.lock().await = id;
-            return id;
+        match tokio::time::timeout(AUTH_RPC_TIMEOUT, self.client.get_me()).await {
+            Ok(Ok(me)) => {
+                let id = me.id().bare_id();
+                *self.self_user_id.lock().await = id;
+                id
+            }
+            Ok(Err(_)) => None,
+            Err(_) => {
+                self.disconnect_all_dcs();
+                warn!("User MTProto get_me timed out; disconnected stale DCs");
+                None
+            }
         }
-        None
     }
 
     pub async fn me_summary(&self) -> Option<String> {
-        let me = self.client.get_me().await.ok()?;
+        let me = match tokio::time::timeout(AUTH_RPC_TIMEOUT, self.client.get_me()).await {
+            Ok(Ok(me)) => me,
+            Ok(Err(_)) => return None,
+            Err(_) => {
+                self.disconnect_all_dcs();
+                return None;
+            }
+        };
         let uid = me.id().bare_id().unwrap_or(0);
         let name = me.full_name();
         if let Some(u) = me.username() {
@@ -258,6 +353,8 @@ impl UserMtprotoClient {
                 self.store.set_kv("tg-user-signed-out", "0").await?;
                 self.session.save_now().await?;
                 *self.self_user_id.lock().await = Some(uid);
+                self.authorized.store(true, Ordering::Release);
+                self.auth_probe_needed.store(false, Ordering::Release);
                 self.spawn_update_listener().await;
                 let warm = self.clone();
                 tokio::spawn(async move {
@@ -328,6 +425,8 @@ impl UserMtprotoClient {
                 self.store.set_kv("tg-user-signed-out", "0").await?;
                 self.session.save_now().await?;
                 *self.self_user_id.lock().await = Some(uid);
+                self.authorized.store(true, Ordering::Release);
+                self.auth_probe_needed.store(false, Ordering::Release);
                 self.spawn_update_listener().await;
                 let warm = self.clone();
                 tokio::spawn(async move {
@@ -373,7 +472,9 @@ impl UserMtprotoClient {
     /// Signs out and clears the persisted User MTProto session.
     pub async fn sign_out(&self) -> Result<()> {
         self.store.set_kv("tg-user-signed-out", "1").await?;
-        let _ = self.client.sign_out().await;
+        let _ = tokio::time::timeout(AUTH_RPC_TIMEOUT, self.client.sign_out()).await;
+        self.authorized.store(false, Ordering::Release);
+        self.auth_probe_needed.store(false, Ordering::Release);
         *self.self_user_id.lock().await = None;
         *self.pending_auth.lock().await = PendingAuth::None;
         self.session.clear().await?;
@@ -1385,18 +1486,27 @@ impl UserMtprotoClient {
             return Ok(());
         }
         let folder_id = if archive { 1 } else { 0 };
-        let mut folder_peers = Vec::with_capacity(chat_ids.len());
-        for &chat_id in chat_ids {
-            let peer: tl::enums::InputPeer = self.resolve_peer_ref(chat_id).await?.into();
-            folder_peers.push(tl::enums::InputFolderPeer::Peer(
-                tl::types::InputFolderPeer { peer, folder_id },
-            ));
+        let fut = async {
+            let mut folder_peers = Vec::with_capacity(chat_ids.len());
+            for &chat_id in chat_ids {
+                let peer: tl::enums::InputPeer = self.resolve_peer_ref(chat_id).await?.into();
+                folder_peers.push(tl::enums::InputFolderPeer::Peer(
+                    tl::types::InputFolderPeer { peer, folder_id },
+                ));
+            }
+            self.client
+                .invoke(&tl::functions::folders::EditPeerFolders { folder_peers })
+                .await
+                .map_err(|e| anyhow!("folders.editPeerFolders failed: {e}"))?;
+            Ok::<(), anyhow::Error>(())
+        };
+        match tokio::time::timeout(ARCHIVE_RPC_TIMEOUT, fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                self.disconnect_all_dcs();
+                bail!("folders.editPeerFolders timed out; disconnected stale MTProto DCs");
+            }
         }
-        self.client
-            .invoke(&tl::functions::folders::EditPeerFolders { folder_peers })
-            .await
-            .map_err(|e| anyhow!("folders.editPeerFolders failed: {e}"))?;
-        Ok(())
     }
 
     /// Reads the account's Telegram folder limit from `help.getAppConfig`.

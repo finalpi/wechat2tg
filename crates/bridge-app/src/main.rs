@@ -86,8 +86,16 @@ impl AttachedTelegramPort {
 #[async_trait]
 impl TelegramBridgePort for AttachedTelegramPort {
     async fn status(&self) -> TelegramBridgeStatus {
-        let rt = self.runtime.read().await;
-        let user_auth = match &rt.user_mtproto {
+        let (bot_id, bot_username, bot_mtproto_ready, user_mtproto) = {
+            let rt = self.runtime.read().await;
+            (
+                rt.bot_id,
+                rt.bot_username.clone(),
+                rt.bot_mtproto.is_some(),
+                rt.user_mtproto.clone(),
+            )
+        };
+        let user_auth = match user_mtproto {
             Some(u) => u.is_authorized().await,
             None => false,
         };
@@ -99,10 +107,10 @@ impl TelegramBridgePort for AttachedTelegramPort {
             .unwrap_or(0);
         TelegramBridgeStatus {
             enabled: true,
-            bot_id: rt.bot_id,
-            bot_username: rt.bot_username.clone(),
+            bot_id,
+            bot_username,
             user_mtproto_authorized: user_auth,
-            bot_mtproto_ready: rt.bot_mtproto.is_some(),
+            bot_mtproto_ready,
             bound_count,
         }
     }
