@@ -189,9 +189,12 @@ pub(crate) async fn handle_v6_contacts(
 
     for c in convs {
         let is_group = c.wxid.ends_with("@chatroom") || c.wxid.ends_with("@im.chatroom");
+        let is_filehelper = c.wxid == "filehelper";
         let vf = verify_flag_map.get(&c.wxid).copied().flatten();
         let category = if is_group {
             "group"
+        } else if is_filehelper {
+            "person"
         } else if c.wxid.ends_with("@openim") {
             "enterprise"
         } else {
@@ -215,7 +218,7 @@ pub(crate) async fn handle_v6_contacts(
                 }
             }
         };
-        let (name, nickname) = name_map.get(&c.wxid).cloned().unwrap_or_else(|| {
+        let (mut name, mut nickname) = name_map.get(&c.wxid).cloned().unwrap_or_else(|| {
             let fallback = c
                 .last_sender_name
                 .as_deref()
@@ -223,6 +226,14 @@ pub(crate) async fn handle_v6_contacts(
                 .unwrap_or(&c.wxid);
             (fallback.to_string(), fallback.to_string())
         });
+        if is_filehelper {
+            if name.trim().is_empty() || name.eq_ignore_ascii_case("filehelper") {
+                name = "文件传输助手".to_string();
+            }
+            if nickname.trim().is_empty() || nickname.eq_ignore_ascii_case("filehelper") {
+                nickname = "文件传输助手".to_string();
+            }
+        }
 
         if let Some(ref needle) = kw {
             let alias_hit = aliases_map.get(&c.wxid).is_some_and(|list| {

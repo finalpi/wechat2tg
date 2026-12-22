@@ -310,8 +310,32 @@ export interface SendMessage {
 const query = (values: Record<string, string | number | boolean>) => new URLSearchParams(Object.entries(values).map(([key, value]) => [key, String(value)]))
 export const messagesApi = {
   status: (token: string, signal?: AbortSignal) => request<MessageStatus>('/api/messages/status', token, {signal}),
-  contacts: (token: string, q = '', kind = 'all', offset = 0, signal?: AbortSignal, order?: 'letter') =>
-    request<ContactsPage>(`/api/contacts?${query({q, kind, offset})}${order === 'letter'?'&order=letter':''}`, token, {signal,cache:'no-store'}),
+  contacts: async (token: string, q = '', kind = 'all', offset = 0, signal?: AbortSignal, order?: 'letter') => {
+    const page = await request<ContactsPage>(`/api/contacts?${query({q, kind, offset})}${order === 'letter'?'&order=letter':''}`, token, {signal,cache:'no-store'})
+    let shiftedFilehelper = false
+    const contacts = page.contacts.map(contact => {
+      if (contact.wxId !== 'filehelper') return contact
+      const wasUnknown = !contact.category || contact.category === 'unknown'
+      if (wasUnknown) shiftedFilehelper = true
+      const fallbackName = tr('文件传输助手', 'File Transfer')
+      const name = !contact.name || contact.name.toLowerCase() === 'filehelper' ? fallbackName : contact.name
+      const nickname = !contact.nickname || contact.nickname.toLowerCase() === 'filehelper' ? fallbackName : contact.nickname
+      return {
+        ...contact,
+        name,
+        nickname,
+        category: wasUnknown ? 'person' as ContactCategory : contact.category,
+      }
+    })
+    const counts = shiftedFilehelper && page.counts
+      ? {
+          ...page.counts,
+          person: (page.counts.person || 0) + 1,
+          unknown: Math.max(0, (page.counts.unknown || 0) - 1),
+        }
+      : page.counts
+    return {...page, contacts, counts}
+  },
   officialMenu: (token: string, wxId: string, signal?: AbortSignal) =>
     request<OfficialMenuResult>(`/api/contacts/menu?${query({wxId})}`, token, {signal}),
   resolveH5: (token: string, url: string, wxId?: string, signal?: AbortSignal) =>

@@ -38,7 +38,9 @@ export function isOfficialOrServiceContact(contact: Pick<Contact, 'wxId' | 'cate
     || contact.wxId.startsWith('gh_')
 }
 export function isContactVisible(contact:Contact, preferences:ChatPreferences) {
-  const category = contact.category || (contact.kind === 'group' ? 'group' : 'unknown')
+  const category = contact.wxId === 'filehelper' && (!contact.category || contact.category === 'unknown')
+    ? 'person'
+    : (contact.category || (contact.kind === 'group' ? 'group' : 'unknown'))
   return !preferences.hiddenCategories.includes(category)
 }
 export function useChatPreferences() {
