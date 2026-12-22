@@ -46,6 +46,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   first = true,
   last = true,
   animate,
+  actionsOpen = false,
+  onToggleActions,
   timestamp,
   children,
   quote,
@@ -62,12 +64,22 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   first?: boolean
   last?: boolean
   animate?: 'sent' | 'received'
+  actionsOpen?: boolean
+  onToggleActions?: () => void
   timestamp?: ReactNode
   children: ReactNode
   quote?: ReactNode
   aside?: ReactNode
   footer?: ReactNode
 }) {
+  const handleBubbleTap = (event: React.MouseEvent<HTMLElement>) => {
+    if (!onToggleActions) return
+    if (typeof window !== 'undefined' && window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) return
+    if (window.getSelection?.()?.toString()) return
+    const target = event.target as HTMLElement | null
+    if (target?.closest('a, button, img, video, audio, summary, details, input, textarea, [role="button"]')) return
+    onToggleActions()
+  }
   const authorLabel = !publication && first && showAuthor && (
     <span
       className={cn(
@@ -89,6 +101,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       data-group-first={first}
       data-group-last={last}
       data-animate={animate}
+      data-actions-open={actionsOpen ? 'true' : undefined}
     >
       <MessageContent className={cn('gap-0.5', outgoing ? 'items-end' : 'items-start')}>
         {publication ? (
@@ -132,6 +145,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                     layout={frameless ? 'frameless' : 'conversation'}
                     data-message-card
                     className="relative"
+                    onClick={handleBubbleTap}
                   >
                     <div data-slot="message-body" className="flex min-w-0 flex-col gap-1">
                       {!frameless && authorLabel}

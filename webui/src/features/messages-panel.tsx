@@ -11,7 +11,6 @@ import {
   CfContacts as Users,
   CfGlobe as Compass,
   CfLogout as LogOut,
-  CfMenuDots as MoreHorizontal,
   CfMessages as MessageSquare,
   CfMessagesEmpty,
   CfMessagesOutlined,
@@ -143,13 +142,17 @@ function ConnectionBadge({state, className}: {state: MessageConnectionState; cla
   return <span role="status" className={cn('inline-block size-2.5 rounded-full', tone, className)} aria-label={label} title={label} />
 }
 
-function MessageActions({children}:{children:ReactNode}) {
-  const {t} = useI18n()
-  const [open,setOpen] = useState(false)
-  return <div className="message-actions" data-open={open}>
-    <Button variant="ghost" size="icon" className="message-actions-toggle size-7 rounded-lg" aria-label={t('消息操作', 'Message actions')} aria-expanded={open} onClick={()=>setOpen(value=>!value)}><MoreHorizontal /></Button>
-    <div className="message-actions-content" onKeyDown={event=>{if(event.key==='Escape')setOpen(false)}}>{children}</div>
-  </div>
+function MessageActions({open = false, onClose, children}:{open?: boolean; onClose?: () => void; children:ReactNode}) {
+  return (
+    <div
+      className="message-actions"
+      data-open={open ? 'true' : undefined}
+      onClick={() => onClose?.()}
+      onKeyDown={event => {if (event.key === 'Escape') onClose?.()}}
+    >
+      <div className="message-actions-content">{children}</div>
+    </div>
+  )
 }
 
 function ConnectionDetails({state, status, onOpenAccount}: {state: MessageConnectionState; status: MessageStatus; onOpenAccount?: (tab: 'wechat' | 'telegram') => void}) {
@@ -518,6 +521,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
   const messageGroups = useMemo(()=>groupChatMessages(rows,publication,contact.kind==='group'),[rows,publication,contact.kind])
   const dragDepth = useRef(0)
   const dropSeq = useRef(0)
+  const [activeActionsRowId, setActiveActionsRowId] = useState<number | null>(null)
   const focusAiSeq = useRef(0)
   const [draggingFiles, setDraggingFiles] = useState(false)
   const [droppedBatch, setDroppedBatch] = useState<{id: number; files: File[]} | null>(null)
@@ -712,7 +716,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                   {Boolean(row.revokeStatus && labelOf(revokeLabelPairs, row.revokeStatus)) && (
                     <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">{labelOf(revokeLabelPairs, row.revokeStatus!)}</Badge>
                   )}
-                  <MessageActions>
+                  <MessageActions open={activeActionsRowId === row.id} onClose={() => setActiveActionsRowId(null)}>
                     {!revoked && <Button variant="ghost" size="icon" className="size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-primary" aria-label={t('问 AI', 'Ask AI')} title={t('针对这条消息问 AI（看图/读文档/起草回复）', 'Ask AI about this message')} onClick={() => askAiAboutMessage(row)}><Sparkles className="size-3.5" /></Button>}
                     {canQuote && <Button variant="ghost" size="icon" className="size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('引用回复', 'Reply')} title={t('引用回复', 'Reply')} onClick={() => setQuote(row)}><Reply className={cn('size-3.5', outgoing && '-scale-x-100')} /></Button>}
                     {canRevoke && <Button variant="ghost" size="icon" className="size-6 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground" aria-label={t('撤回', 'Recall')} title={t('撤回', 'Recall')} disabled={busyIds.has(row.id)} onClick={() => action(row, 'revoke')}><Undo2 className="size-3.5" /></Button>}
@@ -730,6 +734,8 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                   first={index===0}
                   last={index===group.messages.length-1}
                   animate={animatedRowIds.current.has(row.id) ? (outgoing ? 'sent' : 'received') : undefined}
+                  actionsOpen={activeActionsRowId === row.id}
+                  onToggleActions={() => setActiveActionsRowId(prev => prev === row.id ? null : row.id)}
                   timestamp={<time dateTime={new Date(row.timestamp * 1000).toISOString()}>{time(row.timestamp)}</time>}
                   author={outgoing?t('我', 'Me'):row.senderDisplayName || row.senderName || row.senderId || contact.name}
                   avatar={<ContactAvatar token={token} wxId={row.senderId || (!outgoing?contact.wxId:'')} name={outgoing?t('我', 'Me'):row.senderDisplayName || row.senderName || contact.name} available={row.senderHasAvatar || (!outgoing && contact.hasAvatar) || (contact.kind==='group' && Boolean(row.senderId))} roomId={contact.kind==='group'?contact.wxId:undefined} />}

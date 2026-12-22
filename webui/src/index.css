@@ -536,9 +536,6 @@
   }
 
   @media (hover: hover) and (pointer: fine) {
-    .message-actions .message-actions-toggle {
-      display: none;
-    }
     .message-actions-content {
       display: flex;
       opacity: 0;
