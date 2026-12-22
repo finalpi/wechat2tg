@@ -720,7 +720,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                   outgoing={outgoing}
                   publication={!outgoing && publication}
                   frameless={frameless}
-                  showAuthor={contact.kind === 'group' && index === 0}
+                  showAuthor={contact.kind === 'group' && !outgoing && index === 0}
                   first={index===0}
                   last={index===group.messages.length-1}
                   animate={animatedRowIds.current.has(row.id) ? (outgoing ? 'sent' : 'received') : undefined}
