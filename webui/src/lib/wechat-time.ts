@@ -31,36 +31,21 @@ export function formatConversationTime(timestamp: number, nowMs = Date.now()): s
   return `${String(date.getFullYear()).slice(-2)}/${date.getMonth() + 1}/${date.getDate()}`
 }
 
-/** WeChat-style centered timeline divider label between message clusters. */
-export function formatMessageDividerTime(timestamp: number, nowMs = Date.now()): string {
+/** Each bubble already carries its own clock. Only mark changes of calendar day. */
+export function formatMessageDay(timestamp: number, nowMs = Date.now()): string {
   if (!timestamp || timestamp <= 0) return ''
   const en = isEnglish()
   const date = new Date(timestamp * 1000)
   const now = new Date(nowMs)
-  const clock = formatClock(timestamp)
   const dayDiff = Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000)
-  if (dayDiff === 0) return clock
-  if (dayDiff === 1) return en ? `Yesterday ${clock}` : `昨天 ${clock}`
-  if (dayDiff > 1 && dayDiff < 7) return `${(en ? WEEKDAYS_EN : WEEKDAYS_ZH)[date.getDay()]} ${clock}`
-  if (date.getFullYear() === now.getFullYear()) {
-    return en
-      ? `${MONTHS_EN[date.getMonth()]} ${date.getDate()}, ${clock}`
-      : `${date.getMonth() + 1}月${date.getDate()}日 ${clock}`
+  if (dayDiff === 0) return en ? 'Today' : '今天'
+  if (dayDiff === 1) return en ? 'Yesterday' : '昨天'
+  if (dayDiff > 1 && dayDiff < 7) return (en ? WEEKDAYS_EN : WEEKDAYS_ZH)[date.getDay()]
+  const sameYear = date.getFullYear() === now.getFullYear()
+  if (en) {
+    const day = `${MONTHS_EN[date.getMonth()]} ${date.getDate()}`
+    return sameYear ? day : `${day}, ${date.getFullYear()}`
   }
-  return en
-    ? `${MONTHS_EN[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()} ${clock}`
-    : `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${clock}`
-}
-
-/** WeChat inserts a centered time pill on day change or when gap >= 5 minutes. */
-export function shouldShowTimeDivider(previousTimestamp: number | undefined, currentTimestamp: number, gapSeconds = 300): boolean {
-  if (previousTimestamp === undefined) return true
-  const prevDate = new Date(previousTimestamp * 1000)
-  const currDate = new Date(currentTimestamp * 1000)
-  if (prevDate.getFullYear() !== currDate.getFullYear()
-    || prevDate.getMonth() !== currDate.getMonth()
-    || prevDate.getDate() !== currDate.getDate()) {
-    return true
-  }
-  return currentTimestamp - previousTimestamp >= gapSeconds
+  const day = `${date.getMonth() + 1}月${date.getDate()}日`
+  return sameYear ? day : `${date.getFullYear()}年${day}`
 }

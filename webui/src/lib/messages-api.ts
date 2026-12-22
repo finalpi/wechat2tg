@@ -36,13 +36,13 @@ export interface Contact {
   unsyncedCount: number
 }
 
-export function formatConversationPreview(contact: Pick<Contact, 'wxId' | 'name' | 'nickname' | 'kind' | 'lastActivity' | 'lastBody' | 'lastType' | 'lastDirection' | 'lastSenderName'>): string {
+export function splitConversationPreview(contact: Pick<Contact, 'wxId' | 'name' | 'nickname' | 'kind' | 'lastActivity' | 'lastBody' | 'lastType' | 'lastDirection' | 'lastSenderName'>): {sender?: string; text: string} {
   const rawBody = (contact.lastBody || '').replace(/\s+/g, ' ').trim()
   const type = (contact.lastType || '').trim().toLowerCase()
   let text = rawBody
   if (!text) {
     if ((contact.lastActivity || 0) <= 0) {
-      return contact.nickname && contact.nickname !== contact.name ? contact.nickname : ''
+      return {text: contact.nickname && contact.nickname !== contact.name ? contact.nickname : ''}
     }
     switch (type) {
       case 'image': text = tr('[图片]', '[Image]'); break
@@ -71,17 +71,22 @@ export function formatConversationPreview(contact: Pick<Contact, 'wxId' | 'name'
       default: text = tr('[消息]', '[Message]'); break
     }
   }
-  if (type === 'system' || type === 'revoke_notice') return text
+  if (type === 'system' || type === 'revoke_notice') return {text}
   if (contact.lastDirection === 'outgoing') {
-    return `${tr('我: ', 'You: ')}${text}`
+    return {sender: tr('我', 'You'), text}
   }
   if (contact.kind === 'group') {
     const sender = (contact.lastSenderName || '').trim()
     if (sender && sender !== contact.wxId && sender !== contact.name) {
-      return `${sender}: ${text}`
+      return {sender, text}
     }
   }
-  return text
+  return {text}
+}
+
+export function formatConversationPreview(contact: Pick<Contact, 'wxId' | 'name' | 'nickname' | 'kind' | 'lastActivity' | 'lastBody' | 'lastType' | 'lastDirection' | 'lastSenderName'>): string {
+  const {sender, text} = splitConversationPreview(contact)
+  return sender ? `${sender}: ${text}` : text
 }
 export interface MediaFile {id: string; name: string; kind: string; mime: string; size: number}
 export interface TransferProgress {loaded: number; total: number | null; percent: number | null}

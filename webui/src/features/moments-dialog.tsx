@@ -288,16 +288,16 @@ const MomentVideoPlayer = memo(function MomentVideoPlayer({
 
 type MomentsScope = 'saved' | 'contact' | 'all'
 
-export function MomentsDialog({
+function MomentsWorkspace({
   open,
-  onOpenChange,
+  variant,
   token,
   contact,
   initialScope = 'all',
   onAuthError,
 }: {
   open: boolean
-  onOpenChange: (open: boolean) => void
+  variant: 'dialog' | 'page'
   token: string
   contact?: Contact | null
   initialScope?: MomentsScope
@@ -532,57 +532,72 @@ export function MomentsDialog({
   }
 
   const contactOnly = initialScope === 'contact' && canViewContact && Boolean(contact)
+  const titleText = contactOnly && contact ? (contact.name || contact.wxId) : t('微信朋友圈', 'WeChat Moments')
+  const isPage = variant === 'page'
+
+  const headerActions = (
+    <div className="flex shrink-0 items-center gap-1.5">
+      {scope === 'saved' && savedContacts.length > 0 && (
+        <Button
+          variant="ghost"
+          size="icon"
+          className="size-8 rounded-full border border-border"
+          aria-label={t('同步最新归档', 'Sync latest archive')}
+          title={t('同步最新归档到本地', 'Sync latest posts locally')}
+          disabled={Boolean(actionBusy) || loading}
+          onClick={() => void handleSyncSaved()}
+        >
+          {actionBusy === 'sync-saved' ? <Spinner className="size-3.5" /> : <Archive className="size-3.5" />}
+        </Button>
+      )}
+      {scope === 'contact' && canViewContact && contact && (
+        <Button
+          variant="ghost"
+          size="icon"
+          className="size-8 rounded-full border border-border"
+          aria-label={t('立即备份到本地', 'Back up locally')}
+          title={t('立即备份该好友朋友圈到本地（离线可看）', 'Back up this contact’s Moments locally')}
+          disabled={Boolean(actionBusy) || loading}
+          onClick={() => void handleArchiveContact()}
+        >
+          {actionBusy === 'archive' ? <Spinner className="size-3.5" /> : <Archive className="size-3.5" />}
+        </Button>
+      )}
+      <Button variant="ghost" size="icon" className="size-8 rounded-full border border-border" aria-label={t('刷新朋友圈', 'Refresh Moments')} title={t('刷新', 'Refresh')} disabled={loading} onClick={refresh}>
+        {loading ? <Spinner className="size-3.5" /> : <RefreshCw className="size-3.5" />}
+      </Button>
+    </div>
+  )
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[86dvh] max-w-2xl flex-col gap-3 overflow-hidden rounded-[12px] border-border bg-background p-0 shadow-sm">
+    <>
+      {isPage ? (
+        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-5 py-3.5 md:px-7">
+          <div className="mx-auto flex w-full max-w-2xl items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)]">
+                <Compass className="size-4" />
+              </span>
+              <h1 className="truncate text-base font-semibold text-foreground">{titleText}</h1>
+            </div>
+            {headerActions}
+          </div>
+        </header>
+      ) : (
         <DialogHeader className="flex flex-row items-center justify-between gap-2 border-b border-border px-5 py-3 pr-12">
           <div className="flex min-w-0 items-center gap-2.5">
             <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)]">
               <Compass className="size-4" />
             </span>
-            <DialogTitle className="truncate text-base">
-              {contactOnly && contact ? (contact.name || contact.wxId) : t('微信朋友圈', 'WeChat Moments')}
-            </DialogTitle>
-            <DialogDescription className="sr-only">
-              {contactOnly && contact ? (contact.name || contact.wxId) : t('微信朋友圈', 'WeChat Moments')}
-            </DialogDescription>
+            <DialogTitle className="truncate text-base">{titleText}</DialogTitle>
+            <DialogDescription className="sr-only">{titleText}</DialogDescription>
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {scope === 'saved' && savedContacts.length > 0 && (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-8 rounded-full border border-border"
-                aria-label={t('同步最新归档', 'Sync latest archive')}
-                title={t('同步最新归档到本地', 'Sync latest posts locally')}
-                disabled={Boolean(actionBusy) || loading}
-                onClick={() => void handleSyncSaved()}
-              >
-                {actionBusy === 'sync-saved' ? <Spinner className="size-3.5" /> : <Archive className="size-3.5" />}
-              </Button>
-            )}
-            {scope === 'contact' && canViewContact && contact && (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-8 rounded-full border border-border"
-                aria-label={t('立即备份到本地', 'Back up locally')}
-                title={t('立即备份该好友朋友圈到本地（离线可看）', 'Back up this contact’s Moments locally')}
-                disabled={Boolean(actionBusy) || loading}
-                onClick={() => void handleArchiveContact()}
-              >
-                {actionBusy === 'archive' ? <Spinner className="size-3.5" /> : <Archive className="size-3.5" />}
-              </Button>
-            )}
-            <Button variant="ghost" size="icon" className="size-8 rounded-full border border-border" aria-label={t('刷新朋友圈', 'Refresh Moments')} title={t('刷新', 'Refresh')} disabled={loading} onClick={refresh}>
-              {loading ? <Spinner className="size-3.5" /> : <RefreshCw className="size-3.5" />}
-            </Button>
-          </div>
+          {headerActions}
         </DialogHeader>
+      )}
 
-        {!contactOnly && (
-        <div className="flex flex-col gap-2.5 px-5">
+      {!contactOnly && (
+        <div className={cn('flex flex-col gap-2.5', isPage ? 'mx-auto w-full max-w-2xl px-5 pt-4 md:px-0' : 'px-5')}>
           <Tabs value={scope} onValueChange={v => {if (v === 'saved' || v === 'contact' || v === 'all') setScope(v)}} className="w-full">
             <TabsList className="h-8 w-full gap-1.5 bg-transparent p-0">
               <TabsTrigger value="all" className="h-8 flex-1 gap-1.5 rounded-full border border-border bg-background text-xs text-muted-foreground data-[state=active]:border-[var(--cf-ink)] data-[state=active]:bg-[var(--cf-ink)] data-[state=active]:text-[var(--cf-ink-foreground)] data-[state=active]:shadow-none">
@@ -652,17 +667,18 @@ export function MomentsDialog({
         )}
 
         {feedback && (
-          <div className="px-5">
+          <div className={cn(isPage ? 'mx-auto w-full max-w-2xl px-5 pt-3 md:px-0' : 'px-5')}>
             <p className="rounded-[10px] border border-border bg-[var(--cf-message-bg)] px-3 py-1.5 text-xs text-foreground">{feedback}</p>
           </div>
         )}
         {error && (
-          <div className="px-5">
+          <div className={cn(isPage ? 'mx-auto w-full max-w-2xl px-5 pt-3 md:px-0' : 'px-5')}>
             <Alert variant="destructive"><AlertDescription className="text-xs">{error}</AlertDescription></Alert>
           </div>
         )}
 
-        <div className="wx-scroll flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pb-5">
+        <div className="wx-scroll min-h-0 flex-1 overflow-y-auto">
+          <div className={cn('flex flex-col gap-3', isPage ? 'mx-auto w-full max-w-2xl px-5 py-4 md:px-0' : 'px-5 pb-5')}>
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
               <Spinner /> {t('正在加载朋友圈…', 'Loading Moments…')}
@@ -893,7 +909,52 @@ export function MomentsDialog({
               )}
             </>
           )}
+          </div>
         </div>
+    </>
+  )
+}
+
+export function MomentsPanel({
+  token,
+  contact,
+  initialScope = 'all',
+  onAuthError,
+}: {
+  token: string
+  contact?: Contact | null
+  initialScope?: MomentsScope
+  onAuthError: (error: unknown) => void
+}) {
+  return (
+    <section
+      aria-label="Moments"
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
+    >
+      <MomentsWorkspace open variant="page" token={token} contact={contact} initialScope={initialScope} onAuthError={onAuthError} />
+    </section>
+  )
+}
+
+export function MomentsDialog({
+  open,
+  onOpenChange,
+  token,
+  contact,
+  initialScope = 'all',
+  onAuthError,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  token: string
+  contact?: Contact | null
+  initialScope?: MomentsScope
+  onAuthError: (error: unknown) => void
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="flex max-h-[86dvh] max-w-2xl flex-col gap-3 overflow-hidden rounded-[12px] border-border bg-background p-0 shadow-sm">
+        <MomentsWorkspace open={open} variant="dialog" token={token} contact={contact} initialScope={initialScope} onAuthError={onAuthError} />
       </DialogContent>
     </Dialog>
   )

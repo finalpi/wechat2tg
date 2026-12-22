@@ -38,12 +38,14 @@ export function NotificationSettingsDialog({
           aria-label={t('浏览器消息通知', 'Browser notifications')}
           title={active ? t('浏览器通知已开启（点击设置）', 'Notifications enabled (click to configure)') : t('开启浏览器消息通知', 'Enable browser notifications')}
           className={cn(
-            'relative shrink-0 rounded-full',
-            rail && 'size-9 border border-transparent text-muted-foreground hover:bg-muted hover:text-foreground',
-            rail && active && 'border-border bg-muted text-foreground',
+            'relative shrink-0',
+            rail
+              ? 'size-10 rounded-[12px] border border-transparent text-muted-foreground hover:bg-muted hover:text-foreground'
+              : 'rounded-full',
+            rail && active && 'text-foreground',
           )}
         >
-          {active ? <CfBellAlert className="size-[17px]" /> : permission === 'denied' ? <CfBellOff className="size-[17px]" /> : <CfBell className="size-[17px]" />}
+          {active ? <CfBellAlert className={rail ? 'size-[19px]' : 'size-[17px]'} /> : permission === 'denied' ? <CfBellOff className={rail ? 'size-[19px]' : 'size-[17px]'} /> : <CfBell className={rail ? 'size-[19px]' : 'size-[17px]'} />}
           {active && (
             <span
               aria-hidden="true"

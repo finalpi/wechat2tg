@@ -3,18 +3,45 @@ import {Message, MessageContent} from '@/components/ui/message'
 import {Bubble, BubbleContent} from '@/components/ui/bubble'
 import {cn} from '@/lib/utils'
 
-/** True ONCE Campfire message card:
- *  - Left (received) / Right (sent) ping-pong layout with circular avatar on first burst item
- *  - Flat, borderless warm-stone block (#F3F2EE) with zero drop shadows
- *  - Official account publications share the exact same compact flat block without nested card borders
- *  - Author + timestamp tucked cleanly inside the top of the first block; compact timestamp inside follow-ups
- *  - Hover actions float right outside the block with zero layout shift */
+/** Seamless Telegram/iMessage curved corner tail that inherits bubble fill, hover tint, and hairline border. */
+function BubbleTail({outgoing}: {outgoing: boolean}) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 11 16"
+      fill="none"
+      className={cn(
+        'wx-bubble-tail pointer-events-none absolute -bottom-[1px] h-[16px] w-[11px]',
+        outgoing ? '-right-[8px] -scale-x-100' : '-left-[8px]',
+      )}
+    >
+      <path
+        className="wx-bubble-tail-fill"
+        d="M 7.5 0 L 11 0 L 11 15.5 L 1.6 15.5 C 0.8 15.5 0.6 14.8 1.2 14.3 C 4.6 12.1 7.5 8.1 7.5 2.5 Z"
+      />
+      <path
+        className="wx-bubble-tail-stroke"
+        d="M 7.5 0 L 7.5 2.5 C 7.5 8.1 4.6 12.1 1.2 14.3 C 0.6 14.8 0.8 15.5 1.6 15.5 L 11 15.5"
+        strokeWidth="1"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+/** Campfire flat neutral message block with Telegram-style bottom-right timestamps:
+ *  - Text bubbles: timestamp flows inline at bottom-right of the last line (zero wasted top line)
+ *  - Frameless media (images/videos/stickers): dark translucent pill tucked in bottom-right corner
+ *  - Other bubbles (files/voice/cards): compact right-aligned footer timestamp
+ *  - Group incoming first message keeps sender name cleanly at the top */
 export const ChatMessageCard = memo(function ChatMessageCard({
   author,
   avatar,
   outgoing,
   publication,
   frameless = false,
+  inlineTimestamp = false,
   showAuthor = true,
   first = true,
   last = true,
@@ -30,6 +57,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   outgoing: boolean
   publication: boolean
   frameless?: boolean
+  inlineTimestamp?: boolean
   showAuthor?: boolean
   first?: boolean
   last?: boolean
@@ -40,25 +68,16 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   aside?: ReactNode
   footer?: ReactNode
 }) {
-  const inlineMeta = !publication && (Boolean(timestamp) || (first && showAuthor)) && (
-    <div
+  const authorLabel = !publication && first && showAuthor && (
+    <span
       className={cn(
-        'flex items-baseline gap-1.5 text-[11px] leading-4 select-none',
-        outgoing ? 'flex-row-reverse justify-start' : 'justify-start',
-        frameless && 'px-0.5 pb-1',
+        'truncate text-[12px] font-semibold leading-4 text-primary select-none',
+        frameless && 'px-0.5 pb-0.5',
       )}
+      title={author}
     >
-      {first && showAuthor && (
-        <span className="truncate text-[12px] font-semibold text-foreground" title={author}>
-          {author}
-        </span>
-      )}
-      {timestamp && (
-        <span className="shrink-0 tabular-nums text-muted-foreground">
-          {timestamp}
-        </span>
-      )}
-    </div>
+      {author}
+    </span>
   )
 
   return (
@@ -101,20 +120,40 @@ export const ChatMessageCard = memo(function ChatMessageCard({
           </div>
         ) : (
           <div className={cn('flex w-full min-w-0 flex-col gap-1', outgoing ? 'items-end' : 'items-start')}>
-            {frameless && inlineMeta}
+            {frameless && authorLabel}
             <div className={cn('flex max-w-full items-center gap-1.5', outgoing ? 'flex-row-reverse' : 'flex-row')}>
-              <div className="min-w-0 max-w-[min(78vw,46ch)]">
+              <div className="min-w-0 max-w-[min(78vw,56ch)]">
                 <Bubble
                   variant={frameless ? 'frameless' : outgoing ? 'sent' : 'received'}
                   layout="chat"
                   align={outgoing ? 'end' : 'start'}
                 >
-                  <BubbleContent layout={frameless ? 'frameless' : 'conversation'} data-message-card>
+                  <BubbleContent
+                    layout={frameless ? 'frameless' : 'conversation'}
+                    data-message-card
+                    className="relative"
+                  >
                     <div data-slot="message-body" className="flex min-w-0 flex-col gap-1">
-                      {!frameless && inlineMeta}
+                      {!frameless && authorLabel}
                       {!frameless && quote}
                       {children}
+                      {!frameless && !inlineTimestamp && timestamp && (
+                        <span className={cn('self-end text-[11px] leading-none tabular-nums select-none', outgoing ? 'text-[color:var(--cf-bubble-out-meta)]' : 'text-[color:var(--cf-bubble-in-meta)]')}>
+                          {timestamp}
+                        </span>
+                      )}
                     </div>
+                    {!frameless && inlineTimestamp && timestamp && (
+                      <span className={cn('pointer-events-none absolute right-3 bottom-[8px] text-[11px] leading-none tabular-nums select-none', outgoing ? 'text-[color:var(--cf-bubble-out-meta)]' : 'text-[color:var(--cf-bubble-in-meta)]')}>
+                        {timestamp}
+                      </span>
+                    )}
+                    {!frameless && last && <BubbleTail outgoing={outgoing} />}
+                    {frameless && timestamp && (
+                      <span className="pointer-events-none absolute right-2 bottom-2 z-10 rounded-full bg-black/55 px-1.5 py-0.5 text-[10.5px] leading-none font-medium tabular-nums text-white/95 backdrop-blur-[2px] select-none">
+                        {timestamp}
+                      </span>
+                    )}
                   </BubbleContent>
                 </Bubble>
               </div>

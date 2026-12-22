@@ -220,7 +220,7 @@ export function CreateGroupDialog({
         <Button
           variant="ghost"
           size="icon"
-          className="size-8 shrink-0 rounded-xl bg-muted/80 text-muted-foreground hover:bg-accent hover:text-foreground"
+          className="size-8 shrink-0 rounded-full bg-transparent text-muted-foreground hover:bg-transparent hover:text-foreground"
           aria-label={t('发起群聊', 'New group chat')}
           title={t('发起群聊', 'New group chat')}
           disabled={!online || Boolean(demo)}

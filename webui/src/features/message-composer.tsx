@@ -3,7 +3,6 @@ import {createRequestId} from '@/lib/request-id'
 import {AtSign, Maximize2, Minimize2, Smile, Terminal} from 'lucide-react'
 import {
   CfAiSparkle as Sparkles,
-  CfArrowUp as ArrowUp,
   CfAttachment as Paperclip,
   CfCheck as CheckCircle2,
   CfRemove as X,
@@ -920,9 +919,6 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     if (hasFiles || quote || attempt.current) return null
     return parseSlashCommand(body)
   }, [body, hasFiles, quote])
-  const canSend = parsedDraftSlash
-    ? !(busy || Boolean(draft.inFlight) || (parsedDraftSlash.spec.requiresOnline && !online))
-    : !(busy || Boolean(draft.inFlight) || !online || (!pending && !body.trim() && !hasFiles))
 
   return <div ref={composer} className="relative shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1.5 md:px-5 md:pb-4">
     <MomentsDialog
@@ -1108,7 +1104,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
       <input ref={input} type="file" multiple className="hidden" aria-label={t('选择附件', 'Choose attachments')} onChange={e => {if (e.target.files?.length) addFiles(e.target.files); e.target.value = ''}} />
 
       {halfScreen ? (
-        <div className="flex h-[46dvh] min-h-[240px] max-h-[520px] w-full flex-col overflow-hidden rounded-[20px] border border-foreground/20 bg-background transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
+        <div className="flex h-[46dvh] min-h-[240px] max-h-[520px] w-full flex-col overflow-hidden rounded-[20px] border border-foreground/20 bg-card transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
           <div className="flex min-h-0 flex-1 flex-col">
             <MessageEditor ref={textarea} value={body} disabled={pending || !online || (busy && hasFiles)} group={contact.kind === 'group'} expanded={showMembers} fullHeight
               controls={showMembers ? listId : undefined} activeDescendant={showMembers && memberOptions[activeMember] ? `${listId}-${activeMember}` : undefined}
@@ -1208,6 +1204,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               </Button>
             </div>
             <div className="flex items-center gap-0.5">
+              {busy && <Spinner className="mx-1.5 size-3.5 text-muted-foreground" />}
               <Button
                 type="button"
                 variant="ghost"
@@ -1219,25 +1216,12 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               >
                 <Minimize2 className="size-[16px]" />
               </Button>
-              <button
-                type="button"
-                className="ml-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-all duration-150 hover:opacity-85 active:scale-95 disabled:opacity-25"
-                aria-label={parsedDraftSlash ? t('执行 {cmd}', 'Run {cmd}', {cmd: parsedDraftSlash.rawName}) : pending ? t('重试请求', 'Retry send') : t('发送', 'Send')}
-                disabled={!canSend}
-                onClick={submit}
-              >
-                {busy ? <Spinner className="size-3.5" /> : parsedDraftSlash ? (
-                  parsedDraftSlash.spec.name === 'ai' ? <Sparkles className="size-4" /> : <Terminal className="size-4" />
-                ) : (
-                  <ArrowUp className="size-4 stroke-[2.5]" />
-                )}
-              </button>
             </div>
           </div>
         </div>
       ) : (
         <div className="flex items-end">
-          <div className="flex min-h-[44px] min-w-0 flex-1 items-center gap-1 rounded-[22px] border border-foreground/20 bg-background py-1 pl-1.5 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
+          <div className="flex min-h-[44px] min-w-0 flex-1 items-center gap-1 rounded-[22px] border border-foreground/20 bg-card py-1 pl-1.5 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
             <Button
               variant="ghost"
               size="icon"
@@ -1309,7 +1293,8 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
                 }} />
             </div>
 
-            <div className="flex shrink-0 items-center gap-0.5 self-end">
+            <div className="flex shrink-0 items-center gap-0.5 self-end pr-0.5">
+              {busy && <Spinner className="mx-1.5 size-3.5 text-muted-foreground" />}
               <Button variant="ghost" size="icon" className="size-8 rounded-full text-foreground/80 hover:bg-muted hover:text-foreground" aria-label={t('附件', 'Attach files')} title={t('发送文件或图片（支持拖拽/多选）', 'Attach files or images (drag & drop / multi-select)')} disabled={locked || !online || Boolean(quote) || all || selected.length > 0 || inlineMentions.length > 0} onClick={() => input.current?.click()}>
                 <Paperclip className="size-[17px]" />
               </Button>
@@ -1335,19 +1320,6 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               >
                 <Maximize2 className="size-[16px]" />
               </Button>
-              <button
-                type="button"
-                className="ml-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] transition-all duration-150 hover:opacity-85 active:scale-95 disabled:opacity-25"
-                aria-label={parsedDraftSlash ? t('执行 {cmd}', 'Run {cmd}', {cmd: parsedDraftSlash.rawName}) : pending ? t('重试请求', 'Retry send') : t('发送', 'Send')}
-                disabled={!canSend}
-                onClick={submit}
-              >
-                {busy ? <Spinner className="size-3.5" /> : parsedDraftSlash ? (
-                  parsedDraftSlash.spec.name === 'ai' ? <Sparkles className="size-4" /> : <Terminal className="size-4" />
-                ) : (
-                  <ArrowUp className="size-4 stroke-[2.5]" />
-                )}
-              </button>
             </div>
           </div>
         </div>

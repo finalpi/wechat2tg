@@ -3,8 +3,8 @@ import {cva, type VariantProps} from 'class-variance-authority'
 import {Slot} from '@radix-ui/react-slot'
 import {cn} from '@/lib/utils'
 
-// True ONCE Campfire flat warm-stone message blocks:
-// Borderless, zero drop shadow, crisp rounded-[12px], utilitarian warmth & legibility.
+// Sculptural Telegram-meets-Campfire message bubbles:
+// Fluid 18px organic radii, seamless grouped connectors, graceful bottom tail, semantic surface/accent tokens.
 const bubbleVariants = cva(
   'group/bubble relative flex min-w-0 flex-col gap-1',
   {
@@ -14,9 +14,9 @@ const bubbleVariants = cva(
         card: 'w-full max-w-full',
       },
       variant: {
-        default: '[&>[data-slot=bubble-content]]:rounded-[12px] [&>[data-slot=bubble-content]]:bg-primary [&>[data-slot=bubble-content]]:px-3 [&>[data-slot=bubble-content]]:py-2 [&>[data-slot=bubble-content]]:text-primary-foreground',
-        sent: '[&>[data-slot=bubble-content]]:rounded-[12px] [&>[data-slot=bubble-content]]:bg-[var(--cf-message-bg)] [&>[data-slot=bubble-content]]:px-3 [&>[data-slot=bubble-content]]:py-2 [&>[data-slot=bubble-content]]:text-foreground hover:[&>[data-slot=bubble-content]]:bg-[var(--cf-message-bg-hover)]',
-        received: '[&>[data-slot=bubble-content]]:rounded-[12px] [&>[data-slot=bubble-content]]:bg-[var(--cf-message-bg)] [&>[data-slot=bubble-content]]:px-3 [&>[data-slot=bubble-content]]:py-2 [&>[data-slot=bubble-content]]:text-foreground hover:[&>[data-slot=bubble-content]]:bg-[var(--cf-message-bg-hover)]',
+        default: '[&>[data-slot=bubble-content]]:rounded-[18px] [&>[data-slot=bubble-content]]:bg-primary [&>[data-slot=bubble-content]]:px-3.5 [&>[data-slot=bubble-content]]:py-[7px] [&>[data-slot=bubble-content]]:text-primary-foreground',
+        sent: '[&>[data-slot=bubble-content]]:rounded-[18px] [&>[data-slot=bubble-content]]:border [&>[data-slot=bubble-content]]:border-[var(--cf-bubble-out-border)] [&>[data-slot=bubble-content]]:bg-[var(--cf-bubble-out-bg)] [&>[data-slot=bubble-content]]:px-3.5 [&>[data-slot=bubble-content]]:py-[7px] [&>[data-slot=bubble-content]]:text-[color:var(--cf-bubble-out-fg)] hover:[&>[data-slot=bubble-content]]:bg-[var(--cf-bubble-out-bg-hover)]',
+        received: '[&>[data-slot=bubble-content]]:rounded-[18px] [&>[data-slot=bubble-content]]:border [&>[data-slot=bubble-content]]:border-[var(--cf-bubble-in-border)] [&>[data-slot=bubble-content]]:bg-[var(--cf-bubble-in-bg)] [&>[data-slot=bubble-content]]:px-3.5 [&>[data-slot=bubble-content]]:py-[7px] [&>[data-slot=bubble-content]]:text-[color:var(--cf-bubble-in-fg)] hover:[&>[data-slot=bubble-content]]:bg-[var(--cf-bubble-in-bg-hover)]',
         frameless: '[&>[data-slot=bubble-content]]:border-none [&>[data-slot=bubble-content]]:bg-transparent [&>[data-slot=bubble-content]]:p-0 [&>[data-slot=bubble-content]]:shadow-none [&>[data-slot=bubble-content]]:ring-0',
         secondary: '[&>[data-slot=bubble-content]]:rounded-[12px] [&>[data-slot=bubble-content]]:bg-secondary [&>[data-slot=bubble-content]]:text-secondary-foreground',
         muted: '[&>[data-slot=bubble-content]]:rounded-[12px] [&>[data-slot=bubble-content]]:bg-muted',
