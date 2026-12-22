@@ -1,6 +1,6 @@
 import {useEffect, useState} from 'react'
-import {ChevronRight, ChevronUp, ExternalLink, Smartphone} from 'lucide-react'
-import {CfCheck as Check, CfCopy as Copy, CfRefresh as RefreshCw} from '@/components/campfire-icons'
+import {ChevronRight, ChevronUp} from 'lucide-react'
+import {CfRefresh as RefreshCw, CfWechat} from '@/components/campfire-icons'
 import {Button} from '@/components/ui/button'
 import {Badge} from '@/components/ui/badge'
 import {Dialog, DialogTrigger, DialogContent, DialogHeader, DialogTitle, DialogDescription} from '@/components/ui/dialog'
@@ -47,13 +47,9 @@ function safeCopyUrl(button: OfficialMenuButton) {
 
 function MenuItems({
   buttons,
-  copiedKey,
-  onCopyUrl,
   onOpenH5,
 }: {
   buttons: OfficialMenuButton[]
-  copiedKey: string
-  onCopyUrl: (key: string, url: string) => void
   onOpenH5: (title: string, url: string) => void
 }) {
   const {t} = useI18n()
@@ -71,7 +67,7 @@ function MenuItems({
                 </Button>
               </CollapsibleTrigger>
               <CollapsibleContent className="pl-3 pt-1.5">
-                <MenuItems buttons={button.children || []} copiedKey={copiedKey} onCopyUrl={onCopyUrl} onOpenH5={onOpenH5} />
+                <MenuItems buttons={button.children || []} onOpenH5={onOpenH5} />
               </CollapsibleContent>
             </Collapsible>
           )
@@ -79,69 +75,48 @@ function MenuItems({
 
         const httpUrl = safeHref(button.url)
         const copyUrl = safeCopyUrl(button)
-        const isCopied = copiedKey === itemKey
         const tagPair = button.kind === 'unsupported' ? tagLabels[button.reason ?? 'unknown'] : undefined
         const tag = tagPair ? t(tagPair[0], tagPair[1]) : undefined
 
         if (httpUrl) {
           return (
-            <div key={itemKey} className="flex items-center justify-between gap-1.5 rounded-xl bg-muted/45 px-3 py-2 transition-colors hover:bg-muted/75">
-              <button
-                type="button"
-                onClick={() => onOpenH5(button.name, httpUrl)}
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left text-sm font-medium text-foreground transition-transform hover:text-primary active:scale-[0.99]"
+            <div key={itemKey} className="group/row flex items-center justify-between gap-1.5 rounded-xl bg-muted/45 px-3 py-2 transition-colors hover:bg-muted/75">
+              <a
+                href={httpUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                referrerPolicy="no-referrer"
+                className="flex min-w-0 flex-1 items-center gap-2 text-sm font-medium text-foreground outline-none hover:underline focus-visible:underline"
               >
-                <Smartphone className="size-3.5 shrink-0 text-primary" />
                 <span className="truncate">{button.name}</span>
                 {tag && <Badge variant="secondary">{tag}</Badge>}
-              </button>
-              <div className="flex shrink-0 items-center gap-1">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 rounded-lg px-2 text-xs"
-                  aria-label={t('复制 {name} 链接', 'Copy {name} link', {name: button.name})}
-                  onClick={() => onCopyUrl(itemKey, httpUrl)}
-                >
-                  {isCopied ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
-                  {isCopied ? t('已复制', 'Copied') : t('复制', 'Copy')}
-                </Button>
-                <Button variant="ghost" size="icon" asChild className="size-7 rounded-lg" title={t('浏览器打开', 'Open in browser')}>
-                  <a
-                    href={httpUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    referrerPolicy="no-referrer"
-                    aria-label={t('浏览器打开 {name}', 'Open {name} in browser', {name: button.name})}
-                  >
-                    <ExternalLink className="size-3.5 text-muted-foreground" />
-                  </a>
-                </Button>
-              </div>
+              </a>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="size-7 shrink-0 rounded-lg text-muted-foreground opacity-60 transition-opacity hover:text-foreground group-hover/row:opacity-100 focus-visible:opacity-100"
+                title={t('站内打开', 'Open in built-in viewer')}
+                aria-label={t('站内打开 {name}', 'Open {name} in built-in viewer', {name: button.name})}
+                onClick={() => onOpenH5(button.name, httpUrl)}
+              >
+                <CfWechat className="size-3.5" />
+              </Button>
             </div>
           )
         }
 
         if (copyUrl) {
           return (
-            <div key={itemKey} className="flex items-center justify-between gap-2 rounded-xl bg-muted/45 px-3 py-2">
-              <span className="flex min-w-0 items-center gap-2 text-sm font-medium">
-                <span className="truncate">{button.name}</span>
-                {tag && <Badge variant="secondary">{tag}</Badge>}
-              </span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-7 shrink-0 rounded-lg px-2 text-xs"
-                aria-label={t('复制 {name} 链接', 'Copy {name} link', {name: button.name})}
-                onClick={() => onCopyUrl(itemKey, copyUrl)}
-              >
-                {isCopied ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
-                {isCopied ? t('已复制', 'Copied') : t('复制链接', 'Copy Link')}
-              </Button>
-            </div>
+            <a
+              key={itemKey}
+              href={copyUrl}
+              title={copyUrl}
+              className="flex items-center justify-between gap-2 rounded-xl bg-muted/45 px-3 py-2.5 text-sm font-medium text-foreground transition-colors hover:bg-muted/75 hover:underline focus-visible:underline"
+            >
+              <span className="truncate">{button.name}</span>
+              {tag && <Badge variant="secondary" className="shrink-0">{tag}</Badge>}
+            </a>
           )
         }
 
@@ -171,16 +146,12 @@ export function OfficialAccountMenu({
   const [result, setResult] = useState<OfficialMenuResult | null>(null)
   const [failed, setFailed] = useState(false)
   const [reloading, setReloading] = useState(false)
-  const [copiedKey, setCopiedKey] = useState('')
-  const [toastText, setToastText] = useState('')
   const [openGroupKey, setOpenGroupKey] = useState('')
   const [h5Target, setH5Target] = useState<WechatH5Target | null>(null)
 
   useEffect(() => {
     setResult(null)
     setFailed(false)
-    setCopiedKey('')
-    setToastText('')
     setOpenGroupKey('')
     setH5Target(null)
     if (contact.kind === 'group') return
@@ -210,17 +181,6 @@ export function OfficialAccountMenu({
       unsubscribe()
     }
   }, [token, contact.wxId, contact.kind, events, onAuthError])
-
-  const copyUrl = (key: string, url: string) => {
-    void navigator.clipboard?.writeText(url).then(() => {
-      setCopiedKey(key)
-      setToastText(t('已复制链接：{url}', 'Link copied: {url}', {url: url.length > 44 ? `${url.slice(0, 44)}…` : url}))
-      window.setTimeout(() => {
-        setCopiedKey(prev => (prev === key ? '' : prev))
-        setToastText('')
-      }, 2200)
-    })
-  }
 
   const manualReload = async () => {
     if (reloading) return
@@ -263,7 +223,6 @@ export function OfficialAccountMenu({
 
   return (
     <nav className="wx-reading-column shrink-0 pt-1.5 pb-1" aria-label={t('公众号菜单', 'Official account menu')}>
-      {toastText && <p className="truncate px-1 pb-1 text-[11px] text-primary">{toastText}</p>}
       <div className="flex items-center gap-1.5">
         {result.menu.buttons.map((button, index) => {
           const topKey = `top-${button.name}-${index}`
@@ -272,39 +231,26 @@ export function OfficialAccountMenu({
 
           if (httpUrl) {
             return (
-              <div key={topKey} className="flex min-w-0 flex-1 items-center rounded-full border border-foreground/15 bg-background px-1">
+              <div key={topKey} className="group/pill flex min-w-0 flex-1 items-center rounded-full border border-foreground/15 bg-background px-1">
+                <a
+                  href={httpUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  referrerPolicy="no-referrer"
+                  className="flex h-8 min-w-0 flex-1 items-center justify-center rounded-full px-2 text-xs font-medium text-foreground transition-colors hover:bg-muted hover:underline"
+                >
+                  <span className="truncate">{button.name}</span>
+                </a>
                 <Button
                   type="button"
                   variant="ghost"
-                  size="sm"
-                  title={t('在微信 H5 模拟视图打开', 'Open in WeChat H5 View')}
-                  className="h-8 min-w-0 flex-1 rounded-full px-2 text-xs hover:bg-muted"
+                  size="icon"
+                  className="size-6 shrink-0 rounded-full text-muted-foreground opacity-60 transition-opacity hover:bg-muted hover:text-foreground group-hover/pill:opacity-100 focus-visible:opacity-100"
+                  title={t('站内打开', 'Open in built-in viewer')}
+                  aria-label={t('站内打开 {name}', 'Open {name} in built-in viewer', {name: button.name})}
                   onClick={() => openH5(button.name, httpUrl)}
                 >
-                  <Smartphone data-icon="inline-start" className="text-primary" />
-                  <span className="truncate">{button.name}</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="size-7 shrink-0 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
-                  aria-label={t('复制 {name} 链接', 'Copy {name} link', {name: button.name})}
-                  title={t('复制链接', 'Copy link')}
-                  onClick={() => copyUrl(topKey, httpUrl)}
-                >
-                  {copiedKey === topKey ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  asChild
-                  className="size-7 shrink-0 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
-                  title={t('浏览器打开', 'Open in browser')}
-                >
-                  <a href={httpUrl} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" aria-label={t('浏览器打开 {name}', 'Open {name} in browser', {name: button.name})}>
-                    <ExternalLink className="size-3.5" />
-                  </a>
+                  <CfWechat className="size-3.5" />
                 </Button>
               </div>
             )
@@ -312,20 +258,15 @@ export function OfficialAccountMenu({
 
           if (button.kind !== 'group') {
             if (itemCopyUrl) {
-              const isCopied = copiedKey === topKey
               return (
-                <Button
+                <a
                   key={topKey}
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  title={t('点击复制链接', 'Click to copy link')}
-                  className="h-8 min-w-0 flex-1 rounded-full border border-foreground/15 bg-background text-xs hover:bg-muted"
-                  onClick={() => copyUrl(topKey, itemCopyUrl)}
+                  href={itemCopyUrl}
+                  title={itemCopyUrl}
+                  className="flex h-8 min-w-0 flex-1 items-center justify-center rounded-full border border-foreground/15 bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted hover:underline"
                 >
                   <span className="truncate">{button.name}</span>
-                  {isCopied ? <Check data-icon="inline-end" className="size-3.5" /> : <Copy data-icon="inline-end" className="size-3.5" />}
-                </Button>
+                </a>
               )
             }
             return (
@@ -356,9 +297,8 @@ export function OfficialAccountMenu({
                   <DialogTitle>{contact.name} · {button.name}</DialogTitle>
                   <DialogDescription className="sr-only">{button.name}</DialogDescription>
                 </DialogHeader>
-                {toastText && <p className="truncate text-xs text-primary">{toastText}</p>}
                 <div className="wx-scroll max-h-[55dvh] overflow-y-auto pr-1">
-                  <MenuItems buttons={button.children || []} copiedKey={copiedKey} onCopyUrl={copyUrl} onOpenH5={openH5} />
+                  <MenuItems buttons={button.children || []} onOpenH5={openH5} />
                 </div>
               </DialogContent>
             </Dialog>

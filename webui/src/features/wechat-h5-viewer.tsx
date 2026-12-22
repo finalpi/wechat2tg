@@ -1,5 +1,6 @@
 import {useEffect, useState} from 'react'
-import {Check, Copy, ExternalLink, Maximize2, RefreshCw, Smartphone, X} from 'lucide-react'
+import {ExternalLink, Maximize2, RefreshCw, X} from 'lucide-react'
+import {CfWechat} from '@/components/campfire-icons'
 import {Badge} from '@/components/ui/badge'
 import {Button} from '@/components/ui/button'
 import {Dialog, DialogContent, DialogDescription, DialogTitle} from '@/components/ui/dialog'
@@ -27,7 +28,6 @@ export function WechatH5Dialog({
   const [session, setSession] = useState<H5ResolveResult | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [copied, setCopied] = useState(false)
   const [wideMode, setWideMode] = useState(false)
   const [reloadNonce, setReloadNonce] = useState(0)
 
@@ -61,14 +61,6 @@ export function WechatH5Dialog({
 
   const activeUrl = session?.resolvedUrl || target?.url || ''
 
-  const copyDirectUrl = () => {
-    if (!activeUrl) return
-    void navigator.clipboard?.writeText(activeUrl).then(() => {
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 2000)
-    })
-  }
-
   return (
     <Dialog open={Boolean(target)} onOpenChange={open => !open && onClose()}>
       <DialogContent
@@ -80,9 +72,21 @@ export function WechatH5Dialog({
       >
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-card px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
-            <Smartphone className="size-4 shrink-0 text-primary" />
+            <CfWechat className="size-4 shrink-0 text-primary" />
             <DialogTitle className="truncate text-sm font-semibold">
-              {target?.title || t('微信网页', 'WeChat Web Page')}
+              {activeUrl ? (
+                <a
+                  href={activeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  referrerPolicy="no-referrer"
+                  className="hover:underline"
+                >
+                  {target?.title || t('微信网页', 'WeChat Web Page')}
+                </a>
+              ) : (
+                target?.title || t('微信网页', 'WeChat Web Page')
+              )}
             </DialogTitle>
             {session && (
               <Badge variant={session.usedWechatAuth ? 'secondary' : 'outline'} className="shrink-0 text-[11px]">
@@ -114,18 +118,6 @@ export function WechatH5Dialog({
               onClick={() => setReloadNonce(n => n + 1)}
             >
               <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-7 rounded-lg px-2 text-xs"
-              title={t('复制免登直达链接', 'Copy direct link')}
-              disabled={!activeUrl}
-              onClick={copyDirectUrl}
-            >
-              {copied ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
-              {copied ? t('已复制', 'Copied') : t('复制链接', 'Copy Link')}
             </Button>
             {activeUrl && (
               <Button variant="ghost" size="icon" asChild className="size-7 rounded-lg" title={t('在新标签页打开', 'Open in new tab')}>
