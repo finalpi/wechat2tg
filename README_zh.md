@@ -60,7 +60,7 @@
 - [x] 图片消息与视频消息（支持高清封面抽帧与旋转角度识别）
 - [x] 语音消息（进程内 SILK v3 ↔ OGG/Opus 转码，点击 **微信语音转文字** 原地更新语音文字说明，不再多发冗余气泡）
 - [x] 文件消息（磁盘流式大文件收发：Telegram → 微信最高 1 GiB，微信 → Telegram 超 50 MB 自动走 Bot MTProto 并带实时进度条；超 1 MiB 出箱媒体自动落盘避免内存飙升）
-- [x] 合并转发聊天记录（Plan 3 富文本排版、多层嵌套展开、`datatype=37` 自定义表情与流式附件下载）
+- [x] 合并转发聊天记录（按发言人分段，时间与正文同行，图片原位显示，支持多层嵌套展开、`datatype=37` 自定义表情与流式附件下载）
 - [x] 视频号消息（展示封面预览卡片，按需解密并转发视频）
 - [x] 链接与公众号文章消息（支持可选 Telegraph Instant View 即时预览）
 - [x] 群聊消息与原生 `@`（微信 → Telegram 自动将 `@所有人`/`@你` 转为 Telegram `@你`；Telegram → 微信支持引用回复发 `@ 内容`、直接输入 `@昵称 内容`/`@所有人` 及 `/at` 多选面板，发送后贴 `👌` 确认）
@@ -418,7 +418,7 @@ MESSAGE_DISPLAY='#[identity]#[br]#[body]'
 
 | Crate | 职责 |
 |---|---|
-| `crates/bridge-core` | 核心领域模型（`CanonicalMessage`、`Binding`、`Contact`、`Room`）、微信 XML 解析器、Plan 3 富文本与兼容 HTML 渲染、行内自定义表情映射 |
+| `crates/bridge-core` | 核心领域模型（`CanonicalMessage`、`Binding`、`Contact`、`Room`）、微信 XML 解析器、富文本与兼容 HTML 渲染、行内自定义表情映射 |
 | `crates/bridge-storage` | **SQLite（WAL）** 与 **PostgreSQL** 双后端存储（`sqlx`）、`v6` 自动交接/导入、持久化出箱队列、MTProto 会话存储 |
 | `crates/wechat-pad` | 直连 `wx2tg-server` HTTP 客户端与 Axum 回调服务、登录与设备指纹持久化、媒体收发、群/好友/朋友圈/语音转文字接口 |
 | `crates/telegram` | 精简 Bot API 10.1+ 客户端、长轮询、富媒体卡片、原位剧透撤回编辑、话题群操作、分会话限速 |

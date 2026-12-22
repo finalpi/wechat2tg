@@ -60,7 +60,7 @@ If you cannot sign in, please submit a [WeChat login compatibility report](https
 - [x] Image messages & Video messages (HD cover extraction & rotation metadata support)
 - [x] Voice messages (in-process SILK v3 ↔ OGG/Opus transcoding + one-tap native **Voice-to-Text** button updating the caption in-place)
 - [x] File messages (disk-streamed large transfers: up to 1 GiB Telegram → WeChat; >50 MB WeChat → Telegram via Bot MTProto with real-time progress bar; >1 MiB outbox media spooled to disk)
-- [x] Merged chat histories (Plan 3 rich HTML rendering, nested history expansion, custom `datatype=37` stickers, and streaming attachment downloads with progress)
+- [x] Merged chat histories (messages grouped by sender with inline timestamps and photos, nested history expansion, custom `datatype=37` stickers, and streaming attachment downloads with progress)
 - [x] WeChat Channels videos (cover preview card with on-demand video decryption & forwarding)
 - [x] Link & Official Account article messages (with optional Telegraph Instant View preview)
 - [x] Group chat messages & native `@mentions` (`@everyone` / `@you` mapped to Telegram `@you`; Telegram → WeChat supports reply `@ text`, inline `@nickname text` / `@all` with disambiguation picker, and `/at` multi-select picker, confirmed with `👌`)
@@ -418,7 +418,7 @@ Starting with `wx2tg-server:v6.0.41`, you can switch built-in protocol presets w
 
 | Crate | Responsibility |
 |---|---|
-| `crates/bridge-core` | Domain models (`CanonicalMessage`, `Binding`, `Contact`, `Room`), WeChat XML parsers, Plan 3 Rich HTML & compatibility HTML renderer, inline WeChat emoji mapping |
+| `crates/bridge-core` | Domain models (`CanonicalMessage`, `Binding`, `Contact`, `Room`), WeChat XML parsers, Rich HTML & compatibility HTML renderer, inline WeChat emoji mapping |
 | `crates/bridge-storage` | Dual-backend `BridgeStore` for **SQLite (WAL)** and **PostgreSQL** (`sqlx`), `v6` auto-handoff/import, durable outbox queue, MTProto sessions |
 | `crates/wechat-pad` | Direct `wx2tg-server` HTTP client + Axum callback receiver, login & device fingerprint preservation, media upload/download, group/friend/Moments/voice-transcript APIs |
 | `crates/telegram` | Lean Bot API 10.1+ client, long-polling, rich messages, inline spoiler recall edits, Forum Topics, per-chat pacing |

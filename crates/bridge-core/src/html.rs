@@ -1,5 +1,5 @@
-use crate::model::ChatRecord;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::model::{ChatRecord, RecordEntry};
+use std::collections::{BTreeSet, HashSet};
 
 const COLLAPSE_ROW_THRESHOLD: usize = 12;
 const COLLAPSE_CHAR_THRESHOLD: usize = 1500;
@@ -348,14 +348,12 @@ pub struct RenderedRecord {
 }
 
 struct RecordHeader {
-    rich_title: String,
-    compat_title: String,
-    meta: String,
+    title: String,
+    date: String,
     multi_days: bool,
-    speaker_index: HashMap<String, usize>,
 }
 
-fn build_record_header(record: &ChatRecord, hide_participants: bool) -> RecordHeader {
+fn build_record_header(record: &ChatRecord) -> RecordHeader {
     let en = crate::is_default_language_en();
     let raw_title = record.title.as_deref().unwrap_or("").trim();
     let escaped_raw = escape_html(raw_title);
@@ -365,9 +363,6 @@ fn build_record_header(record: &ChatRecord, hide_participants: bool) -> RecordHe
     } else {
         crate::i18n_text(en, "聊天记录", "Chat History").to_string()
     };
-    let rich_title = title.clone();
-    let compat_title = title;
-
     let days: Vec<String> = record
         .entries
         .iter()
@@ -394,15 +389,57 @@ fn build_record_header(record: &ChatRecord, hide_participants: bool) -> RecordHe
         String::new()
     };
 
-    let mut speaker_index: HashMap<String, usize> = HashMap::new();
+    RecordHeader {
+        title,
+        date: title_date,
+        multi_days,
+    }
+}
+
+/// Only the outer message knows who forwarded it. Nested records have no forwarder.
+fn record_summary(header: &RecordHeader, count: usize, prefix: Option<&str>, en: bool) -> String {
+    let quantity = if en {
+        if count == 1 {
+            "1 message".into()
+        } else {
+            format!("{count} messages")
+        }
+    } else {
+        format!("{count} 条")
+    };
+    let mut line = match prefix {
+        Some(name) if matches!(header.title.as_str(), "聊天记录" | "Chat History") => {
+            if en {
+                format!("{name} forwarded {quantity}")
+            } else {
+                format!("{name} 转发了 {quantity}聊天记录")
+            }
+        }
+        Some(name) => {
+            let verb = crate::i18n_text(en, "转发了", "forwarded");
+            format!("{name} {verb} <b>{}</b> · {quantity}", header.title)
+        }
+        None => format!("<b>{}</b> · {quantity}", header.title),
+    };
+    if !header.date.is_empty() {
+        line.push_str(" · ");
+        line.push_str(&header.date);
+    }
+    line
+}
+
+/// Preserve the original metadata layout for custom MESSAGE_DISPLAY templates.
+fn custom_record_meta(record: &ChatRecord, date: &str, hide_participants: bool) -> String {
+    let en = crate::is_default_language_en();
+    let mut seen = HashSet::new();
     let mut speaker_names: Vec<String> = Vec::new();
     for entry in &record.entries {
-        if !entry.sender_key.is_empty() && !speaker_index.contains_key(&entry.sender_key) {
-            let idx = speaker_index.len();
-            speaker_index.insert(entry.sender_key.clone(), idx);
-            if !hide_participants && !entry.sender_name.is_empty() {
-                speaker_names.push(escape_html(&entry.sender_name));
-            }
+        if !hide_participants
+            && !entry.sender_key.is_empty()
+            && seen.insert(&entry.sender_key)
+            && !entry.sender_name.is_empty()
+        {
+            speaker_names.push(escape_html(&entry.sender_name));
         }
     }
 
@@ -428,8 +465,8 @@ fn build_record_header(record: &ChatRecord, hide_participants: bool) -> RecordHe
     };
 
     let mut meta_parts = Vec::new();
-    if !title_date.is_empty() {
-        meta_parts.push(title_date);
+    if !date.is_empty() {
+        meta_parts.push(date.to_string());
     }
     meta_parts.push(if en {
         if record.entries.len() == 1 {
@@ -444,12 +481,31 @@ fn build_record_header(record: &ChatRecord, hide_participants: bool) -> RecordHe
         meta_parts.push(participants);
     }
 
-    RecordHeader {
-        rich_title,
-        compat_title,
-        meta: meta_parts.join(" · "),
-        multi_days,
-        speaker_index,
+    meta_parts.join(" · ")
+}
+
+fn continues_record_turn(entry: &RecordEntry, previous: Option<&RecordEntry>) -> bool {
+    previous.is_some_and(|prev| {
+        !entry.sender_key.is_empty()
+            && entry.sender_key == prev.sender_key
+            && entry.sender_name == prev.sender_name
+            && entry.day == prev.day
+    })
+}
+
+fn record_time(entry: &RecordEntry) -> String {
+    if entry.time.is_empty() {
+        String::new()
+    } else {
+        format_record_time_html(entry.unix_ts, &entry.time, "t")
+    }
+}
+
+fn timed_record_line(time: &str, body: &str) -> String {
+    if time.is_empty() {
+        body.to_string()
+    } else {
+        format!("{time}  {body}")
     }
 }
 
@@ -497,9 +553,7 @@ pub fn try_render_record_rich_html_with_display(
     (html.len() <= MAX_RICH_CHARS).then_some(html)
 }
 
-/// Renders a forwarded WeChat chat record into official Telegram Bot API 10.1+ Rich HTML
-/// using Plan 3 (细线分栏风): `<h4>` title, `<footer>` metadata, `<hr/>` speaker dividers,
-/// `<tg-time>` timestamps, `<tg-collage>` for consecutive inline photos, and `<details>` collapse.
+/// Render consecutive messages from each speaker as one paragraph, keeping photos inline.
 pub fn render_record_rich_html(
     record: &ChatRecord,
     embedded_image_ids: &HashSet<String>,
@@ -535,25 +589,26 @@ fn render_record_rich_html_inner(
         .filter(|t| !t.is_empty() && t.contains("#[body]"));
     let body_only = display_tpl == Some("#[body]");
     let standard = display_tpl.is_none() || display_tpl == Some("#[identity]#[br]#[body]");
-    let header = build_record_header(record, body_only);
+    let header = build_record_header(record);
+    let prefix = forwarder_prefix.map(str::trim).filter(|s| !s.is_empty());
+    let en = crate::is_default_language_en();
     let mut blocks: Vec<String> = Vec::new();
-    if let Some(prefix) = forwarder_prefix
-        && !prefix.trim().is_empty()
-    {
-        blocks.push(format!("<p>{}</p>", prefix.trim()));
-    }
-    blocks.push(format!("<h4>{}</h4>", header.rich_title));
-    if !header.meta.is_empty() {
-        blocks.push(format!("<footer>{}</footer>", header.meta));
+    if standard {
+        let summary = record_summary(&header, record.entries.len(), prefix, en);
+        blocks.push(format!("<p>{summary}</p>"));
+    } else {
+        if let Some(prefix) = prefix {
+            blocks.push(format!("<p>{prefix}</p>"));
+        }
+        blocks.push(format!("<h4>{}</h4>", header.title));
+        let meta = custom_record_meta(record, &header.date, body_only);
+        blocks.push(format!("<footer>{meta}</footer>"));
     }
     blocks.push("<hr/>".to_string());
 
     let mut body_blocks: Vec<String> = Vec::new();
     let mut current_day = String::new();
-    let mut prev_day = String::new();
-    let mut prev_time = String::new();
-    let mut prev_speaker_key = String::new();
-    let mut prev_speaker_name = String::new();
+    let mut previous: Option<&RecordEntry> = None;
 
     let mut pending_lines: Vec<String> = Vec::new();
     let mut pending_photos: Vec<String> = Vec::new();
@@ -585,8 +640,6 @@ fn render_record_rich_html_inner(
         }
     };
 
-    let _multi_speaker = header.speaker_index.len() > 1;
-
     const MAX_RICH_ROWS: usize = 150;
     const MAX_RICH_CHARS: usize = 30_000;
     let mut rendered_chars = 0usize;
@@ -598,18 +651,13 @@ fn render_record_rich_html_inner(
             break;
         }
         rendered_chars += entry.body_html.len() + entry.sender_name.len() + 32;
-        let same_day = !entry.day.is_empty() && idx > 0 && entry.day == prev_day;
-        let same_turn = standard
-            && !entry.sender_key.is_empty()
-            && same_day
-            && entry.sender_key == prev_speaker_key
-            && entry.sender_name == prev_speaker_name;
         let turn_break = if body_only {
-            !same_day || idx == 0
+            entry.day.is_empty() || previous.is_none_or(|prev| entry.day != prev.day)
         } else {
-            !same_turn
+            !standard || !continues_record_turn(entry, previous)
         };
-        let time_changed = !entry.time.is_empty() && (turn_break || entry.time != prev_time);
+        let time_changed = !entry.time.is_empty()
+            && (turn_break || previous.is_none_or(|prev| entry.time != prev.time));
 
         if header.multi_days && !entry.day.is_empty() && entry.day != current_day {
             flush_lines(&mut pending_lines, &mut body_blocks);
@@ -623,9 +671,13 @@ fn render_record_rich_html_inner(
         } else if turn_break {
             flush_lines(&mut pending_lines, &mut body_blocks);
             flush_photos(&mut pending_photos, &mut body_blocks);
-            push_divider(&mut body_blocks);
+            if !standard {
+                push_divider(&mut body_blocks);
+            }
         } else if time_changed {
-            flush_lines(&mut pending_lines, &mut body_blocks);
+            if !standard {
+                flush_lines(&mut pending_lines, &mut body_blocks);
+            }
             flush_photos(&mut pending_photos, &mut body_blocks);
         }
 
@@ -636,28 +688,31 @@ fn render_record_rich_html_inner(
         let body_clean = strip_blockquote_tags(&entry.body_html).replace('\n', "<br>");
 
         if standard {
-            if turn_break && !entry.sender_name.is_empty() {
-                let name_html = format!("<b>{}</b>", escape_html(&entry.sender_name));
-                if !entry.time.is_empty() {
-                    pending_lines.push(format!(
-                        "{name_html}  {}",
-                        format_record_time_html(entry.unix_ts, &entry.time, "t")
-                    ));
-                } else {
-                    pending_lines.push(name_html);
-                }
-            } else if time_changed && !entry.time.is_empty() {
-                pending_lines.push(format_record_time_html(entry.unix_ts, &entry.time, "t"));
-            }
-
+            let time = record_time(entry);
+            let name = (turn_break && !entry.sender_name.is_empty())
+                .then(|| format!("<b>{}</b>", escape_html(&entry.sender_name)));
             if let Some(img_id) = embedded_img
                 && entry.is_image_only
             {
+                // A photo has no text line of its own. Keep its time next to the name
+                // or share the preceding line's timestamp for same-minute photos.
+                if let Some(name) = name {
+                    pending_lines.push(if time.is_empty() {
+                        name
+                    } else {
+                        format!("{name}  {time}")
+                    });
+                } else if time_changed {
+                    pending_lines.push(time);
+                }
                 flush_lines(&mut pending_lines, &mut body_blocks);
                 pending_photos.push(img_id.clone());
             } else {
                 flush_photos(&mut pending_photos, &mut body_blocks);
-                pending_lines.push(body_clean);
+                if let Some(name) = name {
+                    pending_lines.push(name);
+                }
+                pending_lines.push(timed_record_line(&time, &body_clean));
                 if let Some(img_id) = embedded_img {
                     flush_lines(&mut pending_lines, &mut body_blocks);
                     pending_photos.push(img_id.clone());
@@ -727,15 +782,11 @@ fn render_record_rich_html_inner(
             }
         }
 
-        prev_day = entry.day.clone();
-        prev_time = entry.time.clone();
-        prev_speaker_key = entry.sender_key.clone();
-        prev_speaker_name = entry.sender_name.clone();
+        previous = Some(entry);
     }
 
     flush_lines(&mut pending_lines, &mut body_blocks);
     flush_photos(&mut pending_photos, &mut body_blocks);
-    let en = crate::is_default_language_en();
     if truncated_rest > 0 {
         body_blocks.push(if en {
             if truncated_rest == 1 {
@@ -784,38 +835,35 @@ pub fn render_record_compat_html_with_display(
         .filter(|t| !t.is_empty() && t.contains("#[body]"));
     let body_only = display_tpl == Some("#[body]");
     let standard = display_tpl.is_none() || display_tpl == Some("#[identity]#[br]#[body]");
-    let header = build_record_header(record, body_only);
+    let header = build_record_header(record);
     if record.entries.is_empty() {
-        let empty_label = crate::i18n_text(crate::is_default_language_en(), "共 0 条", "0 messages");
+        let empty_label =
+            crate::i18n_text(crate::is_default_language_en(), "共 0 条", "0 messages");
         return format!(
             "<blockquote expandable><b>{}</b>\n<i>{empty_label}</i></blockquote>",
-            header.compat_title
+            header.title
         );
     }
 
-    let mut lines: Vec<String> = vec![format!("<b>{}</b>", header.compat_title)];
-    if !header.meta.is_empty() {
-        lines.push(format!("<i>{}</i>", header.meta));
-    }
+    // The caller already applies the sender template outside this blockquote.
+    let mut lines = if standard {
+        vec![record_summary(
+            &header,
+            record.entries.len(),
+            None,
+            crate::is_default_language_en(),
+        )]
+    } else {
+        let meta = custom_record_meta(record, &header.date, body_only);
+        vec![format!("<b>{}</b>", header.title), format!("<i>{meta}</i>")]
+    };
     lines.push(String::new());
 
     let mut last_shown_day = String::new();
-    let mut prev_day = String::new();
-    let mut prev_time = String::new();
-    let mut prev_speaker_key = String::new();
-    let mut prev_speaker_name = String::new();
+    let mut previous: Option<&RecordEntry> = None;
     let mut just_inserted_day = false;
 
     for (idx, entry) in record.entries.iter().enumerate() {
-        let same_day = !entry.day.is_empty() && idx > 0 && entry.day == prev_day;
-        let same_turn = standard
-            && !entry.sender_key.is_empty()
-            && same_day
-            && entry.sender_key == prev_speaker_key
-            && entry.sender_name == prev_speaker_name;
-        let turn_break = !same_turn;
-        let time_changed = !entry.time.is_empty() && (turn_break || entry.time != prev_time);
-
         if header.multi_days && !entry.day.is_empty() && entry.day != last_shown_day {
             if idx > 0 {
                 lines.push(String::new());
@@ -828,39 +876,22 @@ pub fn render_record_compat_html_with_display(
             just_inserted_day = true;
         }
 
-        let time_pill = if !entry.time.is_empty() {
-            format_record_time_html(entry.unix_ts, &entry.time, "t")
-        } else {
-            String::new()
-        };
-
+        let time_pill = record_time(entry);
         if standard {
-            if turn_break {
+            if !continues_record_turn(entry, previous) {
                 if idx > 0 && !just_inserted_day {
                     lines.push(String::new());
                 }
-                let speaker_line = if !entry.sender_name.is_empty() {
-                    let name = format!("<b>{}</b>", escape_html(&entry.sender_name));
-                    if !time_pill.is_empty() {
-                        format!("{name}  {time_pill}")
-                    } else {
-                        name
-                    }
-                } else {
-                    time_pill
-                };
-                if !speaker_line.is_empty() {
-                    lines.push(speaker_line);
+                if !entry.sender_name.is_empty() {
+                    lines.push(format!("<b>{}</b>", escape_html(&entry.sender_name)));
                 }
-                lines.push(entry.body_html.clone());
-            } else if time_changed {
-                lines.push(time_pill);
-                lines.push(entry.body_html.clone());
-            } else {
-                lines.push(entry.body_html.clone());
             }
+            lines.push(timed_record_line(&time_pill, &entry.body_html));
         } else if body_only {
-            let show_t = !entry.time.is_empty() && (!same_day || entry.time != prev_time || idx == 0);
+            let show_t = !time_pill.is_empty()
+                && (entry.day.is_empty()
+                    || previous
+                        .is_none_or(|prev| entry.day != prev.day || entry.time != prev.time));
             if show_t {
                 lines.push(time_pill);
             }
@@ -887,10 +918,7 @@ pub fn render_record_compat_html_with_display(
         }
 
         just_inserted_day = false;
-        prev_day = entry.day.clone();
-        prev_time = entry.time.clone();
-        prev_speaker_key = entry.sender_key.clone();
-        prev_speaker_name = entry.sender_name.clone();
+        previous = Some(entry);
     }
 
     let inner = strip_blockquote_tags(&lines.join("\n"));
@@ -1061,7 +1089,6 @@ pub fn html_to_rich_html(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::RecordEntry;
 
     fn sample_entry(index: usize, sender: &str, day: &str, time: &str, body: &str) -> RecordEntry {
         RecordEntry {
@@ -1078,7 +1105,70 @@ mod tests {
     }
 
     #[test]
-    fn plan3_rich_html_renders_dividers_color_dots_collages_and_standalone_times() {
+    fn forwarded_record_groups_speakers_around_the_inline_photo() {
+        let record = crate::parse_chat_record_top_level(
+            r#"<recordinfo><title>聊天记录</title><datalist>
+                <dataitem datatype="4"><sourcename>A</sourcename><sourcetime>2026-12-22 14:03</sourcetime></dataitem>
+                <dataitem datatype="2"><sourcename>A</sourcename><sourcetime>2026-12-22 14:03</sourcetime></dataitem>
+                <dataitem datatype="1"><sourcename>B</sourcename><sourcetime>2026-12-22 14:08</sourcetime><datadesc>联网了吗？</datadesc></dataitem>
+                <dataitem datatype="1"><sourcename>A</sourcename><sourcetime>2026-12-22 14:09</sourcetime><datadesc>有信号</datadesc></dataitem>
+                <dataitem datatype="1"><sourcename>A</sourcename><sourcetime>2026-12-22 14:10</sourcetime><datadesc>我再看看</datadesc></dataitem>
+            </datalist></recordinfo>"#,
+        );
+        let sender = r#"<a href="https://wx.invalid">C &amp; D</a>"#;
+        let html = try_render_record_rich_html_with_display(
+            &record,
+            &HashSet::from(["2".to_string()]),
+            Some(sender),
+            Some("#[identity]#[br]#[body]"),
+        )
+        .unwrap();
+        assert_eq!(
+            html,
+            [
+                r#"<p><a href="https://wx.invalid">C &amp; D</a> 转发了 5 条聊天记录 · 2026/12/22</p>"#,
+                "<hr/>",
+                "<p><b>A</b><br><code>14:03</code>  [视频]</p>",
+                r#"<img src="tg://photo?id=img_2"/>"#,
+                "<p><b>B</b><br><code>14:08</code>  联网了吗？</p>",
+                "<p><b>A</b><br><code>14:09</code>  有信号<br><code>14:10</code>  我再看看</p>",
+            ]
+            .join("\n")
+        );
+        let without_media = render_record_rich_html(&record, &HashSet::new(), None);
+        assert!(without_media.contains("<code>14:03</code>  [图片]"));
+        assert!(!without_media.contains("转发了"));
+    }
+
+    #[test]
+    fn photo_first_keeps_its_sender_and_following_text_in_order() {
+        let mut photo = sample_entry(1, "甲", "2026/12/22", "09:01", "[图片]");
+        photo.image_id = Some("1".into());
+        photo.is_image_only = true;
+        let record = ChatRecord {
+            title: None,
+            entries: vec![
+                photo,
+                sample_entry(2, "甲", "2026/12/22", "09:01", "看这里"),
+                sample_entry(3, "甲", "2026/12/22", "09:02", "右上角"),
+                sample_entry(4, "乙", "2026/12/22", "", "看到了"),
+            ],
+            attachments: vec![],
+            nested_records: vec![],
+        };
+        let html = render_record_rich_html(&record, &HashSet::from(["1".into()]), None);
+        assert!(html.ends_with(concat!(
+            "<p><b>甲</b>  <code>09:01</code></p>\n",
+            "<img src=\"tg://photo?id=img_1\"/>\n",
+            "<p><code>09:01</code>  看这里<br><code>09:02</code>  右上角</p>\n",
+            "<p><b>乙</b><br>看到了</p>"
+        )));
+        assert_eq!(html.matches("<b>甲</b>").count(), 1);
+        assert!(!html.contains("[图片]"));
+    }
+
+    #[test]
+    fn rich_record_keeps_custom_title_date_breaks_and_photo_collage() {
         let mut img1 = sample_entry(3, "张三", "2026/12/01", "09:10", "[图片]");
         img1.image_id = Some("3".into());
         img1.is_image_only = true;
@@ -1102,10 +1192,16 @@ mod tests {
 
         let embedded: HashSet<String> = ["3".into(), "4".into()].into_iter().collect();
         let html = render_record_rich_html(&record, &embedded, None);
-        assert!(html.starts_with("<h4>群聊的聊天记录</h4>\n<footer>2026/12/01 ～ 2026/12/02 · 共 6 条 · 张三、李四</footer>\n<hr/>"));
-        assert!(html.contains("<p><b>张三</b>  <code>09:10</code><br>早安<br>开会吗</p>"));
+        assert!(
+            html.starts_with(
+                "<p><b>群聊的聊天记录</b> · 6 条 · 2026/12/01 ～ 2026/12/02</p>\n<hr/>"
+            )
+        );
+        assert!(html.contains(
+            "<p><b>张三</b><br><code>09:10</code>  早安<br><code>09:10</code>  开会吗</p>"
+        ));
         assert!(html.contains("<tg-collage><img src=\"tg://photo?id=img_3\"/><img src=\"tg://photo?id=img_4\"/></tg-collage>"));
-        assert!(html.contains("<hr/>\n<footer>2026/12/02</footer>\n<p><b>李四</b>  <code>09:11</code><br>开的</p>\n<p><code>09:12</code><br>10点见</p>"));
+        assert!(html.contains("<hr/>\n<footer>2026/12/02</footer>\n<p><b>李四</b><br><code>09:11</code>  开的<br><code>09:12</code>  10点见</p>"));
         assert!(!html.contains("<tg-button"));
     }
 
@@ -1121,7 +1217,7 @@ mod tests {
             nested_records: vec![],
         };
         let html = render_record_rich_html(&record, &HashSet::new(), None);
-        assert!(html.contains("<h4>聊天记录</h4>"));
+        assert!(html.starts_with("<p><b>聊天记录</b> · 14 条 · 2026/12/03</p>"));
         assert!(html.contains("<details><summary>展开全部 14 条消息</summary>"));
         assert!(!html.contains("🔵"));
     }
@@ -1141,16 +1237,69 @@ mod tests {
         let compat = render_record_compat_html(&record);
         assert!(compat.starts_with("<blockquote expandable><b>测试群</b>"));
         assert!(compat.contains(
-            "<b>A</b>  <code>09:10</code>\n第一句\n第二句\n\n<b>B</b>  <code>09:11</code>\n收到"
+            "<b>A</b>\n<code>09:10</code>  第一句\n<code>09:10</code>  第二句\n\n<b>B</b>\n<code>09:11</code>  收到"
         ));
+    }
+
+    #[test]
+    fn speaker_boundaries_preserve_identity_dates_and_native_timestamps() {
+        let mut second = sample_entry(2, "A&B", "2026/12/22", "11:10", "第二人");
+        second.sender_key = "other".into();
+        second.unix_ts = Some(1_798_000_000);
+        let mut next_day = sample_entry(3, "A&B", "2026/12/23", "", "次日");
+        next_day.sender_key = second.sender_key.clone();
+        let record = ChatRecord {
+            title: Some("项目 <一>".into()),
+            entries: vec![
+                sample_entry(1, "A&B", "2026/12/22", "11:10", "<第一人>"),
+                second,
+                next_day,
+            ],
+            attachments: vec![],
+            nested_records: vec![],
+        };
+        let rich = render_record_rich_html(&record, &HashSet::new(), Some("C"));
+        assert!(rich.starts_with("<p>C 转发了 <b>项目 &lt;一&gt;</b> · 3 条"));
+        for html in [rich, render_record_compat_html(&record)] {
+            assert_eq!(html.matches("<b>A&amp;B</b>").count(), 3);
+            assert!(
+                html.contains(r#"<tg-time unix="1798000000" format="t">11:10</tg-time>  第二人"#)
+            );
+            assert!(html.contains("&lt;第一人&gt;"));
+            assert!(!html.contains("<code></code>"));
+        }
+    }
+
+    #[test]
+    fn custom_and_body_only_record_templates_keep_their_layout() {
+        let record = ChatRecord {
+            title: None,
+            entries: vec![
+                sample_entry(1, "甲", "2026/12/22", "09:00", "你好"),
+                sample_entry(2, "乙", "2026/12/22", "09:00", "早"),
+            ],
+            attachments: vec![],
+            nested_records: vec![],
+        };
+        let rich =
+            |tpl| render_record_rich_html_with_display(&record, &HashSet::new(), None, Some(tpl));
+        let compat = |tpl| render_record_compat_html_with_display(&record, Some(tpl));
+        let custom = "#[identity]：#[body]";
+        assert!(rich(custom).contains("<footer>2026/12/22 · 共 2 条 · 甲、乙</footer>"));
+        for html in [rich(custom), compat(custom)] {
+            assert!(html.contains("<b>甲</b>：你好  <code>09:00</code>"));
+        }
+        for html in [rich("#[body]"), compat("#[body]")] {
+            assert!(!html.contains('甲') && !html.contains('乙'));
+            assert_eq!(html.matches("09:00").count(), 1);
+        }
     }
 
     #[test]
     fn quote_and_sender_link_preview_match_v6() {
         assert_eq!(
             format_quote_html("Alice", "hello &amp; world"),
-            r#"<blockquote><a href="https://wx.invalid">Alice</a>"#
-                .to_string()
+            r#"<blockquote><a href="https://wx.invalid">Alice</a>"#.to_string()
                 + "\nhello &amp; world</blockquote>"
         );
         assert_eq!(
@@ -1161,7 +1310,9 @@ mod tests {
             resolve_sender_link_preview(
                 r#"<a href="https://wx.invalid">Alice</a>\ncheck https://example.com/a?x=1&amp;y=2 now"#
             ),
-            Some(SenderLinkPreview::Url("https://example.com/a?x=1&y=2".into()))
+            Some(SenderLinkPreview::Url(
+                "https://example.com/a?x=1&y=2".into()
+            ))
         );
         assert_eq!(resolve_sender_link_preview("plain text"), None);
     }
