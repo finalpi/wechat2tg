@@ -74,6 +74,7 @@ export function ImagePreview({url, name, emoji = false, intrinsicSize, animateRe
       showCloseButton={false}
       aria-describedby={undefined}
       data-slot="image-viewer"
+      onCloseAutoFocus={event => event.preventDefault()}
       className="fixed inset-0 left-0 top-0 flex h-[100dvh] w-screen max-w-none translate-x-0 translate-y-0 items-center justify-center rounded-none border-0 bg-black/92 p-0 shadow-none sm:max-w-none"
     >
       <DialogTitle className="sr-only">{name}</DialogTitle>

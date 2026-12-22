@@ -17,6 +17,7 @@ interface MessageEditorProps {
   disabled: boolean
   group: boolean
   expanded: boolean
+  fullHeight?: boolean
   controls?: string
   activeDescendant?: string
   onChange: (value: string, start: number, end: number) => void
@@ -148,8 +149,12 @@ export const MessageEditor = forwardRef<MessageEditorHandle, MessageEditorProps>
     aria-expanded={props.group ? props.expanded : undefined} aria-controls={props.controls} aria-activedescendant={props.activeDescendant}
     contentEditable suppressContentEditableWarning data-placeholder={t('输入消息…', 'Type a message…')} data-empty={composing.current ? 'false' : String(!props.value)}
     title={t('Enter 发送 · Shift + Enter 换行', 'Enter to send · Shift + Enter for new line')} spellCheck={false}
-    className={cn('wx-scroll relative min-h-[28px] max-h-40 w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-1 py-1 text-[15px] leading-[1.45] text-foreground outline-none md:text-[14.5px]',
-      'before:pointer-events-none before:absolute before:text-muted-foreground/65 data-[empty=true]:before:content-[attr(data-placeholder)]', props.disabled && 'cursor-not-allowed opacity-50')}
+    className={cn(
+      'wx-scroll relative w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-[15px] leading-[1.45] text-foreground outline-none md:text-[14.5px]',
+      props.fullHeight ? 'h-full min-h-0 flex-1 px-3 py-2.5' : 'min-h-[28px] max-h-40 px-1 py-1',
+      'before:pointer-events-none before:absolute before:text-muted-foreground/65 data-[empty=true]:before:content-[attr(data-placeholder)]',
+      props.disabled && 'cursor-not-allowed opacity-50',
+    )}
     onBeforeInput={event => {if (props.disabled) event.preventDefault()}}
     onDrop={event => {if (props.disabled) event.preventDefault()}}
     onInput={changed}

@@ -1,8 +1,5 @@
 import {useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {Smartphone} from 'lucide-react'
-import {Button} from '@/components/ui/button'
-import {Card,CardHeader,CardTitle,CardDescription,CardContent} from '@/components/ui/card'
-import {Separator} from '@/components/ui/separator'
 import {Spinner} from '@/components/ui/spinner'
 import {messagesApi,type Article} from '@/lib/messages-api'
 import {captureScrollAnchor,compensateScrollAnchorDelta,findMessageViewport,type ScrollAnchorSnapshot} from '@/lib/scroll-anchor'
@@ -10,13 +7,13 @@ import {cn} from '@/lib/utils'
 import {useI18n} from '@/lib/i18n'
 import {WechatH5Dialog,type WechatH5Target} from './wechat-h5-viewer'
 
-function Cover({token,path,hero}:{token:string;path?:string;hero:boolean}) {
+function Cover({token,path,variant}:{token:string;path?:string;variant:'hero'|'compact'|'mini'}) {
   const host = useRef<HTMLDivElement>(null)
   const collapseAnchor = useRef<ScrollAnchorSnapshot | null>(null)
   const [visible,setVisible] = useState(false),[url,setUrl] = useState(''),[failed,setFailed] = useState(false)
   const valid = Boolean(path && /^\/api\/media\/article\/[1-9]\d*\/\d{1,2}$/.test(path))
   const markFailed = ()=>{
-    if(hero)collapseAnchor.current = captureScrollAnchor(host.current)
+    if(variant==='hero')collapseAnchor.current = captureScrollAnchor(host.current)
     setFailed(true)
   }
   useLayoutEffect(()=>{
@@ -45,50 +42,81 @@ function Cover({token,path,hero}:{token:string;path?:string;hero:boolean}) {
     return()=>{controller.abort();if(objectUrl)URL.revokeObjectURL(objectUrl)}
   },[token,path,valid,visible])
   if(!valid || failed)return null
-  return <div ref={host} data-article-cover={hero?'hero':'thumbnail'} aria-busy={!url} className={cn('flex items-center justify-center overflow-hidden bg-muted',hero?'aspect-[2.35/1] w-full':'size-20 shrink-0 rounded-lg')}>
-    {url?<img src={url} alt="" decoding="async" className="size-full object-cover" onError={markFailed} />:<Spinner />}
+  return <div
+    ref={host}
+    data-article-cover={variant==='hero'?'hero':'thumbnail'}
+    aria-busy={!url}
+    className={cn(
+      'flex shrink-0 items-center justify-center overflow-hidden bg-muted',
+      variant==='hero'
+        ? 'aspect-[2.35/1] max-h-40 w-full rounded-[8px]'
+        : variant==='compact'
+          ? 'h-[68px] w-24 rounded-[8px]'
+          : 'size-12 rounded-[6px]',
+    )}
+  >
+    {url?<img src={url} alt="" decoding="async" className="size-full object-cover" onError={markFailed} />:<Spinner className="size-3.5" />}
   </div>
 }
 function link(value?:string) {
   try {const url = new URL(value || '');return ['http:','https:'].includes(url.protocol) && !url.username && !url.password ? url.href : undefined} catch {return undefined}
 }
 
-/** WeChat-style article bundle, without invented counters or remote browser requests. */
+/** Compact, borderless Campfire-harmonious article bundle:
+ *  - Single article uses a crisp horizontal thumbnail (keeps low-res covers sharp)
+ *  - Multi-article bundles cap the lead hero cover inside the standard message width */
 export function ArticleCards({token,articles}:{token:string;articles:Article[]}) {
   const {t} = useI18n()
   const [h5Target,setH5Target] = useState<WechatH5Target | null>(null)
-  return <Card className="overflow-hidden" data-slot="article-bundle">
-    <CardContent className="p-0">
-      {articles.map((article,index)=>{
-        const href = link(article.url),Wrapper = href?'a':'div',title = article.title || article.url || t('文章', 'Article')
-        return <section key={index} data-slot="article-item">
-          {index>0 && <Separator />}
-          <Wrapper href={href} aria-label={href?article.title || article.url:undefined} target={href?'_blank':undefined} rel={href?'noopener noreferrer':undefined}
-            className={cn('outline-none transition-colors hover:bg-muted/30 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',index===0?'block':'flex items-center gap-4 p-4')}>
-            {index===0 && <Cover key={article.coverPath} token={token} path={article.coverPath} hero />}
-            <CardHeader className={cn('min-w-0 flex-1',index===0?'gap-2 p-4 pb-2.5':'gap-2 p-0')}>
-              <CardTitle variant="article" className="break-words">{title}</CardTitle>
-              {article.description && <CardDescription className="line-clamp-2 whitespace-pre-wrap">{article.description}</CardDescription>}
-            </CardHeader>
-            {index>0 && <Cover key={article.coverPath} token={token} path={article.coverPath} hero={false} />}
-          </Wrapper>
-          {href && (
-            <div className={cn('flex items-center justify-end px-3 pb-2.5',index>0 && 'pt-0')}>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-6 rounded-lg px-2 text-[11px] text-muted-foreground hover:text-primary"
-                onClick={()=>setH5Target({title,url:href})}
-              >
-                <Smartphone data-icon="inline-start" className="size-3" />
-                {t('微信模拟打开', 'Open in WeChat View')}
-              </Button>
-            </div>
+  const single = articles.length === 1
+  return <div className="flex min-w-0 flex-col" data-slot="article-bundle">
+    {articles.map((article,index)=>{
+      const href = link(article.url)
+      const Wrapper = href?'a':'div'
+      const title = article.title || article.url || t('文章', 'Article')
+      const useHero = !single && index === 0
+      return <section
+        key={index}
+        data-slot="article-item"
+        className={cn(index > 0 && 'mt-2 border-t border-border/60 pt-2')}
+      >
+        <Wrapper
+          href={href}
+          aria-label={href?article.title || article.url:undefined}
+          target={href?'_blank':undefined}
+          rel={href?'noopener noreferrer':undefined}
+          className={cn(
+            'group/art -mx-1 rounded-[8px] px-1 py-0.5 outline-none transition-colors hover:bg-foreground/[0.04] focus-visible:ring-2 focus-visible:ring-ring',
+            useHero ? 'flex flex-col gap-2' : 'flex items-start gap-3',
           )}
-        </section>
-      })}
-    </CardContent>
+        >
+          {useHero && <Cover key={article.coverPath} token={token} path={article.coverPath} variant="hero" />}
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <h4 className={cn('break-words font-semibold leading-snug text-foreground group-hover/art:underline', single || useHero ? 'text-[14px]' : 'text-[13px]')}>
+              {title}
+            </h4>
+            {article.description && (
+              <p className="line-clamp-2 whitespace-pre-wrap text-[12px] leading-relaxed text-muted-foreground">
+                {article.description}
+              </p>
+            )}
+          </div>
+          {!useHero && <Cover key={article.coverPath} token={token} path={article.coverPath} variant={single ? 'compact' : 'mini'} />}
+        </Wrapper>
+        {href && (
+          <div className="mt-1 flex items-center justify-end">
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={()=>setH5Target({title,url:href})}
+            >
+              <Smartphone className="size-3" />
+              {t('微信模拟打开', 'Open in WeChat View')}
+            </button>
+          </div>
+        )}
+      </section>
+    })}
     <WechatH5Dialog token={token} target={h5Target} onClose={()=>setH5Target(null)} />
-  </Card>
+  </div>
 }

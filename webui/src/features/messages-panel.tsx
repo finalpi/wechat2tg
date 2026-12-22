@@ -30,9 +30,10 @@ import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Spinner} from '@/components/ui/spinner'
 import {Tabs, TabsList, TabsTrigger} from '@/components/ui/tabs'
 import {Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription} from '@/components/ui/empty'
-import {MessageFooter,MessageGroup} from '@/components/ui/message'
+import {MessageGroup} from '@/components/ui/message'
 import {groupChatMessages} from '@/lib/message-groups'
 import {ChatMessageCard} from './chat-message-card'
+import {CampfireSearch} from './campfire-search'
 import {Marker, MarkerContent} from '@/components/ui/marker'
 import {MessageScrollerProvider, MessageScroller, MessageScrollerViewport, MessageScrollerContent, MessageScrollerItem, MessageScrollerButton, useMessageScroller} from '@/components/ui/message-scroller'
 import {ContactAvatar, MessageBody, MessageQuoteChip, isFramelessMessage, useRefreshAvatars} from './message-content'
@@ -585,10 +586,18 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
         {connection !== 'connected' && <ConnectionBadge state={connection} className="md:hidden" />}
       </div>
     </header>
-    <div className={cn('z-10 mx-3 mt-14 mb-1 shrink-0 items-center gap-2 rounded-full border border-border bg-background px-3 py-1 md:mx-5', showSearch || query ? 'flex' : 'hidden')}>
-      <Search className="size-4 shrink-0 text-muted-foreground" /><Input aria-label={t('搜索消息', 'Search messages')} placeholder={t('搜索此会话的消息', 'Search messages in this chat')} maxLength={100} value={query} onChange={e => setQuery(e.target.value)} className="h-7 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0" />
-      {(located || query) && <Button variant="outline" size="sm" className="h-7 rounded-full px-3 text-xs" onClick={() => {setQuery(''); setReload(value => value + 1)}}>{t('返回最新', 'Latest')}</Button>}
-    </div>
+    {showSearch && (
+      <CampfireSearch
+        token={token}
+        contact={contact}
+        onClose={() => setShowSearch(false)}
+        onSelectMessage={row => {
+          setShowSearch(false)
+          locate({id: row.id})
+        }}
+        onAuthError={onAuthError}
+      />
+    )}
     {error && <Alert variant="destructive" className="mt-14 shrink-0 rounded-none border-x-0"><AlertDescription>{error}</AlertDescription></Alert>}
     {loading ? <div className="flex flex-1 items-center justify-center"><Spinner /></div> : !rows.length ? <Placeholder title={query ? t('未找到消息', 'No messages found') : t('暂无消息', 'No messages yet')} detail={t('此处显示已保存的消息记录。', 'Saved message history appears here.')} /> : (
       <MessageScrollerProvider key={`${contact.wxId}:${query}:${reload}`} defaultScrollPosition="end" autoScroll={!located && visible}>
@@ -700,17 +709,7 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
                   author={outgoing?t('我', 'Me'):row.senderDisplayName || row.senderName || row.senderId || contact.name}
                   avatar={<ContactAvatar token={token} wxId={row.senderId || (!outgoing?contact.wxId:'')} name={outgoing?t('我', 'Me'):row.senderDisplayName || row.senderName || contact.name} available={row.senderHasAvatar || (!outgoing && contact.hasAvatar) || (contact.kind==='group' && Boolean(row.senderId))} roomId={contact.kind==='group'?contact.wxId:undefined} />}
                   quote={!publication && row.details?.replyTo ? <MessageQuoteChip quote={row.details.replyTo} onLocate={locate} /> : undefined}
-                  aside={!publication ? asideControls : undefined}
-                  footer={publication ? <MessageFooter className="w-full flex-wrap justify-end gap-x-3 gap-y-2 px-0">
-                      <time dateTime={new Date(row.timestamp * 1000).toISOString()}>{time(row.timestamp)}</time>
-                      {Boolean(row.telegramTracked) && ['failed','unknown'].includes(row.telegramStatus) && <span className="text-destructive">{labelOf(syncLabelPairs, row.telegramStatus)}</span>}
-                      <MessageActions>
-                      {Boolean(row.telegramTracked) && labelOf(syncLabelPairs, row.telegramStatus) && !['failed','unknown'].includes(row.telegramStatus) && <span>{labelOf(syncLabelPairs, row.telegramStatus)}</span>}
-                      {!revoked && <Button variant="ghost" size="icon" className="size-6" aria-label={t('问 AI', 'Ask AI')} title={t('针对这条消息问 AI', 'Ask AI about this message')} onClick={() => askAiAboutMessage(row)}><Sparkles className="size-3.5" /></Button>}
-                      {canQuote && <Button variant="ghost" size="icon" className="size-6" aria-label={t('引用回复', 'Reply')} onClick={() => setQuote(row)}><Reply /></Button>}
-                      {canSync && <Button variant="ghost" size="sm" disabled={busyIds.has(row.id)} onClick={() => action(row, 'sync')}><RefreshCw /> {t('同步 Telegram', 'Sync Telegram')}</Button>}
-                      </MessageActions>
-                    </MessageFooter> : undefined}
+                  aside={asideControls}
                 >
                   <MessageBody token={token} message={row} onLocate={locate} hideQuote={!publication} />
                 </ChatMessageCard>

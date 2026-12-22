@@ -1,14 +1,14 @@
 import {memo, type ReactNode} from 'react'
-import {Message, MessageContent, MessageHeader} from '@/components/ui/message'
+import {Message, MessageContent} from '@/components/ui/message'
 import {Bubble, BubbleContent} from '@/components/ui/bubble'
-import {Card, CardHeader, CardTitle, CardContent, CardFooter} from '@/components/ui/card'
 import {cn} from '@/lib/utils'
 
 /** True ONCE Campfire message card:
  *  - Left (received) / Right (sent) ping-pong layout with circular avatar on first burst item
  *  - Flat, borderless warm-stone block (#F3F2EE) with zero drop shadows
+ *  - Official account publications share the exact same compact flat block without nested card borders
  *  - Author + timestamp tucked cleanly inside the top of the first block; compact timestamp inside follow-ups
- *  - Hover/focus-within actions (`...`) float right outside the block with zero layout shift */
+ *  - Hover actions float right outside the block with zero layout shift */
 export const ChatMessageCard = memo(function ChatMessageCard({
   author,
   avatar,
@@ -73,20 +73,32 @@ export const ChatMessageCard = memo(function ChatMessageCard({
     >
       <MessageContent className={cn('gap-0.5', outgoing ? 'items-end' : 'items-start')}>
         {publication ? (
-          <Bubble variant="outline" layout="card" align="start">
-            <BubbleContent asChild layout="card">
-              <Card data-message-card className="rounded-[12px] border-border bg-card shadow-none">
-                <CardHeader className="flex-row items-center gap-2.5 px-4 py-3">
-                  {avatar}
-                  <MessageHeader variant="card" className="min-w-0 flex-1">
-                    <CardTitle className="truncate text-sm" title={author}>{author}</CardTitle>
-                  </MessageHeader>
-                </CardHeader>
-                <CardContent data-slot="message-body" className="px-4 pb-3 pt-0">{children}</CardContent>
-                {footer && <CardFooter className="border-t border-border/60 px-4 py-2">{footer}</CardFooter>}
-              </Card>
-            </BubbleContent>
-          </Bubble>
+          <div className="flex max-w-full items-center gap-1.5">
+            <div
+              data-message-card
+              className="flex w-full max-w-[min(86vw,25rem)] min-w-0 flex-col gap-2 rounded-[12px] bg-[var(--cf-message-bg)] px-3.5 py-2.5 text-foreground"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="shrink-0 [&_img]:size-5 [&>span]:size-5">{avatar}</span>
+                  <span className="truncate text-[12px] font-semibold text-foreground" title={author}>
+                    {author}
+                  </span>
+                </div>
+                {timestamp && (
+                  <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                    {timestamp}
+                  </span>
+                )}
+              </div>
+              <div data-slot="message-body" className="min-w-0">{children}</div>
+            </div>
+            {(aside || footer) && (
+              <div className="wx-bubble-aside flex shrink-0 items-center gap-0.5 self-center">
+                {aside ?? footer}
+              </div>
+            )}
+          </div>
         ) : (
           <div className={cn('flex w-full min-w-0 flex-col gap-1', outgoing ? 'items-end' : 'items-start')}>
             {frameless && inlineMeta}

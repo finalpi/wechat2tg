@@ -303,7 +303,7 @@
     transition: opacity 140ms ease;
   }
   [data-slot="message"]:hover .wx-hover-time,
-  [data-slot="message"]:focus-within .wx-hover-time {
+  [data-slot="message"]:has(.message-actions-content :focus-visible) .wx-hover-time {
     opacity: 0.85;
   }
 
@@ -322,7 +322,7 @@
       transform: translate3d(4px, 0, 0) scale(0.96);
     }
     [data-slot="message"]:hover .message-actions-content,
-    [data-slot="message"]:focus-within .message-actions-content {
+    [data-slot="message"]:has(.message-actions-content :focus-visible) .message-actions-content {
       opacity: 1;
       transform: translate3d(0, 0, 0) scale(1);
       pointer-events: auto;
