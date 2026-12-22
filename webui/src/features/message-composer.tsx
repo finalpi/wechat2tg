@@ -156,13 +156,17 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
   const resizeInput = () => {
     const field=textarea.current?.element
     if(!field || composing.current || textarea.current?.isComposing)return
+    if (halfScreen) {
+      field.style.height = ''
+      return
+    }
     const desktop = (window.innerWidth || 0) >= 768
-    const minHeight = desktop ? 72 : 44
+    const minHeight = 30
     field.style.height=`${minHeight}px`
-    const maximum=Math.min(desktop ? 180 : 150,Math.max(minHeight,(window.visualViewport?.height || window.innerHeight)*0.26))
-    field.style.height=`${Math.min(maximum,Math.max(minHeight,field.scrollHeight+2))}px`
+    const maximum=Math.min(desktop ? 160 : 140,Math.max(minHeight,(window.visualViewport?.height || window.innerHeight)*0.24))
+    field.style.height=`${Math.min(maximum,Math.max(minHeight,field.scrollHeight))}px`
   }
-  useLayoutEffect(resizeInput,[body])
+  useLayoutEffect(resizeInput,[body, halfScreen])
   useEffect(()=>{
     let width=0
     const observer=new ResizeObserver(entries=>{const next=entries[0]?.contentRect.width || 0;if(next!==width){width=next;resizeInput()}})
