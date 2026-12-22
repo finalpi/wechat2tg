@@ -909,6 +909,9 @@ export function MessagesPanel({
   const contactOffset = useRef(0)
   const [events] = useState(createMessageEventHub)
   const [connection, setConnection] = useState<MessageConnectionState>('connecting')
+  const connectionRef = useRef<MessageConnectionState>('connecting')
+  connectionRef.current = connection
+  const hiddenAtRef = useRef<number>(0)
   const [accountOpen, setAccountOpen] = useState(false)
   const [accountTab, setAccountTab] = useState<'wechat' | 'telegram'>('wechat')
   const openAccountDialog = useCallback((nextTab: 'wechat' | 'telegram' = 'wechat') => {
@@ -930,8 +933,20 @@ export function MessagesPanel({
   }, [expire])
 
   useEffect(()=>{
-    const resume=()=>{if(visible && document.visibilityState==='visible')events.emit({event:'ready'})}
-    const online=()=>{setNetworkOnline(navigator.onLine);if(navigator.onLine)resume()}
+    const resume=()=>{
+      if (document.visibilityState === 'hidden') {
+        hiddenAtRef.current = Date.now()
+        return
+      }
+      if (!visible || document.visibilityState !== 'visible') return
+      const hiddenMs = hiddenAtRef.current ? Date.now() - hiddenAtRef.current : 0
+      hiddenAtRef.current = 0
+      // Only trigger a silent catch-up when SSE dropped or tab was backgrounded > 60s.
+      if (connectionRef.current !== 'connected' || hiddenMs > 60_000) {
+        events.emit({event:'ready'})
+      }
+    }
+    const online=()=>{setNetworkOnline(navigator.onLine);if(navigator.onLine)events.emit({event:'ready'})}
     document.addEventListener('visibilitychange',resume)
     window.addEventListener('online',online);window.addEventListener('offline',online)
     return()=>{document.removeEventListener('visibilitychange',resume);window.removeEventListener('online',online);window.removeEventListener('offline',online)}

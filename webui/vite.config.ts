@@ -11,6 +11,7 @@ export default defineConfig({
   build: {outDir: 'dist', emptyOutDir: true, sourcemap: false},
   server: {
     port: 5173,
+    hmr: process.env.VITE_DISABLE_HMR === '1' ? false : undefined,
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:17863',
