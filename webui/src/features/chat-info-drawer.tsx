@@ -4,7 +4,7 @@ import {
   CfAdd as Plus,
   CfCheck as Check,
   CfCopy as Copy,
-  CfEveryone as Users,
+  CfContacts as Users,
   CfGlobe as Compass,
   CfLogout as LogOut,
   CfPersonAdd as UserPlus,

@@ -108,3 +108,13 @@ export const CfAiSparkle = createCampfireIcon('0 0 24 24', 'currentColor', () =>
     <path d="M19.2 15.6a.5.5 0 0 1 .94 0l.4 1.2a1.1 1.1 0 0 0 .7.7l1.2.4a.5.5 0 0 1 0 .94l-1.2.4a1.1 1.1 0 0 0-.7.7l-.4 1.2a.5.5 0 0 1-.94 0l-.4-1.2a1.1 1.1 0 0 0-.7-.7l-1.2-.4a.5.5 0 0 1 0-.94l1.2-.4a1.1 1.1 0 0 0 .7-.7l.4-1.2Z" />
   </>
 ))
+
+/** Clean Campfire-style solid two-person Contacts / Directory icon. */
+export const CfContacts = createCampfireIcon('0 0 24 24', 'currentColor', () => (
+  <>
+    <circle cx="9.2" cy="7.4" r="3.7" />
+    <path d="M2.2 19.6c0-3.35 3.13-5.85 7-5.85s7 2.5 7 5.85a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2Z" />
+    <circle cx="17.2" cy="8.9" r="2.75" />
+    <path d="M16.4 13.75c.3-.04.6-.05.9-.05 2.95 0 5.3 1.9 5.3 4.65a1.1 1.1 0 0 1-1.1 1.1h-3.65a7.3 7.3 0 0 0-1.45-5.7Z" />
+  </>
+))

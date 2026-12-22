@@ -3,7 +3,7 @@ import {Lock, Megaphone, ShieldCheck} from 'lucide-react'
 import {
   CfAdd as Plus,
   CfCheck as Check,
-  CfEveryone as Users,
+  CfContacts as Users,
   CfLogout as LogOut,
   CfMenuDots as MoreHorizontal,
   CfPersonAdd as UserPlus,

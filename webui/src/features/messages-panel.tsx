@@ -7,7 +7,7 @@ import {
   CfArrowDown as ArrowDown,
   CfArrowLeft as ArrowLeft,
   CfBrandLogo,
-  CfEveryone as Users,
+  CfContacts as Users,
   CfGlobe as Compass,
   CfLogout as LogOut,
   CfMenuDots as MoreHorizontal,
