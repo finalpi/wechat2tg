@@ -1,5 +1,5 @@
 import {Fragment, createContext, memo, useCallback, useContext, useEffect, useMemo, useState, type ReactNode} from 'react'
-import {ChevronRight, Users} from 'lucide-react'
+import {ChevronRight, UserRound, Users} from 'lucide-react'
 import {messagesApi, type ChatMessage, type Transcript} from '@/lib/messages-api'
 import {ArticleCards} from './article-cards'
 import {MediaAttachment} from './media-attachment'
@@ -263,17 +263,75 @@ export function isFramelessMessage(message: ChatMessage): boolean {
   return false
 }
 
+function parseRawContactCardXml(body?: string): {title?: string; wxId?: string; alias?: string; region?: string} | null {
+  const raw = (body || '').trim()
+  if (!raw || !(raw.startsWith('<?xml') || raw.startsWith('<msg')) || !raw.includes('bigheadimgurl=')) return null
+  const attr = (name: string) => {
+    const match = new RegExp(`\\b${name}="([^"]*)"`, 'i').exec(raw)
+    return match ? match[1].trim() : ''
+  }
+  const nickname = attr('nickname')
+  const alias = attr('alias')
+  const wxId = attr('username')
+  const region = [attr('province'), attr('city')].filter(Boolean).join(' ')
+  return {
+    title: nickname || alias || wxId || undefined,
+    wxId: wxId || undefined,
+    alias: alias || undefined,
+    region: region || undefined,
+  }
+}
+
+function ContactCardView({
+  token,
+  title,
+  wxId,
+  alias,
+  region,
+}: {
+  token: string
+  title?: string
+  wxId?: string
+  alias?: string
+  region?: string
+}) {
+  const {t} = useI18n()
+  const displayName = title || alias || wxId || t('个人名片', 'Contact Card')
+  const subtitle = [alias && alias !== displayName ? alias : '', region].filter(Boolean).join(' · ')
+  return (
+    <div className="flex min-w-[180px] max-w-[240px] flex-col gap-2">
+      <div className="flex items-center gap-2.5">
+        {wxId ? (
+          <ContactAvatar token={token} wxId={wxId} name={displayName} available className="size-10 shrink-0 rounded-full text-sm" />
+        ) : (
+          <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-foreground/[0.08] text-muted-foreground">
+            <UserRound className="size-5" />
+          </span>
+        )}
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="truncate text-[13.5px] font-medium leading-snug">{displayName}</span>
+          {subtitle && <span className="truncate text-[11.5px] opacity-70">{subtitle}</span>}
+        </div>
+      </div>
+      <div className="border-t border-foreground/10 pt-1 text-[11px] opacity-65">
+        {t('个人名片', 'Contact Card')}
+      </div>
+    </div>
+  )
+}
+
 /** True when a framed bubble ends with plain/formatted text so the timestamp can flow inline at bottom-right (Telegram style). */
 export function isInlineTimestampMessage(message: ChatMessage): boolean {
   const articles = message.details?.articles?.length ? message.details.articles : (message.details?.url || message.type === 'link' && message.details?.title ? [message.details!] : [])
   const hasRedPacket = message.type === 'red_packet'
   const hasVideoAccount = message.type === 'video_account' || message.type === 'video_channel'
+  const hasContactCard = message.type === 'contact' || message.type === 'card' || Boolean(parseRawContactCardXml(message.body))
   const hasVoice = message.type === 'voice' && !message.details?.attachmentUnavailable
   const hasMedia = ['image', 'emoji', 'video', 'audio', 'file'].includes(message.type) && !message.details?.attachmentUnavailable
   const hasTranscript = Boolean(message.transcript) || message.type === 'chat_histroy'
   const hasUnavailable = Boolean(message.details?.attachmentUnavailable)
   const hasTranscriptAttachments = !message.transcript && Boolean(message.transcriptAttachments?.length)
-  if (hasRedPacket || hasVideoAccount || hasVoice || hasMedia || articles.length > 0 || hasTranscript || hasUnavailable || hasTranscriptAttachments) {
+  if (hasRedPacket || hasVideoAccount || hasContactCard || hasVoice || hasMedia || articles.length > 0 || hasTranscript || hasUnavailable || hasTranscriptAttachments) {
     return false
   }
   return Boolean(message.body)
@@ -309,6 +367,8 @@ export const MessageBody = memo(function MessageBody({token, message, onLocate, 
   const articles = message.details?.articles?.length ? message.details.articles : (message.details?.url || message.type==='link' && message.details?.title ? [message.details!] : [])
   const hasRedPacket = message.type === 'red_packet'
   const hasVideoAccount = message.type === 'video_account' || message.type === 'video_channel'
+  const rawContactCard = parseRawContactCardXml(message.body)
+  const hasContactCard = message.type === 'contact' || message.type === 'card' || Boolean(rawContactCard)
   const hasVoice = message.type === 'voice' && !message.details?.attachmentUnavailable
   const hasMedia = ['image', 'emoji', 'video', 'audio', 'file'].includes(message.type) && !message.details?.attachmentUnavailable
   const normalizedBody = (message.body || '').trim()
@@ -317,18 +377,27 @@ export const MessageBody = memo(function MessageBody({token, message, onLocate, 
     message.type === 'file'
     || (Boolean(normalizedTitle) && normalizedBody === normalizedTitle)
   )
-  const hasText = Boolean(message.body) && !hasRedPacket && !hasVideoAccount && !hasVoice && !duplicateMediaTitle && !message.transcript && !(['link', 'official_account', 'article'].includes(message.type) && articles.length)
+  const hasText = Boolean(message.body) && !hasRedPacket && !hasVideoAccount && !hasContactCard && !hasVoice && !duplicateMediaTitle && !message.transcript && !(['link', 'official_account', 'article'].includes(message.type) && articles.length)
   const hasArticles = articles.length > 0
   const hasTranscript = Boolean(message.transcript) || message.type === 'chat_histroy'
   const hasUnavailable = Boolean(message.details?.attachmentUnavailable)
   const hasTranscriptAttachments = !message.transcript && Boolean(message.transcriptAttachments?.length)
-  const hasAnyContent = Boolean(quote || hasRedPacket || hasVideoAccount || hasVoice || hasText || hasArticles || hasTranscript || hasMedia || hasUnavailable || hasTranscriptAttachments)
+  const hasAnyContent = Boolean(quote || hasRedPacket || hasVideoAccount || hasContactCard || hasVoice || hasText || hasArticles || hasTranscript || hasMedia || hasUnavailable || hasTranscriptAttachments)
   const fallbackLabel = message.details?.title || mediaLabels[message.type] || (message.type && message.type !== 'text' ? message.type : t('空消息', 'Empty message'))
 
   return <div className="flex min-w-0 flex-col gap-1.5">
     {quote && <MessageQuoteChip quote={quote} onLocate={onLocate} />}
     {hasRedPacket && <RedPacket key={message.id} token={token} message={message} />}
     {hasVideoAccount && <VideoAccountCard key={message.id} token={token} message={message} />}
+    {hasContactCard && (
+      <ContactCardView
+        token={token}
+        title={message.details?.title || rawContactCard?.title || (!rawContactCard ? normalizedBody : undefined)}
+        wxId={message.details?.wxId || rawContactCard?.wxId}
+        alias={message.details?.alias || rawContactCard?.alias}
+        region={[message.details?.province, message.details?.city].filter(Boolean).join(' ') || rawContactCard?.region}
+      />
+    )}
     {hasVoice && <VoiceMessage key={message.id} token={token} message={message} />}
     {hasText && <MessageText body={message.body} format={message.bodyFormat} inlineTimeSpacer={inlineTimeSpacer} />}
     {hasArticles && <ArticleCards token={token} articles={articles} />}

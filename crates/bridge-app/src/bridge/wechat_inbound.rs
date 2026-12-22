@@ -3503,9 +3503,84 @@ impl Bridge {
                 };
                 ("revoke_notice", replace_text.clone(), reply_to)
             }
+            MessageContent::FriendCard {
+                username,
+                nickname,
+                alias,
+                province,
+                city,
+                avatar_url,
+                ..
+            } => {
+                let title = if !nickname.trim().is_empty() {
+                    nickname.trim().to_string()
+                } else if !alias.trim().is_empty() {
+                    alias.trim().to_string()
+                } else if !username.trim().is_empty() {
+                    username.trim().to_string()
+                } else if en {
+                    "Contact Card".into()
+                } else {
+                    "个人名片".into()
+                };
+                let mut obj = serde_json::json!({
+                    "title": title,
+                    "wxId": username,
+                });
+                if let Some(map) = obj.as_object_mut() {
+                    if !alias.trim().is_empty() {
+                        map.insert("alias".into(), serde_json::json!(alias.trim()));
+                    }
+                    if !province.trim().is_empty() {
+                        map.insert("province".into(), serde_json::json!(province.trim()));
+                    }
+                    if !city.trim().is_empty() {
+                        map.insert("city".into(), serde_json::json!(city.trim()));
+                    }
+                    if !avatar_url.trim().is_empty() {
+                        map.insert("avatarUrl".into(), serde_json::json!(avatar_url.trim()));
+                    }
+                }
+                ("contact", title, Some(obj))
+            }
+            MessageContent::FriendRequest {
+                from_username,
+                from_nickname,
+                content,
+                ..
+            } => {
+                let who = if !from_nickname.trim().is_empty() {
+                    from_nickname.trim()
+                } else {
+                    from_username.trim()
+                };
+                let text = if content.trim().is_empty() {
+                    if en {
+                        format!("[Friend Request] {who}")
+                    } else {
+                        format!("[好友请求] {who}")
+                    }
+                } else if en {
+                    format!("[Friend Request] {who}: {}", content.trim())
+                } else {
+                    format!("[好友请求] {who}：{}", content.trim())
+                };
+                ("system", text, None)
+            }
+            MessageContent::Solitaire {
+                title, raw_text, ..
+            } => (
+                "solitaire",
+                if !raw_text.trim().is_empty() {
+                    raw_text.clone()
+                } else {
+                    title.clone()
+                },
+                Some(serde_json::json!({ "title": title })),
+            ),
+            MessageContent::CallStatus { text } => ("voip", text.clone(), None),
             MessageContent::Pat { text } => ("system", text.clone(), None),
             MessageContent::Unsupported { label, .. } => ("system", label.clone(), None),
-            _ => ("other", msg.raw_content.chars().take(200).collect(), None),
         };
         if msg.is_room
             && let Some(src) = msg.msg_source.as_deref().filter(|s| !s.trim().is_empty())

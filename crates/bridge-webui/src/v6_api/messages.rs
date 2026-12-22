@@ -501,6 +501,64 @@ fn inbox_to_chat_message_with_ctx_lang(
     {
         msg_type = "video_account".to_string();
     }
+    if matches!(msg_type.as_str(), "other" | "unknown" | "contact" | "card") {
+        let parsed_card = source_xml
+            .as_deref()
+            .and_then(bridge_core::parse_friend_card_xml)
+            .or_else(|| {
+                let trimmed = body.trim_start();
+                ((trimmed.starts_with("<?xml") || trimmed.starts_with("<msg"))
+                    && body.contains("bigheadimgurl="))
+                .then(|| bridge_core::parse_friend_card_xml(&body))
+                .flatten()
+            });
+        if let Some(card) = parsed_card {
+            msg_type = "contact".to_string();
+            let title = if !card.nickname.trim().is_empty() {
+                card.nickname.trim().to_string()
+            } else if !card.alias.trim().is_empty() {
+                card.alias.trim().to_string()
+            } else {
+                card.username.trim().to_string()
+            };
+            if details.is_none() {
+                let mut obj = json!({
+                    "title": title,
+                    "wxId": card.username,
+                });
+                if let Some(map) = obj.as_object_mut() {
+                    if !card.alias.trim().is_empty() {
+                        map.insert("alias".into(), json!(card.alias.trim()));
+                    }
+                    if !card.province.trim().is_empty() {
+                        map.insert("province".into(), json!(card.province.trim()));
+                    }
+                    if !card.city.trim().is_empty() {
+                        map.insert("city".into(), json!(card.city.trim()));
+                    }
+                    let avatar = if !card.big_head_img_url.trim().is_empty() {
+                        card.big_head_img_url.trim()
+                    } else {
+                        card.small_head_img_url.trim()
+                    };
+                    if !avatar.is_empty() {
+                        map.insert("avatarUrl".into(), json!(avatar));
+                    }
+                }
+                details = Some(obj);
+            }
+            let trimmed = body.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with("<?xml") || trimmed.starts_with("<msg") {
+                body = title;
+            }
+        } else if msg_type == "other"
+            && (body.trim_start().starts_with("<?xml") || body.trim_start().starts_with("<msg"))
+            && body.contains("bigheadimgurl=")
+        {
+            msg_type = "contact".to_string();
+            body.clear();
+        }
+    }
     // Mark unrecoverable legacy rows (no cached attachmentId and no XML source) as unavailable
     // so WebUI displays a clean notice instead of firing doomed 404 requests.
     if is_media_type

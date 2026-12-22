@@ -39,7 +39,9 @@ export interface Contact {
 export function splitConversationPreview(contact: Pick<Contact, 'wxId' | 'name' | 'nickname' | 'kind' | 'lastActivity' | 'lastBody' | 'lastType' | 'lastDirection' | 'lastSenderName'>): {sender?: string; text: string} {
   const rawBody = (contact.lastBody || '').replace(/\s+/g, ' ').trim()
   const type = (contact.lastType || '').trim().toLowerCase()
-  let text = rawBody
+  let text = (rawBody.startsWith('<?xml') || rawBody.startsWith('<msg')) && rawBody.includes('bigheadimgurl=')
+    ? tr('[名片]', '[Contact Card]')
+    : rawBody
   if (!text) {
     if ((contact.lastActivity || 0) <= 0) {
       return {text: contact.nickname && contact.nickname !== contact.name ? contact.nickname : ''}
@@ -235,6 +237,7 @@ export interface ChatMessage {
   revokeUnavailableReason?: string
   details?: {
     title?: string; description?: string; url?: string; coverPath?:string; mime?: string; size?: number
+    wxId?: string; alias?: string; province?: string; city?: string; avatarUrl?: string
     articles?: Article[]
     redPacket?: {title:string;coverPath?:string;canOpen:boolean}
     videoAccount?: {nickname?: string; description?: string; durationSec?: number; isLive?: boolean; coverPath?: string; canPlay?: boolean}
