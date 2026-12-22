@@ -460,11 +460,12 @@ export function ChatInfoDrawer({
                   variant="outline"
                   size="sm"
                   className="h-8 rounded-full text-xs"
+                  title={t('立即拉取该好友可见朋友圈（文字、照片、视频）保存到本地', 'Fetch and save this friend’s visible Moments locally now')}
                   disabled={!canEdit || Boolean(busyAction)}
                   onClick={() => void archiveFriendMoments()}
                 >
                   {busyAction === 'archiveMoments' ? <Spinner className="size-3" /> : <Archive className="size-3.5" />}
-                  {t('归档到本地', 'Archive')}
+                  {t('立即备份', 'Back Up Now')}
                 </Button>
               </div>
               <label htmlFor="drawer-daily-moments" className="flex cursor-pointer items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">

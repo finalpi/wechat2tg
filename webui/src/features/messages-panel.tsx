@@ -63,8 +63,7 @@ const StableMessageComposer = memo(MessageComposer, (prev, next) =>
   && prev.onSendFailed === next.onSendFailed
   && prev.onAuthError === next.onAuthError
   && prev.onOpenSettings === next.onOpenSettings
-  && prev.onContactRenamed === next.onContactRenamed
-  && prev.onToggleSearch === next.onToggleSearch,
+  && prev.onContactRenamed === next.onContactRenamed,
 )
 const sendLabelPairs: Record<string, [string, string]> = {
   received: ['已接收', 'Received'],
@@ -564,12 +563,13 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
         <button
           type="button"
           onClick={onToggleDrawer}
-          title={contact.name || contact.wxId}
+          aria-pressed={drawerOpen}
+          title={drawerOpen ? t('关闭会话信息', 'Close chat info') : t('查看会话信息', 'Open chat info')}
           className="inline-flex max-w-[min(58vw,22rem)] cursor-pointer items-center gap-2 rounded-[8px] bg-[var(--cf-ink)] px-3.5 py-1.5 text-[14px] font-bold tracking-tight text-[var(--cf-ink-foreground)] transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <span className="truncate">{contact.name || contact.wxId}</span>
         </button>
-        <Button variant="ghost" size="icon" className={cn('hidden size-8 shrink-0 rounded-full border border-border bg-background text-foreground hover:bg-muted lg:inline-flex', drawerOpen && 'bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] hover:opacity-90')} aria-label={drawerOpen ? t('关闭信息抽屉', 'Close info drawer') : t('打开信息抽屉', 'Open info drawer')} aria-pressed={drawerOpen} title={t('会话信息', 'Chat info')} onClick={onToggleDrawer}><MoreHorizontal className="size-4" /></Button>
+        <Button variant="ghost" size="icon" className={cn('size-8 shrink-0 rounded-full border border-border bg-background text-foreground hover:bg-muted', showSearch && 'bg-[var(--cf-ink)] text-[var(--cf-ink-foreground)] hover:opacity-90')} aria-label={t('搜索消息', 'Search messages')} aria-pressed={showSearch} title={t('搜索此会话消息', 'Search messages in this chat')} onClick={handleToggleSearch}><Search className="size-3.5" /></Button>
         <Button variant="ghost" size="icon" className="size-8 shrink-0 rounded-full border border-border bg-background text-foreground hover:bg-muted" aria-label={t('刷新消息', 'Refresh messages')} title={t('刷新消息', 'Refresh messages')} onClick={() => refreshHistory.current()}><RefreshCw className="size-3.5" /></Button>
         <Button variant="ghost" size="icon" className="hidden size-8 shrink-0 rounded-full border border-border bg-background text-foreground hover:bg-muted md:inline-flex" aria-label={focused?t('显示会话列表', 'Show chat list'):t('专注当前会话', 'Focus mode')} title={focused?t('显示会话列表', 'Show chat list'):t('专注模式', 'Focus mode')} aria-pressed={focused} onClick={onFocus}>{focused?<PanelLeftOpen className="size-3.5" />:<PanelLeftClose className="size-3.5" />}</Button>
         <div className="lg:hidden">
@@ -746,7 +746,6 @@ function Conversation({token, contact, online, telegramEnabled, demo, draft, eve
       onAuthError={onAuthError}
       onOpenSettings={onOpenSettings ? handleOpenSettings : undefined}
       onContactRenamed={handleContactRenamed}
-      onToggleSearch={handleToggleSearch}
     />
   </section>
 }

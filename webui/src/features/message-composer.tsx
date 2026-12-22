@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {ArrowUp, AtSign, CheckCircle2, Maximize2, MessageCircle, Minimize2, Paperclip, Search, Smile, Sparkles, Terminal, X} from 'lucide-react'
+import {ArrowUp, AtSign, CheckCircle2, Maximize2, MessageCircle, Minimize2, Paperclip, Smile, Sparkles, Terminal, X} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Switch} from '@/components/ui/switch'
 import {Spinner} from '@/components/ui/spinner'
@@ -107,10 +107,10 @@ export interface ComposerDraft {
   error?: string
 }
 
-export function MessageComposer({token, contact, online, quote, draft, droppedBatch, focusAiRequest, onClearQuote, onSending, onSent, onSendFailed, onAuthError, onOpenSettings, onContactRenamed, onToggleSearch, offlineReason}: {
+export function MessageComposer({token, contact, online, quote, draft, droppedBatch, focusAiRequest, onClearQuote, onSending, onSent, onSendFailed, onAuthError, onOpenSettings, onContactRenamed, offlineReason}: {
   token: string; contact: Contact; online: boolean; quote: ChatMessage | null; draft: ComposerDraft; droppedBatch?: {id: number; files: File[]} | null; focusAiRequest?: {id: number; message: ChatMessage} | null; offlineReason?:string
   onClearQuote: () => void; onSending?: (row: ChatMessage) => void; onSent: (row: ChatMessage, replacedTempId?: number) => void; onSendFailed?: (tempId: number) => void; onAuthError: (error: unknown) => void
-  onOpenSettings?: () => void; onContactRenamed?: (wxId: string, newName: string) => void; onToggleSearch?: () => void
+  onOpenSettings?: () => void; onContactRenamed?: (wxId: string, newName: string) => void
 }) {
   const {t} = useI18n()
   const [body, setBody] = useState(draft.body || '')
@@ -1247,19 +1247,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
           </div>
         </div>
       ) : (
-        <div className="flex items-end gap-2.5">
-          {onToggleSearch && (
-            <button
-              type="button"
-              onClick={onToggleSearch}
-              aria-label={t('搜索消息', 'Search messages')}
-              title={t('搜索此会话消息', 'Search messages in this chat')}
-              className="flex size-10 shrink-0 items-center justify-center rounded-full border border-foreground/20 bg-background text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <Search className="size-[18px]" />
-            </button>
-          )}
-
+        <div className="flex items-end">
           <div className="flex min-h-[44px] min-w-0 flex-1 items-center gap-1 rounded-[22px] border border-foreground/20 bg-background py-1 pl-1.5 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
             <Button
               variant="ghost"
