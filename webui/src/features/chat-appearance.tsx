@@ -84,7 +84,6 @@ export function ChatAppearance({
       <Card className="rounded-[10px] border-border bg-card shadow-none">
         <CardHeader>
           <CardTitle>{t('通讯录分类与消息流预览', 'Directory Visibility & Stream Preview')}</CardTitle>
-          <CardDescription>{t('点击眼睛图标显示或隐藏对应分类，即时生效。', 'Click the eye icon to show or hide categories immediately.')}</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
           {error && (
@@ -110,7 +109,6 @@ export function ChatAppearance({
           </label>
           <section className="grid overflow-hidden rounded-[10px] border border-border md:grid-cols-[minmax(220px,300px)_1fr]" aria-label={t('聊天界面预览', 'Chat UI Preview')}>
             <div className="border-b border-border bg-sidebar p-2 md:border-b-0 md:border-r">
-              <p className="px-3 py-2 text-sm font-medium">{t('通讯录 · 点击眼睛调整', 'Directory · Toggle visibility')}</p>
               <ContactDirectory
                 category={category}
                 onCategory={setCategory}
