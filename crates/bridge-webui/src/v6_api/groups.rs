@@ -660,6 +660,85 @@ pub(super) async fn handle_contact_delete(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AddFriendFromCardBody {
+    message_id: i64,
+    #[serde(default)]
+    greeting: String,
+}
+
+pub(super) async fn handle_contact_add_from_card(
+    State(state): State<Arc<WebUiState>>,
+    headers: HeaderMap,
+    Query(auth): Query<TokenOnly>,
+    Json(body): Json<AddFriendFromCardBody>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, auth.token.as_deref()) {
+        return resp;
+    }
+    if body.message_id <= 0 {
+        return error(StatusCode::BAD_REQUEST, "invalidRequest");
+    }
+    let session = match state.require_live_wechat_session().await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let row = match state.store.get_inbox_message(body.message_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "messageNotFound"),
+        Err(e) => {
+            tracing::warn!(err = %e, id = body.message_id, "failed to load message for add-from-card");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "storageError");
+        }
+    };
+    let Some(raw_xml) = messages::extract_source_xml(row.source.as_deref()) else {
+        return error(StatusCode::BAD_REQUEST, "invalidCard");
+    };
+    let Some(card) = bridge_core::parse_friend_card_xml(&raw_xml) else {
+        return error(StatusCode::BAD_REQUEST, "invalidCard");
+    };
+    if card.username.trim().is_empty()
+        || card.username == session.wxid
+        || is_system_wxid(&card.username)
+        || card.username.starts_with("gh_")
+        || (card.cert_flag & 8) != 0
+        || card.username.ends_with("@openim")
+    {
+        return error(StatusCode::BAD_REQUEST, "unsupportedCard");
+    }
+    let trimmed_greeting: String = body.greeting.trim().chars().take(120).collect();
+    let greeting = if trimmed_greeting.is_empty() {
+        if bridge_core::is_default_language_en() {
+            "Hello".to_string()
+        } else {
+            "你好".to_string()
+        }
+    } else {
+        trimmed_greeting
+    };
+    let scene = if card.scene > 0 { card.scene } else { 17 };
+    match state
+        .wx
+        .send_friend_request(
+            &session.wxid,
+            &card.username,
+            &card.antispam_ticket,
+            scene,
+            &greeting,
+        )
+        .await
+    {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "wxId": card.username,
+            "nickname": card.nickname,
+        }))
+        .into_response(),
+        Err(e) => map_group_or_friend_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct GroupAnnouncementBody {
     #[serde(rename = "wxId", alias = "wxid")]
     wx_id: String,

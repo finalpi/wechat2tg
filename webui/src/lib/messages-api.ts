@@ -238,6 +238,7 @@ export interface ChatMessage {
   details?: {
     title?: string; description?: string; url?: string; coverPath?:string; mime?: string; size?: number
     wxId?: string; alias?: string; province?: string; city?: string; avatarUrl?: string
+    cardKind?: 'person' | 'official' | 'enterprise'; canAddFriend?: boolean
     articles?: Article[]
     redPacket?: {title:string;coverPath?:string;canOpen:boolean}
     videoAccount?: {nickname?: string; description?: string; durationSec?: number; isLive?: boolean; coverPath?: string; canPlay?: boolean}
@@ -476,6 +477,11 @@ export const messagesApi = {
     request<{wxId: string}>('/api/contacts/delete', token, {
       method: 'POST',
       body: JSON.stringify({wxId, confirm: true}),
+    }),
+  addFriendFromCard: (token: string, messageId: number, greeting = '') =>
+    request<{ok: boolean; wxId: string; nickname?: string}>('/api/contacts/add-from-card', token, {
+      method: 'POST',
+      body: JSON.stringify({messageId, ...(greeting.trim() ? {greeting: greeting.trim()} : {})}),
     }),
   wechatAuthStatus: (token: string, signal?: AbortSignal) =>
     request<WechatAuthStatus>('/api/wechat/auth/status', token, {signal, cache: 'no-store'}),
@@ -717,6 +723,8 @@ const errors: Record<string, [string, string]> = {
   invalidMember: ['包含不支持的联系人。', 'Selection includes an unsupported contact.'],
   invalidRoom: ['当前不是有效的微信群聊。', 'Not a valid WeChat group chat.'],
   invalidFriend: ['仅支持删除普通微信好友。', 'Only regular WeChat friends can be deleted.'],
+  invalidCard: ['无法解析该名片信息。', 'Unable to parse this contact card.'],
+  unsupportedCard: ['暂不支持直接添加该类型名片。', 'Adding this type of contact card is not supported.'],
   emptyName: ['群名称不能为空。', 'Group name cannot be empty.'],
   tooLong: ['输入内容超过长度限制。', 'Input exceeds the maximum length.'],
   manageFailed: ['微信管理操作失败，请稍后重试。', 'WeChat management action failed. Please try again.'],

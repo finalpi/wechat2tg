@@ -1,6 +1,6 @@
 import {Fragment, createContext, memo, useCallback, useContext, useEffect, useMemo, useState, type ReactNode} from 'react'
-import {ChevronRight, UserRound, Users} from 'lucide-react'
-import {messagesApi, type ChatMessage, type Transcript} from '@/lib/messages-api'
+import {Check, ChevronRight, UserPlus, UserRound, Users} from 'lucide-react'
+import {messageError, messagesApi, type ChatMessage, type Transcript} from '@/lib/messages-api'
 import {ArticleCards} from './article-cards'
 import {MediaAttachment} from './media-attachment'
 import {RedPacket} from './red-packet'
@@ -284,22 +284,59 @@ function parseRawContactCardXml(body?: string): {title?: string; wxId?: string; 
 
 function ContactCardView({
   token,
+  messageId,
   title,
   wxId,
   alias,
   region,
+  cardKind,
+  canAddFriend,
 }: {
   token: string
+  messageId: number
   title?: string
   wxId?: string
   alias?: string
   region?: string
+  cardKind?: 'person' | 'official' | 'enterprise'
+  canAddFriend?: boolean
 }) {
   const {t} = useI18n()
-  const displayName = title || alias || wxId || t('个人名片', 'Contact Card')
+  const [editing, setEditing] = useState(false)
+  const [greeting, setGreeting] = useState(() => t('你好', 'Hello'))
+  const [busy, setBusy] = useState(false)
+  const [sent, setSent] = useState(false)
+  const [err, setErr] = useState('')
+
+  const inferredKind = cardKind || (
+    wxId?.startsWith('gh_') ? 'official' : wxId?.endsWith('@openim') ? 'enterprise' : 'person'
+  )
+  const kindLabel = inferredKind === 'official'
+    ? t('公众号名片', 'Official Account')
+    : inferredKind === 'enterprise'
+      ? t('企业微信名片', 'WeCom Contact')
+      : t('个人名片', 'Contact Card')
+  const allowAdd = canAddFriend ?? (inferredKind === 'person' && Boolean(wxId))
+  const displayName = title || alias || wxId || kindLabel
   const subtitle = [alias && alias !== displayName ? alias : '', region].filter(Boolean).join(' · ')
+
+  const submit = async () => {
+    if (busy || sent) return
+    setBusy(true)
+    setErr('')
+    try {
+      await messagesApi.addFriendFromCard(token, messageId, greeting)
+      setSent(true)
+      setEditing(false)
+    } catch (e) {
+      setErr(messageError(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
-    <div className="flex min-w-[180px] max-w-[240px] flex-col gap-2">
+    <div className="flex min-w-[200px] max-w-[260px] flex-col gap-2">
       <div className="flex items-center gap-2.5">
         {wxId ? (
           <ContactAvatar token={token} wxId={wxId} name={displayName} available className="size-10 shrink-0 rounded-full text-sm" />
@@ -313,8 +350,67 @@ function ContactCardView({
           {subtitle && <span className="truncate text-[11.5px] opacity-70">{subtitle}</span>}
         </div>
       </div>
-      <div className="border-t border-foreground/10 pt-1 text-[11px] opacity-65">
-        {t('个人名片', 'Contact Card')}
+
+      {editing && !sent && (
+        <form
+          className="flex items-center gap-1.5"
+          onSubmit={e => {
+            e.preventDefault()
+            void submit()
+          }}
+        >
+          <input
+            type="text"
+            value={greeting}
+            onChange={e => setGreeting(e.target.value)}
+            maxLength={120}
+            disabled={busy}
+            placeholder={t('打个招呼…', 'Say hello…')}
+            autoFocus
+            onKeyDown={e => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                setEditing(false)
+                setErr('')
+              }
+            }}
+            className="h-7 min-w-0 flex-1 rounded-md border border-foreground/15 bg-background/80 px-2 text-xs text-foreground outline-none focus:border-primary"
+          />
+          <button
+            type="submit"
+            disabled={busy}
+            className="h-7 shrink-0 cursor-pointer rounded-md bg-primary px-2.5 text-[11.5px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+          >
+            {busy ? t('发送中', 'Sending') : t('发送', 'Send')}
+          </button>
+        </form>
+      )}
+
+      {err && <span className="text-[11px] leading-snug text-destructive">{err}</span>}
+
+      <div className="flex items-center justify-between gap-2 border-t border-foreground/10 pt-1.5 text-[11px]">
+        <span className="opacity-65">{kindLabel}</span>
+        {allowAdd && (
+          sent ? (
+            <span className="inline-flex items-center gap-1 font-medium text-success">
+              <Check className="size-3" />
+              {t('已发送请求', 'Requested')}
+            </span>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setErr('')
+                setEditing(v => !v)
+              }}
+              className="inline-flex cursor-pointer items-center gap-1 font-medium text-primary transition-opacity hover:opacity-80 disabled:opacity-50"
+            >
+              <UserPlus className="size-3" />
+              {editing ? t('取消', 'Cancel') : t('添加好友', 'Add Friend')}
+            </button>
+          )
+        )}
       </div>
     </div>
   )
@@ -392,10 +488,13 @@ export const MessageBody = memo(function MessageBody({token, message, onLocate, 
     {hasContactCard && (
       <ContactCardView
         token={token}
+        messageId={message.id}
         title={message.details?.title || rawContactCard?.title || (!rawContactCard ? normalizedBody : undefined)}
         wxId={message.details?.wxId || rawContactCard?.wxId}
         alias={message.details?.alias || rawContactCard?.alias}
         region={[message.details?.province, message.details?.city].filter(Boolean).join(' ') || rawContactCard?.region}
+        cardKind={message.details?.cardKind}
+        canAddFriend={message.details?.canAddFriend}
       />
     )}
     {hasVoice && <VoiceMessage key={message.id} token={token} message={message} />}

@@ -521,32 +521,46 @@ fn inbox_to_chat_message_with_ctx_lang(
             } else {
                 card.username.trim().to_string()
             };
-            if details.is_none() {
-                let mut obj = json!({
-                    "title": title,
-                    "wxId": card.username,
-                });
-                if let Some(map) = obj.as_object_mut() {
-                    if !card.alias.trim().is_empty() {
-                        map.insert("alias".into(), json!(card.alias.trim()));
-                    }
-                    if !card.province.trim().is_empty() {
-                        map.insert("province".into(), json!(card.province.trim()));
-                    }
-                    if !card.city.trim().is_empty() {
-                        map.insert("city".into(), json!(card.city.trim()));
-                    }
-                    let avatar = if !card.big_head_img_url.trim().is_empty() {
-                        card.big_head_img_url.trim()
-                    } else {
-                        card.small_head_img_url.trim()
-                    };
-                    if !avatar.is_empty() {
-                        map.insert("avatarUrl".into(), json!(avatar));
-                    }
-                }
-                details = Some(obj);
+            let card_kind = if card.username.starts_with("gh_") || (card.cert_flag & 8) != 0 {
+                "official"
+            } else if card.username.ends_with("@openim") {
+                "enterprise"
+            } else {
+                "person"
+            };
+            let can_add_friend = card_kind == "person"
+                && !card.username.trim().is_empty()
+                && ctx.self_wxid != Some(card.username.as_str());
+            let mut obj = details
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            obj.entry("title".to_string()).or_insert_with(|| json!(title));
+            obj.entry("wxId".to_string())
+                .or_insert_with(|| json!(card.username));
+            obj.insert("cardKind".into(), json!(card_kind));
+            obj.insert("canAddFriend".into(), json!(can_add_friend));
+            if !card.alias.trim().is_empty() {
+                obj.entry("alias".to_string())
+                    .or_insert_with(|| json!(card.alias.trim()));
             }
+            if !card.province.trim().is_empty() {
+                obj.entry("province".to_string())
+                    .or_insert_with(|| json!(card.province.trim()));
+            }
+            if !card.city.trim().is_empty() {
+                obj.entry("city".to_string())
+                    .or_insert_with(|| json!(card.city.trim()));
+            }
+            let avatar = if !card.big_head_img_url.trim().is_empty() {
+                card.big_head_img_url.trim()
+            } else {
+                card.small_head_img_url.trim()
+            };
+            if !avatar.is_empty() {
+                obj.entry("avatarUrl".to_string())
+                    .or_insert_with(|| json!(avatar));
+            }
+            details = Some(Value::Object(obj));
             let trimmed = body.trim_start();
             if trimmed.is_empty() || trimmed.starts_with("<?xml") || trimmed.starts_with("<msg") {
                 body = title;

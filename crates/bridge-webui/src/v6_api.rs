@@ -99,6 +99,7 @@ pub fn v6_compat_routes() -> Router<Arc<WebUiState>> {
             patch(handle_contact_remark).post(handle_contact_remark),
         )
         .route("/contacts/delete", post(handle_contact_delete))
+        .route("/contacts/add-from-card", post(handle_contact_add_from_card))
         .route("/groups/info", get(handle_group_info))
         .route("/groups/members", get(handle_group_members))
         .route("/groups/create", post(handle_group_create))
