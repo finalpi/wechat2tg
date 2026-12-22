@@ -1,6 +1,6 @@
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type CSSProperties} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {Archive, Command, Languages, PanelLeftClose, PanelLeftOpen, Undo2, Upload} from 'lucide-react'
+import {Archive, Command, PanelLeftClose, PanelLeftOpen, Undo2, Upload} from 'lucide-react'
 import {
   CfAiSparkle as Sparkles,
   CfAlert as AlertCircle,
@@ -799,7 +799,7 @@ export function MessagesPanel({
   settingsPane?: ReactNode
 }) {
   const {theme, toggleTheme: onToggleTheme} = themeSystem
-  const {isEn, toggleLocale, t} = useI18n()
+  const {isEn, t} = useI18n()
   const [status, setStatus] = useState<MessageStatus | null>(null)
   const [contacts, setContacts] = useState<Contact[]>([])
   const [active, setActive] = useState<Contact | null>(null)
@@ -1510,16 +1510,6 @@ export function MessagesPanel({
             className="size-9 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
           >
             <Command className="size-[17px]" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label={isEn ? '切换到中文' : 'Switch to English'}
-            title={isEn ? '切换到中文界面' : 'Switch to English UI'}
-            onClick={toggleLocale}
-            className="size-9 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
-          >
-            <Languages className="size-[17px]" />
           </Button>
           <ThemeToggle
             theme={theme}
