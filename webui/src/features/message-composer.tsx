@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {createRequestId} from '@/lib/request-id'
-import {ArrowUp, AtSign, CheckCircle2, Maximize2, MessageCircle, Minimize2, Paperclip, Smile, Sparkles, Terminal, X} from 'lucide-react'
+import {ArrowUp, AtSign, CheckCircle2, Maximize2, Minimize2, Paperclip, Smile, Sparkles, Terminal, X} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Switch} from '@/components/ui/switch'
 import {Spinner} from '@/components/ui/spinner'
@@ -1241,7 +1241,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
               disabled={locked}
               onClick={() => {setShowEmoji(value => !value); closeMembers()}}
             >
-              <MessageCircle className="size-[18px]" />
+              <Smile className="size-[18px]" />
             </Button>
 
             <div className="min-w-0 flex-1">
