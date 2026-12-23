@@ -9,6 +9,59 @@ export interface LocalizedText {
  */
 export type ThemeTokenMap = Record<string, string>
 
+export type ThemeNavLayout = 'rail' | 'sidebar'
+export type ThemeRailStyle = 'neutral' | 'tinted'
+export type ThemeHeaderStyle = 'floating' | 'bar'
+export type ThemeTimelineWidth = 'full' | 'centered'
+export type ThemeDensity = 'compact' | 'comfortable' | 'spacious'
+export type ThemeBubbleShape = 'tail' | 'rounded' | 'sharp'
+export type ThemeComposerStyle = 'floating' | 'docked'
+export type ThemeAvatarShape = 'circle' | 'rounded'
+export type ThemeChromeStyle = 'flat' | 'frosted'
+export type ThemeUnreadStyle = 'pill' | 'dot'
+
+/**
+ * Declarative structural layout configuration for a WebUI theme plugin.
+ * Every field is optional and falls back to `DEFAULT_THEME_LAYOUT`.
+ */
+export interface ThemeLayoutConfig {
+  /** 3-column icon rail (`rail`) vs 2-column macOS Messages sidebar (`sidebar`). */
+  navigation?: ThemeNavLayout
+  /** Neutral sidebar-matched rail (`neutral`) vs tinted/dark high-contrast rail (`tinted`). */
+  railStyle?: ThemeRailStyle
+  /** Campfire floating solid room pill (`floating`) vs classic full-width top IM bar (`bar`). */
+  headerStyle?: ThemeHeaderStyle
+  /** Full-width message stream (`full`) vs centered reading column (`centered`). */
+  timelineWidth?: ThemeTimelineWidth
+  /** Conversation list & message spacing density. */
+  density?: ThemeDensity
+  /** Sculptural curved tail (`tail`), clean rounded (`rounded`), or crisp 8px desktop (`sharp`). */
+  bubbleShape?: ThemeBubbleShape
+  /** Floating pill capsule (`floating`) vs flush full-width bottom bar (`docked`). */
+  composerStyle?: ThemeComposerStyle
+  /** Circular (`circle`) vs squircle-rounded (`rounded`) avatars. */
+  avatarShape?: ThemeAvatarShape
+  /** Crisp solid surfaces (`flat`) vs translucent frosted glass + ambient backdrop (`frosted`). */
+  chrome?: ThemeChromeStyle
+  /** Numbered badge pill (`pill`) vs clean Apple-style accent dot (`dot`). */
+  unreadStyle?: ThemeUnreadStyle
+}
+
+export type ResolvedThemeLayout = Required<ThemeLayoutConfig>
+
+export const DEFAULT_THEME_LAYOUT: ResolvedThemeLayout = {
+  navigation: 'rail',
+  railStyle: 'neutral',
+  headerStyle: 'floating',
+  timelineWidth: 'full',
+  density: 'comfortable',
+  bubbleShape: 'tail',
+  composerStyle: 'floating',
+  avatarShape: 'circle',
+  chrome: 'flat',
+  unreadStyle: 'pill',
+}
+
 export interface ThemeSurfaceVariant {
   id: string
   label: LocalizedText
@@ -67,7 +120,7 @@ export interface ThemePluginDefaults {
 export interface ThemePlugin {
   /** Schema version (currently 1). */
   schemaVersion?: 1
-  /** Stable lowercase slug, e.g. `campfire`, `telegram`, `wechat`, `catppuccin`. */
+  /** Stable lowercase slug, e.g. `campfire`, `apple`, `workbench`, `frosted`, `telegram`, `wechat`. */
   id: string
   /** Sort order in the theme picker (lower appears first). */
   order?: number
@@ -76,6 +129,8 @@ export interface ThemePlugin {
   name: LocalizedText
   description: LocalizedText
   preview: ThemePreviewPalette
+  /** Declarative structural layout configuration for this theme. */
+  layout?: ThemeLayoutConfig
   /** Base semantic CSS variables for light & dark modes. */
   tokens: {
     light: ThemeTokenMap
@@ -99,7 +154,7 @@ export interface ThemePlugin {
   defaults?: ThemePluginDefaults
   /**
    * Optional scoped CSS rules applied only while this plugin is active.
-   * Use `[data-theme-plugin="<id>"]` selectors or `:root` overrides.
+   * Applied via Constructable Stylesheets (`adoptedStyleSheets`) under strict CSP.
    */
   customCss?: string
   /** Runtime metadata populated by the registry (`builtin` vs user-imported `custom`). */

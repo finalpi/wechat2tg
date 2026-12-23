@@ -3,13 +3,25 @@ import {defineThemePlugin} from '../types'
 
 export default defineThemePlugin({
   id: 'catppuccin',
-  order: 3,
+  order: 6,
   version: '1.0.0',
   author: 'wechat2tg',
   name: {zh: 'Catppuccin 柔彩', en: 'Catppuccin Pastel'},
   description: {
-    zh: '经典社区柔彩配色：浅色 Latte，深色支持 Mocha / Macchiato / Frappé。',
-    en: 'Beloved pastel palette: Latte light mode plus Mocha, Macchiato, and Frappé dark flavors.',
+    zh: '经典社区柔彩配色 + 居中阅读栏：浅色 Latte，深色 Mocha / Macchiato / Frappé。',
+    en: 'Beloved pastel palette with centered reading column: Latte light + Mocha / Macchiato / Frappé dark.',
+  },
+  layout: {
+    navigation: 'rail',
+    railStyle: 'neutral',
+    headerStyle: 'bar',
+    timelineWidth: 'centered',
+    density: 'comfortable',
+    bubbleShape: 'tail',
+    composerStyle: 'floating',
+    avatarShape: 'circle',
+    chrome: 'flat',
+    unreadStyle: 'pill',
   },
   preview: {
     canvasLight: '#eff1f5',

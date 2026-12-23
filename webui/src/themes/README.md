@@ -1,80 +1,45 @@
-# WebUI Theme Plugins
+# WebUI Theme & Layout Plugins
 
-WebUI themes are modular, self-contained plugins. You can add a new theme in **two ways**:
+WebUI themes are self-contained plugins covering **both visual tokens AND structural layouts** (navigation rail vs 2-column sidebar, floating pill vs full-width header bar, centered vs full timeline, bubble tails/shapes, floating vs docked composer, frosted glass chrome, avatar shapes, and density).
 
-## 1. Built-in Theme Plugin (1 File, Auto-Discovered)
+## 1. Built-in Plugin (1 File, Auto-Discovered)
 
-Create a new file under `webui/src/themes/builtin/<your-id>.ts`:
+Drop a single `.ts` file in `webui/src/themes/builtin/<id>.ts`:
 
 ```ts
-import {DEFAULT_BUBBLE_STYLES} from '../presets'
 import {defineThemePlugin} from '../types'
 
 export default defineThemePlugin({
-  id: 'nord',
-  order: 10,
+  id: 'my-theme',
+  order: 20,
   version: '1.0.0',
   author: 'your-name',
-  name: {zh: 'Nord 极光', en: 'Nord Frost'},
-  description: {
-    zh: '冷静的北欧蓝灰配色',
-    en: 'Arctic, north-bluish color palette.',
-  },
-  preview: {
-    canvasLight: '#eceff4',
-    canvasDark: '#2e3440',
-    accent: '#5e81ac',
+  name: {zh: '我的主题', en: 'My Theme'},
+  description: {zh: '自定义布局与配色', en: 'Custom layout & palette'},
+  preview: {canvasLight: '#ffffff', canvasDark: '#14161a', accent: '#007aff'},
+  layout: {
+    navigation: 'sidebar',    // 'rail' (3-col) | 'sidebar' (2-col macOS)
+    railStyle: 'neutral',     // 'neutral' | 'tinted'
+    headerStyle: 'bar',       // 'floating' | 'bar'
+    timelineWidth: 'centered',// 'full' | 'centered'
+    density: 'comfortable',   // 'compact' | 'comfortable' | 'spacious'
+    bubbleShape: 'tail',      // 'tail' | 'rounded' | 'sharp'
+    composerStyle: 'floating',// 'floating' | 'docked'
+    avatarShape: 'circle',    // 'circle' | 'rounded'
+    chrome: 'frosted',        // 'flat' | 'frosted'
+    unreadStyle: 'dot',       // 'pill' | 'dot'
   },
   tokens: {
-    light: {
-      '--cf-bg-canvas': '#eceff4',
-      '--cf-bg-rail': '#e5e9f0',
-      '--cf-bg-elevated': '#ffffff',
-      '--cf-message-bg': '#e5e9f0',
-      '--cf-message-bg-hover': '#d8dee9',
-      '--cf-text-primary': '#2e3440',
-      '--cf-text-muted': '#4c566a',
-      '--cf-border': '#d8dee9',
-      '--cf-accent': '#5e81ac',
-      '--primary-foreground': '#eceff4',
-    },
-    dark: {
-      '--cf-bg-canvas': '#2e3440',
-      '--cf-bg-rail': '#272c36',
-      '--cf-bg-elevated': '#3b4252',
-      '--cf-message-bg': '#3b4252',
-      '--cf-message-bg-hover': '#434c5e',
-      '--cf-text-primary': '#eceff4',
-      '--cf-text-muted': '#aeb7c6',
-      '--cf-border': '#434c5e',
-      '--cf-accent': '#88c0d0',
-      '--primary-foreground': '#2e3440',
-    },
+    light: { '--cf-bg-canvas': '#ffffff', '--cf-accent': '#007aff' },
+    dark: { '--cf-bg-canvas': '#1c1c1e', '--cf-accent': '#0a84ff' },
   },
-  bubbleStyles: DEFAULT_BUBBLE_STYLES,
 })
 ```
 
-No registration boilerplate is required — `webui/src/themes/registry.ts` automatically discovers every `builtin/*.ts` module via Vite `import.meta.glob`.
+`webui/src/themes/registry.ts` automatically discovers all `builtin/*.ts` modules via Vite `import.meta.glob` — no wiring edits required.
 
 ## 2. Runtime JSON Theme Pack (No Rebuild Needed)
 
-Click **Export JSON** in WebUI's **Appearance & Palette** dialog to download any built-in theme as a `.json` template, adjust colors or tokens, and click **Import JSON** to install and activate it live in your browser.
+Click **Export** inside WebUI's **Theme Plugins & Palette** dialog to export the active theme (including your current layout mix-and-match!) as a `.theme.json` file, edit tokens or `layout` fields, and click **Import** to activate immediately.
 
-## Core Semantic Tokens
-
-| Token | Role |
-| --- | --- |
-| `--cf-bg-canvas` | Main chat timeline canvas background |
-| `--cf-bg-rail` | Sidebar / conversation list background |
-| `--cf-bg-elevated` | Cards, dialogs, popovers |
-| `--cf-message-bg` / `--cf-message-bg-hover` | Neutral surface & hover fill |
-| `--cf-text-primary` / `--cf-text-muted` | Primary & secondary text colors |
-| `--cf-border` / `--cf-border-subtle` | Structural borders & dividers |
-| `--cf-accent` / `--primary-foreground` | Accent color & contrasting foreground |
-| `--cf-bubble-in-bg` / `--cf-bubble-in-fg` / `--cf-bubble-in-border` / `--cf-bubble-in-meta` | Incoming chat bubble |
-| `--cf-bubble-out-bg` / `--cf-bubble-out-fg` / `--cf-bubble-out-border` / `--cf-bubble-out-meta` | Outgoing chat bubble |
-| `--cf-selection-bg` / `--cf-selection-top` / `--cf-selection-bottom` / `--cf-selection-fg` | Selected chat row highlight |
-| `--radius` | Base border radius |
-
-Optional scoped rules can be added via `customCss` using `[data-theme-plugin="<id>"]` selectors.
+All CSS tokens are applied via CSP-safe CSSOM (`document.documentElement.style.setProperty`) and layout attributes (`data-layout-*`) under strict `style-src 'self'`.

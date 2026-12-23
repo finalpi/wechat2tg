@@ -132,7 +132,7 @@ export const ContactAvatar = memo(function ContactAvatar({token, wxId, name, ava
       }
     }
   }, [token, wxId, available, roomId, cache])
-  return <span role="img" aria-label={t('{name}的头像', "{name}'s avatar", {name: name || t('联系人', 'Contact')})} className={cn('flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted text-xs font-medium text-foreground/85 ring-1 ring-border/70', className)}>
+  return <span data-slot="wx-avatar" role="img" aria-label={t('{name}的头像', "{name}'s avatar", {name: name || t('联系人', 'Contact')})} className={cn('flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted text-xs font-medium text-foreground/85 ring-1 ring-border/70', className)}>
     {url ? <img src={url} alt="" onError={()=>setUrl('')} className="size-full object-cover" /> : group ? <Users className="size-1/2 text-muted-foreground" /> : Array.from(name || '?')[0]}
   </span>
 })

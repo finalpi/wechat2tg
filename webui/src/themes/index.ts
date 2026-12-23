@@ -1,14 +1,26 @@
-export {defineThemePlugin} from './types'
+export {DEFAULT_THEME_LAYOUT, defineThemePlugin} from './types'
 export type {
   LocalizedText,
+  ResolvedThemeLayout,
   ThemeAccentVariant,
+  ThemeAvatarShape,
+  ThemeBubbleShape,
   ThemeBubbleVariant,
+  ThemeChromeStyle,
+  ThemeComposerStyle,
+  ThemeDensity,
+  ThemeHeaderStyle,
+  ThemeLayoutConfig,
+  ThemeNavLayout,
   ThemePlugin,
   ThemePluginDefaults,
   ThemePreviewPalette,
+  ThemeRailStyle,
   ThemeSelection,
   ThemeSurfaceVariant,
+  ThemeTimelineWidth,
   ThemeTokenMap,
+  ThemeUnreadStyle,
 } from './types'
 export {
   DEFAULT_ACCENTS,
@@ -19,11 +31,14 @@ export {
 export {
   THEME_STYLE_ELEMENT_ID,
   applyAdoptedCustomCss,
+  applyThemeLayoutToRoot,
   applyThemeStyleTag,
   applyThemeTokensToRoot,
   compileThemeCss,
   resolvePluginVariants,
   resolveSelectionForPlugin,
+  resolveThemeLayout,
+  sanitizeLayoutConfig,
   serializeThemePlugin,
   validateThemePlugin,
   type CompiledThemeResult,

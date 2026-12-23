@@ -1,12 +1,15 @@
 import {DEFAULT_ACCENTS, DEFAULT_BUBBLE_STYLES} from './presets'
-import type {
-  LocalizedText,
-  ThemeAccentVariant,
-  ThemeBubbleVariant,
-  ThemePlugin,
-  ThemeSelection,
-  ThemeSurfaceVariant,
-  ThemeTokenMap,
+import {
+  DEFAULT_THEME_LAYOUT,
+  type LocalizedText,
+  type ResolvedThemeLayout,
+  type ThemeAccentVariant,
+  type ThemeBubbleVariant,
+  type ThemeLayoutConfig,
+  type ThemePlugin,
+  type ThemeSelection,
+  type ThemeSurfaceVariant,
+  type ThemeTokenMap,
 } from './types'
 
 export const THEME_STYLE_ELEMENT_ID = 'wx-theme-plugin-style'
@@ -15,10 +18,23 @@ const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
 const CSS_VAR_KEY_RE = /^--[a-zA-Z0-9_-]{1,64}$/
 const UNSAFE_CSS_VALUE_RE = /(?:<\/style|@import|expression\s*\(|javascript:|behavior\s*:|-moz-binding)/i
 
+const LAYOUT_ENUMS = {
+  navigation: ['rail', 'sidebar'] as const,
+  railStyle: ['neutral', 'tinted'] as const,
+  headerStyle: ['floating', 'bar'] as const,
+  timelineWidth: ['full', 'centered'] as const,
+  density: ['compact', 'comfortable', 'spacious'] as const,
+  bubbleShape: ['tail', 'rounded', 'sharp'] as const,
+  composerStyle: ['floating', 'docked'] as const,
+  avatarShape: ['circle', 'rounded'] as const,
+  chrome: ['flat', 'frosted'] as const,
+  unreadStyle: ['pill', 'dot'] as const,
+}
+
 export function sanitizeCssValue(value: unknown): string | null {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
-  if (!trimmed || trimmed.length > 240) return null
+  if (!trimmed || trimmed.length > 360) return null
   if (trimmed.includes(';') || trimmed.includes('{') || trimmed.includes('}')) return null
   if (UNSAFE_CSS_VALUE_RE.test(trimmed)) return null
   return trimmed
@@ -42,6 +58,46 @@ export function sanitizeCustomCss(raw: unknown): string | undefined {
   if (trimmed.length > 16_000) return undefined
   if (UNSAFE_CSS_VALUE_RE.test(trimmed)) return undefined
   return trimmed
+}
+
+export function sanitizeLayoutConfig(raw: unknown): ThemeLayoutConfig {
+  const out: ThemeLayoutConfig = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  const rec = raw as Record<string, unknown>
+  const pick = <K extends keyof typeof LAYOUT_ENUMS>(key: K) => {
+    const val = rec[key]
+    if (typeof val === 'string' && (LAYOUT_ENUMS[key] as readonly string[]).includes(val)) {
+      ;(out as Record<string, string>)[key] = val
+    }
+  }
+  ;(Object.keys(LAYOUT_ENUMS) as Array<keyof typeof LAYOUT_ENUMS>).forEach(pick)
+  return out
+}
+
+export function resolveThemeLayout(
+  plugin: ThemePlugin,
+  overrides?: ThemeLayoutConfig,
+): ResolvedThemeLayout {
+  return {
+    ...DEFAULT_THEME_LAYOUT,
+    ...(plugin.layout ? sanitizeLayoutConfig(plugin.layout) : {}),
+    ...(overrides ? sanitizeLayoutConfig(overrides) : {}),
+  }
+}
+
+export function applyThemeLayoutToRoot(layout: ResolvedThemeLayout): void {
+  if (typeof document === 'undefined') return
+  const root = document.documentElement
+  root.setAttribute('data-layout-nav', layout.navigation)
+  root.setAttribute('data-layout-rail', layout.railStyle)
+  root.setAttribute('data-layout-header', layout.headerStyle)
+  root.setAttribute('data-layout-timeline', layout.timelineWidth)
+  root.setAttribute('data-layout-density', layout.density)
+  root.setAttribute('data-layout-bubble', layout.bubbleShape)
+  root.setAttribute('data-layout-composer', layout.composerStyle)
+  root.setAttribute('data-layout-avatar', layout.avatarShape)
+  root.setAttribute('data-layout-chrome', layout.chrome)
+  root.setAttribute('data-layout-unread', layout.unreadStyle)
 }
 
 function formatBlock(selector: string, tokens: ThemeTokenMap): string {
@@ -145,16 +201,21 @@ export function compileThemeCss(plugin: ThemePlugin, selection: ThemeSelection):
  * via CSSOM (`setProperty` / `removeProperty`). Works under strict `style-src 'self'` CSP
  * without needing `'unsafe-inline'` or `<style>` tags.
  */
+const PRESERVED_ROOT_PREFIXES = ['--workspace-', '--mini-app-', '--tg-']
+
 export function applyThemeTokensToRoot(tokens: ThemeTokenMap): void {
   if (typeof document === 'undefined') return
   const style = document.documentElement.style
   const nextKeys = new Set(Object.keys(tokens))
 
-  // Remove any previously applied CSS custom properties that are no longer set by the active theme.
   const toRemove: string[] = []
   for (let i = 0; i < style.length; i++) {
     const prop = style.item(i)
-    if (prop.startsWith('--') && !nextKeys.has(prop)) {
+    if (
+      prop.startsWith('--') &&
+      !nextKeys.has(prop) &&
+      !PRESERVED_ROOT_PREFIXES.some(prefix => prop.startsWith(prefix))
+    ) {
       toRemove.push(prop)
     }
   }
@@ -177,7 +238,6 @@ let adoptedPluginSheet: CSSStyleSheet | null = null
  */
 export function applyAdoptedCustomCss(css: string): void {
   if (typeof document === 'undefined') return
-  // Remove any legacy `<style>` element if present
   document.getElementById(THEME_STYLE_ELEMENT_ID)?.remove()
 
   if (typeof CSSStyleSheet === 'undefined' || !('adoptedStyleSheets' in document)) return
@@ -310,6 +370,7 @@ export function validateThemePlugin(raw: unknown): ThemeValidationResult {
   const surfacesObj = obj.surfaces && typeof obj.surfaces === 'object' ? (obj.surfaces as Record<string, unknown>) : undefined
   const metaObj = obj.metaThemeColor && typeof obj.metaThemeColor === 'object' ? (obj.metaThemeColor as Record<string, unknown>) : undefined
   const defaultsObj = obj.defaults && typeof obj.defaults === 'object' ? (obj.defaults as Record<string, unknown>) : undefined
+  const layout = sanitizeLayoutConfig(obj.layout)
 
   const plugin: ThemePlugin = {
     schemaVersion: 1,
@@ -327,6 +388,7 @@ export function validateThemePlugin(raw: unknown): ThemeValidationResult {
       ...(sanitizeCssValue(previewObj.bubbleInDark) ? {bubbleInDark: sanitizeCssValue(previewObj.bubbleInDark)!} : {}),
       ...(sanitizeCssValue(previewObj.bubbleOutDark) ? {bubbleOutDark: sanitizeCssValue(previewObj.bubbleOutDark)!} : {}),
     },
+    ...(Object.keys(layout).length ? {layout} : {}),
     tokens: {light, dark},
     ...(metaObj
       ? {
@@ -363,9 +425,17 @@ export function validateThemePlugin(raw: unknown): ThemeValidationResult {
   return {ok: true, plugin}
 }
 
-export function serializeThemePlugin(plugin: ThemePlugin): string {
+export function serializeThemePlugin(plugin: ThemePlugin, effectiveLayout?: ResolvedThemeLayout): string {
   const {source, order, ...exportable} = plugin
   void source
   void order
-  return JSON.stringify({schemaVersion: 1, ...exportable}, null, 2)
+  return JSON.stringify(
+    {
+      schemaVersion: 1,
+      ...exportable,
+      ...(effectiveLayout ? {layout: effectiveLayout} : {}),
+    },
+    null,
+    2,
+  )
 }

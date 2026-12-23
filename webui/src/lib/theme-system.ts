@@ -8,18 +8,23 @@ import {
 import {
   DEFAULT_THEME_PLUGIN_ID,
   applyAdoptedCustomCss,
+  applyThemeLayoutToRoot,
   applyThemeTokensToRoot,
   compileThemeCss,
   getBuiltinThemes,
   loadCustomThemes,
   resolvePluginVariants,
   resolveSelectionForPlugin,
+  resolveThemeLayout,
   resolveThemePlugin,
+  sanitizeLayoutConfig,
   saveCustomThemes,
   serializeThemePlugin,
   validateThemePlugin,
+  type ResolvedThemeLayout,
   type ThemeAccentVariant,
   type ThemeBubbleVariant,
+  type ThemeLayoutConfig,
   type ThemePlugin,
   type ThemeSelection,
   type ThemeSurfaceVariant,
@@ -27,7 +32,16 @@ import {
 } from '@/themes'
 
 export type ThemeMode = ResolvedTheme
-export type {ThemePreference, ThemeTransitionTrigger, ThemePlugin, ThemeSurfaceVariant, ThemeAccentVariant, ThemeBubbleVariant}
+export type {
+  ThemePreference,
+  ThemeTransitionTrigger,
+  ThemePlugin,
+  ThemeSurfaceVariant,
+  ThemeAccentVariant,
+  ThemeBubbleVariant,
+  ThemeLayoutConfig,
+  ResolvedThemeLayout,
+}
 export type SurfaceMaterial = string
 export type LightSurfaceMaterial = string
 export type BubbleStyle = string
@@ -38,12 +52,14 @@ export const THEME_PLUGIN_KEY = 'webui-theme-plugin'
 export const THEME_BOOT_TOKENS_KEY = 'webui-theme-boot-tokens'
 export const THEME_META_COLOR_KEY = 'webui-theme-meta-color'
 export const THEME_PLUGIN_PREFS_KEY = 'webui-theme-plugin-prefs-v1'
+export const THEME_LAYOUT_OVERRIDES_KEY = 'webui-theme-layout-overrides-v1'
 export const SURFACE_KEY = 'webui-surface'
 export const LIGHT_SURFACE_KEY = 'webui-light-surface'
 export const BUBBLE_STYLE_KEY = 'webui-bubble-style'
 export const ACCENT_KEY = 'webui-accent'
 
 type PluginPrefsMap = Record<string, Partial<ThemeSelection>>
+type PluginLayoutOverridesMap = Record<string, ThemeLayoutConfig>
 
 function readSystemTheme(): ThemeMode {
   return typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
@@ -97,6 +113,24 @@ function readPluginPrefs(): PluginPrefsMap {
   return out
 }
 
+function readLayoutOverrides(): PluginLayoutOverridesMap {
+  const out: PluginLayoutOverridesMap = {}
+  try {
+    const raw = localStorage.getItem(THEME_LAYOUT_OVERRIDES_KEY)
+    if (!raw) return out
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        const clean = sanitizeLayoutConfig(v)
+        if (Object.keys(clean).length > 0) out[k] = clean
+      }
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return out
+}
+
 function applyThemeDom(
   theme: ThemeMode,
   preference?: ThemePreference,
@@ -136,6 +170,8 @@ export interface ThemeSystem {
   lightSurface: LightSurfaceMaterial
   bubbleStyle: BubbleStyle
   accent: AccentPalette
+  layout: ResolvedThemeLayout
+  hasLayoutOverride: boolean
   setTheme: (next: ThemeMode, trigger?: ThemeTransitionTrigger) => void
   setPreference: (next: ThemePreference, trigger?: ThemeTransitionTrigger) => void
   toggleTheme: (trigger?: ThemeTransitionTrigger) => void
@@ -144,6 +180,8 @@ export interface ThemeSystem {
   setLightSurface: (next: LightSurfaceMaterial) => void
   setBubbleStyle: (next: BubbleStyle) => void
   setAccent: (next: AccentPalette) => void
+  setLayoutOption: <K extends keyof ResolvedThemeLayout>(key: K, value: ResolvedThemeLayout[K]) => void
+  resetLayout: () => void
   importPluginJson: (rawJson: string) => ThemeImportResult
   removeCustomPlugin: (id: string) => void
   exportActivePluginJson: () => string
@@ -158,12 +196,26 @@ export function useThemeSystem(persist = true): ThemeSystem {
   const [systemTheme, setSystemTheme] = useState<ThemeMode>(readSystemTheme)
   const [pluginId, setPluginIdState] = useState<string>(readInitialPluginId)
   const [pluginPrefs, setPluginPrefs] = useState<PluginPrefsMap>(readPluginPrefs)
+  const [layoutOverrides, setLayoutOverrides] = useState<PluginLayoutOverridesMap>(readLayoutOverrides)
 
   const activePlugin = useMemo(() => resolveThemePlugin(plugins, pluginId), [plugins, pluginId])
   const variants = useMemo(() => resolvePluginVariants(activePlugin), [activePlugin])
   const selection = useMemo(
     () => resolveSelectionForPlugin(activePlugin, pluginPrefs[activePlugin.id] || {}),
     [activePlugin, pluginPrefs],
+  )
+  const activeLayoutOverride = layoutOverrides[activePlugin.id]
+  const defaultPluginLayout = useMemo(() => resolveThemeLayout(activePlugin), [activePlugin])
+  const layout = useMemo(
+    () => resolveThemeLayout(activePlugin, activeLayoutOverride),
+    [activePlugin, activeLayoutOverride],
+  )
+  const hasLayoutOverride = useMemo(
+    () =>
+      (Object.keys(defaultPluginLayout) as Array<keyof ResolvedThemeLayout>).some(
+        key => layout[key] !== defaultPluginLayout[key],
+      ),
+    [layout, defaultPluginLayout],
   )
   const compiled = useMemo(() => compileThemeCss(activePlugin, selection), [activePlugin, selection])
 
@@ -200,6 +252,7 @@ export function useThemeSystem(persist = true): ThemeSystem {
       light: compiled.lightTokens,
       dark: compiled.darkTokens,
     })
+    applyThemeLayoutToRoot(layout)
     applyAdoptedCustomCss(compiled.customCss)
 
     if (persist) {
@@ -212,6 +265,7 @@ export function useThemeSystem(persist = true): ThemeSystem {
             light: compiled.lightTokens,
             dark: compiled.darkTokens,
             contrastMode: compiled.contrastMode,
+            layout,
           }),
         )
         localStorage.setItem(
@@ -219,6 +273,7 @@ export function useThemeSystem(persist = true): ThemeSystem {
           JSON.stringify(activePlugin.metaThemeColor || {light: '#ffffff', dark: '#0f1117'}),
         )
         localStorage.setItem(THEME_PLUGIN_PREFS_KEY, JSON.stringify(pluginPrefs))
+        localStorage.setItem(THEME_LAYOUT_OVERRIDES_KEY, JSON.stringify(layoutOverrides))
         if (activePlugin.id === DEFAULT_THEME_PLUGIN_ID) {
           localStorage.setItem(SURFACE_KEY, selection.surface)
           localStorage.setItem(LIGHT_SURFACE_KEY, selection.lightSurface)
@@ -229,7 +284,7 @@ export function useThemeSystem(persist = true): ThemeSystem {
         // Ignore storage errors.
       }
     }
-  }, [theme, preference, activePlugin, selection, compiled, pluginPrefs, persist])
+  }, [theme, preference, activePlugin, selection, compiled, layout, pluginPrefs, layoutOverrides, persist])
 
   const setPreference = useCallback((next: ThemePreference, trigger?: ThemeTransitionTrigger) => {
     const resolvedNext: ThemeMode = next === 'system' ? systemThemeRef.current : next
@@ -290,6 +345,36 @@ export function useThemeSystem(persist = true): ThemeSystem {
   const setBubbleStyle = useCallback((next: BubbleStyle) => updateCurrentPluginPref({bubbleStyle: next}), [updateCurrentPluginPref])
   const setAccent = useCallback((next: AccentPalette) => updateCurrentPluginPref({accent: next}), [updateCurrentPluginPref])
 
+  const setLayoutOption = useCallback(
+    <K extends keyof ResolvedThemeLayout>(key: K, value: ResolvedThemeLayout[K]) => {
+      setLayoutOverrides(prev => {
+        const current = {...(prev[activePlugin.id] || {})}
+        if (defaultPluginLayout[key] === value) {
+          delete current[key]
+        } else {
+          current[key] = value
+        }
+        const next = {...prev}
+        if (Object.keys(current).length === 0) {
+          delete next[activePlugin.id]
+        } else {
+          next[activePlugin.id] = current
+        }
+        return next
+      })
+    },
+    [activePlugin.id, defaultPluginLayout],
+  )
+
+  const resetLayout = useCallback(() => {
+    setLayoutOverrides(prev => {
+      if (!(activePlugin.id in prev)) return prev
+      const next = {...prev}
+      delete next[activePlugin.id]
+      return next
+    })
+  }, [activePlugin.id])
+
   const importPluginJson = useCallback(
     (rawJson: string): ThemeImportResult => {
       let parsed: unknown
@@ -330,7 +415,10 @@ export function useThemeSystem(persist = true): ThemeSystem {
     [persist],
   )
 
-  const exportActivePluginJson = useCallback(() => serializeThemePlugin(activePlugin), [activePlugin])
+  const exportActivePluginJson = useCallback(
+    () => serializeThemePlugin(activePlugin, layout),
+    [activePlugin, layout],
+  )
 
   return {
     theme,
@@ -346,6 +434,8 @@ export function useThemeSystem(persist = true): ThemeSystem {
     lightSurface: selection.lightSurface,
     bubbleStyle: selection.bubbleStyle,
     accent: selection.accent,
+    layout,
+    hasLayoutOverride,
     setTheme,
     setPreference,
     toggleTheme,
@@ -354,6 +444,8 @@ export function useThemeSystem(persist = true): ThemeSystem {
     setLightSurface,
     setBubbleStyle,
     setAccent,
+    setLayoutOption,
+    resetLayout,
     importPluginJson,
     removeCustomPlugin,
     exportActivePluginJson,

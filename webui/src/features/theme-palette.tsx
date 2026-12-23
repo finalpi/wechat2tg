@@ -1,5 +1,5 @@
 import {useRef, useState} from 'react'
-import {Download, Monitor, Palette, Trash2, Upload} from 'lucide-react'
+import {ChevronDown, ChevronUp, Download, LayoutGrid, Monitor, Palette, RotateCcw, Trash2, Upload} from 'lucide-react'
 import {CfArt, CfCheck, CfMoon, CfSun} from '@/components/campfire-icons'
 import {Alert, AlertDescription} from '@/components/ui/alert'
 import {Badge} from '@/components/ui/badge'
@@ -8,6 +8,44 @@ import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Dia
 import type {ThemeSystem} from '@/lib/theme-system'
 import {useI18n} from '@/lib/i18n'
 import {cn} from '@/lib/utils'
+
+function LayoutOptionRow<V extends string>({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string
+  value: V
+  options: Array<{value: V; label: string}>
+  onChange: (next: V) => void
+}) {
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <span className="shrink-0 text-[11.5px] text-muted-foreground">{label}</span>
+      <div className="flex flex-wrap items-center justify-end gap-1">
+        {options.map(opt => {
+          const active = opt.value === value
+          return (
+            <button
+              key={String(opt.value)}
+              type="button"
+              onClick={() => onChange(opt.value)}
+              className={cn(
+                'rounded-[6px] border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                active
+                  ? 'border-primary/50 bg-primary/12 text-primary'
+                  : 'border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground',
+              )}
+            >
+              {opt.label}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
 
 export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
   const {t, isEn} = useI18n()
@@ -25,12 +63,16 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
     lightSurface,
     bubbleStyle,
     accent,
+    layout,
+    hasLayoutOverride,
     setPreference,
     setPlugin,
     setSurface,
     setLightSurface,
     setBubbleStyle,
     setAccent,
+    setLayoutOption,
+    resetLayout,
     importPluginJson,
     removeCustomPlugin,
     exportActivePluginJson,
@@ -38,6 +80,7 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
   const isDark = theme === 'dark'
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [feedback, setFeedback] = useState<{tone: 'ok' | 'err'; text: string} | null>(null)
+  const [layoutExpanded, setLayoutExpanded] = useState(false)
 
   const activeSurfaces = isDark ? darkSurfaces : lightSurfaces
   const activeSurfaceId = isDark ? surface : lightSurface
@@ -98,28 +141,38 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Live compact chat preview reflecting active plugin, mode, surface, bubble style & accent */}
-      <div className="flex flex-col gap-1.5 rounded-[12px] border border-border bg-[var(--cf-bg-canvas)] px-4 py-3">
+      {/* Live compact chat preview reflecting active plugin, layout, mode, surface, bubble style & accent */}
+      <div
+        className="flex flex-col gap-1.5 overflow-hidden rounded-[12px] border border-border px-4 py-3"
+        style={{background: layout.chrome === 'frosted' ? 'var(--cf-ambient-bg, var(--cf-bg-canvas))' : 'var(--cf-bg-canvas)'}}
+      >
         <div className="flex justify-start">
           <div className="chat-bubble relative max-w-[82%] rounded-[var(--cf-bubble-radius,18px)] rounded-bl-[var(--cf-bubble-tail-radius,3px)] border border-[var(--cf-bubble-in-border)] bg-[var(--cf-bubble-in-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-in-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
-            <span>{t('这个主题插件看起来很舒服', 'This theme plugin looks super clean')}</span>
+            <span>{t('这个主题和布局插件很顺手', 'This theme + layout plugin feels great')}</span>
             <span aria-hidden="true" className="inline-block w-[2.85rem] select-none">&nbsp;</span>
             <span className="pointer-events-none absolute right-3 bottom-[7px] text-[10.5px] leading-none tabular-nums text-[color:var(--cf-bubble-in-meta)]">16:12</span>
-            <svg aria-hidden="true" viewBox="0 0 11 16" fill="none" className="pointer-events-none absolute -bottom-[1px] -left-[8px] h-[16px] w-[11px]">
-              <path fill="var(--cf-bubble-in-bg)" d="M 7.5 0 L 11 0 L 11 15.5 L 1.6 15.5 C 0.8 15.5 0.6 14.8 1.2 14.3 C 4.6 12.1 7.5 8.1 7.5 2.5 Z" />
-              <path stroke="var(--cf-bubble-in-border)" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" d="M 7.5 0 L 7.5 2.5 C 7.5 8.1 4.6 12.1 1.2 14.3 C 0.6 14.8 0.8 15.5 1.6 15.5 L 11 15.5" />
-            </svg>
+            {layout.bubbleShape === 'tail' && (
+              <svg aria-hidden="true" viewBox="0 0 11 16" fill="none" className="pointer-events-none absolute -bottom-[1px] -left-[8px] h-[16px] w-[11px]">
+                <path fill="var(--cf-bubble-in-bg)" d="M 7.5 0 L 11 0 L 11 15.5 L 1.6 15.5 C 0.8 15.5 0.6 14.8 1.2 14.3 C 4.6 12.1 7.5 8.1 7.5 2.5 Z" />
+                <path stroke="var(--cf-bubble-in-border)" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" d="M 7.5 0 L 7.5 2.5 C 7.5 8.1 4.6 12.1 1.2 14.3 C 0.6 14.8 0.8 15.5 1.6 15.5 L 11 15.5" />
+              </svg>
+            )}
           </div>
         </div>
         <div className="flex justify-end">
-          <div className="chat-bubble relative max-w-[82%] rounded-[var(--cf-bubble-radius,18px)] rounded-br-[var(--cf-bubble-tail-radius,3px)] border border-[var(--cf-bubble-out-border)] bg-[var(--cf-bubble-out-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-out-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]">
-            <span>{t('一键切换主题，也支持导入 JSON 主题包', 'Switch plugins or import JSON theme packs')}</span>
+          <div
+            className="chat-bubble relative max-w-[82%] rounded-[var(--cf-bubble-radius,18px)] rounded-br-[var(--cf-bubble-tail-radius,3px)] border border-[var(--cf-bubble-out-border)] bg-[var(--cf-bubble-out-bg)] px-3.5 py-[7px] text-[13px] leading-snug text-[color:var(--cf-bubble-out-fg)] shadow-[0_1px_1.5px_rgb(0_0_0_/_4%)]"
+            style={{backgroundImage: 'var(--cf-bubble-out-gradient, none)'}}
+          >
+            <span>{t('配色与结构布局都能随插件一键切换', 'Colors and layout structure switch together')}</span>
             <span aria-hidden="true" className="inline-block w-[2.85rem] select-none">&nbsp;</span>
             <span className="pointer-events-none absolute right-3 bottom-[7px] text-[10.5px] leading-none tabular-nums text-[color:var(--cf-bubble-out-meta)]">16:13</span>
-            <svg aria-hidden="true" viewBox="0 0 11 16" fill="none" className="pointer-events-none absolute -bottom-[1px] -right-[8px] h-[16px] w-[11px] -scale-x-100">
-              <path fill="var(--cf-bubble-out-bg)" d="M 7.5 0 L 11 0 L 11 15.5 L 1.6 15.5 C 0.8 15.5 0.6 14.8 1.2 14.3 C 4.6 12.1 7.5 8.1 7.5 2.5 Z" />
-              <path stroke="var(--cf-bubble-out-border)" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" d="M 7.5 0 L 7.5 2.5 C 7.5 8.1 4.6 12.1 1.2 14.3 C 0.6 14.8 0.8 15.5 1.6 15.5 L 11 15.5" />
-            </svg>
+            {layout.bubbleShape === 'tail' && (
+              <svg aria-hidden="true" viewBox="0 0 11 16" fill="none" className="pointer-events-none absolute -bottom-[1px] -right-[8px] h-[16px] w-[11px] -scale-x-100">
+                <path fill="var(--cf-bubble-out-bg)" d="M 7.5 0 L 11 0 L 11 15.5 L 1.6 15.5 C 0.8 15.5 0.6 14.8 1.2 14.3 C 4.6 12.1 7.5 8.1 7.5 2.5 Z" />
+                <path stroke="var(--cf-bubble-out-border)" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" d="M 7.5 0 L 7.5 2.5 C 7.5 8.1 4.6 12.1 1.2 14.3 C 0.6 14.8 0.8 15.5 1.6 15.5 L 11 15.5" />
+              </svg>
+            )}
           </div>
         </div>
       </div>
@@ -251,6 +304,148 @@ export function ThemePaletteContent({themeSystem}: {themeSystem: ThemeSystem}) {
           <Alert variant={feedback.tone === 'err' ? 'destructive' : 'default'} className="py-2">
             <AlertDescription className="text-xs">{feedback.text}</AlertDescription>
           </Alert>
+        )}
+      </div>
+
+      {/* Layout & Structure Overrides (declared by ThemePlugin.layout, mix-and-matchable by user) */}
+      <div className="flex flex-col gap-2 rounded-[10px] border border-border bg-muted/25 px-3 py-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setLayoutExpanded(v => !v)}
+            className="flex flex-1 items-center gap-1.5 text-left text-xs font-medium text-foreground"
+          >
+            <LayoutGrid className="size-3.5 text-muted-foreground" />
+            <span>{t('布局与形态微调', 'Layout & Structure')}</span>
+            {hasLayoutOverride && (
+              <Badge variant="secondary" className="h-4 px-1 text-[9.5px]">
+                {t('已自定义', 'Custom')}
+              </Badge>
+            )}
+            <span className="ml-auto text-muted-foreground">
+              {layoutExpanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+            </span>
+          </button>
+          {hasLayoutOverride && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 rounded-md px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+              onClick={resetLayout}
+            >
+              <RotateCcw data-icon="inline-start" className="size-3" />
+              {t('恢复默认', 'Reset')}
+            </Button>
+          )}
+        </div>
+        {!layoutExpanded && (
+          <p className="text-[11px] text-muted-foreground">
+            {[
+              layout.navigation === 'sidebar' ? t('2栏极简', '2-Col') : t('3栏侧轨', '3-Col Rail'),
+              layout.headerStyle === 'bar' ? t('经典顶栏', 'Header Bar') : t('悬浮胶囊', 'Floating Pill'),
+              layout.bubbleShape === 'tail' ? t('带尾气泡', 'Tailed') : layout.bubbleShape === 'rounded' ? t('圆角气泡', 'Rounded') : t('利落方角', 'Sharp'),
+              layout.chrome === 'frosted' ? t('毛玻璃', 'Frosted') : t('纯净平面', 'Flat'),
+            ].join(' · ')}
+          </p>
+        )}
+        {layoutExpanded && (
+          <div className="mt-1 flex flex-col gap-2 border-t border-border/60 pt-2">
+            <LayoutOptionRow
+              label={t('页面导航', 'Navigation')}
+              value={layout.navigation}
+              options={[
+                {value: 'rail', label: t('3栏侧轨', '3-Col Rail')},
+                {value: 'sidebar', label: t('2栏极简', '2-Col Sidebar')},
+              ]}
+              onChange={v => setLayoutOption('navigation', v)}
+            />
+            {layout.navigation === 'rail' && (
+              <LayoutOptionRow
+                label={t('侧轨风格', 'Rail Style')}
+                value={layout.railStyle}
+                options={[
+                  {value: 'neutral', label: t('同色浅轨', 'Neutral')},
+                  {value: 'tinted', label: t('深色/染色', 'Tinted')},
+                ]}
+                onChange={v => setLayoutOption('railStyle', v)}
+              />
+            )}
+            <LayoutOptionRow
+              label={t('聊天顶栏', 'Chat Header')}
+              value={layout.headerStyle}
+              options={[
+                {value: 'floating', label: t('悬浮胶囊', 'Floating')},
+                {value: 'bar', label: t('经典顶栏', 'Classic Bar')},
+              ]}
+              onChange={v => setLayoutOption('headerStyle', v)}
+            />
+            <LayoutOptionRow
+              label={t('消息宽度', 'Timeline')}
+              value={layout.timelineWidth}
+              options={[
+                {value: 'full', label: t('铺满画布', 'Full')},
+                {value: 'centered', label: t('居中阅读', 'Centered')},
+              ]}
+              onChange={v => setLayoutOption('timelineWidth', v)}
+            />
+            <LayoutOptionRow
+              label={t('气泡形态', 'Bubble Shape')}
+              value={layout.bubbleShape}
+              options={[
+                {value: 'tail', label: t('带尾巴', 'Tail')},
+                {value: 'rounded', label: t('柔和圆角', 'Rounded')},
+                {value: 'sharp', label: t('利落方角', 'Sharp')},
+              ]}
+              onChange={v => setLayoutOption('bubbleShape', v)}
+            />
+            <LayoutOptionRow
+              label={t('输入栏', 'Composer')}
+              value={layout.composerStyle}
+              options={[
+                {value: 'floating', label: t('悬浮胶囊', 'Floating')},
+                {value: 'docked', label: t('贴底通栏', 'Docked')},
+              ]}
+              onChange={v => setLayoutOption('composerStyle', v)}
+            />
+            <LayoutOptionRow
+              label={t('头像形状', 'Avatar')}
+              value={layout.avatarShape}
+              options={[
+                {value: 'circle', label: t('圆形', 'Circle')},
+                {value: 'rounded', label: t('圆角矩形', 'Rounded')},
+              ]}
+              onChange={v => setLayoutOption('avatarShape', v)}
+            />
+            <LayoutOptionRow
+              label={t('质感层次', 'Surface Chrome')}
+              value={layout.chrome}
+              options={[
+                {value: 'flat', label: t('纯净平面', 'Flat')},
+                {value: 'frosted', label: t('毛玻璃', 'Frosted')},
+              ]}
+              onChange={v => setLayoutOption('chrome', v)}
+            />
+            <LayoutOptionRow
+              label={t('信息密度', 'Density')}
+              value={layout.density}
+              options={[
+                {value: 'compact', label: t('紧凑', 'Compact')},
+                {value: 'comfortable', label: t('适中', 'Balanced')},
+                {value: 'spacious', label: t('舒展', 'Spacious')},
+              ]}
+              onChange={v => setLayoutOption('density', v)}
+            />
+            <LayoutOptionRow
+              label={t('未读样式', 'Unread')}
+              value={layout.unreadStyle}
+              options={[
+                {value: 'pill', label: t('数字徽标', 'Count Pill')},
+                {value: 'dot', label: t('极简圆点', 'Dot')},
+              ]}
+              onChange={v => setLayoutOption('unreadStyle', v)}
+            />
+          </div>
         )}
       </div>
 
@@ -430,7 +625,7 @@ export function ThemePaletteDialog({
           </Button>
         </DialogTrigger>
       )}
-      <DialogContent className="wx-scroll max-h-[88dvh] max-w-md overflow-y-auto rounded-[12px] border-border bg-popover shadow-sm">
+      <DialogContent className="wx-scroll max-h-[88dvh] max-w-lg overflow-y-auto rounded-[12px] border-border bg-popover shadow-sm">
         <DialogHeader>
           <DialogTitle>{t('主题插件与调色盘', 'Theme Plugins & Palette')}</DialogTitle>
           <DialogDescription className="sr-only">

@@ -934,7 +934,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     return parseSlashCommand(body)
   }, [body, hasFiles, quote])
 
-  return <div ref={composer} className="relative shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1.5 md:px-5 md:pb-4">
+  return <div ref={composer} className="wx-composer-shell relative shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-1.5 md:px-5 md:pb-4">
     <MomentsDialog
       open={momentsOpen}
       onOpenChange={setMomentsOpen}
@@ -1023,7 +1023,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
     </div>}
 
     {/* True ONCE Campfire signature bottom pill-capsule composer */}
-    <div className="flex w-full flex-col gap-2">
+    <div className="wx-composer-inner flex w-full flex-col gap-2">
       {!online && <Alert><AlertDescription>{offlineReason || t('微信未连接，暂时无法发送。', 'WeChat is offline. Unable to send right now.')}</AlertDescription></Alert>}
 
       {quote && (
@@ -1235,7 +1235,7 @@ export function MessageComposer({token, contact, online, quote, draft, droppedBa
         </div>
       ) : (
         <div className="flex items-end">
-          <div className="flex min-h-[44px] min-w-0 flex-1 items-center gap-1 rounded-[22px] border border-foreground/20 bg-card py-1 pl-1.5 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
+          <div className="wx-composer-capsule flex min-h-[44px] min-w-0 flex-1 items-center gap-1 rounded-[22px] border border-foreground/20 bg-card py-1 pl-1.5 pr-1.5 transition-[border-color,box-shadow] focus-within:border-[var(--info)] focus-within:ring-2 focus-within:ring-[var(--info)]/25">
             <Button
               variant="ghost"
               size="icon"

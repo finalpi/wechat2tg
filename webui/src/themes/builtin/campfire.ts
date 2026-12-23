@@ -24,6 +24,18 @@ export default defineThemePlugin({
     light: '#ffffff',
     dark: '#0f1117',
   },
+  layout: {
+    navigation: 'rail',
+    railStyle: 'neutral',
+    headerStyle: 'floating',
+    timelineWidth: 'full',
+    density: 'comfortable',
+    bubbleShape: 'tail',
+    composerStyle: 'floating',
+    avatarShape: 'circle',
+    chrome: 'flat',
+    unreadStyle: 'pill',
+  },
   tokens: {
     light: {
       '--tint-h': '85',

@@ -24,6 +24,27 @@
         var boot = JSON.parse(bootRaw);
         if (boot && typeof boot === 'object') {
           if (typeof boot.contrastMode === 'string') contrastMode = boot.contrastMode;
+          if (boot.layout && typeof boot.layout === 'object') {
+            var layoutMap = {
+              navigation: 'data-layout-nav',
+              railStyle: 'data-layout-rail',
+              headerStyle: 'data-layout-header',
+              timelineWidth: 'data-layout-timeline',
+              density: 'data-layout-density',
+              bubbleShape: 'data-layout-bubble',
+              composerStyle: 'data-layout-composer',
+              avatarShape: 'data-layout-avatar',
+              chrome: 'data-layout-chrome',
+              unreadStyle: 'data-layout-unread'
+            };
+            var lKeys = Object.keys(layoutMap);
+            for (var j = 0; j < lKeys.length; j++) {
+              var lk = lKeys[j];
+              if (typeof boot.layout[lk] === 'string') {
+                root.setAttribute(layoutMap[lk], boot.layout[lk]);
+              }
+            }
+          }
           var map = dark ? boot.dark : boot.light;
           if (map && typeof map === 'object') {
             var keys = Object.keys(map);

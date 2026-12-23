@@ -321,6 +321,153 @@
     border-bottom-right-radius: var(--cf-bubble-tail-radius, 3px);
   }
 
+  /* Outgoing bubble optional gradient layer (keeps solid --cf-bubble-out-bg for SVG tails) */
+  [data-slot="bubble"][data-variant="sent"] > [data-slot="bubble-content"] {
+    background-image: var(--cf-bubble-out-gradient, none);
+  }
+  [data-slot="bubble"][data-variant="sent"]:hover > [data-slot="bubble-content"] {
+    background-image: var(--cf-bubble-out-gradient-hover, var(--cf-bubble-out-gradient, none));
+  }
+
+  /* ============================================================================
+   * Pluggable Theme Layout System (`data-layout-*` attributes on <html>)
+   * 100% CSP-safe (no inline <style>); driven by ThemePlugin.layout + user mix-and-match.
+   * ============================================================================ */
+  .wx-chat-header-bar {
+    background: var(--cf-header-bg, var(--cf-bg-elevated));
+  }
+
+  /* Bubble shape variants: tail (default) | rounded (tailless pill) | sharp (desktop square) */
+  [data-layout-bubble="rounded"] .wx-bubble-tail,
+  [data-layout-bubble="sharp"] .wx-bubble-tail {
+    display: none;
+  }
+  [data-layout-bubble="rounded"] {
+    --cf-bubble-tail-radius: var(--cf-bubble-radius, 16px);
+  }
+  [data-layout-bubble="sharp"] {
+    --cf-bubble-radius: 7px;
+    --cf-bubble-group-radius: 5px;
+    --cf-bubble-tail-radius: 5px;
+  }
+
+  /* Avatar geometry: circle (default) | rounded (desktop rounded square) */
+  [data-layout-avatar="rounded"] [data-slot="wx-avatar"] {
+    border-radius: 8px;
+  }
+
+  /* Timeline reading width: full (default) | centered (focused 820px reading column) */
+  [data-layout-timeline="centered"] .wx-chat-timeline,
+  [data-layout-timeline="centered"] .wx-composer-inner {
+    max-width: 820px;
+    margin-inline: auto;
+  }
+
+  /* Information density: compact | comfortable (default) | spacious */
+  [data-layout-density="compact"] .wx-chat-row {
+    gap: 0.625rem;
+    border-radius: 8px;
+    padding-inline: 0.5rem;
+  }
+  [data-layout-density="compact"] .wx-chat-row [data-slot="wx-avatar"] {
+    width: 42px;
+    height: 42px;
+    font-size: 0.875rem;
+  }
+  [data-layout-density="compact"] .wx-chat-row-body {
+    min-height: 58px;
+    padding-block: 0.375rem;
+  }
+  [data-layout-density="compact"] .wx-chat-timeline {
+    gap: 0.75rem;
+  }
+  [data-layout-density="compact"] [data-slot="bubble"][data-variant="sent"] > [data-slot="bubble-content"],
+  [data-layout-density="compact"] [data-slot="bubble"][data-variant="received"] > [data-slot="bubble-content"] {
+    padding: 5px 11px;
+    font-size: 13.5px;
+  }
+
+  [data-layout-density="spacious"] .wx-chat-row-body {
+    min-height: 82px;
+    padding-block: 0.75rem;
+  }
+  [data-layout-density="spacious"] .wx-chat-timeline {
+    gap: 1.5rem;
+  }
+  [data-layout-density="spacious"] [data-slot="bubble"][data-variant="sent"] > [data-slot="bubble-content"],
+  [data-layout-density="spacious"] [data-slot="bubble"][data-variant="received"] > [data-slot="bubble-content"] {
+    padding: 9px 15px;
+    font-size: 15px;
+  }
+
+  /* High-contrast tinted desktop icon rail (WeChat dark rail / HuLa teal rail) */
+  [data-layout-rail="tinted"] .wx-nav-rail {
+    background: var(--cf-rail-bg, var(--cf-ink));
+    border-right-color: color-mix(in oklch, var(--cf-rail-fg, #ffffff) 12%, transparent);
+    color: var(--cf-rail-fg, rgb(255 255 255 / 78%));
+  }
+  [data-layout-rail="tinted"] .wx-nav-rail button:not([data-rail-brand]) {
+    color: var(--cf-rail-fg, rgb(255 255 255 / 78%));
+  }
+  [data-layout-rail="tinted"] .wx-nav-rail button:not([data-rail-brand]):hover {
+    background: color-mix(in oklch, var(--cf-rail-active-bg, rgb(255 255 255 / 16%)) 78%, transparent);
+    color: var(--cf-rail-active-fg, #ffffff);
+  }
+  [data-layout-rail="tinted"] .wx-nav-rail button[aria-pressed="true"] {
+    background: var(--cf-rail-active-bg, rgb(255 255 255 / 20%));
+    color: var(--cf-rail-active-fg, #ffffff);
+    border-color: transparent;
+  }
+
+  /* Docked full-width bottom composer bar (Workbench / WeChat desktop style) */
+  [data-layout-composer="docked"] .wx-composer-shell {
+    border-top: 1px solid var(--cf-border);
+    background: var(--cf-header-bg, var(--cf-bg-elevated));
+    padding-top: 0.5rem;
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  }
+  [data-layout-composer="docked"] .wx-composer-capsule {
+    border-radius: 10px;
+    border-color: var(--cf-border);
+  }
+
+  /* Translucent frosted glass chrome + ambient backdrop (Apple / Frosted Desktop) */
+  [data-layout-chrome="frosted"] .wx-stage-root {
+    background: var(--cf-ambient-bg, var(--background));
+  }
+  [data-layout-chrome="frosted"] .wx-chat-stage {
+    background: var(--cf-bg-canvas);
+    backdrop-filter: blur(18px) saturate(145%);
+    -webkit-backdrop-filter: blur(18px) saturate(145%);
+  }
+  [data-layout-chrome="frosted"] .wx-sidebar {
+    background: var(--cf-bg-rail);
+    backdrop-filter: blur(22px) saturate(155%);
+    -webkit-backdrop-filter: blur(22px) saturate(155%);
+  }
+  [data-layout-chrome="frosted"] .wx-nav-rail {
+    backdrop-filter: blur(22px) saturate(155%);
+    -webkit-backdrop-filter: blur(22px) saturate(155%);
+  }
+  [data-layout-chrome="frosted"] .wx-chat-header-bar {
+    background: var(--cf-header-bg, var(--cf-bg-rail));
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+  }
+  [data-layout-chrome="frosted"] .wx-composer-shell {
+    background: transparent;
+  }
+  [data-layout-chrome="frosted"] .wx-composer-capsule {
+    background: var(--cf-bg-elevated);
+    backdrop-filter: blur(18px) saturate(150%);
+    -webkit-backdrop-filter: blur(18px) saturate(150%);
+  }
+  [data-layout-chrome="frosted"][data-layout-composer="docked"] .wx-composer-shell {
+    background: var(--cf-header-bg, var(--cf-bg-rail));
+    backdrop-filter: blur(20px) saturate(155%);
+    -webkit-backdrop-filter: blur(20px) saturate(155%);
+  }
+
   /* Ensure quotes, code blocks and links remain crisp inside solid-accent outgoing bubbles */
   [data-bubble-style="solid"] [data-slot="message"][data-outgoing="true"] .chat-bubble [data-slot="quote-chip"] {
     background: color-mix(in oklch, var(--cf-bubble-out-fg) 14%, transparent);

@@ -2,13 +2,25 @@ import {defineThemePlugin} from '../types'
 
 export default defineThemePlugin({
   id: 'telegram',
-  order: 1,
+  order: 4,
   version: '1.0.0',
   author: 'wechat2tg',
   name: {zh: 'Telegram 原生', en: 'Telegram Native'},
   description: {
-    zh: '经典 Telegram Desktop / macOS 蓝白与午夜蓝配色，清爽高对比气泡。',
-    en: 'Classic Telegram Desktop & macOS sky-blue day and deep navy night palette.',
+    zh: '经典 Telegram Desktop / macOS 蓝白与午夜蓝配色，顶栏通栏与高对比气泡。',
+    en: 'Classic Telegram Desktop & macOS sky-blue day and deep navy night palette with top bar.',
+  },
+  layout: {
+    navigation: 'rail',
+    railStyle: 'neutral',
+    headerStyle: 'bar',
+    timelineWidth: 'full',
+    density: 'comfortable',
+    bubbleShape: 'tail',
+    composerStyle: 'floating',
+    avatarShape: 'circle',
+    chrome: 'flat',
+    unreadStyle: 'pill',
   },
   preview: {
     canvasLight: '#e7ebf0',
